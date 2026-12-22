@@ -11,14 +11,15 @@ import { existsSync, realpathSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { WRITE_PATH_FIELDS, walkKernelPath } from './kernel-path.mjs';
-import { RESERVED_BEFORE_COMMAND, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
+import { RESERVED_BEFORE_COMMAND, tokenizeBash, walkBashParts, wordValue } from './shell-parse.mjs';
 import { DEV_WRAPPERS } from './shell-wrappers.mjs';
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh']);
 const INTERPRETERS = new Set(['python', 'python3', 'perl', 'ruby', 'node']);
 const FETCHERS = new Set(['curl', 'wget', 'fetch']);
-const ENV_GLOB = /(?:^|\/)\.env(?![^/]*\.example$)[^/]*$/;
+// The globs that can match an env file: the name starts with .env, or a * { or , stands before it (*.env, {.env,.env.local}); .envrc is not one.
+const ENV_GLOB = /(?:^|[\/*{,])\.env(?!\.example(?:$|[,}]))(?=$|[.*,}])/;
 const SHELL_COMMAND_OPTION = /^-[a-zA-Z]*c[a-zA-Z]*$/;
 const SQL_CLIENTS = new Set(['psql', 'mysql', 'mariadb', 'sqlite3']);
 const SQL_DESTRUCTIVE = /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b|\bDELETE\s+FROM\b(?![\s\S]*\bWHERE\b)/i;
@@ -50,15 +51,35 @@ const hasExpansion = (parts) =>
 // The here-document bodies of a token list, by the offset of the operator that opens each one (redirStart).
 const bodiesOf = (heredocs = []) => new Map(heredocs.filter((doc) => doc.redirStart !== undefined).map((doc) => [doc.redirStart, doc.body]));
 
-// True when a substitution in a word ($(...), `...` or <(...)) runs a download command, at any depth: its text is read again.
-function substitutionFetches(parts, source) {
-  let fetches = false;
-  walkParts(parts, (part) => {
-    if (fetches || part.tokens === undefined) return;
-    const inner = part.kind === 'backtick' ? part.text.replace(/\\([`\\$])/g, '$1') : source.slice(part.start + 2, part.closed ? part.end - 1 : part.end);
-    fetches = bashPipelines(inner).pipelines.some((pipeline) => pipeline.some((command) => FETCHERS.has(commandOf(command.words).name)));
+// The substitutions of a word ($(...), `...`, <(...), and those in its quotes and expansions). A substitution inside another one is
+// not listed here: the commands of the outer one are collected from its tokens, and they check their own words.
+function substitutionsOf(parts, found = []) {
+  for (const part of parts) {
+    if (part.tokens !== undefined) found.push(part);
+    if (part.parts !== undefined) substitutionsOf(part.parts, found);
+  }
+  return found;
+}
+
+// True when a command downloads: a download command, a word or input that holds a substitution which downloads.
+const flagsFetch = (command) => FETCHERS.has(commandOf(command.words).name) || [...command.words, ...command.inputs].some((word) => word.subFetch);
+
+// True when a command downloads (see flagsFetch), or the shell text it runs does (bash -c, eval, a here-document fed to a shell).
+function commandFetches(command) {
+  if (flagsFetch(command)) return true;
+  const text = nestedText(command);
+  return text !== null && bashPipelines(text).pipelines.some((pipeline) => pipeline.some(flagsFetch));
+}
+
+// True when a substitution in a word ($(...), `...` or <(...)) runs a download command, at any depth. Its tokens were read by the parser
+// already, so they are collected as they are, with the here-document bodies of the text they sit in.
+function substitutionFetches(parts, source, bodies) {
+  return substitutionsOf(parts).some((part) => {
+    const isBacktick = part.kind === 'backtick';
+    const found = [];
+    collect(part.tokens, isBacktick ? part.text.replace(/\\([`\\$])/g, '$1') : source, isBacktick ? bodiesOf(part.heredocs) : bodies, found);
+    return found.some((pipeline) => pipeline.some(commandFetches));
   });
-  return fetches;
 }
 
 // The simple commands of one token list, split at the operators; a pipe puts the next command into the same pipeline.
@@ -104,7 +125,7 @@ function collect(tokens, source, bodies, pipelines) {
         value,
         dynamic: hasExpansion(token.parts),
         raw: source.slice(token.start, token.end),
-        subFetch: substitutionFetches(token.parts, source),
+        subFetch: substitutionFetches(token.parts, source, bodies),
       };
       // The word after a redirection without a target of its own is the file that redirection names: a target, not an argument.
       if (pendingTarget === null) words.push(word);
@@ -127,7 +148,7 @@ function collect(tokens, source, bodies, pipelines) {
 }
 
 // The command words of a simple command: the names it runs through (wrappers, then the command itself), the word of that
-// command and the argument values after it. Assignments in front are skipped; a null name is a word the tokenizer cannot decode.
+// command, and the argument words and their values after it. Assignments in front are skipped; a null name is a word the tokenizer cannot decode.
 function commandOf(words) {
   const names = [];
   let index = 0;
@@ -158,25 +179,34 @@ function commandOf(words) {
     index += wrapper.skip ?? 0;
   }
   const word = words[index];
+  const argWords = words.slice(index + 1);
   return {
     names,
     word,
     name: word === undefined || names.length === 0 ? null : names[names.length - 1],
-    args: words.slice(index + 1).map((item) => item.value),
+    argWords,
+    args: argWords.map((item) => item.value),
   };
 }
 
-// The options of a shell that take a value as the next word: that value is not the script the shell runs.
-const SHELL_OPTIONS_WITH_VALUE = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file']);
+// The long options of a shell that take a value as the next word: that value is not the script the shell runs.
+const SHELL_OPTIONS_WITH_VALUE = new Set(['--rcfile', '--init-file']);
+// The words that name the standard input as the script: a lone -, /dev/stdin and /proc/self/fd/0.
+const STDIN_SCRIPTS = new Set(['-', '/dev/stdin', '/proc/self/fd/0']);
+// A word the reader cannot read (an expansion, a substitution, an undecodable word) may be an option, the standard input or no word at all.
+// It is taken as the standard input, so the here-document is read: the safe reading.
+const namesStdin = ({ value, dynamic }) => typeof value !== 'string' || dynamic === true || STDIN_SCRIPTS.has(value);
 
-// True when the arguments of a shell with no -c name a script to run: a word that is not an option. -s and a lone - read the standard input.
-function namesScript(args) {
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === '-s' || arg === '-') return false;
-    if (arg === '--') return index + 1 < args.length;
-    if (SHELL_OPTIONS_WITH_VALUE.has(arg)) index += 1;
-    else if (typeof arg === 'string' && !arg.startsWith('-') && !arg.startsWith('+')) return true;
+// True when the arguments of a shell with no -c name a script to run: a word that is not an option. A short option cluster with o or O
+// takes the next word as its value (bash -euo pipefail), a cluster with s reads the standard input, and so does a word in namesStdin.
+function namesScript(words) {
+  for (let index = 0; index < words.length; index += 1) {
+    const { value } = words[index];
+    if (value === '--') return index + 1 < words.length && !namesStdin(words[index + 1]);
+    if (namesStdin(words[index])) return false;
+    if (/^-[a-zA-Z]*s/.test(value)) return false;
+    if (SHELL_OPTIONS_WITH_VALUE.has(value) || (/^[-+][a-zA-Z]+$/.test(value) && /[oO]/.test(value))) index += 1;
+    else if (!value.startsWith('-') && !value.startsWith('+')) return true;
   }
   return false;
 }
@@ -184,8 +214,8 @@ function namesScript(args) {
 // The shell text a command runs: the -c text of a shell or its standard input, the words of eval, or the -S text of env. Null when the
 // command runs no text of its own.
 function nestedText(command) {
-  const { name, args } = commandOf(command.words);
-  if (commandOf(command.words).names[0] === 'env') {
+  const { names, name, args, argWords } = commandOf(command.words);
+  if (names[0] === 'env') {
     const option = command.words.findIndex((word) => word.value === '-S');
     if (option !== -1) return command.words[option + 1]?.value ?? null;
   }
@@ -197,7 +227,7 @@ function nestedText(command) {
     return typeof text === 'string' ? text : null;
   }
   // Without -c the shell reads its standard input, unless its arguments name a script to run.
-  return namesScript(args) ? null : command.stdin;
+  return namesScript(argWords) ? null : command.stdin;
 }
 
 // Reads a Bash text into pipelines: its own commands, the commands of its substitutions, and the commands of its bash -c texts.
@@ -274,23 +304,39 @@ const isRmTarget = (arg) => arg !== '--' && (arg === null || !arg.startsWith('-'
 // The options of docker that take a value as the next word (docker -H host rm).
 const DOCKER_OPTIONS_WITH_VALUE = new Set(['-H', '--host', '-c', '--context', '-l', '--log-level', '--config', '--tlscacert', '--tlscert', '--tlskey']);
 
-// The subcommand of a docker call: its first word that is neither a global option nor the value of one. Null when a word is unknown.
-function dockerSubcommand(args) {
+// The options of docker compose that take a value as the next word (docker compose -f file rm, docker compose -p name rm).
+const COMPOSE_OPTIONS_WITH_VALUE = new Set(['-f', '--file', '-p', '--project-name', '--project-directory', '--profile', '--env-file', '--ansi', '--parallel', '--progress']);
+// The docker objects whose rm subcommand removes containers, volumes, images or networks.
+const DOCKER_RM_GROUPS = new Set(['container', 'volume', 'image', 'network']);
+
+// The index of the subcommand in args: its first word that is neither an option nor the value of one from valueOptions. -1 when there is
+// none; null when a word is unknown.
+function subcommandIndex(args, valueOptions) {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (typeof arg !== 'string') return null;
-    if (DOCKER_OPTIONS_WITH_VALUE.has(arg)) index += 1;
-    else if (!arg.startsWith('-')) return arg;
+    if (valueOptions.has(arg)) index += 1;
+    else if (!arg.startsWith('-')) return index;
   }
-  return null;
+  return -1;
 }
 
-// True when docker itself runs rm (docker rm, docker container rm). A rm that docker exec or docker run starts in a container is not docker's.
-function isDockerRm(args) {
-  const subcommand = dockerSubcommand(args);
-  if (subcommand === 'container') return dockerSubcommand(args.slice(args.indexOf('container') + 1)) === 'rm';
-  return subcommand === 'rm';
+// The words after the rm that docker runs itself: docker rm, docker container|volume|image|network rm, docker compose rm (its global
+// options skipped). Null when docker runs no rm of its own: an rm that docker exec or docker run starts in a container is not docker's.
+function dockerRmArgs(args) {
+  const index = subcommandIndex(args, DOCKER_OPTIONS_WITH_VALUE);
+  if (index === null || index === -1) return null;
+  const name = args[index];
+  const rest = args.slice(index + 1);
+  if (name === 'rm') return rest;
+  if (DOCKER_RM_GROUPS.has(name)) return rest[0] === 'rm' ? rest.slice(1) : null;
+  if (name !== 'compose') return null;
+  const sub = subcommandIndex(rest, COMPOSE_OPTIONS_WITH_VALUE);
+  return sub === null || sub === -1 || rest[sub] !== 'rm' ? null : rest.slice(sub + 1);
 }
+
+// True when a docker rm is forced: --force, or a short option cluster that holds f (-f, -fv).
+const isDockerForce = (arg) => typeof arg === 'string' && (arg === '--force' || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(arg));
 
 // find runs a recursive rm with -exec or -execdir: the paths it removes are the ones find prints, which this reading does not know.
 const findExecRemovesRecursively = (args) => {
@@ -301,7 +347,7 @@ const findExecRemovesRecursively = (args) => {
 };
 
 // True when a chmod mode gives write permission to others: an octal mode with the write bit for others, or a symbolic clause that adds or
-// sets write for others (o, a, or no who list as in +w). Every comma-separated clause counts, so u+rwx,o+w is refused.
+// sets write for others (o or a; with no who list only =w counts, as the umask takes the write bit away from others for +w). Every comma-separated clause counts, so u+rwx,o+w is refused.
 function grantsWorldWrite(mode) {
   if (/^[0-7]{3,4}$/.test(mode)) return (Number.parseInt(mode, 8) & 0o002) !== 0;
   return mode.split(',').some((clause) => {
@@ -455,9 +501,7 @@ export const POLICIES = [
       bash,
       (c) =>
         c.name === 'docker' &&
-        ((isDockerRm(c.args) &&
-          c.args.some((arg) => typeof arg === 'string' && (arg === '--force' || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(arg)))) ||
-          (c.args.includes('system') && c.args.includes('prune'))),
+        ((dockerRmArgs(c.args)?.some(isDockerForce) ?? false) || (c.args.includes('system') && c.args.includes('prune'))),
     )
       ? deny('docker rm -f or docker system prune removes containers, images or volumes')
       : ALLOW,
