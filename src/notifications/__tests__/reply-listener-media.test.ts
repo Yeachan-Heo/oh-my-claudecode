@@ -90,14 +90,12 @@ const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_CHANNEL_MEDIA"];
 
 type ReplyModule = typeof import("../reply-listener.js");
 type RegistryModule = typeof import("../session-registry.js");
-type WorktreePathsModule = typeof import("../../lib/worktree-paths.js");
 
 let home: string;
 let project: string;
 let oldEnv: Record<string, string | undefined>;
 let reply: ReplyModule;
 let registry: RegistryModule;
-let worktree: WorktreePathsModule;
 let consoleLog: ReturnType<typeof vi.spyOn>;
 
 /** A photo message: Telegram sends one update per photo of an album, all with the same media_group_id. */
@@ -170,7 +168,6 @@ beforeAll(async () => {
   process.env.USERPROFILE = home;
   reply = await import("../reply-listener.js");
   registry = await import("../session-registry.js");
-  worktree = await import("../../lib/worktree-paths.js");
 });
 
 beforeEach(() => {
@@ -486,7 +483,7 @@ describe("Telegram photos with OMC_CHANNEL_MEDIA=1", () => {
 
     expect(mockSendToPane).toHaveBeenCalledTimes(1);
     const text = mockSendToPane.mock.calls[0][1];
-    const inbox = join(worktree.getOmcRoot(project), "inbox", "601");
+    const inbox = join(project, ".omc", "inbox", "601");
     expect(text).toContain("co tu jest [attachment: ");
     expect(text.split("[attachment: ")).toHaveLength(4);
     expect(text).toContain(join(inbox, "p1-u.jpg"));
@@ -504,7 +501,7 @@ describe("Telegram photos with OMC_CHANNEL_MEDIA=1", () => {
     expect(telegram.requests.some((request) => request.path.includes("/getFile"))).toBe(false);
     expect(mockSendToPane).toHaveBeenCalledTimes(1);
     expect(mockSendToPane.mock.calls[0][1]).toContain("[attachment: too-large]");
-    expect(existsSync(join(worktree.getOmcRoot(project), "inbox", "604"))).toBe(false);
+    expect(existsSync(join(project, ".omc", "inbox", "604"))).toBe(false);
   });
 
   it("keeps today's behaviour without OMC_CHANNEL_MEDIA: a photo without text is not injected", async () => {
