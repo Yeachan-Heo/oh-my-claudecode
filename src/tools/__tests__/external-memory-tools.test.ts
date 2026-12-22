@@ -6,7 +6,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
 import {
   SCOPE_USER, startFakeService, writeProviderFiles, type FakeService,
@@ -39,6 +39,29 @@ function textOf(result: { content: Array<{ type: 'text'; text: string }> }): str
 }
 
 const FULL = { delete: { enabled: true, timeoutMs: 2000 }, autoRecall: false } as const;
+
+describe('pre-approval in an SDK session', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it('leaves external_memory_forget and memory_feedback out of allowedTools, since the host confirms each call', async () => {
+    const env = writeProviderFiles(dir, 'http://127.0.0.1:1', { ...FULL });
+    for (const [key, value] of Object.entries({ ...env, OMC_MEMORY_UTILITY: '1' })) {
+      if (value !== undefined) vi.stubEnv(key, value);
+    }
+    vi.resetModules();
+    const server = await import('../../mcp/omc-tools-server.js');
+    expect(server.omcToolNames).toEqual(expect.arrayContaining(['mcp__t__external_memory_forget', 'mcp__t__memory_feedback']));
+    const { createOmcSession } = await import('../../index.js');
+    const session = createOmcSession({ skipConfigLoad: true, skipContextInjection: true });
+    const allowed = session.queryOptions.options.allowedTools ?? [];
+    expect(allowed).toContain('mcp__t__external_memory_get');
+    expect(allowed).not.toContain('mcp__t__external_memory_forget');
+    expect(allowed).not.toContain('mcp__t__memory_feedback');
+  });
+});
 
 describe('registration', () => {
   it('registers the search tool only when autoRecall is not set, and the delete pair only with delete.enabled', () => {

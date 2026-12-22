@@ -26,6 +26,7 @@ interface ToolDef {
   describe?: () => string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
+  _meta?: { 'anthropic/requiresUserInteraction'?: boolean };
   handler: (args: unknown, context?: OmcToolContext) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
 }
 
@@ -114,6 +115,11 @@ export async function getOmcToolsServer() {
  */
 export const omcToolNames = enabledTools.map(t => `mcp__t__${t.name}`);
 
+// Tools the host must confirm on every call (_meta anthropic/requiresUserInteraction). A session never pre-approves them.
+const userConfirmedToolNames = new Set(
+  enabledTools.filter(t => t._meta?.['anthropic/requiresUserInteraction'] === true).map(t => `mcp__t__${t.name}`),
+);
+
 // Build a map from MCP tool name to category for efficient lookup
 // Built from allTools so getOmcToolNames() category filtering works correctly
 const toolCategoryMap = new Map<string, ToolCategory>(
@@ -199,6 +205,11 @@ function filterToolNames(
  */
 export function getOmcToolNames(options?: ToolNameFilterOptions): string[] {
   return filterToolNames(omcToolNames, toolCategoryMap, options);
+}
+
+/** The names of getOmcToolNames that an SDK session may pre-approve: tools the host confirms on each call are left out. */
+export function getPreApprovableOmcToolNames(options?: ToolNameFilterOptions): string[] {
+  return getOmcToolNames(options).filter(name => !userConfirmedToolNames.has(name));
 }
 
 /**
