@@ -184,6 +184,30 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.memoryHookPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
   });
 
+  it('run.cjs starts a memory hook child only when its switch is on', () => {
+    const runHook = (script: string, payload: Record<string, unknown>, extra: Record<string, string>) => spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', script)], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, CLAUDE_PLUGIN_ROOT: REPO_ROOT, OMC_MEMORY_RECALL: '', OMC_MEMORY_CAPTURE: '', ...extra },
+      input: JSON.stringify(payload),
+      encoding: 'utf-8',
+      timeout: 30_000,
+    });
+    const promptPayload = { hook_event_name: 'UserPromptSubmit', session_id: 'budget-recall', cwd: REPO_ROOT, prompt: 'hi' };
+    const stopPayload = { hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: 'Done.' };
+
+    const recallOff = runHook('memory-recall.mjs', promptPayload, {});
+    expect(recallOff.status).toBe(0);
+    expect(recallOff.stdout).toBe('');
+
+    const captureOff = runHook('memory-capture.mjs', stopPayload, {});
+    expect(captureOff.status).toBe(0);
+    expect(captureOff.stdout).toBe('');
+
+    const captureOn = runHook('memory-capture.mjs', stopPayload, { OMC_MEMORY_CAPTURE: '1' });
+    expect(captureOn.status).toBe(0);
+    expect(JSON.parse(captureOn.stdout.trim())).toMatchObject({ continue: true });
+  });
+
   it('registers only the state-checkpoint script and the recall list on PreCompact', () => {
     // Claude Code discards PreCompact systemMessage/continue and feeds stdout to the summarizer, so the scripts that
     // print that JSON must stay out of this event. The recall script prints plain text here (the list of items it
