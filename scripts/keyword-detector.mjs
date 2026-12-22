@@ -208,7 +208,7 @@ function replanHintsBlockFor(omcRoot) {
   if (process.env.OMC_REPLAN_HINTS !== '1') return '';
   try {
     const thresholds = replanThresholdsFrom(process.env.OMC_REPLAN_PREFER_MIN, process.env.OMC_REPLAN_AVOID_MAX);
-    // The hook has no plan id, so the hints come from the legacy decisions file.
+    // The hook has no plan id: replanDecisionsPath reads the only plan under plans/, else the legacy decisions file.
     const block = replanHintsContext(omcRoot, thresholds);
     return block ? `${block}\n\n` : '';
   } catch (error) {

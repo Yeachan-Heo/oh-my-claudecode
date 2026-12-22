@@ -16,6 +16,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
+import { ultragoalPlanDir } from './ultragoal-plan.mjs';
 
 const DAY_MS = 86_400_000;
 const SUMMARY_MAX = 200;
@@ -45,12 +46,13 @@ export function replanHintsStorePath(omcRoot) {
 }
 
 /**
- * The decisions file of one plan: ultragoal/plans/<planId>/decisions.jsonl with a plan id, else the legacy
- * ultragoal/decisions.jsonl. Mirrors ultragoalDecisionsPath in src/ultragoal/artifacts.ts, which writes these rows.
+ * The decisions file the hints read: ultragoalPlanDir picks the plan directory (the one the Stop and /goal hooks use). With a
+ * plan id it is ultragoal/plans/<planId>; without one, the legacy ultragoal/ when its goals.json exists, else the only plan
+ * under plans/, else the legacy ultragoal/. The rows are written to the same file by ultragoalDecisionsPath in
+ * src/ultragoal/artifacts.ts, for the plan id that resolveActivePlanId picks.
  */
 export function replanDecisionsPath(omcRoot, planId) {
-  if (planId) return join(omcRoot, 'ultragoal', 'plans', planId, 'decisions.jsonl');
-  return join(omcRoot, 'ultragoal', 'decisions.jsonl');
+  return join(ultragoalPlanDir(omcRoot, planId), 'decisions.jsonl');
 }
 
 /** The reward scale thresholds: a human_reward at or above preferMin gives a prefer hint, at or below avoidMax an avoid hint. */
