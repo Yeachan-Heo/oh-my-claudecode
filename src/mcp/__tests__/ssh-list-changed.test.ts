@@ -4,7 +4,7 @@
  * ListTools shows the new hosts. With the group off it declares nothing and ssh_exec is not listed.
  */
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,6 +14,8 @@ import { TASKS_EXTENSION_ID } from '@modelcontextprotocol/server/ext/tasks';
 import { ServerClient } from '../../__tests__/helpers/standalone-client.js';
 import { notifySshHostsChanged, onSshHostsChanged } from '../../lib/ssh-hosts.js';
 import { buildListToolsResponse, type ToolDef } from '../tool-registry.js';
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('ListTools reads describe() on each request', () => {
   it('shows the description that describe() returns at the time of the request', () => {
@@ -177,6 +179,21 @@ describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  const envelope = (extensions?: Record<string, unknown>): Record<string, unknown> => ({
+    [PROTOCOL_VERSION_META_KEY]: '2026-07-28',
+    [CLIENT_CAPABILITIES_META_KEY]: extensions ? { extensions } : {},
+    [CLIENT_INFO_META_KEY]: { name: 'standalone-test-client', version: '1.0.0' },
+  });
+  // Each request carries its own envelope; the reply is read by id.
+  const call = async (server: ServerClient, id: number, method: string, params: Record<string, unknown>) => {
+    server.send({ id, method, params });
+    return (await server.waitFor((message) => message.id === id)) as unknown as {
+      result?: any;
+      error?: unknown;
+    };
+  };
+  const tasksExtension = { [TASKS_EXTENSION_ID]: {} };
+
   it('answers a 2026-07-28 client with discovery, session resources and a python execute as a task', async () => {
     const server = new ServerClient(
       {
@@ -189,28 +206,14 @@ describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
       repo,
     );
     client = server;
-    const envelope = (extensions?: Record<string, unknown>): Record<string, unknown> => ({
-      [PROTOCOL_VERSION_META_KEY]: '2026-07-28',
-      [CLIENT_CAPABILITIES_META_KEY]: extensions ? { extensions } : {},
-      [CLIENT_INFO_META_KEY]: { name: 'standalone-test-client', version: '1.0.0' },
-    });
-    // Each request carries its own envelope; the reply is read by id.
-    const call = async (id: number, method: string, params: Record<string, unknown>) => {
-      server.send({ id, method, params });
-      return (await server.waitFor((message) => message.id === id)) as unknown as {
-        result?: any;
-        error?: unknown;
-      };
-    };
 
-    const discovered = await call(1, 'server/discover', { _meta: envelope() });
+    const discovered = await call(server, 1, 'server/discover', { _meta: envelope() });
     expect(discovered.result?.capabilities).toHaveProperty('resources');
 
-    const resources = await call(2, 'resources/list', { _meta: envelope() });
+    const resources = await call(server, 2, 'resources/list', { _meta: envelope() });
     expect(resources.result?.resources).toEqual([]);
 
-    const tasksExtension = { [TASKS_EXTENSION_ID]: {} };
-    const created = await call(3, 'tools/call', {
+    const created = await call(server, 3, 'tools/call', {
       name: 'python_repl',
       arguments: { action: 'execute', researchSessionID: 'standalone-task', code: 'print(7)' },
       _meta: envelope(tasksExtension),
@@ -218,7 +221,40 @@ describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
     expect(created.result?.resultType).toBe('task');
 
     // Cancel the task, so the bridge it may start is stopped with this test.
-    const cancelled = await call(4, 'tasks/cancel', { taskId: created.result.taskId, _meta: envelope(tasksExtension) });
+    const cancelled = await call(server, 4, 'tasks/cancel', { taskId: created.result.taskId, _meta: envelope(tasksExtension) });
     expect(cancelled.result?.resultType).toBe('complete');
+  }, 150_000);
+
+  it('cancels a running python execute of a task, so the code writes no trace after its sleep', async () => {
+    const started = join(root, 'started.txt');
+    const finished = join(root, 'finished.txt');
+    const code = [
+      'import pathlib, time',
+      `pathlib.Path(${JSON.stringify(started)}).write_text('started')`,
+      'time.sleep(3)',
+      `pathlib.Path(${JSON.stringify(finished)}).write_text('finished')`,
+    ].join('\n');
+    const server = new ServerClient(
+      { OMC_MCP_SDK: '2', OMC_HOME: join(root, 'omc-home'), HOME: root, CLAUDE_CONFIG_DIR: join(root, 'claude') },
+      repo,
+    );
+    client = server;
+
+    const created = await call(server, 1, 'tools/call', {
+      name: 'python_repl',
+      arguments: { action: 'execute', researchSessionID: 'standalone-cancel', code },
+      _meta: envelope(tasksExtension),
+    });
+    expect(created.result?.resultType).toBe('task');
+
+    // Cancel once the code runs, so the cancel reaches an execute that is running.
+    for (let i = 0; i < 600 && !existsSync(started); i++) await sleep(100);
+    expect(existsSync(started)).toBe(true);
+    const cancelled = await call(server, 2, 'tasks/cancel', { taskId: created.result.taskId, _meta: envelope(tasksExtension) });
+    expect(cancelled.result?.resultType).toBe('complete');
+
+    // The sleep ends 3 s after the code started. Code that was not stopped would have written its trace by now.
+    await sleep(5000);
+    expect(existsSync(finished)).toBe(false);
   }, 150_000);
 });

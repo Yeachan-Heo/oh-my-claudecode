@@ -52,10 +52,12 @@ describe('python_repl calls cancelled through their signal', () => {
   itUnixSocket('a cancelled call that waits for the lock runs no code and leaves the running execute alone', async () => {
     const sessionId = 'cancel-queued';
     sessions.push(sessionId);
+    // Longer than the 5 s an interrupt waits before it escalates to signals. An interrupt sent for the queued call
+    // would then stop this execute, and the asserts on "first done" and "first 1" would fail.
     const running = pythonReplHandler({
       action: 'execute',
       researchSessionID: sessionId,
-      code: 'import time\ntime.sleep(2)\nfirst = 1\nprint("first done")',
+      code: 'import time\ntime.sleep(8)\nfirst = 1\nprint("first done")',
     });
     await waitForBridge(sessionId);
 
