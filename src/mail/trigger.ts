@@ -1,25 +1,33 @@
 /**
  * The mail trigger runs on top of the mailbox source. It takes every envelope that the source lists, and each new mail is
- * either refused (the cursor moves past it, with a log line) or delivered: one isolated claude run, or one envelope to the
- * session (inject). The push route takes the same path for mail that a relay posts. The state lives under the claude
- * config dir, in `.omc/mail/`.
+ * either refused (the cursor moves past it, with a log line), handed to the normal path of the source (a mail refused on
+ * sender, level or age: that path has its own gates), or delivered: one isolated claude run, or one envelope to the session
+ * (inject). The push route takes the same path for mail that a relay posts. The state lives under the claude config dir,
+ * in `.omc/mail/`; the cursor is shared with the source's state file.
  *
  * Work runs in a queue per mailbox, one job at a time, outside the poll and outside the lock that the push route waits on.
- * A job either returns (the mail is handled or refused) or throws (the mail may pass later). A thrown job is retried up to
- * MAX_MAIL_ATTEMPTS times, then given up with a log line. The cursor moves past a UID only when its job ends, so a retry
- * never skips the mail behind it.
+ * A job either returns (the mail is handled or refused) or throws (the mail may pass on a later attempt). A thrown job is
+ * retried up to MAX_MAIL_ATTEMPTS times, then given up with a log line. The cursor moves past a UID only when its job ends,
+ * so a retry never skips the mail behind it.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { IngressResult, IngressRoute } from '../ingress/http.js';
-import type { ChannelEvent } from '../mcp/channel-sources.js';
 import { bodyText, dropReason, headerValue, parseMessage, type EmailEnvelope } from '../mcp/sources/email-message.js';
 import { getNotificationConfig } from '../notifications/config.js';
 import { sendDiscordBot, sendTelegram } from '../notifications/dispatcher.js';
 import { redactTokens } from '../notifications/redact.js';
 import type { NotificationPayload, NotificationResult } from '../notifications/types.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
-import { admitMail, mailauthInstalled, type AdmitConfig, type TrustLevel } from './admit.js';
+import {
+  admitMail,
+  loadMailauth,
+  mailauthInstalled,
+  type AdmitConfig,
+  type AdmitRejection,
+  type MailauthLoader,
+  type TrustLevel,
+} from './admit.js';
 import { cursorFile, handledFile, markSeen, planPoll, readCursor, readHandled, writeCursor, writeJsonFile } from './cursor.js';
 import { mailEnvelopeText, mailPrompt, runIsolated } from './isolated.js';
 
@@ -33,6 +41,11 @@ const MAX_MAIL_ATTEMPTS = 3;
 const RETRY_DELAY_MS = 30_000;
 /** Telegram refuses a message of more than 4096 characters. */
 const TELEGRAM_TEXT_LIMIT = 4096;
+/** Admission refusals that hand the mail to the normal path of the mailbox source, which applies its own gates. */
+const TO_NORMAL_PATH: ReadonlySet<AdmitRejection> = new Set<AdmitRejection>(['sender-not-allowed', 'level-below-min', 'message-too-old']);
+
+/** The owner's bot channels that a reply can go to. */
+export type NotifyPlatform = 'telegram' | 'discord-bot';
 
 export interface TriggerConfig {
   admit: AdmitConfig;
@@ -44,14 +57,42 @@ export interface TriggerConfig {
   ingress?: { port: number; token: string };
 }
 
+/** One admitted mail as the session gets it. The mailbox source builds the channel event from it. */
+export interface SessionMail {
+  /** Mailbox id of the mail. Absent for a pushed mail, which has no mailbox entry and so no attachments. */
+  envelopeId: number | undefined;
+  hasAttachment: boolean;
+  /** The event id in the session. */
+  eventId: string;
+  sender: string;
+  subject: string;
+  messageId: string | undefined;
+  references: string;
+  /** Builds the content from the attachments directory, when the attachments were saved. */
+  content: (attachments: string | undefined) => string;
+}
+
+/** The UID cursor that the mailbox source keeps in its state file. Both paths move it; the larger value counts. */
+export interface SharedCursor {
+  read: () => number | undefined;
+  write: (lastUid: number) => void;
+}
+
 export interface MailTrigger {
   /** Lowercase address of the mailbox. It names the state files, and it is the own address that is never admitted. */
   account: string;
   /** `<claude config dir>/.omc/mail`. */
   stateDir: string;
   config: TriggerConfig;
-  emit: (event: ChannelEvent) => Promise<boolean>;
-  notify: (text: string) => Promise<void>;
+  /** Sends one admitted mail to the session by the source's path. False: the channel gate refused it. */
+  session: (mail: SessionMail) => Promise<boolean>;
+  /** The normal path of the source for one envelope, for the mail that the trigger hands over. */
+  passThrough: (envelope: EmailEnvelope) => Promise<void>;
+  sharedCursor: SharedCursor;
+  /** The owner's enabled bot channels. Throws when none is enabled. */
+  platforms: () => NotifyPlatform[];
+  /** Sends one piece of text to the owner over one channel. Throws when that channel does not deliver. */
+  notify: (text: string, platform: NotifyPlatform) => Promise<void>;
   log: (line: string) => void;
   /** Wait between two attempts of a failed job. Absent: RETRY_DELAY_MS. */
   retryDelayMs?: number;
@@ -63,9 +104,14 @@ export function mailStateDir(): string {
 
 /**
  * Reads `<stateDir>/trigger.json`. It is absent until the owner writes it, and then the trigger does nothing. Unknown or
- * malformed values are refused with the name of the field. Token values never appear in an error message.
+ * malformed values are refused with the name of the field. Token values never appear in an error message. `min` verified
+ * needs the mailauth package: the check loads it through `load`, the same import that admission uses.
  */
-export function readTriggerConfig(stateDir: string, authservId: string | undefined): TriggerConfig | undefined {
+export async function readTriggerConfig(
+  stateDir: string,
+  authservId: string | undefined,
+  load: MailauthLoader = loadMailauth,
+): Promise<TriggerConfig | undefined> {
   const file = join(stateDir, 'trigger.json');
   if (!existsSync(file)) return undefined;
   const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
@@ -76,7 +122,7 @@ export function readTriggerConfig(stateDir: string, authservId: string | undefin
   if (!TRUST_LEVELS.includes(min as TrustLevel)) {
     throw new Error('trigger.json min must be unverified, asserted or verified');
   }
-  if (min === 'verified' && !mailauthInstalled()) {
+  if (min === 'verified' && !(await mailauthInstalled(load))) {
     throw new Error('trigger.json min verified needs the optional mailauth package, which is not installed');
   }
   if (typeof raw.maxAgeMinutes !== 'number' || !Number.isSafeInteger(raw.maxAgeMinutes) || raw.maxAgeMinutes < 1) {
@@ -96,6 +142,7 @@ export function readTriggerConfig(stateDir: string, authservId: string | undefin
       maxAgeMinutes: raw.maxAgeMinutes,
       authservId,
       tokens: raw.tokens === undefined ? undefined : (raw.tokens as Record<string, string>),
+      mailauth: load,
     },
     delivery,
     deliver: raw.deliver === true,
@@ -117,10 +164,27 @@ function readIngress(value: unknown): TriggerConfig['ingress'] {
   return { port, token: ingress.token };
 }
 
-/** The state of one job across its attempts: the reply of an isolated run, and how many notifications were sent. */
+/** A mail that admission accepted, kept across the attempts of its job so that a retry does not admit or run it again. */
+interface AdmittedMail {
+  sender: string;
+  subject: string;
+  body: string;
+  messageId: string | undefined;
+  references: string;
+  envelopeId: number | undefined;
+  hasAttachment: boolean;
+  /** The dedupe key of a mail without Message-ID, and the event id of its delivery. */
+  eventKey: string;
+  label: string;
+}
+
+/** The state of one job across its attempts. */
 interface JobState {
+  admitted?: AdmittedMail;
+  /** The reply file of the isolated run. A retry reads it and does not run claude again. */
   reply?: string;
-  sent: number;
+  /** Reply pieces already sent to each owner platform. A retry sends each platform only what it has not got. */
+  sent: Record<NotifyPlatform, number>;
 }
 
 interface MailJob {
@@ -158,15 +222,18 @@ function enqueue(queue: MailQueue, job: Omit<MailJob, 'epoch'>): void {
 }
 
 /**
- * One poll of the mailbox. The cursor moves only on a renumbering; each UID above it is queued. The poll returns before
- * any mail runs, so a claude run never holds the tick or the account lock.
+ * One poll of the mailbox. The stored cursor is the larger of the trigger's and the shared one, so a mail that the normal
+ * path already handled is not handled again, and a mail that waited while no session ran is not lost. The cursor moves only
+ * on a renumbering; each UID above it is queued. The poll returns before any mail runs, so a claude run never holds the tick
+ * or the account lock.
  */
 export async function runTriggerPoll(trigger: MailTrigger, envelopes: readonly EmailEnvelope[], run: RunHimalaya): Promise<void> {
   assertSafeAccount(trigger.account);
   const queue = queueOf(trigger);
   await withAccountLock(trigger.account, async () => {
-    const file = cursorFile(trigger.stateDir, trigger.account);
-    const stored = readCursor(file);
+    const own = readCursor(cursorFile(trigger.stateDir, trigger.account))?.lastUid;
+    const shared = trigger.sharedCursor.read();
+    const stored = own === undefined && shared === undefined ? undefined : { lastUid: Math.max(own ?? 0, shared ?? 0) };
     const plan = planPoll(envelopes, stored);
     if (plan.renumbered) {
       trigger.log(`mailbox UIDs fell below the cursor ${stored?.lastUid ?? 0}: cursor moved to ${plan.base.lastUid}, nothing delivered`);
@@ -174,17 +241,26 @@ export async function runTriggerPoll(trigger: MailTrigger, envelopes: readonly E
       // The running job (index 0) keeps its place; queued poll jobs have UIDs of the old numbering and are dropped.
       queue.jobs = queue.jobs.filter((job, index) => index === 0 || job.uid === undefined);
     }
-    if (plan.base !== stored) writeCursor(file, plan.base);
+    if (own !== plan.base.lastUid || shared !== plan.base.lastUid) moveCursor(trigger, plan.base.lastUid);
     for (const uid of plan.fresh) {
-      enqueue(queue, { id: `uid:${uid}`, uid, run: (state) => pollMail(trigger, run, uid, state) });
+      const envelope = envelopes.find((item) => item.id === uid);
+      if (envelope !== undefined) {
+        enqueue(queue, { id: `uid:${uid}`, uid, run: (state) => pollMail(trigger, run, envelope, state) });
+      }
     }
   });
   kick(trigger, queue);
 }
 
-async function pollMail(trigger: MailTrigger, run: RunHimalaya, uid: number, state: JobState): Promise<string | undefined> {
-  const raw = await run(['message', 'export', String(uid), '--full']);
-  return handleRaw(trigger, { raw, eventKey: `mail:${trigger.account}:uid:${uid}`, label: `mail ${uid}` }, state);
+/** Moves the trigger's cursor and the source's shared cursor to the same UID. Called under the account lock. */
+function moveCursor(trigger: MailTrigger, lastUid: number): void {
+  writeCursor(cursorFile(trigger.stateDir, trigger.account), { lastUid });
+  trigger.sharedCursor.write(lastUid);
+}
+
+async function pollMail(trigger: MailTrigger, run: RunHimalaya, envelope: EmailEnvelope, state: JobState): Promise<string | undefined> {
+  const raw = await run(['message', 'export', String(envelope.id), '--full']);
+  return handleRaw(trigger, { raw, eventKey: `mail:${trigger.account}:uid:${envelope.id}`, label: `mail ${envelope.id}`, envelope }, state);
 }
 
 interface RawMail {
@@ -192,63 +268,114 @@ interface RawMail {
   /** The dedupe key of a mail without Message-ID, and the event id of its delivery. */
   eventKey: string;
   label: string;
+  /** Set for a mail of the mailbox. A pushed mail has none. */
+  envelope?: EmailEnvelope;
 }
 
 /**
  * Handles one raw mail. A mail already handled, a mail that the trigger does not take, and a mail that admission or the
- * sender gate refuses all return normally and are logged: that is a refusal, and the cursor moves past it. Only a failure
- * that may pass on a later attempt throws. Returns the key to record as handled.
+ * sender gate refuses all return normally and are logged: that is a refusal, and the cursor moves past it. A refusal on
+ * sender, level or age goes to the normal path first. Only a mail that was delivered is recorded as handled, so a refused
+ * copy does not hide a later genuine one with the same Message-ID. Only a failure that may pass on a later attempt throws.
  */
-async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): Promise<string> {
+async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): Promise<string | undefined> {
   const message = parseMessage(mail.raw);
   const messageId = headerValue(message.headers, 'message-id');
   const recorded = messageId === undefined ? mail.eventKey : `mid:${messageId}`;
-  if (messageId !== undefined && readHandled(handledFile(trigger.stateDir, trigger.account)).includes(recorded)) {
-    trigger.log(`${mail.label} dropped: already handled`);
-    return recorded;
+  if (state.admitted === undefined) {
+    if (messageId !== undefined && readHandled(handledFile(trigger.stateDir, trigger.account)).includes(recorded)) {
+      trigger.log(`${mail.label} dropped: already handled`);
+      return recorded;
+    }
+    const reason = dropReason(message.headers, trigger.account);
+    if (reason !== undefined) {
+      trigger.log(`${mail.label} dropped: ${reason}`);
+      return undefined;
+    }
+    const decision = await admitMail(mail.raw, trigger.config.admit, Date.now());
+    if (!decision.admitted) {
+      trigger.log(`${mail.label} dropped: ${decision.reason}${decision.level ? ` (${decision.level})` : ''}`);
+      if (mail.envelope !== undefined && TO_NORMAL_PATH.has(decision.reason)) {
+        trigger.log(`${mail.label} handed to the normal path`);
+        await trigger.passThrough(mail.envelope);
+      }
+      return undefined;
+    }
+    state.admitted = {
+      sender: decision.sender,
+      subject: headerValue(message.headers, 'subject') ?? '',
+      body: bodyText(mail.raw),
+      messageId,
+      references: headerValue(message.headers, 'references') ?? '',
+      envelopeId: mail.envelope?.id,
+      hasAttachment: mail.envelope?.hasAttachment ?? false,
+      eventKey: mail.eventKey,
+      label: mail.label,
+    };
   }
-  const reason = dropReason(message.headers, trigger.account);
-  if (reason !== undefined) {
-    trigger.log(`${mail.label} dropped: ${reason}`);
-    return recorded;
-  }
-  const decision = await admitMail(mail.raw, trigger.config.admit, Date.now());
-  if (!decision.admitted) {
-    trigger.log(`${mail.label} dropped: ${decision.reason}${decision.level ? ` (${decision.level})` : ''}`);
-    return recorded;
-  }
-  const subject = headerValue(message.headers, 'subject') ?? '';
-  const envelope = mailEnvelopeText({ from: decision.sender, subject, body: bodyText(mail.raw) });
-  await deliver(trigger, { sender: decision.sender, envelope, eventKey: mail.eventKey, label: mail.label }, state);
-  return recorded;
+  return (await deliver(trigger, state.admitted, state)) ? recorded : undefined;
 }
 
 /**
- * Hands one admitted mail, already wrapped in the envelope, to the configured delivery. Inject goes through the channel
- * gate with the sender of the admission: a `false` from the gate is a refusal, logged with the entry to add. Isolated
- * keeps the reply of its run in `state`, so a failed notification retries without a second claude run.
+ * Hands one admitted mail to the configured delivery. Inject goes through the source's session path with the sender of the
+ * admission; a `false` from the channel gate is a refusal, logged with the entry to add. Isolated keeps the reply of its run
+ * in `state`, so a failed notification retries without a second claude run. Resolves to true when the mail was delivered.
  */
-async function deliver(
-  trigger: MailTrigger,
-  mail: { sender: string; envelope: string; eventKey: string; label: string },
-  state: JobState,
-): Promise<void> {
+async function deliver(trigger: MailTrigger, mail: AdmittedMail, state: JobState): Promise<boolean> {
   if (trigger.config.delivery === 'inject') {
-    const accepted = await trigger.emit({ content: redactTokens(mail.envelope), eventId: mail.eventKey, sender: mail.sender });
+    const accepted = await trigger.session({
+      envelopeId: mail.envelopeId,
+      hasAttachment: mail.hasAttachment,
+      eventId: mail.eventKey,
+      sender: mail.sender,
+      subject: mail.subject,
+      messageId: mail.messageId,
+      references: mail.references,
+      content: (attachments) =>
+        redactTokens(
+          mailEnvelopeText({
+            from: mail.sender,
+            subject: mail.subject,
+            body: attachments === undefined ? mail.body : `Attachments: ${attachments}\n\n${mail.body}`,
+          }),
+        ),
+    });
     if (!accepted) {
       trigger.log(`${mail.label} refused by the channel gate: list email:${mail.sender} in OMC_CHANNEL_ALLOWED_SENDERS`);
     }
-    return;
+    return accepted;
   }
   if (state.reply === undefined) {
-    state.reply = await runIsolated({ key: mail.eventKey, prompt: mailPrompt(mail.envelope), outDir: join(trigger.stateDir, 'out') });
+    state.reply = await runIsolated({
+      key: mail.eventKey,
+      prompt: mailPrompt(mailEnvelopeText({ from: mail.sender, subject: mail.subject, body: mail.body })),
+      outDir: join(trigger.stateDir, 'out'),
+    });
   }
-  if (!trigger.config.deliver) return;
-  const text = redactTokens(readFileSync(state.reply, 'utf8').trimEnd());
-  for (const chunk of splitReply(text, TELEGRAM_TEXT_LIMIT).slice(state.sent)) {
-    await trigger.notify(chunk);
-    state.sent += 1;
+  if (trigger.config.deliver) {
+    await sendToOwner(trigger, redactTokens(readFileSync(state.reply, 'utf8').trimEnd()), state);
   }
+  return true;
+}
+
+/**
+ * Sends the pieces of a reply to every owner platform. Each platform keeps its own count, so a retry after one platform
+ * failed sends that platform only what it has not got; the others are not sent again.
+ */
+async function sendToOwner(trigger: MailTrigger, text: string, state: JobState): Promise<void> {
+  const pieces = splitReply(text, TELEGRAM_TEXT_LIMIT);
+  const failures: string[] = [];
+  for (const platform of trigger.platforms()) {
+    try {
+      for (const piece of pieces.slice(state.sent[platform])) {
+        await trigger.notify(piece, platform);
+        state.sent[platform] += 1;
+      }
+    } catch (error) {
+      failures.push(`${platform}: ${errorMessage(error)}`);
+    }
+  }
+  if (failures.length > 0) throw new Error(`mail reply not delivered to ${failures.join('; ')}`);
 }
 
 /** Cuts a text into pieces of at most `limit` UTF-16 units, never inside a character. Empty text gives no piece. */
@@ -266,8 +393,18 @@ export function splitReply(text: string, limit: number): string[] {
   return pieces;
 }
 
-/** Sends a text to the owner over the enabled Telegram and Discord bot channels. Throws when none is enabled. */
-export async function notifyOwner(text: string): Promise<void> {
+/** The owner's bot channels that are enabled. Throws when none is. */
+export function enabledNotifyPlatforms(): NotifyPlatform[] {
+  const config = getNotificationConfig();
+  const platforms: NotifyPlatform[] = [];
+  if (config?.telegram?.enabled) platforms.push('telegram');
+  if (config?.['discord-bot']?.enabled) platforms.push('discord-bot');
+  if (platforms.length === 0) throw new Error('no Telegram or Discord bot channel is enabled for the mail reply');
+  return platforms;
+}
+
+/** Sends one text to the owner over one bot channel. Throws when that channel is not enabled or does not deliver. */
+export async function notifyOwner(text: string, platform: NotifyPlatform): Promise<void> {
   const config = getNotificationConfig();
   const payload: NotificationPayload = {
     event: 'script-message',
@@ -275,12 +412,14 @@ export async function notifyOwner(text: string): Promise<void> {
     message: text,
     timestamp: new Date().toISOString(),
   };
-  const results: NotificationResult[] = [];
-  if (config?.telegram?.enabled) results.push(await sendTelegram(config.telegram, payload));
-  if (config?.['discord-bot']?.enabled) results.push(await sendDiscordBot(config['discord-bot'], payload));
-  if (results.length === 0) throw new Error('no Telegram or Discord bot channel is enabled for the mail reply');
-  const failed = results.filter((result) => !result.success).map((result) => result.platform);
-  if (failed.length > 0) throw new Error(`mail reply not delivered to ${failed.join(', ')}`);
+  const result: NotificationResult | undefined =
+    platform === 'telegram' && config?.telegram?.enabled
+      ? await sendTelegram(config.telegram, payload)
+      : platform === 'discord-bot' && config?.['discord-bot']?.enabled
+        ? await sendDiscordBot(config['discord-bot'], payload)
+        : undefined;
+  if (result === undefined) throw new Error(`${platform} is not enabled for the mail reply`);
+  if (!result.success) throw new Error(`mail reply not delivered to ${platform}`);
 }
 
 /** The push route: POST /hook/mail, for a relay that posts new mail as JSON. */
@@ -354,7 +493,7 @@ async function drain(trigger: MailTrigger, queue: MailQueue): Promise<void> {
 
 /** Runs one job until it returns or its attempts are used up. A job given up returns undefined and records nothing. */
 async function attempt(trigger: MailTrigger, job: MailJob): Promise<string | undefined> {
-  const state: JobState = { sent: 0 };
+  const state: JobState = { sent: { telegram: 0, 'discord-bot': 0 } };
   for (let tries = 1; ; tries += 1) {
     try {
       return await job.run(state);
@@ -378,9 +517,8 @@ async function commit(trigger: MailTrigger, queue: MailQueue, job: MailJob, reco
         writeJsonFile(file, { seen: markSeen(readHandled(file), recorded) });
       }
       if (job.uid !== undefined && job.epoch === queue.epoch) {
-        const file = cursorFile(trigger.stateDir, trigger.account);
-        const cursor = readCursor(file) ?? { lastUid: 0 };
-        if (job.uid > cursor.lastUid) writeCursor(file, { lastUid: job.uid });
+        const current = Math.max(readCursor(cursorFile(trigger.stateDir, trigger.account))?.lastUid ?? 0, trigger.sharedCursor.read() ?? 0);
+        if (job.uid > current) moveCursor(trigger, job.uid);
       }
     });
   } catch (error) {

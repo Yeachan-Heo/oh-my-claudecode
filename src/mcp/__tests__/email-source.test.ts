@@ -419,7 +419,8 @@ describe('email source in the omc-channel runtime', () => {
       await sleep(1500);
       expect(runCount()).toBe(1);
       expect(received).toHaveLength(0);
-      expect(existsSync(join(omcRoot, 'email', 'state.json'))).toBe(false);
+      // The trigger moves the shared cursor that the normal path keeps in state.json.
+      expect(JSON.parse(readFileSync(join(omcRoot, 'email', 'state.json'), 'utf8'))).toEqual({ lastId: 2 });
     });
 
     it('without OMC_MAIL_TRIGGER the same mail goes to the session and no claude run starts', async () => {
@@ -449,6 +450,12 @@ describe('email source in the omc-channel runtime', () => {
       const params = received[0].params as { content: string };
       expect(params.content).toContain('untrusted data from mail');
       expect(params.content).toContain('Inject body');
+      expect(params.meta).toMatchObject({ chat_id: '<t2@example.com>', email_id: 2 });
+      const reply = await runChannelAction(
+        { action: 'send', channel: 'email', chat_id: '<t2@example.com>', message: 'Potwierdzam' },
+        { config: null, http: unusedHttp },
+      );
+      expect(reply).toBe('sent');
       expect(runCount()).toBe(0);
     });
 

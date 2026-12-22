@@ -7,16 +7,11 @@ import { startIngress, type IngressServer } from '../../ingress/http.js';
 import { runHimalaya } from '../../mcp/sources/email.js';
 import { parseEnvelopeList } from '../../mcp/sources/email-message.js';
 import { acceptPush, mailStateDir, mailWebhookRoute, readTriggerConfig, runTriggerPoll, splitReply, type MailTrigger } from '../trigger.js';
-import { cursorFile, readCursor } from '../cursor.js';
+import { cursorFile, handledFile, readCursor, readHandled } from '../cursor.js';
 
 vi.mock('mailauth', () => ({ authenticate: vi.fn() }));
 
-// Only the presence check of the optional package is replaced; the admission itself runs for real.
-const admitState = vi.hoisted(() => ({ mailauthInstalled: true }));
-vi.mock('../admit.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../admit.js')>()),
-  mailauthInstalled: () => admitState.mailauthInstalled,
-}));
+// The admission runs for real; only the optional mailauth package is the mocked module above.
 
 const ACCOUNT = 'agent@example.com';
 const TOKEN = 'ingress-token-0123456789';
@@ -97,6 +92,8 @@ describe('mail trigger', () => {
   let emitted: Array<{ content: string; eventId?: string; sender?: string }>;
   let emitAccepts: boolean;
   let logged: string[];
+  let passed: number[];
+  let shared: { value: number | undefined };
 
   const writeMessage = (id: number, headers: string[], body: string) =>
     writeFileSync(join(root, `message-${id}.eml`), mail(headers, body));
@@ -124,6 +121,8 @@ describe('mail trigger', () => {
     emitted = [];
     emitAccepts = true;
     logged = [];
+    passed = [];
+    shared = { value: undefined };
     trigger = {
       account: ACCOUNT,
       stateDir: mailStateDir(),
@@ -132,10 +131,20 @@ describe('mail trigger', () => {
         delivery: 'isolated',
         deliver: false,
       },
-      emit: async (event) => {
-        emitted.push({ content: event.content, eventId: event.eventId, sender: event.sender });
+      session: async (mail) => {
+        emitted.push({ content: mail.content(undefined), eventId: mail.eventId, sender: mail.sender });
         return emitAccepts;
       },
+      passThrough: async (envelope) => {
+        passed.push(envelope.id);
+      },
+      sharedCursor: {
+        read: () => shared.value,
+        write: (lastUid) => {
+          shared.value = lastUid;
+        },
+      },
+      platforms: () => ['telegram'],
       notify: async (text) => {
         notified.push(text);
       },
@@ -294,32 +303,30 @@ describe('mail trigger', () => {
     expect(runsOf(root)).toHaveLength(1);
   });
 
-  it('reads the trigger config file and refuses an unknown trust level', () => {
-    expect(readTriggerConfig(trigger.stateDir, undefined)).toBeUndefined();
+  it('reads the trigger config file and refuses an unknown trust level', async () => {
+    await expect(readTriggerConfig(trigger.stateDir, undefined)).resolves.toBeUndefined();
     mkdirSync(trigger.stateDir, { recursive: true });
     writeFileSync(
       join(trigger.stateDir, 'trigger.json'),
       JSON.stringify({ allowedSenders: ['szef@firma.pl'], min: 'verified', maxAgeMinutes: 60, delivery: 'isolated' }),
     );
-    expect(readTriggerConfig(trigger.stateDir, 'mx.example')).toMatchObject({
+    await expect(readTriggerConfig(trigger.stateDir, 'mx.example')).resolves.toMatchObject({
       admit: { allowedSenders: ['szef@firma.pl'], min: 'verified', maxAgeMinutes: 60, authservId: 'mx.example' },
       delivery: 'isolated',
       deliver: false,
     });
     writeFileSync(join(trigger.stateDir, 'trigger.json'), JSON.stringify({ allowedSenders: [], min: 'trusted', maxAgeMinutes: 60 }));
-    expect(() => readTriggerConfig(trigger.stateDir, undefined)).toThrow(/min/);
+    await expect(readTriggerConfig(trigger.stateDir, undefined)).rejects.toThrow(/min/);
   });
 
-  it('refuses min verified while mailauth is not installed, so the trigger stays off', () => {
+  it('refuses min verified while mailauth is not installed, so the trigger stays off', async () => {
     mkdirSync(trigger.stateDir, { recursive: true });
     writeFileSync(join(trigger.stateDir, 'trigger.json'), JSON.stringify({ allowedSenders: ['szef@firma.pl'], maxAgeMinutes: 60 }));
-    admitState.mailauthInstalled = false;
-    try {
-      expect(() => readTriggerConfig(trigger.stateDir, undefined)).toThrow(/optional mailauth package/);
-    } finally {
-      admitState.mailauthInstalled = true;
-    }
-    expect(readTriggerConfig(trigger.stateDir, undefined)).toMatchObject({ admit: { min: 'verified' } });
+    const missing = async () => {
+      throw Object.assign(new Error("Cannot find package 'mailauth'"), { code: 'ERR_MODULE_NOT_FOUND' });
+    };
+    await expect(readTriggerConfig(trigger.stateDir, undefined, missing)).rejects.toThrow(/optional mailauth package/);
+    await expect(readTriggerConfig(trigger.stateDir, undefined)).resolves.toMatchObject({ admit: { min: 'verified' } });
   });
 
   it('a slow run holds neither the poll nor the push route', async () => {
@@ -344,6 +351,82 @@ describe('mail trigger', () => {
     expect(splitReply('', 4)).toEqual([]);
     expect(splitReply('abcdef', 4)).toEqual(['abcd', 'ef']);
     expect(splitReply('😀😀😀', 4)).toEqual(['😀😀', '😀']);
+  });
+
+  it('takes over the cursor the normal path left: a first poll after the switch starts after the shared UID', async () => {
+    shared.value = 1;
+    verified();
+    writeMessage(2, ['From: szef@firma.pl', fresh()], 'Po przełączeniu.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+    await waitFor(() => runsOf(root).length === 1);
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 2 });
+    expect(shared.value).toBe(2);
+  });
+
+  it('after the trigger is switched off and on again, a mail the normal path handled is not run twice', async () => {
+    verified();
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    writeMessage(2, ['From: szef@firma.pl', fresh()], 'Raz.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+    await waitFor(() => runsOf(root).length === 1 && readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 2);
+    // Switched off: the normal path takes mails 3 and 4 and moves the shared cursor past them.
+    shared.value = 4;
+    writeMessage(4, ['From: szef@firma.pl', fresh()], 'Czwarty.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(runsOf(root)).toHaveLength(1);
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 4 });
+  });
+
+  it.each<[string, string, string, boolean]>([
+    ['sender-not-allowed', 'From: obcy@x.pl', fresh(), true],
+    ['level-below-min', 'From: szef@firma.pl', fresh(), false],
+    ['message-too-old', 'From: szef@firma.pl', fresh(2 * 24 * 60), true],
+  ])('hands a mail refused on %s to the normal path and starts no claude run for it', async (reason, from, date, dmarcPasses) => {
+    if (dmarcPasses) verified();
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    writeMessage(2, [from, date], 'Oddane.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+    await waitFor(() => passed.length === 1);
+    expect(passed).toEqual([2]);
+    expect(logged.some((line) => line.includes(`dropped: ${reason}`))).toBe(true);
+    expect(runsOf(root)).toHaveLength(0);
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 2 });
+  });
+
+  it('does not record a refused copy as handled, so a genuine copy with the same Message-ID still runs', async () => {
+    verified();
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    writeMessage(2, ['From: obcy@x.pl', 'Message-ID: <dup@firma.pl>', fresh()], 'Podrobiona.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+    await waitFor(() => passed.length === 1);
+    writeMessage(3, ['From: szef@firma.pl', 'Message-ID: <dup@firma.pl>', fresh()], 'Prawdziwa.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    await waitFor(() => runsOf(root).length === 1);
+    expect(readHandled(handledFile(trigger.stateDir, ACCOUNT))).toEqual(['mid:<dup@firma.pl>']);
+  });
+
+  it('retries only the owner platform that failed, and sends the other one its reply once', async () => {
+    verified();
+    trigger.config = { ...trigger.config, deliver: true };
+    trigger.platforms = () => ['telegram', 'discord-bot'];
+    const attempts: string[] = [];
+    let discordFailures = 1;
+    trigger.notify = async (text, platform) => {
+      attempts.push(platform);
+      if (platform === 'discord-bot' && discordFailures > 0) {
+        discordFailures -= 1;
+        throw new Error('discord down');
+      }
+      notified.push(`${platform}:${text}`);
+    };
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    writeMessage(2, ['From: szef@firma.pl', fresh()], 'Jedna odpowiedź.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+    await waitFor(() => notified.length === 2);
+    expect(attempts).toEqual(['telegram', 'discord-bot', 'discord-bot']);
+    expect(notified).toEqual(['telegram:reply from the stub', 'discord-bot:reply from the stub']);
+    expect(runsOf(root)).toHaveLength(1);
   });
 
   describe('webhook route', () => {

@@ -11,7 +11,17 @@ import { dirname, join } from 'node:path';
 import { startIngress } from '../../ingress/http.js';
 import { redactTokens } from '../../notifications/redact.js';
 import { registerSourceReply } from '../../notifications/channel-actions.js';
-import { mailStateDir, mailWebhookRoute, notifyOwner, readTriggerConfig, runTriggerPoll, type MailTrigger } from '../../mail/trigger.js';
+import {
+  enabledNotifyPlatforms,
+  mailStateDir,
+  mailWebhookRoute,
+  notifyOwner,
+  readTriggerConfig,
+  runTriggerPoll,
+  type MailTrigger,
+  type SessionMail,
+  type TriggerConfig,
+} from '../../mail/trigger.js';
 import { type ChannelEvent, type ChannelSourceContext, registerChannelSource } from '../channel-sources.js';
 import {
   authenticationResult,
@@ -198,27 +208,60 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
       return;
     }
   }
+  const subject = headerValue(message.headers, 'subject') ?? '';
+  await sendToSession(sessionDeps(poll), {
+    envelopeId: envelope.id,
+    hasAttachment: envelope.hasAttachment,
+    eventId: `email-${envelope.id}`,
+    sender,
+    subject,
+    messageId: headerValue(message.headers, 'message-id'),
+    references: headerValue(message.headers, 'references') ?? '',
+    content: (attachments) => {
+      const lines = [`From: ${sender}`, `Subject: ${subject}`];
+      if (attachments !== undefined) lines.push(`Attachments: ${attachments}`);
+      return `${lines.join('\n')}\n\n${bodyText(raw)}`;
+    },
+  });
+}
+
+/** What the session path needs from the source: the state directory, the himalaya runner, the channel emit and the switch. */
+interface SessionDeps {
+  omcRoot: string;
+  run: HimalayaRunner;
+  emit: ChannelSourceContext['emit'];
+  log: (line: string) => void;
+  skipAttachments: boolean;
+}
+
+function sessionDeps(poll: MailboxPoll): SessionDeps {
+  return { omcRoot: poll.omcRoot, run: poll.run, emit: poll.emit, log: poll.log, skipAttachments: poll.config.skipAttachments };
+}
+
+/**
+ * The one path by which an admitted mail reaches the session: its attachments, the thread for a reply, and the channel
+ * event. The mailbox source and the mail trigger's inject both use it. Resolves to false when the channel gate refuses.
+ */
+async function sendToSession(deps: SessionDeps, mail: SessionMail): Promise<boolean> {
   let attachments: string | undefined;
-  if (envelope.hasAttachment && !config.skipAttachments) {
+  if (mail.envelopeId !== undefined && mail.hasAttachment && !deps.skipAttachments) {
     try {
-      attachments = await saveAttachments(envelope, poll);
+      attachments = await saveAttachments(deps, mail.envelopeId);
     } catch (error) {
-      log(`email ${envelope.id} attachments not saved: ${errorMessage(error)}`);
+      deps.log(`email ${mail.envelopeId} attachments not saved: ${errorMessage(error)}`);
     }
   }
-  const subject = headerValue(message.headers, 'subject') ?? '';
-  const messageId = headerValue(message.headers, 'message-id');
-  const chatId = messageId ?? `email-${envelope.id}`;
-  const lines = [`From: ${sender}`, `Subject: ${subject}`];
-  if (attachments !== undefined) lines.push(`Attachments: ${attachments}`);
+  const chatId = mail.messageId ?? mail.eventId;
   const event: ChannelEvent = {
-    content: `${lines.join('\n')}\n\n${bodyText(raw)}`,
-    sender,
-    eventId: `email-${envelope.id}`,
-    meta: { chat_id: chatId, email_id: envelope.id },
+    content: mail.content(attachments),
+    sender: mail.sender,
+    eventId: mail.eventId,
+    meta: mail.envelopeId === undefined ? { chat_id: chatId } : { chat_id: chatId, email_id: mail.envelopeId },
   };
-  threads.set(chatId, { to: sender, subject, messageId, references: headerValue(message.headers, 'references') ?? '' });
-  if (!(await poll.emit(event))) threads.delete(chatId);
+  threads.set(chatId, { to: mail.sender, subject: mail.subject, messageId: mail.messageId, references: mail.references });
+  const accepted = await deps.emit(event);
+  if (!accepted) threads.delete(chatId);
+  return accepted;
 }
 
 async function readMessage(poll: MailboxPoll, id: number): Promise<string> {
@@ -251,18 +294,33 @@ async function replyToEmail(chatId: string, text: string): Promise<string> {
 }
 
 /** Saves the attachments of one message under the state directory and returns that directory. */
-async function saveAttachments(envelope: EmailEnvelope, poll: MailboxPoll): Promise<string> {
-  const dir = join(poll.omcRoot, 'email', String(envelope.id));
+async function saveAttachments(deps: SessionDeps, id: number): Promise<string> {
+  const dir = join(deps.omcRoot, 'email', String(id));
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  await poll.run(['attachment', 'download', String(envelope.id), '--downloads-dir', dir]);
+  await deps.run(['attachment', 'download', String(id), '--downloads-dir', dir]);
   return dir;
 }
 
-/** The source factory: polls at once and then every pollMs until the server stops. */
+/** The source factory: polls at once and then every pollMs until the server stops. With the trigger on, the first poll waits for its start. */
 function emailSource(ctx: ChannelSourceContext): void {
   const config = readEmailConfig(process.env);
   ownAddress = config.address;
-  const trigger = process.env.OMC_MAIL_TRIGGER === '1' ? startMailTrigger(ctx, config) : undefined;
+  if (process.env.OMC_MAIL_TRIGGER !== '1') {
+    startPolling(ctx, config, undefined);
+    return;
+  }
+  // The trigger's start checks mailauth with the same import as admission, so the first poll waits for it.
+  startMailTrigger(ctx, config)
+    .catch((error: unknown) => {
+      console.error(`[omc-channel] mail trigger off: ${errorMessage(error)}`);
+      return undefined;
+    })
+    .then((trigger) => {
+      if (!ctx.signal.aborted) startPolling(ctx, config, trigger);
+    });
+}
+
+function startPolling(ctx: ChannelSourceContext, config: EmailConfig, trigger: MailTrigger | undefined): void {
   let running = false;
   const tick = (): void => {
     if (running) return;
@@ -296,12 +354,12 @@ export function emailSourceEnabled(env: NodeJS.ProcessEnv): boolean {
  * The mail trigger of this session, built from trigger.json in the mail state directory. It is off when that file is absent.
  * Its push receiver starts only when the file names an ingress port. The token is never logged.
  */
-function startMailTrigger(ctx: ChannelSourceContext, config: EmailConfig): MailTrigger | undefined {
+async function startMailTrigger(ctx: ChannelSourceContext, config: EmailConfig): Promise<MailTrigger | undefined> {
   const log = (line: string) => console.error(`[omc-channel] ${line}`);
   const stateDir = mailStateDir();
-  let triggerConfig: ReturnType<typeof readTriggerConfig>;
+  let triggerConfig: TriggerConfig | undefined;
   try {
-    triggerConfig = readTriggerConfig(stateDir, config.authservId);
+    triggerConfig = await readTriggerConfig(stateDir, config.authservId);
   } catch (error) {
     log(`mail trigger off: ${errorMessage(error)}`);
     return undefined;
@@ -310,11 +368,20 @@ function startMailTrigger(ctx: ChannelSourceContext, config: EmailConfig): MailT
     log('OMC_MAIL_TRIGGER=1 but no trigger.json in the mail state directory: the mail trigger stays off');
     return undefined;
   }
+  // The normal path of this source, for the mail the trigger hands over, and the same state file as its shared cursor.
+  const poll: MailboxPoll = { config, omcRoot: ctx.omcRoot, run: runHimalaya, emit: ctx.emit, log };
+  const statePath = join(ctx.omcRoot, 'email', 'state.json');
   const trigger: MailTrigger = {
     account: config.address,
     stateDir,
     config: triggerConfig,
-    emit: ctx.emit,
+    session: (mail) => sendToSession(sessionDeps(poll), mail),
+    passThrough: (envelope) => handleEnvelope(envelope, poll),
+    sharedCursor: {
+      read: () => readState(statePath)?.lastId,
+      write: (lastId) => writeState(statePath, { lastId }),
+    },
+    platforms: enabledNotifyPlatforms,
     notify: notifyOwner,
     log,
   };
