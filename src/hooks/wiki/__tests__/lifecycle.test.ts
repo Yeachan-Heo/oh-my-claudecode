@@ -8,6 +8,9 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { runWikiLifecycle } from '../lifecycle.js';
+import { runClaimWrite } from '../claims.js';
+import { attachEvidence } from '../evidence.js';
+import { searchClaims } from '../claims-query.js';
 import { queryWiki } from '../query.js';
 import { listPages, readIndex, readPage, writePage } from '../storage.js';
 import { readHistoryRows, sha256Hex } from '../history.js';
@@ -161,6 +164,71 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     });
     expect(readPage(tempDir, 'older.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'current.md' });
     expect(readPage(tempDir, 'current.md')?.frontmatter.supersedes).toEqual(['older.md']);
+  });
+
+  it('keeps find-person on a claim about a merged person, and undo gives the claim back its page', () => {
+    const previousClaims = process.env.OMC_WIKI_CLAIMS;
+    process.env.OMC_WIKI_CLAIMS = '1';
+    try {
+      const person = (filename: string) => writePage(tempDir, {
+        filename,
+        frontmatter: {
+          title: filename,
+          tags: ['person'],
+          created: T0,
+          updated: T0,
+          sources: [],
+          links: [],
+          category: 'reference',
+          confidence: 'medium',
+          schemaVersion: WIKI_SCHEMA_VERSION,
+        },
+        content: `\n# ${filename}\n\nbody\n`,
+      });
+      person('alice.md');
+      person('alice-dup.md');
+      fs.mkdirSync(path.join(tempDir, 'docs'));
+      fs.writeFileSync(path.join(tempDir, 'docs', 'a.md'), ['one', 'two', 'three', 'four', 'five'].join('\n') + '\n');
+      const evidence = attachEvidence(tempDir, {
+        kind: 'file',
+        path: 'docs/a.md',
+        lines: { from: 3, to: 5 },
+        quote: 'three',
+        privacyTier: 'internal',
+      }).id;
+      runClaimWrite(tempDir, {
+        action: 'add',
+        requestId: 'req-claim-alice',
+        subject: 'alice-dup.md',
+        text: 'Alice moved to Berlin.',
+        claimKind: 'fact',
+        assertionOrigin: 'source',
+        evidence: [evidence],
+        attribution: 'Alice',
+      });
+      const personSubjects = () => searchClaims(tempDir, 'Alice', 'find-person').claims.map(hit => hit.subject);
+      expect(personSubjects()).toEqual(['alice-dup.md']);
+
+      runWikiLifecycle(tempDir, {
+        action: 'merge',
+        page: 'alice.md',
+        other: 'alice-dup.md',
+        requestId: 'req-merge-person',
+        reason: 'same person',
+      });
+      expect(personSubjects()).toEqual(['alice.md']);
+
+      runWikiLifecycle(tempDir, {
+        action: 'undo',
+        target: 'req-merge-person',
+        requestId: 'req-undo-person',
+        reason: 'merged by mistake',
+      });
+      expect(personSubjects()).toEqual(['alice-dup.md']);
+    } finally {
+      if (previousClaims === undefined) delete process.env.OMC_WIKI_CLAIMS;
+      else process.env.OMC_WIKI_CLAIMS = previousClaims;
+    }
   });
 
   it('merges a duplicate into the surviving page and undo restores both pages byte for byte', () => {
