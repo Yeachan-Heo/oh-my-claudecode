@@ -112,15 +112,31 @@ describe('omc public-check, tracked files (default)', () => {
     expect(run()).toBe(2);
   });
 
-  it('skips a tracked submodule entry and a tracked symlink, which have no content to read', () => {
+  it('skips a tracked submodule entry, which is a directory', () => {
     write('notes.md', 'clean\n');
     git(['add', 'notes.md']);
     git(['commit', '-q', '-m', 'base']);
     const head = git(['rev-parse', 'HEAD']).trim();
     git(['update-index', '--add', '--cacheinfo', `160000,${head},sub`]);
-    symlinkSync('nowhere', join(repo, 'link.md'));
-    git(['add', 'link.md']);
     expect(run()).toBe(0);
+  });
+
+  it('scans the target of a tracked symlink, the text its blob holds', () => {
+    symlinkSync('/home/ala/x', join(repo, 'link.md'));
+    git(['add', 'link.md']);
+    expect(run()).toBe(1);
+    expect(logged).toContain('link.md:1 local_path');
+  });
+
+  it('reads a sparse-checkout entry that is not on disk from its index blob', () => {
+    write('notes.md', 'clean\n');
+    write('sparse.md', 'see /home/ala/x\n');
+    git(['add', 'notes.md', 'sparse.md']);
+    git(['commit', '-q', '-m', 'base']);
+    git(['update-index', '--skip-worktree', 'sparse.md']);
+    rmSync(join(repo, 'sparse.md'));
+    expect(run()).toBe(1);
+    expect(logged).toContain('sparse.md:1 local_path');
   });
 
   it('prints findings as JSON without the matched text', () => {
@@ -159,6 +175,49 @@ describe('omc public-check, staged and ranged content', () => {
     expect(run({ range: 'HEAD~1..HEAD' })).toBe(1);
     expect(logged.join('\n')).toContain('notes.md:2 local_path');
     expect(logged.join('\n')).not.toContain('notes.md:1');
+  });
+
+  it('reads the staged paths and added lines under diff.mnemonicPrefix', () => {
+    write('notes.md', 'clean\n');
+    git(['add', 'notes.md']);
+    git(['commit', '-q', '-m', 'base']);
+    git(['config', 'diff.mnemonicPrefix', 'true']);
+    write('notes.md', 'clean\nsee /home/ala/proj/x\n');
+    git(['add', 'notes.md']);
+    write('.omc/state/a.json', '{"ok":true}\n');
+    git(['add', '.omc/state/a.json']);
+    expect(run({ staged: true })).toBe(1);
+    expect(logged).toContain('notes.md:2 local_path');
+    expect(logged).toContain('.omc/state/a.json:1 tracked_state');
+  });
+
+  it('reports a staged tracked-state file that has no added line (rename, empty, binary)', () => {
+    write('old.json', '{"ok":true}\n');
+    git(['add', 'old.json']);
+    git(['commit', '-q', '-m', 'base']);
+    mkdirSync(join(repo, '.omc', 'state'), { recursive: true });
+    git(['mv', 'old.json', '.omc/state/old.json']);
+    write('.omc/state/empty.json', '');
+    write('.omc/state/blob.bin', Buffer.from([0x00, 0x01, 0x02]));
+    git(['add', '.omc/state/empty.json', '.omc/state/blob.bin']);
+    expect(run({ staged: true })).toBe(1);
+    for (const file of ['.omc/state/old.json', '.omc/state/empty.json', '.omc/state/blob.bin']) {
+      expect(logged).toContain(`${file}:1 tracked_state`);
+    }
+  });
+
+  it('reports a tracked-state file of a revision range that has no added line', () => {
+    write('notes.md', 'clean\n');
+    git(['add', 'notes.md']);
+    git(['commit', '-q', '-m', 'base']);
+    write('.omc/state/empty.json', '');
+    write('.omc/state/blob.bin', Buffer.from([0x00, 0x01, 0x02]));
+    git(['add', '.omc/state/empty.json', '.omc/state/blob.bin']);
+    git(['commit', '-q', '-m', 'change']);
+    expect(run({ range: 'HEAD~1..HEAD' })).toBe(1);
+    for (const file of ['.omc/state/empty.json', '.omc/state/blob.bin']) {
+      expect(logged).toContain(`${file}:1 tracked_state`);
+    }
   });
 
   it('exits 0 for a staged change without private text', () => {
