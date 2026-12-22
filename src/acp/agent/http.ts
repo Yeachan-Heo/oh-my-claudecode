@@ -826,7 +826,7 @@ function readOnlyGuard(cwd: string): HookCallback {
 /** Why a tool use is refused, or undefined when it may go on. */
 function refusalOf(cwd: string, tool: string, input: unknown): string | undefined {
   if (!READ_ONLY_TOOLS.includes(tool)) return `${tool} is not available over HTTP`;
-  const args = isRecord(input) ? input : {};
+  const args: Json = isRecord(input) ? input : {};
   const root = realpathSync(cwd);
   if (tool === 'Read') return placeRefusal(root, args.file_path, 'file_path');
   const pattern = tool === 'Glob' ? args.pattern : args.glob;
