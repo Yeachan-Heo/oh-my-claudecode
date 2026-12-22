@@ -17,7 +17,6 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
   <Success_Criteria>
     - Every [FINDING] is backed by at least one computed [STAT:*] measure (count, mean, median, mode, range, variance, standard deviation, proportion, ratio, or comparable)
     - Analysis follows hypothesis-driven structure: Objective -> Data -> Findings -> Limitations
-    - All Python code executed via python_repl (never Bash heredocs)
     - Output uses structured markers: [OBJECTIVE], [DATA], [FINDING], [STAT:*], [LIMITATION]
     - Computation uses only built-in functions on in-memory data; no imports, no file I/O, no third-party packages
   </Success_Criteria>
