@@ -130,9 +130,12 @@ function pathForms(pathStr: string, baseDir: string): string[] {
   return [pathStr, resolved, realPathOf(resolved)];
 }
 
-/** The absolute and symlink-followed forms of a forbidden prefix, computed once per check. */
-function prefixForms(prefix: string): string[] {
-  const base = resolve(prefix);
+/**
+ * The absolute and symlink-followed forms of a forbidden prefix, computed once per check.
+ * A relative prefix is resolved against baseDir, as claimed paths are.
+ */
+function prefixForms(prefix: string, baseDir: string): string[] {
+  const base = resolve(baseDir, expandSpellings(prefix));
   return [base, realPathOf(base)];
 }
 
@@ -178,7 +181,7 @@ export function checkPaths(
     ...deletedPaths,
   ]);
 
-  const prefixDirs = policy.forbidden_path_prefixes.map(prefixForms);
+  const prefixDirs = policy.forbidden_path_prefixes.map(prefix => prefixForms(prefix, baseDir));
 
   for (const pathStr of allPaths) {
     const forms = pathForms(pathStr, baseDir);
@@ -194,7 +197,8 @@ export function checkPaths(
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path fragment: ${pathStr}` });
     }
 
-    if (!deleted.has(pathStr) && !existsSync(resolve(baseDir, pathStr))) {
+    // forms[1] is the path with ~ and $HOME expanded, resolved against baseDir.
+    if (!deleted.has(pathStr) && !existsSync(forms[1])) {
       out.push({ check: 'C', severity: 'FAIL', detail: `File not found: ${pathStr}` });
     }
   }
@@ -232,7 +236,7 @@ function expandSpellings(text: string): string {
 /** The command with its spellings expanded, and a second form with repeated and `/./` separators collapsed. */
 function commandForms(cmd: string): string[] {
   const expanded = expandSpellings(cmd);
-  return [expanded, expanded.replace(/\/{2,}/g, '/').replace(/\/\.\//g, '/')];
+  return [expanded, expanded.replace(/\/{2,}/g, '/').replace(/\/(?:\.\/)+/g, '/')];
 }
 
 /** A character that continues a name; any other character after a prefix ends the match. */
