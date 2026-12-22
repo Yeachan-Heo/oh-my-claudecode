@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { codexModelListed, discoverCodexModels } from '../lib/codex-model-discovery.js';
+import { clearResolvedPathCache } from '../team/model-contract.js';
 
 // Fake `codex app-server`: one JSON object per line on stdin and stdout. It refuses every method before `initialize`.
 // STUB_MODE: list (two pages), unauthorized (model/list fails), logged-out (account is null), silent (never answers),
@@ -65,6 +66,8 @@ describe.skipIf(isWindows)('codex model discovery', () => {
   const savedEnv = { ...process.env };
 
   beforeEach(() => {
+    // A Windows lookup that succeeds is cached; clear it so each test resolves codex on its own PATH.
+    clearResolvedPathCache();
     dir = mkdtempSync(join(tmpdir(), 'omc-codex-discovery-'));
     bin = join(dir, 'bin');
     empty = join(dir, 'empty');
@@ -178,7 +181,58 @@ describe.skipIf(isWindows)('codex model discovery', () => {
 
     expect(result).toEqual({ models: [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }], entitlement: 'unverified' });
     expect(readFileSync(cmdArgs, 'utf8').split('\n')).toEqual(['/d', '/s', '/c', '""C:\\omc\\codex.cmd" app-server"', '']);
-    expect(readFileSync(taskkillArgs, 'utf8')).toMatch(/\/T\n\/F\n/);
+    // The fake taskkill writes its arguments after stop() has resolved, so wait for them.
+    await vi.waitFor(() => expect(readFileSync(taskkillArgs, 'utf8')).toMatch(/\/T\n\/F\n/));
+  });
+
+  it('finds codex.cmd through where on Windows when no binary is given', async () => {
+    const whereBin = join(dir, 'where-bin');
+    const cmdArgs = join(dir, 'cmd-args.txt');
+    const fakeCmd = join(dir, 'fake-cmd');
+    mkdirSync(whereBin);
+    // Stands in for where.exe: reports the npm shim outside /tmp, so the location check trusts it.
+    writeFileSync(join(whereBin, 'where'), "#!/bin/sh\nprintf '%s\\n' 'C:\\omc\\bin\\codex.cmd'\n", { mode: 0o755 });
+    // Stands in for cmd.exe: records its arguments, then runs the stub the way the shim would.
+    writeFileSync(fakeCmd, `#!/bin/sh\nprintf '%s\\n' "$@" > "${cmdArgs}"\nexec "${join(bin, 'codex')}"\n`, { mode: 0o755 });
+    process.env.PATH = `${whereBin}${delimiter}${process.env.PATH ?? ''}`;
+    process.env.COMSPEC = fakeCmd;
+    process.env.STUB_MODE = 'list';
+
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    let result: Awaited<ReturnType<typeof discoverCodexModels>>;
+    try {
+      result = await discoverCodexModels();
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+
+    expect(result).toEqual({ models: [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }], entitlement: 'unverified' });
+    expect(readFileSync(cmdArgs, 'utf8').split('\n')).toEqual(['/d', '/s', '/c', '""C:\\omc\\bin\\codex.cmd" app-server"', '']);
+  });
+
+  it('reports not_installed with the offline hint on Windows when where finds no codex', async () => {
+    const whereBin = join(dir, 'where-bin');
+    mkdirSync(whereBin);
+    // Stands in for where.exe when codex is not on PATH: it finds nothing and exits 1.
+    writeFileSync(join(whereBin, 'where'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    process.env.PATH = `${whereBin}${delimiter}${empty}`;
+
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    let result: Awaited<ReturnType<typeof discoverCodexModels>>;
+    try {
+      result = await discoverCodexModels();
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+
+    expect(result).toMatchObject({
+      models: [{ id: 'gpt-5.3-codex', hint: true }],
+      entitlement: 'unverified',
+      reason: 'not_installed',
+      message: 'codex CLI not found on PATH',
+    });
   });
 
   it('resolves with reason error, and never rejects, when spawn throws synchronously', async () => {

@@ -100,7 +100,17 @@ export function codexModelListed(discovery: CodexModelDiscovery, model: string):
 
 /** The codex binary when the caller names none. On Windows a bare name does not reach codex.cmd, the npm shim, so the PATH lookup picks it. */
 function defaultCodexBinary(): string {
-  return process.platform === 'win32' ? resolveCliBinaryPath('codex') : 'codex';
+  if (process.platform !== 'win32') return 'codex';
+  try {
+    return resolveCliBinaryPath('codex');
+  } catch (error) {
+    // Without codex on PATH, resolveCliBinaryPath throws a plain Error. Give it the ENOENT code a missing binary gets
+    // from spawn, so failed() reports not_installed. Other refusals (untrusted location) stay reason error.
+    if (error instanceof Error && error.message.includes('not found in PATH')) {
+      throw Object.assign(error, { code: 'ENOENT' });
+    }
+    throw error;
+  }
 }
 
 /**
