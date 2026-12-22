@@ -18,8 +18,8 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
-import { escalationStartContext } from './lib/escalation-start.mjs';
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
+import { escalationStartContext } from './lib/escalation-start.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
@@ -1893,7 +1893,7 @@ async function main() {
       // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.
       const noWorkspaceSessionId = data.session_id || data.sessionId || '';
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
-        clearReadDedupSession(join(await resolveOmcStateRoot(rawDirectory), 'state'), noWorkspaceSessionId);
+        await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
@@ -1929,7 +1929,7 @@ async function main() {
     // Unchanged-file read placeholder (OMC_READ_DEDUP=1): after these sources the host may have dropped the earlier tool
     // results, so no file counts as still in the conversation.
     if (readDedupEnabled() && sessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
-      clearReadDedupSession(join(omcRoot, 'state'), sessionId);
+      await clearReadDedupSession(directory, sessionId);
     }
     let messages = [];
     const userMessages = [];
@@ -2489,6 +2489,21 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         messages = withAdvisories;
         additionalContext = withAdvisoriesContext;
       }
+    }
+
+    // Project registers (opt-in OMC_PROJECT_REGISTERS=1): the design revisions of this branch and the open-issue counts.
+    // The block is read in a child step with its own budget, so a slow git call or a large designs folder cannot hold up
+    // this hook. It is fitted after the advisories and before the workspace layout block, so it never displaces the restore
+    // or an advisory that fits, and the layout block stays the lowest-priority start block.
+    const registersBlock = process.env.OMC_PROJECT_REGISTERS === '1'
+      ? await settledStep(runAbsorbedStep('registers', { omcRoot, directory }))
+      : null;
+    const registersDelivered = registersBlock
+      ? fitStartBlocks(messages, [registersBlock], resolveSessionStartContextBudget())
+      : [];
+    if (registersDelivered.length > 0) {
+      messages = [...messages, ...registersDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
     // The workspace layout block is the lowest-priority start block: it is kept only whole (full or short form) and only when

@@ -113,6 +113,7 @@ const { SLOT_MAX_AGE_MS, namesAnotherLife, pauseInForce, startIdentities } = req
 const { failureClass } = require('./lib/failure-class.cjs');
 const { CAUSES, EXIT, FAILURE_CLASSES, STATUSES, taskSubject } = require('./lib/vocab.cjs');
 const { resolveOmcStateRoot } = require('../lib/state-root.cjs');
+const localService = require('./lib/local-service.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();

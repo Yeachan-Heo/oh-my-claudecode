@@ -85,7 +85,7 @@ export async function formatterContextFor({ toolName, filePath, cwd }) {
   const config = await loadFormatterSetting(cwd);
   if (config === false) return null;
 
-  const result = formatAfterEdit({ filePath, cwd, config });
+  const result = await formatAfterEdit({ filePath, cwd, config });
   if (result.errors.length > 0) await logErrors(cwd, filePath, result.errors);
   if (!result.changed) return null;
   return contextFor(cwd, filePath, result.formatter);

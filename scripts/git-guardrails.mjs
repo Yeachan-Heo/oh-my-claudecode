@@ -387,7 +387,11 @@ function wrapperOption(spec, a) {
   return undefined;
 }
 
-const isAssignment = (word) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word);
+// NAME=v, NAME+=v and NAME[i]=v: bash takes each as a prefix word before the command word. A subscript may nest or escape brackets,
+// so it runs to the last `]` before the `=`. A longer word counts as an assignment when it opens a subscript: a false match only blocks more,
+// and the scan stays linear in the word length.
+const isAssignment = (word) =>
+  (word.length > 512 ? /^[A-Za-z_][A-Za-z0-9_]*\[/ : /^[A-Za-z_][A-Za-z0-9_]*(\[[\s\S]*\])?\+?=/).test(word);
 const joinTexts = (first, second) => (first === undefined ? second : `${first}\n${second}`);
 // The shell text a text option runs: its value. For env -S the words after the option are the words env runs after the text, so they are
 // quoted and added to it, each one kept as one word.
@@ -449,6 +453,17 @@ function skipWrapper(tokens, at, name, spec) {
   return { index: i + (spec.skip ?? 0), replace };
 }
 
+// The assignments (NAME=v, NAME+=v, NAME[i]=v) and the keywords (if, then, do, !...) that stand before a command word. They repeat: `! A=1 git` is read as `A=1 git`.
+function skipPrefix(tokens, index) {
+  let start;
+  do {
+    start = index;
+    while (isAssignment(tokens[index] ?? '')) index += 1;
+    while (['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(tokens[index])) index += 1;
+  } while (index !== start);
+  return index;
+}
+
 // The index of the first word after the options that start at `from`: an option of NPX_VALUE_OPTIONS takes the next word as its value.
 function skipRunnerOptions(tokens, from) {
   let next = from;
@@ -458,15 +473,7 @@ function skipRunnerOptions(tokens, from) {
 
 // The default {} is always a replace string: under xargs, a word with it is the input.
 function commandStart(tokens) {
-  let index = 0;
-  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index] ?? '')) index += 1;
-  while (
-    ['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(
-      tokens[index],
-    )
-  ) {
-    index += 1;
-  }
+  let index = skipPrefix(tokens, 0);
 
   let xargs = false;
   let wrapped = false; // a wrapper ran before the command: under xargs its operands can be the input, so the command it runs is not known
@@ -517,9 +524,9 @@ function commandStart(tokens) {
     // The omc command: its words are read by omcInvocation (gitInvocation).
     if (OMC_NAMES.has(executable)) return { executable: 'omc', index, xargs, replace };
 
-    // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`.
+    // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`, `{ A=1 git push; }`.
     if (executable === '{') {
-      index += 1;
+      index = skipPrefix(tokens, index + 1);
       continue;
     }
 
@@ -561,6 +568,8 @@ function commandStart(tokens) {
     }
     if (skipped.replace !== undefined) replace = skipped.replace;
     index = skipped.index;
+    // time is a reserved word of bash: the `!` and the assignments after its options start its pipeline, as after `{` (`time ! git push`).
+    if (executable === 'time') index = skipPrefix(tokens, index);
   }
 
   // Under xargs a wrapper with no command after its options runs the input as its command: `xargs env`, `xargs timeout 5`.

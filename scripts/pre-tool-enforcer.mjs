@@ -4227,8 +4227,8 @@ async function main() {
     // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): a Read of content the agent still holds is
     // refused once, before the read budget; the identical call repeated right after the refusal goes through.
     if (toolName === 'Read') {
-      const dedupReason = readDedupDenial({
-        stateDir,
+      const dedupReason = await readDedupDenial({
+        directory,
         sessionId: typeof data.session_id === 'string' ? data.session_id : '',
         agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
         toolInput: data.toolInput || data.tool_input || {},

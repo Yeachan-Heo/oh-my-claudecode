@@ -236,7 +236,7 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
   const publishSteps = prFlowBaseBranch === undefined ? [] : [
     '4. **Publish** the branch as a pull request (team PR flow is on; a task that changed no files skips this step and completes without a PR line):',
     '   - Commit: stage the task\'s files by path, never AGENTS.md or .claude/ (the leader\'s overlay), then commit.',
-    '   - Push: `git push -u origin HEAD`',
+    '   - Push: `git push --no-follow-tags --no-recurse-submodules -u origin HEAD`',
     `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${shellWord(prFlowBaseBranch)}\`.`,
     '   - Put the PR URL on its own line in the completion result as `PR: <url>`.',
     '   - Never run `gh pr merge` and never push to the base branch; the leader merges.',
