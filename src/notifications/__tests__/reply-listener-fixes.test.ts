@@ -128,6 +128,47 @@ describe("scheduled chat turns in the daemon", () => {
     on.abort();
     expect(cronSent).toEqual(["cron answer"]);
   });
+
+  it("a chat whose run is still in progress holds neither the next tick nor the due job of another chat", async () => {
+    const started = join(stateHome, "hold-started");
+    const gate = join(stateHome, "hold-gate");
+    rmSync(started, { force: true });
+    rmSync(gate, { force: true });
+    rmSync(join(cronRoom, "schedule.json"));
+    addChatJob(cronRoom, "room-1", "0 0 1 1 *", "hold chat", new Date(2020, 0, 2));
+    // The run of "hold chat" waits for the gate file; every other run answers at once.
+    writeFileSync(
+      join(cronBin, "claude"),
+      `#!/bin/sh\ncase "$*" in\n  *"hold chat"*) : > '${started}'; while [ ! -f '${gate}' ]; do sleep 0.02; done; echo "held answer" ;;\n  *) echo "cron answer" ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    const waitFor = async (done: () => boolean): Promise<void> => {
+      for (let waited = 0; !done() && waited < 5000; waited += 20) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    };
+
+    const ticks = new AbortController();
+    try {
+      expect(startScheduledChatTurns(() => {}, ticks.signal, 20, { OMC_CHANNEL_GROUP_PERSONA: "1" })).toBe(true);
+      await waitFor(() => existsSync(started));
+
+      // Another chat gets a job that is due from now on: its run goes out while the first run still waits.
+      const roomB = join(STATE_DIR, "channels", "dummy-cron", chatDirName("room-2"));
+      mkdirSync(roomB, { recursive: true });
+      addChatJob(roomB, "room-2", "* * * * *", "quick job", new Date(Date.now() - 60_000));
+      await waitFor(() => cronSent.includes("cron answer"));
+      expect(cronSent).toContain("cron answer");
+      expect(cronSent).not.toContain("held answer");
+
+      writeFileSync(gate, "");
+      await waitFor(() => cronSent.includes("held answer"));
+    } finally {
+      ticks.abort();
+      writeFileSync(gate, "");
+    }
+    expect(cronSent.filter((text) => text === "held answer")).toHaveLength(1);
+  });
 });
 
 // The daemon's chat path: a message of a registered chat adapter goes through handleAdapterMessage. A stub `claude` on

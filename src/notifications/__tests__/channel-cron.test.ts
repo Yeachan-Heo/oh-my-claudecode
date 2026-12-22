@@ -304,6 +304,33 @@ describe("scheduled runs of several chats", () => {
     await runDueChannelJobs(options);
     expect(turns.filter((turn) => turn.prompt === "ping")).toHaveLength(1);
   });
+
+  it("a tick does not wait for a chat whose turn is in progress, and the chat's due job runs once", async () => {
+    clock.now = new Date(2026, 11, 19, 8, 0);
+    await handleChatMessage(message("u-admin", "Admin", "/schedule 0 9 * * * daily summary"), options);
+    clock.now = new Date(2026, 11, 19, 9, 30);
+    sent = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    options.runTurn = async (input) => {
+      turns.push(input);
+      if (input.prompt === "[Ala] hold") await gate;
+      return `answer to ${input.prompt}`;
+    };
+
+    const held = handleChatMessage(message("u-ala", "Ala", "hold"), options);
+    const first = runDueChannelJobs(options);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const second = runDueChannelJobs(options).then(() => "returned");
+    expect(await Promise.race([second, new Promise((resolve) => setTimeout(() => resolve("still waiting"), 100))])).toBe("returned");
+
+    release();
+    await Promise.all([held, first]);
+    expect(turns.filter((turn) => turn.prompt === "daily summary")).toHaveLength(1);
+    expect(sent.map((entry) => entry.text)).toEqual(["answer to [Ala] hold", "answer to daily summary"]);
+  });
 });
 
 describe("deliverAsync", () => {

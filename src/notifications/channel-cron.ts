@@ -176,10 +176,14 @@ export function jobClaimKey(job: ChatJob): string {
   return `schedule:${job.id}:${job.nextRun}`;
 }
 
+/** The chats whose due jobs are running or waiting in their queue. A later call does not start them again until they finish. */
+const chatsInRun = new Set<string>();
+
 /**
  * Runs each due job of the adapter's chats once, and moves it to its next time. A job whose chat has used its budget
  * for the day is moved on without a run. Does nothing for an adapter without canColdSend. Failures are logged without
- * their text, except for the redacted error of a run or of a send that was not confirmed.
+ * their text, except for the redacted error of a run or of a send that was not confirmed. A chat with jobs still in
+ * flight is skipped, so the call returns without waiting for it.
  */
 export async function runDueChannelJobs(options: PersonaOptions, log: (message: string) => void = () => {}): Promise<void> {
   const adapter = options.adapter;
@@ -189,11 +193,14 @@ export async function runDueChannelJobs(options: PersonaOptions, log: (message: 
   const store = openClaimStore(options.stateRoot, adapter.id, CLAIM_ACCOUNT);
 
   // Chats run side by side: a chat that holds its queue with a turn does not hold the due jobs of another chat.
+  const now = options.now().getTime();
   const chats = readdirSync(adapterDir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && entry.name !== CLAIM_ACCOUNT)
     .map((entry) => join(adapterDir, entry.name))
-    .filter((dir) => readJobs(dir).some((job) => Date.parse(job.nextRun) <= options.now().getTime()));
-  await Promise.all(chats.map((dir) => runChatJobs(dir, store, options, log)));
+    .filter((dir) => !chatsInRun.has(dir) && readJobs(dir).some((job) => Date.parse(job.nextRun) <= now));
+  // Marked before the first await, so a call that starts meanwhile sees these chats as in flight.
+  for (const dir of chats) chatsInRun.add(dir);
+  await Promise.all(chats.map((dir) => runChatJobs(dir, store, options, log).finally(() => chatsInRun.delete(dir))));
 }
 
 /**

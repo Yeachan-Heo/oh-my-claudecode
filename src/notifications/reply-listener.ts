@@ -723,18 +723,22 @@ let personaProviderEnv: Record<string, string> = {};
 /** How often the scheduled chat turns are checked. */
 const SCHEDULE_TICK_MS = 60_000;
 
-/** Runs the due jobs of every active adapter that can cold-send. */
+/** Runs the due jobs of every active adapter that can cold-send. The adapters run side by side: one does not hold another. */
 export async function runScheduledTurns(log: (message: string) => void): Promise<void> {
-  for (const adapter of platformAdapters()) {
-    const chat = chatAdapter(adapter.id);
-    if (!chat || !isAdapterActivated(chat.id)) continue;
-    await runDueChannelJobs(personaOptionsFor(chat, DEFAULT_STATE_DIR, { env: process.env, providerEnv: personaProviderEnv, log }), log);
-  }
+  await Promise.all(
+    platformAdapters().map(async (adapter) => {
+      const chat = chatAdapter(adapter.id);
+      if (!chat || !isAdapterActivated(chat.id)) return;
+      await runDueChannelJobs(personaOptionsFor(chat, DEFAULT_STATE_DIR, { env: process.env, providerEnv: personaProviderEnv, log }), log);
+    }),
+  );
 }
 
 /**
- * Starts the scheduled chat turns while the group persona is on: one tick every `intervalMs`, and a tick that is still
- * running is skipped. Starts nothing and returns false while the persona is off. The timer stops when `signal` aborts.
+ * Starts the scheduled chat turns while the group persona is on: one tick every `intervalMs`. A tick does not wait for the
+ * tick before it: a chat whose jobs are still in flight is skipped by runDueChannelJobs, so a slow chat delays neither the
+ * other chats and adapters nor the next tick. Starts nothing and returns false while the persona is off. The timer stops
+ * when `signal` aborts.
  */
 export function startScheduledChatTurns(
   log: (message: string) => void,
@@ -743,15 +747,8 @@ export function startScheduledChatTurns(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   if (!groupPersonaEnabled(env)) return false;
-  let scheduling = false;
   const scheduler = setInterval(() => {
-    if (scheduling) return;
-    scheduling = true;
-    runScheduledTurns(log)
-      .catch((error) => log(`ERROR: scheduled chat turns failed: ${String(error)}`))
-      .finally(() => {
-        scheduling = false;
-      });
+    runScheduledTurns(log).catch((error) => log(`ERROR: scheduled chat turns failed: ${String(error)}`));
   }, intervalMs);
   signal.addEventListener("abort", () => clearInterval(scheduler), { once: true });
   return true;
