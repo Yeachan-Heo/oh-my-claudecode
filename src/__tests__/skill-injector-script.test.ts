@@ -2,8 +2,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import * as esbuild from 'esbuild';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'skill-injector.mjs');
 const PACKAGE_ROOT = process.cwd();
@@ -197,13 +198,40 @@ Write concise release notes.`);
 });
 
 describe('skill-injector.mjs OMC_TRUST_PROJECT_SKILLS', () => {
-  beforeAll(() => {
-    // The hook loads dist/hooks/skill-bridge.cjs, which is not in the repository: build it from the current source.
-    execFileSync(NODE, [join(PACKAGE_ROOT, 'scripts', 'build-skill-bridge.mjs')], {
-      cwd: PACKAGE_ROOT,
-      stdio: 'ignore',
-      timeout: 120000,
+  // The repository tracks dist/hooks/skill-bridge.cjs as a release build that may lack the current switches. The test
+  // bundles the current source into its own temp directory and loads that bundle through a preload, so the tracked file
+  // stays unchanged. The options match scripts/build-skill-bridge.mjs.
+  let trustEnv: NodeJS.ProcessEnv = {};
+  let bundleDir = '';
+
+  beforeAll(async () => {
+    bundleDir = mkdtempSync(join(tmpdir(), 'skill-trust-bundle-'));
+    const bundle = join(bundleDir, 'skill-bridge.cjs');
+    await esbuild.build({
+      entryPoints: [join(PACKAGE_ROOT, 'src', 'hooks', 'learner', 'bridge.ts')],
+      bundle: true,
+      preserveSymlinks: true,
+      platform: 'node',
+      target: 'node18',
+      format: 'cjs',
+      outfile: bundle,
+      external: ['fs', 'path', 'os', 'util', 'stream', 'events', 'buffer', 'crypto', 'http', 'https', 'url', 'child_process', 'assert', 'module'],
+      logLevel: 'silent',
     });
+    const preload = join(bundleDir, 'redirect-bridge.cjs');
+    writeFileSync(preload, `
+const Module = require('module');
+const originalLoad = Module._load;
+Module._load = function(request, parent, isMain) {
+  if (request.includes('skill-bridge.cjs')) return originalLoad.call(this, ${JSON.stringify(bundle)}, parent, isMain);
+  return originalLoad.apply(this, arguments);
+};
+`);
+    trustEnv = { NODE_OPTIONS: `--require=${preload}` };
+  }, 120000);
+
+  afterAll(() => {
+    rmSync(bundleDir, { recursive: true, force: true });
   });
 
   function writeSkill(file: string, name: string, trigger: string) {
@@ -217,6 +245,7 @@ describe('skill-injector.mjs OMC_TRUST_PROJECT_SKILLS', () => {
     writeSkill(join(projectDir, projectSubdir, 'project-skill.md'), 'Project Skill', 'zzz-trigger');
     writeSkill(join(home, '.claude', 'skills', 'omc-learned', 'user-skill.md'), 'User Skill', 'yyy-trigger');
     const output = runSkillInjector({
+      ...trustEnv,
       HOME: home,
       ...(trust === undefined ? {} : { OMC_TRUST_PROJECT_SKILLS: trust }),
     }, {

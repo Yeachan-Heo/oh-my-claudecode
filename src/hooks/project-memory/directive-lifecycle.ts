@@ -13,6 +13,11 @@ const UNIT_MS: Record<string, number> = {
   d: 86_400_000,
 };
 
+// A Date holds only the epoch milliseconds within 8.64e15 of zero, so a larger value has no ISO text.
+function isInDateRange(epochMs: number): boolean {
+  return Number.isSafeInteger(epochMs) && !Number.isNaN(new Date(epochMs).getTime());
+}
+
 /**
  * Return the id of a directive. Entries written before ids existed get a
  * derived id from their timestamp and text, so the same entry keeps the same id.
@@ -39,7 +44,9 @@ export function resolveExpiry(
     throw new Error('ttl and expiresAt cannot be used together');
   }
   if (ttl === undefined) {
-    if (expiresAt !== undefined && expiresAt <= now) throw new Error('expiresAt is in the past');
+    if (expiresAt === undefined) return undefined;
+    if (!isInDateRange(expiresAt)) throw new Error('invalid expiresAt');
+    if (expiresAt <= now) throw new Error('expiresAt is in the past');
     return expiresAt;
   }
 
@@ -47,15 +54,18 @@ export function resolveExpiry(
   if (!match) throw new Error('invalid ttl');
   const amount = Number(match[1]);
   const expiry = now + amount * UNIT_MS[match[2]];
-  if (amount === 0 || !Number.isSafeInteger(expiry)) throw new Error('invalid ttl');
+  if (amount === 0 || !isInDateRange(expiry)) throw new Error('invalid ttl');
   return expiry;
 }
 
 /**
- * A directive is active until its expiry. Entries without an expiry never expire.
+ * A directive is active until its expiry. Only a finite numeric expiresAt can lapse: an entry without one, or with
+ * null or text there (a hand-edited file), never expires.
  */
 export function isDirectiveActive(directive: UserDirective, now: number): boolean {
-  return directive.expiresAt === undefined || now < directive.expiresAt;
+  const { expiresAt } = directive;
+  if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) return true;
+  return now < expiresAt;
 }
 
 /**

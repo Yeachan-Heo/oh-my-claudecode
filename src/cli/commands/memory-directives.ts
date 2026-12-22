@@ -1,9 +1,12 @@
+import { existsSync } from 'fs';
 import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import {
+  getMemoryPath,
   loadProjectMemory,
   saveProjectMemory,
   withProjectMemoryLock,
 } from '../../hooks/project-memory/storage.js';
+import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import {
   listDirectives,
   removeDirectiveById,
@@ -20,6 +23,17 @@ interface LoggerLike {
   error: (message?: unknown) => void;
 }
 
+/**
+ * Load the project memory of a directory. loadProjectMemory returns null for a missing file and for one it cannot parse,
+ * so a file that exists but yields no memory is an error, not an empty list.
+ */
+async function loadDirectoryMemory(root: string): Promise<ProjectMemory | null> {
+  const memory = await loadProjectMemory(root);
+  const memoryPath = getMemoryPath(root);
+  if (!memory && existsSync(memoryPath)) throw new Error(`project memory file is unreadable: ${memoryPath}`);
+  return memory;
+}
+
 function formatDirectiveLine(entry: DirectiveEntry): string {
   return `${entry.id}  ${entry.active ? 'active ' : 'expired'}  ${entry.directive}`;
 }
@@ -33,7 +47,7 @@ export async function memoryDirectivesListCommand(
   logger: LoggerLike = console,
 ): Promise<DirectiveEntry[]> {
   const root = resolveProjectMemoryRoot(options.workingDirectory ?? process.cwd());
-  const memory = await loadProjectMemory(root);
+  const memory = await loadDirectoryMemory(root);
   const entries = listDirectives(memory?.userDirectives ?? [], Date.now());
 
   if (options.json) {
@@ -59,7 +73,7 @@ export async function memoryDirectivesRemoveCommand(
   const root = resolveProjectMemoryRoot(options.workingDirectory ?? process.cwd());
   try {
     await withProjectMemoryLock(root, async () => {
-      const memory = await loadProjectMemory(root);
+      const memory = await loadDirectoryMemory(root);
       if (!memory) throw new Error('project memory does not exist');
       memory.userDirectives = removeDirectiveById(memory.userDirectives, id);
       await saveProjectMemory(root, memory, { throwOnError: true });

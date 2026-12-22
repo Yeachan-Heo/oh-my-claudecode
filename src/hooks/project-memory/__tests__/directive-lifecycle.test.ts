@@ -57,6 +57,16 @@ describe('resolveExpiry', () => {
     expect(resolveExpiry(NOW + 5, undefined, NOW)).toBe(NOW + 5);
   });
 
+  // Fails before the fix: 100000000d is 8.64e15 ms, a safe integer that Date cannot represent.
+  it('rejects a ttl that runs past the last representable date', () => {
+    expect(() => resolveExpiry(undefined, '100000000d', NOW)).toThrow('invalid ttl');
+  });
+
+  // Fails before the fix: 9e15 is a safe integer after NOW, so it was accepted.
+  it('rejects an expiresAt past the last representable date', () => {
+    expect(() => resolveExpiry(9_000_000_000_000_000, undefined, NOW)).toThrow('invalid expiresAt');
+  });
+
   it('returns undefined when no expiry is given', () => {
     expect(resolveExpiry(undefined, undefined, NOW)).toBeUndefined();
   });
@@ -76,6 +86,13 @@ describe('isDirectiveActive and activeDirectives', () => {
     expect(isDirectiveActive(d, NOW - 1)).toBe(true);
     expect(isDirectiveActive(d, NOW)).toBe(false);
     expect(isDirectiveActive(d, NOW + 1)).toBe(false);
+  });
+
+  // Fails before the fix: null and NaN compared with now gave false, so these entries counted as expired.
+  it('never expires an entry whose expiresAt is not a finite number', () => {
+    for (const expiresAt of [null, '2020-01-01T00:00:00.000Z', NaN]) {
+      expect(isDirectiveActive(directive({ expiresAt: expiresAt as unknown as number }), NOW)).toBe(true);
+    }
   });
 
   it('filters out expired directives and keeps order', () => {
