@@ -14,8 +14,8 @@ const D = '2026-11-14';
 const TSV_HEADER = 'result\tconfidence\tmode\tpoint\tspec_version\tjev_model\tsession\tts';
 
 /** One agent-type.jsonl row. */
-const agentType = (ts: string, decision: string, session: string | null = 'sesA', agentId: string | null = null, mode = 'shadow', extra: Record<string, unknown> = {}) =>
-  JSON.stringify({ ts: `${D}T${ts}:00.000Z`, point: 'agent-type', session_id: session, ...(agentId ? { agent_id: agentId } : {}), tool_name: 'Agent', subagent_type: 'general-purpose', mode, decision, ...extra });
+const agentType = (ts: string, decision: string, session: string | null = 'sesA', agentId: string | null = null, mode: string | null = null, extra: Record<string, unknown> = {}) =>
+  JSON.stringify({ ts: `${D}T${ts}:00.000Z`, point: 'agent-type', session_id: session, ...(agentId ? { agent_id: agentId } : {}), tool_name: 'Agent', subagent_type: 'general-purpose', mode: mode ?? (decision === 'would-deny' ? 'shadow' : 'deny'), decision, ...extra });
 /** One applied.jsonl row of another point: no label, timeline only. */
 const loopRow = (ts: string, session: string) =>
   JSON.stringify({ ts: `${D}T${ts}:00.000Z`, point: 'loop-continuation', session_id: session, applied: { mode: 'loop', noul: 0.4 } });
@@ -99,9 +99,7 @@ describe('jev_outcome_labels', () => {
     expect(point.total.executed_share).toEqual({ k: 1, n: 3, share: 0.3333 });
     expect(point.total.assessment).toBe('too little data');
     expect(point.total).not.toHaveProperty('window_incomplete');
-    expect(point.groups).toHaveLength(1);
-    expect(point.groups[0]).toMatchObject({ spec_version: 'no field', jev_model: 'no field', n: 5, labelled: 3, executed: 1, ignored: 2, undetermined: 1 });
-    expect(point.groups[0].thresholds.last10).toEqual({ ignored: 2, labelled: 3, of_last: 5, c_percent: 70, note: 'threshold (c) 70 %: unapproved proposal, a number only' });
+    expect(point.thresholds.last10).toEqual({ ignored: 2, labelled: 3, of_last: 5, c_percent: 70, note: 'threshold (c) 70 %: unapproved proposal, a number only' });
   });
 
   it('--session timeline: ts order, labels, a dash for rows without a label', () => {
@@ -207,22 +205,6 @@ describe('jev_outcome_labels', () => {
     expect(point.outside_verdict).toBe(1);
   });
 
-  it('confidence is read from both journal shapes: applied.noul and applied.action.noul', () => {
-    writeFileSync(join(journal, 'applied.jsonl'), loopRow('14:00', 'sesA') + '\n');
-    writeFileSync(join(journal, 'agent-type.jsonl'), [
-      agentType('10:00', 'deny', 'sesFlat', null, 'shadow', { applied: { noul: 0.3 } }),
-      agentType('10:00', 'deny', 'sesAction', null, 'shadow', { applied: { action: { from: 'none', to: 'hint', noul: 0.6 } } }),
-      agentType('10:00', 'deny', 'sesNone', null, 'shadow', { applied: { action: { from: 'none', to: 'hint' } } }),
-    ].join('\n') + '\n');
-    const tsvPath = join(base, 'shapes.tsv');
-    const w = run(['--tsv', tsvPath]);
-    expect(w.code, `exit 0, stderr: ${w.stderr}`).toBe(0);
-    const bySession = Object.fromEntries(tsvRows(readFileSync(tsvPath, 'utf8')).map((x) => [x.session, x.confidence]));
-    expect(bySession.sesFlat).toBe('0.3');
-    expect(bySession.sesAction).toBe('0.6');
-    expect(bySession.sesNone).toBe('');
-  });
-
   it('chain with wilson_threshold: the TSV of the labels tool is the input of the threshold tool', () => {
     build();
     const tsvPath = join(base, 'chain.tsv');
@@ -233,6 +215,7 @@ describe('jev_outcome_labels', () => {
     const second = spawnSync(process.execPath, [WILSON, '--input', tsvPath, '--target', '0.5', '--json'], { encoding: 'utf8' });
     expect(second.status, `threshold tool exit 0, stderr: ${second.stderr}`).toBe(0);
     const j = JSON.parse(second.stdout);
+    expect(j.hasConfidence).toBe(true);
     expect(j.rowsTotal).toBe(rowCount);
     const groupN = j.groups.reduce((s: number, g: { n: number }) => s + g.n, 0);
     const excluded = Object.values(j.excludedModes).reduce((a: number, b) => a + (b as number), 0) as number;
@@ -240,8 +223,22 @@ describe('jev_outcome_labels', () => {
     expect(j.undetermined).toBe(1);
     const denials = j.groups.find((g: { label: string[] }) => g.label[0] === 'agent-type');
     expect(denials).toBeDefined();
+    expect(denials.noConfidence).not.toBeNull();
+    expect(denials.noConfidence.n).toBe(3);
+    expect(denials.noConfidence.k).toBe(1);
+    expect(denials.noConfidence.status).toBe('too little data');
     expect(denials.n).toBe(3);
     expect(denials.undetermined).toBe(1);
+  });
+
+  it('a deny followed by an unparsed row stays undetermined: unparsed does not decide', () => {
+    writeFileSync(join(journal, 'applied.jsonl'), loopRow('14:00', 'sesA') + '\n');
+    writeFileSync(join(journal, 'agent-type.jsonl'), [agentType('12:00', 'deny'), agentType('12:01', 'unparsed')].join('\n') + '\n');
+    const w = run(['--json']);
+    expect(w.code, `exit 0, stderr: ${w.stderr}`).toBe(0);
+    const j = JSON.parse(w.stdout);
+    const denialPoint = j.points.find((x: { point: string }) => x.point === 'agent-type');
+    expect(denialPoint.total.undetermined).toBe(1);
   });
 
   it('200000 journal rows are summarised: the periods are not taken with a spread into Math.min or Math.max', () => {

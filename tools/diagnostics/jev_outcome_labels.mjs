@@ -12,10 +12,12 @@
 // "executed" is a reaction (the agent changed its type after the denial), not a verdict on whether the denial was right:
 // "executed" does not mean "correct"; it measures behaviour.
 // Inputs (paths only from arguments; a missing required option = usage, exit 2; there are no default paths):
-//   <journal dir>       directory with applied.jsonl and agent-type.jsonl, plus rotated files named
+//   <journal dir>       directory with agent-type.jsonl (required) and applied.jsonl (optional), plus rotated files named
 //                       <name>-YYYYMMDD-HHmmss.jsonl or <name>-YYYYMMDD-HHmmss-<pid>.jsonl (UTC). Read together and sorted by ts.
-//                       applied row: {ts, point, tool_use_id?, session_id?, agent_id?, agent_type?, prompt_id?, cwd?, applied};
-//                       agent-type row: {ts, point: "agent-type", ..., tool_name, subagent_type, mode, decision: allow|would-deny|deny|unparsed}.
+//                       agent-type row, as scripts/pre-tool-enforcer.mjs writes it:
+//                       {ts, point: "agent-type", session_id, agent_id?, tool_name, subagent_type, mode, mode_raw, decision}
+//                       with decision allow|would-deny|deny|unparsed; mode is deny for a deny row and shadow for a would-deny row.
+//                       applied row: {ts, point, session_id?, agent_id?, applied}; read for the --session timeline and the counts.
 //                       A row that is not valid JSON is skipped and counted separately.
 // Denial label of agent types: only rows with decision deny. The label comes from the next agent-type row of the same session
 // (and the same agent_id, when the deny row has one): decision allow = executed (the agent changed its type),
@@ -23,9 +25,8 @@
 // allow, deny, would-deny) does not decide = undetermined. would-deny rows (shadow mode) are unlabelled and counted separately.
 // A deny row without session_id does not join other sessions: its label is undetermined.
 // Fixed label vocabulary: executed, ignored, undetermined. "undetermined" is reported as a separate count, outside the executed share.
-// Grouping: by spec_version and jev_model; when the fields are absent the group is "no field"; n is counted per group.
-// Rows with mode breaker, limit or degraded (if any) are not a verdict: outside the denominator, counted separately.
-// Summary per point and group: n rows, labelled (executed + ignored), undetermined, coverage = labelled / n (ratio and percent),
+// Rows with mode breaker, limit or degraded (if any) are not a verdict: no label, outside the denominator.
+// Summary per point: n rows, labelled (executed + ignored), undetermined, coverage = labelled / n (ratio and percent),
 // executed k out of labelled n; sample-size thresholds: DEEP 20 and min_support 30; with fewer than 30 labels the text
 // "too little data" replaces the ratio; among the last 10 denials of a point: how many had no effect (ignored) out of how many
 // labelled; threshold (c) 70 %: an unapproved proposal, a number only.
@@ -36,14 +37,13 @@
 // session) in ts order: ts, point, mode, label (for rows without a label "-"). Summaries and the TSV count only that session's rows.
 // Output: numbers, identifiers and timestamps only, never the text of a message (the systemMessage field of an applied row
 // is NOT printed). --json gives valid JSON with the same numbers. --tsv <file>: the contract with wilson_threshold.mjs:
-// a TSV with a header, UTF-8, tab separated, one row per journal row that has a label (rows with mode shadow are NOT written,
+// a TSV with a header, UTF-8, tab separated, one row per analysed denial (rows with mode shadow are NOT written,
 // because wilson_threshold would count them as undetermined; allow and unparsed rows are only context for a label).
 // Columns, exactly: result, confidence, mode, point, spec_version, jev_model, session, ts.
-// result: executed|ignored|undetermined; confidence: the numeric noul value of the applied object of the row (or of applied.action,
-// the shape dev writes for warning and reminder decisions), otherwise empty;
-// mode: active for deny rows, shadow for would-deny rows, or the mode value of the row when it is breaker/limit/degraded.
+// confidence, spec_version and jev_model are kept as columns for wilson_threshold.mjs and are always empty here:
+// the enforcer rows carry none of these fields.
 // Exit codes: 0 valid run; 2 argument or input error (missing required option, unknown argument, bad --from/--to format,
-// missing --journal directory, no readable applied.jsonl in --journal).
+// missing --journal directory, no readable agent-type.jsonl in --journal).
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -54,7 +54,7 @@ const C_THRESHOLD_PERCENT = 70;
 const ROTATED_NAME_RE = /^(.+)-(\d{8})-\d{6}(?:-\d+)?\.jsonl$/;
 const MODES_OUTSIDE_VERDICT = new Set(['breaker', 'limit', 'degraded']);
 const LABEL_NONE = '-';
-const NO_FIELD = 'no field';
+const TSV_COLUMNS = ['result', 'confidence', 'mode', 'point', 'spec_version', 'jev_model', 'session', 'ts'];
 
 function parseOptions(argv) {
   const result = { journal: null, from: null, to: null, session: null, tsv: null, json: false };
@@ -141,24 +141,7 @@ function readJournal(dir, name, unreadable, stats) {
   return withSeq;
 }
 
-/** Grouping key: a field that is not a non-empty string is "no field". */
-function rowGroup(row) {
-  const field = (x) => (typeof x === 'string' && x !== '' ? x : NO_FIELD);
-  return { spec_version: field(row.spec_version), jev_model: field(row.jev_model) };
-}
-
-/**
- * Confidence of a row: the numeric noul of the applied object (the shape of this port's own journal rows), otherwise the
- * numeric noul under applied.action (the shape dev writes for warning and reminder decisions); null when neither is numeric.
- */
-function confidenceOf(row) {
-  const isNumber = (x) => typeof x === 'number' && Number.isFinite(x);
-  if (isNumber(row.applied?.noul)) return row.applied.noul;
-  if (isNumber(row.applied?.action?.noul)) return row.applied.action.noul;
-  return null;
-}
-
-/** Mode of a row: applied is active, deny is active, would-deny is shadow; a mode breaker/limit/degraded wins (outside verdict). */
+/** Mode of a row: a deny is active, would-deny is shadow; a mode breaker/limit/degraded wins (outside verdict). */
 function rowMode(row, source) {
   if (typeof row.mode === 'string' && MODES_OUTSIDE_VERDICT.has(row.mode)) return row.mode;
   if (source === 'applied') return 'active';
@@ -175,10 +158,10 @@ function main() {
   if (!existsSync(options.journal)) throw new Error(`directory --journal does not exist: ${options.journal}`);
   const unreadable = { count: 0 };
   const stats = {};
-  const applied = readJournal(options.journal, 'applied.jsonl', unreadable, stats);
-  // no applied.jsonl (or an empty file) is an input error
-  if (applied.length === 0) throw new Error(`no readable applied.jsonl in --journal: ${options.journal}`);
   const agentType = readJournal(options.journal, 'agent-type.jsonl', unreadable, stats);
+  // agent-type.jsonl is required: without its rows there is no denial to label
+  if (agentType.length === 0) throw new Error(`no readable agent-type.jsonl in --journal: ${options.journal}`);
+  const applied = readJournal(options.journal, 'applied.jsonl', unreadable, stats);
 
   const fromT = options.from !== null ? toMs(options.from) : null;
   const toT = options.to !== null ? toMs(options.to) : null;
@@ -218,14 +201,11 @@ function main() {
   for (const { row, source, t } of journalRows) {
     if (source !== 'agent-type' || !isAnalysedRow(row)) continue;
     const mode = rowMode(row, source);
-    const outsideVerdict = MODES_OUTSIDE_VERDICT.has(mode);
     // a row outside the verdict (mode breaker/limit/degraded) gets no label: empty result, outside the denominator
-    const result = outsideVerdict ? null : agentTypeLabels.get(row)?.result ?? null;
+    const result = MODES_OUTSIDE_VERDICT.has(mode) ? null : agentTypeLabels.get(row)?.result ?? null;
     analysed.push({
-      row, t,
-      group: rowGroup(row),
+      t,
       result,
-      confidence: confidenceOf(row),
       mode,
       point: typeof row.point === 'string' ? row.point : '',
       session: textOf(row.session_id),
@@ -233,56 +213,34 @@ function main() {
     });
   }
 
-  // summary per point and group
+  // summary per point
   const pointNames = [...new Set(analysed.map((r) => r.point))];
   const points = pointNames.map((name) => {
     const pointRows = analysed.filter((r) => r.point === name);
-    const groupKeys = [...new Set(pointRows.map((r) => `${r.group.spec_version}\u0000${r.group.jev_model}`))];
-    const groups = groupKeys.map((key) => {
-      const w = pointRows.filter((r) => `${r.group.spec_version}\u0000${r.group.jev_model}` === key);
-      const executed = w.filter((r) => r.result === 'executed').length;
-      const ignored = w.filter((r) => r.result === 'ignored').length;
-      const undetermined = w.filter((r) => r.result === 'undetermined').length;
-      const labelled = executed + ignored;
-      const n = w.length;
-      const times = w.map((r) => r.t).filter((x) => x !== null);
-      const last = w.slice(-LAST_N);
-      const lastLabelled = last.filter((r) => r.result === 'executed' || r.result === 'ignored').length;
-      const lastIgnored = last.filter((r) => r.result === 'ignored').length;
-      return {
-        spec_version: w[0].group.spec_version,
-        jev_model: w[0].group.jev_model,
-        n, labelled, executed, ignored, undetermined,
-        would_deny: w.filter((r) => r.mode === 'shadow').length,
-        outside_verdict: w.filter((r) => MODES_OUTSIDE_VERDICT.has(r.mode)).length,
-        period: { from: times.length ? toIso(minOf(times)) : null, to: times.length ? toIso(maxOf(times)) : null },
-        coverage: { k: labelled, n, share: n > 0 ? round4(labelled / n) : null },
-        executed_share: { k: executed, n: labelled, share: labelled > 0 ? round4(executed / labelled) : null, assessment: labelled >= MIN_SUPPORT ? percentText(executed, labelled) : 'too little data' },
-        thresholds: {
-          deep20: labelled >= DEEP_THRESHOLD ? 'sufficient' : 'too little data',
-          min_support: labelled >= MIN_SUPPORT ? 'sufficient' : 'too little data',
-          last10: { ignored: lastIgnored, labelled: lastLabelled, of_last: last.length, c_percent: C_THRESHOLD_PERCENT, note: 'threshold (c) 70 %: unapproved proposal, a number only' },
-        },
-      };
-    });
-    const executedTotal = pointRows.filter((r) => r.result === 'executed').length;
-    const ignoredTotal = pointRows.filter((r) => r.result === 'ignored').length;
-    const undeterminedTotal = pointRows.filter((r) => r.result === 'undetermined').length;
-    const labelledTotal = executedTotal + ignoredTotal;
-    const pointTimes = pointRows.map((r) => r.t).filter((x) => x !== null);
+    const executed = pointRows.filter((r) => r.result === 'executed').length;
+    const ignored = pointRows.filter((r) => r.result === 'ignored').length;
+    const undetermined = pointRows.filter((r) => r.result === 'undetermined').length;
+    const labelled = executed + ignored;
+    const n = pointRows.length;
+    const times = pointRows.map((r) => r.t).filter((x) => x !== null);
+    const last = pointRows.slice(-LAST_N);
+    const lastLabelled = last.filter((r) => r.result === 'executed' || r.result === 'ignored').length;
+    const lastIgnored = last.filter((r) => r.result === 'ignored').length;
     return {
       point: name,
       total: {
-        n: pointRows.length,
-        labelled: labelledTotal, executed: executedTotal, ignored: ignoredTotal, undetermined: undeterminedTotal,
+        n, labelled, executed, ignored, undetermined,
         would_deny: pointRows.filter((r) => r.mode === 'shadow').length,
-        outside_verdict: pointRows.filter((r) => MODES_OUTSIDE_VERDICT.has(r.mode)).length,
-        coverage: { k: labelledTotal, n: pointRows.length, share: pointRows.length > 0 ? round4(labelledTotal / pointRows.length) : null },
-        executed_share: { k: executedTotal, n: labelledTotal, share: labelledTotal > 0 ? round4(executedTotal / labelledTotal) : null },
-        assessment: labelledTotal >= MIN_SUPPORT ? percentText(executedTotal, labelledTotal) : 'too little data',
+        coverage: { k: labelled, n, share: n > 0 ? round4(labelled / n) : null },
+        executed_share: { k: executed, n: labelled, share: labelled > 0 ? round4(executed / labelled) : null },
+        assessment: labelled >= MIN_SUPPORT ? percentText(executed, labelled) : 'too little data',
       },
-      groups,
-      period: { from: pointTimes.length ? toIso(minOf(pointTimes)) : null, to: pointTimes.length ? toIso(maxOf(pointTimes)) : null },
+      thresholds: {
+        deep20: labelled >= DEEP_THRESHOLD ? 'sufficient' : 'too little data',
+        min_support: labelled >= MIN_SUPPORT ? 'sufficient' : 'too little data',
+        last10: { ignored: lastIgnored, labelled: lastLabelled, of_last: last.length, c_percent: C_THRESHOLD_PERCENT, note: 'threshold (c) 70 %: unapproved proposal, a number only' },
+      },
+      period: { from: times.length ? toIso(minOf(times)) : null, to: times.length ? toIso(maxOf(times)) : null },
     };
   });
 
@@ -300,21 +258,11 @@ function main() {
       label: agentTypeLabels.get(row)?.result ?? LABEL_NONE,
     }));
 
-  // TSV (contract with wilson_threshold.mjs: column names and values are fixed)
-  const tsvColumns = ['result', 'confidence', 'mode', 'point', 'spec_version', 'jev_model', 'session', 'ts'];
-  const tsvLine = (r) => [
-    textOf(r.result),
-    r.confidence === null ? '' : String(r.confidence),
-    r.mode,
-    r.point,
-    r.group.spec_version === NO_FIELD ? '' : r.group.spec_version,
-    r.group.jev_model === NO_FIELD ? '' : r.group.jev_model,
-    r.session,
-    r.ts,
-  ].join('\t');
+  // TSV (contract with wilson_threshold.mjs: column names are fixed; confidence, spec_version and jev_model stay empty)
+  const tsvLine = (r) => [textOf(r.result), '', r.mode, r.point, '', '', r.session, r.ts].join('\t');
   // would-deny rows (shadow mode) are kept out of the TSV: wilson_threshold would count them as undetermined;
   // they stay in the per-point summary (would_deny) and on the --session timeline
-  const tsv = [tsvColumns.join('\t'), ...analysed.filter((r) => r.mode !== 'shadow').map(tsvLine)].join('\n') + '\n';
+  const tsv = [TSV_COLUMNS.join('\t'), ...analysed.filter((r) => r.mode !== 'shadow').map(tsvLine)].join('\n') + '\n';
   if (options.tsv !== null) writeFileSync(options.tsv, tsv, 'utf8');
 
   const totalResult = {
@@ -327,7 +275,7 @@ function main() {
     },
     unreadable_rows: unreadable.count,
     points,
-    tsv_rows: analysed.length,
+    tsv_rows: analysed.filter((r) => r.mode !== 'shadow').length,
   };
   if (timeline !== null) {
     totalResult.session = options.session;
@@ -344,13 +292,10 @@ function summaryText(w) {
   const lines = [];
   lines.push(`jev_outcome_labels: period ${w.period.from ?? 'unknown'} to ${w.period.to ?? 'unknown'}, journal rows: applied ${w.journal_rows.applied} in ${w.journal_rows.applied_files} files, agent-type ${w.journal_rows.agent_type} in ${w.journal_rows.agent_type_files} files, unreadable rows: ${w.unreadable_rows}`);
   for (const p of w.points) {
-    lines.push(`point ${p.point}: n=${p.total.n}, labelled ${p.total.labelled}/${p.total.n} (${p.total.labelled > 0 && p.total.n > 0 ? (100 * p.total.labelled / p.total.n).toLocaleString('en-US', { maximumFractionDigits: 1 }) : '0'} %), undetermined ${p.total.undetermined} (outside the denominator), executed ${p.total.executed}, ignored ${p.total.ignored}, would-deny (shadow) ${p.total.would_deny}, outside verdict ${p.total.outside_verdict}, period ${p.period.from ?? '?'} to ${p.period.to ?? '?'}`);
+    lines.push(`point ${p.point}: n=${p.total.n}, labelled ${p.total.labelled}/${p.total.n} (${p.total.labelled > 0 && p.total.n > 0 ? (100 * p.total.labelled / p.total.n).toLocaleString('en-US', { maximumFractionDigits: 1 }) : '0'} %), undetermined ${p.total.undetermined} (outside the denominator), executed ${p.total.executed}, ignored ${p.total.ignored}, would-deny (shadow) ${p.total.would_deny}, period ${p.period.from ?? '?'} to ${p.period.to ?? '?'}`);
     lines.push(`  executed share on the point: ${p.total.assessment} (k=${p.total.executed_share.k}, n=${p.total.executed_share.n}; threshold ${p.total.assessment === 'too little data' ? '30 labels (min_support)' : ''})`);
-    for (const g of p.groups) {
-      lines.push(`  group spec_version=${g.spec_version} jev_model=${g.jev_model}: n=${g.n}, labelled ${g.labelled}/${g.n}, undetermined ${g.undetermined}, executed ${g.executed}, ignored ${g.ignored}, would-deny ${g.would_deny}, outside verdict ${g.outside_verdict}, period ${g.period.from ?? '?'} to ${g.period.to ?? '?'}`);
-      lines.push(`  label thresholds: DEEP 20: ${g.thresholds.deep20}, min_support 30: ${g.thresholds.min_support}`);
-      lines.push(`  last 10: no effect (ignored) ${g.thresholds.last10.ignored} of ${g.thresholds.last10.labelled} labelled (of the last ${g.thresholds.last10.of_last}); threshold (c) 70 %: unapproved proposal, a number only`);
-    }
+    lines.push(`  label thresholds: DEEP 20: ${p.thresholds.deep20}, min_support 30: ${p.thresholds.min_support}`);
+    lines.push(`  last 10: no effect (ignored) ${p.thresholds.last10.ignored} of ${p.thresholds.last10.labelled} labelled (of the last ${p.thresholds.last10.of_last}); threshold (c) 70 %: unapproved proposal, a number only`);
   }
   if (w.session_timeline) {
     lines.push(`decision timeline of session ${w.session}: ${w.session_timeline.length} decisions`);
