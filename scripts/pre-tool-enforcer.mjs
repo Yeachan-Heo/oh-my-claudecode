@@ -3282,8 +3282,12 @@ function planWritePathAllowed(filePath, cwd) {
 // The switch files of lib/tool-policy.mjs (scopePath): the project, the local and the user file. Same paths, kept here so that the
 // catalog module stays unloaded while none of them exists.
 function toolPolicySwitchFileExists(cwd) {
-  return [join(cwd, '.omc', 'tool-policies.json'), join(cwd, '.omc', 'tool-policies.local.json'), join(homedir(), '.omc', 'tool-policies.json')]
-    .some((path) => existsSync(path));
+  // The project switch files sit in the project root, an ancestor of cwd, so every ancestor is checked (a superset of the root).
+  for (let dir = cwd; ; dir = join(dir, '..')) {
+    if (existsSync(join(dir, '.omc', 'tool-policies.json')) || existsSync(join(dir, '.omc', 'tool-policies.local.json'))) return true;
+    if (join(dir, '..') === dir) break;
+  }
+  return existsSync(join(homedir(), '.omc', 'tool-policies.json'));
 }
 
 // One row of a guard's log: <point>.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev.

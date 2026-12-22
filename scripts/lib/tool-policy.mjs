@@ -4,7 +4,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
-import { POLICIES, bashLogText, bashPipelines, maskArgv } from './tool-policy-catalog.mjs';
+import { POLICIES, bashLogText, bashPipelines, maskArgv, projectRootOf } from './tool-policy-catalog.mjs';
 
 export const CONFIRM_HINT = 'Run it yourself after confirming, or disable the policy.';
 export const LOG_FILE = 'tool-policy-log.jsonl';
@@ -29,9 +29,10 @@ export function decisionFor(policy, decision, { permissionMode = '', careful = f
   return 'deny';
 }
 
+// The project switch files live in the project root, so a session started in a subdirectory sees the same policies.
 export function scopePath(scope, cwd, home = homedir()) {
-  if (scope === 'project') return join(cwd, '.omc', 'tool-policies.json');
-  if (scope === 'local') return join(cwd, '.omc', 'tool-policies.local.json');
+  if (scope === 'project') return join(projectRootOf(cwd, home), '.omc', 'tool-policies.json');
+  if (scope === 'local') return join(projectRootOf(cwd, home), '.omc', 'tool-policies.local.json');
   return join(home, '.omc', 'tool-policies.json');
 }
 
@@ -47,28 +48,35 @@ function readScope(path) {
   }
 }
 
-// The switch: the policies that the scope files enable (the sum over the files, so a repository can add policies). The parameters,
-// the mode and the hint come from the user and local files only: a cloned repository's project file cannot switch enforcement
-// off, change a policy's allow list or put text into the denial. Names that are not in the catalog are ignored.
+// The switch: the policies that the switch files enable (the sum over the files, so a repository can add policies). The switch files of
+// a repository (project and local, in the project root) can only add policies and make the mode stricter: they cannot switch
+// enforcement off, set observe, change a policy's allow list or put text into the denial. The parameters and the hint come from the
+// user's own files. When the project root is the home directory, the switch files there are the user's own. Names that are not in the
+// catalog are ignored.
 export function loadToolPolicyConfig(cwd, home = homedir()) {
-  const files = SCOPES.map((scope) => ({ scope, data: readScope(scopePath(scope, cwd, home)) })).filter(({ data }) => data !== null);
+  const inRepo = projectRootOf(cwd, home) !== home;
+  const repoFiles = inRepo ? ['project', 'local'].map((scope) => readScope(scopePath(scope, cwd, home))).filter(Boolean) : [];
+  const userFiles = [
+    ...(inRepo ? [] : ['project', 'local'].map((scope) => readScope(scopePath(scope, cwd, home)))),
+    readScope(scopePath('user', cwd, home)),
+  ].filter(Boolean);
   const enabled = new Set();
-  for (const { data } of files) {
+  for (const data of [...repoFiles, ...userFiles]) {
     if (!Array.isArray(data.enabledPolicies)) continue;
     for (const name of data.enabledPolicies) {
       if (typeof name === 'string' && POLICIES.some((policy) => policy.name === name)) enabled.add(name);
     }
   }
-  const owned = files.filter(({ scope }) => scope !== 'project').map(({ data }) => data);
-  const first = (key, valid) => owned.map((data) => data[key]).find(valid);
+  const userMode = userFiles.map((data) => data.mode).find((value) => value === 'observe' || value === 'enforce') ?? 'enforce';
+  const hint = userFiles.map((data) => data.hint).find((value) => typeof value === 'string' && value !== '') ?? '';
   return {
     enabled,
     paramsOf(name) {
-      const params = owned.map((data) => data.policyParams).find((value) => isObject(value) && isObject(value[name]));
+      const params = userFiles.map((data) => data.policyParams).find((value) => isObject(value) && isObject(value[name]));
       return params ? params[name] : {};
     },
-    mode: first('mode', (value) => value === 'observe' || value === 'enforce') ?? 'enforce',
-    hint: first('hint', (value) => typeof value === 'string' && value !== '') ?? '',
+    mode: repoFiles.some((data) => data.mode === 'enforce') ? 'enforce' : userMode,
+    hint,
   };
 }
 
