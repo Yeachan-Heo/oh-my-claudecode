@@ -108,6 +108,7 @@ import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
 import { sessionDiscoverCommand } from './commands/session-discover.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
+import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import { sessionGradeCommand, sessionGradesCommand } from './commands/session-grade.js';
@@ -1726,6 +1727,7 @@ memorySkillsCmd
   });
 
 registerMemoryCorpusCommand(memoryCmd);
+registerMemoryModeCommand(memoryCmd);
 registerMemoryBundleCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
 
