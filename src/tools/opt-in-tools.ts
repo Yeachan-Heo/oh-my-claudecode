@@ -52,7 +52,6 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
-  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.SANDBOX]: 'sandbox: sandbox_snapshot, _fork, _destroy, _release, _list fork the tree into worktrees.',
   [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends a protected effect to the provider.',
 };
