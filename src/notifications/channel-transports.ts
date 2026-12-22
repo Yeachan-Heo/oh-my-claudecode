@@ -89,7 +89,7 @@ interface TelegramReply {
 
 /** Chat text, masked as conversation text: a token the assistant quoted never reaches the chat. */
 function maskChatText(text: string): string {
-  return redactTokens(text, { keyShapes: true, prose: true });
+  return redactTokens(text, { keyShapes: true, tokenShapedAuthorization: true });
 }
 
 /** Slack text with the characters its mrkdwn parser reads as markup or as a mention escaped. */

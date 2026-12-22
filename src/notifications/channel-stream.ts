@@ -231,7 +231,7 @@ function readNewAssistantTexts(turn: Turn, path: string, since: string): Array<{
     }
     if (entry.type !== 'assistant' || entry.isSidechain === true || entry.isMeta === true) continue;
     if (typeof entry.timestamp !== 'string' || !(Date.parse(entry.timestamp) >= sinceMs)) continue;
-    const text = redactTokens(textOf(entry).trim(), { keyShapes: true, prose: true });
+    const text = redactTokens(textOf(entry).trim(), { keyShapes: true, tokenShapedAuthorization: true });
     if (!text) continue;
     texts.push({ id: typeof entry.uuid === 'string' ? entry.uuid : `${entry.timestamp}\n${text}`, text });
   }

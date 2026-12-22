@@ -35,7 +35,7 @@ const FIELD_MAX = { tool: TOOL_NAME_MAX, arg: TOOL_ARG_MAX, text: TEXT_MAX, erro
 const ARG_SECRET_RULES = [
   [/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1****@'],
   [/(\s-u\s+)(?=\S*:)\S+/g, '$1****'],
-  [/(\s--user[= ]?)(?=\S*:)\S+/g, '$1****'],
+  [/(\s--user(?:=|\s+))(?=\S*:)\S+/g, '$1****'],
   [/(\s--?(?:password|passwd|token|secret|api-key)[= ]?)(?:"[^"]*"|'[^']*'|\S+)/gi, '$1****'],
   [/(\bsshpass\s+-p\s*)(?:"[^"]*"|'[^']*'|\S+)/g, '$1****'],
   [/(\bX-API-Key:\s*)[^\s"']+/gi, '$1****'],
@@ -84,7 +84,7 @@ function maskToolArgSecrets(value) {
 /** A field with its secrets masked: a tool argument by the argument rules, assistant text as conversation text. */
 function redactField(key, value) {
   if (key === 'arg') return redactTokens(maskToolArgSecrets(value), { keyShapes: true });
-  if (key === 'text') return redactTokens(value, { keyShapes: true, prose: true });
+  if (key === 'text') return redactTokens(value, { keyShapes: true, tokenShapedAuthorization: true });
   return redactTokens(value);
 }
 

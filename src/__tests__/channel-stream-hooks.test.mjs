@@ -108,9 +108,23 @@ describe('channel stream hook rows', () => {
       proj,
     );
     const [redacted, long] = rowsOf('s-tool').slice(-2);
-    expect(redacted).toMatchObject({ kind: 'tool', tool: 'Bash', arg: 'echo sk-ant-api****' });
+    expect(redacted).toMatchObject({ kind: 'tool', tool: 'Bash', arg: 'echo sk-****' });
     expect(long.arg).toHaveLength(120);
     expect(long.arg.startsWith('ls aaa')).toBe(true);
+  });
+
+  it('leaves a --user-data-dir flag unmasked by the --user rule', () => {
+    enable();
+    recordChannelStreamRow('PostToolUse', { session_id: 's-userdir', cwd: proj, tool_name: 'Bash', tool_input: { command: 'chrome --user-data-dir=C:/tmp/x' } }, proj);
+    const [row] = rowsOf('s-userdir');
+    expect(row.arg).toBe('chrome --user-data-dir=C:/tmp/x');
+  });
+
+  it('masks a token-shaped Bearer value in the end row of an assistant message', () => {
+    enable();
+    recordChannelStreamRow('Stop', { session_id: 's-bearer', cwd: proj, last_assistant_message: 'use Bearer 9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c now' }, proj);
+    const [row] = rowsOf('s-bearer');
+    expect(row).toMatchObject({ kind: 'end', text: 'use Bearer **** now' });
   });
 
   it('masks the secrets in a tool argument that the token rules do not match', () => {

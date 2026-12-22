@@ -456,6 +456,50 @@ describe('channel stream over Discord and Slack', () => {
   });
 });
 
+describe('chat text masking on the send path', () => {
+  const sendMasked = async (text: string): Promise<string> => {
+    await telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp).sendText(text, false);
+    return String(calls.filter((call) => call.method === 'sendMessage').at(-1)?.body.text);
+  };
+
+  // Each secret is written in parts so that this file holds no whole credential.
+  it.each([
+    ['an Anthropic key', `key sk-ant-api03-${'Z'.repeat(20)}`, ['Z'.repeat(20)]],
+    ['a generic sk- key', `token sk-${'Q'.repeat(24)} end`, ['Q'.repeat(24)]],
+    ['a GitHub token', `push ghp_${'a'.repeat(36)} now`, ['a'.repeat(36)]],
+    ['a JWT', 'jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dGhpc2lzYXNpZ25hdHVyZQ done', ['eyJzdWIi', 'dGhpc2lz']],
+    ['a Bearer token of hex', 'use Bearer 9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c now', ['9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c']],
+    ['a Bot token', 'connect with Bot 1234567890abcdefghijklmnop now', ['1234567890abcdefghijklmnop']],
+    ['a secret-shaped assignment', 'API_KEY=abcd1234efgh5678', ['abcd1234efgh5678']],
+    ['a password named in prose', 'the password: hunter2 is set', ['hunter2']],
+  ])('masks %s before the chat gets it', async (_label, text, secrets) => {
+    const sent = await sendMasked(text);
+    for (const secret of secrets) expect(sent).not.toContain(secret);
+  });
+
+  it('leaves a plain sentence without an assignment word unchanged', async () => {
+    expect(await sendMasked('Ran 3 checks, all green.')).toBe('Ran 3 checks, all green.');
+  });
+
+  // Known over-mask: redactTokens masks the value of every NAME that contains KEY, TOKEN, PASS and the like, so these
+  // plain sentences lose a value. It.fails keeps the gap visible: drop .fails once redact.ts tells a secret-shaped value apart.
+  it.fails('leaves "Tests passed: 42, failed: 0" unchanged', async () => {
+    expect(await sendMasked('Tests passed: 42, failed: 0')).toBe('Tests passed: 42, failed: 0');
+  });
+
+  it.fails('leaves "const key = items[0];" unchanged', async () => {
+    expect(await sendMasked('const key = items[0];')).toBe('const key = items[0];');
+  });
+
+  it.fails('leaves "tokens = countTokens(text)" unchanged', async () => {
+    expect(await sendMasked('tokens = countTokens(text)')).toBe('tokens = countTokens(text)');
+  });
+
+  it.fails('leaves "function get(key: string): number" unchanged', async () => {
+    expect(await sendMasked('function get(key: string): number')).toBe('function get(key: string): number');
+  });
+});
+
 describe('channel stream text blocks and the acceptance run over Telegram', () => {
   const typingCalls = () => calls.filter((call) => call.method === 'sendChatAction');
   const sentMessages = () => calls.filter((call) => call.method === 'sendMessage').map((call) => String(call.body.text));
@@ -517,7 +561,7 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     writeTranscript(transcript, [{ uuid: 'mask1-a1', text: `key ${secret} here` }]);
     recordChannelStreamRow('Stop', { session_id: 'mask1', cwd: proj, last_assistant_message: `key ${secret} here` }, proj);
     await stream.tick(1000);
-    expect(sentMessages().join('\n')).toContain('key sk-ant-api****');
+    expect(sentMessages()).toEqual(['key sk-**** here']);
     expect(sentMessages().join('\n')).not.toContain('Z'.repeat(20));
   });
 
