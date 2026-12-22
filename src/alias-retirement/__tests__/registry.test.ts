@@ -121,6 +121,8 @@ describe('alias-retirement registry', () => {
     // Raised 120 -> 119 canonical when aside, import-session, migrate-config,
     // ui-design-qa shipped as real skill directories; additions, not alias
     // retirements.
+    // Raised 116 -> 117 canonical when session-audit shipped as a real skill
+    // directory; an addition, not an alias retirement.
     // Raised 122 -> 120 canonical when session-audit shipped as real skill
     // directories; additions, not alias retirements.
     const all = createBuiltinSkills();
