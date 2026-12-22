@@ -14,6 +14,7 @@ import { spawnSync } from 'child_process';
 
 const OPEN_PR_LIMIT = 50;
 const MERGED_PR_LIMIT = 10;
+const MERGED_PR_FETCH_LIMIT = 100;
 const ISSUE_LIMIT = 50;
 const RELEASE_LIMIT = 5;
 const GH_TIMEOUT_MS = 60_000;
@@ -198,6 +199,8 @@ export interface RepoRecapData {
   ownAuthors: OwnAuthors;
   /** A list that reached its gh limit: its count is a floor, not the total. */
   truncated: { openPullRequests: boolean; openIssues: boolean };
+  /** Set when the repository has issues turned off: issues is then empty and gh was not asked for them. */
+  issuesDisabled?: boolean;
 }
 
 export type RepoRecapResult = { ok: true; data: RepoRecapData } | { ok: false; reason: string };
@@ -223,33 +226,37 @@ export function collectRepoRecap(options: RepoRecapOptions, runner: GhRunner = d
 function readRecap(options: RepoRecapOptions, runner: GhRunner): RepoRecapData {
   const run = (args: string[]): GhExecResult => runner(args, options.cwd);
 
-  const auth = run(['auth', 'status']);
-  if (auth.status !== 0) {
-    throw new RecapError(`gh auth status failed; run "gh auth login" if you are not logged in:\n${auth.stderr.trim().slice(0, 400)}`);
+  const view = run(['repo', 'view', ...(options.repo ? [options.repo] : []), '--json', 'nameWithOwner,url,hasIssuesEnabled']);
+  if (view.status !== 0) {
+    throw new RecapError(`cannot read repo view; run "gh auth login" if you are not logged in:\n${view.stderr.trim().slice(0, 400)}`);
   }
 
-  const repo = parseRepo(must(run(['repo', 'view', ...(options.repo ? [options.repo] : []), '--json', 'nameWithOwner,url']), 'repo view'));
-  const scope = ['--repo', repo.nameWithOwner];
+  const { repo, hasIssues } = parseRepo(view.stdout);
+  const host = hostOf(repo.url);
+  const scope = ['--repo', `${host}/${repo.nameWithOwner}`];
 
   const rawOpenPrs = parseArray<RawPr>(
     must(run(['pr', 'list', '--state', 'open', '--limit', String(OPEN_PR_LIMIT), '--json', 'number,title,author,createdAt,url,additions,changedFiles,reviewDecision,isDraft,files', ...scope]), 'pr list'),
     'pr list',
   );
-  const rawIssues = parseArray<RawIssue>(
-    must(run(['issue', 'list', '--state', 'open', '--limit', String(ISSUE_LIMIT), '--json', 'number,title,author,createdAt,url,labels,assignees', ...scope]), 'issue list'),
-    'issue list',
-  );
+  const rawIssues = hasIssues
+    ? parseArray<RawIssue>(
+        must(run(['issue', 'list', '--state', 'open', '--limit', String(ISSUE_LIMIT), '--json', 'number,title,author,createdAt,url,labels,assignees', ...scope]), 'issue list'),
+        'issue list',
+      )
+    : [];
   const releases = parseArray<RawRelease>(
-    must(run(['release', 'list', '--limit', String(RELEASE_LIMIT), '--json', 'tagName,name,publishedAt,isPrerelease', ...scope]), 'release list'),
+    must(run(['release', 'list', '--exclude-drafts', '--limit', String(RELEASE_LIMIT), '--json', 'tagName,name,publishedAt,isPrerelease', ...scope]), 'release list'),
     'release list',
   ).map((raw) => ({ tagName: raw.tagName, name: raw.name, publishedAt: raw.publishedAt, isPrerelease: raw.isPrerelease }));
   const mergedRaw = parseArray<RawMergedPr>(
-    must(run(['pr', 'list', '--state', 'merged', '--limit', String(MERGED_PR_LIMIT), '--json', 'number,title,author,mergedAt,url', ...scope]), 'merged pr list'),
+    must(run(['pr', 'list', '--state', 'merged', '--search', 'sort:updated-desc', '--limit', String(MERGED_PR_FETCH_LIMIT), '--json', 'number,title,author,mergedAt,url', ...scope]), 'merged pr list'),
     'merged pr list',
   );
-  const mergedPullRequests = mergedRaw.map(toMergedPr);
+  // gh orders the fetch by update time, so the recent merges are picked from it and then ordered by merge date.
+  const mergedPullRequests = mergedRaw.map(toMergedPr).sort((a, b) => b.mergedAt.localeCompare(a.mergedAt)).slice(0, MERGED_PR_LIMIT);
 
-  const collaborators = run(['api', `repos/${repo.nameWithOwner}/collaborators`, '--paginate', '--jq', '.[].login']);
+  const collaborators = run(['api', `repos/${repo.nameWithOwner}/collaborators`, '--hostname', host, '--paginate', '--jq', '.[].login']);
   const ownAuthors: OwnAuthors = collaborators.status === 0
     ? { source: 'collaborators', logins: lines(collaborators.stdout) }
     : {
@@ -258,10 +265,19 @@ function readRecap(options: RepoRecapOptions, runner: GhRunner): RepoRecapData {
         note: `collaborators unavailable (${firstLine(collaborators.stderr)}); own PRs are authors of recently merged PRs`,
       };
 
+  const openPrs = rawOpenPrs.map((raw) => {
+    const pr = toOpenPr(raw);
+    if (raw.changedFiles <= pr.files.length) return pr;
+    // gh returns at most 100 files per PR: the rest come from the REST files endpoint.
+    const listing = run(['api', `repos/${repo.nameWithOwner}/pulls/${raw.number}/files`, '--hostname', host, '--paginate', '--jq', '.[].filename']);
+    return { ...pr, files: lines(must(listing, `files of PR #${raw.number}`)) };
+  });
+
   return {
     repo,
-    pullRequests: classifyPrs(rawOpenPrs.map(toOpenPr), new Set(ownAuthors.logins)),
+    pullRequests: classifyPrs(openPrs, new Set(ownAuthors.logins)),
     issues: rawIssues.map(toIssue),
+    ...(hasIssues ? {} : { issuesDisabled: true }),
     releases,
     mergedPullRequests,
     ownAuthors,
@@ -366,12 +382,25 @@ function parseArray<T>(stdout: string, what: string): T[] {
   return value as T[];
 }
 
-function parseRepo(stdout: string): RepoRef {
-  const value = parseJson(stdout, 'repo view') as Partial<RepoRef> | null;
+function parseRepo(stdout: string): { repo: RepoRef; hasIssues: boolean } {
+  const value = parseJson(stdout, 'repo view') as (Partial<RepoRef> & { hasIssuesEnabled?: boolean }) | null;
   if (!value || typeof value.nameWithOwner !== 'string' || typeof value.url !== 'string') {
     throw new RecapError('cannot parse gh repo view output');
   }
-  return { nameWithOwner: value.nameWithOwner, url: value.url };
+  return {
+    repo: { nameWithOwner: value.nameWithOwner, url: value.url },
+    // Read as enabled when gh does not say, so the list is still asked for.
+    hasIssues: value.hasIssuesEnabled !== false,
+  };
+}
+
+/** The host of the repository URL: gh calls go to the host the repository lives on, GitHub Enterprise included. */
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    throw new RecapError(`cannot read the host of repository URL ${url}`);
+  }
 }
 
 function lines(text: string): string[] {

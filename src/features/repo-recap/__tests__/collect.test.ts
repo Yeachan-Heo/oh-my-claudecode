@@ -145,7 +145,6 @@ describe('collectRepoRecap', () => {
   const collaborators = ok('alice\nbob\n');
 
   const fullRoutes = (): Array<[string, GhExecResult]> => [
-    ['auth status', ok('Logged in')],
     ['repo view', repoView],
     ['pr list --state open', openPrs],
     ['issue list --state open', issues],
@@ -155,7 +154,7 @@ describe('collectRepoRecap', () => {
   ];
 
   it('stops with a login hint when gh is not authenticated', () => {
-    const { runner } = fakeGh([['auth status', fail('You are not logged into any GitHub hosts.')]]);
+    const { runner } = fakeGh([['repo view', fail('You are not logged into any GitHub hosts.')]]);
     const result = collectRepoRecap({ cwd: '/tmp' }, runner);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toMatch(/gh auth login/);
@@ -181,8 +180,59 @@ describe('collectRepoRecap', () => {
   it('passes --repo through to gh repo view and scopes later calls to the resolved name', () => {
     const { runner, calls } = fakeGh(fullRoutes());
     collectRepoRecap({ cwd: '/tmp', repo: 'o/r' }, runner);
-    expect(calls.find((c) => c[0] === 'repo')).toEqual(['repo', 'view', 'o/r', '--json', 'nameWithOwner,url']);
-    expect(calls.filter((c) => c[0] === 'pr' && c[1] === 'list').every((c) => c.slice(-2).join(' ') === '--repo o/r')).toBe(true);
+    expect(calls.find((c) => c[0] === 'repo')).toEqual(['repo', 'view', 'o/r', '--json', 'nameWithOwner,url,hasIssuesEnabled']);
+    expect(calls.filter((c) => c[0] === 'pr' && c[1] === 'list').every((c) => c.slice(-2).join(' ') === '--repo github.com/o/r')).toBe(true);
+  });
+
+  it('reads a GitHub Enterprise repository from its own host, for every call', () => {
+    const ghe = ok(JSON.stringify({ nameWithOwner: 'o/r', url: 'https://ghe.firma.com/o/r' }));
+    const { runner, calls } = fakeGh(fullRoutes().map(([p, r]): [string, GhExecResult] => (p === 'repo view' ? [p, ghe] : [p, r])));
+    const result = collectRepoRecap({ cwd: '/tmp' }, runner);
+    expect(result.ok).toBe(true);
+    const repoCalls = calls.filter((c) => c[0] === 'pr' || c[0] === 'issue' || c[0] === 'release');
+    expect(repoCalls.length).toBeGreaterThan(0);
+    expect(repoCalls.every((c) => c.slice(-2).join(' ') === '--repo ghe.firma.com/o/r')).toBe(true);
+    const apiCalls = calls.filter((c) => c[0] === 'api');
+    expect(apiCalls.length).toBeGreaterThan(0);
+    expect(apiCalls.every((c) => c[c.indexOf('--hostname') + 1] === 'ghe.firma.com')).toBe(true);
+  });
+
+  it('skips the issue list and says so when the repository has issues turned off', () => {
+    const forked = ok(JSON.stringify({ nameWithOwner: 'o/r', url: 'https://github.com/o/r', hasIssuesEnabled: false }));
+    const { runner, calls } = fakeGh(fullRoutes().map(([p, r]): [string, GhExecResult] => (p === 'repo view' ? [p, forked] : [p, r])));
+    const result = collectRepoRecap({ cwd: '/tmp' }, runner);
+    expect(result.ok).toBe(true);
+    expect(calls.some((c) => c[0] === 'issue')).toBe(false);
+    expect(result.ok ? result.data.issuesDisabled : undefined).toBe(true);
+    expect(result.ok ? result.data.issues : undefined).toEqual([]);
+  });
+
+  it('orders recently merged PRs by merge date, and asks gh for them by update time', () => {
+    const merged = ok(JSON.stringify([
+      { number: 2, title: 'Merged last week', author: { login: 'ben' }, mergedAt: '2026-12-10T10:00:00Z', url: 'https://github.com/o/r/pull/2' },
+      { number: 1, title: 'Merged today', author: { login: 'ann' }, mergedAt: '2026-12-21T10:00:00Z', url: 'https://github.com/o/r/pull/1' },
+    ]));
+    const { runner, calls } = fakeGh(fullRoutes().map(([p, r]): [string, GhExecResult] => (p === 'pr list --state merged' ? [p, merged] : [p, r])));
+    const result = collectRepoRecap({ cwd: '/tmp' }, runner);
+    expect(result.ok ? result.data.mergedPullRequests.map((pr) => pr.number) : []).toEqual([1, 2]);
+    expect(calls.find((c) => c[0] === 'pr' && c[3] === 'merged')).toContain('sort:updated-desc');
+  });
+
+  it('asks gh for releases without drafts', () => {
+    const { runner, calls } = fakeGh(fullRoutes());
+    collectRepoRecap({ cwd: '/tmp' }, runner);
+    expect(calls.find((c) => c[0] === 'release')).toContain('--exclude-drafts');
+  });
+
+  it('reads the full file list of a PR that gh cuts at 100 files', () => {
+    const wide = ok(JSON.stringify([rawPr(7, 'alice', 10, 150, Array.from({ length: 100 }, (_, i) => `f${i}.ts`))]));
+    const { runner, calls } = fakeGh([
+      ...fullRoutes().map(([p, r]): [string, GhExecResult] => (p === 'pr list --state open' ? [p, wide] : [p, r])),
+      ['api repos/o/r/pulls/7/files', ok('f100.ts\n')],
+    ]);
+    const result = collectRepoRecap({ cwd: '/tmp' }, runner);
+    expect(result.ok).toBe(true);
+    expect(calls.some((c) => c[0] === 'api' && c[1] === 'repos/o/r/pulls/7/files')).toBe(true);
   });
 
   it('falls back to merged PR authors when collaborators is forbidden', () => {
