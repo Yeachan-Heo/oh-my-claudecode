@@ -2431,6 +2431,10 @@ program
 program
   .command('hub [subcommand] [args...]')
   .description('Browser hub: serve (needs OMC_HUB=1)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
     const { hubCommand } = await import('./commands/hub.js');
     process.exitCode = await hubCommand(subcommand, args ?? []);
   });
