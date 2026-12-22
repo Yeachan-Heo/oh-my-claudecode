@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import {
   buildWorkerArgv,
@@ -18,8 +18,19 @@ const NEW_PROVIDERS = ['opencode', 'blackbox', 'openhands'] as const;
 
 const tempDirs: string[] = [];
 
+// Captured before any test stubs HOME.
+const REAL_HOME = homedir();
+
 function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+// A binary the PATH check must accept cannot sit under the temp dir: resolveBinaryPath refuses /tmp and /var/tmp
+// (UNTRUSTED_PATH_PATTERNS), so such a fixture would read as "not found".
+function homeDir(prefix: string): string {
+  const dir = mkdtempSync(join(REAL_HOME, prefix));
   tempDirs.push(dir);
   return dir;
 }
@@ -91,7 +102,7 @@ describe('external CLI providers opencode, blackbox and openhands', () => {
     const home = tempDir('omc-team-oh-ok-home-');
     mkdirSync(join(home, '.openhands'), { recursive: true });
     writeFileSync(join(home, '.openhands', 'settings.json'), '{}', 'utf8');
-    const binDir = writeFakeBinary(tempDir('omc-team-oh-ok-bin-'), 'openhands');
+    const binDir = writeFakeBinary(homeDir('.omc-team-oh-ok-bin-'), 'openhands');
     vi.stubEnv('HOME', home);
     vi.stubEnv('PATH', `${binDir}${delimiter}${process.env.PATH ?? ''}`);
     expect(() => validateCliAvailable('openhands')).not.toThrow();
