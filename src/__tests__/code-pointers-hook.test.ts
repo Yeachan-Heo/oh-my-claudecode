@@ -276,6 +276,9 @@ describe('code-pointers module', () => {
   it('hardens the Windows executable search before the pointer module is loaded', () => {
     expect(source).toMatch(/^import \{ hardenWindowsExeSearch \} from '\.\/windows-search\.mjs';$/m);
     expect(source).toMatch(/^\s*hardenWindowsExeSearch\(\);$/m);
-    expect(source.indexOf('hardenWindowsExeSearch();')).toBeLessThan(source.indexOf("import('../../dist/"));
+    const hardenAt = source.indexOf('hardenWindowsExeSearch();');
+    const loadAt = source.indexOf("import(new URL('../../dist/");
+    expect(loadAt).not.toBe(-1);
+    expect(hardenAt).toBeLessThan(loadAt);
   });
 });
