@@ -78,6 +78,11 @@ describe('verify-pr container', () => {
     }
   });
 
+  it('starts the container detached, so the start call returns while the container keeps running', () => {
+    startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000, startTimeoutMs: 2000 });
+    expect(runArgs().slice(0, 2)).toEqual(['run', '-d']);
+  });
+
   it('forwards only the allowlisted environment into the container', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
     const args = runArgs();

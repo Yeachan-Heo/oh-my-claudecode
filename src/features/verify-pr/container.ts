@@ -18,6 +18,7 @@ import type { PrepareContext } from './prepare.js';
 export const CONTAINER_IMAGE = 'node:22-bookworm';
 export const CONTAINER_HOME = '/tmp/home';
 const NONCE_FILE = '.omc-verify-nonce';
+const START_TIMEOUT_MS = 120_000;
 /** The only host variables forwarded into the container; `CI=1` is set literally. */
 const FORWARDED_ENV = ['PATH', 'LANG'];
 /** Host-written files: the scan covers what the PR code produced, not the host's own records. */
@@ -72,11 +73,13 @@ export function startContainer(options: {
   uid: number;
   gid: number;
   image?: string;
+  /** Host-side limit on the `run` call: it stops a hung docker client, the container itself is detached. */
+  startTimeoutMs?: number;
 }): ContainerGate {
   const { context, runtime } = options;
   const image = options.image ?? CONTAINER_IMAGE;
   const name = `omc-verify-${context.pr}-${basename(context.roundDir)}`;
-  const argv = buildContainerRunArgv({
+  const [subcommand, ...rest] = buildContainerRunArgv({
     name,
     image,
     workspace: join(context.roundDir, 'clone'),
@@ -88,8 +91,13 @@ export function startContainer(options: {
     gid: options.gid,
     providerArgv: ['sleep', 'infinity'],
   });
-  const run = runtimeCall(runtime, argv);
-  if (run.status !== 0) throw new Error(`container start failed: ${(run.stderr ?? run.error?.message ?? '').trim()}`);
+  // Detached: a foreground `run` would hold this call until the sleeping container ends, which it never does.
+  const run = runtimeCall(runtime, [subcommand, '-d', ...rest], undefined, options.startTimeoutMs ?? START_TIMEOUT_MS);
+  if (run.status !== 0) {
+    // A run that hit its limit may still have created the container; remove it by name.
+    runtimeCall(runtime, ['rm', '-f', name]);
+    throw new Error(`container start failed: ${(run.stderr ?? run.error?.message ?? '').trim()}`);
+  }
 
   try {
     const nonce = randomBytes(32).toString('hex');

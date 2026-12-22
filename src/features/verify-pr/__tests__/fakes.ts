@@ -45,6 +45,8 @@ const home = fs.readFileSync(path.join(dir, 'container-home.txt'), 'utf8').trim(
 const rewrite = (s) => s.split('/tmp/home').join(home);
 fs.appendFileSync(path.join(dir, 'docker.log'), JSON.stringify({ args, envKeys: Object.keys(process.env).sort() }) + '\\n');
 const sub = args[0];
+// A foreground `run` holds the caller until the container ends, which a sleeping container never does.
+if (sub === 'run' && !args.includes('-d')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 if (sub === 'run' || sub === 'rm') {
   process.stdout.write('fake-container-id\\n');
   process.exit(0);
