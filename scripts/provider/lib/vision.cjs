@@ -26,11 +26,14 @@ const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const SETTINGS_FILE = join('route', 'vision-settings.json');
 
 // A request the gateway cannot serve as asked; status and message go to the client, the message holds no key or body text.
+// providerStatus: the status the provider answered on the last failed bridge call (null when none), so the gateway can apply its
+// account pool rules to the refusal.
 class VisionError extends Error {
-  constructor(status, message) {
+  constructor(status, message, providerStatus = null) {
     super(message);
     this.name = 'VisionError';
     this.status = status;
+    this.providerStatus = providerStatus;
   }
 }
 
@@ -152,39 +155,58 @@ function remember(key, entry) {
 
 // Text of one image from the vision model (the bridge). Throws VisionError 502 when every attempt fails; only the status of
 // the failed call is named, never its text.
-async function askVision(profile, ref, image, { env, timeoutMs, apiKey, signal }) {
+async function askVision(profile, ref, image, { env, timeoutMs, apiKey }) {
   const request = { max_tokens: 1024, messages: [{ role: 'user', content: [image, { type: 'text', text: DESCRIBE_PROMPT }] }] };
   let status = null;
   for (let attempt = 0; attempt < BRIDGE_ATTEMPTS; attempt++) {
     try {
-      const answer = await callModel(profile, ref, request, { env, timeoutMs, apiKey, signal });
+      const answer = await callModel(profile, ref, request, { env, timeoutMs, apiKey });
       const text = Array.isArray(answer.content)
         ? answer.content.filter((block) => isObject(block) && block.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n').trim()
         : '';
       if (text !== '') return text.slice(0, DESCRIPTION_LIMIT);
     } catch (error) {
-      // retried below; the error text can hold the request, so only the status is kept. A cut-off call is not retried.
-      if (signal?.aborted) throw error;
+      // retried below; the error text can hold the request, so only the status is kept
       status = error.status ?? status;
     }
   }
-  throw new VisionError(502, status === null ? 'vision bridge failed' : `vision bridge failed (provider answered ${status})`);
+  throw new VisionError(502, status === null ? 'vision bridge failed' : `vision bridge failed (provider answered ${status})`, status);
 }
 
 // Text of one image, from the cache when the image was described before (or is being described: concurrent requests share
-// one call). A failed call is dropped from the cache, so the next request tries again.
-async function describe(profile, ref, image, { env, timeoutMs, apiKey, signal }) {
+// one call). The shared call is tied to no request: a client that goes away stops waiting (waitFor), and the call goes on for the
+// others. A failed call is dropped from the cache, so the next request tries again.
+function describe(profile, ref, image, { env, timeoutMs, apiKey, signal }) {
   const key = descriptionKey(ref, image);
-  const cached = descriptionCache.get(key);
-  if (cached !== undefined) return remember(key, cached);
-  const pending = askVision(profile, ref, image, { env, timeoutMs, apiKey, signal });
-  remember(key, pending);
-  try {
-    return await pending;
-  } catch (error) {
-    if (descriptionCache.get(key) === pending) descriptionCache.delete(key);
-    throw error;
+  let pending = descriptionCache.get(key);
+  if (pending === undefined) {
+    pending = askVision(profile, ref, image, { env, timeoutMs, apiKey }).catch((error) => {
+      if (descriptionCache.get(key) === pending) descriptionCache.delete(key);
+      throw error;
+    });
   }
+  remember(key, pending);
+  return waitFor(pending, signal);
+}
+
+// The answer of a shared call for one request. The request's own signal ends its wait with the abort reason and leaves the call running.
+function waitFor(pending, signal) {
+  if (!signal) return pending;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('request aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    pending.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 // The body to send for an image request, or null when it goes as it came (no images, or a model that reads images).

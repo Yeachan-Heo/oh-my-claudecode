@@ -20,7 +20,7 @@ const QUOTA_CLI = join(SCRIPTS, 'provider-quota.cjs');
 const MODELS_CLI = join(SCRIPTS, 'provider-models.cjs');
 const { loadProfile } = require(join(LIB, 'profile.cjs'));
 const { gate, readQuota } = require(join(LIB, 'quota.cjs'));
-const { EXIT } = require(join(LIB, 'vocab.cjs'));
+const { EXIT, GATE_REASONS } = require(join(LIB, 'vocab.cjs'));
 
 const USAGE_URL = 'https://router.acme.example/v1/usage';
 const RESET = 1830000000000;
@@ -108,6 +108,20 @@ describe.skipIf(process.platform === 'win32')('ClawRouter provider', () => {
       expect(result).toMatchObject({ refuse: true, code: EXIT.QUOTA_REFUSED, limit: 'budget', percent: 99.5 });
       expect(result.code).toBe(4);
       expect(result.message).toMatch(/budget used at 99.5%/);
+    } finally {
+      await srv.close();
+    }
+  }, 60_000);
+
+  it('a budget refusal leaves no breaker: the next gate is not refused by a breaker', async () => {
+    const srv = await serve((req, res) => answer(res, 200, budget(99.5, 100)));
+    try {
+      const p = clawProfile('cr-budget-breaker');
+      const env = { ...p.env, OMC_PROVIDER_QUOTA_URL: srv.origin };
+      const profile = loadProfile(env).profile;
+      expect(await gate(profile, env, PLACEHOLDER_KEY)).toMatchObject({ refuse: true, limit: 'budget' });
+      const again = await gate(profile, env, PLACEHOLDER_KEY);
+      expect(again.reason).not.toBe(GATE_REASONS.BREAKER);
     } finally {
       await srv.close();
     }

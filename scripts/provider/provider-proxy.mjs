@@ -1207,6 +1207,55 @@ function startServer(opts, auth, clientToken, onReady) {
     return pick.ok ? pool.key(pick.account) : null;
   }
 
+  // The image turn of a request (router.visionModel), or null when the request goes on unchanged. The bridge calls profile.baseUrl,
+  // so a key of this gateway (its single key, or the key of a pool account) goes there only when the gateway's upstream has the same
+  // origin; another origin gets the profile's own key. With a pool, the bridge uses the account the pool picks for the session (a
+  // subagent takes an account of its role when one is free). A refusal of that account (401, 402, 429) is a pool rule, and the next
+  // account is tried. When the pool has no account left, the bridge is not called and the request goes on unchanged to the pool, which
+  // answers it from the fallback profile (that profile prepares its own turn) or locally: no image reaches a model that cannot read it.
+  // Throws VisionError as vision.prepareTurn does.
+  async function imageTurn(clientBody, req, signal) {
+    const prepare = (apiKey) => vision.prepareTurn(clientBody, opts.profile, {
+      env, stateDir: opts.stateDir, fallbackTimeoutMs: opts.visionTimeoutMs, apiKey, signal,
+    });
+    if (new URL(opts.profile.baseUrl).origin !== opts.upstream.url.origin) return prepare(undefined);
+    if (!pool) return prepare(key);
+    const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
+    const agent = req.headers['x-claude-code-agent-id'];
+    const avoid = [];
+    for (;;) {
+      pool.refresh();
+      const role = accountsLib.agentRole(pool.view(), env, session, agent);
+      const byRole = role === null ? null : accountsLib.select(pool.view(), env, { session, role, avoid, now: Date.now() });
+      const pick = byRole?.ok ? byRole : accountsLib.select(pool.view(), env, { session, avoid, now: Date.now() });
+      if (!pick.ok) {
+        // Null goes on unchanged only when the pool has no account for the request either (poolRequest selects the same way). An
+        // account the bridge was refused on, and did not bench, could still take it: its images must not reach it unread.
+        if (accountsLib.select(pool.view(), env, { session, avoid: [], now: Date.now() }).ok) {
+          throw new vision.VisionError(502, 'vision bridge failed: the pool accounts refused the image');
+        }
+        return null;
+      }
+      try {
+        return await prepare(pool.key(pick.account));
+      } catch (error) {
+        if (!(error instanceof vision.VisionError) || error.providerStatus === null) throw error;
+        benchBridgeAccount(session, pick.account, error.providerStatus);
+        avoid.push(pick.account);
+      }
+    }
+  }
+
+  // The pool's rule for a refusal of the bridge call on an account: a rejected key benches it for the auth bench, a billing refusal
+  // until the billing bench ends, and a 429 is a throttle refusal (the pool benches after its throttle limit). Other statuses change nothing.
+  function benchBridgeAccount(session, account, status) {
+    const now = Date.now();
+    const current = pool.view();
+    if (status === 401) accountsLib.markFailure(current, env, { session, account, reason: ACCOUNT_REASONS.AUTH_REJECTED, resetAt: now + AUTH_REJECTED_BENCH_MS, now });
+    else if (status === 402) accountsLib.markFailure(current, env, { session, account, reason: ACCOUNT_REASONS.BILLING, resetAt: now + BILLING_BENCH_MS, now });
+    else if (status === 429) accountsLib.refuse(current, env, { session, account, reason: 'throttle', now });
+  }
+
   // One reference call with no retry, under its own deadline (responseHeaderTimeoutMs, counted from the start of the call:
   // connect, upload, answer and body). Returns the answer text, or null with the reason; a failed reference is left out.
   async function askReference(req, body, slot, target, signal) {
@@ -1551,13 +1600,11 @@ function startServer(opts, auth, clientToken, onReady) {
       // The body before the image handling: a fallback request prepares its own turn from it.
       const preVision = clientBody;
       // Image turns (router.visionModel or OMC_PROVIDER_VISION=1): the turn goes to the vision model, see lib/vision.cjs.
-      // The bridge calls the provider with the key of the account this session uses (keyOutsidePool), not the first account's.
+      // The bridge calls the provider with the key of the account this session uses (imageTurn), not the first account's.
       if (opts.profile && opts.profile.router.visionModel) {
         let turn = null;
         try {
-          turn = await vision.prepareTurn(clientBody, opts.profile, {
-            env, stateDir: opts.stateDir, fallbackTimeoutMs: opts.visionTimeoutMs, apiKey: keyOutsidePool(req), signal: abort.signal,
-          });
+          turn = await imageTurn(clientBody, req, abort.signal);
         } catch (error) {
           if (!(error instanceof vision.VisionError)) throw error;
           logger.line(`vision refused: status=${error.status}`);
@@ -1817,11 +1864,14 @@ function startServer(opts, auth, clientToken, onReady) {
     if (opts.profile && opts.profile.router.visionModel) {
       fallbackRoute.pool.refresh();
       const pick = accountsLib.select(fallbackRoute.pool.view(), fallbackRoute.env, { session, avoid: [], now: Date.now() });
+      // The key goes only to the origin of the fallback upstream; another origin gets the fallback profile's own key.
+      const sameOrigin = new URL(fallbackRoute.profile.baseUrl).origin === fallbackRoute.upstream.url.origin;
+      const bridgeKey = !sameOrigin ? undefined : pick.ok ? fallbackRoute.pool.key(pick.account) : null;
       let turn = null;
       try {
         turn = await vision.prepareTurn(rewritten, fallbackRoute.profile, {
           env: fallbackRoute.env, stateDir: opts.stateDir, fallbackTimeoutMs: opts.visionTimeoutMs,
-          apiKey: pick.ok ? fallbackRoute.pool.key(pick.account) : null, signal,
+          apiKey: bridgeKey, signal,
         });
       } catch (error) {
         if (!(error instanceof vision.VisionError)) throw error;

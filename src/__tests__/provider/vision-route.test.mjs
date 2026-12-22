@@ -335,6 +335,37 @@ describe.skipIf(process.platform === 'win32')('gateway image turns (router.visio
     expect(imagesIn(main.parsed)).toBe(0);
   }, 60000);
 
+  it('(e) the bridge sends no gateway key to another origin: the profile key goes to profile.baseUrl when --upstream names another origin', async () => {
+    const GATEWAY_KEY = 'FAKE-KEY-GATEWAY-0123456789';
+    const profileFake = await fakeProvider();
+    const upstreamFake = await fakeProvider();
+    const c = newCase('bridge-origin', { upstream: profileFake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
+    writeFileSync(join(c.dir, 'gateway-key'), `${GATEWAY_KEY}\n`, { mode: 0o600 });
+    const port = await startGateway(c, upstreamFake.url, ['--api-key-file', join(c.dir, 'gateway-key')]);
+    expect((await post(port, imageTurn())).status).toBe(200);
+    const bridged = profileFake.seen.filter((r) => r.parsed.model === VISION);
+    expect(bridged).toHaveLength(1);
+    expect(bridged[0].headers.authorization).toBe(`Bearer ${KEY}`);
+  }, 60000);
+
+  it('(e) a client that goes away does not fail the request that waits for the same image description', async () => {
+    const fake = await fakeProvider({ visionDelayMs: 400 });
+    const c = newCase('bridge-disconnect', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
+    const port = await startGateway(c, fake.url);
+    const turn = imageTurn('same picture');
+    const gone = http.request({
+      host: '127.0.0.1', port, method: 'POST', path: '/v1/messages',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer client-placeholder', 'x-claude-code-session-id': 'sess-a' },
+    });
+    gone.on('error', () => {});
+    gone.end(JSON.stringify(turn));
+    await new Promise((done) => setTimeout(done, 100));
+    const waiting = post(port, turn, 'sess-b');
+    gone.destroy();
+    expect((await waiting).status).toBe(200);
+    expect(fake.seen.filter((r) => r.parsed.model === VISION)).toHaveLength(1);
+  }, 60000);
+
   it('(d) the bridge call carries the profile extraHeaders and extraBody', async () => {
     const fake = await fakeProvider();
     const c = newCase('bridge-headers', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
