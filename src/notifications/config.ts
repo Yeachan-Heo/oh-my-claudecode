@@ -1015,7 +1015,14 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   // Routes are validated here, so a route without allowFrom fails when the config is read, not on first message.
   const routes = parseReplyRoutes(replyRaw?.routes);
   // Rooms are read only while OMC_ROOM_EVENTS=1; without the switch every route keeps its own visible replies.
-  const rooms = process.env.OMC_ROOM_EVENTS === "1" ? parseRooms(replyRaw?.rooms, routes) : [];
+  const listened = getReplyListenerPlatformConfig(notifConfig);
+  const rooms =
+    process.env.OMC_ROOM_EVENTS === "1"
+      ? parseRooms(replyRaw?.rooms, routes, {
+          discordChannelId: listened.discordChannelId,
+          slackChannelId: listened.slackChannelId,
+        })
+      : [];
 
   return {
     enabled: true,

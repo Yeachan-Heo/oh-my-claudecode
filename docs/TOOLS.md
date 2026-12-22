@@ -1396,11 +1396,11 @@ The text of a session keeps user and assistant text and one `[tool] Name: argume
 
 ## Rooms
 
-Opt-in group `channels`, with `OMC_ROOM_EVENTS=1` and the chat routes switched on by `OMC_REPLY_ROUTES=1`. A room is a chat listed in `notifications.reply.rooms` as `platform:chat` (for example `telegram:-100`), with the chat routes of `notifications.reply.routes` that cover it. The daemon records the messages of an allowed sender in a room without waking a session and without any automatic reply or confirmation message. The newest `historyLimit` messages (default 50) are kept in the state folder, one file per room, with a cursor per message. A room cannot also be a route with `activation: "always"`.
+Opt-in group `channels`, with `OMC_ROOM_EVENTS=1` and the chat routes switched on by `OMC_REPLY_ROUTES=1`. A room is a chat listed in `notifications.reply.rooms` as `platform:chat` (for example `telegram:-100`), with the chat routes of `notifications.reply.routes` that cover it. The daemon records the messages of an allowed sender in a room without waking a session and without any automatic reply or confirmation message. A reply to a notification OMC sent into that chat is still injected into its session, as outside a room, and is not recorded. The newest `historyLimit` messages (default 50) are kept in the state folder, one file per room, with a cursor per message. A room cannot also be a route with `activation: "always"`. Each room needs a route with a pane target, and a Discord or Slack room must be the configured channel; a room that would never record a message is a configuration error.
 
 #### `room_events`
 
-Returns the messages recorded for a room after `sinceCursor` (default 0), as JSON with the newest cursor and the events, framed as untrusted data. The oldest events go first when the result would exceed 16 KiB, and `dropped` counts them. A room outside `rooms` is refused with `room-not-allowed`.
+Returns the messages recorded for a room after `sinceCursor` (default 0), as JSON with the newest cursor and the events, framed as untrusted data. The oldest events go first, and the result holds at most 16 KiB of JSON. `dropped` counts the events left for the next call, which starts at the returned `cursor` (the last event shown). An event alone over the cap is returned with its text cut and `textTruncated: true`. A room outside `rooms` is refused with `room-not-allowed`.
 
 #### `room_send`
 

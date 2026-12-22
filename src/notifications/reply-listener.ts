@@ -40,6 +40,7 @@ import { quoteForCmd, tmuxExec } from "../cli/tmux-utils.js";
 import { request as httpsRequest } from "https";
 import { resolveDaemonModulePath } from "../utils/daemon-module-path.js";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
+import { getOmcRoot } from "../lib/worktree-paths.js";
 import {
   capturePaneContent,
   sendToPane,
@@ -193,6 +194,7 @@ const DAEMON_ENV_ALLOWLIST = [
   "XDG_RUNTIME_DIR",
   "XDG_DATA_HOME",
   "XDG_CONFIG_HOME",
+  "XDG_STATE_HOME",
   "CLAUDE_CONFIG_DIR",
   "SHELL",
   "NODE_ENV",
@@ -751,7 +753,7 @@ async function handleAdapterMessage(
         state.errors++;
         return;
       }
-      const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
+      const success = await injectReply(mapping.tmuxPaneId, composeInboundText(message.text, []), message.platform, config, mapping);
       if (success) state.messagesInjected++;
       else state.errors++;
       writeDaemonState(state);
@@ -786,7 +788,7 @@ export async function deliverRoutedMessages(
       continue;
     }
     for (const text of routing.activation.consider(batch.match, batch.messages)) {
-      const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform, {
+      const success = await injectReply(paneId, composeInboundText(text, []), ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform, {
         ...config,
         maxMessageLength: route.maxInjectChars,
       });
@@ -857,6 +859,12 @@ function nameSessionPane(paneId: string, requestText: string): void {
   }
 }
 
+/** A chat route or a room takes the text only. A message with files says so, so the sender knows they were left out. */
+function routedText(text: string, hasFiles: boolean): string {
+  if (!channelMediaEnabled() || !hasFiles) return text;
+  return [text, "[attachment: omitted]"].filter((part) => part !== "").join(" ");
+}
+
 function telegramInbound(msg: any): InboundMessage {
   const sender = msg.from ?? {};
   return {
@@ -866,7 +874,7 @@ function telegramInbound(msg: any): InboundMessage {
     senderId: String(sender.id ?? ""),
     sender: String(sender.username ?? sender.first_name ?? sender.id ?? ""),
     messageId: String(msg.message_id),
-    text: msg.text ?? "",
+    text: routedText(msg.text ?? msg.caption ?? "", telegramHasFiles(msg)),
     replyToBot: msg.reply_to_message?.from?.is_bot === true,
   };
 }
@@ -879,6 +887,19 @@ function telegramInbound(msg: any): InboundMessage {
 export type ReplyInjectionStep =
   | { kind: "literal"; value: string }
   | { kind: "key"; value: string };
+
+/**
+ * Marks where the attachment parts start in an inbound text. composeInboundText removes it from the sender's text, so
+ * buildReplyInjectionSteps can cut the sender's text to maxMessageLength and keep every saved file's part whole.
+ */
+export const PARTS_SEPARATOR = "\uE000";
+
+/** The sender's text, then its attachment parts after PARTS_SEPARATOR. Empty parts are dropped. */
+export function composeInboundText(text: string, parts: readonly string[]): string {
+  const head = text.replace(/\uE000/g, "");
+  const tail = parts.filter((part) => part !== "").join(" ");
+  return tail === "" ? head : `${head}${PARTS_SEPARATOR}${tail}`;
+}
 
 function prefixedReply(
   text: string,
@@ -1050,10 +1071,13 @@ export function buildReplyInjectionSteps(
     "event" | "askUserQuestionOptionCount" | "askUserQuestionAllowOther"
   >,
 ): ReplyInjectionStep[] {
-  const truncated = sanitizeReplyText(text, platform, config).slice(
-    0,
-    config.maxMessageLength,
-  );
+  // Only the sender's text is cut to maxMessageLength; the attachment parts after PARTS_SEPARATOR are kept whole.
+  const at = text.indexOf(PARTS_SEPARATOR);
+  const senderText = at < 0 ? text : text.slice(0, at);
+  const partsText = at < 0 ? "" : text.slice(at + PARTS_SEPARATOR.length);
+  const truncated =
+    sanitizeReplyText(senderText, platform, config).slice(0, config.maxMessageLength) +
+    (partsText === "" ? "" : ` ${sanitizeReplyText(partsText, platform, { includePrefix: false })}`);
   let steps: ReplyInjectionStep[];
 
   if (
@@ -1634,7 +1658,7 @@ export async function pollDiscord(
             senderId: msg.author.id,
             sender: msg.author.username ?? msg.author.id,
             messageId: msg.id,
-            text: msg.content,
+            text: routedText(msg.content, (msg.attachments?.length ?? 0) > 0),
           },
           config,
         )
@@ -1727,7 +1751,7 @@ export async function pollDiscord(
       }
 
       const withFiles = channelMediaEnabled() && (msg.attachments?.length ?? 0) > 0;
-      const text = withFiles ? await discordMessageText(config, mapping, msg) : msg.content;
+      const text = withFiles ? await discordMessageText(config, mapping, msg) : composeInboundText(msg.content, []);
 
       if (channelOpsEnabled()) {
         // Queued before the offset is saved: when the queue refuses the reply, the offset stays and the message is fetched again.
@@ -2129,7 +2153,8 @@ function reactionChat(
 
 /** Converts a downloaded audio file to 16 kHz mono WAV and returns what the recognizer heard. */
 async function transcribeChannelAudio(audioPath: string): Promise<string> {
-  const wavPath = join(dirname(audioPath), "audio.wav");
+  // Not audio.wav: a .wav upload is already audio.wav, and ffmpeg cannot write its output over its input.
+  const wavPath = join(dirname(audioPath), "stt-input.wav");
   await runFfmpeg(["-i", audioPath, "-ar", "16000", "-ac", "1", wavPath]);
   return (await transcribe(wavPath)).text;
 }
@@ -2148,11 +2173,11 @@ export async function discordMessageText(
     return message.content;
   }
   const parts = await renderInboundParts(discordInboundFiles(message.attachments ?? []), {
-    inboxDir: join(mapping.projectPath, ".omc", "inbox", message.id),
+    inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", message.id),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     transcribe: transcribeChannelAudio,
   });
-  return [message.content, ...parts].filter((part) => part !== "").join(" ");
+  return composeInboundText(message.content, parts);
 }
 
 /**
@@ -2170,11 +2195,11 @@ export async function slackMessageText(
     return event.text;
   }
   const parts = await renderInboundParts(slackInboundFiles(event.files ?? [], botToken), {
-    inboxDir: join(mapping.projectPath, ".omc", "inbox", event.ts),
+    inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", event.ts),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     transcribe: transcribeChannelAudio,
   });
-  return [event.text, ...parts].filter((part) => part !== "").join(" ");
+  return composeInboundText(event.text, parts);
 }
 
 /** The parts of a Telegram message this module reads. */
@@ -2254,7 +2279,7 @@ async function handleTelegramMedia(
       log(`Telegram files of message ${messageId} dropped: the session has no project path`);
     } else {
       parts = await renderInboundParts(files, {
-        inboxDir: join(mapping.projectPath, ".omc", "inbox", String(messageId)),
+        inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", String(messageId)),
         maxBytes: mediaLimitBytes(config.mediaMaxMb),
         transcribe: transcribeChannelAudio,
       });
@@ -2262,7 +2287,7 @@ async function handleTelegramMedia(
   }
   const location = updates.map((update) => locationFromTelegram(update.message)).find((found) => found !== null);
   if (location) parts.push(await locationPart(location));
-  const text = [caption, ...parts].filter((part) => part !== "").join(" ");
+  const text = composeInboundText(caption, parts);
   if (text === "") {
     saveOffset();
     return;
@@ -2724,7 +2749,7 @@ async function pollLoop(): Promise<void> {
                   senderId: event.user,
                   sender: event.user,
                   messageId: event.ts,
-                  text: event.text,
+                  text: routedText(event.text, (event.files?.length ?? 0) > 0),
                 },
                 config,
               )
@@ -2787,7 +2812,7 @@ async function pollLoop(): Promise<void> {
             }
 
             const withFiles = channelMediaEnabled() && (event.files?.length ?? 0) > 0;
-            const text = withFiles ? await slackMessageText(config, slackBotToken ?? "", targetMapping, event) : event.text;
+            const text = withFiles ? await slackMessageText(config, slackBotToken ?? "", targetMapping, event) : composeInboundText(event.text, []);
             if (withFiles && text === "") return;
 
             if (channelOpsEnabled()) {

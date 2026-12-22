@@ -15,7 +15,7 @@ import { readRoomEvents, roomsDir, splitRoom, type RoomEvent } from "../notifica
 import { redactTokens } from "../notifications/redact.js";
 import { frameUntrusted } from "./tool-output.js";
 
-// The JSON of one room_events result, frame excluded, stays within this many bytes; the oldest events go first.
+// The JSON of one room_events result, frame excluded, stays within this many bytes. A page holds the oldest events after sinceCursor.
 const EVENTS_CAP_BYTES = 16 * 1024;
 
 const roomEventsSchema = {
@@ -39,14 +39,29 @@ function refusal(text: string): Result {
   return { content: [{ type: "text", text }], isError: true };
 }
 
-/** The events as JSON with the cursor; when they do not fit, the oldest go and `dropped` counts them. */
-function eventsJson(room: string, cursor: number, events: RoomEvent[]): string {
-  let shown = events;
-  for (;;) {
-    const text = JSON.stringify({ room, cursor, dropped: events.length - shown.length, events: shown });
-    if (Buffer.byteLength(text, "utf8") <= EVENTS_CAP_BYTES || shown.length === 0) return text;
-    shown = shown.slice(1);
+/**
+ * The oldest events after sinceCursor that fit the cap. The cursor is the last event shown, so the next call starts after
+ * it; `dropped` counts the events left for later calls. An event alone over the cap has its text cut, marked textTruncated.
+ */
+function eventsJson(room: string, sinceCursor: number, events: RoomEvent[]): string {
+  const render = (shown: RoomEvent[]): string =>
+    JSON.stringify({
+      room,
+      cursor: shown.length > 0 ? shown[shown.length - 1].cursor : sinceCursor,
+      dropped: events.length - shown.length,
+      events: shown,
+    });
+  let count = 0;
+  while (count < events.length && Buffer.byteLength(render(events.slice(0, count + 1)), "utf8") <= EVENTS_CAP_BYTES) {
+    count += 1;
   }
+  if (count > 0 || events.length === 0) return render(events.slice(0, count));
+
+  const first = events[0];
+  const alone = (text: string): string => render([{ ...first, text, textTruncated: true } as RoomEvent]);
+  let text = first.text;
+  while (text !== "" && Buffer.byteLength(alone(text), "utf8") > EVENTS_CAP_BYTES) text = text.slice(0, text.length >> 1);
+  return alone(text);
 }
 
 async function roomEvents(args: unknown): Promise<Result> {
@@ -55,8 +70,8 @@ async function roomEvents(args: unknown): Promise<Result> {
   const { room, sinceCursor = 0 } = parsed.data;
   if (!roomList().includes(room)) return refusal("room-not-allowed");
 
-  const { events, cursor } = readRoomEvents(roomsDir(), room, sinceCursor);
-  const body = eventsJson(room, cursor, events);
+  const { events } = readRoomEvents(roomsDir(), room, sinceCursor);
+  const body = eventsJson(room, sinceCursor, events);
   return {
     content: [{ type: "text", text: frameUntrusted(body, { tool: "room_events", source: splitRoom(room).platform }) }],
   };

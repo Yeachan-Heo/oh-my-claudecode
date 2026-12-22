@@ -55,6 +55,9 @@ const DOCUMENT_RESPONSE_TIMEOUT_MS = 60_000;
 /** Overall dispatch timeout for all platforms combined. Must be >= SEND_TIMEOUT_MS */
 const DISPATCH_TIMEOUT_MS = 15_000;
 
+/** Time for all parts of one split message together, kept below DISPATCH_TIMEOUT_MS so the other platforms' results survive. */
+const CHUNK_SERIES_BUDGET_MS = DISPATCH_TIMEOUT_MS - 2_000;
+
 /** Discord maximum content length */
 const DISCORD_MAX_CONTENT_LENGTH = 2000;
 
@@ -427,7 +430,7 @@ export async function sendDiscordBot(
 ): Promise<NotificationResult> {
   if (!channelMediaEnabled()) return sendDiscordBotText(config, payload);
   const overhead = config.mention ? config.mention.length + 1 : 0;
-  return sendChunks(chunkBlock(payload.message, DISCORD_MAX_CONTENT_LENGTH - overhead), (text) =>
+  return sendChunks("discord-bot", chunkBlock(payload.message, DISCORD_MAX_CONTENT_LENGTH - overhead), (text) =>
     sendDiscordBotText(config, { ...payload, message: text }),
   );
 }
@@ -557,19 +560,49 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
   });
 }
 
+/** Waits for `pending` for at most `ms`. Resolves undefined when the time runs out first; the late result is dropped. */
+function withinBudget(pending: Promise<NotificationResult>, ms: number): Promise<NotificationResult | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms);
+  });
+  return Promise.race([pending, expired]).finally(() => clearTimeout(timer));
+}
+
 /**
- * Sends the chunks of one text in order and stops at the first failure. The result is the last one sent.
+ * Sends the parts of one text in order and stops at the first failure. The result lists the id of every part that went
+ * out, also when a later part failed, so each one can be registered for reply correlation. The parts share one
+ * CHUNK_SERIES_BUDGET_MS, so the series ends before the dispatch deadline.
  */
 async function sendChunks(
+  platform: NotificationPlatform,
   chunks: readonly string[],
   send: (text: string) => Promise<NotificationResult>,
 ): Promise<NotificationResult> {
-  let result = await send(chunks[0] ?? "");
-  for (const text of chunks.slice(1)) {
-    if (!result.success) return result;
-    result = await send(text);
+  const deadline = Date.now() + CHUNK_SERIES_BUDGET_MS;
+  const messageIds: string[] = [];
+  for (const text of chunks) {
+    const remaining = deadline - Date.now();
+    const sent = remaining > 0 ? await withinBudget(send(text), remaining) : undefined;
+    if (sent?.success) {
+      if (sent.messageId) messageIds.push(sent.messageId);
+      continue;
+    }
+    return {
+      platform,
+      success: false,
+      error: sent?.error ?? "Chunk series timeout",
+      messageId: messageIds[messageIds.length - 1],
+      messageIds,
+    };
   }
-  return result;
+  return { platform, success: true, messageId: messageIds[messageIds.length - 1], messageIds };
+}
+
+/** The message ids that reply correlation registers for a result: every part of a split message, also a partial one. */
+export function replyMessageIds(result: NotificationResult): string[] {
+  if (result.messageIds !== undefined) return result.messageIds;
+  return result.success && result.messageId ? [result.messageId] : [];
 }
 
 /**
@@ -581,7 +614,7 @@ export async function sendTelegram(
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
   if (!channelMediaEnabled()) return sendTelegramText(config, payload);
-  return sendChunks(chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH), (text) =>
+  return sendChunks("telegram", chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH), (text) =>
     sendTelegramText(config, { ...payload, message: text }),
   );
 }
@@ -920,7 +953,7 @@ export async function sendSlackBot(
   if (!channelMediaEnabled()) return sendSlackBotText(config, payload);
   const limit = Math.max(1000, config.textChunkLimit ?? SLACK_DEFAULT_TEXT_CHUNK_LIMIT);
   const overhead = composeSlackText("", config.mention).length;
-  return sendChunks(chunkBlock(payload.message, limit - overhead), (text) =>
+  return sendChunks("slack-bot", chunkBlock(payload.message, limit - overhead), (text) =>
     sendSlackBotText(config, { ...payload, message: text }),
   );
 }
