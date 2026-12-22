@@ -118,6 +118,8 @@ describe('alias-retirement registry', () => {
     // directories; additions, not alias retirements.
     // Raised 111 -> 115 canonical when compress-file, design-lineage, issues and
     // guard shipped as real skill directories; additions, not alias retirements.
+    // Raised 115 -> 116 canonical when extragoal (external review gate) shipped
+    // as a real skill directory; addition, not alias retirement.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(118);
     const canonical = all.filter((s) => !s.aliasOf);
