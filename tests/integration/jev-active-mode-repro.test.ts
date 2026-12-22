@@ -31,13 +31,12 @@ async function runScript(
   input: Record<string, unknown>,
   env: NodeJS.ProcessEnv,
   cwd: string,
-  nodeArgs: string[] = [],
 ) {
   return new Promise<{ stdout: string; stderr: string; exitCode: number }>(
     (resolve, reject) => {
       const child = spawn(
         process.execPath,
-        [...nodeArgs, join(PROJECT_ROOT, "scripts", script)],
+        [join(PROJECT_ROOT, "scripts", script)],
         {
           cwd,
           env,
@@ -82,8 +81,6 @@ describe("jev active-mode subprocess repro", () => {
   let status: number;
   let choice: string;
   let responseDelayMs: number;
-  let noulAnswer: boolean | number;  // Can be boolean for old tests or probability (0-1) for realistic tests
-  let noulAnswerByMode: Record<string, boolean | number>;
   let confidenceAnswer: number;
 
   beforeEach(async () => {
@@ -92,8 +89,6 @@ describe("jev active-mode subprocess repro", () => {
     status = 200;
     choice = "opus";
     responseDelayMs = 0;
-    noulAnswer = false;
-    noulAnswerByMode = {};
     confidenceAnswer = 0.99;
     server = createServer((request, response) => {
       let raw = "";
@@ -112,13 +107,9 @@ describe("jev active-mode subprocess repro", () => {
         requests.push(entry);
         console.log("[jev repro request]", entry);
         const question = Object.keys(body.questions)[0];
-        const modeName = body.state.mode_name;
-        const modeNoulAnswer = typeof modeName === "string"
-          ? noulAnswerByMode[modeName]
-          : undefined;
         const answer =
           body.questions[question].type === "noul"
-            ? { type: "noul", noul: modeNoulAnswer ?? noulAnswer, confidence: confidenceAnswer }
+            ? { type: "noul", noul: false, confidence: confidenceAnswer }
             : { type: "choice", choice, confidence: confidenceAnswer };
         const sendResponse = () => {
           if (response.destroyed) return;
