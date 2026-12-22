@@ -22,7 +22,7 @@ import { isAuthenticationError, isContextLimitStop, isUserAbort } from './stop-r
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 import { contextKeysOf, exitCodeOf, intentOf, judgeKeysHold, judgeKeysOf, recentCallsOf, whenHolds, whenIsValid } from './content-rule-when.mjs';
 import { readTranscriptTail } from './transcript-reader.mjs';
-import { classifierIsValid, judgeRule } from './content-rule-judge.mjs';
+import { JUDGE_BUDGET_MS, classifierIsValid, judgeRule } from './content-rule-judge.mjs';
 
 /** Bytes of one rule text in a deny reason, a Stop reason or a remind text. */
 export const CONTENT_RULE_TEXT_BYTES = 2000;
@@ -238,7 +238,13 @@ export async function openContentRules({ directory, sessionId, agentId = '', sta
 
   const disabled = readMemory(memoryPath).disabled;
   const usable = loaded.filter((rule) => !ruleFault(rule) && !(rule.contentHash in disabled));
-  return { ...base, injector, rules: usable, context: await readCallContext(usable, { directory, transcriptPath }) };
+  return {
+    ...base,
+    injector,
+    rules: usable,
+    context: await readCallContext(usable, { directory, transcriptPath }),
+    judgeBudget: { left: JUDGE_BUDGET_MS },
+  };
 }
 
 /** Why a loaded rule is not usable: 'invalid-classifier' or 'invalid-when', or null when it is usable. */
@@ -254,10 +260,13 @@ function ruleFault(rule) {
 async function readCallContext(rules, { directory, transcriptPath }) {
   const keys = new Set(rules.flatMap((rule) => contextKeysOf(rule.metadata.when)));
   const context = {};
-  if (keys.has('intent') || keys.has('recent_calls')) {
+  // The judges read the intent too, so it is read when a loaded rule asks a judge, not only when a rule has an intent key.
+  const wantsIntent = keys.has('intent')
+    || rules.some((rule) => rule.metadata.when !== undefined && judgeKeysOf(rule.metadata.when).length > 0);
+  if (wantsIntent || keys.has('recent_calls')) {
     // Null when the transcript cannot be read: the keys then do not hold, instead of holding for an empty transcript.
     const entries = await transcriptEntries(transcriptPath);
-    if (entries !== null && keys.has('intent')) context.intent = intentOf(entries);
+    if (entries !== null && wantsIntent) context.intent = intentOf(entries);
     if (entries !== null && keys.has('recent_calls')) context.recentCalls = recentCallsOf(entries);
   }
   if (keys.has('goal')) context.goal = await activeGoalObjective(directory);
@@ -292,7 +301,7 @@ async function activeGoalObjective(directory) {
  * and logged (row `timeout`). A rule that was not decided (row `text-truncated` or `call-budget`) is logged and not disabled:
  * the caller sees it in `skipped`. Returns { matches, skipped }.
  */
-function matchRules(session, input) {
+function matchRules(session, input, isSpent) {
   if (!session?.injector || session.rules.length === 0) return { matches: [], skipped: [] };
   const { matches, timedOut, skipped, truncated } = session.injector.matchContentRules(session.rules, input);
   for (const rule of timedOut) {
@@ -304,7 +313,7 @@ function matchRules(session, input) {
     appendRow(session.stateDir, { rule: rule.relativePath, reason: truncated ? 'text-truncated' : 'call-budget', session_id: session.sessionId, agent_id: session.agentId });
   }
   return {
-    matches: matches.filter((rule) => ruleMatches(session, rule, input)),
+    matches: matches.filter((rule) => !isSpent(rule) && ruleMatches(session, rule, input)),
     skipped,
   };
 }
@@ -332,6 +341,7 @@ function judgeFactsOf(session, rule, input) {
       intent: session.context?.intent,
     },
     sessionId: session.sessionId,
+    budget: session.judgeBudget,
   });
   if (!outcome) return null;
   if (outcome.error) {
@@ -389,7 +399,7 @@ export function preToolContentDecision(session, { toolName, toolInput }) {
     filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
     command: typeof input.command === 'string' ? input.command : undefined,
     text: toolInputText(toolInput),
-  });
+  }, (rule) => rule.metadata.action !== 'deny' && rule.metadata.repeat !== 'always' && isFired(session, rule.contentHash));
   const deny = matches.find((rule) => rule.metadata.action === 'deny');
   if (deny) return { deny: ruleText(deny), remind: null };
   const undecided = skipped.find((rule) => rule.metadata.action === 'deny');
@@ -420,7 +430,7 @@ export function postToolContentDecision(session, { toolName, toolInput, toolResp
       inputText: toolInputText(toolInput),
       text,
       exitCode: exitCodeOf(text),
-    });
+    }, (rule) => rule.metadata.repeat !== 'always' && isFired(session, rule.contentHash));
     for (const rule of matches) matched.add(rule);
   }
   return remindOf(session, [...matched]);
@@ -431,7 +441,11 @@ export function postToolContentDecision(session, { toolName, toolInput, toolResp
  * Returns the reason of one block (the texts of all matching rules, each cut to CONTENT_RULE_TEXT_BYTES), or null.
  */
 export function stopContentDecision(session, { lastAssistantMessage }) {
-  const { matches } = matchRules(session, { on: 'final-text', toolName: '', text: lastAssistantMessage });
+  const { matches } = matchRules(
+    session,
+    { on: 'final-text', toolName: '', text: lastAssistantMessage },
+    (rule) => isFired(session, `stop:${rule.contentHash}`),
+  );
   const fresh = matches.filter((rule) => !isFired(session, `stop:${rule.contentHash}`));
   if (fresh.length === 0) return null;
   return {
@@ -455,7 +469,10 @@ export async function stopContentBlock(data) {
       sessionId: data.session_id || data.sessionId || '',
       agentId: data.agent_id || data.agentId || '',
       stateDir: join(await resolveOmcStateRoot(directory), 'state'),
-      transcriptPath: data.transcript_path || data.transcriptPath || '',
+      // A SubagentStop payload names the transcript of the subagent in agent_transcript_path; transcript_path is the parent's.
+      transcriptPath: (data.agent_id || data.agentId)
+        ? data.agent_transcript_path || ''
+        : data.transcript_path || data.transcriptPath || '',
     });
     const decision = session && stopContentDecision(session, {
       lastAssistantMessage: typeof data.last_assistant_message === 'string' ? data.last_assistant_message : '',
