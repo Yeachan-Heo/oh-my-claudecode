@@ -1,6 +1,7 @@
 /**
  * HUD line for an account session: the account of this session, its mode (auto, soft pin, hard pin), the bench still in force and the last
- * change of account with its reset time, and the rate limit notice of this session with the command that resumes it on the next account.
+ * change of account with its reset time, and the rate limit notice of this session with the next free account and the file that holds the command
+ * that resumes it there.
  * The state comes from OMC_ACCOUNTS_STATE_DIR (set by the account session launcher). The HUD reads only the pool state, the journal and the
  * notice there: no usage API, no credential file, no rate limits from stdin. Ids and reasons only; no label.
  */
@@ -145,19 +146,27 @@ function lastChangeLabel(change: AccountChange): string {
   return `${move} (${causeWord(change.cause)}, reset ${formatTime(change.reset)})`;
 }
 
-// The notice: the account that hit the limit, then the command that resumes this session on the next free account.
+// The notice: the account that hit the limit and the next free account. The command itself is not on the status line (it is longer than a terminal
+// row); the line names the file that holds it.
 function noticeLabel(notice: NonNullable<AccountPoolView['notice']>): string {
-  if (notice.command !== null) return `limit on ${notice.account}, continue: ${notice.command}`;
   if (notice.next === null) return `limit on ${notice.account}, no free account`;
   return `limit on ${notice.account}, free account: ${notice.next}`;
 }
 
-/** One line for the HUD. */
+/**
+ * One line for the HUD. Segments are joined with " | ", the separator the HUD wraps at: a segment that fits the width stays whole, so the free account
+ * and the command file (`notices/<session>.txt` under OMC_ACCOUNTS_STATE_DIR) stay visible at 80 columns.
+ */
 export function renderAccountPool(view: AccountPoolView): string {
-  const parts = [`pool: ${view.accountId ?? 'no account yet'}`, MODE_LABEL[view.mode]];
-  if (view.notice) parts.push(noticeLabel(view.notice));
-  if (view.benched) parts.push(`benched (${causeWord(view.benched.reason)}) until ${formatTime(view.benched.reset)}`);
-  if (view.lastChange) parts.push(lastChangeLabel(view.lastChange));
-  if (view.gatewayDown) parts.push('account gateway down');
-  return parts.join(' · ');
+  const segments = [[`pool: ${view.accountId ?? 'no account yet'}`, MODE_LABEL[view.mode]].join(' · ')];
+  if (view.notice) {
+    segments.push(noticeLabel(view.notice));
+    if (view.notice.command !== null) segments.push(`full command: notices/${view.notice.session}.txt`);
+  }
+  const rest: string[] = [];
+  if (view.benched) rest.push(`benched (${causeWord(view.benched.reason)}) until ${formatTime(view.benched.reset)}`);
+  if (view.lastChange) rest.push(lastChangeLabel(view.lastChange));
+  if (view.gatewayDown) rest.push('account gateway down');
+  if (rest.length > 0) segments.push(rest.join(' · '));
+  return segments.join(' | ');
 }

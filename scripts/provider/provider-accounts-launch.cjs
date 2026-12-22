@@ -155,7 +155,9 @@ function startProcessResume(profile) {
   const checked = [
     ['the user settings file', userSettings],
     ['the --settings file', settings],
-    ['the managed settings file', readSettingsObject(settingsLib.managedSettingsFile(process.env), 'the managed settings file')],
+    ...(() => {
+      try { return settingsLib.managedSettingsFiles(process.env); } catch (e) { console.error(`provider-accounts-launch: ${e.message}`); process.exit(2); return []; }
+    })().map((file) => ['the managed settings file', readSettingsObject(file, 'the managed settings file')]),
     ...settingsLib.projectSettingSources(process.cwd()).map(({ file }) => ['a project settings file of the working directory', readSettingsObject(file, 'a project settings file')]),
   ];
   for (const [label, data] of checked) {

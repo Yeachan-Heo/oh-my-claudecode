@@ -43,6 +43,7 @@ const FAKE_CLAUDE = [
   "if (process.env.FAKE_ALIEN === '1') { fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: 'another-start' }) + '\\n'); process.exit(1); }",
   // FAKE_SHRINK=1: the second run cuts failures.jsonl down to the rows of this start (as the writer does when it keeps the newest half) and ends.
   "if (process.env.FAKE_SHRINK === '1' && n === 2) { const file = process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl'; const mine = fs.readFileSync(file, 'utf8').split('\\n').filter((line) => line.includes(JSON.stringify(process.env.OMC_ACCOUNTS_WORKER_ID))); fs.writeFileSync(file, mine.map((line) => line + '\\n').join('')); process.exit(0); }",
+  "if (process.env.FAKE_SECOND_ROW === '1' && n === 2) setTimeout(() => fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ t: new Date().toISOString(), session_id: sessionId, error: 'rate_limit', worker_id: process.env.OMC_ACCOUNTS_WORKER_ID }) + '\n'), 3000);",
   'if (n <= Number(process.env.FAKE_FAIL_RUNS || 0)) {',
   "  spawnSync(process.execPath, [process.env.FAKE_NOTICE], { input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: sessionId, error: process.env.FAKE_ERROR }), env: process.env, encoding: 'utf8' });",
   "  if (process.env.FAKE_ALIVE === '1') setTimeout(() => process.exit(1), 15000);",
@@ -143,6 +144,17 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     expect(rows.some((row) => row.result === 'resumed_on' && row.resume === 2)).toBe(false);
   }, 60_000);
 
+  it('a later limit row of a child that was not resumed (no free account) is decided again, not held by the refused row', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    // Run 1 is limited on a and resumed on b. Run 2 is limited on b with no account free: it stays alive, and 3 s later writes one more limit row.
+    // The refused row must not stop the decision of that row: it is recorded as a second aborted-no-account.
+    const r = f.run({ FAKE_FAIL_RUNS: '2', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1', FAKE_SECOND_ROW: '1' });
+    expect(r.status, r.stderr).toBe(1);
+    expect(f.runs().map((run) => run.token)).toEqual([tokenOf('a'), tokenOf('b')]);
+    const rows = f.rowsOf('workers.jsonl');
+    expect(rows.filter((row) => row.result === 'aborted-no-account' && row.error === 'rate_limit')).toHaveLength(2);
+  }, 60_000);
+
   it('a child that exits by itself after a failure row is resumed the same way', () => {
     const f = fixture(pool(['a', 'b']), 'process');
     const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'billing_error' });
@@ -225,6 +237,17 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     mkdirSync(join(f.dir, 'work', '.claude'), { recursive: true });
     writeFileSync(join(f.dir, 'work', '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }));
     const r = f.run();
+    expect(r.status, r.stderr).toBe(2);
+    expect(f.runs()).toHaveLength(0);
+  }, 60_000);
+
+  it('process transport: a foreign ANTHROPIC_BASE_URL in a managed settings drop-in (managed-settings.d) is refused, as in the base file', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const managed = join(f.dir, 'managed-settings.json');
+    writeFileSync(managed, JSON.stringify({}));
+    mkdirSync(join(f.dir, 'managed-settings.d'), { recursive: true });
+    writeFileSync(join(f.dir, 'managed-settings.d', '10-gateway.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }));
+    const r = f.run({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: managed });
     expect(r.status, r.stderr).toBe(2);
     expect(f.runs()).toHaveLength(0);
   }, 60_000);

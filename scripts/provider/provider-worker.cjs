@@ -562,7 +562,9 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       // The settings sources the child loads: the user settings of its config directory, the project settings of the worker directory (the child
       // runs with the default setting sources) and the managed settings file of the host (it applies above every other level). A credential there takes
       // precedence over the account token, and a base URL outside Anthropic there would receive it (Claude Code applies the env block over the process environment).
-      for (const [label, file] of [['the user settings', join(configDir, 'settings.json')], ['the managed settings', settingsLib.managedSettingsFile(env)], ['the project settings', join(gitCwd, '.claude', 'settings.json')], ['the project local settings', join(gitCwd, '.claude', 'settings.local.json')]]) {
+      let managedFiles;
+      try { managedFiles = settingsLib.managedSettingsFiles(env); } catch (e) { refuse(e.message, RESULT.ABORTED_BAD_CONFIG, 2); }
+      for (const [label, file] of [['the user settings', join(configDir, 'settings.json')], ...managedFiles.map((managed) => ['the managed settings', managed]), ['the project settings', join(gitCwd, '.claude', 'settings.json')], ['the project local settings', join(gitCwd, '.claude', 'settings.local.json')]]) {
         let found;
         try { found = settingsCredential(file); } catch { refuse(`${label} cannot be read to check for a credential`, RESULT.ABORTED_BAD_CONFIG, 2); }
         if (found) refuse(`${label} has ${found}; the process transport would hand the account token to it`, RESULT.ABORTED_BAD_CONFIG, 2);
@@ -715,6 +717,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     if (!next.ok) {
       record({ ...baseRow, session_id: row.session_id, result: next.result, reason: next.message, error, account });
       console.error(`provider-worker: ${error} on account ${account}; the session is not resumed: ${next.message}`);
+      pendingFailure = null; // the row is not handled; the next limit row is decided when an account is free
       return;
     }
     pendingFailure = { row, resume: true, next: next.lease };

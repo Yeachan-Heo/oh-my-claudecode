@@ -335,6 +335,19 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(JSON.parse(r.out).terminalSequence).not.toContain('\x1b]2;');
     });
 
+    it('writes the resume command alone to notices/<session>.txt, with the rights of the notice, and the Stop hook removes it with the notice', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const notice = JSON.parse(readFileSync(join(p.accounts, 'notices', 's1.json'), 'utf8'));
+      const file = join(p.accounts, 'notices', 's1.txt');
+      expect(notice.command).toContain('--resume-on spare --session s1');
+      expect(readFileSync(file, 'utf8')).toBe(`${notice.command}\n`);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      p.run({ hook_event_name: 'Stop', session_id: 's1' }, p.hookEnv);
+      expect(existsSync(file)).toBe(false);
+    });
+
     it('removes the notice when the session ends a turn', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
@@ -401,7 +414,18 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(ACCOUNTS.next(p.loaded, p.env, { session: 's2' })).toMatchObject({ ok: true, account: 'spare' });
     });
 
-    it('a rate limit replaces an account-wide bench that ends sooner than the notice bench, and keeps a longer one', () => {
+    it('a rate limit keeps an account-wide bench of one hour set by another reason (retry_after), it does not shorten it to the notice bench', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      const resetAt = Date.now() + 3_600_000;
+      ACCOUNTS.markFailure(p.loaded, p.env, { account: 'main', reason: 'retry_after', resetAt });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const main = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((account) => account.id === 'main');
+      expect(main.benched).toEqual([expect.objectContaining({ model: null, reason: 'retry_after' })]);
+      expect(main.benched[0].reset).toBeGreaterThanOrEqual(resetAt - 1_000);
+    });
+
+    it('a rate limit replaces an account-wide bench that ends sooner than the notice bench', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
       ACCOUNTS.markFailure(p.loaded, p.env, { account: 'main', reason: 'throttle_limit', resetAt: Date.now() + 60_000 });
