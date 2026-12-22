@@ -3922,14 +3922,6 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
-    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
-    const tddDeny = await evaluateTddGuard(toolName, data, directory);
-    if (tddDeny) {
-      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-      emitPreToolUseOutput(tddDeny, data);
-      return;
-    }
-
     // Opt-in public boundary (OMC_PUBLIC_BOUNDARY=1): private text must not leave the machine through gh, git push or a
     // GitHub MCP write. A push whose commits cannot be read is refused: the check is not skipped.
     if (process.env.OMC_PUBLIC_BOUNDARY === '1') {

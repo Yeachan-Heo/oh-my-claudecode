@@ -8,8 +8,7 @@
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { isAbsolute, join, resolve } = require('node:path');
-const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf } = require('./model-catalog.cjs');
-const { PROVIDER_CATALOG_ID, catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf, providerCatalogEntry, readPins, writePins } = require('./model-catalog.cjs');
+const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf, PROVIDER_CATALOG_ID, providerCatalogEntry, readPins, writePins } = require('./model-catalog.cjs');
 const { normalizeMoa } = require('./moa.cjs');
 
 class ProfileError extends Error {
@@ -826,22 +825,6 @@ function subscriptionNeedsGateway(profile) {
   return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
 }
 
-// Context window of each tier, used only with the catalog switch on. A tier's own value, then the profile's contextWindow when the file sets it,
-// then a one-million id marker ("[1m]"), then the catalog's prompt window of the tier's model id, then the profile default. A tier without its own
-// entry (haiku) follows the sonnet entry. `fallback` is true when the window is only the profile default.
-const ONE_MILLION_WINDOW = 1000000;
-function resolveWindows(profile, catalogDoc) {
-  const windows = {};
-  for (const tier of TIERS) {
-    const entry = profile.models[tier] ?? profile.models.sonnet;
-    const known = promptWindowOf(limitsFor(catalogDoc, entry.id));
-    const explicit = entry.contextWindow
-      ?? (profile.contextWindowExplicit ? profile.contextWindow : undefined)
-      ?? (hasOneMillionMarker(entry.id) ? ONE_MILLION_WINDOW : undefined);
-    windows[tier] = { contextWindow: explicit ?? known ?? profile.contextWindow, fallback: explicit === undefined && known === undefined };
-  }
-  return windows;
-}
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
 // OMC_PROVIDER_API_KEY_FILE, so a forgotten test variable cannot send a real key to a foreign address.
