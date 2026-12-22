@@ -251,6 +251,24 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     expect(f.runs()).toHaveLength(0);
   }, 60_000);
 
+  it('process transport in a linked work tree: an apiKeyHelper in settings.local.json of the main checkout is refused, as in the work tree', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const main = join(f.dir, 'main');
+    const tree = join(f.dir, 'tree');
+    mkdirSync(main, { recursive: true });
+    spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: main });
+    writeFileSync(join(main, 'file.txt'), 'x\n');
+    spawnSync('git', ['add', '.'], { cwd: main });
+    spawnSync('git', ['-c', 'user.email=a@example.com', '-c', 'user.name=a', 'commit', '-q', '-m', 'base'], { cwd: main });
+    const add = spawnSync('git', ['worktree', 'add', '-q', tree, 'HEAD'], { cwd: main, encoding: 'utf8' });
+    expect(add.status, add.stderr).toBe(0);
+    mkdirSync(join(main, '.claude'), { recursive: true });
+    writeFileSync(join(main, '.claude', 'settings.local.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }));
+    const r = f.run({ OMC_TEAM_WORKER_CWD: tree });
+    expect(r.status, r.stderr).toBe(2);
+    expect(f.runs()).toHaveLength(0);
+  }, 60_000);
+
   it('a child that ends without a failure row is not resumed', () => {
     const f = fixture(pool(['a', 'b']), 'process');
     const r = f.run({ FAKE_FAIL_RUNS: '0' });

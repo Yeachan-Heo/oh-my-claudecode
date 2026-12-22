@@ -683,6 +683,25 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
     });
 
+    it('(14c) process transport in a linked work tree: a foreign ANTHROPIC_BASE_URL in settings.local.json of the main checkout is refused, as in the work tree itself', () => {
+      const f = fixture({ transport: 'process' });
+      const main = join(f.home, 'main');
+      const tree = join(f.home, 'tree');
+      mkdirSync(main, { recursive: true });
+      spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: main });
+      writeFileSync(join(main, 'file.txt'), 'x\n');
+      spawnSync('git', ['add', '.'], { cwd: main });
+      spawnSync('git', ['-c', 'user.email=a@example.com', '-c', 'user.name=a', 'commit', '-q', '-m', 'base'], { cwd: main });
+      const add = spawnSync('git', ['worktree', 'add', '-q', tree, 'HEAD'], { cwd: main, encoding: 'utf8' });
+      expect(add.status, add.stderr).toBe(0);
+      mkdirSync(join(main, '.claude'), { recursive: true });
+      writeFileSync(join(main, '.claude', 'settings.local.json'), json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, '--resume-on', 'main', '--session', 'sess-1', 'prompt'], { env: f.env, cwd: tree, encoding: 'utf8', timeout: 30000 });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/settings\.local\.json sets ANTHROPIC_BASE_URL/);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
     it('(15) process transport with ANTHROPIC_AUTH_TOKEN in the environment, or an apiKeyHelper in the user settings: exit 2, claude not called', () => {
       const f = fixture({ transport: 'process' });
       const token = f.run(['--resume-on', 'main', '--session', 'sess-1'], { ANTHROPIC_AUTH_TOKEN: 'x-auth' });

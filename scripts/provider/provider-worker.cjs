@@ -589,10 +589,11 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       const filled = (name) => typeof env[name] === 'string' && env[name].trim() !== '';
       const credential = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].find(filled);
       if (credential) refuse(`${credential} is set in the environment and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
-      // The settings sources the child loads: the user settings of its config directory and the project settings of the worker directory (the child
-      // runs with the default setting sources). A credential there takes precedence over the account token too, and a base URL outside Anthropic
-      // would receive it: the launcher refuses both the same way.
-      for (const [label, file] of [['the user settings', join(configDir, 'settings.json')], ['the project settings', join(gitCwd, '.claude', 'settings.json')], ['the project local settings', join(gitCwd, '.claude', 'settings.local.json')]]) {
+      // The settings sources the child loads: the user settings of its config directory, the project settings of the worker directory and settings.local.json
+      // of the main checkout when the worker runs in a linked work tree (the child runs with the default setting sources). A credential there takes
+      // precedence over the account token too, and a base URL outside Anthropic would receive it: the launcher refuses both the same way.
+      const sources = [['the user settings', join(configDir, 'settings.json')], ...settingsLib.projectSettingSources(gitCwd).map((source) => [`the project settings ${source.file}`, source.file])];
+      for (const [label, file] of sources) {
         let data;
         try { data = readSettingsFile(file); } catch { refuse(`${label} cannot be read to check for a credential`, RESULT.ABORTED_BAD_CONFIG, 2); }
         const found = settingsCredential(data);
