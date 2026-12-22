@@ -1100,10 +1100,6 @@ This tool does not stop the model from running `ssh` through the Bash tool. The 
 
 ---
 
-### Tool
-
----
-
 ## Research Ledger
 
 Claim ledger for a research run. Each claim gets evidence entries and a verdict: `accepted`, `rejected`, or `uncertain`. Registered only when the `research` group is enabled with `OMC_ENABLE_TOOLS=research`.
