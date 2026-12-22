@@ -1143,7 +1143,7 @@ The first call to a host runs a short probe that records its system and shell. T
 
 This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
 
-### Tool
+---
 
 ## Patch
 
@@ -1228,9 +1228,11 @@ Starts a run with `researchSessionID`, `title` and `goal`. The optional `dataPat
 
 Runs Python code (`code`) in the run, with an optional `timeout` in seconds (1 to 600, default 60). The code runs outside the `python_repl` sandbox: it can read files in the project and import modules. The project root is the working directory. Each run has one interpreter, so variables persist between calls of the same run. Each call adds one notebook cell: stdout is a stream output, and an exception is an error output. stderr of a successful call stays in the cell metadata. The result is capped at 16 KB.
 
-A call past its time limit stops the interpreter, and the state of the run is lost. The next call starts a new interpreter. A reply of more than 16 MiB stops the interpreter the same way. A cell keeps at most 1 MiB each of stdout, stderr, the error message and the traceback; the rest is cut with a `[truncated N characters]` marker. Without an interpreter (no `.venv` in the project and no `python3` on PATH) the call is refused with advice.
+A call past its time limit stops the interpreter, and the state of the run is lost. The next call starts a new interpreter. A reply of more than 16 MiB stops the interpreter the same way. The result of a call shows stdout, then stderr in its own section, then the error and its traceback; a long stdout is cut before the error, which keeps its place. A cell keeps at most 1 MiB each of stdout, stderr, the error message and the traceback; the rest is cut with a `[truncated N characters]` marker. Without an interpreter (no `.venv` in the project and no Python on PATH: `python3`, or `python` on Windows) the call is refused with advice.
 
 `research_exec` is refused while the Python sandbox is on (the `pythonSandbox` setting, or `OMC_SECURITY=strict`), and the refusal names the setting. A run then uses `python_repl` only.
+
+`research_exec` can write files in the project. Its code runs outside the sandbox with the rights of the user, and the runner does not stop a write. The scientist role is told never to write project files; that is an instruction to the model, not a guarantee of the tool.
 
 #### `research_complete`
 
@@ -1443,7 +1445,7 @@ Image generation through an image provider. It is registered only when the `imag
 
 #### `generate_image`
 
-Generates an image from a prompt (subject, scene, style and the other fields of the schema). With `input_images` it edits: each source is a file inside the project (a relative path is taken from the project root) or an `https://` URL, up to 35 MiB each. A file outside the project and an `http://` URL are refused. The image is saved under `.omc/artifacts/images/` with mode `0600`, named by its content hash, and the path is returned. The image itself does not go into the model context. Each call has a 3 minute limit; a provider reply over 64 MB is refused. Provider text in errors is redacted, and the key is masked. The prose a provider writes with its images is returned inside an untrusted frame, cut to 4096 characters.
+Generates an image from a prompt (subject, scene, style and the other fields of the schema). With `input_images` it edits: each source is a file inside the project (a relative path is taken from the project root) or an `https://` URL, up to 35 MiB each, and 64 MiB together: a call whose sources pass 64 MiB is refused, and the source that passes it is not sent. A file outside the project and an `http://` URL are refused. The image is saved under `.omc/artifacts/images/` with mode `0600`, named by its content hash, and the path is returned. The image itself does not go into the model context. Each call has a 3 minute limit; a provider reply over 64 MB is refused. Provider text in errors is redacted, and the key is masked. The prose a provider writes with its images is returned inside an untrusted frame, cut to 4096 characters.
 
 The options `output_format`, `quality`, `background`, `complexity`, `count`, `output_compression`, `frame_count` and `frame_duration_ms` are only for the `openai` provider: another provider refuses a call that sets one of them. `input_images` takes at most 16 images per call. The `openai` provider uses the Images API only.
 
