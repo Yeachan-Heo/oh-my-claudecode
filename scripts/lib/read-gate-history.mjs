@@ -103,7 +103,11 @@ function fileSpellings(absolutePath, file, projectRoot) {
     for (const root of new Set([resolve(projectRoot), realpathOrSelf(projectRoot)])) {
       for (const target of [given, file]) {
         const rel = relative(root, target);
-        if (rel !== '' && !isAbsolute(rel) && rel.split(sep)[0] !== '..') spellings.add(rel);
+        if (rel !== '' && !isAbsolute(rel) && rel.split(sep)[0] !== '..') {
+          spellings.add(rel);
+          // On Windows the model may write the relative path with forward slashes.
+          spellings.add(rel.split(sep).join('/'));
+        }
       }
     }
   }

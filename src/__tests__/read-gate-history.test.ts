@@ -2,10 +2,12 @@ import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { closeStore } from '../../scripts/lib/fts-store.mjs';
+// @ts-expect-error the observation capture is a standalone JavaScript module without a declaration file
 import { captureObservation } from '../../scripts/lib/observation-capture.mjs';
+// @ts-expect-error the observer is a standalone JavaScript module without a declaration file
 import { runObserver } from '../../scripts/lib/observer.mjs';
 import {
   fileObservationRows,
@@ -14,7 +16,7 @@ import {
   shownInSession,
   timelineText,
 } from '../../scripts/lib/read-gate-history.mjs';
-import { getMem, openMemStore } from '../features/mem-search/index.js';
+import { getMem, indexMemSources, openMemStore } from '../features/mem-search/index.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 
 const ON = { OMC_READ_GATE_HISTORY: '1', OMC_OBSERVATIONS: '1' };
@@ -122,13 +124,17 @@ describe('read gate observation history (read-gate-history.mjs)', () => {
     const rows = fileObservationRows({ omcRoot: root, absolutePath: file, projectRoot: project, env: ON });
     expect(rows).toHaveLength(2);
 
+    // mem_get indexes the sources before it reads (withIndex in mem-tools.ts); the timeline ids must still read after that.
+    vi.stubEnv('OMC_OBSERVATIONS', '1');
     const store = openMemStore(project);
     try {
       expect(store).not.toBeNull();
-      expect(getMem(store, rows![0].id)?.text).toContain('Choice B');
-      expect(getMem(store, rows![1].id)?.text).toContain('Choice A');
+      indexMemSources(store!, project);
+      expect(getMem(store!, rows![0].id)?.text).toContain('Choice B');
+      expect(getMem(store!, rows![1].id)?.text).toContain('Choice A');
     } finally {
       closeStore(store);
+      vi.unstubAllEnvs();
     }
   });
 
