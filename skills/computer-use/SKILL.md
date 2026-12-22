@@ -26,8 +26,8 @@ Check the exact tool names in the MCP tool list before you call them.
 
 ## What the guard denies (PreToolUse)
 
-- `launch_app` whose `name`, `launch_path` or `bundle_id` names a terminal or a password manager. The list is `DENIED_APPS` in `scripts/computer-guard.mjs`. Do not launch the same program under another name; tell the user.
-- `type_text` whose text looks like a credential. The denial reason never repeats the text. Do not retype the secret in pieces; ask the user to enter it.
+- `launch_app` whose `name`, `launch_path` or `bundle_id` names a terminal or a password manager. The lists are `DENIED_APPS` (a substring of the name) and `DENIED_PROGRAMS` (the program name alone, without quotes, directory, `.exe` or arguments) in `scripts/computer-guard.mjs`. Do not launch the same program under another name; tell the user.
+- `type_text`, `type_text_chars` and `set_value` whose `text` or `value` looks like a credential. The denial reason never repeats the text. Do not retype the secret in pieces; ask the user to enter it.
 - A guard error allows the call. The guard fails open, so it is not your only check.
 
 ## What observations look like (PostToolUse)

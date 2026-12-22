@@ -130,6 +130,21 @@ describe('computer guard (PreToolUse, opt-in OMC_COMPUTER=1)', () => {
     }
   });
 
+  it('denies cmd.exe or another short denied name in quotes, with a path, or with arguments', () => {
+    const programs = [
+      { name: '"C:\\Windows\\System32\\cmd.exe" /c dir' }, { name: 'C:\\Windows\\System32\\cmd.exe /k echo hi' },
+      { name: 'cmd /c whoami' }, { launch_path: '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoLogo' },
+      { launch_path: "'/usr/bin/foot' --server" },
+    ];
+    for (const input of programs) {
+      expect(computerGuardReason(preToolUse(CUA_LAUNCH, input))).not.toBeNull();
+    }
+  });
+
+  it('allows a program with arguments that only contain a short denied name', () => {
+    expect(computerGuardReason(preToolUse(CUA_LAUNCH, { name: 'notes.exe /open cmd' }))).toBeNull();
+  });
+
   it('allows a program that only contains a short denied name, such as foot in footage', () => {
     const programs = [{ name: 'footage' }, { name: 'Footnote' }, { launch_path: '/opt/barefoot/bin/notes' }, { name: 'cmdline-tools' }];
     for (const input of programs) {

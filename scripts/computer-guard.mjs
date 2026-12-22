@@ -22,10 +22,15 @@ const APP_FIELDS = ['name', 'launch_path', 'bundle_id'];
 const TEXT_TOOLS = /(?:type_text|type_text_chars|set_value)$/;
 const TEXT_FIELDS = ['text', 'value'];
 
-const programName = (value) => value.trim().split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+// The program name of a launch value: quotes, the directory and the .exe suffix are dropped.
+const programName = (value) => value.replace(/["']/g, '').trim().split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+// Checks the whole value, and each prefix that ends before a space: a path may hold spaces, and the program may take arguments,
+// as in `"C:\...\cmd.exe" /c dir`.
 const isDeniedApp = (value) => {
   const lower = value.toLowerCase();
-  return DENIED_APPS.some(app => lower.includes(app)) || DENIED_PROGRAMS.includes(programName(value));
+  if (DENIED_APPS.some(app => lower.includes(app))) return true;
+  const ends = [value.length, ...[...value.matchAll(/\s/g)].map(space => space.index)];
+  return ends.some(end => DENIED_PROGRAMS.includes(programName(value.slice(0, end))));
 };
 
 /** Returns the reason to deny the call, or null when the call is allowed. */
