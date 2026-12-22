@@ -40,7 +40,7 @@ import {
   preserveMaxBytesFromEnv,
   preserveModeFromEnv,
 } from './lib/preserve-worktree.mjs';
-import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
+import { ansiValue, RESERVED_BEFORE_COMMAND, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 import {
   commandName,
   envSplitText,
@@ -1058,17 +1058,35 @@ export const MERGE_LABEL = 'gh pr merge';
 // gh options that take the repository as the next word (or with =): -R and --repo.
 const GH_VALUE_OPTIONS = new Set(['-R', '--repo']);
 
-// `gh pr merge` behind the wrappers (env, sudo, time, command), with gh's options (-R o/r, --repo=o/r) before pr and between pr and merge.
-function isGhPrMerge(tokens) {
+// The action of `gh pr` behind the wrappers (env, sudo, time, command), with gh's options (-R o/r, --repo=o/r) before pr and between pr and the
+// action: merge for `gh pr merge`, checkout for `gh pr checkout`. Null when the command is not gh pr.
+function ghPrAction(tokens) {
   const command = commandStart(tokens);
-  if (!command || (command.executable !== 'gh' && command.executable !== 'gh.exe')) return false;
+  if (!command || (command.executable !== 'gh' && command.executable !== 'gh.exe')) return null;
   const skipOptions = (from) => {
     let index = from;
     while (index < tokens.length && tokens[index].startsWith('-')) index += GH_VALUE_OPTIONS.has(tokens[index]) ? 2 : 1;
     return index;
   };
   const pr = skipOptions(command.index + 1);
-  return tokens[pr] === 'pr' && tokens[skipOptions(pr + 1)] === 'merge';
+  return tokens[pr] === 'pr' ? (tokens[skipOptions(pr + 1)] ?? null) : null;
+}
+
+function isGhPrMerge(tokens) {
+  return ghPrAction(tokens) === 'merge';
+}
+
+// The git subcommands that move HEAD. checkout and reset that name paths do not: a `--` before them, or two operands for reset (reset HEAD file).
+const HEAD_MOVES = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'am', 'pull', 'reset', 'checkout', 'switch']);
+function movesHead(tokens) {
+  if (ghPrAction(tokens) === 'checkout') return true;
+  const command = commandStart(tokens);
+  if (command?.executable !== 'git') return false;
+  const invocation = gitInvocation(tokens);
+  if (!invocation || invocation.label || !HEAD_MOVES.has(invocation.subcommand)) return false;
+  const { subcommand, args } = invocation;
+  if ((subcommand === 'checkout' || subcommand === 'reset') && args.includes('--')) return false;
+  return !(subcommand === 'reset' && args.filter((word) => !word.startsWith('-')).length >= 2);
 }
 
 export function commandLabels(command) {
@@ -1108,41 +1126,91 @@ function literalDirectory(value, base) {
   return LITERAL_PATH.test(value) ? resolve(base, value) : null;
 }
 
-// The command text with its quoted parts blanked, so an operator inside quotes is not read as one.
-function unquotedText(command) {
-  let out = '';
-  let quote = null;
-  for (let i = 0; i < command.length; i += 1) {
-    const char = command[i];
-    if ((quote === null || quote === '"') && char === '\\') {
-      out += '  ';
-      i += 1;
-    } else if (quote !== null) {
-      if (char === quote) quote = null;
-      out += ' ';
-    } else if (char === "'" || char === '"') {
-      quote = char;
-      out += ' ';
-    } else {
-      out += char;
+// Operators that join the command before them to the command after them in a pipeline.
+const PIPE_OPERATORS = new Set(['|', '|&']);
+// The words that may stand before the command word of a simple command: the reserved words of the shell and the wrappers that run a command.
+const DELIVERY_WRAPPERS = new Set([...RESERVED_BEFORE_COMMAND, 'command', 'builtin', 'exec', 'env']);
+
+// The simple commands of a text on its own level, in source order: { words, before }, where before is the directory the shell is in when the command
+// runs ({ dir, uncertain }, as the commands before it leave it). A subshell ( ... ) keeps the directory it starts in: its cd moves only the commands
+// inside it, and the commands after its ) read the directory from before the (. Substitutions, here-document bodies and comments are not commands of
+// this level. Null when the parser cannot read the text.
+function topLevelSegments(command, cwd) {
+  const parsed = tokenizeBash(command);
+  if (parsed.errors.some((e) => e.kind === 'too-deep' || e.kind === 'ambiguous') || hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return null;
+  // The items of this level: { type: 'command', words, piped }, and { type: 'open' } and { type: 'close' } around a subshell.
+  const items = [];
+  let words = null;
+  let target = false;
+  let pipeBefore = false;
+  // Ends the command being read at an operator (or at the end of the text). A command after a pipe, or before one, is piped.
+  const endCommand = (op) => {
+    const pipe = PIPE_OPERATORS.has(op);
+    if (words) {
+      items.push({ type: 'command', words, piped: pipeBefore || pipe });
+      words = null;
+      pipeBefore = pipe;
+    } else if (op !== '(') {
+      pipeBefore = pipe;
+    }
+  };
+  for (let index = 0; index < parsed.tokens.length; index += 1) {
+    const token = parsed.tokens[index];
+    if (token.type === 'word') {
+      // {name}>file has no command word: the redirection that follows it starts at the end of the word (see parsedSubcommands).
+      const next = parsed.tokens[index + 1];
+      const descriptor = next?.type === 'redir' && next.start === token.end && isDescriptorName(token);
+      if (!target && !descriptor) (words ??= []).push(decodedWordValue(token, command));
+      target = false;
+    } else if (token.type === 'redir') {
+      // A here-document delimiter is kept by the lexer in token.target, not as a word of its own (see parsedSubcommands).
+      target = token.value !== '<<' && token.value !== '<<-';
+    } else if (token.type === 'op') {
+      endCommand(token.value);
+      if (token.value === '(') items.push({ type: 'open' });
+      else if (token.value === ')') items.push({ type: 'close' });
+      target = false;
     }
   }
-  return out;
+  endCommand('');
+
+  const segments = [];
+  const saved = [];
+  let location = { dir: cwd, uncertain: false };
+  for (const item of items) {
+    if (item.type === 'open') saved.push(location);
+    else if (item.type === 'close') {
+      if (saved.length > 0) location = saved.pop();
+    } else {
+      segments.push({ words: item.words, before: location });
+      location = moveDeliveryLocation(location, item.words, item.piped);
+    }
+  }
+  return segments;
 }
 
-// A cd or pushd in a pipeline or a subshell: an operator of its pipeline or group before it, or after it up to the next && || ; or line end.
-// Such a move reaches only that part of the command, so the reading does not follow it. Operators inside quotes do not count.
-const CD_WORD = /(^|[\s;&|()\n{}])(cd|pushd)(?=[\s;&|()\n]|$)/g;
-const LIST_BREAK = /&&|\|\||;|\n/;
-function cdInGroup(command) {
-  const text = unquotedText(command);
-  for (const match of text.matchAll(CD_WORD)) {
-    const at = match.index + match[1].length;
-    const before = text.slice(0, at).split(LIST_BREAK).pop();
-    const after = text.slice(at).split(LIST_BREAK)[0];
-    if (/[()|]/.test(`${before}${after}`)) return true;
+// The directory after a command of topLevelSegments. cd and pushd move it to their literal path. A popd, a cd without a literal path, a cd in a
+// pipeline, a directory word after a reserved word or a wrapper (a loop, an if, a brace group, command cd) and a variable that points git elsewhere
+// leave the directory unknown. A directory word that is only an argument (git commit -m cd) is not a move.
+function moveDeliveryLocation(location, tokens, piped) {
+  if (tokens.some((word) => GIT_LOCATION_ENV.test(word))) return { dir: location.dir, uncertain: true };
+  let at = 0;
+  while (at < tokens.length && DELIVERY_WRAPPERS.has(tokens[at])) at += 1;
+  const word = tokens[at];
+  if (!DIRECTORY_WORDS.has(word)) {
+    return at > 0 && tokens.some((w) => DIRECTORY_WORDS.has(w)) ? { dir: location.dir, uncertain: true } : location;
   }
-  return false;
+  if (word === 'popd' || piped || at > 0 || tokens.slice(at + 1).some((w) => DIRECTORY_WORDS.has(w))) return { dir: location.dir, uncertain: true };
+  const dir = tokens[at + 1] === undefined ? null : literalDirectory(tokens[at + 1], location.dir);
+  if (dir === null) return { dir: location.dir, uncertain: true };
+  return { dir, uncertain: location.uncertain };
+}
+
+// The same words of two simple commands, without their redirections: the splitter keeps a redirection as words (2>&1), the parser does not.
+function sameWords(a, b) {
+  const left = withoutRedirections(a);
+  const right = withoutRedirections(b);
+  return left.length === right.length && left.every((word, i) => word === right[i]);
 }
 
 // A command under a wrapper that changes the directory before it runs (env -C DIR, env --chdir=DIR): the directory of its push or merge is not read.
@@ -1151,9 +1219,9 @@ function chdirWrapped(tokens) {
   return command !== null && tokens.slice(0, command.index).some((word) => /^-[^-]*C/.test(word) || word.startsWith('--chdir'));
 }
 
-// The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push' and 'merge'. It follows shell texts the same way. A text
+// The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD). It follows shell texts the same way. A text
 // the parser cannot read gives none here; commandLabels reports it as an unknown label.
-function parsedDeliveryStages(command, seen = new Set(), out = []) {
+export function parsedDeliveryStages(command, seen = new Set(), out = []) {
   if (seen.has(command)) return out;
   seen.add(command);
   const parsed = tokenizeBash(command);
@@ -1161,16 +1229,18 @@ function parsedDeliveryStages(command, seen = new Set(), out = []) {
   for (const words of parsedSubcommands(command, parsed.tokens, parsed.heredocs)) {
     if (destructiveLabel(words) === LABELS.push) out.push('push');
     else if (isGhPrMerge(words)) out.push('merge');
+    else if (movesHead(words)) out.push('head');
     const nestedCommand = shellCommand(words);
     if (nestedCommand !== null && !nestedCommand.includes(OVERSIZED)) parsedDeliveryStages(nestedCommand, seen, out);
   }
   return out;
 }
 
-// The pushes and merges of a command, each with the directory it runs in: { stage, dir, targetUncertain }, stage push or merge. The directory is read
-// as destructiveCommandLabel reads the directory of a destructive command (cd, pushd, git -C). A push or merge nested in a shell text, or one after a
-// command that moves the directory in a way this reading does not follow, has an uncertain directory. The delivery check (delivery-check-hook.mjs)
-// runs its check in each of these directories.
+// The pushes and merges of a command, each with the directory it runs in: { stage, dir, targetUncertain, unread }, stage push or merge. The directory of
+// a top-level push or merge is the directory of the shell when it runs (topLevelSegments follows cd, pushd, popd and subshells) and git -C adds to it.
+// A push or merge nested in a shell text, or one the walk does not place, has an uncertain directory. A count of pushes and merges that differs
+// from the second reading (parsedDeliveryStages) leaves one target unread, which the delivery check refuses. The delivery check
+// (delivery-check-hook.mjs) runs its check in each of these directories.
 export function deliveryTargets(command, cwd) {
   const found = [];
   const previousBudget = activeBudget;
@@ -1178,29 +1248,40 @@ export function deliveryTargets(command, cwd) {
   try {
     const commands = shellCommands(command);
     const topLevel = commands.length;
-    const grouped = cdInGroup(command);
-    let location = { dir: cwd, uncertain: false };
+    const segments = topLevelSegments(command, cwd);
+    // A top-level push or merge takes its location from the segment of the walk that reads the same words, searched from the segment after the last
+    // one matched: the walk and this splitter list the same commands in the same order.
+    let cursor = 0;
     for (let index = 0; index < commands.length; index += 1) {
       const tokens = commands[index];
       const nestedCommand = shellCommand(tokens);
       // An oversized text is not read here; commandLabels reports it, and the delivery check refuses a command with a label it does not know.
       if (nestedCommand !== null && !nestedCommand.includes(OVERSIZED)) appendAll(commands, shellCommands(nestedCommand));
-      const nested = index >= topLevel;
-      if (destructiveLabel(tokens) === LABELS.push) {
-        const target = nested || chdirWrapped(tokens) ? { dir: location.dir, targetUncertain: true } : destructiveTarget(LABELS.push, tokens, location);
-        found.push({ stage: 'push', dir: target.dir, targetUncertain: target.targetUncertain });
-      } else if (isGhPrMerge(tokens)) {
-        const uncertain = nested || location.uncertain || chdirWrapped(tokens) || setsGitLocation(tokens, commandStart(tokens));
-        found.push({ stage: 'merge', dir: location.dir, targetUncertain: uncertain });
+      const isPush = destructiveLabel(tokens) === LABELS.push;
+      if (!isPush && !isGhPrMerge(tokens)) continue;
+      const stage = isPush ? 'push' : 'merge';
+      const at = index < topLevel && segments !== null ? segments.findIndex((segment, i) => i >= cursor && sameWords(segment.words, tokens)) : -1;
+      if (at === -1) {
+        found.push({ stage, dir: cwd, targetUncertain: true });
+        continue;
       }
-      if (!nested) location = moveLocation(location, tokens, grouped);
+      cursor = at + 1;
+      const location = segments[at].before;
+      if (isPush) {
+        const target = chdirWrapped(tokens) ? { dir: location.dir, targetUncertain: true } : destructiveTarget(LABELS.push, tokens, location);
+        found.push({ stage, dir: target.dir, targetUncertain: target.targetUncertain });
+      } else {
+        const uncertain = location.uncertain || chdirWrapped(tokens) || setsGitLocation(tokens, commandStart(tokens));
+        found.push({ stage, dir: location.dir, targetUncertain: uncertain });
+      }
     }
-    // A push or merge that the second reading sees beyond those found above has an unknown directory: it is an uncertain target in cwd.
+    // The second reading counts the pushes and merges of the command. A count that differs from the found ones (in either direction) means a push or
+    // merge that cannot be placed: one unread target, which the delivery check refuses.
     activeBudget = freshBudget();
     const read = parsedDeliveryStages(command);
     for (const stage of ['push', 'merge']) {
       const known = found.filter((target) => target.stage === stage).length;
-      for (let n = known; n < read.filter((s) => s === stage).length; n += 1) found.push({ stage, dir: cwd, targetUncertain: true });
+      if (read.filter((s) => s === stage).length !== known) found.push({ stage, dir: cwd, targetUncertain: true, unread: true });
     }
     return found;
   } finally {
