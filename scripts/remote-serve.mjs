@@ -121,6 +121,12 @@ function parseRequest(request) {
   return { workspace, task, model, requested: requested ?? 'default' };
 }
 
+/** A stream-json line longer than this is dropped, so one runaway line cannot grow the buffer without bound. */
+const CLAUDE_LINE_CAP_CHARS = 16 * 1024 * 1024;
+/** The completion text is cut here: with every character escaped as \u00XX the line stays under the 64 KiB line limit. */
+const COMPLETION_TEXT_CHARS = 8 * 1024;
+let droppingLine = false;
+
 function handleClaudeLine(line) {
   let message;
   try {
@@ -133,8 +139,9 @@ function handleClaudeLine(line) {
     emit({ event: 'first_turn' });
   }
   if (message?.type === 'result') {
+    const text = typeof message.result === 'string' ? message.result : '';
     completion = {
-      text: typeof message.result === 'string' ? message.result : '',
+      text: text.slice(0, COMPLETION_TEXT_CHARS),
       is_error: message.is_error === true,
       subtype: message.subtype ?? null,
     };
@@ -195,8 +202,13 @@ function startRun(request) {
     while (newline !== -1) {
       const line = stdoutBuffer.slice(0, newline);
       stdoutBuffer = stdoutBuffer.slice(newline + 1);
-      handleClaudeLine(line);
+      if (!droppingLine) handleClaudeLine(line);
+      droppingLine = false;
       newline = stdoutBuffer.indexOf('\n');
+    }
+    if (stdoutBuffer.length > CLAUDE_LINE_CAP_CHARS) {
+      stdoutBuffer = '';
+      droppingLine = true;
     }
   });
   child.stderr.setEncoding('utf8');

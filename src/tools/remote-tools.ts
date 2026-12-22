@@ -76,7 +76,7 @@ function parseEvent(line: string): RemoteEvent | undefined {
  * event goes to `onEvent`; when it returns true the call closes stdin, so the remote run stops. The call ends when ssh
  * exits, or when the timeout stops it.
  */
-function exchange(
+export function exchange(
   host: SshHost,
   request: Record<string, unknown>,
   timeoutMs: number,
@@ -110,6 +110,12 @@ function exchange(
         stdout = stdout.slice(newline + 1);
         newline = stdout.indexOf('\n');
         if (line.trim() === '') continue;
+        // A complete line over the limit is refused here too: the length check below only sees an unterminated tail.
+        if (line.length > MAX_LINE_CHARS) {
+          badLine = `a line longer than ${MAX_LINE_CHARS} characters`;
+          child.kill();
+          break;
+        }
         const event = parseEvent(line);
         if (event === undefined) {
           badLine = line.slice(0, 200);
