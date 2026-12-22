@@ -43,6 +43,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `show-me-your-work` skill | idea | pstack show-me-your-work | TSV decision trail with formula-cell guard |
 | `technical-writing` skill | idea | pstack technical-writing | layered prose standard for shipping surfaces |
 | `typescript-best-practices` skill | idea | pstack typescript-best-practices | TS syntax grounding for type-system discipline |
+| `compress-file` skill | text | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT; copyright Mario Zechner, Can Bölük and Stencil Labs, Inc.; notice in `skills/compress-file/reference.md`) `packages/coding-agent/src/compress/prompts/system.md` and `request.md` | compression rules carried into `reference.md` (system.md); the nonce-tagged inert-data wrap of `compress-check.mjs` (system.md and request.md); the structural checks in `compress-check.mjs` (fences, placeholders, tags, numbers, modals) are OMC's own |
 | `teach` skill | idea | pstack teach | how+why composition with a landing check |
 | `bro` skill | idea | pstack bro | plain-language restatement keeping every fact |
 | `sharpen` skill | idea | pstack sharpen | task aiming: consumer, done-check, non-goals, expert lens |
@@ -61,6 +62,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `src/features/watch-pr/policy.ts` | mechanism | pstack watch-pr | gate ordering, mergeability-unknown wait, no-checks confirmation window; pure reimplementation |
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |
 | `scripts/check-omc-playbooks.mjs` | mechanism | pstack check-playbooks | extends/anchor validation for project playbook extensions |
+| `scripts/provider/lib/batch-engine.cjs` | mechanism | qwen-code `docs/design/2026-09-23-batch-api-design.md` (Apache-2.0) | ledger states, submit-unknown reconciliation, no-overwrite delivery, digest-pinned submission; no text or code copied |
 | `actions-audit` skill | text | [gemini-cli](https://github.com/google-gemini/gemini-cli) `tools/gemini-cli-bot/.gemini/skills/critique/SKILL.md`, Apache-2.0 | 18-point checklist wording carried over; scope and approval contract are OMC's |
 | `repo-health` skill | text | [gemini-cli](https://github.com/google-gemini/gemini-cli) `tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md`, Apache-2.0 | report wording carried over; the collector script is OMC's own |
 | `co-change` skill and `skills/co-change/scripts/check.mjs` | text | loom `.claude/skills/loom-change/SKILL.md` (Apache-2.0, Copyright 2026 ClickHouse, Inc.) | companion-file table layout and procedure wording |

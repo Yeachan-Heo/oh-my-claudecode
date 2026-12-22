@@ -74,4 +74,25 @@ describe('canonicalizeWorkers', () => {
     expect(result.worker_count).toBe(3);
   });
 
+  it('does not let a non-positive pid replace a real pid of the same pane', () => {
+    const result = canonicalizeWorkers([
+      { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: ['1'], pane_id: '%1', pid: 12345 },
+      { name: 'worker-1', index: 2, role: 'executor', assigned_tasks: [], pane_id: '%1', pid: 0 },
+    ]);
+
+    expect(result.workers).toHaveLength(1);
+    expect(result.workers[0].pid).toBe(12345);
+  });
+
+  it('does not rank a non-positive pid above a worker with assigned tasks', () => {
+    const result = canonicalizeWorkers([
+      { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: ['1'], working_dir: '/repo/a' },
+      { name: 'worker-1', index: 0, role: '', assigned_tasks: [], pid: 0 },
+    ]);
+
+    expect(result.workers).toHaveLength(1);
+    expect(result.workers[0].pid).toBeUndefined();
+    expect(result.workers[0].working_dir).toBe('/repo/a');
+  });
+
 });
