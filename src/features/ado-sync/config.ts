@@ -28,9 +28,14 @@ export const DEFAULT_RECONCILE_INTERVAL = 10;
 const ORG = /^[A-Za-z0-9._-]+$/;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+/** The user's home directory as the environment names it (HOME), else the OS home directory. */
+function userHomeDir(env: NodeJS.ProcessEnv): string {
+  return env.HOME || homedir();
+}
+
 /** The path of the token file: ~/.omc/ado.json under the home directory the environment names (HOME), else the user's home. */
 export function adoConfigPath(env: NodeJS.ProcessEnv): string {
-  return join(env.HOME || homedir(), '.omc', 'ado.json');
+  return join(userHomeDir(env), '.omc', 'ado.json');
 }
 
 /** The token file, parsed. A missing file is an empty object; a file that is not a private JSON object is a reason to refuse. */
