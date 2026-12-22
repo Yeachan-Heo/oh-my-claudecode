@@ -20,6 +20,8 @@ const REPOSITORY_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMO
 const COMMAND_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 // The receipt file name is the command name plus '.json', which stays far below the name limit of common file systems.
 const COMMAND_NAME_MAX = 64;
+// The keys of one command entry. Another key is refused: a misspelt one (timeoutsec) would otherwise be ignored without a word.
+const COMMAND_KEYS = ['name', 'run', 'lane', 'timeoutSec'];
 // setTimeout takes at most 2147483647 milliseconds; a larger time limit would fire at once, so it is refused.
 const MAX_TIMEOUT_SEC = 2147483;
 // The validation lanes of src/ultragoal/validation-policy.ts (VALIDATION_LANES, a test checks they are equal); a command names one in `lane`.
@@ -197,6 +199,8 @@ function entryProblem(command, index) {
   if (command.timeoutSec != null && !(typeof command.timeoutSec === 'number' && command.timeoutSec > 0 && command.timeoutSec <= MAX_TIMEOUT_SEC)) {
     return `finalize command ${command.name} has a timeoutSec that is not a positive number of at most ${MAX_TIMEOUT_SEC} seconds`;
   }
+  const unknown = Object.keys(command).find((key) => !COMMAND_KEYS.includes(key));
+  if (unknown !== undefined) return `finalize command ${command.name} has an unknown key ${JSON.stringify(unknown)}; its keys are ${COMMAND_KEYS.join(', ')}`;
   return null;
 }
 

@@ -958,7 +958,7 @@ function assertFinalizeReceipts(cwd: string): void {
   if (lanes !== undefined && !commands.some((command: { lane?: string | null }) => command.lane == null || lanes.includes(command.lane))) {
     throw new UltragoalError(`Final completion needs a finalize command for the lanes ${lanes.join(', ')}: no command in the finalize section covers them. Add a command without a lane, or one for these lanes, to the finalize section of .claude/omc.jsonc.`);
   }
-  const missing = missingCommandReceipts(repoState(cwd, getOmcRoot(cwd)), commands, lanes) as Array<{ reason: string }>;
+  const missing = missingCommandReceipts(repoState(cwd, getOmcRoot(resolveSessionStateAnchor(cwd))), commands, lanes) as Array<{ reason: string }>;
   if (missing.length === 0) return;
   throw new UltragoalError(`Final completion needs finalize receipts for HEAD: ${missing.map((entry) => entry.reason).join('; ')}. Run omc finalize run.`);
 }
@@ -1062,7 +1062,7 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
   if (boundTo && (options.strict === true || strictGateFromEnv() || boundaryReview)) assertReviewRecordsBound(cwd, boundTo);
   // A clean final review (validateQualityGate requires APPROVE and CLEAR) is a review receipt for HEAD.
   if (qualityGate !== undefined && process.env.OMC_FINALIZE === '1') {
-    const state = repoState(cwd, getOmcRoot(cwd));
+    const state = repoState(cwd, getOmcRoot(resolveSessionStateAnchor(cwd)));
     if (state.head) recordReview(state.dir, { head: state.head, verdict: 'APPROVE', evidence: options.evidence, source: 'ultragoal-checkpoint' });
   }
   if (aggregateCompletion) {

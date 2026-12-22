@@ -81,6 +81,18 @@ describe('omc finalize record-review', () => {
   });
 });
 
+describe('omc finalize record-review from a subdirectory of the repository', () => {
+  it('records the verdict in the repository state, where the Stop hook reads it, and writes no state under the subdirectory', () => {
+    const repo = makeRepo('review-subdir');
+    const sub = join(repo, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    expect(finalizeRecordReview({ cwd: sub, verdict: 'APPROVE', evidence: 'reviewed from the subdirectory', out: () => undefined })).toBe(0);
+    expect(reviewOf(repo)).toMatchObject({ head, verdict: 'APPROVE', kind: 'approval', source: 'manual' });
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+});
+
 describe('a review verdict is not overwritten by an automatic source', () => {
   it.each(['REQUEST_CHANGES', 'OWNER_CONFIRMATION_REQUIRED'])('an advisor GO keeps a %s recorded for the same HEAD', async (verdict) => {
     const repo = makeRepo(`keep-${verdict.toLowerCase()}`);

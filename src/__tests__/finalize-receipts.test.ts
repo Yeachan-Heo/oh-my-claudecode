@@ -252,6 +252,16 @@ describe('finalize command names and the commands they run', () => {
     expect(commandProblems([{ name: 'a'.repeat(65), run: 'true' }])).toEqual([{ name: 'a'.repeat(65), reason: expect.stringContaining('longer than 64') }]);
   });
 
+  it('refuses a key of a command entry that is not name, run, lane or timeoutSec, and names the key', () => {
+    expect(commandProblems([{ name: 'unit', run: 'true', timeoutsec: 30 }])).toEqual([
+      { name: 'unit', reason: expect.stringContaining('"timeoutsec"') },
+    ]);
+    expect(commandProblems([{ name: 'unit', run: 'true', laneName: 'unit' }])).toEqual([
+      { name: 'unit', reason: expect.stringContaining('"laneName"') },
+    ]);
+    expect(commandProblems([{ name: 'unit', run: 'true', lane: 'unit', timeoutSec: 30 }])).toEqual([]);
+  });
+
   it('refuses an entry without a run before anything is spawned', async () => {
     const repo = makeRepo('no-run');
     await expect(runCheck({ name: 'unit' }, { cwd: repo, omcRoot: join(repo, '.omc') })).rejects.toThrow(/non-empty run/);
