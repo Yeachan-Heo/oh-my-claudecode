@@ -49,9 +49,13 @@ function requestOnce(url: string, address: string, signal: AbortSignal | undefin
   });
 }
 
+/** The refusal of an image over IMAGE_MAX_BYTES, from a download or from a data URL. */
+function tooLarge(): Error {
+  return new Error('Image response exceeds the maximum size of 35 MiB.');
+}
+
 /** The body as bytes. Refused, and the stream stopped, as soon as it passes IMAGE_MAX_BYTES. */
 async function readBounded(response: IncomingMessage): Promise<Buffer> {
-  const tooLarge = () => new Error('Image response exceeds the maximum size of 35 MiB.');
   if (Number(response.headers['content-length'] ?? 0) > IMAGE_MAX_BYTES) {
     response.destroy();
     throw tooLarge();
@@ -78,7 +82,11 @@ const DATA_URL_PATTERN = /^data:[^;,]+;base64,([A-Za-z0-9+/=]+)$/;
  */
 export async function imageFromUrl(url: string, options: DownloadOptions = {}): Promise<InlineImage> {
   const data = DATA_URL_PATTERN.exec(url)?.[1];
-  if (data !== undefined) return inlineImageOf(data);
+  if (data !== undefined) {
+    // The decoded size follows from the base64 length, so an oversized image is refused before it is decoded or kept.
+    if (Buffer.byteLength(data, 'base64') > IMAGE_MAX_BYTES) throw tooLarge();
+    return inlineImageOf(data);
+  }
   return downloadImage(url, options);
 }
 

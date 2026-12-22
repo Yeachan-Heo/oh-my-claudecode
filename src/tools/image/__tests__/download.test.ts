@@ -7,7 +7,8 @@ import https from 'node:https';
 import type { IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { downloadImage } from '../download.js';
+import { downloadImage, imageFromUrl } from '../download.js';
+import { IMAGE_MAX_BYTES } from '../guard.js';
 
 const PNG_BYTES = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('body')]);
 const PUBLIC_ADDRESS = '93.184.216.34';
@@ -112,6 +113,13 @@ describe('downloadImage: which URLs are fetched', () => {
       'more than 5 redirects',
     );
     expect(calls).toHaveLength(6);
+  });
+});
+
+describe('imageFromUrl: data URLs', () => {
+  it('refuses a data URL whose decoded image passes 35 MiB, with the download size error', async () => {
+    const url = `data:image/png;base64,${Buffer.alloc(IMAGE_MAX_BYTES + 1).toString('base64')}`;
+    await expect(imageFromUrl(url)).rejects.toThrow('Image response exceeds the maximum size of 35 MiB.');
   });
 });
 
