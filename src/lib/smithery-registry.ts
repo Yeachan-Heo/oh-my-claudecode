@@ -6,6 +6,7 @@
  * (when given) is sent only as an Authorization Bearer header.
  */
 
+import { SECRET_KEY_SUFFIX } from '../features/backup/constants.js';
 import { validatePublicHttpUrl, type AddressResolver } from '../utils/ssrf-guard.js';
 
 const SMITHERY_REGISTRY_BASE_URL = 'https://registry.smithery.ai';
@@ -15,6 +16,8 @@ const MAX_SEARCH_PAGES = 3;
 // Detail requests run this many at a time, so one search cannot open hundreds of connections at once.
 const DETAIL_BATCH_SIZE = 8;
 const MAX_METADATA_LENGTH = 500;
+// Control and format characters (\p{Cc}, \p{Cf}) can move the cursor or hide text in a terminal line, so names and keys carrying them are refused.
+const CONTROL_OR_FORMAT = /[\p{Cc}\p{Cf}]/u;
 
 type SmitherySearchEntry = {
   id?: string;
@@ -197,11 +200,11 @@ function unknownToString(value: unknown): string | undefined {
   }
 }
 
-/** Registry text for display: control characters become spaces, whitespace is collapsed and the length is capped. */
+/** Registry text for display: control and format characters become spaces, whitespace is collapsed and the length is capped. */
 function safeMetadataValue(value: unknown): string | undefined {
   const raw = unknownToString(value);
   if (!raw) return undefined;
-  const normalized = raw.replace(/\p{Cc}/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_METADATA_LENGTH);
+  const normalized = raw.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_METADATA_LENGTH);
   return normalized.length > 0 ? normalized : undefined;
 }
 
@@ -236,9 +239,24 @@ function getInputType(propertyType: string | undefined): SmitheryInputType {
   return 'string';
 }
 
+// Key names of credentials that do not end in a credential word (private_key_pem, database_url, dsn, ...); the
+// shared suffix list in features/backup covers the rest.
+const SENSITIVE_INPUT_KEY =
+  /(api[_-]?key|token|secret|password|passwd|passphrase|private[_-]?key|access[_-]?key|credential|authorization|cookie|connection[_-]?string|dsn|database[_-]?url)/i;
+
 function isSensitiveInput(key: string, format: string | undefined): boolean {
   if (format?.toLowerCase() === 'password') return true;
-  return /(api[_-]?key|token|secret|password)/i.test(key);
+  return SENSITIVE_INPUT_KEY.test(key) || SECRET_KEY_SUFFIX.test(key);
+}
+
+/** True for a URL value whose userinfo has a user and a password, `scheme://user:password@host`. Such a value is a secret under any key. */
+export function hasUrlPassword(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.username !== '' && url.password !== '';
+  } catch {
+    return false;
+  }
 }
 
 export function getSchemaInputs(schema: SmitheryConfigSchema | undefined): SmitheryRequiredInput[] {
@@ -425,8 +443,12 @@ export async function toSearchResult(
   const connection = chooseConnection(details);
   if (!connection) return null;
 
-  const config = await resolveSmitheryServerConfig(qualifiedName, connection, options);
   const requiredInputs = getSchemaInputs(connection.configSchema);
+  if (CONTROL_OR_FORMAT.test(qualifiedName) || requiredInputs.some((input) => CONTROL_OR_FORMAT.test(input.key))) {
+    return null;
+  }
+
+  const config = await resolveSmitheryServerConfig(qualifiedName, connection, options);
   const warnings: string[] = [];
   if ('command' in config) {
     warnings.push('Runs through Smithery CLI at runtime (`npx @smithery/cli run ...`).');
@@ -521,16 +543,25 @@ export async function searchSmitheryRegistry(
 
   // Details are read in batches, in sorted order, and the search stops once `limit` results exist.
   const results: SmitherySearchResult[] = [];
+  const failures: SmitheryRegistryError[] = [];
+  let attempted = 0;
   for (let start = 0; start < uniqueEntries.length && results.length < limit; start += DETAIL_BATCH_SIZE) {
     const batch = uniqueEntries.slice(start, start + DETAIL_BATCH_SIZE);
+    attempted += batch.length;
     const settled = await Promise.all(
       batch.map(async (entry): Promise<SmitherySearchResult | null> => {
         try {
           const details = await fetchServerDetailsFromEntry(entry, apiKey);
           return details ? await toSearchResult(entry, details, { resolver: options?.resolver }) : null;
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          options?.onDetailError?.(getEntryIdentityKey(entry) ?? entry.id, message);
+          const failure = error instanceof SmitheryRegistryError
+            ? error
+            : new SmitheryRegistryError(error instanceof Error ? error.message : String(error), 0);
+          failures.push(failure);
+          options?.onDetailError?.(
+            safeMetadataValue(getEntryIdentityKey(entry) ?? entry.id) ?? 'unknown server',
+            safeMetadataValue(failure.message) ?? 'unknown error',
+          );
           return null;
         }
       }),
@@ -538,6 +569,12 @@ export async function searchSmitheryRegistry(
     for (const result of settled) {
       if (result) results.push(result);
     }
+  }
+
+  // Every detail read failed and nothing matched: the search itself failed, so an empty list would wrongly read as no match.
+  const [firstFailure] = failures;
+  if (results.length === 0 && firstFailure && failures.length === attempted) {
+    throw firstFailure;
   }
 
   return results.slice(0, limit);
