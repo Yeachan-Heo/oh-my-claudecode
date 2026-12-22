@@ -23,7 +23,7 @@
  * A question set is the object sent as `questions` of one resolver call, in
  * resolver-call order (`questionSets`). Points whose copies are identical
  * share one literal between their variants; paths with extra sets
- * (loop-continuation) carries its own.
+ * (loop-continuation) carry their own.
  *
  * Statuses (`experimental | opt-in-evidenced | retired`) and the calibration
  * model version are recorded per point; the calibration model is "not

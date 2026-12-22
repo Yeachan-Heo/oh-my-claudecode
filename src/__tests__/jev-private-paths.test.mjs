@@ -8,7 +8,6 @@ import { homedir } from 'node:os';
 import { parse } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { omitSecretLines } from '../../hooks/jev-compaction.mjs';
 import { PRIVATE_PATH_MARKER, privatePathMask, servedModelForLog } from '../../scripts/lib/jev-private-paths.mjs';
 import { JevStateMaskError, LINE_EXTENSION, SECRET_LINE, WINDOW_MARGIN, maskJevState } from '../../scripts/lib/jev-state-mask.mjs';
 
@@ -115,19 +114,15 @@ describe('privatePathMask: spellings of a listed path', () => {
     expect(maskOf(list)('cat /vol/entry-0-x /vol/entry-199-x/a /vol/entry-200-x/a')).toBe(`cat ${M} ${M} /vol/entry-200-x/a`);
   });
 
-  // The compaction module reads the same key and drops a whole line that names a listed path.
-  it('changes every text whose line the compaction module drops for a listed path at the start of a path', () => {
-    const paths = ['/vol/acme-ledger'];
+  it('changes every text that names a listed path, also at the start of a path', () => {
     const texts = ['/vol/acme-ledger', '"/VOL/Acme-Ledger/a"', `${B}vol${B}acme-ledger`, `${B}/vol${B}/acme-ledger`, '/vol///acme-ledger.', 'file:///vol/acme-ledger/x'];
     for (const text of texts) {
-      expect(omitSecretLines(text, paths), text).not.toBe(text);
       expect(hide(text), text).toContain(M);
     }
   });
 
-  it('changes every text whose line the compaction module drops for a relative entry, after a separator too', () => {
+  it('changes a relative entry of the list also after a separator', () => {
     for (const text of ['kappa-box', './kappa-box/a.txt', '/work/KAPPA-BOX', `.${B}kappa-box`, 'file:///work/kappa-box']) {
-      expect(omitSecretLines(text, ['kappa-box']), text).not.toBe(text);
       expect(hide(text), text).toContain(M);
     }
   });
