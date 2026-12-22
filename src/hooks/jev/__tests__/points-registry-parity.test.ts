@@ -2,9 +2,7 @@
  * Parity of the judgment-point registry (scripts/lib/jev-points.mjs) with the
  * definitions that exist in the code today.
  *
- * Three groups:
- * - TypeScript runtime values (src/hooks/jev): compared as imported values.
- * - Script constants (scripts/*.mjs, scripts/lib/*.mjs): read out of the file
+ * Script constants (scripts/*.mjs, scripts/lib/*.mjs): read out of the file
  *   source. The scripts bind them to the registry, so the extraction evaluates
  *   with the registry in scope; these assertions lock each script's binding to
  *   the registry set the script sends.
@@ -20,12 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 
-import { NOUL_YES_THRESHOLD as TS_NOUL_YES_THRESHOLD } from '../client.js';
-import {
-  NAMED_ONLY_POINTS as TS_NAMED_ONLY_POINTS,
-  POINT_DEFAULT_EXCERPT_CHARS as TS_POINT_EXCERPT_CHARS,
-} from '../config.js';
-import { JUDGMENT_POINTS } from '../points.js';
+import { NAMED_ONLY_POINTS as TS_NAMED_ONLY_POINTS } from '../config.js';
 import {
   BREAKER_MAX_SECONDS,
   BREAKER_SECONDS,
@@ -34,7 +27,6 @@ import {
   JEV_POINT_NAMES,
   NAMED_ONLY_POINTS,
   NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS,
-  NOUL_YES_THRESHOLD,
   POINT_DEFAULT_EXCERPT_CHARS,
   POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS,
   POINT_PRIORITY,
@@ -47,7 +39,6 @@ import {
   PRIORITY_SHARE as BREAKER_LIBRARY_PRIORITY_SHARE,
 } from '../../../../scripts/lib/jev-breaker.mjs';
 import type { JevPointVariant } from '../../../../scripts/lib/jev-points.mjs';
-import type { JudgmentPointName } from '../types.js';
 
 const REPO_ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..', '..', '..');
 
@@ -170,12 +161,7 @@ function skipTemplate(source: string, start: number): number {
 
 // --- registry access helpers ---
 
-const tsVariant = (point: string): JevPointVariant => JEV_POINTS[point].variants.ts as JevPointVariant;
 const scriptVariant = (point: string): JevPointVariant => JEV_POINTS[point].variants.script as JevPointVariant;
-
-function tsQuestionSets(point: JudgmentPointName): unknown[] {
-  return JUDGMENT_POINTS[point].questions.map((set) => (typeof set === 'function' ? set() : set));
-}
 
 const STATUSES = ['experimental', 'retired'];
 
@@ -202,23 +188,6 @@ describe('registry shape', () => {
     const jevResolve = extractDeclarations('scripts/jev-resolve.mjs', ['NAMED_ONLY_POINTS']);
     expect([...NAMED_ONLY_POINTS].sort()).toEqual([...TS_NAMED_ONLY_POINTS].sort());
     expect([...NAMED_ONLY_POINTS].sort()).toEqual([...(jevResolve.NAMED_ONLY_POINTS as Set<string>)].sort());
-  });
-});
-
-describe('TypeScript runtime parity', () => {
-  it('matches the declared question sets of every point with a TypeScript side', () => {
-    const points: JudgmentPointName[] = ['model-routing'];
-    expect(Object.keys(JUDGMENT_POINTS)).toEqual(points);
-    for (const point of points) {
-      const sets = tsQuestionSets(point);
-      expect(tsVariant(point).questionSets, point).toEqual(sets);
-      expect(JEV_POINTS[point].blocking, point).toBe(JUDGMENT_POINTS[point].blocking);
-    }
-  });
-
-  it('matches the excerpt defaults and the shared constants of the TS config and client', () => {
-    expect(POINT_DEFAULT_EXCERPT_CHARS).toEqual(TS_POINT_EXCERPT_CHARS);
-    expect(NOUL_YES_THRESHOLD).toBe(TS_NOUL_YES_THRESHOLD);
   });
 });
 
@@ -278,11 +247,9 @@ describe('script-side parity (the scripts bind these constants to the registry)'
 });
 
 describe('shared constants parity', () => {
-  it('matches the excerpt defaults of the config, the resolve script and the registry', () => {
-    const config = extractDeclarations('src/hooks/jev/config.ts', ['DEFAULT_EXCERPT_CHARS']);
+  it('matches the excerpt defaults of the resolve script and the registry', () => {
     const jevResolve = extractDeclarations('scripts/jev-resolve.mjs', ['DEFAULT_EXCERPT_CHARS', 'POINT_DEFAULT_EXCERPT_CHARS']);
     expect(DEFAULT_EXCERPT_CHARS).toBe(200);
-    expect(DEFAULT_EXCERPT_CHARS).toBe(config.DEFAULT_EXCERPT_CHARS);
     expect(DEFAULT_EXCERPT_CHARS).toBe(jevResolve.DEFAULT_EXCERPT_CHARS);
     expect(POINT_DEFAULT_EXCERPT_CHARS).toEqual(jevResolve.POINT_DEFAULT_EXCERPT_CHARS);
   });

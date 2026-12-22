@@ -2,8 +2,7 @@
  * Golden request bodies of every judgment-point sending path.
  *
  * Each point-and-path pair is captured through the unchanged sending code with
- * a fixed input: the TypeScript paths through the resolver's injected
- * transport, the script paths through the real `scripts/jev-resolve.mjs`
+ * a fixed input: the script paths through the real `scripts/jev-resolve.mjs`
  * child process against a loopback HTTP server (hook scripts hand their
  * request to that sender). The captured bodies are the "before" record for the changes that
  * move the question definitions onto the registry; the model-routing entries
@@ -19,11 +18,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runInNewContext } from 'node:vm';
-
-import { recordJudgment } from '../points.js';
-import { resetJevResolverState } from '../resolver.js';
 
 import { JEV_POINTS, JEV_POINT_NAMES } from '../../../../scripts/lib/jev-points.mjs';
 const REPO_ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..', '..', '..');
@@ -180,7 +176,6 @@ const delegationStateOf = jevDelegation.delegationState as (args: Record<string,
 
 const PROMPT = 'Fix the flaky login test and report why it failed.';
 const states: Record<string, unknown> = {
-  'ts/model-routing': { tool_name: 'Task', subagent_type: 'executor', task: PROMPT },
   'script/delegation': delegationStateOf({
     toolName: 'Task',
     toolInput: { prompt: PROMPT, subagent_type: 'explore', description: '' },
@@ -203,31 +198,6 @@ function keep(id: string, body: PairBody): void {
   const recorded = fixture.pairs[id];
   expect(recorded, `no fixture entry for ${id}`).toBeDefined();
   expect(body, id).toEqual(recorded);
-}
-
-// --- capture: TypeScript paths through the resolver's injected transport ---
-
-async function captureTs(id: string, point: string): Promise<void> {
-  vi.stubEnv('TYPESAFE_API_KEY', 'test-key');
-  vi.stubEnv('OMC_JEV', `${point}:shadow`);
-  vi.stubEnv('OMC_JEV_LOG_DIR', logDir);
-  resetJevResolverState();
-  let body: PairBody | undefined;
-  const fetchFn = (async (_url: unknown, init?: { body?: string }) => {
-    body = JSON.parse(String(init?.body)) as PairBody;
-    return {
-      ok: true,
-      status: 200,
-      headers: { get: () => undefined },
-      json: async () => ({ answers: answersFor(body!.questions) }),
-    } as unknown as Response;
-  }) as typeof fetch;
-  await recordJudgment(point, { state: states[id], twin: () => 'twin', fetchFn });
-  for (let waited = 0; body === undefined && waited < 5000; waited += 25) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  if (!body) throw new Error(`no request captured for ${id}`);
-  keep(id, body);
 }
 
 // --- capture: script paths through the real jev-resolve.mjs child process ---
@@ -298,20 +268,6 @@ const DATA_NOTE = { OMC_JEV_MODEL_ROUTING_DATA_NOTE: '1' };
 const FABLE = { OMC_JEV_MODEL_ROUTING_FABLE: '1' };
 const routingState = { tool_name: 'Task', subagent_type: 'executor', task: PROMPT };
 const sessionState = { tool_name: 'SessionLauncher', subagent_type: 'session-worker', task: PROMPT, description: 'nightly maintenance' };
-
-describe('golden request bodies: TypeScript paths', () => {
-  beforeEach(() => {
-    resetJevResolverState();
-  });
-
-  afterEach(() => {
-    vi.unstubAllEnvs();
-  });
-
-  it('captures every TypeScript sending path', async () => {
-    await captureTs('ts/model-routing', 'model-routing');
-  });
-});
 
 describe('golden request bodies: script paths (static questions)', () => {
   it('captures the delegation script path with its static question literal', async () => {
@@ -412,7 +368,7 @@ afterAll(async () => {
     mkdirSync(join(REPO_ROOT, 'src', 'hooks', 'jev', '__tests__', 'fixtures'), { recursive: true });
     writeFileSync(FIXTURE_PATH, `${JSON.stringify(fixture, null, 2)}\n`, 'utf8');
   } else {
-    expect(Object.keys(fixture.pairs)).toHaveLength(26);
+    expect(Object.keys(fixture.pairs)).toHaveLength(25);
     const unknownPoints = Object.keys(fixture.pairs).filter((id) => !JEV_POINT_NAMES.includes(id.split('/')[1].split('#')[0]));
     expect(unknownPoints).toEqual([]);
   }

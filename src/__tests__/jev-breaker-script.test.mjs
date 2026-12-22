@@ -34,7 +34,7 @@ import {
 } from '../../scripts/lib/jev-breaker.mjs';
 import { probe } from '../../scripts/jev-account-probe.mjs';
 import { resolveRequest, resolveRequestTimeoutMs } from '../../scripts/jev-resolve.mjs';
-import { JUDGMENT_POINTS } from '../hooks/jev/points.ts';
+import { JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
 import { resetJevResolverState, resolveJudgment } from '../hooks/jev/resolver.ts';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
@@ -242,7 +242,7 @@ describe('jev-breaker library', () => {
   });
 
   it('gives only registered judgment points a priority, and model-routing is high', () => {
-    const registered = Object.keys(JUDGMENT_POINTS);
+    const registered = [...JEV_POINT_NAMES];
     for (const point of Object.keys(POINT_PRIORITY)) expect(registered).toContain(point);
     for (const priority of Object.values(POINT_PRIORITY)) expect(['high', 'medium']).toContain(priority);
     expect(POINT_PRIORITY['model-routing']).toBe('high');
