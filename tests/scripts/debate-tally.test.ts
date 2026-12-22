@@ -1,11 +1,32 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { startCouncilRun, waitCouncilRun } from '../../src/cli/commands/council.js';
+import { clearSecurityConfigCache } from '../../src/lib/security-config.js';
 
 const script = fileURLToPath(new URL('../../scripts/debate-tally.mjs', import.meta.url));
+
+// Stub provider CLI for the chain test: one argued paragraph and a VERDICT line. The provider named in CHAIN_REJECT_BIN
+// answers REJECT. Newlines come from String.fromCharCode so the source holds no escapes.
+const STUB_PROVIDER = [
+  '#!/usr/bin/env node',
+  "const path = require('path');",
+  'const name = path.basename(process.argv[1]);',
+  "if (process.argv[2] === '--version') { process.stdout.write('stub' + String.fromCharCode(10)); process.exit(0); }",
+  "process.stdin.setEncoding('utf8');",
+  "process.stdin.on('data', () => {});",
+  "process.stdin.on('end', () => {",
+  "  const verdict = name === process.env.CHAIN_REJECT_BIN ? 'REJECT' : 'APPROVE';",
+  "  const body = Array(74).fill('argument').join(' ') + ' Doradca 2 raises a point [1].';",
+  '  const nl = String.fromCharCode(10);',
+  "  process.stdout.write(body + nl + 'VERDICT: ' + verdict + nl);",
+  '  process.exit(0);',
+  '});',
+  '',
+].join(String.fromCharCode(10));
 
 describe('debate-tally verdict script', () => {
   let dir: string;
@@ -117,6 +138,29 @@ describe('debate-tally verdict script', () => {
     expect(run.json.seats[0]).toMatchObject({ seat: 'a', provider: 'codex', family: 'openai', verdict: 'APPROVE', malformed: false });
   });
 
+  it('counts COMMENT as a vote that is not an approval, so APPROVE, COMMENT and COMMENT keep quorum', () => {
+    const run = tally([
+      { seat: 'a', provider: 'codex', verdict: 'APPROVE' },
+      { seat: 'b', provider: 'gemini', verdict: 'COMMENT' },
+      { seat: 'c', provider: 'claude', verdict: 'COMMENT' },
+    ]);
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.json.counts).toMatchObject({ APPROVE: 1, COMMENT: 2, REJECT: 0, ABSTAIN: 0 });
+    expect(run.json.voting).toBe(3);
+    expect(run.json.quorum.met).toBe(true);
+    expect(run.json.status).toBe('ok');
+  });
+
+  it('reads COMMENT case-insensitively and does not count it as ABSTAIN', () => {
+    const run = tally([
+      { seat: 'a', provider: 'codex', verdict: 'comment' },
+      { seat: 'b', provider: 'gemini', verdict: 'REJECT' },
+    ]);
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.json.seats[0]).toMatchObject({ seat: 'a', verdict: 'COMMENT', malformed: false });
+    expect(run.json.counts.ABSTAIN).toBe(0);
+  });
+
   it('names a voter whose model family is unknown and reports unverified_panel with exit 4', () => {
     const run = tally([
       { seat: 'a', provider: 'claude', verdict: 'APPROVE' },
@@ -192,11 +236,21 @@ describe('debate-tally verdict script', () => {
       expect(run.json.recommendation).toBe('inconclusive');
     });
 
-    it('exits 1 with Invalid council summary when quorum.met is missing', () => {
-      const run = summaryRun({ ...base, seats: [] }, {});
+    it('exits 1 naming quorum.met when quorum.met is missing while the seats are valid', () => {
+      const run = summaryRun(
+        { ...base, seats: [seatOf('A', 'codex'), seatOf('B', 'gemini')] },
+        { 'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n', 'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n' },
+      );
       expect(run.status).toBe(1);
       expect(run.stdout).toBe('');
       expect(run.stderr).toContain('Invalid council summary');
+      expect(run.stderr).toContain('quorum.met');
+    });
+
+    it('exits 1 naming seats when the seat list is empty', () => {
+      const run = summaryRun({ ...base, quorum: { met: true, valid: 0, blind_seats: [] }, seats: [] }, {});
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain('seats');
     });
 
     it('warns when every voter comes from one model family', () => {
@@ -228,7 +282,7 @@ describe('debate-tally verdict script', () => {
           ],
         },
         {
-          'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n',
+          'rounds/r002_A.md': 'Ship it. This approving sentence is much longer than the dissenting one, so it must not be quoted.\nVERDICT: APPROVE\n',
           'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n',
           'rounds/r002_C.md': 'Short one. This is the longest dissenting sentence of the answer.\nVERDICT: REJECT\n',
         },
@@ -236,6 +290,112 @@ describe('debate-tally verdict script', () => {
       expect(run.status, run.stderr).toBe(0);
       expect(run.json.recommendation).toBe('act-with-note');
       expect(run.json.strongest_dissent).toBe('This is the longest dissenting sentence of the answer.');
+    });
+
+    it('counts COMMENT as a dissenting vote, shows it in the line and quotes its sentence as the dissent', () => {
+      const run = summaryRun(
+        { ...base, quorum: { met: true, valid: 3, blind_seats: [] }, seats: [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude')] },
+        {
+          'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n',
+          'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n',
+          'rounds/r002_C.md': 'Ship it with a guard on the cache key.\nVERDICT: COMMENT\n',
+        },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.json.counts).toMatchObject({ APPROVE: 2, COMMENT: 1, REJECT: 0, ABSTAIN: 0 });
+      expect(run.json.line).toBe('APPROVE 2, COMMENT 1, REJECT 0, ABSTAIN 0');
+      expect(run.json.recommendation).toBe('act-with-note');
+      expect(run.json.strongest_dissent).toBe('Ship it with a guard on the cache key.');
+    });
+
+    it('keeps a panel of APPROVE, COMMENT and COMMENT in quorum, so the recommendation is inconclusive and not no_quorum', () => {
+      const run = summaryRun(
+        { ...base, quorum: { met: true, valid: 3, blind_seats: [] }, seats: [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude')] },
+        {
+          'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n',
+          'rounds/r002_B.md': 'Ship it, with a note.\nVERDICT: COMMENT\n',
+          'rounds/r002_C.md': 'Ship it, with a second note.\nVERDICT: COMMENT\n',
+        },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.json.quorum.met).toBe(true);
+      expect(run.json.recommendation).toBe('inconclusive');
+    });
+
+    it('does not recommend act while a veto stands, and recommends act once no veto is recorded', () => {
+      const seats = [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude')];
+      const quorum = { met: true, valid: 3, blind_seats: [] };
+      const answers = {
+        'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n',
+        'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n',
+        'rounds/r002_C.md': 'Ship it as well.\nVERDICT: APPROVE\n',
+      };
+      const clear = summaryRun({ ...base, quorum, seats, vetoes: [] }, answers);
+      expect(clear.status, clear.stderr).toBe(0);
+      expect(clear.json.recommendation).toBe('act');
+      const vetoed = summaryRun(
+        {
+          ...base,
+          quorum,
+          seats,
+          vetoes: [{ seat: 'C', persona: 'security', reason: 'Unsupported claim in the synthesis.' }],
+          ratified: [{ seat: 'C', persona: 'security', verdict: 'reject', chair: false, blind: false }],
+        },
+        answers,
+      );
+      expect(vetoed.status, vetoed.stderr).toBe(0);
+      expect(vetoed.json.recommendation).toBe('inconclusive');
+      expect(vetoed.json.vetoes).toEqual([{ seat: 'C', persona: 'security', reason: 'Unsupported claim in the synthesis.' }]);
+      expect(vetoed.json.warnings.join(' ')).toContain('veto by seat C (security)');
+    });
+
+    it('does not count the vote of a blind seat and does not quote its answer', () => {
+      const run = summaryRun(
+        {
+          ...base,
+          quorum: { met: true, valid: 2, blind_seats: ['C'] },
+          seats: [seatOf('A', 'codex'), seatOf('B', 'gemini'), { ...seatOf('C', 'claude'), status: 'blind', blind: true }],
+        },
+        {
+          'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n',
+          'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n',
+          'rounds/r002_C.md': 'This blind rejection sentence is very long and must never be quoted as dissent.\nVERDICT: REJECT\n',
+        },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.json.counts).toMatchObject({ APPROVE: 2, REJECT: 0, ABSTAIN: 1 });
+      expect(run.json.seats[2]).toMatchObject({ seat: 'C', verdict: 'ABSTAIN' });
+      expect(run.json.recommendation).toBe('act');
+      expect(run.json.strongest_dissent).toBeNull();
+      expect(run.json.warnings.join(' ')).toContain('seat C: blind');
+    });
+
+    it('quotes a dissenting sentence from prose only, skipping code blocks and the VERDICT line', () => {
+      const run = summaryRun(
+        { ...base, quorum: { met: true, valid: 3, blind_seats: [] }, seats: [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude')] },
+        {
+          'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n',
+          'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n',
+          'rounds/r002_C.md': 'Drop it.\n```\nconst longLine = compute(); // a code comment far longer than the prose sentences.\n```\nNo.\n**VERDICT: REJECT**\n',
+        },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.json.recommendation).toBe('act-with-note');
+      expect(run.json.strongest_dissent).toBe('Drop it.');
+    });
+
+    it('quotes the longest dissenting sentence for a reject majority, not a supporting sentence', () => {
+      const run = summaryRun(
+        { ...base, quorum: { met: true, valid: 3, blind_seats: [] }, seats: [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude')] },
+        {
+          'rounds/r002_A.md': 'This rejecting supporter writes a sentence that is clearly longer than every dissenting sentence in this set.\nVERDICT: REJECT\n',
+          'rounds/r002_B.md': 'No.\nVERDICT: REJECT\n',
+          'rounds/r002_C.md': 'Yes, ship it.\nVERDICT: APPROVE\n',
+        },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.json.recommendation).toBe('do-not-act');
+      expect(run.json.strongest_dissent).toBe('Yes, ship it.');
     });
 
     it('does not recommend acting on one valid vote when the tally has no quorum, even if the summary says quorum met', () => {
@@ -375,5 +535,57 @@ describe('debate-tally verdict script', () => {
       expect(result.status).toBe(2);
       expect(result.stdout).toBe('');
     });
+  });
+});
+
+describe('debate run to tally', () => {
+  it('tallies the summary.json of a debate run on stub providers with the expected counts', async () => {
+    const project = mkdtempSync(join(homedir(), 'omc-debate-chain-'));
+    const binDir = join(project, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    for (const name of ['codex', 'gemini', 'claude']) {
+      const path = join(binDir, name);
+      writeFileSync(path, STUB_PROVIDER, 'utf8');
+      chmodSync(path, 0o755);
+    }
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(project, 'state');
+    clearSecurityConfigCache();
+    try {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+        OMC_COUNCIL: '1',
+        OMC_COUNCIL_ROSTER: 'codex,gemini,claude',
+        CHAIN_REJECT_BIN: 'claude',
+      };
+      const start = await startCouncilRun({
+        cwd: project,
+        env,
+        task: 'Should the cache ship?',
+        contextFiles: [],
+        argv: ['council', 'run'],
+        flags: { mode: 'debate', rounds: 1 },
+      });
+      expect(start.exitCode, start.message).toBe(0);
+      const runDir = start.runDir as string;
+      expect((await waitCouncilRun({ runDir, timeoutSec: 60, pollMs: 100 })).exitCode).toBe(0);
+
+      const run = spawnSync(process.execPath, [script, '--summary', join(runDir, 'summary.json')], { encoding: 'utf8', timeout: 15000 });
+      expect(run.status, run.stderr).toBe(0);
+      const json = JSON.parse(run.stdout);
+      expect(json.counts).toMatchObject({ APPROVE: 2, REJECT: 1, ABSTAIN: 0 });
+      expect(json.line).toBe('APPROVE 2, REJECT 1, ABSTAIN 0');
+      expect(json.quorum).toMatchObject({ met: true });
+      expect(json.status).toBe('ok');
+      expect(json.recommendation).toBe('act-with-note');
+      expect(json.strongest_dissent).toContain('Doradca 2 raises a point [1].');
+      expect(json.strongest_dissent).not.toContain('VERDICT');
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      clearSecurityConfigCache();
+      rmSync(project, { recursive: true, force: true });
+    }
   });
 });

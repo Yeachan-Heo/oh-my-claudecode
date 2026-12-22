@@ -46,11 +46,13 @@ The seats are the providers in `OMC_COUNCIL_ROSTER`, or the installed ones among
 1. **Thesis.** Restate the decision as one sentence to defend and to refute. Settle it from context; do not interrogate the user.
 2. **Questions.** Unless the flags already answer them, ask four questions with AskUserQuestion before the start: the round-2 view (`cross` or `blinded`), the number of rounds (1, 2 or 3), the style, and whether to write `deliverable.md` (`--synthesize`). Never ask about a setting the flags already fix.
 3. **Cost.** First check the families of the roster: with fewer than two, the tally would report `invalid_panel` after the calls are paid, so stop and tell the user. Then count the calls: seats times rounds, plus at most one elaboration per answer that scores under 50. Show the count and the providers, and ask for consent with AskUserQuestion. Without consent, stop.
-4. **Start.** Run the runner with the settings:
+4. **Start.** Write the thesis from step 1 to a file with the write tool, for example `<decision-file>`. Then run the runner with the settings, passing the file through `$(cat <decision-file>)`:
 
    ```bash
-   OMC_COUNCIL=1 omc council run "<decision>" --mode debate --rounds N --style S --critique cross|blinded --words W [--context-file <file>]...
+   OMC_COUNCIL=1 omc council run "$(cat <decision-file>)" --mode debate --rounds N --style S --critique cross|blinded --words W [--context-file <file>]...
    ```
+
+   Never type the decision into the command. Backticks, `$(...)` or quotes in a decision name would run in the shell before omc sees the text.
 
    It prints the run directory and returns at once. Repeat `--context-file` for each artifact the seats must read.
 5. **Wait.** `omc council wait --run-dir <dir> --timeout 570`. Exit 2 means the debate is still running; wait again.
