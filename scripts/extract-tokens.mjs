@@ -197,12 +197,26 @@ function entriesToCandidates(entries, prefix) {
   return found;
 }
 
+// A `colors:` or `spacing:` key, bare or quoted, followed by an object.
+const GROUP_KEY = /(?:(['"])(colors|spacing)\1|\b(colors|spacing))\s*:\s*\{/y;
+
+// Reads code only: comments and string literals are skipped, so a commented-out or quoted block is never a token.
 function tailwindCandidates(text) {
   const found = [];
-  for (const match of text.matchAll(/['"]?\b(colors|spacing)['"]?\s*:\s*\{/g)) {
-    const open = match.index + match[0].length - 1;
-    const object = parseObject(text, open);
-    if (object) found.push(...entriesToCandidates(object.entries, [TAILWIND_GROUPS[match[1]]]));
+  let i = 0;
+  while (i < text.length) {
+    const key = matchAt(GROUP_KEY, text, i);
+    if (key) {
+      const object = parseObject(text, i + key[0].length - 1);
+      if (object) found.push(...entriesToCandidates(object.entries, [TAILWIND_GROUPS[key[2] ?? key[3]]]));
+      i += key[0].length;
+    } else if (text.startsWith('//', i) || text.startsWith('/*', i)) {
+      i = skipTrivia(text, i);
+    } else if (text[i] === '"' || text[i] === "'" || text[i] === '`') {
+      i = skipString(text, i);
+    } else {
+      i += 1;
+    }
   }
   return found;
 }

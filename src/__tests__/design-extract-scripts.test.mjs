@@ -96,6 +96,17 @@ describe('extract-tokens script', () => {
     expect(tokens.space['1'].$value).toBe('4px');
   });
 
+  it('reads colors and spacing only from code, never from a comment or a string', () => {
+    const project = fixture('comments-strings', {
+      'tailwind.config.js': "// colors: { primary: '#000000' },\n/* spacing: { 9: '90px' } */\nconst note = \"colors: { primary: '#111111' }\";\nmodule.exports = { theme: { colors: { primary: '#3355ee' }, spacing: { 2: '8px' } } };\n",
+    });
+    const { tokens, conflicts } = runExtract(project);
+    expect(tokens.color.primary.$value).toBe('#3355ee');
+    expect(tokens.space['9']).toBeUndefined();
+    expect(tokens.space['2'].$value).toBe('8px');
+    expect(conflicts).not.toContain('color.primary');
+  });
+
   it('skips var() references in every source, so the literal CSS value wins', () => {
     const project = fixture('var-refs', {
       'styles.css': ':root{--color-primary:#3355ee;--color-accent:#aa0000}\n',
