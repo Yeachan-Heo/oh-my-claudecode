@@ -271,6 +271,41 @@ describe('omc session search --pr', () => {
       sessionSearchCommand('deploy', { pr: 123, workingDirectory: root }, { log: vi.fn() }),
     ).rejects.toThrow('OMC_SESSION_PR');
   });
+
+  it('refuses --pr with a --project scope other than current', async () => {
+    await expect(
+      sessionSearchCommand('deploy', { pr: 123, project: 'all', workingDirectory: root }, { log: vi.fn() }),
+    ).rejects.toThrow('current project only');
+  });
+
+  it('reads bindings from the main repository when searching from a linked worktree', async () => {
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), 'omc-session-pr-main-')));
+    const worktreeParent = realpathSync(mkdtempSync(join(tmpdir(), 'omc-session-pr-wt-')));
+    const worktree = join(worktreeParent, 'linked');
+    const originalCwd = process.cwd();
+    try {
+      execFileSync('git', ['init', '-q', repo]);
+      execFileSync('git', ['-C', repo, '-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'init']);
+      execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', worktree, '-b', 'linked']);
+      bindPullRequest({ directory: repo, sessionId: 'S1', reference: parsePrReference('123'), gh: ghStub() });
+      const projectDir = join(root, 'claude', 'projects', encodeProjectPath(worktree));
+      writeTranscript(join(projectDir, 'S1.jsonl'), [
+        { sessionId: 'S1', cwd: worktree, message: { role: 'assistant', content: 'deploy staging' } },
+      ]);
+      process.chdir(worktree);
+
+      const report = await sessionSearchCommand(
+        'deploy',
+        { pr: 123, workingDirectory: worktree, json: true },
+        { log: vi.fn() },
+      );
+      expect(report.results.map((result) => result.sessionId)).toEqual(['S1']);
+    } finally {
+      process.chdir(originalCwd);
+      rmSync(worktreeParent, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
 });
 
 describe('omc pr and omc session search through the CLI', () => {
