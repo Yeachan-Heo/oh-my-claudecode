@@ -16,7 +16,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { testReportTools } from '../test-report-tools.js';
@@ -32,6 +32,20 @@ vi.mock('../../lib/worktree-paths.js', async () => {
 const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 const VITEST_BIN = join(PROJECT_ROOT, 'node_modules/vitest/vitest.mjs');
 const REPORT_ID = /^r1_[0-9a-f]{64}$/;
+
+// Symlink tests need admin rights or Developer Mode on Windows. Same probe as worktree-paths.test.ts.
+let canSymlink = false;
+try {
+  const probe = join(tmpdir(), `omc-symlink-probe-${process.pid}`);
+  const probeTarget = join(tmpdir(), `omc-symlink-target-${process.pid}`);
+  mkdirSync(probeTarget, { recursive: true });
+  symlinkSync(probeTarget, probe, 'dir');
+  rmSync(probe);
+  rmSync(probeTarget, { recursive: true, force: true });
+  canSymlink = true;
+} catch {
+  canSymlink = false;
+}
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -132,7 +146,8 @@ function snapshotFiles(): string[] {
 }
 
 beforeAll(() => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-test-report-')));
+  // Under homedir(), not tmpdir(): OMC never anchors state under tmpdir (isSensitiveStateLocation in worktree-paths.ts).
+  base = realpathSync(mkdtempSync(join(homedir(), 'omc-test-report-')));
   outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-test-report-outside-')));
   sandbox.root = join(base, 'project');
   cacheDir = join(sandbox.root, '.omc', 'test-reports');
@@ -186,6 +201,7 @@ describe('test_report_import with a report from Vitest', () => {
     expect(payload.summary.computed.statuses.failed).toBe(2);
     expect(payload.summary.computed.fileErrors).toBe(1);
     expect(payload.summary.reported.success).toBe(false);
+    expect(snapshotFiles()).toContain(`${payload.reportId}.json`);
   });
 
   it('returns the failures in the first page of the import', async () => {
@@ -335,7 +351,7 @@ describe('test_report_import refusals', () => {
     expect(errorCode(await importPath('../x.json'))).toBe('PATH_OUTSIDE_WORKSPACE');
   });
 
-  it('refuses a symlink that points outside the workspace', async () => {
+  it.skipIf(process.platform === 'win32' && !canSymlink)('refuses a symlink that points outside the workspace', async () => {
     writeJson(join(outside, 'outside.json'), vitestReport([]));
     symlinkSync(join(outside, 'outside.json'), join(sandbox.root, 'linked.json'));
     expect(errorCode(await importPath('linked.json'))).toBe('PATH_OUTSIDE_WORKSPACE');
@@ -367,7 +383,7 @@ describe('test_report_import refusals', () => {
     expect(snapshotFiles()).toEqual(before);
   }, 60_000);
 
-  it('refuses a cache directory that links outside the project with PATH_OUTSIDE_WORKSPACE and writes nothing', async () => {
+  it.skipIf(process.platform === 'win32' && !canSymlink)('refuses a cache directory that links outside the project with PATH_OUTSIDE_WORKSPACE and writes nothing', async () => {
     const previous = sandbox.root;
     sandbox.root = join(base, 'linked-project');
     try {
