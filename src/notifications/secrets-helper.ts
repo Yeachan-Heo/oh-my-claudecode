@@ -2,7 +2,7 @@
  * Notification and factory secrets from a user-configured helper command.
  *
  * The helper is the `secrets` key of the user's .omc-config.json: `command` is an argv array that prints KEY=VALUE
- * lines. It runs at most once per process, only when OMC_SECRETS_HELPER=1. Only the names below are taken from its
+ * lines. It runs at most once per process (a timeout is not remembered), only when OMC_SECRETS_HELPER=1. Only the names below are taken from its
  * output, and a value fills a variable only when that variable is unset or empty (unless overrideExisting is true).
  * Failures never block the caller: they are reported as a status and a warning without the helper's stderr.
  */
@@ -118,6 +118,8 @@ export function loadSecretsHelper(budgetMs: number = HOOK_BUDGET_MS): SecretsHel
     console.warn(
       `[notifications] secrets helper ${status} (exit ${run.status ?? "none"}, signal ${run.signal ?? "none"})`,
     );
+    // A timeout is not remembered: a later call with a larger budget runs the helper again.
+    if (status === "timeout") return failure(status);
     memo = failure(status);
     return memo;
   }
@@ -132,11 +134,11 @@ export function loadSecretsHelper(budgetMs: number = HOOK_BUDGET_MS): SecretsHel
 
 /**
  * The process environment with the helper's values merged in. Returns process.env itself when the switch is off,
- * so the common path does not copy it. process.env is never changed.
+ * so the common path does not copy it. process.env is never changed. `budgetMs` caps the helper run as in loadSecretsHelper.
  */
-export function secretsEnvironment(): NodeJS.ProcessEnv {
+export function secretsEnvironment(budgetMs: number = HOOK_BUDGET_MS): NodeJS.ProcessEnv {
   if (process.env[SECRETS_HELPER_SWITCH] !== "1") return process.env;
-  const helper = loadSecretsHelper();
+  const helper = loadSecretsHelper(budgetMs);
   if (helper.status !== "ok") return process.env;
   const merged: NodeJS.ProcessEnv = { ...process.env };
   for (const name of HELPER_NAMES) {

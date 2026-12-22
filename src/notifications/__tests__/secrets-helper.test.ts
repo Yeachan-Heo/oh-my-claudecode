@@ -58,6 +58,21 @@ describe("notification secrets helper", () => {
     for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
+  it("gives the voice tool the configured timeout, and does not remember a hook timeout", async () => {
+    const { configDir, counter } = sandbox(
+      'setTimeout(() => process.stdout.write("OMC_TWILIO_AUTH_TOKEN=slow\\n"), 1500);',
+      { helperTimeoutSeconds: 5 },
+    );
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    vi.stubEnv("OMC_TWILIO_AUTH_TOKEN", "");
+    const { secretsEnvironment } = await loadModules();
+    // The hook budget of 1 s ends the first run. That timeout is not remembered.
+    expect(secretsEnvironment().OMC_TWILIO_AUTH_TOKEN).toBeUndefined();
+    // The voice tool runs with the configured 5 s and gets the value of the helper.
+    expect(secretsEnvironment(Number.POSITIVE_INFINITY).OMC_TWILIO_AUTH_TOKEN).toBe("slow");
+    expect(runs(counter)).toBe(2);
+  });
+
   it("fills a missing telegram token from the helper and leaves PATH alone", async () => {
     const { configDir } = sandbox(PRINT_TELEGRAM, {});
     vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
