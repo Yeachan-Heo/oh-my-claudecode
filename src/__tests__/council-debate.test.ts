@@ -41,7 +41,7 @@ const STUB_SOURCE = [
   "  if (vetoing) text = 'Unsupported claim in the chair synthesis.\\nVERDICT: REJECT';",
   "  if (vetoing && process.env.COUNCIL_STUB_RATIFY_FAIL === '1') process.exit(1);",
   "  if (vetoing && process.env.COUNCIL_STUB_QUOTE_VETO === '1') text = 'Must not write VERDICT: REJECT for a small risk.\\nVERDICT: APPROVE';",
-  "  if (vetoing && process.env.COUNCIL_STUB_VETO_FORM) text = 'Unsupported claim in the chair synthesis.\\n' + process.env.COUNCIL_STUB_VETO_FORM;",
+  "  if (vetoing && process.env.COUNCIL_STUB_VETO_FORM) text = process.env.COUNCIL_STUB_VETO_FORM + '\\nUnsupported claim in the chair synthesis.';",
   "  if (prompt.includes('You are the council chair')) text = 'Chair synthesis from the stub.\\nVERDICT: APPROVE';",
   '  setTimeout(() => {',
   "    emit({ ev: 'end', code: 0 });",
@@ -234,9 +234,11 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     const preflight = JSON.parse(readFileSync(join(start.runDir as string, 'preflight.json'), 'utf8'));
     expect(preflight.totalCalls).toBe(7);
     expect(preflight.exceeded).toBe(true);
+    // The dry run writes summary.json with status dry-run, so wait returns at once with exit 0.
+    expect((await waitCouncilRun({ runDir: start.runDir as string, timeoutSec: 1.5, pollMs: 100 })).exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(join(start.runDir as string, 'summary.json'), 'utf8')).status).toBe('dry-run');
     // A worker started by mistake logs its first call within about 100 ms; wait past that before asserting.
-    expect((await waitCouncilRun({ runDir: start.runDir as string, timeoutSec: 1.5, pollMs: 100 })).exitCode).toBe(2);
-    expect(existsSync(join(start.runDir as string, 'summary.json'))).toBe(false);
+    await new Promise((done) => setTimeout(done, 1500));
     expect(readJsonLines(stubLog)).toEqual([]);
   });
 

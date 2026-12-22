@@ -197,9 +197,9 @@ function chairPrompt(task, answers) {
 
 const REJECTED = new Set(['invalid-ungrounded', 'blind']);
 
-// The first line of a ratification answer that is not the verdict; it names the reason of a veto.
+// The first line of a ratification answer that is not a VERDICT line in any form verdictWordOf reads; it names the reason of a veto.
 function reasonOf(text) {
-  const line = text.split('\n').map((item) => item.trim()).find((item) => item !== '' && !/^VERDICT:/i.test(item));
+  const line = text.split('\n').map((item) => item.trim()).find((item) => item !== '' && verdictWordOf(item) === '');
   return (line ?? '').slice(0, 300);
 }
 
