@@ -90,6 +90,33 @@ export function redactToolResponse(toolName, toolResponse, { budgetMs = REDACT_B
   return { changed: ctx.changed, value, unscanned: ctx.unscanned, chars: ctx.chars };
 }
 
+// The keys whose text can be a short identifier of the result shape: a block type, a Grep mode, an Agent status.
+const SHAPE_KEYS = new Set(['type', 'mode', 'status']);
+const SHAPE_IDENTIFIER = /^[A-Za-z0-9_-]{1,40}$/;
+
+/**
+ * The replacement of a result whose masking failed: every text value is the notice, so no text of the result is returned. The keys
+ * stay, and so does an empty text and a `type`, `mode` or `status` that is one short identifier. Any other text is the notice, also
+ * under those keys and inside an array. A result that cannot be read at all is the notice itself.
+ */
+export function withheldToolResponse(toolName, toolResponse, notice) {
+  const hide = (value, key) => {
+    if (typeof value === 'string') {
+      if (value === '') return value;
+      return SHAPE_KEYS.has(key) && SHAPE_IDENTIFIER.test(value) ? value : notice;
+    }
+    // An array does not pass its key on, so a text in an array is the notice.
+    if (Array.isArray(value)) return value.map((item) => hide(item, undefined));
+    if (isObject(value)) return Object.fromEntries(Object.keys(value).map((name) => [name, hide(value[name], name)]));
+    return value;
+  };
+  try {
+    return hide(replacementValue(toolName, toolResponse), undefined);
+  } catch {
+    return notice;
+  }
+}
+
 /**
  * Appends rows to the JSON lines file of the redaction log, creating its directory. A row says a tool result was not
  * replaced or not scanned; the text of the result is never written.
