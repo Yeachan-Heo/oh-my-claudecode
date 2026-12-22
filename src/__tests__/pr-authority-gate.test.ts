@@ -458,6 +458,36 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(callBash(commit, tidyRepo))).toBe('allow');
   });
 
+  it('allows a commit whose message names gh pr create, on a branch that widens the settings and on a clean one', () => {
+    const command = "git add . && git commit -F - <<'EOF'\nfix: gh pr create\nEOF";
+    expect(decisionOf(callBash(command, widenRepo))).toBe('allow');
+    expect(decisionOf(callBash(command, tidyRepo))).toBe('allow');
+  });
+
+  it('keeps the body of a here-document that a shell or . runs behind a wrapper, an option or a control word', () => {
+    for (const command of [
+      "timeout 600 bash <<'EOF'\ngh pr create --fill\nEOF",
+      "sudo -E bash <<'EOF'\ngh pr create --fill\nEOF",
+      "bash <<'EOF'\ngh pr create --fill\nEOF",
+      "if true; then bash <<'EOF'\ngh pr create --fill\nEOF\nfi",
+      ". ./env.sh <<'EOF'\ngh pr create --fill\nEOF",
+      "if true; then . ./env.sh <<'EOF'\ngh pr create --fill\nEOF\nfi",
+    ]) {
+      expect(decisionOf(callBash(command, widenRepo)), command).toBe('deny');
+      expect(decisionOf(callBash(command, tidyRepo)), command).toBe('allow');
+    }
+  });
+
+  it('reads -B and -H of an unreadable gh pr create, and reads --base and --head in a quoted title or body as text', () => {
+    expect(decisionOf(callBash('gh pr create -H feature --body "$(printf x)"', headRepo))).toBe('deny');
+    expect(decisionOf(callBash('gh pr create -H feature --body "$(printf x)"', tidyRepo))).toBe('allow');
+    expect(decisionOf(callBash('gh pr create -B main --body "$(printf x)"', noOriginRepo))).toBe('allow');
+    const title = 'gh pr create --title "docs: the --head main case" --body "$(cat b.md)"';
+    expect(decisionOf(callBash(title, widenRepo))).toBe('deny');
+    expect(decisionOf(callBash(title, tidyRepo))).toBe('allow');
+    expect(decisionOf(callBash('gh pr create --title "add --base flag to CLI" --body "$(printf x)"', tidyRepo))).toBe('allow');
+  });
+
   it('refuses sandbox.enabled false that the branch adds when the base has no sandbox key', () => {
     const result = callBash('gh pr create --fill', sandboxOffRepo);
     expect(decisionOf(result)).toBe('deny');

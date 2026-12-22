@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { splitSimpleCommands } from './bash-segments.mjs';
+import { decodedWordValue, tokenizeBash } from './shell-parse.mjs';
 
 const ACK = 'OMC_PR_AUTHORITY_ACK=1';
 const DEFAULT_BASE = 'origin/HEAD';
@@ -54,9 +55,9 @@ const LITERAL_BRANCH = /^[\w.\/@:+-]+$/;
 const HEREDOC_IN_QUOTES = /"\$\(cat <<(['"])(\w+)\1\n(?:(?!\2\n)[^\n]*\n)*?\2\n\)"/g;
 // Any other quoted here-document: its operator, the rest of its line, its body and its delimiter line. Only the operator and the body are removed.
 const HEREDOC_QUOTED = /<<-?(['"])(\w+)\1([^\n]*)\n(?:(?!\t*\2(?:\n|$))[^\n]*\n)*?\t*\2(\n|$)/g;
-// A here-document whose line runs text: a command word that is eval, source, ., a shell or an interpreter, xargs or ssh, a command
-// substitution, a process substitution, or a backtick. Its body is kept, so the command is read with it.
-const EXEC_COMMAND = /(?:^|[;&|(`])\s*(?:(?:[A-Za-z_]\w*=\S*|env|command|nohup|sudo|time)\s+)*(?:eval|source|\.|bash|sh|zsh|dash|ksh|xargs|python3?|perl|ruby|node|ssh)(?=[\s;&|)`]|$)/;
+// A here-document whose line runs text: an eval, source, shell, interpreter, xargs or ssh name as any word of the line, a . as a command
+// word, a command substitution, a process substitution, or a backtick. Its body is kept, so the command is read with it.
+const EXEC_COMMAND = /(?:^|[\s/])(?:eval|source|bash|sh|zsh|dash|ksh|xargs|python3?|perl|ruby|node|ssh)(?=[\s;&|)`]|$)|(?:^|[;&|(`]\s*|\b(?:then|do|else)\s+)(?:(?:[A-Za-z_]\w*=\S*|env|command|nohup|sudo|time)\s+)*\.(?=[\s;&|)`]|$)/;
 const EXEC_SUBSTITUTION = /\$\(|`|<\(/;
 
 // Whether the line of a here-document runs its body. Quoted text is removed before the command word is looked for, so a name in quotes is text.
@@ -437,15 +438,19 @@ function checkCurrentBranch(cwd) {
   if (widened) refuse(widenedReason(widened.file));
 }
 
-// The words of an unreadable command after a gh pr create, up to the next ;, &, | or line break, with the quotes of each word removed.
-// The short forms -B and -H are dropped: a cluster such as -B2 in a substitution is not a branch.
+// The words of an unreadable command from its gh pr create up to the next operator, read by the tokenizer: a quoted title or body is one
+// word, and its quotes are removed. An expansion stays as written, so it is no literal branch. A text the tokenizer cannot read gives no
+// words, and the default base and the current branch are compared.
 function unreadableWords(command, index) {
-  return command
-    .slice(index)
-    .split(/[;&|\n]/, 1)[0]
-    .split(/\s+/)
-    .filter((word) => !/^-[BH]/.test(word))
-    .map((word) => word.replace(/^(["'])(.*)\1$/, '$2'));
+  const text = command.slice(index);
+  const parsed = tokenizeBash(text);
+  if (parsed.errors.length > 0) return [];
+  const words = [];
+  for (const token of parsed.tokens) {
+    if (token.type === 'op') break;
+    if (token.type === 'word') words.push(decodedWordValue(token, text) ?? '');
+  }
+  return words;
 }
 
 const UNREADABLE =
