@@ -86,7 +86,7 @@ describe('workflow registry — aliases and classification', () => {
   it('classifies all 121 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-    // execute/review/research and graph ship as real skill directories; 121 = 88 + webchat, agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + session-audit, aside, import-session, migrate-config, ui-design-qa.
+    // execute/review/research and graph ship as real skill directories; 121 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + aside + import-session + migrate-config + ui-design-qa, session-audit, webchat.
     expect(skills).toHaveLength(121);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {
