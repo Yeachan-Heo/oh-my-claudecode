@@ -45,9 +45,12 @@ const SSH_FAILURE_PATTERN = new RegExp(
     '^Connection closed by .* port \\d+',
     '^Connection to .* closed by remote host\\.',
     '^Connection reset by peer$',
+    '^Connection reset by .* port \\d+',
     '^Connection timed out during banner exchange',
     '^Timeout, server ',
     '^Received disconnect from ',
+    '^Disconnected from ',
+    '^Unable to negotiate with ',
     '^Too many authentication failures',
     '^no matching (?:host key type|key exchange method|cipher|MAC) found',
     '^Server refused our key',
@@ -129,13 +132,13 @@ function connectFailureMessage(name: string, stderr: string): string {
   return `ssh could not connect to "${name}" (exit code ${SSH_CONNECT_FAILED}).${detail}`;
 }
 
-async function sshExecHandler(args: unknown): Promise<ToolResult> {
+async function sshExecHandler(args: unknown, workingDirectory?: string): Promise<ToolResult> {
   const parsed = sshExecInput.safeParse(args);
   if (!parsed.success) {
     return toolError(`Invalid arguments: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`);
   }
   const { host: name, command, cwd, timeout = 60 } = parsed.data;
-  const hosts = loadSshHosts();
+  const hosts = loadSshHosts(workingDirectory);
   const host = hosts.find((candidate) => candidate.name === name);
   if (!host) {
     const names = hosts.map((candidate) => candidate.name);
@@ -199,8 +202,8 @@ function hostPlatform(entry: SshHostEntry): string {
  * The host list, framed as data, then the fixed part. The list is cut so the whole description stays within
  * DESCRIPTION_LIMIT_CHARS, and the fixed part is never cut.
  */
-function describeSshExec(): string {
-  const hosts = loadSshHosts();
+function describeSshExec(workingDirectory?: string): string {
+  const hosts = loadSshHosts(workingDirectory);
   if (hosts.length === 0) {
     return `No hosts are registered. Add an entry to the ssh host registry (ssh-hosts.json).\n\n${SSH_EXEC_DESCRIPTION}`;
   }
@@ -217,13 +220,20 @@ function describeSshExec(): string {
   return `${HOST_LIST_HEADER}\n${list}\n\n${SSH_EXEC_DESCRIPTION}`;
 }
 
-export const sshTools: (ToolDefinition<typeof sshExecShape> & { describe: () => string })[] = [
-  {
-    name: 'ssh_exec',
-    description: SSH_EXEC_DESCRIPTION,
-    annotations: { openWorldHint: true, destructiveHint: true },
-    schema: sshExecShape,
-    handler: sshExecHandler,
-    describe: describeSshExec,
-  },
-];
+/** The ssh tools, bound to the project of `workingDirectory` (the current project when it is omitted). */
+export function createSshTools(
+  workingDirectory?: string,
+): (ToolDefinition<typeof sshExecShape> & { describe: () => string })[] {
+  return [
+    {
+      name: 'ssh_exec',
+      description: SSH_EXEC_DESCRIPTION,
+      annotations: { openWorldHint: true, destructiveHint: true },
+      schema: sshExecShape,
+      handler: (args: unknown) => sshExecHandler(args, workingDirectory),
+      describe: () => describeSshExec(workingDirectory),
+    },
+  ];
+}
+
+export const sshTools = createSshTools();
