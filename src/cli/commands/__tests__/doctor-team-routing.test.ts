@@ -294,6 +294,37 @@ describe('team worker permission posture', () => {
     }
   });
 
+  it.each(['bypass', 'probe', 'guarded'] as const)('prints the read role lines in text and JSON only under guarded (%s)', async (mode) => {
+    const codexHome = mkdtempSync(join(tmpdir(), 'doctor-team-routing-mode-'));
+    const savedCodexHome = process.env.CODEX_HOME;
+    const savedRestricted = process.env.OMC_RESTRICTED_SURFACE;
+    try {
+      writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.github]\ncommand = "npx"\n');
+      process.env.CODEX_HOME = codexHome;
+      delete process.env.OMC_RESTRICTED_SURFACE;
+      process.env.OMC_TEAM_WORKER_PERMISSIONS = mode;
+      mocks.loadConfig.mockReturnValue(configWithProviders(['codex']));
+
+      expect(await doctorTeamRoutingCommand({})).toBe(0);
+      const text = output(logSpy);
+      expect(text).toContain(`permissions: ${mode}`);
+      if (mode === 'guarded') expect(text).toContain('read roles: mcp off (1 codex servers)');
+      else expect(text).not.toContain('read roles');
+
+      logSpy.mockClear();
+      expect(await doctorTeamRoutingCommand({ json: true })).toBe(0);
+      const json = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { permissions: { lines: string[] } };
+      if (mode === 'guarded') expect(json.permissions.lines).toContain('read roles: mcp off (1 codex servers)');
+      else expect(json.permissions.lines.some((line) => line.startsWith('read roles'))).toBe(false);
+    } finally {
+      if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = savedCodexHome;
+      if (savedRestricted === undefined) delete process.env.OMC_RESTRICTED_SURFACE;
+      else process.env.OMC_RESTRICTED_SURFACE = savedRestricted;
+      rmSync(codexHome, { recursive: true, force: true });
+    }
+  });
+
   it('fails with exit code 1 on an unknown switch value', async () => {
     mocks.loadConfig.mockReturnValue(configWithProviders([]));
     process.env.OMC_TEAM_WORKER_PERMISSIONS = 'yolo';

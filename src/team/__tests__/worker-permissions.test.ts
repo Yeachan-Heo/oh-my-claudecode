@@ -342,6 +342,60 @@ describe('read profile for roles without Write and Edit', () => {
     }
   });
 
+  it('codex read role switches off the MCP servers of the account home, not of the leader CODEX_HOME', () => {
+    const leaderHome = mkdtempSync(join(tmpdir(), 'worker-permissions-leader-home-'));
+    const accountHome = mkdtempSync(join(tmpdir(), 'worker-permissions-account-home-'));
+    try {
+      writeFileSync(join(leaderHome, 'config.toml'), '[mcp_servers.leader]\ncommand = "x"\n');
+      writeFileSync(join(accountHome, 'config.toml'), '[mcp_servers.account]\ncommand = "y"\n');
+      const restrict = ['-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false'];
+      withEnv({ ...GUARDED_ENV, CODEX_HOME: leaderHome }, () => {
+        const cliHome = { account: 'codex-2', variable: 'CODEX_HOME' as const, dir: accountHome };
+        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: accountHome, role: 'critic', cliHome })).toEqual([
+          '-s', 'workspace-write', '-a', 'never', '-c', 'mcp_servers.account.enabled=false', ...restrict,
+        ]);
+        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: leaderHome, role: 'critic' })).toEqual([
+          '-s', 'workspace-write', '-a', 'never', '-c', 'mcp_servers.leader.enabled=false', ...restrict,
+        ]);
+      });
+    } finally {
+      rmSync(leaderHome, { recursive: true, force: true });
+      rmSync(accountHome, { recursive: true, force: true });
+    }
+  });
+
+  it('codex read role logs each Codex server that the restriction cannot switch off', () => {
+    const codexHome = mkdtempSync(join(tmpdir(), 'worker-permissions-skipped-home-'));
+    const stateRoot = mkdtempSync(join(tmpdir(), 'worker-permissions-skipped-state-'));
+    try {
+      writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers."a.b"]\ncommand = "x"\n[mcp_servers.omc]\ncommand = "omc"\n');
+      withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome }, () => {
+        buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, role: 'critic', stateRoot });
+      });
+      expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain(
+        'server "a.b" is not switched off (name outside letters, digits, _ and -)',
+      );
+    } finally {
+      rmSync(codexHome, { recursive: true, force: true });
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('codex read role logs an unreadable Codex config that the restriction skips', () => {
+    const codexHome = mkdtempSync(join(tmpdir(), 'worker-permissions-unreadable-log-home-'));
+    const stateRoot = mkdtempSync(join(tmpdir(), 'worker-permissions-unreadable-log-state-'));
+    try {
+      mkdirSync(join(codexHome, 'config.toml'));
+      withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome }, () => {
+        buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, role: 'critic', stateRoot });
+      });
+      expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex home config unreadable (EISDIR)');
+    } finally {
+      rmSync(codexHome, { recursive: true, force: true });
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
   it('OMC_RESTRICTED_SURFACE=0 keeps the read profiles without the restricted surface', () => {
     withEnv({ ...GUARDED_ENV, OMC_RESTRICTED_SURFACE: '0' }, () => {
       expect(

@@ -23,6 +23,13 @@ const FAKE_CODEX = [
 
 const HEADER = 'Name     Command  Args  Status\n';
 
+// Same layout as HEADER, with a wide Args column, so a status word inside Args sits at another position than Status.
+const WIDE_HEADER = `${'Name'.padEnd(9)}${'Command'.padEnd(9)}${'Args'.padEnd(20)}Status\n`;
+
+function wideRow(name: string, args: string, status: string): string {
+  return `${name.padEnd(9)}${'omc'.padEnd(9)}${args.padEnd(20)}${status}\n`;
+}
+
 function verdictOf(stdout: string): string | undefined {
   return /^verdict: (.*)$/m.exec(stdout)?.[1];
 }
@@ -80,6 +87,31 @@ describe('probe-codex-mcp-narrow.sh verdict', () => {
     expect(verdictOf(runProbe(list, list))).toBe(
       'not narrowed (no baseline: server not listed as enabled without the key)',
     );
+  });
+
+  it('reads the status from the Status column, so a status word in Args does not count', () => {
+    const base = `${WIDE_HEADER}${wideRow('omc', '--telemetry disabled', 'enabled')}`;
+    const keyed = `${WIDE_HEADER}${wideRow('omc', '--telemetry disabled', 'disabled')}`;
+
+    const out = runProbe(base, keyed);
+
+    expect(verdictOf(out)).toBe('narrowed');
+    expect(out).not.toContain('telemetry');
+  });
+
+  it('does not take a status word from Args as the baseline', () => {
+    const list = `${WIDE_HEADER}${wideRow('omc', '--cache enabled', 'disabled')}`;
+
+    expect(verdictOf(runProbe(list, list))).toBe(
+      'not narrowed (no baseline: server not listed as enabled without the key)',
+    );
+  });
+
+  it('matches omc by its whole name when omc-old is listed before it', () => {
+    const base = `${HEADER}omc-old  omc      mcp   enabled\nomc      omc      mcp   enabled\n`;
+    const keyed = `${HEADER}omc-old  omc      mcp   disabled\nomc      omc      mcp   enabled\n`;
+
+    expect(verdictOf(runProbe(base, keyed))).toBe('not narrowed (server not listed as disabled with the key)');
   });
 
   it('is not narrowed when codex refuses the key', () => {
