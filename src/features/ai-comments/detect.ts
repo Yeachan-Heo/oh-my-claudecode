@@ -26,6 +26,8 @@ export interface AiCommentFile {
 const LEADING_AI = /^AI([!?])?(?!\w)/;
 const TRAILING_AI = /(?<!\w)AI([!?])?$/;
 const CONTEXT_LINES = 3;
+/** A longer line is shown as its first and last characters, so a comment at the end of a minified line stays in the prompt. */
+const MAX_LINE_CHARS = 400;
 /** Prose files: their `#` lines are headings and their `//` lines are text, so they hold no code comment. */
 const PROSE_FILE = /\.(md|mdx|markdown|txt|rst|adoc)$/i;
 
@@ -101,15 +103,31 @@ function markerStarts(line: string, state: MultilineQuote | null): { starts: num
 
 export function detectAiComments(file: string, content: string): AiComment[] {
   if (PROSE_FILE.test(file)) return [];
-  const comments: AiComment[] = [];
   const lines = content.split(/\r?\n/);
+  let found: AiComment[] = [];
+  let start = 0;
+  for (;;) {
+    const scan = scanComments(file, lines, start);
+    if (scan.openedAt === null) return [...found, ...scan.comments];
+    // A quote still open at the end of the file was no string (a regex literal, or a backtick in a block comment). The lines after the
+    // line that opened it are scanned again without it; the comments before that line stay.
+    found = [...found, ...scan.comments.filter((comment) => comment.line - 1 <= scan.openedAt!)];
+    start = scan.openedAt + 1;
+  }
+}
+
+/** The comments of the lines from `start` on, and the line where the quote still open at the end began (null when none is open). */
+function scanComments(file: string, lines: readonly string[], start: number): { comments: AiComment[]; openedAt: number | null } {
+  const comments: AiComment[] = [];
   let state: MultilineQuote | null = null;
-  for (let index = 0; index < lines.length; index++) {
+  let stateStart = start;
+  for (let index = start; index < lines.length; index++) {
     const scanned = markerStarts(lines[index], state);
+    if (state === null && scanned.state !== null) stateStart = index;
     state = scanned.state;
     // The first marker whose text is a comment decides: `--flag`, `n--`, `n // 2` or `#fff` before the real `# AI!` is not one.
-    for (const start of scanned.starts) {
-      const text = lines[index].slice(start).replace(/^(#|\/\/|--)/, '').trim();
+    for (const markerStart of scanned.starts) {
+      const text = lines[index].slice(markerStart).replace(/^(#|\/\/|--)/, '').trim();
       const kind = classify(text);
       if (kind !== null) {
         comments.push({ file, line: index + 1, text, kind });
@@ -117,7 +135,7 @@ export function detectAiComments(file: string, content: string): AiComment[] {
       }
     }
   }
-  return comments;
+  return { comments, openedAt: state === null ? null : stateStart };
 }
 
 function classify(text: string): AiCommentKind | null {
@@ -150,7 +168,13 @@ export function buildAiCommentPrompt(files: readonly AiCommentFile[]): string {
   return [...PROMPT_HEADER, '', ...blocks].join('\n');
 }
 
-function renderContext(content: string, comments: readonly AiComment[]): string[] {
+function clipLine(text: string): string {
+  if (text.length <= MAX_LINE_CHARS) return text;
+  const half = MAX_LINE_CHARS / 2;
+  return `${text.slice(0, half)} … ${text.slice(-half)}`;
+}
+
+function renderContext(content: string, comments: readonly string[] | readonly AiComment[]): string[] {
   const lines = content.split(/\r?\n/);
   const marked = new Set(comments.map((comment) => comment.line));
   const ranges: Array<[number, number]> = [];
@@ -170,7 +194,7 @@ function renderContext(content: string, comments: readonly AiComment[]): string[
   for (const [from, to] of ranges) {
     if (from > next) rendered.push('⋮...');
     for (let number = from; number <= to; number++) {
-      rendered.push(`${marked.has(number) ? '█' : '│'}${lines[number - 1]}`);
+      rendered.push(`${marked.has(number) ? '█' : '│'}${clipLine(lines[number - 1])}`);
     }
     next = to + 1;
   }
