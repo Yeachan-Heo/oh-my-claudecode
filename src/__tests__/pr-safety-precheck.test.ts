@@ -13,8 +13,9 @@ import { isProtectedPath } from '../../scripts/lib/pr-protected-paths.mjs';
 
 const SRC = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const LIB = resolve(SRC, '..', 'scripts', 'lib', 'pr-safety-precheck.mjs');
-// Matches an import of the command-line script; the library and the source tree must never import it.
-const THIN_SCRIPT_IMPORT = /scripts\/pr-safety-precheck\.mjs['"]/;
+// Matches a module specifier of the command-line script in from, import, import() or require(); the library and the source tree
+// must never import it. Plain text that names the script, such as a shell command, does not match.
+const THIN_SCRIPT_IMPORT = /\b(?:from|import|require)\s*\(?\s*(['"])[^'"\r\n]*scripts\/pr-safety-precheck\.mjs\1/;
 
 const PR = { headRefOid: 'abc', title: 't', body: '' };
 
@@ -43,6 +44,24 @@ describe('precheck library has no entry point', () => {
 
     expect(offenders).toEqual([]);
   }, 30_000);
+});
+
+describe('THIN_SCRIPT_IMPORT', () => {
+  // The path is joined from parts, so this file never contains the text it searches for.
+  const SCRIPT = ['scripts', 'pr-safety-precheck.mjs'].join('/');
+
+  it.each([
+    `import { assessPullRequestSafety } from '../${SCRIPT}';`,
+    `import '../${SCRIPT}';`,
+    `await import("../${SCRIPT}");`,
+    `const script = require('../${SCRIPT}');`,
+  ])('matches the import form %j', (line) => {
+    expect(THIN_SCRIPT_IMPORT.test(line)).toBe(true);
+  });
+
+  it('does not match the shell text of skill-script-lookup that names the script', () => {
+    expect(THIN_SCRIPT_IMPORT.test(`expect(line.trim()).toBe('[ -f "$H/${SCRIPT}" ] && break; H=; done');`)).toBe(false);
+  });
 });
 
 function sourceFiles(dir: string): string[] {

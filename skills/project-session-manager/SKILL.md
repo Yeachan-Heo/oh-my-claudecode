@@ -200,18 +200,29 @@ Parse `{{ARGUMENTS}}` to determine:
    gh pr view <pr_number> --repo <repo> --json number,title,author,headRefName,baseRefName,body,files,url
    ```
 
-   With `OMC_PSM_PR_PRECHECK=1` run this block before the clone; it is the same check as `omc pr-precheck`:
+   With `OMC_PSM_PR_PRECHECK=1` run this block before the clone; it makes the same choice of command as `psm_pr_precheck` in `psm.sh`: the plugin script when it exists, else `omc pr-precheck`, else it stops with exit code 2:
 
    ```bash
    if [[ "$OMC_PSM_PR_PRECHECK" == 1 ]]; then
      precheck_rc=0
-     precheck_json=$(omc pr-precheck <pr_number> --repo <repo> --json) || precheck_rc=$?
+     precheck_json=""
+     for H in "${CLAUDE_SKILL_DIR}/../.." "${CLAUDE_PLUGIN_ROOT}" "${OMC_PLUGIN_ROOT:-}"; do [ -n "$H" ] && [ "$H" != "/../.." ] && [ -f "$H/scripts/pr-safety-precheck.mjs" ] && break; H=; done
+     if [ -n "$H" ]; then
+       precheck_json=$(node "$H/scripts/pr-safety-precheck.mjs" <pr_number> --repo <repo> --json) || precheck_rc=$?
+     elif command -v omc >/dev/null 2>&1; then
+       precheck_json=$(omc pr-precheck <pr_number> --repo <repo> --json) || precheck_rc=$?
+     else
+       echo "PR precheck needs scripts/pr-safety-precheck.mjs in the plugin or the omc command on PATH; neither was found." >&2
+       precheck_rc=2
+     fi
      head_sha=$(jq -r '.head_sha' <<< "$precheck_json")
      echo "precheck_rc=$precheck_rc"
      echo "head_sha=$head_sha"
      echo "$precheck_json"
    fi
    ```
+
+   When this file was read rather than loaded by the host, replace `${CLAUDE_SKILL_DIR}` with the directory that holds this `SKILL.md` (in `skill-bodies/` the plugin root is also two levels above that directory).
 
    The block prints the exit code, `head_sha` and the JSON. Exit 0 means `allow_triage`: go on. Exit 3 means `manual_required`: stop the review unless `OMC_PSM_REVIEW_ACK=1`. Any other exit code stops the review, exit 2 (the precheck could not run) included, because it gives no verdict. Exit 3 is set when the PR changes the authority surface (`.github/`, `.claude/`, `.claude-plugin/`, `.husky/` and `.omc/` at any depth, `hooks/`, `scripts/`, `skills/`, `agents/`, `commands/`, `templates/`, `bridge/` and `bin/` at the repository root, or a context, manifest or settings file at any depth, matched in any letter case, `CLAUDE.local.md` included) or when another reason code is set. Without `--json` the reason codes are printed under `Reasons:`; with `--json` they are the `reason_codes` array of the printed JSON: `protected_path:authority_surface`; `sensitive_diff:*` and `secret_value:*` (a secret in the diff); `prompt_injection:*` (text aimed at the agent); `ambient_credential:*` (a read of the environment or of cloud metadata); `input:*` (`input:metadata_unavailable` when the author or the permission could not be read, `input:diff_truncated` or `input:diff_unavailable` when the diff is cut or missing, `input:missing_head_sha`). They are signals for a person, not proof that the PR is safe. Step 4 takes `head_sha` as a literal value: the shell of step 2 does not carry over to later calls. An author with admin, maintain or write permission on the repository is trusted: the precheck allows the PR without reading its diff, so such a PR is not stopped whatever it changes. `OMC_PSM_REVIEW_ACK=1` reviews it anyway. Default: off.
 

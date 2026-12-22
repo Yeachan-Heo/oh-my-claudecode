@@ -17,7 +17,15 @@ import { decodedWordValue, tokenizeBash } from './shell-parse.mjs';
 
 const ACK = 'OMC_PR_AUTHORITY_ACK=1';
 // PowerShell has no ACK=1 assignment: the ACK is $env:OMC_PR_AUTHORITY_ACK=1 on the line directly before one gh pr create, in the same call.
-const POWERSHELL_ACK = /\$env:OMC_PR_AUTHORITY_ACK=(["']?)1\1[ \t]*(?:;|\r?\n)[ \t]*(?=(?:\S*[\\/])?gh(?:\.exe)?[ \t]+pr[ \t]+(?:create|new)\b)/gi;
+// Spaces may stand around the =, and gh may take -R or --repo before pr.
+const POWERSHELL_ACK = /\$env:OMC_PR_AUTHORITY_ACK[ \t]*=[ \t]*(["']?)1\1[ \t]*(?:;|\r?\n)[ \t]*(?:&[ \t]+)?(?=(?:"(?:[^"\r\n]*[\\/])?gh(?:\.exe)?"|'(?:[^'\r\n]*[\\/])?gh(?:\.exe)?'|(?:\S*[\\/])?gh(?:\.exe)?)(?:[ \t]+(?:-R|--repo)(?:[ \t]+|=)\S+)*[ \t]+pr[ \t]+(?:create|new)\b)/gi;
+// A gh pr create whose command word is a Windows path. Bash reads \ as an escape, so the path is written with / before the splitter sees it:
+// unquoted (C:\tools\gh.exe) here, quoted ("C:\tools\gh.exe") in POWERSHELL_QUOTED_GH_PATH. Only the word before gh pr create is changed.
+const POWERSHELL_GH_PATH = /(^|[\s;&|(])((?:[^\s;&|()"'`\\]*\\)+)(gh(?:\.exe)?)(?=[ \t]+(?:(?:-R|--repo)(?:[ \t]+|=)\S+[ \t]+)*pr[ \t]+(?:create|new)\b)/gi;
+const POWERSHELL_QUOTED_GH_PATH = /(["'])([^"'\r\n]*\\[^"'\r\n]*)\1(?=[ \t]+(?:(?:-R|--repo)(?:[ \t]+|=)\S+[ \t]+)*pr[ \t]+(?:create|new)\b)/gi;
+// PowerShell's call operator before a gh command word, unquoted or in quotes: & "C:\Program Files\GitHub CLI\gh.exe" pr create. Bash reads &
+// as a separator, so the operator is dropped where a statement starts and the command reads as a plain gh pr create.
+const POWERSHELL_CALL_OPERATOR = /(^|[;|(\r\n])[ \t]*&[ \t]+(?=(?:"(?:[^"\r\n]*[\\/])?gh(?:\.exe)?"|'(?:[^'\r\n]*[\\/])?gh(?:\.exe)?'|(?:\S*[\\/])?gh(?:\.exe)?)(?:[ \t]+(?:-R|--repo)(?:[ \t]+|=)\S+)*[ \t]+pr[ \t]+(?:create|new)\b)/gi;
 const DEFAULT_BASE = 'origin/HEAD';
 // A hung git (a fsmonitor, a slow mount) must not stall the hook that waits for this gate. The timeout is a read failure, so the call is denied.
 const GIT_TIMEOUT_MS = 5000;
@@ -552,9 +560,18 @@ function powerShellAck(command) {
   return command.replace(POWERSHELL_ACK, 'OMC_PR_AUTHORITY_ACK=1 ');
 }
 
+// The backslashes of a gh command word written as a Windows path become /, so the tokenizer keeps them and baseName names gh.
+function powerShellPaths(command) {
+  return command
+    .replace(POWERSHELL_CALL_OPERATOR, '$1')
+    .replace(POWERSHELL_GH_PATH, (match, before, dir, name) => `${before}${dir.replace(/\\/g, '/')}${name}`)
+    .replace(POWERSHELL_QUOTED_GH_PATH, (match, quote, inner) =>
+      /(?:^|[\\/])gh(?:\.exe)?$/i.test(inner) ? `${quote}${inner.replace(/\\/g, '/')}${quote}` : match);
+}
+
 export function evaluatePrAuthorityGate(command, cwd, tool = 'Bash') {
   try {
-    checkPrCreate(readableText(tool === 'PowerShell' ? powerShellAck(command) : command), cwd, tool);
+    checkPrCreate(readableText(tool === 'PowerShell' ? powerShellPaths(powerShellAck(command)) : command), cwd, tool);
     return null;
   } catch (error) {
     if (error instanceof Refusal) return { reason: `[PR AUTHORITY] ${error.message}` };
