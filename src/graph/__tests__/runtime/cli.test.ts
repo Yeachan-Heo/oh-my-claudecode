@@ -6,6 +6,7 @@
  * descriptor load/seal, fresh-vs-resume identity check, and exit-code wiring.
  */
 
+import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -430,5 +431,90 @@ describe('graphCommand run subcommand', () => {
     expect(process.exitCode).toBe(EXIT_CODES.OK);
     expect(mocks.runGraph).toHaveBeenCalledOnce();
     expect(existsSync(runsRoot)).toBe(true);
+  });
+});
+
+describe('graphCommand target wiring', () => {
+  let base: string;
+  let repo: string;
+  let previousExitCode: typeof process.exitCode;
+  let previousSwitch: string | undefined;
+
+  beforeEach(() => {
+    base = mkdtempSync(join(realpathSync(tmpdir()), 'omc-cli-graph-target-'));
+    repo = join(base, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    writeFileSync(join(repo, 'hello.txt'), 'committed\n');
+    execFileSync('git', ['add', 'hello.txt'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'init'], {
+      cwd: repo,
+    });
+    previousExitCode = process.exitCode;
+    process.exitCode = undefined;
+    previousSwitch = process.env.OMC_GRAPH_TARGETS;
+    process.env.OMC_GRAPH_TARGETS = '1';
+    vi.spyOn(process, 'cwd').mockReturnValue(repo);
+    mocks.runGraph.mockReset();
+    mocks.runGraph.mockImplementation(async (sealed: SealedGraphDescriptor): Promise<RunResult> => ({
+      terminal: 'succeeded',
+      run_id: sealed.run_id,
+      descriptor_hash: sealed.descriptor_hash,
+      epoch: 1,
+      exit_code: EXIT_CODES.OK,
+    }));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    process.exitCode = previousExitCode;
+    if (previousSwitch === undefined) delete process.env.OMC_GRAPH_TARGETS;
+    else process.env.OMC_GRAPH_TARGETS = previousSwitch;
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  async function parseCli(argv: readonly string[]): Promise<void> {
+    await graphCommand().parseAsync([...argv], { from: 'user' });
+  }
+
+  it('refuses the target commands without OMC_GRAPH_TARGETS=1', async () => {
+    delete process.env.OMC_GRAPH_TARGETS;
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await parseCli(['target', 'list']);
+
+    expect(process.exitCode).toBe(1);
+    expect(errorSpy.mock.calls.join(' ')).toContain('OMC_GRAPH_TARGETS=1');
+  });
+
+  it('runs a descriptor with --target on the committed revision, binding both executors to its workspace', async () => {
+    await parseCli(['target', 'add', 'box', '--kind', 'docker', '--image', 'img:1']);
+    const runsRoot = join(repo, '.omc', 'graph-runs');
+    const fixturePath = join(base, 'descriptor.json');
+    writeFileSync(fixturePath, JSON.stringify(descriptorInput('run-cli-target', 'CLI target')));
+
+    await parseCli(['run', fixturePath, '--runs-root', runsRoot, '--target', 'box']);
+
+    expect(process.exitCode).toBe(EXIT_CODES.OK);
+    expect(mocks.runGraph).toHaveBeenCalledTimes(1);
+    const [, optionsArg] = mocks.runGraph.mock.calls[0] as [SealedGraphDescriptor, RunOptions];
+    const [commandExecutor, agentExecutor] = optionsArg.executors as unknown as Array<Record<string, unknown>>;
+    const workspace = join(runsRoot, 'run-cli-target', 'workspace');
+    expect(existsSync(join(workspace, 'hello.txt'))).toBe(true);
+    expect((commandExecutor!.target as { name: string }).name).toBe('box');
+    expect(agentExecutor!.cwd).toBe(workspace);
+  });
+
+  it('refuses a run with --target without OMC_GRAPH_TARGETS=1 and starts nothing', async () => {
+    delete process.env.OMC_GRAPH_TARGETS;
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fixturePath = join(base, 'descriptor.json');
+    writeFileSync(fixturePath, JSON.stringify(descriptorInput('run-cli-off', 'CLI off')));
+
+    await parseCli(['run', fixturePath, '--runs-root', join(repo, '.omc', 'graph-runs'), '--target', 'box']);
+
+    expect(process.exitCode).toBe(1);
+    expect(mocks.runGraph).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalled();
   });
 });

@@ -100,7 +100,14 @@ function truncate(text: string): string {
 export class AgentNodeExecutor implements NodeExecutor {
   readonly kinds = ["agent"] as const;
 
-  constructor(private readonly queryImpl?: AgentQueryImpl) {}
+  /**
+   * `cwd` is the SDK working directory: the host checkout by default, the run workspace when the
+   * run has a graph target, so the model reads the same revision the container nodes run.
+   */
+  constructor(
+    private readonly queryImpl?: AgentQueryImpl,
+    private readonly cwd: string = process.cwd(),
+  ) {}
 
   async execute(context: NodeExecutionContext): Promise<NodeExecutionOutput> {
     const node = context.node;
@@ -157,7 +164,7 @@ export class AgentNodeExecutor implements NodeExecutor {
           prompt,
           options: {
             abortController,
-            cwd: process.cwd(),
+            cwd: this.cwd,
             env: childEnv(buildAgentEnv(idempotencyKey)),
             tools: [...READ_ONLY_AGENT_TOOLS],
             permissionMode: "dontAsk",
