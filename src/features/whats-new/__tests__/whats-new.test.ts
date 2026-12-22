@@ -117,7 +117,9 @@ describe('whats-new consent', () => {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    rmSync(home, { recursive: true, force: true });
+    // A hook that was still starting when the test ended may create state in the directory after the first removal
+    // pass: retry ENOTEMPTY instead of failing the test on that race.
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
   });
 
   it('reads a missing ledger as version 0.0.0 with no answers', () => {
@@ -489,7 +491,7 @@ describe('whats-new consent', () => {
         },
       });
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
     }
   }
 
@@ -561,6 +563,8 @@ describe('whats-new consent', () => {
             OMC_STATE_DIR: '',
             OMC_NOTIFY: '0',
             OMC_WHATS_NEW_NOTICE: '1',
+            // No detached update refresh: it writes under CLAUDE_CONFIG_DIR while the afterEach removes home.
+            OMC_HOOK_BACKGROUND_CHILD: '1',
             ...env,
           },
         });
@@ -602,7 +606,7 @@ describe('whats-new consent', () => {
       const disabledTop = run({});
       expect(additionalContextOf(disabledTop.stdout)).not.toContain('wait for a decision');
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
     }
   }, 120000);
 
@@ -634,7 +638,7 @@ describe('whats-new consent', () => {
       expect(result.status, result.stderr).toBe(0);
       expect(result.stderr).not.toContain('ERR_MODULE_NOT_FOUND');
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
     }
   });
 

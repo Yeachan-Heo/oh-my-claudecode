@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { expect, it } from 'vitest';
 import { trimTree } from '../../scripts/computer-observe.mjs';
 
