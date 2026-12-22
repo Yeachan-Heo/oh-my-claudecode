@@ -146,8 +146,8 @@ non-loopback `--host` or a `--public-url` without the secret exits with code 1 b
 - Host and Origin: the Host header must be loopback or the `--public-url` host, which blocks DNS rebinding. A change that
   carries an Origin needs that Origin's host to be the Host header; a client with no Origin (curl, a script) is accepted
   with the secret alone. A LAN address therefore works only with `--public-url` set to that address.
-- Changes (start, prompt, answer, permission decision) need the secret, `OMC_COORDINATOR_MCP_MUTATIONS=1`, and a
-  JSON body; stop takes no body. The hub refuses a prompt that starts with `/` or `!`, in a message and in the first prompt
+- Changes (start, prompt, stop, answer, permission decision) need the secret and `OMC_COORDINATOR_MCP_MUTATIONS=1`.
+  Every change but stop needs a JSON body; stop takes no body. The hub refuses a prompt that starts with `/` or `!`, in a message and in the first prompt
   of a new session. The coordinator's processes never receive `OMC_HUB_SECRET`. It forwards only the listed start fields, so it never
   adds `bypassPermissions`; the coordinator's roots and refusals still apply.
 - Endpoints: `GET /api/sessions`, `GET /api/sessions/:id/events` (server-sent events of the event log), `GET /api/questions`,
