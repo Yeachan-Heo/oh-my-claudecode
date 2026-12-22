@@ -2,7 +2,7 @@
  * generate_image (OMC_ENABLE_TOOLS=image): the configuration checks, the OpenAI Images API route and the guards around
  * it. `fetch` is replaced by a stub, so no request leaves the test. The key used here is a made-up value.
  */
-import { mkdtempSync, rmSync, statSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, readFileSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -142,11 +142,44 @@ describe('generate_image: configuration', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('refuses a base URL with a user name or password, without echoing it, before any request', async () => {
+    process.env.OMC_IMAGE_BASE_URL = 'https://user:s3cretPass@gw.example.com/v1';
+    const result = await tool().handler({ subject: 'a fox' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('OMC_IMAGE_BASE_URL');
+    expect(textOf(result)).not.toContain('s3cretPass');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('refuses before any request when disableExternalLLM is set, and names the setting', async () => {
     vi.mocked(isExternalLLMDisabled).mockReturnValue(true);
     const result = await tool().handler({ subject: 'a fox' });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('disableExternalLLM');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('generate_image: input images', () => {
+  it('refuses a directory given as an input image, before any request, with a clean message', async () => {
+    setEnv({ OMC_IMAGE_PROVIDER: 'gemini', OMC_IMAGE_MODEL: 'gemini-2.5-flash-image', OMC_IMAGE_API_KEY: KEY });
+    mkdirSync(join(projectRoot, 'folder.png'));
+    const result = await tool().handler({ subject: 'a fox', input_images: ['folder.png'] });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('not a regular file');
+    expect(textOf(result)).toContain('folder.png');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses input images that together pass 64 MiB, before the second one is read or any request is sent', async () => {
+    setEnv({ OMC_IMAGE_PROVIDER: 'gemini', OMC_IMAGE_MODEL: 'gemini-2.5-flash-image', OMC_IMAGE_API_KEY: KEY });
+    for (const name of ['first.png', 'second.png']) {
+      writeFileSync(join(projectRoot, name), PNG_BYTES);
+      truncateSync(join(projectRoot, name), 35 * MIB);
+    }
+    const result = await tool().handler({ subject: 'a fox', input_images: ['first.png', 'second.png'] });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('total of 64 MiB');
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -175,6 +208,12 @@ describe('generate_image: OpenAI Images API', () => {
     const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)) as Record<string, unknown>;
     expect(body.size).toBe('1536x1024');
     expect(body.output_format).toBe('png');
+  });
+
+  it('sends the request with redirect set to error, so the key is not sent on to a host a redirect names', async () => {
+    await tool().handler({ subject: 'a fox' });
+    const init = (fetchMock.mock.calls[0] as [string, RequestInit])[1];
+    expect(init.redirect).toBe('error');
   });
 
   it('writes the saved file with mode 0600', async () => {

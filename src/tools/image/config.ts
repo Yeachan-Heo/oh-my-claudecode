@@ -61,6 +61,11 @@ export function loadImageConfig(): ImageConfig {
   if (override) {
     const check = validateServiceUrl(override, { allowLoopbackHttp: true });
     if (!check.allowed) throw new Error(`OMC_IMAGE_BASE_URL ${check.reason}`);
+    // Checked by name only: the value itself is never repeated, since it holds the password.
+    const { username, password } = new URL(override);
+    if (username || password) {
+      throw new Error('OMC_IMAGE_BASE_URL must not carry a user name or password: set the key in OMC_IMAGE_API_KEY.');
+    }
   }
 
   return {
