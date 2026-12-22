@@ -1,4 +1,4 @@
-/* global process, setTimeout */
+/* global console, Headers, process, setTimeout */
 /**
  * Tests for scripts/jev-resolve.mjs (script-side judgment channel, ticket 15).
  *
