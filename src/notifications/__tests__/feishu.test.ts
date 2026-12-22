@@ -407,7 +407,7 @@ describe("Feishu reply channel", () => {
     rmSync(elsewhere, { recursive: true, force: true });
   });
 
-  it("shows no decision when the run already has one: the card opens again and no result card is sent", async () => {
+  it("shows no decision when the run already has one: the card loses its buttons and says the gate has a decision", async () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     consumers.length = 0;
