@@ -320,6 +320,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
+  'private-tags.mjs',
   'regular-file.mjs',
   'session-guard.mjs',
   'shell-options.mjs',

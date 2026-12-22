@@ -72,6 +72,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
+  'private-tags.mjs',
   'regular-file.mjs',
   'session-guard.mjs',
   'shell-options.mjs',
@@ -174,6 +175,50 @@ describe('install() standalone hook reconciliation', () => {
       expect(readFileSync(join(testClaudeDir, 'hooks', 'lib', filename))).toEqual(
         readFileSync(join(process.cwd(), 'scripts', 'lib', filename)),
       );
+    }
+  });
+
+  it('keeps a private block out of the state files of the installed keyword detector with OMC_PRIVATE_TAGS=1', async () => {
+    const { install } = await loadInstaller();
+    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+
+    const stateDir = mkdtempSync(join(tmpdir(), 'omc-standalone-private-state-'));
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-standalone-private-cwd-'));
+    try {
+      // Runs the installed template, not scripts/keyword-detector.mjs: the hook imports its private-tags helper from hooks/lib.
+      execFileSync(process.execPath, [join(testClaudeDir, 'hooks', 'keyword-detector.mjs')], {
+        cwd,
+        input: JSON.stringify({
+          hook_event_name: 'UserPromptSubmit',
+          cwd,
+          session_id: 'sess-standalone-private',
+          prompt: 'ralph this task in src/app.ts <private>token=abc</private> now',
+        }),
+        encoding: 'utf-8',
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          DISABLE_OMC: '',
+          OMC_SKIP_HOOKS: '',
+          OMC_TEAM_WORKER: '',
+          CLAUDE_PLUGIN_ROOT: '',
+          CLAUDE_CONFIG_DIR: testClaudeDir,
+          HOME: testHomeDir,
+          USERPROFILE: testHomeDir,
+          OMC_STATE_DIR: stateDir,
+          OMC_PRIVATE_TAGS: '1',
+        },
+        timeout: 15000,
+      });
+
+      const jsonFiles = readdirSync(stateDir, { recursive: true, encoding: 'utf-8' }).filter((entry) => entry.endsWith('.json'));
+      const stored = jsonFiles.map((entry) => readFileSync(join(stateDir, entry), 'utf-8')).join('\n');
+      // The prompt is stored without its private block, so a stored prompt proves the hook ran.
+      expect(stored).toContain('src/app.ts');
+      expect(stored).not.toContain('token=abc');
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+      rmSync(cwd, { recursive: true, force: true });
     }
   });
 
