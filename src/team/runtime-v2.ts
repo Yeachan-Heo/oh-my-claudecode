@@ -204,6 +204,7 @@ import {
   cliWorkerOutputFilePath,
   isCliWorkerOutputFilePath,
   parseCliWorkerVerdict,
+  prFlowPublishBase,
   renderCliWorkerOutputContract,
   shouldInjectContract,
   type CliWorkerOutputPayload,
@@ -738,7 +739,25 @@ export async function reconcileCommittedTeamServices(
     );
     if (!latest) return false;
     const life = latest.config.lifecycle_state ?? "active";
-    return life === "active";
+    if (life !== "active") return false;
+    // A snapshot of an earlier incarnation or service generation must not
+    // drain or start the services of the team that replaced it.
+    if (
+      config.instance_id &&
+      latest.config.instance_id?.toLowerCase() !==
+        config.instance_id.toLowerCase()
+    )
+      return false;
+    const latestDescriptor = latest.config.service_descriptor;
+    if (
+      latestDescriptor &&
+      (latestDescriptor.service_generation !==
+        config.service_descriptor?.service_generation ||
+        latestDescriptor.service_attempt_id !==
+          config.service_descriptor?.service_attempt_id)
+    )
+      return false;
+    return true;
   };
   if (!(await assertLifecycleStillActive())) return "repair_required";
 
@@ -851,6 +870,8 @@ export async function reconcileCommittedTeamServices(
       if (installed) continue;
       if (!(await assertLifecycleStillActive())) return "repair_required";
       const installedCadence = await installCommitCadence(context);
+      // Ownership refused: nothing is installed, so the team cannot be synced.
+      if (installedCadence.method === "none") return "repair_required";
       registerTeamCadence(
         config.name,
         context,
@@ -1485,13 +1506,14 @@ export function buildV2TaskInstruction(
   );
   const persistentCursor = agentType === "cursor";
   const cursorReviewer = persistentCursor && Boolean(cliOutputContract);
-  // The publication step exists only under the PR flow. A cursor reviewer gets none. Other workers with a CLI output contract (codex and
-  // gemini reviewers and critics) still get it: the step and the PR-line gate are not yet split by task kind (see the PR text).
+  // The publication step exists only under the PR flow, and not for a reviewer: the caller passes no base for a reviewer role (see
+  // prFlowPublishBase). A cursor reviewer gets none either. A task that changed no files skips the step (its own wording says so).
   const publishLines = prFlowBaseBranch === undefined || cursorReviewer
     ? []
     : [
-        `4. Publish the branch as a pull request (team PR flow is on):`,
-        `   - Push: \`git push -u origin HEAD\``,
+        `4. Publish the branch as a pull request (team PR flow is on; a task that changed no files skips this step and completes without a PR line):`,
+        `   - Commit: stage the task's files by path, never AGENTS.md or .claude/ (the leader's overlay), then commit.`,
+        `   - Push: \`git push --no-follow-tags --no-recurse-submodules -u origin HEAD\``,
         `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${shellWord(prFlowBaseBranch)}\`.`,
         `   - Never run \`gh pr merge\` and never push to the base branch; the leader merges.`,
         `   - If \`gh\` fails, send its stderr to leader-fixed and transition the task to failed.`,
@@ -1656,7 +1678,7 @@ async function captureWorkerStartupBaseline(
   };
 }
 
-async function hasCurrentWorkerStartupEvidence(
+export async function hasCurrentWorkerStartupEvidence(
   teamName: string,
   workerName: string,
   taskId: string,
@@ -1668,11 +1690,16 @@ async function hasCurrentWorkerStartupEvidence(
     readWorkerStartupTask(teamName, taskId, cwd),
     readWorkerStatus(teamName, workerName, cwd),
   ]);
+  // A terminal transition clears `claim`, so the launch attempt of the claim
+  // that finished the task is read from the task record instead.
+  const claimLaunchAttemptId = task?.status === "in_progress"
+    ? task.claim?.launch_attempt_id
+    : task?.last_claim_launch_attempt_id;
   const currentClaim = Boolean(
     task &&
     task.owner === workerName &&
     ["in_progress", "completed", "failed"].includes(task.status) &&
-    task.claim?.launch_attempt_id === launchAttemptId &&
+    claimLaunchAttemptId === launchAttemptId &&
     workerTaskStartupFingerprint(task) !== baseline.taskFingerprint,
   );
   const currentStatus =
@@ -2268,7 +2295,7 @@ async function spawnV2Worker(
     opts.taskId,
     opts.agentType,
     cliOutputContract,
-    opts.prFlowBaseBranch,
+    prFlowPublishBase(opts.role, opts.prFlowBaseBranch),
   );
   const startupBaseline = await captureWorkerStartupBaseline(
     opts.teamName,
@@ -4576,7 +4603,7 @@ async function isExactDeadOrphanBootstrapCandidate(
   }
 }
 
-function isExactRecoverySidecar(
+export function isExactRecoverySidecar(
   value: unknown,
   task: TeamTask,
   input: RecoverDeadWorkerOwnerInput,
@@ -4638,12 +4665,18 @@ function isExactRecoverySidecar(
       !task.claim
     );
   }
+  // Adoption makes version old+2; a launch-attempt rebind (+1) and a terminal
+  // transition after adoption (+1 each) move it further while the owner stays.
+  if (
+    task.owner !== input.workerName ||
+    (typeof task.version === "number" &&
+      task.version < sidecar.old_task_version + 2)
+  )
+    return false;
+  if (task.status === "in_progress")
+    return !!task.claim && task.claim.owner === input.workerName;
   return (
-    task.status === "in_progress" &&
-    task.version === sidecar.old_task_version + 2 &&
-    task.owner === input.workerName &&
-    !!task.claim &&
-    task.claim.owner === input.workerName
+    (task.status === "completed" || task.status === "failed") && !task.claim
   );
 }
 
@@ -6885,6 +6918,73 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             payload: result.checkpoint.resume_payload,
             claimToken: result.claimToken,
           }));
+        const primaryTaskId = continuations[0]?.taskId;
+        if (
+          primaryTaskId &&
+          pending.agentType === "cursor" &&
+          shouldInjectContract(
+            normalizeDelegationRole(pending.worker.role) as CanonicalTeamRole,
+            pending.agentType,
+          )
+        ) {
+          // persistActive names the output file after the worker's first
+          // assigned task, while the continuation contract names the adopted
+          // task. The verdict collector reads config's file, so realign it.
+          // Config keeps one output file per worker, so only the first adopted
+          // task's verdict is collected; verdicts of further adopted tasks have
+          // no reader (see the PR text).
+          const outputFile = cliWorkerOutputFilePath(
+            teamStateRoot(input.cwd, input.teamName),
+            sagaInput.workerName,
+            {
+              taskId: primaryTaskId,
+              assignmentId: `${sagaInput.recoveryId}-${sagaInput.replacementGeneration}`,
+            },
+          );
+          const aligned = await withWorkerLaunchAttemptFence(
+            pending.startupContext.attempt,
+            async (): Promise<"aligned" | "missing" | "stale"> => {
+              await ensureFence();
+              // A lost revision check means a concurrent writer moved the
+              // revision: re-read and retry before reporting it as stale.
+              for (let round = 0; round < 3; round += 1) {
+                const current = await readRevisionedTeamConfig(
+                  input.teamName,
+                  input.cwd,
+                );
+                if (!current) return "missing";
+                if (
+                  current.config.workers.find(
+                    (candidate) => candidate.name === sagaInput.workerName,
+                  )?.output_file === outputFile
+                )
+                  return "aligned";
+                const next: TeamConfig = {
+                  ...current.config,
+                  workers: current.config.workers.map((candidate) =>
+                    candidate.name === sagaInput.workerName
+                      ? { ...candidate, output_file: outputFile }
+                      : candidate,
+                  ),
+                  state_revision: current.stateRevision + 1,
+                };
+                if (
+                  await saveTeamConfigAtRevision(
+                    next,
+                    current.stateRevision,
+                    input.cwd,
+                  )
+                )
+                  return "aligned";
+              }
+              return "stale";
+            },
+          );
+          if (!aligned.ok || aligned.value === "missing")
+            return { ok: false, error: "worker_activation_failed" };
+          if (aligned.value === "stale")
+            return { ok: false, error: "stale_state_revision" };
+        }
         return { ok: true, continuations };
       },
       repairServices: async () => {
@@ -7928,6 +8028,12 @@ export async function startTeamV2(
       "OMC_TEAM_RESUME_BRANCH cannot be combined with OMC_TEAM_PR_FLOW=1: the worker could not push its branch",
     );
   }
+  if (config.autoMerge && process.env.OMC_TEAM_RESUME_BRANCH) {
+    // The merge orchestrator watches omc-team/<team>/<worker>, so a resumed branch would never be merged.
+    throw new Error(
+      "OMC_TEAM_RESUME_BRANCH cannot be combined with auto-merge: the orchestrator merges omc-team/<team>/<worker>, not the resumed branch",
+    );
+  }
   const prFlowBaseBranch = prFlow ? resolveLeaderBranch(leaderCwd) : undefined;
   if (prFlow && worktreeMode !== "named") {
     worktreeMode = "named";
@@ -8360,7 +8466,7 @@ export async function startTeamV2(
           shouldInjectContract(prepared.role, prepared.agentType)
             ? { reviewerRole: true }
             : {}),
-          ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
+          ...(prFlowPublishBase(prepared.role, prFlowBaseBranch) !== undefined ? { prFlowBaseBranch } : {}),
         });
         const worktree = workerWorktrees.get(wName);
         if (worktree) {

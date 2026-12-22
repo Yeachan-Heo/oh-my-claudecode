@@ -49,10 +49,61 @@ describe('panel quota wait: state transitions and their effects', () => {
       return send(pane);
     };
     await runPanelQuotaPass(state, w.deps, ON);
-    expect(disk.events).toEqual(['persist:resuming', 'send']);
+    expect(disk.events).toEqual(['persist:resuming', 'send', 'persist:resumed']);
     expect(sendSeesIntent, 'the file held the intent when the key went out').toEqual(['resuming']);
     expect(state.panes[KEY_A].state).toBe('resumed');
     expect(w.sent).toEqual(['%7']);
+  });
+
+  // Row: waiting x delivered -> the resumed state is saved too, so a later pass does not read the pane as unconfirmed
+  it('a delivered resume is saved as resumed: the file does not keep the intent once the key has gone out', async () => {
+    const { w, state, disk } = await waitingAtResetWithDisk();
+    await runPanelQuotaPass(state, w.deps, ON);
+    expect(w.sent).toEqual(['%7']);
+    expect(disk.events).toEqual(['persist:resuming', 'send', 'persist:resumed']);
+    expect((JSON.parse(disk.saved as string) as PanelState).panes[KEY_A].state).toBe('resumed');
+  });
+
+  // Row: waiting x the second pane fails in the same pass -> the first pane's delivered resume is already saved as resumed
+  it('a pass that fails while reading its second pane leaves the first pane saved as resumed, not as resuming', async () => {
+    const w = world({ panes: [PANE_A, PANE_B], screens: { '%7': screen(ERR_1308), '%8': screen(ERR_1308) }, readingValue: exhausted5h(BASE_MS + 2 * H) });
+    const disk = withDisk(w);
+    const state: PanelState = { panes: {} };
+    await runPanelQuotaPass(state, w.deps, ON);
+    expect(state.panes[paneKey(PANE_B)].state).toBe('waiting_quota');
+    w.clock.now = BASE_MS + 2 * H;
+    const capture = w.deps.capture;
+    w.deps.capture = (pane, lines) => {
+      if (pane.id === '%8') throw new Error('capture of the second pane failed');
+      return capture(pane, lines);
+    };
+    await expect(runPanelQuotaPass(state, w.deps, ON)).rejects.toThrow('capture of the second pane failed');
+    expect(w.sent).toEqual(['%7']);
+    expect((JSON.parse(disk.saved as string) as PanelState).panes[KEY_A].state).toBe('resumed');
+  });
+
+  // Row: waiting x only the save after a delivered key fails -> the key is sent once, the pass goes on, and the failure is logged
+  it('a resumed state that cannot be saved after the key went out: the key is not sent again and the pass goes on', async () => {
+    const w = world({ panes: [PANE_A, PANE_B], screens: { '%7': screen(ERR_1308), '%8': screen(ERR_1308) }, readingValue: exhausted5h(BASE_MS + 2 * H) });
+    withDisk(w);
+    const state: PanelState = { panes: {} };
+    await runPanelQuotaPass(state, w.deps, ON);
+    w.clock.now = BASE_MS + 2 * H;
+    const persist = w.deps.persist;
+    let failedOnce = false;
+    w.deps.persist = (saved) => {
+      // Only the resumed save of the first pane fails: the state object still reads 'resumed' for the first pane
+      // in every later save of the pass, and those saves must work for the second pane's intent.
+      if (!failedOnce && saved.panes[KEY_A]?.state === 'resumed') {
+        failedOnce = true;
+        throw new Error('disk full');
+      }
+      persist?.(saved);
+    };
+    await runPanelQuotaPass(state, w.deps, ON);
+    expect(w.sent).toEqual(['%7', '%8']);
+    expect(w.log.some((t) => t.includes('could not be saved'))).toBe(true);
+    expect(state.panes[KEY_A].state).toBe('resumed');
   });
 
   // Row: waiting x the intent cannot be saved -> no key, still waiting

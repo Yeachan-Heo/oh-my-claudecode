@@ -20,7 +20,7 @@ interface FormatResult {
   errors: string[];
 }
 interface FormatterModule {
-  formatAfterEdit(input: { filePath: string; cwd: string; config: unknown; budgetMs?: number }): FormatResult;
+  formatAfterEdit(input: { filePath: string; cwd: string; config: unknown; budgetMs?: number; deadlineAt?: number }): Promise<FormatResult>;
 }
 interface HookOutput {
   continue: boolean;
@@ -54,11 +54,11 @@ afterEach(() => {
 });
 
 // Runs the body as if on another platform (the formatter reads process.platform at call time).
-function onPlatform<T>(platform: NodeJS.Platform, body: () => T): T {
+async function onPlatform<T>(platform: NodeJS.Platform, body: () => Promise<T>): Promise<T> {
   const original = Object.getOwnPropertyDescriptor(process, 'platform');
   Object.defineProperty(process, 'platform', { value: platform });
   try {
-    return body();
+    return await body();
   } finally {
     if (original) Object.defineProperty(process, 'platform', original);
   }
@@ -250,34 +250,100 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
   });
 
-  // The formatter note and the rules text share one 9000-character context. The rules file alone fits the budget but not with the note:
-  // the injector must size the rules text by what is left, so the total stays within 9000 characters and the note is kept.
+  // The formatter note and the rules text share one 9000-character context. The rules block is sized so that it fits 9000 characters on its
+  // own but not next to the note: the injector must leave it out, so the total stays within 9000 characters and the note is kept. The block
+  // length is measured from a run without the formatter (the header is fixed, the body grows 11 characters per repeat), so the test does
+  // not depend on a literal size. A rules block that is not injected at all fails the first assertion.
   it('keeps the formatter note and the rules text in one context within 9000 characters', () => {
-    write(join(proj, '.claude', 'rules', 'long.md'), `---\nalwaysApply: true\n---\n${'Rule text. '.repeat(740)}`);
+    const ruleFile = join(proj, '.claude', 'rules', 'long.md');
+    const ruleText = (repeats: number) => `---\nalwaysApply: true\n---\n${'Rule text. '.repeat(repeats)}`;
     writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     write(join(proj, 'a.ts'), 'const  x=1');
 
+    write(ruleFile, ruleText(10));
+    const probe = runHook(editPayload('a.ts')).hookSpecificOutput?.additionalContext ?? '';
+    expect(probe).toContain('Rule text.');
+    const header = probe.length - 'Rule text. '.repeat(10).length;
+    rmSync(ruleFile);
+
+    const note = runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' }).hookSpecificOutput?.additionalContext ?? '';
+    expect(note).toContain('formatted by stub');
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    const blockLength = 9000 - note.length + 1;
+    const repeats = Math.ceil((blockLength - header) / 'Rule text. '.length);
+    write(ruleFile, ruleText(repeats));
     const context = runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' }).hookSpecificOutput?.additionalContext ?? '';
     expect(context).toContain('formatted by stub');
     expect(context.length).toBeLessThanOrEqual(9000);
+    expect(context).not.toContain('Rule text.');
   });
 
   // An autocorrect tool can rewrite the file and still exit non-zero for an offense it cannot fix: the change is reported, and the next
   // formatter does not run on the rewritten file.
-  it('reports a change made by a formatter that exits non-zero, and does not run the next one', () => {
+  it('reports a change made by a formatter that exits non-zero, and does not run the next one', async () => {
     write(join(proj, 'a.ts'), 'const  x=1');
     const rewriteAndFail = [process.execPath, '-e', "require('fs').writeFileSync(process.argv[1], 'rewritten\\n'); process.exit(1)", '$FILE'];
     const second = [process.execPath, '-e', "require('fs').writeFileSync(process.argv[1], 'second\\n')", '$FILE'];
-    const result = formatter.formatAfterEdit({
+    const result = await formatter.formatAfterEdit({
       filePath: 'a.ts',
       cwd: proj,
       config: { rewrite: { command: rewriteAndFail, extensions: ['.ts'] }, second: { command: second, extensions: ['.ts'] } },
     });
 
-    expect(result).toMatchObject({ changed: true, formatter: null });
+    expect(result).toMatchObject({ changed: true, formatter: 'rewrite' });
     expect(result.errors).toHaveLength(1);
     expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('rewritten\n');
+  });
+
+  // The model is told which formatter changed the file, also when that formatter exited non-zero after the rewrite.
+  it('names the formatter that rewrote the file and exited non-zero in the model context', () => {
+    writeUserConfig({
+      rewrite: { command: [process.execPath, '-e', "require('fs').writeFileSync(process.argv[1], 'rewritten\\n'); process.exit(1)", '$FILE'], extensions: ['.ts'] },
+    });
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    const context = runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' }).hookSpecificOutput?.additionalContext ?? '';
+    expect(context).toContain('formatted by rewrite.');
+    expect(context).not.toContain('null');
+  });
+
+  // The advice sits at the end of the note: a long path is shortened from its front, and the advice is kept whole.
+  it('keeps the advice in the model context when the path is long', () => {
+    const dir = join(proj, 'd'.repeat(70), 'e'.repeat(70));
+    write(join(dir, 'a.ts'), 'const  x=1');
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
+
+    const context = runHook(editPayload(join('d'.repeat(70), 'e'.repeat(70), 'a.ts')), { OMC_FORMATTER: '1' }).hookSpecificOutput?.additionalContext ?? '';
+    expect(context).toContain('formatted by stub.');
+    expect(context).toContain('Read it before an edit that depends on its contents.');
+    expect(context).toContain('a.ts');
+    expect(Buffer.byteLength(context, 'utf8')).toBeLessThanOrEqual(CONTEXT_LIMIT_BYTES);
+  });
+
+  // rubocop, standardrb, ktlint and shfmt rewrite a file with their defaults: they run only where the project configures them (as ruff does).
+  it('runs rubocop and shfmt only where the project configures them', () => {
+    writeExecutable(join(binDir, 'rubocop'), `#!${process.execPath}\nrequire('node:fs').writeFileSync('ran.txt', 'rubocop');\n`);
+    writeExecutable(join(binDir, 'shfmt'), `#!${process.execPath}\nrequire('node:fs').writeFileSync('ran.txt', 'shfmt');\n`);
+    write(join(proj, 'a.rb'), 'x  = 1\n');
+    write(join(proj, 'run.sh'), 'echo  hi\n');
+
+    runHook(editPayload('a.rb'), { OMC_FORMATTER: '1' });
+    runHook(editPayload('run.sh'), { OMC_FORMATTER: '1' });
+    expect(existsRan()).toBe(false);
+
+    write(join(proj, '.rubocop.yml'), 'AllCops: {}\n');
+    runHook(editPayload('a.rb'), { OMC_FORMATTER: '1' });
+    expect(readFileSync(join(proj, 'ran.txt'), 'utf8')).toBe('rubocop');
+    rmSync(join(proj, 'ran.txt'));
+
+    runHook(editPayload('run.sh'), { OMC_FORMATTER: '1' });
+    expect(existsRan()).toBe(false);
+    write(join(proj, '.editorconfig'), 'root = true\n');
+    runHook(editPayload('run.sh'), { OMC_FORMATTER: '1' });
+    expect(readFileSync(join(proj, 'ran.txt'), 'utf8')).toBe('shfmt');
   });
 
   // uv format runs ruff with its defaults, so the uv entry runs only where the project configures ruff, as the ruff entry does.
@@ -294,12 +360,12 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
   });
 
   // Two formatters that hang must not run past the time budget of the hook: the first is cut at the budget and the second is not started.
-  it('stops trying formatters once the time budget is used up', () => {
+  it('stops trying formatters once the time budget is used up', async () => {
     const hang = [process.execPath, '-e', 'setTimeout(() => {}, 60000)'];
     write(join(proj, 'a.ts'), 'const  x=1');
 
     const start = Date.now();
-    const result = formatter.formatAfterEdit({
+    const result = await formatter.formatAfterEdit({
       filePath: 'a.ts',
       cwd: proj,
       config: { slow1: { command: hang, extensions: ['.ts'] }, slow2: { command: hang, extensions: ['.ts'] } },
@@ -313,15 +379,199 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(result.errors[1]).toBe('slow2: time budget used up');
   }, 30_000);
 
+  // The hook entry that runs the formatter has a 3 s timeout (hooks/hooks.json), so a call with the switch on must end inside it: with the
+  // default budget a formatter that hangs is cut before the hook is killed.
+  it('cuts a hanging formatter inside the default budget, within the 3 s hook timeout', async () => {
+    const hang = [process.execPath, '-e', 'setTimeout(() => {}, 60000)'];
+    write(join(proj, 'c.ts'), 'const  z=1');
+
+    const start = Date.now();
+    const result = await formatter.formatAfterEdit({
+      filePath: 'c.ts',
+      cwd: proj,
+      config: { slow: { command: hang, extensions: ['.ts'] } },
+    });
+
+    expect(Date.now() - start).toBeLessThan(3000);
+    expect(result.errors[0]).toMatch(/^slow: /);
+  }, 30_000);
+
+  // A wrapper that launches the actual formatter as a child must not outlive the budget: the whole process tree is killed, and a
+  // descendant that would rewrite the file after the budget cannot touch the next edit.
+  it('terminates formatter descendants when the budget expires', async () => {
+    write(join(proj, 'child.mjs'), [
+      "import { writeFileSync } from 'node:fs';",
+      "setTimeout(() => { writeFileSync(process.argv[2], 'late rewrite\\n'); }, 600);",
+      'setInterval(() => {}, 1000);',
+    ].join('\n'));
+    write(join(proj, 'wrapper.mjs'), [
+      "import { spawn } from 'node:child_process';",
+      "import { fileURLToPath } from 'node:url';",
+      "const child = fileURLToPath(new URL('./child.mjs', import.meta.url));",
+      'spawn(process.execPath, [child, process.argv[2]], { stdio: \'ignore\' });',
+      'setInterval(() => {}, 1000);',
+    ].join('\n'));
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    const result = await formatter.formatAfterEdit({
+      filePath: 'a.ts',
+      cwd: proj,
+      config: { slow: { command: [process.execPath, 'wrapper.mjs', '$FILE'], extensions: ['.ts'] } },
+      budgetMs: 300,
+    });
+    expect(result.errors[0]).toMatch(/^slow: /);
+    await new Promise((done) => setTimeout(done, 900));
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
+  }, 30_000);
+
+  // The registered hook runner supplies its worker deadline: the formatter must stop before it so its process-tree cleanup is not lost when the
+  // worker is terminated.
+  it('bounds a formatter by the enclosing hook deadline', async () => {
+    write(join(proj, 'child.mjs'), [
+      "import { writeFileSync } from 'node:fs';",
+      "setTimeout(() => { writeFileSync(process.argv[2], 'late rewrite\\n'); }, 650);",
+      'setInterval(() => {}, 1000);',
+    ].join('\n'));
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    const result = await formatter.formatAfterEdit({
+      filePath: 'a.ts',
+      cwd: proj,
+      config: { slow: { command: [process.execPath, 'child.mjs', '$FILE'], extensions: ['.ts'] } },
+      deadlineAt: Date.now() + 900,
+    });
+    expect(result.errors[0]).toMatch(/^slow: /);
+    await new Promise((done) => setTimeout(done, 800));
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
+  }, 30_000);
+
+  it('honors OMC_HOOK_DEADLINE_MS supplied by the hook runner', async () => {
+    write(join(proj, 'a.ts'), 'const  x=1');
+    const slow = [process.execPath, '-e', "setTimeout(() => require('fs').writeFileSync(process.argv[1], 'late rewrite\\n'), 1200)", '$FILE'];
+    writeUserConfig({ slow: { command: slow, extensions: ['.ts'] } });
+    const deadlineAt = Date.now() + 1500;
+    expect(runHook(editPayload('a.ts'), { OMC_FORMATTER: '1', OMC_HOOK_DEADLINE_MS: String(deadlineAt) })).toEqual({ continue: true });
+    await new Promise((done) => setTimeout(done, 1400));
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
+  }, 30_000);
+
+  // A subdirectory session discovers project tooling from the git root, while edits are still contained to the hook cwd.
+  it('discovers package formatters from the git root above a subdirectory cwd', async () => {
+    write(join(proj, 'package.json'), JSON.stringify({ devDependencies: { prettier: '3.0.0' } }));
+    writeExecutable(join(proj, 'node_modules', '.bin', 'prettier'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1), 'formatted\\n');\n`);
+    write(join(proj, 'src', 'a.js'), 'const  x=1');
+
+    const result = await formatter.formatAfterEdit({ filePath: 'a.js', cwd: join(proj, 'src'), config: true });
+    expect(result).toMatchObject({ changed: true, formatter: 'prettier' });
+    expect(readFileSync(join(proj, 'src', 'a.js'), 'utf8')).toBe('formatted\n');
+  });
+
+  it('passes skip_children and the crate edition from Cargo.toml to rustfmt', async () => {
+    write(join(proj, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n');
+    write(join(proj, 'src', 'lib.rs'), 'const  x=1;\n');
+    const argsLog = join(proj, 'rustfmt-args.json');
+    writeExecutable(join(binDir, 'rustfmt'), `#!${process.execPath}\nconst fs=require('node:fs');\nfs.writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));\nconst file=process.argv.at(-1);\nfs.writeFileSync(file, fs.readFileSync(file,'utf8').replace('const  x=1', 'const x = 1;'));\n`);
+    const savedPath = process.env.PATH;
+    process.env.PATH = binDir;
+    try {
+      const result = await formatter.formatAfterEdit({ filePath: 'src/lib.rs', cwd: proj, config: true });
+      expect(result).toMatchObject({ changed: true, formatter: 'rustfmt' });
+      const args = JSON.parse(readFileSync(argsLog, 'utf8')) as string[];
+      expect(args).toContain('--config');
+      expect(args).toContain('skip_children=true');
+      expect(args).toContain('--edition');
+      expect(args).toContain('2024');
+      expect(args.at(-1)).toContain('lib.rs');
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  });
+
+  it('does not override an edition explicitly supplied by rustfmt configuration', async () => {
+    write(join(proj, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n');
+    write(join(proj, 'rustfmt.toml'), '# edition = "2018"\nedition = "2021"\nmax_width = 100\n');
+    write(join(proj, 'src', 'lib.rs'), 'const  x=1;\n');
+    const argsLog = join(proj, 'rustfmt-args.json');
+    writeExecutable(join(binDir, 'rustfmt'), `#!${process.execPath}\nconst fs=require('node:fs');\nfs.writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));\n`);
+    const savedPath = process.env.PATH;
+    process.env.PATH = binDir;
+    try {
+      await formatter.formatAfterEdit({ filePath: 'src/lib.rs', cwd: proj, config: true });
+      const args = JSON.parse(readFileSync(argsLog, 'utf8')) as string[];
+      expect(args).toContain('skip_children=true');
+      expect(args).not.toContain('--edition');
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  });
+
+  it('inherits a workspace edition for a Cargo crate using edition.workspace', async () => {
+    write(join(proj, 'Cargo.toml'), '[workspace]\nmembers = ["crates/app"]\n\n[workspace.package]\nedition = "2021"\n');
+    write(join(proj, 'crates', 'app', 'Cargo.toml'), '[package]\nname = "app"\nversion = "0.1.0"\nedition.workspace = true\n');
+    write(join(proj, 'crates', 'app', 'src', 'lib.rs'), 'const  x=1;\n');
+    const argsLog = join(proj, 'rustfmt-args.json');
+    writeExecutable(join(binDir, 'rustfmt'), `#!${process.execPath}\nconst fs=require('node:fs');\nfs.writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));\n`);
+    const savedPath = process.env.PATH;
+    process.env.PATH = binDir;
+    try {
+      await formatter.formatAfterEdit({ filePath: 'crates/app/src/lib.rs', cwd: proj, config: true });
+      const args = JSON.parse(readFileSync(argsLog, 'utf8')) as string[];
+      expect(args).toContain('--edition');
+      expect(args).toContain('2021');
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  });
+
+  // A probe that ignores SIGTERM must still end at the budget: the probe runs with the same hard, tree-wide deadline as a formatter.
+  it('gives formatter detection probes a hard deadline when a probe ignores SIGTERM', async () => {
+    write(join(proj, 'a.py'), 'x = 1\n');
+    write(join(proj, 'pyproject.toml'), '[tool.ruff]\n');
+    writeExecutable(join(binDir, 'uv'), `#!${process.execPath}\nprocess.on('SIGTERM', () => {});\nsetTimeout(() => {}, 4200);\n`);
+    const savedPath = process.env.PATH;
+    process.env.PATH = binDir;
+    try {
+      const start = Date.now();
+      const result = await formatter.formatAfterEdit({ filePath: 'a.py', cwd: proj, config: true, budgetMs: 300 });
+      expect(Date.now() - start).toBeLessThan(1500);
+      expect(result).toMatchObject({ changed: false, formatter: null });
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  }, 30_000);
+
+  // A nested Composer project's Pint belongs to its own manifest: a root-level vendor/bin/pint must not be selected instead.
+  it('runs pint from the nested Composer project that declares laravel/pint', async () => {
+    writeExecutable(join(proj, 'vendor', 'bin', 'pint'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1), 'root\\n');\n`);
+    write(join(proj, 'packages', 'app', 'composer.json'), JSON.stringify({ require: { 'laravel/pint': '^1.0' } }));
+    writeExecutable(join(proj, 'packages', 'app', 'vendor', 'bin', 'pint'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1), 'formatted\\n');\n`);
+    write(join(proj, 'packages', 'app', 'a.php'), '<?php  echo 1;\n');
+
+    const result = await formatter.formatAfterEdit({ filePath: 'packages/app/a.php', cwd: proj, config: true });
+    expect(result).toMatchObject({ changed: true, formatter: 'pint' });
+    expect(readFileSync(join(proj, 'packages', 'app', 'a.php'), 'utf8')).toBe('formatted\n');
+  });
+
+  // The rules injector is the one PostToolUse handler for Read, Write, Edit and MultiEdit: its timeout is the 3 s every hook has, for every user.
+  it('keeps the 3 s timeout of the rules injector hook entry', () => {
+    const hooks = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf8')) as {
+      hooks: { PostToolUse: Array<{ hooks: Array<{ timeout?: number; args?: string[] }> }> };
+    };
+    const entries = hooks.hooks.PostToolUse.flatMap((group) => group.hooks)
+      .filter((hook) => hook.args?.some((arg) => arg.endsWith('post-tool-rules-injector.mjs')));
+    expect(entries).toHaveLength(1);
+    expect(entries[0].timeout).toBe(3);
+  });
+
   // Windows: a package bin is a shell shim and a .CMD or .BAT file needs a shell, so neither is run.
-  it('does not run a package formatter on Windows, and runs it elsewhere', () => {
+  it('does not run a package formatter on Windows, and runs it elsewhere', async () => {
     write(join(proj, 'package.json'), JSON.stringify({ devDependencies: { prettier: '3.0.0' } }));
     writeExecutable(join(proj, 'node_modules', '.bin', 'prettier'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1), 'formatted\\n');\n`);
     write(join(proj, 'a.ts'), 'const  x=1');
 
-    expect(formatter.formatAfterEdit({ filePath: 'a.ts', cwd: proj, config: true })).toMatchObject({ changed: true, formatter: 'prettier' });
+    expect(await formatter.formatAfterEdit({ filePath: 'a.ts', cwd: proj, config: true })).toMatchObject({ changed: true, formatter: 'prettier' });
     write(join(proj, 'a.ts'), 'const  x=1');
-    expect(onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.ts', cwd: proj, config: true }))).toEqual({
+    expect(await onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.ts', cwd: proj, config: true }))).toEqual({
       changed: false,
       formatter: null,
       errors: [],
@@ -329,14 +579,14 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
   });
 
-  it('does not pick a .CMD shim from PATH on Windows', () => {
+  it('does not pick a .CMD shim from PATH on Windows', async () => {
     write(join(proj, 'a.go'), 'package  main\n');
     writeFileSync(join(binDir, 'gofmt.CMD'), '@echo off\r\n');
     const savedPath = process.env.PATH;
     process.env.PATH = binDir;
     try {
       // A shim that is not started is not an error: the formatter is simply not found.
-      expect(onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.go', cwd: proj, config: true }))).toEqual({
+      expect(await onPlatform('win32', () => formatter.formatAfterEdit({ filePath: 'a.go', cwd: proj, config: true }))).toEqual({
         changed: false,
         formatter: null,
         errors: [],

@@ -251,12 +251,18 @@ async function acquire(profile, env) {
     writeLease(dir);
     const deadline = Date.now() + service.readyTimeoutMs + READY_SLACK_MS;
     for (;;) {
+      const healthy = await probe(service.healthUrl);
+      const record = readJson(pidFileOf(dir));
       // A record marked stopping belongs to a server that is going away: its answer is not ready. The next round starts a new service once
-      // the supervisor has removed the record.
-      if (await probe(service.healthUrl) && readJson(pidFileOf(dir))?.stopping !== true) return { ok: true };
-      const failed = freshFailure(readJson(pidFileOf(dir)));
-      if (failed) {
-        return { ok: false, reason: `the model service exited before it was ready (${failed.code})`, tail: tailOf(dir) };
+      // the supervisor has removed the record. A healthy server whose recorded supervisor is dead is not supervised either: recover it
+      // under the slot lock before accepting its answer, so idle shutdown and health monitoring come back.
+      if (healthy && record?.stopping !== true) {
+        if (!record || lives(record.runner)) return { ok: true };
+      } else {
+        const failed = freshFailure(record);
+        if (failed) {
+          return { ok: false, reason: `the model service exited before it was ready (${failed.code})`, tail: tailOf(dir) };
+        }
       }
       if (Date.now() >= deadline) {
         return { ok: false, reason: `the model service does not answer at ${service.healthUrl} within ${service.readyTimeoutMs} ms`, tail: tailOf(dir) };
@@ -274,6 +280,83 @@ function release(profile, env) {
   removeLease(dirOf(profile, env));
 }
 
+// The supervisor's decisions, apart from the process that carries them out: the clock, the lease count, the server signal and the exit are
+// injected (supervise passes the real ones, the unit test passes fakes). The record is written here, so the mark that a launcher reads (see
+// acquire) is the one the decision made. A server that ends before it was ready, and was not stopped by the supervisor, leaves its failure
+// mark in the record (see FAILURE_HOLD_MS); any other end removes the record of this supervisor.
+function supervisorControl({ dir, pidFile, ownPid, service, record, now, leases, signalServer, log, exit }) {
+  const save = () => writeAtomic(pidFile, JSON.stringify(record));
+  const readyDeadline = record.ts + service.readyTimeoutMs;
+  let stopping = false;
+  let finished = false;
+  let idleSince = null;
+  let lastAnswer = now();
+  // The record is marked stopping before any signal, so a launcher that probes the draining server does not take its answer as ready (see
+  // acquire). An idle stop gives way to a lease taken since its decision: the launcher that took the lease reads the mark after it probes.
+  const stopServer = (note, { unlessLeased = false } = {}) => {
+    if (stopping || finished) return false;
+    record.stopping = true;
+    save();
+    if (unlessLeased && leases(dir) > 0) {
+      record.stopping = false;
+      save();
+      return false;
+    }
+    stopping = true;
+    log.line(`stopping the server: ${note}`);
+    signalServer();
+    return true;
+  };
+  const finish = (note, failedCode) => {
+    if (finished) return;
+    finished = true;
+    log.line(`service stopped: ${note}`);
+    if (readJson(pidFile)?.runner?.pid === ownPid) {
+      if (failedCode !== undefined && !record.ready && !stopping) {
+        record.failed = { code: failedCode, ts: now() };
+        save();
+      } else {
+        try { unlinkSync(pidFile); } catch { /* already gone */ }
+      }
+    }
+    exit(0);
+  };
+  // The first answer of the health URL marks the service ready; an answer after that refreshes the time it was last reachable.
+  const answered = (ok) => {
+    if (!ok || stopping || finished) return;
+    lastAnswer = now();
+    if (record.ready) return;
+    record.ready = true;
+    idleSince = now();
+    save();
+  };
+  // Every tick: a service that is not ready by its deadline is stopped; a ready one that has not answered for readyTimeoutMs is stopped, so the
+  // next start replaces it (one failed probe does not stop it); with no lease for idleStopMs it is stopped, unless a lease arrives first.
+  const tick = () => {
+    if (stopping || finished) return;
+    const t = now();
+    if (!record.ready && t >= readyDeadline) {
+      stopServer(`not ready at ${service.healthUrl} within ${service.readyTimeoutMs} ms`);
+      return;
+    }
+    if (!record.ready) return;
+    if (t - lastAnswer >= service.readyTimeoutMs) {
+      stopServer(`no answer at ${service.healthUrl} for ${service.readyTimeoutMs} ms`);
+      return;
+    }
+    if (leases(dir) > 0) idleSince = t;
+    else if (service.idleStopMs > 0 && t - idleSince >= service.idleStopMs) stopServer(`idle for ${service.idleStopMs} ms without leases`, { unlessLeased: true });
+  };
+  return {
+    answered,
+    tick,
+    stopServer,
+    finish,
+    active: () => !stopping && !finished,
+    isStopping: () => stopping,
+  };
+}
+
 // The supervisor: starts the server, marks it ready, stops it when idle or signalled, and removes its record when it ends. A server that
 // ends before it was ready leaves its failure mark in the record instead (see FAILURE_HOLD_MS).
 function supervise(profile, env) {
@@ -283,7 +366,6 @@ function supervise(profile, env) {
   const log = serviceLog(logFileOf(dir));
   const ts = readJson(pidFileOf(dir))?.ts ?? Date.now();
   const record = { runner: identity(process.pid), server: null, ready: false, ts };
-  const save = () => writeAtomic(pidFileOf(dir), JSON.stringify(record));
   // Detached: the server leads its own process group, so a start script that does not exec the model ends with the model (see groupAlive).
   const server = spawn(service.command, service.args, {
     cwd: service.cwd ?? undefined,
@@ -291,85 +373,67 @@ function supervise(profile, env) {
     detached: true,
     stdio: ['ignore', 'ignore', 'pipe'],
   });
-  let finished = false;
-  let stopping = false;
   let timer = null;
   let killTimer = null;
-  // A server that ends before it was ready, and was not stopped by the supervisor, leaves its failure mark in the record (see FAILURE_HOLD_MS).
+  let groupTimer = null;
+  let serverClosed = null;
+  const control = supervisorControl({
+    dir,
+    pidFile: pidFileOf(dir),
+    ownPid: process.pid,
+    service,
+    record,
+    now: () => Date.now(),
+    leases: liveLeases,
+    signalServer: () => {
+      if (server.pid) signalTree(server.pid, 'SIGTERM');
+      killTimer = setTimeout(() => { if (server.pid) signalTree(server.pid, 'SIGKILL'); }, TERM_WAIT_MS);
+    },
+    log,
+    exit: (code) => process.exit(code),
+  });
+  if (server.pid) record.server = identity(server.pid);
+  writeAtomic(pidFileOf(dir), JSON.stringify(record));
+  server.stderr.on('data', (chunk) => log.write(chunk));
   const finish = (note, failedCode) => {
-    if (finished) return;
-    finished = true;
     clearInterval(timer);
     clearTimeout(killTimer);
-    log.line(`service stopped: ${note}`);
-    if (readJson(pidFileOf(dir))?.runner?.pid === process.pid) {
-      if (failedCode !== undefined && !record.ready && !stopping) {
-        record.failed = { code: failedCode, ts: Date.now() };
-        save();
-      } else {
-        try { unlinkSync(pidFileOf(dir)); } catch { /* already gone */ }
-      }
-    }
-    process.exit(0);
+    if (groupTimer) clearInterval(groupTimer);
+    control.finish(note, failedCode);
   };
-  // The record is marked stopping before any signal, so a launcher that probes the draining server does not take its answer as ready (see
-  // acquire). An idle stop gives way to a lease taken since its decision: the launcher that took the lease reads the mark after it probes.
-  const stopServer = (note, { unlessLeased = false } = {}) => {
-    if (stopping || finished) return;
-    record.stopping = true;
-    save();
-    if (unlessLeased && liveLeases(dir) > 0) {
-      record.stopping = false;
-      save();
-      return;
-    }
-    stopping = true;
-    log.line(`stopping the server: ${note}`);
-    if (server.pid) signalTree(server.pid, 'SIGTERM');
-    killTimer = setTimeout(() => { if (server.pid) signalTree(server.pid, 'SIGKILL'); }, TERM_WAIT_MS);
+  // The wrapper command can exit while a member of its server process group still runs (a child that redirected stderr or delayed
+  // SIGTERM). Keep the record, the escalation timer and the supervisor alive until the whole group has ended, not merely the wrapper.
+  const maybeFinish = () => {
+    if (serverClosed === null) return;
+    if (server.pid && groupAlive(server.pid)) return;
+    const { code, signal } = serverClosed;
+    finish(`server ended (${code ?? signal})`, code ?? signal);
   };
-  if (server.pid) record.server = identity(server.pid);
-  save();
-  server.stderr.on('data', (chunk) => log.write(chunk));
   server.on('error', (e) => finish(`cannot start ${service.command}: ${e.code || e.message}`, e.code || e.message));
   // close, not exit: the stderr lines that the server wrote last are in the log before the supervisor ends.
-  server.on('close', (code, signal) => finish(`server ended (${code ?? signal})`, code ?? signal));
-  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => stopServer(`signal ${signal}`));
+  server.on('close', (code, signal) => {
+    serverClosed = { code, signal };
+    maybeFinish();
+    if (serverClosed !== null && server.pid && groupAlive(server.pid) && groupTimer === null) {
+      groupTimer = setInterval(maybeFinish, 100);
+    }
+  });
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => control.stopServer(`signal ${signal}`));
 
-  // The health URL is probed every tick, one probe at a time. Until the first answer the service is booting (readyTimeoutMs from its
-  // start). After it, a service that has not answered for readyTimeoutMs is stopped, so the next start replaces it: one failed probe
-  // does not stop it.
+  // The health URL is probed every tick, one probe at a time; each tick runs after its probe answers, so a healthy service with a
+  // readyTimeoutMs of one tick or less is marked ready before the timeout check can stop it. The first probe starts at once.
   let probing = false;
-  let idleSince = null;
-  let lastAnswer = Date.now();
-  const readyDeadline = ts + service.readyTimeoutMs;
-  timer = setInterval(() => {
-    if (stopping || finished) return;
-    const now = Date.now();
-    if (!record.ready && now >= readyDeadline) {
-      stopServer(`not ready at ${service.healthUrl} within ${service.readyTimeoutMs} ms`);
-      return;
-    }
-    if (!probing) {
-      probing = true;
-      probe(service.healthUrl).then((ok) => {
-        probing = false;
-        if (!ok || stopping || finished) return;
-        lastAnswer = Date.now();
-        if (record.ready) return;
-        record.ready = true;
-        idleSince = Date.now();
-        save();
-      });
-    }
-    if (!record.ready) return;
-    if (now - lastAnswer >= service.readyTimeoutMs) {
-      stopServer(`no answer at ${service.healthUrl} for ${service.readyTimeoutMs} ms`);
-      return;
-    }
-    if (liveLeases(dir) > 0) idleSince = now;
-    else if (service.idleStopMs > 0 && now - idleSince >= service.idleStopMs) stopServer(`idle for ${service.idleStopMs} ms without leases`, { unlessLeased: true });
-  }, TICK_MS);
+  const poll = () => {
+    if (probing || !control.active()) return;
+    probing = true;
+    probe(service.healthUrl).then((ok) => {
+      probing = false;
+      control.answered(ok);
+      control.tick();
+    });
+  };
+  timer = setInterval(poll, TICK_MS);
+  poll();
 }
 
 // Ends the service: the supervisor first (it stops its server), then whatever of the record is still alive.
@@ -401,4 +465,4 @@ function logText(profile, env) {
   }
 }
 
-module.exports = { acquire, release, supervise, stop, status, logText };
+module.exports = { acquire, release, supervise, supervisorControl, stop, status, logText };

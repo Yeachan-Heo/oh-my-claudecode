@@ -132,6 +132,8 @@ export interface TeamTask {
   base_task_id?: string;
   version?: number;
   claim?: TeamTaskClaim;
+  /** Launch attempt of the claim that reached a terminal status; `claim` is cleared on that transition. */
+  last_claim_launch_attempt_id?: string;
   created_at: string;
   completed_at?: string;
   delegation?: TeamTaskDelegationPlan;

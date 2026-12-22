@@ -21,7 +21,7 @@ class ProfileError extends Error {
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WORKER_TOOLS = Object.freeze(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
-const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'provider-local-service', 'provider-accounts-launch']);
+const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'provider-accounts-launch', 'provider-local-service']);
 
 // Neutral defaults (see docs/PROVIDER-WORKERS.md, "Profile schema"). Values that belong to one
 // installation come from the user's profile, never from these defaults.
@@ -111,6 +111,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     sharedDir: null,
     fallbackProfile: null,
   }),
+  batch: Object.freeze({ baseUrl: null, wireApi: null, apiKeyEnv: null }),
   moa: Object.freeze({ presets: Object.freeze({}) }),
 });
 
@@ -379,6 +380,12 @@ const SCHEMA = {
     journalMaxBytes: rule.int(1, 2 ** 40),
     sharedDir: rule.nullableStr,
     fallbackProfile: rule.nullableStr,
+  },
+  // Batch engine (provider-batch): the endpoint, the wire name (absent: the default wire) and the name of the environment variable that holds its key.
+  batch: {
+    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
+    wireApi: rule.nullableStr,
+    apiKeyEnv: rule.nullableStr,
   },
   moa: (v, p) => normalizeMoa(v, p, fail),
 };

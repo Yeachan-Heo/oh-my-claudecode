@@ -34,12 +34,29 @@ function clipBytes(text, limit) {
   return out;
 }
 
+// The shortest form of the note keeps the advice whole: the path is shortened from its front (a leading ellipsis), and the formatter name
+// is cut at 40 bytes. The advice is the reason for the note, so it is never cut.
+const ADVICE = ' was formatted by ';
+const TAIL = '. Read it before an edit that depends on its contents.';
+const NAME_LIMIT_BYTES = 40;
+
+// The last characters of a text that fit in limit bytes, with a leading ellipsis when the text is cut.
+function tailBytes(text, limit) {
+  if (Buffer.byteLength(text, 'utf8') <= limit) return text;
+  const chars = Array.from(text);
+  let out = '';
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    if (Buffer.byteLength(`\u2026${chars[i]}${out}`, 'utf8') > limit) break;
+    out = chars[i] + out;
+  }
+  return `\u2026${out}`;
+}
+
 function contextFor(cwd, filePath, formatter) {
   const shown = oneLine(relative(cwd, resolve(cwd, filePath)) || filePath);
-  return clipBytes(
-    `File ${shown} was formatted by ${oneLine(formatter)}. Read it before an edit that depends on its contents.`,
-    CONTEXT_LIMIT_BYTES,
-  );
+  const name = clipBytes(oneLine(formatter), NAME_LIMIT_BYTES);
+  const room = CONTEXT_LIMIT_BYTES - Buffer.byteLength(`File ${ADVICE}${name}${TAIL}`, 'utf8');
+  return `File ${tailBytes(shown, Math.max(room, 0))}${ADVICE}${name}${TAIL}`;
 }
 
 async function logErrors(cwd, filePath, errors) {
@@ -66,7 +83,7 @@ export async function formatterContextFor({ toolName, filePath, cwd }) {
   const config = await loadFormatterSetting(cwd);
   if (config === false) return null;
 
-  const result = formatAfterEdit({ filePath, cwd, config });
+  const result = await formatAfterEdit({ filePath, cwd, config });
   if (result.errors.length > 0) await logErrors(cwd, filePath, result.errors);
   if (!result.changed) return null;
   return contextFor(cwd, filePath, result.formatter);

@@ -816,6 +816,47 @@ describe('scaleUp launch config', () => {
     expect(overlay!.includes('gh pr create --fill --base main')).toBe(baseBranch !== undefined);
   });
 
+  // A reviewer judges and does not publish, also when it is added by scale-up: the stored base branch does not give it the publication step.
+  it('a scale-up reviewer worker gets no publication step in its overlay under the stored PR flow', async () => {
+    const { getWorkerEnv } = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    modelContractMocks.getWorkerEnv.mockImplementation(getWorkerEnv);
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/codex']);
+    config = makeConfig({
+      agent_type: 'codex',
+      worktree_mode: 'named',
+      pr_flow_base_branch: 'main',
+    });
+    gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({
+      path: join(resolve(cwd), '.omc', 'team', 'demo-team', 'worktrees', 'worker-1'),
+      branch: 'omc-team/demo-team/worker-1',
+      workerName: 'worker-1',
+      teamName: 'demo-team',
+      createdAt: new Date().toISOString(),
+      repoRoot: resolve(cwd),
+      mode: 'named',
+      detached: false,
+      created: true,
+      reused: false,
+    });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'codex',
+      // The owner and the role are set: the worker's role is read from its owned task (see scaleUpOwned), not from the subject text.
+      [{ subject: 'review', description: 'read the change and judge it', owner: 'worker-1', role: 'critic' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 1 });
+    const overlay = gitWorktreeMocks.installWorktreeRootAgents.mock.calls[0]?.[4] as string | undefined;
+    expect(overlay).toBeDefined();
+    expect(overlay).not.toContain('**Publish**');
+    expect(overlay).not.toContain('gh pr create');
+    expect(overlay).not.toContain('PR: <url>');
+  });
+
   it('restores managed overlays for reused worktrees during scale-down without deleting them', async () => {
     const config = {
       name: 'demo-team',

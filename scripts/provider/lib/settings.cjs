@@ -11,7 +11,7 @@ const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdi
 const { homedir } = require('node:os');
 const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, accountsOf, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
-const { providerEnv } = require('./env.cjs');
+const { executorEnv, providerEnv } = require('./env.cjs');
 const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require('./pathform.cjs');
 
 const DEFAULT_HELPER = join(__dirname, '..', 'provider-key-helper.cjs');
@@ -145,8 +145,14 @@ function addProvider(settings, opts) {
   } = opts;
   const shims = installShims(profile, env, { target, extra: extraShims });
   const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  const existingEnv = next.env && typeof next.env === 'object' && !Array.isArray(next.env) ? next.env : {};
+  const childEnv = executorEnv(env, { profile, session: !executor }); // the child gets the filtered env, then the settings env block
+  const effectiveEnv = { ...childEnv, ...existingEnv };
+  const taskRoot = [effectiveEnv.OMC_PROVIDER_FILE_ROOT, effectiveEnv.OMC_TEAM_WORKTREE_PATH].find((p) => typeof p === 'string' && p);
+  let pinnedTaskRoot = null;
+  if (taskRoot) { try { pinnedTaskRoot = realpathSync(taskRoot); } catch { /* not resolvable: the guard keeps the configured root as written */ } }
   next.env = {
-    ...(next.env && typeof next.env === 'object' && !Array.isArray(next.env) ? next.env : {}),
+    ...existingEnv,
     ...providerEnv(profile, baseUrl),
     OMC_PROVIDER: profile.name,
     OMC_PROVIDER_SETTINGS_FILE: file,
@@ -157,6 +163,8 @@ function addProvider(settings, opts) {
     ...(profile.modelIdPrefixes.length ? { OMC_PROVIDER_MODEL_PREFIXES: profile.modelIdPrefixes.join(',') } : {}),
     ...(proxyPort ? { OMC_ALLOW_LOOPBACK_PROXY_PORT: String(proxyPort) } : {}),
   };
+  if (pinnedTaskRoot) next.env.OMC_PROVIDER_FILE_ROOT_REAL = pinnedTaskRoot;
+  else delete next.env.OMC_PROVIDER_FILE_ROOT_REAL;
   // A token in the env (file or process) makes apiKeyHelper redundant; Claude Code warns when both are set.
   if (key || keyInProcessEnv) delete next.apiKeyHelper;
   else next.apiKeyHelper = keyHelperCommand(profile, env, helperPath);
@@ -647,10 +655,11 @@ function unignoredInWorkTree(files, cwd, { platform = process.platform, runGit }
 
 // Turns the compaction point of the OMC_JEV judgment points off for print-mode sessions, where
 // compaction cannot run: every compaction entry becomes compaction:off, and one is appended when
-// missing. Empty and "off" values are returned unchanged.
-function jevWithoutCompaction(value) {
+// missing. Empty and "off" values are returned unchanged. With OMC_JEV_SESSION_STRICT=1 (strict) "OFF" in any case is the master switch and is returned unchanged too.
+function jevWithoutCompaction(value, strict = false) {
   const text = String(value ?? '');
-  if (!text.trim() || text.trim() === 'off') return text;
+  const master = strict ? text.trim().toLowerCase() : text.trim();
+  if (!text.trim() || master === 'off') return text;
   const points = text.split(',').map((p) => p.trim()).filter(Boolean);
   if (points.some((p) => p.split(':')[0] === 'compaction')) {
     return points.map((p) => (p.split(':')[0] === 'compaction' ? 'compaction:off' : p)).join(',');

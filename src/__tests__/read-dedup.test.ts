@@ -1,7 +1,7 @@
-import { execFileSync, spawnSync } from 'child_process';
+import { execFileSync, spawn, spawnSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { pathToFileURL } from 'url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -17,6 +17,22 @@ const PRE_TOOL = join(REPO_ROOT, 'scripts', 'pre-tool-enforcer.mjs');
 const POST_TOOL = join(REPO_ROOT, 'scripts', 'post-tool-rules-injector.mjs');
 const SESSION_START = join(REPO_ROOT, 'scripts', 'session-start.mjs');
 const READ_DEDUP_MODULE = join(REPO_ROOT, 'scripts', 'lib', 'read-dedup.mjs');
+const STATE_ROOT_HOOK = join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs');
+
+// The canonical session state file of one read-dedup agent, resolved through the same hook adapter the module uses.
+async function dedupPath(directory: string, sessionId: string, agent = 'main'): Promise<string> {
+  const { resolveSessionStatePathsForHook } = (await import(pathToFileURL(STATE_ROOT_HOOK).href)) as {
+    resolveSessionStatePathsForHook: (
+      dir: string,
+      stateName: string,
+      sid: string,
+      options?: { fileName?: string },
+    ) => Promise<{ writePath: string }>;
+  };
+  return (await resolveSessionStatePathsForHook(directory, 'read-dedup', sessionId, {
+    fileName: `read-dedup-${agent}.json`,
+  })).writePath;
+}
 
 const SESSION = 'read-dedup-session';
 const REASON = 'unchanged since your last Read';
@@ -33,6 +49,8 @@ interface Call {
   env?: Record<string, string>;
   session?: string;
   dir?: string;
+  // The transcript of the call: its last assistant message id names the model response, which the denial counter counts once.
+  transcript?: string;
 }
 
 let base: string;
@@ -102,19 +120,20 @@ function readPre(file: string, call: Call = {}): HookOutput {
     tool_use_id: 'toolu_read',
     session_id: call.session ?? SESSION,
     ...(call.agent ? { agent_id: call.agent } : {}),
+    ...(call.transcript ? { transcript_path: call.transcript } : {}),
   }, call.env ?? ON, call.dir ?? proj);
   return parse(stdout);
 }
 
 const denied = (out: HookOutput): boolean => out.hookSpecificOutput?.permissionDecision === 'deny';
 
-// Every file the switch could have written under the sandbox.
+// Every read-dedup state file the switch could have written under the sandbox.
 function dedupFiles(dir: string = base): string[] {
   if (!existsSync(dir)) return [];
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
-    if (!entry.isDirectory()) return [];
-    return entry.name === 'read-dedup' ? readdirSync(path).map((name) => join(path, name)) : dedupFiles(path);
+    if (entry.isDirectory()) return dedupFiles(path);
+    return /^read-dedup-.*\.json$/.test(entry.name) ? [path] : [];
   });
 }
 
@@ -215,7 +234,29 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     readPost('a.txt', { env });
     const reason = readPre('a.txt', { env }).hookSpecificOutput?.permissionDecisionReason ?? '';
     expect(reason).toContain(REASON);
+    // The counter ran: its own sentence is in the reason, so the check above is not a pass on a missing counter.
+    expect(reason).toContain('Action NOT performed');
     expect(reason).not.toContain('Do not repeat the same call');
+  });
+
+  // The counter escalates a repeated refusal of this guard. Its reminder and block texts must not tell the model to stop repeating the call,
+  // since the identical repeat is the way out of this refusal.
+  it('keeps the counter escalation of a read-dedup refusal from saying to stop repeating the call', () => {
+    const env = { ...ON, OMC_JEV_DENIAL_COUNTER: '1', OMC_JEV_DENIAL_K: '1' };
+    const reasons: string[] = [];
+    // Each refusal is a separate model response (its own transcript message id): repeats within one response do not move the counter.
+    for (let i = 0; i < 3; i += 1) {
+      const transcript = join(base, `transcript-${i}.jsonl`);
+      writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { id: `msg_${i}` } })}\n`);
+      readPost('a.txt', { env, transcript });
+      reasons.push(readPre('a.txt', { env, transcript }).hookSpecificOutput?.permissionDecisionReason ?? '');
+    }
+    expect(reasons[0]).toContain('[DENIAL COUNTER] ');
+    expect(reasons[2]).toContain('[DENIAL COUNTER: BLOCK]');
+    for (const reason of reasons) {
+      expect(reason).not.toContain('Do not repeat the same call');
+      expect(reason).not.toContain('further repeats of the same call change nothing');
+    }
   });
 
   it('keeps the records of each agent apart', () => {
@@ -224,12 +265,14 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     expect(denied(readPre('a.txt', { agent: 'sub-1' }))).toBe(true);
   });
 
-  it('keeps a full read of a file over the budget only when allow_large is set', () => {
+  // The Read tool has no allow_large parameter: a call that sets one is read like any other, so a file over the budget is not held after it.
+  // The read-budget preflight may still refuse this file (it warns, then denies, a full read of an oversized file): the check is that dedup does not hold it.
+  it('does not hold a full read of a file over the budget, whatever the call says about allow_large', () => {
     readPost('big.txt');
-    expect(denied(readPre('big.txt'))).toBe(false);
+    expect(readPre('big.txt').hookSpecificOutput?.permissionDecisionReason ?? '').not.toContain(REASON);
 
     readPost('big.txt', { input: { allow_large: true } });
-    expect(readPre('big.txt').hookSpecificOutput?.permissionDecisionReason).toContain(REASON);
+    expect(readPre('big.txt').hookSpecificOutput?.permissionDecisionReason ?? '').not.toContain(REASON);
   });
 
   it('never refuses an empty file, an image, or a path in context.readDedup.allowPaths', () => {
@@ -283,45 +326,78 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
 
   // A state file that no session has touched for a month is removed when a new session creates its file; a recent file is kept. The stale
   // file is older than the window by a day, so the test does not sit on the cutoff. The file keeps at most 500 records.
+  it('resolves read-dedup state through the canonical session path helper and rejects an invalid session id', async () => {
+    const { recordReadDedup } = (await import(pathToFileURL(READ_DEDUP_MODULE).href)) as {
+      recordReadDedup: (args: Record<string, unknown>) => Promise<void>;
+    };
+    await recordReadDedup({ directory: proj, sessionId: 'canon-session', toolName: 'Read', toolInput: {}, filePath: join(proj, 'a.txt'), env: ON });
+    const path = await dedupPath(proj, 'canon-session');
+    expect(path).toContain(join('state', 'sessions', 'canon-session', 'read-dedup-main.json'));
+    expect(existsSync(path)).toBe(true);
+
+    await recordReadDedup({ directory: proj, sessionId: '../escape', toolName: 'Read', toolInput: {}, filePath: join(proj, 'a.txt'), env: ON });
+    expect(dedupFiles(proj)).toHaveLength(1);
+  });
+
   it('removes the state files of long-gone sessions when a new session records a read', async () => {
     const { recordReadDedup } = (await import(pathToFileURL(READ_DEDUP_MODULE).href)) as {
-      recordReadDedup: (args: Record<string, unknown>) => void;
+      recordReadDedup: (args: Record<string, unknown>) => Promise<void>;
     };
-    const stateDir = join(base, 'prune-state');
-    const dir = join(stateDir, 'read-dedup');
-    mkdirSync(dir, { recursive: true });
-    const stale = join(dir, 'old-session--main.json');
+    const stale = await dedupPath(proj, 'old-session');
+    mkdirSync(dirname(stale), { recursive: true });
     writeFileSync(stale, '{}');
     const monthAgo = new Date(Date.now() - 31 * 24 * 3600 * 1000);
     utimesSync(stale, monthAgo, monthAgo);
-    const recent = join(dir, 'recent-session--main.json');
+    const recent = await dedupPath(proj, 'recent-session');
+    mkdirSync(dirname(recent), { recursive: true });
     writeFileSync(recent, '{}');
 
-    recordReadDedup({ stateDir, sessionId: 'new-session', toolName: 'Read', toolInput: {}, filePath: join(proj, 'a.txt'), env: ON });
+    await recordReadDedup({ directory: proj, sessionId: 'new-session', toolName: 'Read', toolInput: {}, filePath: join(proj, 'a.txt'), env: ON });
     expect(existsSync(stale)).toBe(false);
     expect(existsSync(recent)).toBe(true);
-    expect(existsSync(join(dir, 'new-session--main.json'))).toBe(true);
+    expect(existsSync(await dedupPath(proj, 'new-session'))).toBe(true);
   });
 
   it('keeps at most 500 records in one state file, dropping the oldest', async () => {
     const { recordReadDedup } = (await import(pathToFileURL(READ_DEDUP_MODULE).href)) as {
-      recordReadDedup: (args: Record<string, unknown>) => void;
+      recordReadDedup: (args: Record<string, unknown>) => Promise<void>;
     };
-    const stateDir = join(base, 'cap-state');
     const files = Array.from({ length: 501 }, (_, i) => {
       const path = join(proj, `many-${i}.txt`);
       writeFileSync(path, `${i}\n`);
       return path;
     });
     for (const path of files) {
-      recordReadDedup({ stateDir, sessionId: 'cap-session', toolName: 'Read', toolInput: {}, filePath: path, env: ON });
+      await recordReadDedup({ directory: proj, sessionId: 'cap-session', toolName: 'Read', toolInput: {}, filePath: path, env: ON });
     }
 
-    const keys = Object.keys(JSON.parse(readFileSync(join(stateDir, 'read-dedup', 'cap-session--main.json'), 'utf8')) as object);
+    const keys = Object.keys(JSON.parse(readFileSync(await dedupPath(proj, 'cap-session'), 'utf8')) as object);
     expect(keys).toHaveLength(500);
     expect(keys).not.toContain(realpathSync(files[0]!));
     expect(keys).toContain(realpathSync(files[500]!));
   }, 60_000);
+
+  // Several hook processes record reads of one session at the same time: each read must stay in the state file. Without a lock the
+  // last writer of each round overwrites the records of the others.
+  it('keeps every record when several writers record reads of one session at once', async () => {
+    const writer = join(base, 'writer.mjs');
+    writeFileSync(writer, `import { pathToFileURL } from 'node:url';\nconst { recordReadDedup } = await import(pathToFileURL(${JSON.stringify(READ_DEDUP_MODULE)}).href);\nfor (const filePath of JSON.parse(process.argv[2])) {\n  await recordReadDedup({ directory: ${JSON.stringify(proj)}, sessionId: 'race-session', toolName: 'Read', toolInput: {}, filePath, env: { OMC_READ_DEDUP: '1' } });\n}\n`);
+    const writers = 8;
+    const perWriter = 25;
+    const lists = Array.from({ length: writers }, (_, w) => Array.from({ length: perWriter }, (_, i) => {
+      const path = join(proj, `race-${w}-${i}.txt`);
+      writeFileSync(path, `${w}:${i}\n`);
+      return realpathSync(path);
+    }));
+    await Promise.all(lists.map((list) => new Promise<void>((resolveDone, reject) => {
+      const child = spawn(process.execPath, [writer, JSON.stringify(list)], { stdio: 'ignore' });
+      child.on('error', reject);
+      child.on('exit', (code) => (code === 0 ? resolveDone() : reject(new Error(`writer exited ${code}`))));
+    })));
+
+    const keys = Object.keys(JSON.parse(readFileSync(await dedupPath(proj, 'race-session'), 'utf8')) as object);
+    expect(keys).toHaveLength(writers * perWriter);
+  }, 90_000);
 
   it('keeps the records through a SessionStart from startup', () => {
     seedUpdateCache();

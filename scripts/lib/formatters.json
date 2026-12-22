@@ -50,7 +50,7 @@
       "name": "ktlint",
       "extensions": [".kt", ".kts"],
       "command": ["ktlint", "-F", "$FILE"],
-      "requires": [{ "executable": "ktlint" }]
+      "requires": [{ "executable": "ktlint" }, { "file": [".editorconfig"] }]
     },
     {
       "name": "ruff",
@@ -96,13 +96,21 @@
       "name": "rubocop",
       "extensions": [".rb", ".rake", ".gemspec", ".ru"],
       "command": ["rubocop", "--autocorrect", "$FILE"],
-      "requires": [{ "executable": "rubocop" }]
+      "requires": [{ "executable": "rubocop" }, { "file": [".rubocop.yml"] }]
     },
     {
       "name": "standardrb",
       "extensions": [".rb", ".rake", ".gemspec", ".ru"],
       "command": ["standardrb", "--fix", "$FILE"],
-      "requires": [{ "executable": "standardrb" }]
+      "requires": [
+        { "executable": "standardrb" },
+        {
+          "anyOf": [
+            [{ "file": [".standard.yml"] }],
+            [{ "fileText": { "files": ["Gemfile"], "text": "standard" } }]
+          ]
+        }
+      ]
     },
     {
       "name": "htmlbeautifier",
@@ -138,7 +146,7 @@
       "name": "shfmt",
       "extensions": [".sh", ".bash"],
       "command": ["shfmt", "-w", "$FILE"],
-      "requires": [{ "executable": "shfmt" }]
+      "requires": [{ "executable": "shfmt" }, { "file": [".editorconfig"] }]
     },
     {
       "name": "nixfmt",
@@ -149,7 +157,7 @@
     {
       "name": "rustfmt",
       "extensions": [".rs"],
-      "command": ["rustfmt", "$FILE"],
+      "command": ["rustfmt", "--config", "skip_children=true", "$RUSTFMT_EDITION_ARGS", "$FILE"],
       "requires": [{ "executable": "rustfmt" }]
     },
     {

@@ -28,7 +28,6 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { directoryContextFor } from './post-tool-directory-context-injector.mjs';
 import { formatterContextFor } from './post-tool-formatter.mjs';
 import { readDedupEnabled, recordReadDedup } from './lib/read-dedup.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -145,8 +144,8 @@ async function main() {
     // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): remember what this agent read, forget what it wrote.
     if (readDedupEnabled()) {
       try {
-        recordReadDedup({
-          stateDir: join(await resolveOmcStateRoot(cwd), 'state'),
+        await recordReadDedup({
+          directory: cwd,
           sessionId: typeof data.session_id === 'string' ? data.session_id : '',
           agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
           toolName,

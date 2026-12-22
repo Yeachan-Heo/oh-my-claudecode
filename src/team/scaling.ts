@@ -93,6 +93,10 @@ import {
 } from "./state-paths.js";
 import { writeWorkerOverlay } from "./worker-bootstrap.js";
 import {
+  prFlowPublishBase,
+  shouldInjectContract,
+} from "./cli-worker-contract.js";
+import {
   ensureWorkerWorktree,
   installWorktreeRootAgents,
   prepareWorkerWorktreeForRemoval,
@@ -1445,8 +1449,12 @@ export async function scaleUpOwned(
                 })),
                 cwd: leaderCwd,
                 instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
-                ...(config.pr_flow_base_branch !== undefined
+                // A reviewer role gets no publication step, as at team start (runtime-v2 startTeamV2 and spawnV2Worker).
+                ...(prFlowPublishBase(canonical, config.pr_flow_base_branch) !== undefined
                   ? { prFlowBaseBranch: config.pr_flow_base_branch }
+                  : {}),
+                ...(canonical && shouldInjectContract(canonical, workerAgentType)
+                  ? { reviewerRole: true }
                   : {}),
               };
               const overlayPath = await writeWorkerOverlay(workerOverlayParams);

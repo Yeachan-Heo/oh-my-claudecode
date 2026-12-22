@@ -44,9 +44,10 @@ function freePort() {
 // While a file named fail-next (or fail-forever) sits next to the spawn log, /models answers 500: fail-next is removed by the
 // first answer that fails, fail-forever stays.
 // A start script that runs the stub as its child and does not exec it, so the shell stays the parent of the server.
-function startScript(dir, stub, port, spawnLog, mode) {
+function startScript(dir, stub, port, spawnLog, mode, silent = false) {
   const file = join(dir, 'start-llm.sh');
-  writeFileSync(file, `#!/bin/sh\n'${process.execPath}' '${stub}' '${port}' '${spawnLog}' '${mode}'\n`, { mode: 0o755 });
+  const redirect = silent ? ' 2>/dev/null' : '';
+  writeFileSync(file, `#!/bin/sh\n'${process.execPath}' '${stub}' '${port}' '${spawnLog}' '${mode}'${redirect}\n`, { mode: 0o755 });
   return file;
 }
 
@@ -65,6 +66,7 @@ function stubServer(dir) {
     "  process.stderr.write('stub: refusing to start, api_key=sk-test123456\\n');",
     '  setInterval(() => {}, 1000);',
     '} else {',
+    "  if (mode === 'stubborn') process.on('SIGTERM', () => {});",
     '  const failNext = join(dirname(spawnLog), \'fail-next\');',
     '  const failForever = join(dirname(spawnLog), \'fail-forever\');',
     "  createServer((req, res) => {",
@@ -97,7 +99,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
 
   // A fresh fixture: profile with a localService, home, an original --settings file, the fake claude.
   // wrapper: the service command is a shell script that runs the stub without exec (see startScript).
-  const fixture = async ({ mode = 'ok', idleStopMs = 1000, readyTimeoutMs = 5000, localService = {}, wrapper = false } = {}) => {
+  const fixture = async ({ mode = 'ok', idleStopMs = 1000, readyTimeoutMs = 5000, localService = {}, wrapper = false, wrapperSilent = false } = {}) => {
     const dir = join(tmp.dir, `f${++counter}`);
     mkdirSync(join(dir, 'home'), { recursive: true });
     const port = await freePort();
@@ -105,7 +107,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     const spawnLog = join(dir, 'spawn.log');
     const baseUrl = `http://127.0.0.1:${port}`;
     const command = wrapper
-      ? { command: '/bin/sh', args: [startScript(dir, stub, port, spawnLog, mode)] }
+      ? { command: '/bin/sh', args: [startScript(dir, stub, port, spawnLog, mode, wrapperSilent)] }
       : { command: process.execPath, args: [stub, String(port), spawnLog, mode] };
     const p = writeProfile(dir, {
       baseUrl,
@@ -234,6 +236,10 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(r.stderr).toContain('stub: refusing to start');
     expect(r.stderr).not.toContain('sk-test123456');
     expect(await waitProcessGone(serverPid(f), 5000)).toBe(true);
+    // The aborted start is recorded with its own result and a reason: the row is in workers.jsonl of the profile's state directory.
+    const rows = readFileSync(findFile(f.dir, 'workers.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.at(-1)).toMatchObject({ result: 'aborted-local-service' });
+    expect(typeof rows.at(-1).reason).toBe('string');
   });
 
   it('(11) a server that ends at once: the launcher exits 6 with the masked tail well before readyTimeoutMs, and only one server is started', async () => {
@@ -265,14 +271,29 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(starts(f)).toHaveLength(0);
   });
 
-  // The supervisor marks the service ready on its first tick (1 s after its start): the tests wait for that tick before they make a
-  // ready service fail, so the failure hits a service that is ready.
-  const READY_TICK_MS = 2000;
+  // The supervisor saves the record as ready on its first tick (1 s after its start) and the probe that answers. The tests wait until the
+  // saved record says ready before they make a ready service fail, so the failure hits a service that is ready. A fixed sleep is not enough
+  // on a loaded machine: the wait polls the record and fails after 10 s.
+  const waitReady = async (f) => {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const pidFile = findFile(f.dir, 'service.pid');
+      if (pidFile !== null) {
+        try {
+          if (JSON.parse(readFileSync(pidFile, 'utf8')).ready === true) return;
+        } catch {
+          // the record is being written: read it again
+        }
+      }
+      if (Date.now() > deadline) throw new Error('the service record never became ready');
+      await new Promise((done) => setTimeout(done, 100));
+    }
+  };
 
   it('(9) a ready service whose health probe fails once is not restarted: the second start uses the same server and succeeds', async () => {
     const f = await fixture({ idleStopMs: 0 });
     expect((await launch(f)).status).toBe(0);
-    await new Promise((done) => setTimeout(done, READY_TICK_MS));
+    await waitReady(f);
     writeFileSync(join(f.dir, 'fail-next'), '');
     const r = await launch(f);
     expect(r.status, r.stderr).toBe(0);
@@ -281,12 +302,37 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(processAlive(serverPid(f))).toBe(true);
   }, 30000);
 
+  // A healthy server whose supervisor was killed is not accepted as supervised: the next start recovers under the lock,
+  // replacing the service with a new supervisor so idle shutdown and health monitoring work again.
+  it('(9b) a healthy server with a dead supervisor is recovered before the next start', async () => {
+    const f = await fixture({ idleStopMs: 3000, readyTimeoutMs: 5000 });
+    expect((await launch(f)).status).toBe(0);
+    await waitReady(f);
+    const pidFile = findFile(f.dir, 'service.pid');
+    expect(pidFile).not.toBeNull();
+    const firstRecord = JSON.parse(readFileSync(pidFile, 'utf8'));
+    const firstPid = serverPid(f);
+    process.kill(firstRecord.runner.pid, 'SIGKILL');
+    expect(await waitProcessGone(firstRecord.runner.pid, 3000)).toBe(true);
+    expect(processAlive(firstPid)).toBe(true);
+
+    const r = await launch(f);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    const startsNow = starts(f);
+    expect(startsNow).toHaveLength(2);
+    const secondRecord = JSON.parse(readFileSync(pidFile, 'utf8'));
+    expect(processAlive(secondRecord.runner.pid)).toBe(true);
+    const secondPid = Number(startsNow[1].replace('start ', ''));
+    expect(await waitProcessGone(secondPid, 8000)).toBe(true);
+  }, 30000);
+
   // A supervisor that has decided to stop marks its record `stopping` before it signals the server. The server still answers while it drains,
   // so a launcher that starts now must not take that answer as ready: its claude is not started on a server that is going away.
   it('(12) a launcher that finds the service record marked stopping does not start its child on the draining server', async () => {
     const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 2000 });
     expect((await launch(f)).status).toBe(0);
-    await new Promise((done) => setTimeout(done, READY_TICK_MS));
+    await waitReady(f);
     const pidFile = findFile(f.dir, 'service.pid');
     expect(pidFile).not.toBeNull();
     const record = JSON.parse(readFileSync(pidFile, 'utf8'));
@@ -302,7 +348,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
   it('(12b) a launcher that waits on the stopping mark starts its child once the mark is cleared, on the same server', async () => {
     const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 2000 });
     expect((await launch(f)).status).toBe(0);
-    await new Promise((done) => setTimeout(done, READY_TICK_MS));
+    await waitReady(f);
     const pidFile = findFile(f.dir, 'service.pid');
     expect(pidFile).not.toBeNull();
     const record = JSON.parse(readFileSync(pidFile, 'utf8'));
@@ -318,12 +364,41 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
   it('(10) a ready service that stays unreachable for readyTimeoutMs is stopped by its supervisor, and the next start replaces it', async () => {
     const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 3000 });
     expect((await launch(f)).status).toBe(0);
-    await new Promise((done) => setTimeout(done, READY_TICK_MS));
+    await waitReady(f);
     writeFileSync(join(f.dir, 'fail-forever'), '');
     expect(await waitProcessGone(serverPid(f), 8000)).toBe(true);
     rmSync(join(f.dir, 'fail-forever'));
     const r = await launch(f);
     expect(r.status, r.stderr).toBe(0);
     expect(starts(f)).toHaveLength(2);
+  }, 30000);
+
+  // The supervisor probes as soon as it starts: with readyTimeoutMs equal to one tick, a healthy service is marked ready before the
+  // first tick enforces the timeout, so it stays up instead of being stopped as not ready.
+  it('(14) a healthy service with readyTimeoutMs 1000 is marked ready before the first tick and stays running', async () => {
+    const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 1000 });
+    const r = await launch(f);
+    expect(r.status, r.stderr).toBe(0);
+    await waitReady(f);
+    await new Promise((done) => setTimeout(done, 1500));
+    expect(processAlive(serverPid(f))).toBe(true);
+    expect(cli(f, 'logs').stdout).not.toContain('not ready at');
+    expect(processAlive(serverPid(f))).toBe(true);
+  }, 30000);
+
+  // A wrapper shell can close while its model child (stderr redirected, SIGTERM ignored) still runs: the supervisor must keep the record
+  // and the SIGKILL escalation alive until the whole process group has ended instead of leaving the model unmanaged.
+  it('(15) a wrapper that exits before its stubborn child still has its whole group killed and recorded', async () => {
+    const f = await fixture({ mode: 'stubborn', wrapper: true, wrapperSilent: true, idleStopMs: 100, readyTimeoutMs: 5000 });
+    const r = await launch(f);
+    expect(r.status, r.stderr).toBe(0);
+    const pid = serverPid(f);
+    try {
+      expect(await waitProcessGone(pid, 12000)).toBe(true);
+    } finally {
+      if (processAlive(pid)) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+      }
+    }
   }, 30000);
 });

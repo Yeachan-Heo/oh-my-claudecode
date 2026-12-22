@@ -309,6 +309,49 @@ describe('runtime-v2 PR flow wiring', () => {
     expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
   });
 
+  // The merge orchestrator watches omc-team/<team>/<worker>, not the resumed branch: the two cannot be combined.
+  it('refuses OMC_TEAM_RESUME_BRANCH with auto-merge, because the orchestrator would merge another branch', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '');
+    vi.stubEnv('OMC_TEAM_WORKTREE_MODE', 'named');
+    vi.stubEnv('OMC_TEAM_RESUME_BRANCH', 'feature/resume');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await expect(startTeamV2({
+      teamName: 'pr-flow-resume-automerge',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      pluginConfig: {},
+      autoMerge: true,
+    })).rejects.toThrow('OMC_TEAM_RESUME_BRANCH cannot be combined with auto-merge');
+    expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+  });
+
+  // A reviewer task (critic) of a flow team gets no publication step and no PR line: neither in its overlay nor in its startup instruction.
+  it('gives a reviewer task of the flow no publication step and no PR line, in the overlay and the instruction', async () => {
+    vi.stubEnv('OMC_TEAM_PR_FLOW', '1');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const teamName = 'pr-flow-reviewer';
+
+    await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Review', description: 'Read the change and judge it.', role: 'critic' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    const overlay = await readFile(join(cwd, '.omc', 'state', 'team', teamName, 'workers', 'worker-1', 'AGENTS.md'), 'utf8');
+    const instruction = mocks.queueInboxInstruction.mock.calls[0]?.[0]?.inbox as string | undefined;
+    expect(overlay).not.toContain(PR_LINE);
+    expect(overlay).not.toContain('PR: <url>');
+    expect(instruction).toBeDefined();
+    expect(instruction!).not.toContain(PR_LINE);
+    expect(instruction!).not.toContain('PR: <url>');
+  });
+
   // The resumed branch reaches the worker: the team config names it and the worker worktree is on it.
   it('starts the worker on the resumed branch when OMC_TEAM_RESUME_BRANCH names one', async () => {
     vi.stubEnv('OMC_TEAM_PR_FLOW', '');

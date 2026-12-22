@@ -387,7 +387,11 @@ function wrapperOption(spec, a) {
   return undefined;
 }
 
-const isAssignment = (word) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word);
+// NAME=v, NAME+=v and NAME[i]=v: bash takes each as a prefix word before the command word. A subscript may nest or escape brackets,
+// so it runs to the last `]` before the `=`. A longer word counts as an assignment when it opens a subscript: a false match only blocks more,
+// and the scan stays linear in the word length.
+const isAssignment = (word) =>
+  (word.length > 512 ? /^[A-Za-z_][A-Za-z0-9_]*\[/ : /^[A-Za-z_][A-Za-z0-9_]*(\[[\s\S]*\])?\+?=/).test(word);
 const joinTexts = (first, second) => (first === undefined ? second : `${first}\n${second}`);
 // The shell text a text option runs: its value. For env -S the words after the option are the words env runs after the text, so they are
 // quoted and added to it, each one kept as one word.
@@ -449,6 +453,17 @@ function skipWrapper(tokens, at, name, spec) {
   return { index: i + (spec.skip ?? 0), replace };
 }
 
+// The assignments (NAME=v, NAME+=v, NAME[i]=v) and the keywords (if, then, do, !...) that stand before a command word. They repeat: `! A=1 git` is read as `A=1 git`.
+function skipPrefix(tokens, index) {
+  let start;
+  do {
+    start = index;
+    while (isAssignment(tokens[index] ?? '')) index += 1;
+    while (['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(tokens[index])) index += 1;
+  } while (index !== start);
+  return index;
+}
+
 // The index of the first word after the options that start at `from`: an option of NPX_VALUE_OPTIONS takes the next word as its value.
 function skipRunnerOptions(tokens, from) {
   let next = from;
@@ -458,15 +473,7 @@ function skipRunnerOptions(tokens, from) {
 
 // The default {} is always a replace string: under xargs, a word with it is the input.
 function commandStart(tokens) {
-  let index = 0;
-  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index] ?? '')) index += 1;
-  while (
-    ['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(
-      tokens[index],
-    )
-  ) {
-    index += 1;
-  }
+  let index = skipPrefix(tokens, 0);
 
   let xargs = false;
   let wrapped = false; // a wrapper ran before the command: under xargs its operands can be the input, so the command it runs is not known
@@ -517,9 +524,9 @@ function commandStart(tokens) {
     // The omc command: its words are read by omcInvocation (gitInvocation).
     if (OMC_NAMES.has(executable)) return { executable: 'omc', index, xargs, replace };
 
-    // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`.
+    // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`, `{ A=1 git push; }`.
     if (executable === '{') {
-      index += 1;
+      index = skipPrefix(tokens, index + 1);
       continue;
     }
 
@@ -561,6 +568,8 @@ function commandStart(tokens) {
     }
     if (skipped.replace !== undefined) replace = skipped.replace;
     index = skipped.index;
+    // time is a reserved word of bash: the `!` and the assignments after its options start its pipeline, as after `{` (`time ! git push`).
+    if (executable === 'time') index = skipPrefix(tokens, index);
   }
 
   // Under xargs a wrapper with no command after its options runs the input as its command: `xargs env`, `xargs timeout 5`.
@@ -601,8 +610,10 @@ function gitInvocation(tokens) {
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
   if (!chargeScan(tokens.length - index)) return { label: OVERSIZED_LABEL };
-  // plain: no global option (-C, -c, --git-dir, ...) and no xargs input: the words after the subcommand are all of its arguments.
-  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, plain: index === command.index + 1 && !command.xargs };
+  // plain: no global option (-C, -c, --git-dir, ...), no option of a wrapper before git (env -C dir, sudo --chdir=dir, nice -n 5) and no xargs
+  // input: the words after the subcommand are all of its arguments, and git runs in the directory of the hook.
+  const wrapperOptions = tokens.slice(0, command.index).some((token) => token.startsWith('-'));
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, plain: index === command.index + 1 && !command.xargs && !wrapperOptions };
 }
 
 // The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
@@ -815,6 +826,22 @@ function containsForceFlag(options, valueOptions = []) {
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
 const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
 
+// A simple command's words without its redirections: an operator word (>, 2>, &>) and its target, or an attached target (>/tmp/log). The
+// shell text split of shellCommands keeps them as words, so the push arguments are read without them.
+const REDIRECTION_WORD = /^(?:\d*|&)[<>]/;
+const REDIRECTION_OPERATOR = /^(?:\d*|&)[<>]+&?$/;
+function withoutRedirections(args) {
+  const words = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (!REDIRECTION_WORD.test(args[i])) {
+      words.push(args[i]);
+      continue;
+    }
+    if (REDIRECTION_OPERATOR.test(args[i])) i += 1; // the target is the next word
+  }
+  return words;
+}
+
 // topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
 // can be exempt under the team PR flow: its wrapper and directory were read by scripts/lib/pr-flow-guard.mjs, which refuses the rest.
 function destructiveLabel(tokens, topLevel = false) {
@@ -829,7 +856,7 @@ function destructiveLabel(tokens, topLevel = false) {
 
   if (subcommand === 'push') {
     // Under the team PR flow the worker's own branch is pushed by design; main has already refused every other push.
-    if (activePrFlow && topLevel && plain && pushAllowed(args, activePrFlow)) return null;
+    if (activePrFlow && topLevel && plain && pushAllowed(withoutRedirections(args), activePrFlow)) return null;
     const options = optionsBeforeSeparator(args, [
       '--repo',
       '--push-option',
