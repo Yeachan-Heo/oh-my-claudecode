@@ -1925,6 +1925,11 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
+    // Unchanged-file read placeholder (OMC_READ_DEDUP=1): after these sources the host may have dropped the earlier tool
+    // results, so no file counts as still in the conversation.
+    if (readDedupEnabled() && sessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
+      await clearReadDedupSession(directory, sessionId);
+    }
     startAutoMemoryInBackground(directory, sessionId);
     // Unchanged-file read placeholder (OMC_READ_DEDUP=1): after these sources the host may have dropped the earlier tool
     // results, so no file counts as still in the conversation.

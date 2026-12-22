@@ -200,18 +200,17 @@ async function main() {
       }
     }
 
-    // Each part fails on its own: an error in one leaves the other part in place. The conflict hint is counted first and
-    // comes first; the formatter note takes the budget that the hint left, the rules get the budget after it, and the
-    // directory context gets what the others left.
+    // Each part fails on its own: an error in one leaves the other part in place. The conflict hint and the formatter note
+    // take their room from the budget first; the rules come next, and the directory context gets what the others left.
     const hintText = conflictHintFor(args, toolInput.offset, rawPath);
     const hintBudget = CONTEXT_LIMIT_CHARS - (hintText ? hintText.length + PART_SEPARATOR.length : 0);
     const formatterText = (await formatterContextFor(args).catch(() => null)) ?? '';
-    const formatterBudget = hintBudget - (formatterText ? formatterText.length + PART_SEPARATOR.length : 0);
-    const rules = await rulesContextFor(args, formatterBudget).catch(() => null);
+    const formatterBudget = formatterText ? formatterText.length + PART_SEPARATOR.length : 0;
+    const rules = await rulesContextFor(args, hintBudget - formatterBudget).catch(() => null);
     const rulesText = rules?.text ?? '';
-    const directoryBudget = formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
+    const directoryBudget = hintBudget - formatterBudget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
-    const texts = [hintText, formatterText, rulesText, directoryText].filter(Boolean);
+    const texts = [hintText, rulesText, directoryText, formatterText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({
