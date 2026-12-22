@@ -44,8 +44,8 @@ describe("whatsapp inbound mapping", () => {
     ).toEqual({ platform: "whatsapp", chat: "15550001@s.whatsapp.net", senderId: "15550001@s.whatsapp.net", sender: "Ann", messageId: "W1", text: "hello" });
     expect(
       whatsAppInbound({
-        key: { remoteJid: "g1@g.us", fromMe: false, id: "W2", participant: "15550002:7@s.whatsapp.net" },
-        message: { extendedTextMessage: { text: "group text" } },
+        key: { remoteJid: "15550002:7@s.whatsapp.net", fromMe: false, id: "W2" },
+        message: { extendedTextMessage: { text: "direct text" } },
       })?.senderId,
     ).toBe("15550002@s.whatsapp.net");
   });
@@ -302,7 +302,7 @@ const QR_IMAGE = Buffer.from("fake-qr-png").toString("base64");
 
 function fakeZca(
   qrCredentials = { imei: "imei-1", cookie: [], userAgent: "ua" },
-  options: { expireFirst?: boolean } = {},
+  options: { expireFirst?: boolean; declineFirst?: boolean; hold?: boolean } = {},
 ): FakeZca {
   const emitter = new EventEmitter();
   const state: FakeZca = {
@@ -339,6 +339,13 @@ function fakeZca(
         state.qrCalls++;
         callback?.({ type: 0, data: { image: QR_IMAGE }, actions: { saveToFile: async () => undefined, retry: () => undefined, abort: () => undefined } });
         state.afterQr?.();
+        if (options.declineFirst || options.hold) {
+          // Pending until the adapter acts: a declined scan is reported first, then the pairing waits for an abort.
+          return new Promise<unknown>((_resolve, reject) => {
+            const actions = { retry: () => undefined, abort: () => reject(new Error("pairing aborted")) };
+            if (options.declineFirst) callback?.({ type: 3, data: { code: "code-1" }, actions });
+          });
+        }
         if (options.expireFirst && state.qrCalls === 1) {
           // The first code expires and waits for the adapter's retry; the retried login is the result of this one.
           await new Promise<void>((resolve) => {
@@ -539,6 +546,119 @@ describe("zalo personal pairing and listener errors (fake zca-js)", () => {
     controller.abort();
     await run;
     expect(fake.stopped).toBe(1);
+  });
+});
+
+describe("whatsapp chats, reconnect pause and pairing file", () => {
+  const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+  const closed = { connection: "close", lastDisconnect: { error: { output: { statusCode: 500 } } } };
+
+  it("drops group, status, broadcast and newsletter messages before the sender gate", () => {
+    for (const remoteJid of ["g1@g.us", "status@broadcast", "1234@broadcast", "1234@newsletter"]) {
+      expect(whatsAppInbound({ key: { remoteJid, fromMe: false, id: "W9" }, message: { conversation: "x" } })).toBeNull();
+    }
+  });
+
+  it("removes the pairing file in the abort itself, before the run settles", async () => {
+    const authDir = join(dir, "wa-qr-abort");
+    const fake = fakeBaileys();
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir, homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+    });
+    await tick();
+    fake.sockets[0].emit("connection.update", { qr: "2@pairing-ref" });
+    expect(existsSync(join(authDir, "qr.txt"))).toBe(true);
+    controller.abort();
+    expect(existsSync(join(authDir, "qr.txt"))).toBe(false);
+    await run;
+  });
+
+  it("does not wait out the reconnect pause when aborted during it", async () => {
+    const fake = fakeBaileys();
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-pause"), homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+    });
+    await tick();
+    fake.sockets[0].emit("connection.update", closed);
+    await tick();
+    const started = Date.now();
+    controller.abort();
+    await run;
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(fake.sockets).toHaveLength(1);
+  });
+
+  it("starts the reconnect pause again at one second after a connection that opened", async () => {
+    const fake = fakeBaileys();
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-reset"), homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+    });
+    await tick();
+    fake.sockets[0].emit("connection.update", closed);
+    for (let i = 0; i < 100 && fake.sockets.length < 2; i++) await tick(50);
+    fake.sockets[1].emit("connection.update", { connection: "open" });
+    fake.sockets[1].emit("connection.update", closed);
+    await tick();
+    controller.abort();
+    await run;
+    expect(logs.filter((line) => line.includes("reconnecting in"))).toEqual([
+      "WARN: WhatsApp connection closed (status 500); reconnecting in 1 s",
+      "WARN: WhatsApp connection closed (status 500); reconnecting in 1 s",
+    ]);
+  });
+});
+
+describe("zalo personal pairing stops", () => {
+  it("logs a declined scan, stops the pairing and leaves no QR file", async () => {
+    const authDir = join(dir, "zalo-declined");
+    const fake = fakeZca(undefined, { declineFirst: true });
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const run = runZaloPersonalInbound({
+      settings: zaloPersonalSettings({ OMC_ZALO_PERSONAL_AUTH_DIR: authDir }),
+      onMessage: noop,
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+    });
+    await expect(run).rejects.toThrow("pairing aborted");
+    expect(logs.some((line) => line.includes("declined"))).toBe(true);
+    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+    expect(existsSync(join(authDir, "credentials.json"))).toBe(false);
+  });
+
+  it("removes the QR file in the abort itself while a pairing waits for the scan", async () => {
+    const authDir = join(dir, "zalo-abort-qr");
+    const fake = fakeZca(undefined, { hold: true });
+    const controller = new AbortController();
+    const run = runZaloPersonalInbound({
+      settings: zaloPersonalSettings({ OMC_ZALO_PERSONAL_AUTH_DIR: authDir }),
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(existsSync(join(authDir, "qr.png"))).toBe(true);
+    controller.abort();
+    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+    void run;
   });
 });
 

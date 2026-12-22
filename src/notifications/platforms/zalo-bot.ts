@@ -72,7 +72,7 @@ export function zaloBotRoute(secret: string): WebhookRoute {
         messageId,
         text,
       };
-      return [{ message: delivered }];
+      return [delivered];
     },
   };
 }

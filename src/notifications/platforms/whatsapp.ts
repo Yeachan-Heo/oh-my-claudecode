@@ -3,7 +3,9 @@
  * and is loaded only when OMC_WHATSAPP=1. The session is stored under OMC_WHATSAPP_AUTH_DIR (default: the OMC state
  * directory). A session without credentials pairs by QR code: Baileys reports the code as text, it is written to qr.txt
  * in that directory (owner-only) and the log names the path; the file is removed when the connection opens. Inbound:
- * text messages from any number, handed to the listener, whose sender gate and pairing decide who gets an answer.
+ * text messages from one-to-one chats, handed to the listener, whose sender gate and pairing decide who gets an answer.
+ * Group, status, broadcast and newsletter messages are dropped: their author is not someone who wrote to the bot, and a
+ * pairing code must not be sent for that author.
  * Outbound: text to OMC_WHATSAPP_HOME_CHANNEL (a JID such as 15551234567@s.whatsapp.net or a group JID).
  * Baileys is not an official WhatsApp API; the account can be restricted for automation, and this is stated in the
  * setup notes of the channel (docs/NOTIFICATIONS.md).
@@ -53,7 +55,7 @@ export interface BaileysSocket {
 }
 
 interface RawWhatsAppMessage {
-  key?: { remoteJid?: unknown; fromMe?: unknown; id?: unknown; participant?: unknown };
+  key?: { remoteJid?: unknown; fromMe?: unknown; id?: unknown };
   message?: { conversation?: unknown; extendedTextMessage?: { text?: unknown } };
   pushName?: unknown;
 }
@@ -70,7 +72,15 @@ interface ConnectionEnd {
   statusCode?: number;
 }
 
-/** The inbound message of one Baileys message, or null for messages that are not text from another account. */
+/**
+ * One-to-one chats: a phone number (s.whatsapp.net) or a privacy identifier (lid). A group (g.us), status (status@broadcast),
+ * broadcast list or newsletter names another author in the message, so it would make that author a pairing candidate.
+ */
+function isDirectChat(jid: string): boolean {
+  return jid.endsWith("@s.whatsapp.net") || jid.endsWith("@lid");
+}
+
+/** The inbound message of one Baileys message, or null for own messages, non-text content and chats other than one-to-one. */
 export function whatsAppInbound(raw: RawWhatsAppMessage): InboundMessage | null {
   if (!raw.key || raw.key.fromMe === true) return null;
   const jid = typeof raw.key.remoteJid === "string" ? raw.key.remoteJid : "";
@@ -81,12 +91,12 @@ export function whatsAppInbound(raw: RawWhatsAppMessage): InboundMessage | null 
       : typeof raw.message?.extendedTextMessage?.text === "string"
         ? raw.message.extendedTextMessage.text
         : "";
-  if (jid === "" || id === "" || text.trim() === "") return null;
-  const sender = typeof raw.key.participant === "string" && raw.key.participant !== "" ? raw.key.participant : jid;
+  if (jid === "" || !isDirectChat(jid) || id === "" || text.trim() === "") return null;
+  const sender = jid.replace(/:\d+@/, "@");
   return {
     platform: "whatsapp",
     chat: jid,
-    senderId: sender.replace(/:\d+@/, "@"),
+    senderId: sender,
     sender: typeof raw.pushName === "string" && raw.pushName !== "" ? raw.pushName : sender,
     messageId: id,
     text: text.trim(),
@@ -193,6 +203,8 @@ export async function runWhatsAppInbound(options: {
   const { settings, onMessage, signal, log } = options;
   const baileys = await (options.loadModule ?? loadBaileys)();
   mkdirSync(settings.authDir, { recursive: true, mode: 0o700 });
+  // Synchronous on abort: the daemon exits right after an abort, so the finally below may not run.
+  signal.addEventListener("abort", () => rmSync(join(settings.authDir, QR_FILE), { force: true }), { once: true });
   let failures = 0;
   try {
     while (!signal.aborted) {

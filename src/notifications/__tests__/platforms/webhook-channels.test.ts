@@ -18,7 +18,10 @@ interface Harness {
   received: InboundMessage[];
 }
 
-async function serve(route: Parameters<typeof startWebhookChannel>[0]["route"], allowed = () => true): Promise<Harness> {
+async function serve(
+  route: Parameters<typeof startWebhookChannel>[0]["route"],
+  allowed: (message: InboundMessage) => boolean = () => true,
+): Promise<Harness> {
   const received: InboundMessage[] = [];
   const channel = await startWebhookChannel({
     route,
@@ -157,34 +160,6 @@ describe("synology chat webhook", () => {
     expect(result.success).toBe(true);
     expect(calls[0].url).toBe(env.OMC_SYNOLOGY_CHAT_WEBHOOK_URL);
     expect(new URLSearchParams(calls[0].body).get("payload")).toBe(JSON.stringify({ text: "reply" }));
-  });
-});
-
-describe("webhook media", () => {
-  it("fetches media only for a message that passed the sender gate and the deduplication", async () => {
-    const fetched: string[] = [];
-    const route = {
-      path: "/media-webhook",
-      verify: () => true,
-      parse: (body: string) =>
-        body.split(",").map((id) => ({
-          message: { platform: "media", chat: "c", senderId: id, sender: id, messageId: id, text: "" },
-          materialize: async () => {
-            if (id === "boom") throw new Error("download failed");
-            fetched.push(id);
-            return { platform: "media", chat: "c", senderId: id, sender: id, messageId: id, text: `media:${id}` };
-          },
-        })),
-    };
-    const harness = await serve(route, (message) => message.senderId !== "blocked");
-    const post = (body: string) => fetch(`http://127.0.0.1:${harness.port}/media-webhook`, { method: "POST", body });
-    expect((await post("ok,blocked,ok")).status).toBe(200);
-    expect(fetched).toEqual(["ok"]);
-    expect(harness.received).toEqual([
-      { platform: "media", chat: "c", senderId: "ok", sender: "ok", messageId: "ok", text: "media:ok" },
-    ]);
-    expect((await post("boom")).status).toBe(500);
-    expect(harness.received).toHaveLength(1);
   });
 });
 

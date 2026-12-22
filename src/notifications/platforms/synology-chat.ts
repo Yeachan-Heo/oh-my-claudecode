@@ -53,7 +53,7 @@ export function synologyChatRoute(token: string): WebhookRoute {
         messageId: postId,
         text,
       };
-      return [{ message }];
+      return [message];
     },
   };
 }

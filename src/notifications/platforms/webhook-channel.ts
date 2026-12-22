@@ -22,13 +22,7 @@ export interface WebhookRoute {
   /** Authenticity check on the raw request. Runs before the body is parsed. */
   verify(headers: IncomingHttpHeaders, body: string): boolean | Promise<boolean>;
   /** Inbound messages carried by a verified body. Throws on a malformed body. */
-  parse(body: string): WebhookMessage[] | Promise<WebhookMessage[]>;
-}
-
-/** One message of a verified body. `materialize`, when set, fetches the media and runs only after the sender gate and the deduplication accepted the message. */
-export interface WebhookMessage {
-  message: InboundMessage;
-  materialize?: () => Promise<InboundMessage>;
+  parse(body: string): InboundMessage[] | Promise<InboundMessage[]>;
 }
 
 export interface WebhookChannelOptions {
@@ -113,14 +107,14 @@ async function handle(
     log(`WARN: ${route.path} webhook rejected: authentication failed`);
     return respond(response, 401);
   }
-  let messages: WebhookMessage[];
+  let messages: InboundMessage[];
   try {
     messages = await route.parse(body);
   } catch {
     return respond(response, 400);
   }
   const now = Date.now();
-  for (const { message, materialize } of messages) {
+  for (const message of messages) {
     if (!allowed(message)) {
       log(`${message.platform} message from a sender outside the allow list ignored`);
       continue;
@@ -128,7 +122,7 @@ async function handle(
     const key = `${message.platform}:${message.messageId}`;
     if (seen.isSeen(key, now)) continue;
     try {
-      onMessage(materialize ? await materialize() : message);
+      onMessage(message);
     } catch (error) {
       log(`ERROR: ${route.path} message could not be handled: ${String(error)}`);
       return respond(response, 500);
