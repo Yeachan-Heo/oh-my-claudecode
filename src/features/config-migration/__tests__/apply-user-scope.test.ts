@@ -788,4 +788,39 @@ describe('config migration user scope', () => {
     expect(targets()).toEqual(before);
     expect(existsSync(registryPath)).toBe(false);
   });
+
+  it('treats a registry that apply created and the user then deleted as the state before apply, so the rollback finishes', () => {
+    const { id, manifestPath } = applyUser();
+    rmSync(registryPath);
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.removed).toEqual(['alpha']);
+    expect(existsSync(registryPath)).toBe(false);
+    expect(readJson(claudePath)).toEqual({ numStartups: 1 });
+    expect(existsSync(manifestPath)).toBe(false);
+  });
+
+  it('refuses the whole user scope when the user added headersHelper to an entry apply imported, and finishes once it is removed', () => {
+    const { id, manifestPath } = applyUser();
+    const applied = readJson(claudePath);
+    const alphaApplied = applied.mcpServers.alpha;
+    writeFileSync(claudePath, JSON.stringify({ ...applied, mcpServers: { alpha: { ...alphaApplied, headersHelper: '/work/headers.sh' } } }));
+    const edited = targets();
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([{ target: claudePath, name: 'alpha', reason: 'changed-since-apply' }]);
+    expect(targets()).toEqual(edited);
+    expect(existsSync(manifestPath)).toBe(true);
+
+    writeFileSync(claudePath, JSON.stringify({ ...applied, mcpServers: { alpha: alphaApplied } }));
+    const retry = rollbackMigration(id, testRoot);
+
+    expect(retry.refused).toEqual([]);
+    expect(retry.removed).toEqual(['alpha']);
+    expect(readJson(claudePath)).toEqual({ numStartups: 1 });
+    expect(existsSync(manifestPath)).toBe(false);
+  });
 });
