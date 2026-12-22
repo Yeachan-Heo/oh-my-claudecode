@@ -14,6 +14,9 @@ const MAX_RETRIES = 3;
 const RETRY_BASE_MS = 500;
 const REQUEST_TIMEOUT_MS = 60_000;
 const ERROR_DETAIL_CHARS = 200;
+// The most bytes of a failed answer's body that are read. A UTF-8 character has at most four bytes, so this reads far more
+// than the characters that are kept, and the rest of the body is never buffered.
+const ERROR_BODY_MAX_BYTES = 4096;
 
 export interface EmbedOptions {
   /** The first wait between retries; the next waits double. */
@@ -94,9 +97,41 @@ async function embedBatch(config: SemanticConfig, batch: string[], options: Embe
       await wait(retryBaseMs * 2 ** attempt);
       continue;
     }
-    const detail = mask((await response.text()).slice(0, ERROR_DETAIL_CHARS));
-    throw new Error(`embedding provider returned HTTP ${response.status}: ${detail}`);
+    throw new Error(`embedding provider returned HTTP ${response.status}: ${await errorDetail(response)}`);
   }
+}
+
+/**
+ * The start of a failed answer's body, masked and cut to ERROR_DETAIL_CHARS. At most ERROR_BODY_MAX_BYTES are read and the
+ * rest of the stream is cancelled, so an endless body holds neither the request nor the memory. The read part is masked as a
+ * whole before it is cut, so a secret that crosses the cut is masked. A read that stops inside a token drops that partial
+ * token first, so no fragment of a secret is kept.
+ */
+async function errorDetail(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (reader === undefined) return '';
+  const decoder = new TextDecoder();
+  let text = '';
+  let bytes = 0;
+  let finished = false;
+  try {
+    while (bytes < ERROR_BODY_MAX_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      const take = value.subarray(0, ERROR_BODY_MAX_BYTES - bytes);
+      bytes += take.byteLength;
+      text += decoder.decode(take, { stream: true });
+    }
+  } catch {
+    // The body cannot be read to the end (the connection broke or the time limit passed): what was read is reported.
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  if (!finished) text = text.replace(/[A-Za-z0-9_=-]+$/, '');
+  return mask(text).slice(0, ERROR_DETAIL_CHARS);
 }
 
 /** The text with secrets masked, as it is sent to a provider and as it is stored in the index. */

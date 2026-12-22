@@ -1,3 +1,5 @@
+import { createServer } from 'http';
+import type { AddressInfo } from 'net';
 import { fileURLToPath } from 'url';
 import * as esbuild from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -21,6 +23,63 @@ function config(overrides: Partial<SemanticConfig> = {}): SemanticConfig {
 }
 
 const FAST = { retryBaseMs: 1 };
+
+interface ErrorServer {
+  url: string;
+  /** Settles when the client drops the connection. */
+  gone: Promise<void>;
+  close: () => Promise<void>;
+}
+
+/**
+ * A provider that answers every request with `status` and `body`. With `endless`, the body is never finished: it keeps
+ * streaming until the client drops the connection, which `gone` reports.
+ */
+async function startErrorServer(status: number, body: string, endless = false): Promise<ErrorServer> {
+  let markGone: () => void = () => undefined;
+  const gone = new Promise<void>((resolve) => {
+    markGone = resolve;
+  });
+  const server = createServer((req, res) => {
+    req.resume();
+    let timer: NodeJS.Timeout | undefined;
+    res.on('error', () => undefined);
+    res.on('close', () => {
+      if (timer) clearInterval(timer);
+      markGone();
+    });
+    res.writeHead(status, { 'content-type': 'text/plain' });
+    if (!endless) {
+      res.end(body);
+      return;
+    }
+    res.write(body);
+    timer = setInterval(() => {
+      if (!res.destroyed) res.write('ab '.repeat(100));
+    }, 5);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    gone,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+/** The message of the error that a request rejects with. */
+async function failureMessage(run: Promise<unknown>): Promise<string> {
+  try {
+    await run;
+  } catch (error) {
+    return (error as Error).message;
+  }
+  throw new Error('expected the request to fail');
+}
 
 describe('embedTexts', () => {
   it('posts the inputs to the Ollama /api/embed route and returns the vectors in order', async () => {
@@ -139,6 +198,44 @@ describe('embedTexts', () => {
 
     expect(server.requests[0].headers.authorization).toBe('Bearer key-1');
     expect(server.requests[1].headers.authorization).toBeUndefined();
+  });
+});
+
+describe('error detail of a failed answer', () => {
+  const PREFIX = 'embedding provider returned HTTP 400: ';
+
+  it('reads a bounded part of an endless body and drops the rest of the stream', async () => {
+    const failing = await startErrorServer(400, 'ab '.repeat(100), true);
+    try {
+      const message = await failureMessage(embedTexts(config({ baseUrl: failing.url }), ['some text'], FAST));
+      expect(message.startsWith(PREFIX)).toBe(true);
+      await failing.gone;
+    } finally {
+      await failing.close();
+    }
+  });
+
+  it('masks a key that crosses the 200-character cut as a whole', async () => {
+    const head = 'ab '.repeat(64); // 192 characters, so the key starts before the cut and ends after it
+    const failing = await startErrorServer(400, `${head}sk-ant-api03-${'B'.repeat(40)} tail`);
+    try {
+      const message = await failureMessage(embedTexts(config({ baseUrl: failing.url }), ['some text'], FAST));
+      expect(message).toBe(`${PREFIX}${(head + 'sk-ant-[REDACTED] tail').slice(0, 200)}`);
+    } finally {
+      await failing.close();
+    }
+  });
+
+  it('keeps no fragment of a key that the read limit cuts short', async () => {
+    // The key starts at byte 4085, so the read of 4096 bytes ends after 'sk-ant-api0', a partial token no pattern masks.
+    const body = `${'A'.repeat(3900)} ${'ab '.repeat(61)} sk-ant-api03-${'B'.repeat(40)} ${'ab '.repeat(2000)}`;
+    const failing = await startErrorServer(400, body);
+    try {
+      const message = await failureMessage(embedTexts(config({ baseUrl: failing.url }), ['some text'], FAST));
+      expect(message).toBe(`${PREFIX}[REDACTED] ${'ab '.repeat(61)} `);
+    } finally {
+      await failing.close();
+    }
   });
 });
 
