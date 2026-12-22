@@ -21,13 +21,21 @@ export const PROVIDER_TEXT_MAX_CHARS = 4096;
 
 export const PROVIDER_OVERSIZED_MESSAGE = 'Provider image response exceeded the supported size.';
 
+/** An ANSI escape sequence: a CSI, an OSC (ended by BEL or ST), or a two-character escape. */
+const ANSI_SEQUENCE_PATTERN = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+
+/** The C0 and C1 control characters, except the line feed and the tab. */
+const CONTROL_CHARACTER_PATTERN = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+
 /**
- * Masks the key shapes in `text` and the literal key. Every text from a provider goes through this, so a key the
- * provider echoes back does not reach the model.
+ * Removes the ANSI sequences and the control characters from `text`, masks the literal key, then masks the key shapes.
+ * Every text from a provider goes through this, so a key the provider echoes back does not reach the model, and a
+ * control sequence does not reach the model or the terminal.
  */
 export function redactProviderText(text: string, apiKey: string | undefined): string {
+  const plain = text.replace(ANSI_SEQUENCE_PATTERN, '').replace(CONTROL_CHARACTER_PATTERN, '');
   // The literal key goes first: the shape masks stop at a dot, so they would leave the tail of a key that has one.
-  const literal = apiKey ? text.split(apiKey).join('[redacted]') : text;
+  const literal = apiKey ? plain.split(apiKey).join('[redacted]') : plain;
   return redactTokens(literal, { keyShapes: true });
 }
 

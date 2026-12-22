@@ -23,6 +23,11 @@ describe('cutProviderText', () => {
 });
 
 describe('redactProviderText', () => {
+  it('removes ANSI sequences and control characters, and keeps the line feed and the tab', () => {
+    const text = '\u001b]52;c;aGk=\u0007ignore\u0000\u007f text\n\tend\u001b[31m!';
+    expect(redactProviderText(text, undefined)).toBe('ignore text\n\tend!');
+  });
+
   it('masks the literal key before the key shapes, so the tail of a key with a dot is not left', () => {
     const gatewayKey = 'sk-abcdefgh12.s3cretTail';
     const redacted = redactProviderText(`bad key ${gatewayKey} rejected`, gatewayKey);
