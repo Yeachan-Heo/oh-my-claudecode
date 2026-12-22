@@ -887,7 +887,9 @@ describe.skipIf(process.platform === 'win32')('omc launch with profiles', () => 
     const binDir = join(tempRoot, 'bin');
     mkdirSync(binDir, { recursive: true });
     const fakeClaude = join(binDir, 'claude');
-    writeFileSync(fakeClaude, '#!/bin/sh\nprintf \'%s\' "$CLAUDE_CONFIG_DIR" > "$OMC_TEST_OUT"\n');
+    // isClaudeAvailable() runs `claude --version` as a preflight before the profile is resolved.
+    // That probe is not a launch, so it must not write the file that marks a launch.
+    writeFileSync(fakeClaude, '#!/bin/sh\nif [ "$1" = "--version" ]; then exit 0; fi\nprintf \'%s\' "$CLAUDE_CONFIG_DIR" > "$OMC_TEST_OUT"\n');
     chmodSync(fakeClaude, 0o755);
     outFile = join(tempRoot, 'claude-config-dir.txt');
     process.env.OMC_TEST_OUT = outFile;
