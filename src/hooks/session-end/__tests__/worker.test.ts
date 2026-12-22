@@ -65,6 +65,7 @@ vi.mock('../spawn-next.js', async (importOriginal) => {
 
 import { claimSessionEndAction, claimSessionEndJob, isManifestTerminal, sessionEndJobPath, sessionEndJobsDirectory, markSessionEndActionRunner, mutateSessionEndJob, releaseSessionEndJob, prepareCoreManifest, readSessionEndJob, sealCoreManifest, sealWikiManifest, takeSessionEndDiscoveryPage } from '../cleanup-manifest.js';
 import { processSessionEndWorker, reconcileSessionEndJobs, workerEnvironment } from '../worker.js';
+import { runnerEnvironment } from '../action-runner.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, executeSpawnNext } from '../spawn-next.js';
 import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
 
@@ -612,6 +613,21 @@ describe('SessionEnd durable worker', () => {
   });
 
   describe('workerEnvironment()', () => {
+    it('forwards the presence inputs to the worker and on to the notification runner', () => {
+      const saved = process.env;
+      const presence = { OMC_PRESENCE_GATE: '1', OMC_PRESENCE_CMD: 'ssh laptop idle', SSH_AUTH_SOCK: '/tmp/ssh-agent.sock', TMUX: '/tmp/tmux-1000/default,1,0', DISPLAY: ':0' };
+      process.env = { ...saved, ...presence };
+      try {
+        const worker = workerEnvironment();
+        expect(worker).toMatchObject(presence);
+        // The action runner reads its environment from the worker's process.env, so the chain is run from the worker's environment.
+        process.env = worker;
+        expect(runnerEnvironment({ actionName: 'notification' } as Parameters<typeof runnerEnvironment>[0])).toMatchObject(presence);
+      } finally {
+        process.env = saved;
+      }
+    });
+
     it('passes through the notifier target variables the action runner reads', () => {
       vi.stubEnv('OMC_DISCORD_WEBHOOK_URL', 'https://discord.com/api/webhooks/1/tok');
       vi.stubEnv('OMC_DISCORD_NOTIFIER_CHANNEL', '123456');

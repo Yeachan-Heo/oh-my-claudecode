@@ -8,7 +8,7 @@ import type { NotificationPlatform } from '../../notifications/types.js';
 import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js';
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES, SESSION_METRICS_MODE_FILES } from '../../lib/mode-names.js';
-import { presenceGateEnabled, presenceProfileForState, presenceProfilesConfigured, presenceSkipEvents, readPresence, type PresenceReading } from '../../lib/presence.js';
+import { presenceProfileForState, presenceProfilesConfigured, type PresenceReading } from '../../lib/presence.js';
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
@@ -970,15 +970,9 @@ function deferredSessionEndSnapshot(directory: string, sessionId: string): { met
   };
 }
 
-// The one presence reading of a session-end job. The job's action budget is 2 s, so the reading must leave room for it.
-const SESSION_END_PRESENCE_BUDGET_MS = 1_500;
-
-/** Presence reading of a session-end job, passed on to notify(). Undefined when no switch reads presence. */
-async function sessionEndPresence(): Promise<PresenceReading | undefined> {
-  const profileByPresence = !process.env.OMC_NOTIFY_PROFILE && presenceProfilesConfigured();
-  const gateOnSessionEnd = presenceGateEnabled() && presenceSkipEvents().has('session-end');
-  if (!profileByPresence && !gateOnSessionEnd) return undefined;
-  return readPresence({ budgetMs: SESSION_END_PRESENCE_BUDGET_MS });
+/** The presence reading the worker recorded for this job; undefined when no switch needed one. */
+function sessionEndPresence(directory: string, sessionId: string): PresenceReading | undefined {
+  return readSessionEndJob(directory, sessionId)?.presence;
 }
 
 /** Notification profile of a session-end action: OMC_NOTIFY_PROFILE, else the presence choice that notify() makes. */
@@ -990,7 +984,7 @@ function sessionEndProfileName(presence: PresenceReading | undefined): string | 
 
 export async function runSessionEndCallbacks(directory: string, sessionId: string, idempotencyKey?: string, strict = false): Promise<void> {
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
-  const profileName = sessionEndProfileName(await sessionEndPresence());
+  const profileName = sessionEndProfileName(sessionEndPresence(directory, sessionId));
   const config = getNotificationConfig(profileName);
   const platforms = config && hasExplicitNotificationConfig(profileName) ? getEnabledPlatforms(config, 'session-end') : [];
   const outcome = await runSessionEndDeferredAction({ name: 'legacy-callback', class: 'best-effort', idempotencyKey, payload: { skipPlatforms: platforms.length > 0 ? getLegacyPlatformsCoveredByNotifications(platforms) : [], idempotencyKey }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'legacy-callback', class: 'best-effort', idempotencyKey, payload: { idempotencyKey }, budgetMs: 2_000 } });
@@ -998,7 +992,7 @@ export async function runSessionEndCallbacks(directory: string, sessionId: strin
 }
 
 export async function runSessionEndNotifications(directory: string, sessionId: string, strict = false): Promise<void> {
-  const presence = await sessionEndPresence();
+  const presence = sessionEndPresence(directory, sessionId);
   const profileName = sessionEndProfileName(presence);
   const config = getNotificationConfig(profileName);
   if (!config || !hasExplicitNotificationConfig(profileName)) return;

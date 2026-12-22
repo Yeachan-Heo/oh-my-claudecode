@@ -57,6 +57,8 @@ const POWERSHELL_TIMEOUT_MS = 5000;
 const HINT_REUSE_MS = 30_000;
 // All sources of one reading share this budget, so a slow source cannot hold a hook past its timeout.
 const READ_BUDGET_MS = 2500;
+/** Budget of the one reading a session-end job takes in its worker, before its callback and notification actions. */
+export const SESSION_END_READ_BUDGET_MS = 1_500;
 /** Environment a notification process needs to take a presence reading (no hint switch: notify() does not read it). */
 export const PRESENCE_ENVIRONMENT_KEYS = [
   "OMC_PRESENCE_GATE",
@@ -224,6 +226,30 @@ export function presenceSkipEvents(env: NodeJS.ProcessEnv = process.env): Readon
       .map((name) => name.trim())
       .filter((name) => name !== "" && !NEVER_SKIPPED_EVENTS.has(name)),
   );
+}
+
+/** Environment a process needs to take a presence reading: the switches, and the inputs of the tmux, X11 and ssh sources. Empty without a switch. */
+export function presenceEnvironmentKeys(env: NodeJS.ProcessEnv = process.env): string[] {
+  if (!PRESENCE_ENVIRONMENT_KEYS.some((key) => env[key] !== undefined)) return [];
+  return [...PRESENCE_ENVIRONMENT_KEYS, "TMUX", "DISPLAY", ...(env.OMC_PRESENCE_CMD !== undefined ? ["SSH_AUTH_SOCK"] : [])];
+}
+
+/** Whether a session-end action needs the job's reading: a profile choice without OMC_NOTIFY_PROFILE (callback, notification), or the gate on session-end (notification). */
+export function sessionEndPresenceNeeded(actionName: "callback" | "notification"): boolean {
+  if (!process.env.OMC_NOTIFY_PROFILE && presenceProfilesConfigured()) return true;
+  return actionName === "notification" && presenceGateEnabled() && presenceSkipEvents().has("session-end");
+}
+
+/** Whether the presence gate skips an event for a reading: the gate is on, the event is listed, and the user is `active`. */
+export function presenceGateSkips(event: string, state: PresenceState): boolean {
+  return state === "active" && presenceGateEnabled() && presenceSkipEvents().has(event);
+}
+
+/** The session-end reading: at most SESSION_END_READ_BUDGET_MS, and never past the job deadline. */
+export async function readSessionEndPresence(deadlineAt: number): Promise<PresenceReading> {
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 0) return { state: "unknown", source: "none" };
+  return readPresence({ budgetMs: Math.min(SESSION_END_READ_BUDGET_MS, remaining) });
 }
 
 /** Profile choice by presence applies only when both profile names are set. */
