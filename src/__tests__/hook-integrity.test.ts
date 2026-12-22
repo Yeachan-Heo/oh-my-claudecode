@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   checkFile,
@@ -14,7 +15,7 @@ import {
 } from '../../scripts/lib/hook-integrity.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { getOmcRoot } from '../lib/worktree-paths.js';
-import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand, packagePluginRoot } from '../cli/commands/hook-integrity.js';
+import { defaultPluginRoot, hookIntegrityStoreCommand, hookIntegrityVerifyCommand, packagePluginRoot } from '../cli/commands/hook-integrity.js';
 
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce). Each test builds a small plugin root in a temp dir: hooks/hooks.json registers
 // a.mjs under PreToolUse and b.mjs under PostToolUse, both run through the real scripts/run.cjs of this repository. Every hook
@@ -400,6 +401,13 @@ describe('hook integrity baseline and verification', () => {
     expect(packagePluginRoot(join(root, 'nothing', 'here'))).toBeNull();
   });
 
+  it('the default plugin root of the built CLI is the plugin above bridge/cli.cjs, not a fixed climb from the source tree', () => {
+    const bridge = join(plugin, 'bridge');
+    mkdirSync(bridge, { recursive: true });
+    // The bundle is <plugin>/bridge/cli.cjs. A fixed climb of three directories from src/cli/commands ends above this plugin.
+    expect(defaultPluginRoot(pathToFileURL(join(bridge, 'cli.cjs')).href)).toBe(plugin);
+  });
+
   it('enforce: a hook changed after a version change runs until a baseline of the new version is stored', async () => {
     const sr = await stateRoot();
     storeBaseline(plugin, sr);
@@ -442,7 +450,9 @@ describe('hook integrity baseline and verification', () => {
     });
     const off = start({ OMC_STATE_DIR: join(root, 'state-off') });
     expect(off.status).toBe(0);
-    expect(existsSync(join(root, 'state-off', 'hook-integrity'))).toBe(false);
+    // The baseline sits under <state root>/<project id>/hook-integrity, so no path under the switched-off state directory may name it.
+    const offEntries = existsSync(join(root, 'state-off')) ? readdirSync(join(root, 'state-off'), { recursive: true }) : [];
+    expect(offEntries.some((entry) => String(entry).split(/[\\/]/).includes('hook-integrity'))).toBe(false);
     const on = start({ OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'warn' });
     expect(on.status).toBe(0);
     const baseline = readBaseline(await resolveOmcStateRoot(REPO_ROOT), REPO_ROOT);

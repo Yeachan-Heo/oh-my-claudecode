@@ -38,10 +38,15 @@ export function packagePluginRoot(fromDir: string): string | null {
   }
 }
 
+/** The plugin root above the module at `moduleUrl`: the built CLI sits in <plugin>/bridge, the source in src/cli/commands. */
+export function defaultPluginRoot(moduleUrl: string): string | null {
+  return packagePluginRoot(dirname(fileURLToPath(moduleUrl)));
+}
+
 function pluginRoot(options: HookIntegrityOptions): string | null {
   if (options.root) return resolve(options.root);
   if (process.env.CLAUDE_PLUGIN_ROOT) return resolve(process.env.CLAUDE_PLUGIN_ROOT);
-  return packagePluginRoot(dirname(fileURLToPath(import.meta.url)));
+  return defaultPluginRoot(import.meta.url);
 }
 
 const NO_PLUGIN_ROOT = 'omc hook-integrity: no plugin root found (pass --root or set CLAUDE_PLUGIN_ROOT)';
