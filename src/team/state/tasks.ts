@@ -329,6 +329,8 @@ interface TransitionDeps extends ClaimTaskDeps {
     cwd: string,
   ) => Promise<unknown>;
   markTaskCompleted: (teamName: string, taskId: string, cwd: string) => Promise<void>;
+  /** Metadata a completion records: the owner's worktree HEAD, which a stacked dependent starts from. */
+  completionMetadata?: (ownerName: string) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
 }
 
 function hasValidLease(claim: TeamTaskV2['claim']): claim is NonNullable<TeamTaskV2['claim']> {
@@ -364,6 +366,8 @@ export async function transitionTaskStatus(
     }
     if (Date.parse(v.claim.leased_until) <= Date.now()) return { ok: false as const, error: 'lease_expired' as const };
 
+    // A completion records the owner's HEAD; it overrides a caller's value under the same key.
+    const completion = to === 'completed' && v.owner ? await deps.completionMetadata?.(v.owner) : undefined;
     const normalizedResult = typeof terminalData?.result === 'string' ? terminalData.result : undefined;
     const normalizedError = typeof terminalData?.error === 'string' ? terminalData.error : undefined;
     const delegationCompliance = to === 'completed'
@@ -389,8 +393,8 @@ export async function transitionTaskStatus(
       claim: undefined,
       last_claim_launch_attempt_id: v.claim.launch_attempt_id,
       version: v.version + 1,
-      ...(terminalData && 'metadata' in terminalData && terminalData.metadata
-        ? { metadata: { ...(v.metadata ?? {}), ...terminalData.metadata } }
+      ...(terminalData?.metadata || completion
+        ? { metadata: { ...(v.metadata ?? {}), ...terminalData?.metadata, ...completion } }
         : {}),
     };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));

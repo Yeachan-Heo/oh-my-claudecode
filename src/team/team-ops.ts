@@ -15,7 +15,13 @@ import { appendFile, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promi
 import { dirname, join } from 'node:path';
 
 import { TeamPaths, absPath } from './state-paths.js';
-import { advanceWorkerWorktreeToBase, isStackBaseEnabled } from './git-worktree.js';
+import {
+  advanceWorkerWorktreeToBase,
+  assertWorkerWorktreeHasBase,
+  getWorktreePath,
+  isStackBaseEnabled,
+  workerWorktreeHead,
+} from './git-worktree.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
@@ -83,7 +89,6 @@ import {
   type PublishTaskRecoveryCheckpointInput,
 } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
-import { workerWorktreeHead } from './git-worktree.js';
 
 // Re-export types for consumers
 export type {
@@ -694,13 +699,22 @@ export async function teamUpdateTask(
 }
 
 /**
- * Owner of the base task of a stacked task: undefined when the task has no base, null when the base has no owner yet.
+ * The base task of a stacked task, undefined when the task has no base. `owner` is null while the base has no owner;
+ * `completionCommit` is the owner's HEAD recorded when the base completed, undefined when nothing was recorded.
  */
-async function readStackBaseOwner(teamName: string, taskId: string, cwd: string): Promise<string | null | undefined> {
+interface StackBase {
+  id: string;
+  owner: string | null;
+  completionCommit: string | undefined;
+}
+
+async function readStackBase(teamName: string, taskId: string, cwd: string): Promise<StackBase | undefined> {
   const task = await teamReadTask(teamName, taskId, cwd);
   if (!task?.base_task_id) return undefined;
   const base = await teamReadTask(teamName, task.base_task_id, cwd);
-  return base?.owner ?? null;
+  const recorded = base?.metadata?.worktree_completion_commit;
+  const completionCommit = typeof recorded === 'string' && recorded.trim() !== '' ? recorded.trim() : undefined;
+  return { id: task.base_task_id, owner: base?.owner ?? null, completionCommit };
 }
 
 /**
@@ -755,7 +769,7 @@ export async function teamClaimTask(
   expectedVersion: number | null,
   cwd: string,
 ): Promise<ClaimTaskResult> {
-  const baseOwner = await readStackBaseOwner(teamName, taskId, cwd);
+  const stackBase = await readStackBase(teamName, taskId, cwd);
   const config = await teamReadConfig(teamName, cwd);
   const governance = normalizeTeamGovernance(config?.governance, config?.policy);
   if (governance.plan_approval_required) {
@@ -797,13 +811,20 @@ export async function teamClaimTask(
       return head ? { worktree_baseline_commit: head } : undefined;
     },
     prepareWorktree: () => {
-      if (baseOwner === undefined) return undefined;
-      if (baseOwner === null) return 'the base task has no owner yet';
+      if (stackBase === undefined) return undefined;
+      if (stackBase.owner === null) return 'the base task has no owner yet';
       // The claim runs in the worker pane, which does not carry the leader's switch. Creation is the gate.
-      // A worker that owns the base is already on its own base commit (a resumed branch has no omc-team name).
-      if (baseOwner === workerName) return undefined;
+      if (stackBase.completionCommit === undefined) {
+        return `the base task ${stackBase.id} has no completion commit: its worker had no worktree when it completed. `
+          + 'Complete the base task from a worker that has a worktree, or create this task without base_task_id.';
+      }
       try {
-        advanceWorkerWorktreeToBase(teamName, workerName, cwd, baseOwner);
+        // The base is the commit the base task completed with, never the owner's live HEAD, which moves on afterwards.
+        if (stackBase.owner === workerName) {
+          assertWorkerWorktreeHasBase(teamName, workerName, cwd, stackBase.completionCommit);
+        } else {
+          advanceWorkerWorktreeToBase(teamName, workerName, cwd, stackBase.completionCommit);
+        }
         return undefined;
       } catch (error) {
         return error instanceof Error ? error.message : String(error);
@@ -822,6 +843,11 @@ export async function teamTransitionTaskStatus(
   terminalData?: { result?: string; error?: string; metadata?: Record<string, unknown> },
 ): Promise<TransitionTaskResult> {
   return transitionTaskStatusImpl(taskId, from, to, claimToken, terminalData, {
+    completionMetadata: (ownerName) => {
+      // The owner's worktree is found by its canonical path, as the claim of a stacked dependent finds the base.
+      const head = workerWorktreeHead(getWorktreePath(cwd, teamName, ownerName));
+      return head ? { worktree_completion_commit: head } : undefined;
+    },
     teamName,
     cwd,
     readTask: teamReadTask,

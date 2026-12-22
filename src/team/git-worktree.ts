@@ -692,36 +692,26 @@ function isAncestorCommit(cwd: string, ancestor: string, descendant: string): bo
   }
 }
 
-/**
- * The ref that holds a base worker's commits. A live worktree decides: its HEAD commit, wherever the worker has moved it
- * (a branch created after the start, or a detached HEAD). Without a worktree, the branch recorded when it was created
- * (a resumed branch keeps its own name), else the generated worker branch. Returns undefined when none of them exists.
- */
-function resolveWorkerBaseRef(repoRoot: string, teamName: string, workerName: string): string | undefined {
-  const wtPath = getWorktreePath(repoRoot, teamName, workerName);
-  if (existsSync(wtPath)) return workerWorktreeHead(wtPath);
-  const recorded = readMetadata(repoRoot, teamName).find(entry => entry.workerName === workerName);
-  if (recorded && recorded.branch && localBranchExists(repoRoot, recorded.branch)) return recorded.branch;
-  const generated = getBranchName(teamName, workerName);
-  return localBranchExists(repoRoot, generated) ? generated : undefined;
+/** The stack_base_unavailable error a stacked claim reports, with the reason in its message. */
+function stackBaseUnavailable(reason: string): Error {
+  const error = new Error(`stack_base_unavailable: ${reason}`);
+  (error as Error & { code?: string }).code = 'stack_base_unavailable';
+  return error;
 }
 
 /**
- * Fast-forward a clean worker worktree onto the branch of the worker that owns its base task, so a stacked
- * task starts from that worker's commits. Throws stack_base_unavailable when the worktree is missing or dirty,
- * the base worker has no branch or worktree, or HEAD and the base have diverged. A worktree that already holds
- * the base commit is left as it is. Never rebases or merges.
+ * Fast-forward a clean worker worktree onto the completion commit of the base task (baseRef), so a stacked task
+ * starts from exactly that commit. Throws stack_base_unavailable when the worktree is missing or dirty, or HEAD and
+ * the base commit have diverged. A worktree that already holds the base commit is left as it is. Never rebases or merges.
  */
 export function advanceWorkerWorktreeToBase(
   teamName: string,
   workerName: string,
   repoRoot: string,
-  baseWorkerName: string,
+  baseRef: string,
 ): void {
   const fail = (reason: string): never => {
-    const error = new Error(`stack_base_unavailable: ${reason}`);
-    (error as Error & { code?: string }).code = 'stack_base_unavailable';
-    throw error;
+    throw stackBaseUnavailable(reason);
   };
   const wtPath = getWorktreePath(repoRoot, teamName, workerName);
   if (!existsSync(wtPath)) fail(`no worktree for ${workerName}`);
@@ -752,8 +742,6 @@ export function advanceWorkerWorktreeToBase(
       fail(`agents_dirty: ${workerName} edited the managed root AGENTS.md`);
     }
   }
-  const baseRef = resolveWorkerBaseRef(repoRoot, teamName, baseWorkerName)
-    ?? fail(`base worker ${baseWorkerName} has no branch or worktree`);
   if (isAncestorCommit(wtPath, baseRef, 'HEAD')) return;
   if (!isAncestorCommit(wtPath, 'HEAD', baseRef)) fail(`HEAD of ${workerName} has diverged from ${baseRef}`);
   // A root AGENTS.md change in the base would block the fast-forward over the overlay: restore the original before
@@ -772,6 +760,21 @@ export function advanceWorkerWorktreeToBase(
     return;
   }
   git(repoRoot, ['merge', '--ff-only', baseRef], wtPath);
+}
+
+/**
+ * Claim check for the worker that owns the base task: its HEAD must already hold the base's completion commit. Its
+ * worktree is left as it is, since it may hold the worker's own later commits. Throws stack_base_unavailable otherwise.
+ */
+export function assertWorkerWorktreeHasBase(teamName: string, workerName: string, repoRoot: string, baseRef: string): void {
+  const wtPath = getWorktreePath(repoRoot, teamName, workerName);
+  if (!existsSync(wtPath)) throw stackBaseUnavailable(`no worktree for ${workerName}`);
+  if (!isAncestorCommit(wtPath, baseRef, 'HEAD')) {
+    throw stackBaseUnavailable(
+      `HEAD of ${workerName} does not contain the base commit ${baseRef}, the commit the base task completed with. `
+      + 'Put the work of this task on a branch that starts from that commit, or give the task to another worker.',
+    );
+  }
 }
 
 /**

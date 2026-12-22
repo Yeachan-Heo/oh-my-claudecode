@@ -180,7 +180,7 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
     });
 
-    it('withdraws the claim when the base branch does not exist', async () => {
+    it('withdraws the claim when the base task completed without a worker worktree', async () => {
       writeTeamConfig(repo, 'named');
       ensureWorkerWorktree(teamName, 'worker-2', repo, { mode: 'named', requireCleanLeader: false });
       await teamCreateTask(teamName, { subject: 'base', description: 'base work', status: 'pending' }, repo);
@@ -194,12 +194,14 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(claimed).toMatchObject({
         ok: false,
         error: 'stack_base_unavailable',
-        reason: expect.stringMatching(/base worker worker-1 has no branch or worktree/),
+        reason: expect.stringMatching(/has no completion commit/),
       });
     });
   });
 
-  async function completedBaseWithDependent(): Promise<{
+  async function completedBaseWithDependent(
+    workBeforeCompletion: (base: EnsureWorkerWorktreeResult) => string = (base) => commitFile(base.path, 'base.txt', 'base\n', 'Base work'),
+  ): Promise<{
     base: EnsureWorkerWorktreeResult;
     dependent: EnsureWorkerWorktreeResult;
     baseCommit: string;
@@ -216,7 +218,7 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
     await teamCreateTask(teamName, { subject: 'base', description: 'base work', status: 'pending' }, repo);
     const baseClaim = await teamClaimTask(teamName, '1', 'worker-1', null, repo);
     if (!baseClaim.ok) throw new Error(`base claim failed: ${baseClaim.error}`);
-    const baseCommit = commitFile(base.path, 'base.txt', 'base\n', 'Base work');
+    const baseCommit = workBeforeCompletion(base);
     await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', baseClaim.claimToken, repo);
     await teamCreateTask(teamName, {
       subject: 'dependent', description: 'layer two', status: 'pending', depends_on: ['1'], base_task_id: '1',
@@ -225,22 +227,61 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
   }
 
   describe('claim starts from the base worker live HEAD', () => {
-    it('starts a stacked task from the base commit on a branch the base worker created after the start', async () => {
-      const { base, dependent } = await completedBaseWithDependent();
-      git(base.path, ['checkout', '-q', '-b', 'feat/moved-on']);
-      const laterCommit = commitFile(base.path, 'later.txt', 'later\n', 'Base work on a new branch');
+    it('starts a stacked task from the commit of a branch the base worker created before completing', async () => {
+      const { dependent, baseCommit } = await completedBaseWithDependent((base) => {
+        git(base.path, ['checkout', '-q', '-b', 'feat/moved-on']);
+        return commitFile(base.path, 'later.txt', 'later\n', 'Base work on a new branch');
+      });
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
       expect(claimed).toMatchObject({ ok: true });
-      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(laterCommit);
+      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
     });
 
-    it('starts a stacked task from the base commit when the base worker HEAD is detached', async () => {
-      const { base, dependent } = await completedBaseWithDependent();
-      git(base.path, ['checkout', '-q', '--detach']);
-      const detachedCommit = commitFile(base.path, 'later.txt', 'later\n', 'Base work detached');
+    it('starts a stacked task from the base commit when the base worker HEAD was detached before completing', async () => {
+      const { dependent, baseCommit } = await completedBaseWithDependent((base) => {
+        git(base.path, ['checkout', '-q', '--detach']);
+        return commitFile(base.path, 'later.txt', 'later\n', 'Base work detached');
+      });
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
       expect(claimed).toMatchObject({ ok: true });
-      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(detachedCommit);
+      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
+    });
+  });
+
+  describe('completion commit of the base task', () => {
+    it('records the base worker HEAD as the completion commit of the base task', async () => {
+      const { baseCommit } = await completedBaseWithDependent();
+      await expect(teamReadTask(teamName, '1', repo)).resolves.toMatchObject({
+        metadata: { worktree_completion_commit: baseCommit },
+      });
+    });
+
+    it('starts the dependent from the completion commit when the base worker branches from main and commits', async () => {
+      const { base, dependent, baseCommit } = await completedBaseWithDependent();
+      git(base.path, ['checkout', '-q', '-b', 'feat/three', 'HEAD~1']);
+      commitFile(base.path, 'three.txt', 'three\n', 'Unrelated base work');
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({ ok: true });
+      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
+    });
+
+    it('gives the dependent exactly the completion commit when the base worker takes its next task on the same branch', async () => {
+      const { base, dependent, baseCommit } = await completedBaseWithDependent();
+      commitFile(base.path, 'next.txt', 'next\n', 'Next task on the same branch');
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({ ok: true });
+      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
+    });
+
+    it('refuses a claim by the base owner whose HEAD no longer holds the completion commit', async () => {
+      const { base } = await completedBaseWithDependent();
+      git(base.path, ['checkout', '-q', '-b', 'feat/three', 'HEAD~1']);
+      const claimed = await teamClaimTask(teamName, '2', 'worker-1', null, repo);
+      expect(claimed).toMatchObject({
+        ok: false,
+        error: 'stack_base_unavailable',
+        reason: expect.stringMatching(/does not contain the base commit/),
+      });
     });
   });
 
