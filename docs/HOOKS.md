@@ -154,6 +154,8 @@ The exact canonical shipped script runs in the trusted Worker path; untrusted pa
 With `OMC_SHELL_CHECKS=1` it also checks Bash and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
 With `OMC_ROOT_SEARCH_GUARD=1` it refuses `Grep`, `Glob` and `Bash` searches that read the filesystem root, the home directory or a directory above it (`scripts/lib/root-search.mjs`; the rule for broad directories is in `scripts/lib/broad-directory.mjs`). A refused Bash command can run once with the prefix `OMC_ALLOW_ROOT_SEARCH=1`. Limits: a search that `find -exec`, `xargs` or `env -S` runs, a script run by file name, and a search after a `cd` to a directory the guard cannot name are not read.
 
+With `OMC_CLI_REDIRECTION_GUARD=1` the `omc` CLI bypass of the goal guard (`omc cancel`, `omc state ...`, `omc ultragoal status|checkpoint|record-user-blocker`, see `scripts/lib/omc-cli-match.mjs`) refuses a command with a `<` or `>` outside quotes, such as `omc cancel 2>/dev/null`. Without the switch such a command passes, as before. Text inside quotes is argument text and passes either way. The same switch applies to `omc ultragoal record-user-blocker` in PostToolUse: with a redirection the call leaves no blocker mark for the AskUserQuestion guard (`OMC_ULTRAGOAL_ASK_GUARD=1`, written by `post-tool-verifier.mjs`), so the next question stays refused.
+
 The agent-spawn preflight context gate (`evaluateAgentHeavyPreflight` in `scripts/lib/pre-tool-enforcer-preflight.mjs`) was removed. `Agent` calls were never blocked by it, and a `Task` call is no longer blocked from the transcript context percentage. `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` is retired and has no effect; a SessionStart with it set prints a notice. To guard context near the end of a session, set `OMC_CONTEXT_GUARD_THRESHOLD` for `context-guard-stop.mjs` (see [Stop](#stop)).
 
 ### Denial counter
@@ -443,6 +445,14 @@ The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry f
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PLAN_TURN_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+#### Test summaries in progress detection (`scripts/lib/jev-progress.mjs`)
+
+The Stop guard of an ultragoal counts a test run as progress when its output has a summary such as `5 tests passed` or `1 failing`. The singular form `1 test passed` counts only with the switch below.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_JEV_PROGRESS_SINGULAR_TESTS` | (unset) | `1` reads the singular `test` in a summary (`1 test passed`) like `tests`. Any other value leaves it off. |
 
 ### SessionEnd
 
@@ -1020,7 +1030,7 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 - The result keeps its shape: a string stays a string, an array an array, an object keeps its keys and their types. For an MCP tool (`mcp__` name) whose result is an object with a `content` array, the replacement is the masked `content` array.
 - The data of an image (`type: "image"`) and every string of an object flagged `isImage: true` are not masked.
 - The masking of one result has a time budget of 3 seconds. A part that is not scanned in time is replaced by `[output withheld: not scanned]`, and the hook writes a row to `state/tool-output-redact/redact.jsonl` in the OMC state directory (tool name, size, reason `budget`). The log holds names, sizes and reasons, never the text. There is no size limit: a result is scanned until the budget is spent. A tool whose replacement the host rejects is listed in `NO_REPLACE` (`scripts/lib/tool-output-redact.mjs`); its result is never replaced, and a credential found in it gives the message the notice `[REDACT] <tool> output contains a credential pattern and could not be masked`.
-- The message the hook writes is masked with the same profile. If masking fails, the result is kept as it is and the message gets `[REDACT] masking failed`.
+- The message the hook writes is masked with the same profile. If masking fails, no text is returned unmasked: the result is replaced by the notice `[REDACT] masking failed` (every text value; the keys and the `type` of a block stay), and the message is the notice alone. A tool in `NO_REPLACE` keeps its result, as above.
 - The hook reads the original result for its own checks (for example the write failure detection), never the masked one.
 - Known effect on editing: after a `Read` of a file that holds a secret, the model sees the masked text. An `Edit` whose `old_string` copies that text with the mask does not match the file. The host's telemetry still records the original input and output; the plugin does not change that.
 - When the host stores a large result (over 30 000 characters) in a file and gives the model a reference to it, the hook masks the text it receives, not that file. This is the expected behaviour; the probe (`OMC_PROBE_TOOL_RESPONSE`) is the way to confirm it on a live session.
@@ -1276,6 +1286,15 @@ Both features are off unless their variable is set; the command is not registere
 |----------|---------|-------------|
 | `OMC_CRON` | (unset) | `1` registers `omc cron`. `omc cron add` writes `OMC_CRON=1` into the scheduled command (crontab line, or the `cmd /c` task on Windows), so the host scheduler runs the job without the switch in its own environment. |
 | `OMC_PLANS` | (unset) | `1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders. |
+
+## Prompt Prerequisite Switches
+
+The prompt prerequisites hook (`src/hooks/prompt-prerequisites`) reads these variables. Each changes nothing unless it is set to `1`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PROMPT_PREREQUISITES_SKIP_FENCES` | (unset) | `1` ignores a heading inside a fenced code block (a backtick or tilde fence closes by the CommonMark rules), so such a heading neither starts nor ends a section. Unset, a heading inside a fence counts, as before. Skipping fences can hide a required section: a fence left open hides every later section. |
+| `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` | (unset) | `1` treats a single-segment absolute token without an extension, such as `/ralph` or `/Makefile`, as a slash command and not as a required file. Unset, such a token is a required file path, as before. `./Makefile` and absolute paths with more than one segment or an extension are required paths in both cases. |
 
 ## Autopilot Switches
 
