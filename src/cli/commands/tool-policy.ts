@@ -1,4 +1,4 @@
-import { existsSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
@@ -56,11 +56,38 @@ export function toolPolicyShow(name: string, ctx: ToolPolicyContext): number {
   return 0;
 }
 
-/** Enables or disables a policy in one switch file (project, local or user). */
+// The switch files (project, local, user) that list the policy as enabled.
+function filesEnabling(name: string, cwd: string, home: string): string[] {
+  return (SCOPES as string[])
+    .map((scope) => scopePath(scope, cwd, home) as string)
+    .filter((path) => {
+      if (!existsSync(path)) return false;
+      try {
+        const data = JSON.parse(readFileSync(path, "utf8"));
+        return Array.isArray(data.enabledPolicies) && data.enabledPolicies.includes(name);
+      } catch {
+        return false;
+      }
+    });
+}
+
+/** Enables or disables a policy in one switch file (project, local or user). Disabling fails while another file still enables it. */
 export function toolPolicySetEnabled(name: string, scope: string, enabled: boolean, ctx: ToolPolicyContext): number {
   const out = printerOf(ctx);
+  const home = homeOf(ctx);
   try {
-    const path = setPolicyEnabled({ cwd: ctx.cwd, home: homeOf(ctx), scope, name, enabled });
+    const path = setPolicyEnabled({ cwd: ctx.cwd, home, scope, name, enabled });
+    if (!enabled) {
+      const holders = filesEnabling(name, ctx.cwd, home);
+      if (holders.length > 0) {
+        out(`omc tool-policy: ${name} stays enabled by ${holders.join(", ")}; disable it in that file`);
+        return 1;
+      }
+      if (!existsSync(path)) {
+        out(`${name} is not enabled in ${path}`);
+        return 0;
+      }
+    }
     out(`${enabled ? "enabled" : "disabled"} ${name} in ${path}`);
     return 0;
   } catch (error) {

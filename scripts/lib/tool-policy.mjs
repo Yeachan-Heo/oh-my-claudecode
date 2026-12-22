@@ -90,6 +90,9 @@ export function setPolicyEnabled({ cwd, home = homedir(), scope, name, enabled }
   if (existsSync(path)) {
     data = readScope(path);
     if (data === null) throw new Error(`${path} does not read as a JSON object`);
+  } else if (!enabled) {
+    // Disabling a policy that has no switch file here writes nothing: there is no entry to remove.
+    return path;
   }
   const current = Array.isArray(data.enabledPolicies) ? data.enabledPolicies.filter((value) => typeof value === 'string') : [];
   data.enabledPolicies = enabled ? [...new Set([...current, name])] : current.filter((value) => value !== name);
