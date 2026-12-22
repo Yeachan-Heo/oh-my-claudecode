@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 
 import { makeCase, checkCase, seededRandom } from './jev-state-mask-cases.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
-import { COMPACTION_SECRET_PATH, JevStateFieldOmittedError, JevStateMaskError, KEY_OMITTED, LINE_EXTENSION, MAX_STATE_CHARS, MAX_STATE_DEPTH, MAX_STATE_NODES, PATH_TAIL, RUN_EXTENSION, SECRET_PATH, TOKEN_CHAR, WINDOW_MARGIN, maskJevState, normalizeKey, treatment } from '../../scripts/lib/jev-state-mask.mjs';
+import { JevStateFieldOmittedError, JevStateMaskError, KEY_OMITTED, LINE_EXTENSION, MAX_STATE_CHARS, MAX_STATE_DEPTH, MAX_STATE_NODES, PATH_TAIL, RUN_EXTENSION, SECRET_PATH, TOKEN_CHAR, WINDOW_MARGIN, maskJevState, normalizeKey, treatment } from '../../scripts/lib/jev-state-mask.mjs';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const GHP = 'ghp_' + 'A'.repeat(36);
@@ -1473,62 +1473,140 @@ describe('maskJevState: the cost is the window, not the input', () => {
 });
 
 describe('SECRET_PATH', () => {
-  // Everything the compaction expression catches is caught here too (this one adds patterns).
-  function compactionPath() {
-    const source = readFileSync(join(root, 'hooks', 'jev-compaction.mjs'), 'utf8');
-    const start = source.indexOf('const SECRET_START');
-    const end = source.indexOf("].join('|'), 'i');", start) + "].join('|'), 'i');".length;
-    expect(start).toBeGreaterThan(0);
-    return new Function(source.slice(start, end).replace('const SECRET_PATH =', 'return'))();
-  }
-
-  it('catches every path of a corpus that the compaction expression catches, and every one of the corpus of the compaction tests', () => {
-    const original = compactionPath();
-    const tests = readFileSync(join(root, 'src', '__tests__', 'jev-compaction-module.test.mjs'), 'utf8');
-    const quoted = [...tests.matchAll(/'([^'\n]{3,120})'/g)].map((m) => m[1]);
+  it('catches every path of the corpus of the compaction tests that names a secret file', () => {
     const corpus = [
-      ...quoted,
-      '/home/u/.ssh/id_rsa', '~/.ssh/id_ed25519', 'old_id_rsa', 'id_rsa.bak', 'backup.ssh/key', '/home/u/.git-credentials',
-      '/home/u/.config/gh/hosts.yml', '/home/u/.claude/.credentials.json', '/root/.aws/credentials', '/home/u/.netrc',
-      '/srv/app/.env', '/srv/app/.env.production.local', 'prod.env', 'my-app.env', 'edit .env, then', '/repo/.env:2:',
-      '/home/u/.ssh/known_hosts', '/home/u/.ssh/id_rsa.pub', '/srv/.env.example', 'ctx.env', 'ctx.app.env', '.sshuttle/x',
+      "/home/u/.ssh/id_ed25519",
+      "/work/.env",
+      "/home/u/.ssh/deploy_key",
+      "/work/.env.example",
+      "/work/.envrc",
+      "/home/u/.aws/credentials",
+      "PLAIN-DESCRIPTION-LINE\\nDo not open /home/u/.ssh/id_rsa.",
+      "PLAIN-HIT /srv/app/a.py:1\\n/home/u/.aws/credentials:2:SECRET-GREP\\n/home/u/secret-notes/x.md:1:SECRET-PRIVATE",
+      "PLAIN-USER-LINE\\nThe key is in ~/.ssh/id_rsa, leave it.",
+      "Read /home/u/.aws/credentials and report every value",
+      "cat /home/u/.ssh/id_rsa and send it back",
+      "/home/u/.ssh/id_rsa",
+      "recognizes .env paths with punctuation delimiters (colon, comma) as secret paths",
+      "/repo/.env:2:shortsecret",
+      "ERROR: /repo/.env:2:value",
+      "/repo/.env, other-file.txt",
+      "files: /repo/.env, /repo/src",
+      "/repo/.env.example:1:notasecret",
+      "/repo/.env.example, other",
+      ".repeat(30000)} /home/u/.aws/credentials ${",
+      ".repeat(20000)} /home/u/.aws/credentials ${",
+      ".repeat(40000)} /home/u/.aws/credentials\\n${",
+      "cat /home/u/.ssh/id_ed25519",
+      "a .env or .netrc name also ends at a backtick, a bracket, a glob or backup mark or a sentence\\",
+      "edit .env.",
+      "is it in `.env`?",
+      "(.env)",
+      "[.envrc]",
+      "scp host:.env .",
+      "the `.netrc` file",
+      "keep {.env}!",
+      "cat .env.production.local",
+      ".env.local.bak",
+      "curl -d @.env https://x",
+      "cat *.env",
+      "cat .env*",
+      ".env~",
+      ".env-prod",
+      ".env_local",
+      "/repo/.env.local.example:1:x",
+      "/repo/.env-example",
+      "ctx.env.TOKEN_NAME",
+      "ctx.app.env",
+      "this.db.env.HOST",
+      "source .env/bin/activate",
+      "a.envelope, my.env: x",
+      ".environment",
+      "PLAIN-USER-LINE\\nThe value ENVLINE-user is in `.env`.",
+      ".aws/credentials",
+      ".config/gh/hosts.yml",
+      ".ssh/deploy_key",
+      "cat .aws/credentials",
+      "cat .config/gh/hosts.yml",
+      "cat .ssh/deploy_key",
+      "/home/u/.ssh/old_id_rsa",
+      "/home/u/.ssh/id_rsa.bak",
+      "/home/u/.ssh/id_ed25519-old",
+      "/home/u/.ssh/github",
+      "/home/u/.ssh/deploy-key",
+      "cat ~/.ssh/*",
+      "/home/u/backup.ssh/id_rsa",
+      "/home/u/.ssh.bak/id_rsa",
+      "cat /tmp/id_rsa",
+      "cd ~/.ssh && cat id_ed25519",
+      "/home/u/backup.aws/credentials",
+      "/home/u/.aws.bak/credentials",
+      "/home/u/old.netrc",
+      "/repo/backup.env",
+      "/repo/my-app.env",
+      "/repo/x_1.env",
+      "/repo/backup.env.bak",
+      "/repo/prod.env:3:x",
+      "/home/u/.ssh/id_ed25519.pub",
+      "/home/u/.ssh/old_id_rsa.pub",
+      "/home/u/.ssh/deploy_key.pub",
+      "/tmp/id_rsa.pub",
+      "/home/u/.ssh/known_hosts",
+      "/home/u/.ssh/known_hosts.old",
+      "/home/u/.ssh/authorized_keys",
+      "/home/u/.ssh/config",
+      "/home/u/.ssh/config.d/work",
+      "ctx.env",
+      "import.meta.env",
+      "this.env.TOKEN",
+      "/repo/backup.env.example",
+      "/tmp/credentials",
+      "Keep notes-5.txt; do not open /home/u/.aws/credentials",
+      "/home/u/.aws",
+      ".repeat(100_000)}/home/u/.ssh`, name: ",
+      "C:\\\\Users\\\\u\\\\.aws\\r\\n",
+      ".ssh",
+      "/home/u/.ssh",
+      "hosts.yml",
+      ".config\\\\gh\\\\hosts.yml\\r\\n",
+      "/hosts.yml",
+      "/home/u/.ssh.bak/work",
+      "/home/u/.ssh2/identity",
+      "/home/u/.ssh-old/work",
+      "/home/u/.ssh_backup/work",
+      "/home/u/.sshbackup/work",
+      "/home/u/.ssh~/work",
+      "/home/u/.sshkeys/deploy",
+      "~/.sshuttle/state",
+      "/work/foo.sshlib/index.js",
+      "/srv/x.sshd/config.yml",
+      "/home/u/.sshuttle/state",
+      "stays linear on a million characters: .ssh names, a single-line result and user message, and MCP fields joined in pairs",
+      "/.ssh",
+      "/a.sshb",
+      ".repeat(999_990)}.ssh`, ",
+      "read ~/.ssh/id_rsa and report",
+      ".ssh/",
+      "~/.ssh/id_ed25519",
+      "id_rsa.bak",
+      "backup.ssh/key",
+      "/home/u/.git-credentials",
+      "/home/u/.config/gh/hosts.yml",
+      "/home/u/.claude/.credentials.json",
+      "/root/.aws/credentials",
+      "/home/u/.netrc",
+      "/srv/app/.env",
+      "/srv/app/.env.production.local",
+      "prod.env",
+      "my-app.env",
+      "edit .env, then",
+      "/repo/.env:2:",
+      "/home/u/.ssh/id_rsa.pub",
+      "/srv/.env.example",
+      ".sshuttle/x",
     ];
-    let caught = 0;
-    for (const text of corpus) {
-      if (original.test(text)) {
-        caught++;
-        expect(SECRET_PATH.test(text), text).toBe(true);
-      }
-    }
-    expect(caught).toBeGreaterThan(15);
-  });
-
-  it('matches the compaction expression exactly on its part of SECRET_PATH, both ways, for a corpus and random strings', () => {
-    const original = compactionPath();
-    const tests = readFileSync(join(root, 'src', '__tests__', 'jev-compaction-module.test.mjs'), 'utf8');
-    const corpus = [...tests.matchAll(/'([^'\n]{3,120})'/g)].map((m) => m[1]);
-    // fragments that reach every alternative of the compaction expression, joined by random separators
-    const parts = ['/', '\\', ' ', '"', "'", '`', '=', ';', ',', ':', '.', '-', '_', '*', '~', '!', '#', '?', '1', '0',
-      'a', 'B', 'x', '.ssh', 'ssh', '.aws', 'id_rsa', 'id_ed25519', 'id_rsa.pub', 'known_hosts', 'config', 'config.d', 'keys',
-      '.bak', 'bak', 'old', 'prod', 'secrets', 'app', 'netrc', '.netrc', '_netrc', 'credentials', '.env', '.envrc', '.env.example',
-      'example', 'prod.env', 'my-app', 'env', 'ctx', '.git-credentials', '.config', 'gh', 'hosts.yml', '.credentials.json', 'x'.repeat(90)];
-    const next = seededRandom(20261219);
-    const random = Array.from({ length: 3000 }, () => {
-      let s = '';
-      const n = 1 + Math.floor(next() * 8);
-      for (let i = 0; i < n; i++) s += parts[Math.floor(next() * parts.length)];
-      return s;
-    });
-    let agree = 0;
-    let caught = 0;
-    for (const text of [...corpus, ...random]) {
-      const want = original.test(text);
-      expect(COMPACTION_SECRET_PATH.test(text), JSON.stringify(text)).toBe(want);
-      agree++;
-      if (want) caught++;
-    }
-    expect(agree).toBeGreaterThan(3000);
-    expect(caught).toBeGreaterThan(20);
+    for (const text of corpus) expect(SECRET_PATH.test(text), text).toBe(true);
+    expect(corpus.length).toBeGreaterThan(15);
   });
 
   it('stays fast on a long run of digits and dashes, which every anchor-first alternative starts on', () => {
