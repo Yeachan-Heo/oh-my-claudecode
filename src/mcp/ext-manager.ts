@@ -10,6 +10,7 @@ import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotoc
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { loadUnifiedMcpRegistry, type UnifiedMcpRegistryEntry } from '../installer/mcp-registry.js';
+import { redactTokens } from '../notifications/redact.js';
 import { capToolText, frameUntrusted } from '../tools/tool-output.js';
 import type { ToolDef } from './tool-registry.js';
 
@@ -20,10 +21,14 @@ export type ExtEnv = Record<string, string | undefined>;
 const RESULT_LIMIT_BYTES = 64 * 1024;
 /** A proxied call that runs longer than this is answered with an error. */
 const CALL_LIMIT_MS = 60_000;
-/** Connecting to a started server, and listing its tools, may take this long. */
+/** Connecting to a started server, and listing its tools, may take this long unless the registry entry sets a timeout. */
 const START_LIMIT_MS = 15_000;
 const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 const TOOL_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+/** Names of flags and NAME=value pairs whose value is hidden when a registry entry is shown to the model. */
+const SECRET_NAME_PATTERN = /pass|secret|token|key|auth|credential|dsn|webhook/i;
+/** A URL in a registry entry: its userinfo, path, query and fragment are hidden; the scheme and host stay. */
+const URL_PATTERN = /([a-z][a-z0-9+.-]*:\/\/)(?:[^\s/@]*@)?([^\s/?#]*)\S*/gi;
 
 interface ActiveServer {
   client: Client;
@@ -62,8 +67,26 @@ function errorResult(text: string): ToolResult {
   return { content: [{ type: 'text', text }], isError: true };
 }
 
+/** Hides the secret in one part of a registry entry: URL userinfo, path and query, and the value of a secret-named NAME=value. */
+function maskPart(part: string): string {
+  const masked = redactTokens(part, { keyShapes: true }).replace(URL_PATTERN, '$1$2/...');
+  const eq = masked.indexOf('=');
+  return eq > 0 && SECRET_NAME_PATTERN.test(masked.slice(0, eq)) ? `${masked.slice(0, eq + 1)}****` : masked;
+}
+
+/**
+ * The entry as the model sees it: the command (or URL) and the arguments, secrets hidden. ext_search matches this text,
+ * so a query cannot find a hidden value.
+ */
 function describeEntry(entry: UnifiedMcpRegistryEntry): string {
-  return [entry.command ?? entry.url ?? '', ...(entry.args ?? [])].join(' ');
+  let maskNext = false;
+  return [entry.command ?? entry.url ?? '', ...(entry.args ?? [])]
+    .map((part) => {
+      const shown = maskNext ? '****' : maskPart(part);
+      maskNext = part.startsWith('-') && !part.includes('=') && SECRET_NAME_PATTERN.test(part);
+      return shown;
+    })
+    .join(' ');
 }
 
 function invalidArgs(error: z.ZodError): ToolResult {
@@ -74,13 +97,29 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** The text of a proxied result: text parts as they are, other parts as a marker. */
-function contentText(content: unknown): string {
-  if (!Array.isArray(content)) return '';
-  return content
-    .map((part: { type?: unknown; text?: unknown }) =>
-      part.type === 'text' && typeof part.text === 'string' ? part.text : `[${String(part.type)} content]`)
-    .join('\n');
+/**
+ * The text of a proxied result: text parts and the text of embedded resources as they are, other parts as a marker.
+ * A result with no text part carries its structured content as JSON.
+ */
+function contentText(result: { content?: unknown; structuredContent?: unknown }): string {
+  const parts: Array<{ type?: unknown; text?: unknown; resource?: { text?: unknown } }> = Array.isArray(result.content)
+    ? result.content
+    : [];
+  const texts: string[] = [];
+  let hasText = false;
+  for (const part of parts) {
+    if (part.type === 'text' && typeof part.text === 'string') {
+      texts.push(part.text);
+      hasText = true;
+    } else if (part.type === 'resource' && typeof part.resource?.text === 'string') {
+      texts.push(part.resource.text);
+      hasText = true;
+    } else {
+      texts.push(`[${String(part.type)} content]`);
+    }
+  }
+  if (!hasText && result.structuredContent !== undefined) texts.push(JSON.stringify(result.structuredContent));
+  return texts.join('\n');
 }
 
 /** Caps and frames a proxied result: the frame's own bytes count against the limit. */
@@ -88,6 +127,11 @@ function frameProxiedResult(text: string, tool: string): string {
   const meta = { tool, source: 'ext' };
   const overhead = Buffer.byteLength(frameUntrusted('', meta));
   return frameUntrusted(capToolText(text, RESULT_LIMIT_BYTES - overhead), meta);
+}
+
+/** An error that came from a server (a call or a start): framed and capped like a result, and still an error. */
+function frameError(text: string, tool: string): ToolResult {
+  return { content: [{ type: 'text', text: frameProxiedResult(text, tool) }], isError: true };
 }
 
 function proxiedTool(client: Client, remote: Tool, hostName: string): ToolDef {
@@ -104,13 +148,13 @@ function proxiedTool(client: Client, remote: Tool, hostName: string): ToolDef {
           undefined,
           { timeout: CALL_LIMIT_MS },
         );
-        const text = contentText((result as { content?: unknown }).content);
+        const text = contentText(result as { content?: unknown; structuredContent?: unknown });
         return {
           content: [{ type: 'text', text: frameProxiedResult(text, hostName) }],
           ...(result.isError === true ? { isError: true } : {}),
         };
       } catch (error) {
-        return errorResult(`Error: ${errorMessage(error)}`);
+        return frameError(`Error: ${errorMessage(error)}`, hostName);
       }
     },
   };
@@ -118,6 +162,15 @@ function proxiedTool(client: Client, remote: Tool, hostName: string): ToolDef {
 
 /** Starts a registry server, lists its tools and registers them under this server's names. */
 async function startServer(name: string, entry: UnifiedMcpRegistryEntry): Promise<ActiveServer> {
+  // The whole start, pagination included, ends at one deadline; each request gets what is left of it.
+  // The registry entry's timeout (seconds) sets the limit; without one, START_LIMIT_MS does.
+  const limitMs = entry.timeout !== undefined ? entry.timeout * 1000 : START_LIMIT_MS;
+  const deadline = Date.now() + limitMs;
+  const remaining = (): number => {
+    const ms = deadline - Date.now();
+    if (ms <= 0) throw new Error(`no answer within ${limitMs / 1000} s`);
+    return ms;
+  };
   const client = new Client({ name: 'omc-ext-manager', version: '1.0.0' });
   const transport = new StdioClientTransport({
     command: entry.command as string,
@@ -132,12 +185,18 @@ async function startServer(name: string, entry: UnifiedMcpRegistryEntry): Promis
     config.onChange();
   };
   try {
-    await client.connect(transport, { timeout: START_LIMIT_MS });
-    const listed = await client.listTools(undefined, { timeout: START_LIMIT_MS });
+    await client.connect(transport, { timeout: remaining() });
+    const listed: Tool[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await client.listTools(cursor ? { cursor } : undefined, { timeout: remaining() });
+      listed.push(...page.tools);
+      cursor = page.nextCursor;
+    } while (cursor);
     const taken = new Set(getExtTools().map((tool) => tool.name));
     const tools: ToolDef[] = [];
     const skipped: string[] = [];
-    for (const remote of listed.tools) {
+    for (const remote of listed) {
       const hostName = `ext__${name}__${remote.name}`;
       if (!TOOL_NAME_PATTERN.test(hostName) || taken.has(hostName)) {
         config.log(`${name}: tool ${remote.name} skipped: name ${hostName} is not usable`);
@@ -201,7 +260,7 @@ const extEnableTool: ToolDef = {
     try {
       server = await startServer(name, entry);
     } catch (error) {
-      return errorResult(`Error: ${name} did not start: ${errorMessage(error)}`);
+      return frameError(`Error: ${name} did not start: ${errorMessage(error)}`, 'ext_enable');
     } finally {
       starting.delete(name);
     }
