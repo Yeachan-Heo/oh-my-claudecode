@@ -25,7 +25,7 @@
 
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 export const BUCKETS = ['input', 'output', 'cacheCreation', 'cacheRead'];
 const PRICE_FIELDS = ['input', 'output', 'cacheWrite', 'cacheRead'];
@@ -178,6 +178,28 @@ export function scanTranscript({ stateRoot, key, transcriptPath, agent = 'main' 
 }
 
 /**
+ * Scans the main transcript and the subagent transcripts next to it
+ * (<dir>/<session>/subagents/agent-*.jsonl). Each subagent file has its own
+ * cursor, keyed by its file name, and its rows carry that name as `agent`.
+ * null when the main transcript is missing or unreadable; the caller degrades.
+ */
+export function scanSessionUsage({ stateRoot, key, transcriptPath }) {
+  const main = scanTranscript({ stateRoot, key, transcriptPath });
+  if (main === null) return null;
+  const dir = join(dirname(transcriptPath), basename(transcriptPath, '.jsonl'), 'subagents');
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return main;
+  }
+  for (const name of names.filter((entry) => /^agent-.+\.jsonl$/.test(entry)).sort()) {
+    scanTranscript({ stateRoot, key, transcriptPath: join(dir, name), agent: name.slice(0, -'.jsonl'.length) });
+  }
+  return main;
+}
+
+/**
  * Rows of the ledger: the last row per message id in each session file.
  * @param {string} stateRoot
  * @param {{ key?: string }} [options] restrict to one session key
@@ -270,7 +292,7 @@ export function loadPricing(file) {
 
 /**
  * Goal windows from ultragoal ledger events, keyed by goal id. goal_started and
- * goal_resumed open a window; goal_blocked, goal_completed and goal_failed close it.
+ * goal_resumed open a window; goal_blocked, goal_completed, goal_failed, goal_review_blocked and aggregate_completed close it.
  */
 export function goalWindows(events) {
   const goals = new Map();
@@ -288,7 +310,7 @@ export function goalWindows(events) {
     if (event.event === 'goal_started' || event.event === 'goal_resumed') {
       if (!open) goal.windows.push({ startMs: ms, endMs: null });
       goal.state = 'running';
-    } else if (event.event === 'goal_blocked' || event.event === 'goal_completed' || event.event === 'goal_failed') {
+    } else if (['goal_blocked', 'goal_completed', 'goal_failed', 'goal_review_blocked', 'aggregate_completed'].includes(event.event)) {
       if (open) last.endMs = ms;
       goal.state = event.event === 'goal_blocked' ? 'blocked' : 'closed';
     }

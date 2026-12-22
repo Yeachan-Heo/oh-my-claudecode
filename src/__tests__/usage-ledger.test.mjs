@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { costOf, loadPricing, readUsageRows, scanTranscript, sessionKey, sumRows, usageSummary } from '../../scripts/lib/usage-ledger.mjs';
+import { costOf, loadPricing, readUsageRows, scanSessionUsage, scanTranscript, sessionKey, sumRows, usageSummary } from '../../scripts/lib/usage-ledger.mjs';
 
 const dirs = [];
 afterAll(() => {
@@ -91,6 +91,50 @@ describe('usage ledger goal attribution', () => {
     expect(summary.goals.G001.durationMs).toBe(600000);
     expect(summary.total.input).toBe(1500);
     expect(JSON.stringify(summary)).not.toContain('secret');
+  });
+});
+
+describe('usage ledger subagents', () => {
+  it('counts the subagent transcripts next to the main one, each with its own cursor', () => {
+    const root = tempRoot();
+    const transcript = join(root, 'sess.jsonl');
+    writeFileSync(transcript, `${assistant('m1', '2026-12-18T10:00:00Z', { input_tokens: 5 })}\n`);
+    const subagents = join(root, 'sess', 'subagents');
+    mkdirSync(subagents, { recursive: true });
+    writeFileSync(join(subagents, 'agent-a1.jsonl'), `${assistant('s1', '2026-12-18T10:01:00Z', { input_tokens: 40 })}\n`);
+    writeFileSync(join(subagents, 'agent-a2.jsonl'), `${assistant('s2', '2026-12-18T10:02:00Z', { output_tokens: 7 })}\n`);
+    const key = sessionKey('sess', transcript);
+    expect(scanSessionUsage({ stateRoot: root, key, transcriptPath: transcript })).not.toBeNull();
+    expect(scanSessionUsage({ stateRoot: root, key, transcriptPath: transcript })).not.toBeNull();
+    const rows = readUsageRows(root, { key });
+    expect(sumRows(rows)).toMatchObject({ input: 45, output: 7, messages: 3 });
+    expect(rows.map((row) => row.agent).sort()).toEqual(['agent-a1', 'agent-a2', 'main']);
+  });
+
+  it('returns null and reads no subagent when the main transcript is missing', () => {
+    const root = tempRoot();
+    expect(scanSessionUsage({ stateRoot: root, key: 'k', transcriptPath: join(root, 'missing.jsonl') })).toBeNull();
+  });
+});
+
+describe('usage ledger goal reviews', () => {
+  it('closes the goal window on goal_review_blocked so the next goal gets its own usage', () => {
+    const root = tempRoot();
+    mkdirSync(join(root, 'ultragoal'), { recursive: true });
+    writeFileSync(join(root, 'ultragoal', 'ledger.jsonl'), [
+      { ts: '2026-12-18T10:00:00Z', event: 'goal_started', goalId: 'G001' },
+      { ts: '2026-12-18T10:10:00Z', event: 'goal_review_blocked', goalId: 'G001' },
+      { ts: '2026-12-18T10:10:00Z', event: 'goal_started', goalId: 'G002' },
+    ].map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+    const transcript = join(root, 't.jsonl');
+    writeFileSync(transcript, [
+      assistant('m1', '2026-12-18T10:05:00Z', { input_tokens: 100 }),
+      assistant('m2', '2026-12-18T10:20:00Z', { input_tokens: 200 }),
+    ].join('\n') + '\n');
+    scanSessionUsage({ stateRoot: root, key: 'k', transcriptPath: transcript });
+    const summary = usageSummary({ stateRoot: root, nowMs: Date.parse('2026-12-18T10:30:00Z') });
+    expect(summary.goals.G001.input).toBe(100);
+    expect(summary.goals.G002.input).toBe(200);
   });
 });
 
