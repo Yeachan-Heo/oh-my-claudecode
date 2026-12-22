@@ -20,6 +20,7 @@ import {
   resolveExecutionBackend,
   type ContainerRuntime,
 } from './container-launch.js';
+import { teamStateRoot } from './state-paths.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -41,6 +42,11 @@ export interface WorkerLaunchConfig {
   model?: string;
   reasoningEffort?: string;
   cwd: string;
+  /**
+   * The leader's project directory. A container launch needs it: it names the container and locates
+   * the team state root that the container mounts. Outside a container launch it is unused.
+   */
+  leaderCwd?: string;
   extraFlags?: string[];
   /**
    * Optional pre-validated absolute CLI binary path.
@@ -582,6 +588,19 @@ function resolveGitCommonDir(cwd: string): string | undefined {
   return commonDir ? resolve(cwd, commonDir) : undefined;
 }
 
+/** The git top level of `cwd`, or `cwd` itself outside a repository. Mounting the top level keeps `git` working from a subdirectory. */
+function resolveGitToplevel(cwd: string): string {
+  const result = spawnSync('git', ['rev-parse', '--show-toplevel'], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  const toplevel = result.status === 0 ? result.stdout.trim() : '';
+  return toplevel ? resolve(cwd, toplevel) : cwd;
+}
+
 /**
  * Launch descriptor for a worker in a container. The descriptor binary is the runtime, and the
  * provider runs inside the image under its contract name, so this descriptor pins no host provider path.
@@ -601,7 +620,11 @@ function buildContainerWorkerLaunchDescriptor(
     throw new Error(`Invalid CLI binary name: ${contract.binary}`);
   }
   const containerConfig = readContainerTeamConfig(env);
-  const name = containerNameFor(config.teamName, config.workerName);
+  const leaderCwd = config.leaderCwd;
+  if (!leaderCwd) {
+    throw new Error('team_container_unavailable: container workers need the leader directory');
+  }
+  const name = containerNameFor(config.teamName, config.workerName, leaderCwd);
   const uid = process.getuid?.();
   const gid = process.getgid?.();
   if (uid === undefined || gid === undefined) {
@@ -612,8 +635,11 @@ function buildContainerWorkerLaunchDescriptor(
   const gitCommonDir = resolveGitCommonDir(config.cwd);
   const args = buildContainerRunArgv({
     name,
+    runtime,
     image: containerConfig.image,
-    workspace: config.cwd,
+    workspace: resolveGitToplevel(config.cwd),
+    workdir: config.cwd,
+    stateRoot: teamStateRoot(leaderCwd, config.teamName),
     ...(gitCommonDir ? { gitCommonDir } : {}),
     envNames: containerConfig.envNames,
     mounts: containerConfig.mounts,
@@ -621,6 +647,7 @@ function buildContainerWorkerLaunchDescriptor(
     ...(containerConfig.network ? { network: containerConfig.network } : {}),
     uid,
     gid,
+    tty: !isPromptModeAgent(agentType),
     providerArgv: [contract.binary, ...buildLaunchArgs(agentType, config), ...appendedArgs],
   });
   return validateWorkerLaunchDescriptor({
@@ -641,8 +668,9 @@ export function removeWorkerContainer(
   descriptor: WorkerLaunchDescriptor,
   teamName: string,
   workerName: string,
+  leaderCwd: string,
 ): void {
-  const name = containerNameFor(teamName, workerName);
+  const name = containerNameFor(teamName, workerName, leaderCwd);
   if (!containerRuntimeOfDescriptor(descriptor, name)) return;
   const result = spawnSync(descriptor.binary, buildContainerRemoveArgv(name), {
     encoding: 'utf8',

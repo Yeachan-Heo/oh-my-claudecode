@@ -8,7 +8,8 @@
  * Values of forwarded variables never enter argv: the container receives them
  * as `-e NAME`, so the runtime client reads each value from its own environment.
  */
-import { delimiter, isAbsolute } from 'path';
+import { createHash } from 'crypto';
+import { delimiter, isAbsolute, resolve } from 'path';
 
 export type ExecutionBackend = 'host' | 'docker' | 'podman';
 export type ContainerRuntime = Exclude<ExecutionBackend, 'host'>;
@@ -19,13 +20,20 @@ const NETWORK_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const NAME_PART = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
 /**
- * Team identity variables the host pane gives a worker. The container does not inherit the client
- * environment, so they are forwarded by name, like the variables of OMC_TEAM_CONTAINER_ENV.
- * The path variables (OMC_TEAM_STATE_ROOT, OMC_TEAM_LEADER_CWD, OMC_TEAM_WORKTREE_PATH, OMC_TEAM_WORKER_CWD)
- * are left out: their paths are not mounted in the container, and a worker that sees OMC_TEAM_STATE_ROOT
- * no longer uses the state under its own cwd.
+ * Team identity and path variables the host pane gives a worker. The container does not inherit the client
+ * environment, so they are forwarded by name, like the variables of OMC_TEAM_CONTAINER_ENV. The path variables
+ * name directories that the container mounts at the same path (the team state root, the leader and worktree
+ * directories), so the startup trigger, the inbox and `omc team api` resolve the same paths inside it.
  */
-const WORKER_ENV_NAMES = ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_TEAM_ROLE'] as const;
+const WORKER_ENV_NAMES = [
+  'OMC_TEAM_WORKER',
+  'OMC_TEAM_NAME',
+  'OMC_TEAM_ROLE',
+  'OMC_TEAM_STATE_ROOT',
+  'OMC_TEAM_LEADER_CWD',
+  'OMC_TEAM_WORKTREE_PATH',
+  'OMC_TEAM_WORKER_CWD',
+] as const;
 
 /** A path is written into a `-v` or `--tmpfs` spec, where ':' and ',' separate fields. */
 function assertMountPath(path: string): void {
@@ -108,19 +116,31 @@ export function containerForwardedEnv(env: NodeJS.ProcessEnv = process.env): Rec
   return forwarded;
 }
 
-/** Deterministic container name: one per worker, so a stopped launch can be removed by name. */
-export function containerNameFor(teamName: string, workerName: string): string {
+/**
+ * Deterministic container name: one per worker and leader directory, so a stopped launch can be removed by name
+ * and two projects with a team of the same name never share a container.
+ */
+export function containerNameFor(teamName: string, workerName: string, leaderCwd: string): string {
   if (!NAME_PART.test(teamName) || !NAME_PART.test(workerName)) {
     throw new Error(`Invalid container name part: ${teamName}/${workerName}`);
   }
-  return `omc-team-${teamName}-${workerName}`;
+  const leaderKey = createHash('sha256').update(resolve(leaderCwd)).digest('hex').slice(0, 8);
+  return `omc-team-${teamName}-${workerName}-${leaderKey}`;
 }
 
 export interface ContainerRunOptions {
   name: string;
+  runtime: ContainerRuntime;
   image: string;
-  /** Worker worktree (or leader cwd): mounted read-write at the same path. */
+  /**
+   * Directory mounted read-write at the same path: the git top level of the worker's directory, or the directory
+   * itself outside a repository.
+   */
   workspace: string;
+  /** Working directory inside the container, within `workspace`. Defaults to `workspace`. */
+  workdir?: string;
+  /** Team state root, mounted read-write at the same path, so the trigger, the inbox and `omc team api` reach it. */
+  stateRoot: string;
   /** Shared git directory: read-write at the same path, so workers can commit. */
   gitCommonDir?: string;
   envNames: readonly string[];
@@ -130,6 +150,8 @@ export interface ContainerRunOptions {
   network?: string;
   uid: number;
   gid: number;
+  /** Allocates a pseudo-terminal (`-t`). Interactive providers need one; prompt-mode providers do not. */
+  tty: boolean;
   /** Provider argv inside the container; the first word is the provider name from its contract, not a host path. */
   providerArgv: readonly string[];
 }
@@ -139,17 +161,23 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   const [provider] = options.providerArgv;
   if (!provider) throw new Error('Container provider argv is empty');
   assertMountPath(options.workspace);
+  assertMountPath(options.stateRoot);
   if (options.gitCommonDir) assertMountPath(options.gitCommonDir);
   const argv = [
     'run', '--rm', '--init',
+    '-i',
+    ...(options.tty ? ['-t'] : []),
     '--name', options.name,
     '--user', `${options.uid}:${options.gid}`,
+    // Rootless Podman maps the host uid to root inside the container, so `--user` alone would not own the mounts.
+    ...(options.runtime === 'podman' ? ['--userns=keep-id'] : []),
     '--cap-drop', 'ALL',
     '--security-opt', 'no-new-privileges',
     '--tmpfs', '/tmp',
     '-e', 'HOME=/tmp/home',
     '-v', `${options.workspace}:${options.workspace}:rw`,
-    '-w', options.workspace,
+    '-v', `${options.stateRoot}:${options.stateRoot}:rw`,
+    '-w', options.workdir ?? options.workspace,
   ];
   if (options.gitCommonDir) {
     if (options.maskGit) argv.push('--tmpfs', `${options.gitCommonDir}:ro,noexec,nosuid,size=1m`);
@@ -172,8 +200,9 @@ export function isContainerLaunch(
   descriptor: { binary: string; args: readonly string[] },
   teamName: string,
   workerName: string,
+  leaderCwd: string,
 ): boolean {
-  return containerRuntimeOfDescriptor(descriptor, containerNameFor(teamName, workerName)) !== undefined;
+  return containerRuntimeOfDescriptor(descriptor, containerNameFor(teamName, workerName, leaderCwd)) !== undefined;
 }
 
 /**

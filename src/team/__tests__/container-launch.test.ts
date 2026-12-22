@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { delimiter, join } from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -19,6 +19,7 @@ import {
   clearResolvedPathCache,
   removeWorkerContainer,
 } from '../model-contract.js';
+import { teamStateRoot } from '../state-paths.js';
 
 // Fake `docker` on PATH. It is not placed under the system temp dir, which the CLI path check refuses.
 const ROOT = mkdtempSync(join(process.cwd(), '.container-launch-test-'));
@@ -46,6 +47,7 @@ const CONFIG = {
   teamName: 't1',
   workerName: 'worker-1',
   cwd: '/w/t1',
+  leaderCwd: '/w/t1',
   resolvedBinaryPath: '/usr/bin/claude',
 };
 
@@ -60,8 +62,10 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
 
   beforeAll(() => {
     mkdirSync(FAKE_BIN, { recursive: true });
-    writeFileSync(join(FAKE_BIN, 'docker'), FAKE_DOCKER);
-    chmodSync(join(FAKE_BIN, 'docker'), 0o755);
+    for (const runtime of ['docker', 'podman']) {
+      writeFileSync(join(FAKE_BIN, runtime), FAKE_DOCKER);
+      chmodSync(join(FAKE_BIN, runtime), 0o755);
+    }
   });
 
   afterAll(() => {
@@ -111,29 +115,34 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
   describe('run argv', () => {
     it('builds a read-write worktree, a tmpfs /tmp and the provider name first', () => {
       const argv = buildContainerRunArgv({
-        name: containerNameFor('t1', 'worker-1'),
+        name: containerNameFor('t1', 'worker-1', '/w/t1'),
+        runtime: 'docker',
         image: 'img:1',
         workspace: '/w/t1',
+        stateRoot: teamStateRoot('/w/t1', 't1'),
         envNames: ['ANTHROPIC_API_KEY'],
         mounts: [],
         maskGit: false,
         uid: 1000,
         gid: 1000,
+        tty: true,
         providerArgv: ['claude', '--model', 'x'],
       });
       expect(argv.slice(0, 2)).toEqual(['run', '--rm']);
       expect(argv).toEqual(expect.arrayContaining([
         '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--init',
-        '--name', 'omc-team-t1-worker-1', '--user', '1000:1000', '--tmpfs', '/tmp',
-        '-v', '/w/t1:/w/t1:rw', '-w', '/w/t1', '-e', 'ANTHROPIC_API_KEY',
+        '--name', containerNameFor('t1', 'worker-1', '/w/t1'), '--user', '1000:1000', '--tmpfs', '/tmp',
+        '-i', '-t', '-v', '/w/t1:/w/t1:rw', '-w', '/w/t1', '-e', 'ANTHROPIC_API_KEY',
+        '-v', `${teamStateRoot('/w/t1', 't1')}:${teamStateRoot('/w/t1', 't1')}:rw`,
       ]));
+      expect(argv).not.toContain('--userns=keep-id');
       expect(argv.slice(-4)).toEqual(['img:1', 'claude', '--model', 'x']);
     });
 
     it('refuses a workspace or git directory with a colon or comma, which would break the mount spec', () => {
       const options = {
-        name: 'n', image: 'img:1', workspace: '/w/t1', envNames: [], mounts: [],
-        maskGit: false, uid: 1, gid: 1, providerArgv: ['claude'],
+        name: 'n', runtime: 'docker' as const, image: 'img:1', workspace: '/w/t1', stateRoot: '/w/t1/.omc/state/team/t1',
+        envNames: [], mounts: [], maskGit: false, uid: 1, gid: 1, tty: false, providerArgv: ['claude'],
       };
       expect(() => buildContainerRunArgv({ ...options, workspace: '/w/a:b' })).toThrow('team_container_unavailable');
       expect(() => buildContainerRunArgv({ ...options, workspace: '/w/a,b' })).toThrow('team_container_unavailable');
@@ -144,9 +153,9 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
 
     it('masks git with an empty read-only tmpfs and adds read-only mounts and a network', () => {
       const argv = buildContainerRunArgv({
-        name: 'n', image: 'img:1', workspace: '/w/t1', gitCommonDir: '/w/t1/.git',
-        envNames: [], mounts: ['/opt/models'], maskGit: true, network: 'omc-net',
-        uid: 1, gid: 1, providerArgv: ['claude'],
+        name: 'n', runtime: 'docker', image: 'img:1', workspace: '/w/t1', stateRoot: '/w/t1/.omc/state/team/t1',
+        gitCommonDir: '/w/t1/.git', envNames: [], mounts: ['/opt/models'], maskGit: true, network: 'omc-net',
+        uid: 1, gid: 1, tty: false, providerArgv: ['claude'],
       });
       expect(argv).toEqual(expect.arrayContaining([
         '--tmpfs', '/w/t1/.git:ro,noexec,nosuid,size=1m',
@@ -157,7 +166,9 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
     });
 
     it('builds the removal argv from the deterministic name', () => {
-      expect(buildContainerRemoveArgv(containerNameFor('t1', 'worker-2'))).toEqual(['rm', '-f', 'omc-team-t1-worker-2']);
+      expect(buildContainerRemoveArgv(containerNameFor('t1', 'worker-2', '/w/t1'))).toEqual([
+        'rm', '-f', containerNameFor('t1', 'worker-2', '/w/t1'),
+      ]);
     });
   });
 
@@ -173,7 +184,8 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       const imageAt = descriptor.args.indexOf('img:1');
       expect(descriptor.args.slice(imageAt)).toEqual(['img:1', 'claude', ...buildLaunchArgs('claude', CONFIG)]);
       expect(descriptor.args.some((arg) => arg.includes(homedir()))).toBe(false);
-      expect(containerRuntimeOfDescriptor(descriptor, containerNameFor('t1', 'worker-1'))).toBe('docker');
+      expect(containerRuntimeOfDescriptor(descriptor, containerNameFor('t1', 'worker-1', '/w/t1'))).toBe('docker');
+      expect(descriptor.args).toEqual(expect.arrayContaining(['-i', '-t']));
     });
 
     it('keeps the secret value out of the launch descriptor and argv', () => {
@@ -193,7 +205,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(descriptor.args.join('\n')).not.toContain('t1/worker-1');
     });
 
-    it('forwards each identity name once, deduplicated against OMC_TEAM_CONTAINER_ENV, and no team path', () => {
+    it('forwards each identity and path name once, deduplicated against OMC_TEAM_CONTAINER_ENV, never with a value', () => {
       const env = {
         ...process.env,
         ...CONTAINER_ENV,
@@ -205,10 +217,10 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       };
       const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
       const runArgs = descriptor.args.slice(0, descriptor.args.indexOf('img:1'));
-      for (const name of ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_TEAM_ROLE', 'ANTHROPIC_API_KEY']) {
+      for (const name of ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_TEAM_ROLE', 'OMC_TEAM_STATE_ROOT', 'ANTHROPIC_API_KEY']) {
         expect(runArgs.filter((arg, index) => arg === name && runArgs[index - 1] === '-e'), name).toHaveLength(1);
       }
-      expect(runArgs).not.toContain('OMC_TEAM_STATE_ROOT');
+      expect(descriptor.args.some((arg) => arg.includes('OMC_TEAM_STATE_ROOT='))).toBe(false);
     });
 
     it('writes the git directory read-write at the same path so workers can commit', () => {
@@ -216,7 +228,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       mkdirSync(repo, { recursive: true });
       execFileSync('git', ['init', '-q', repo]);
       const env = { ...process.env, ...CONTAINER_ENV };
-      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, cwd: repo }, [], env);
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, cwd: repo, leaderCwd: repo }, [], env);
       expect(descriptor.args).toEqual(expect.arrayContaining(['-v', `${repo}/.git:${repo}/.git:rw`]));
     });
 
@@ -251,16 +263,78 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
     });
   });
 
+  describe('container argv for both runtimes and both worktree modes', () => {
+    it('names the container by leader directory, so two projects with one team name do not collide', () => {
+      expect(containerNameFor('t1', 'worker-1', '/a/proj')).not.toBe(containerNameFor('t1', 'worker-1', '/b/proj'));
+      expect(containerNameFor('t1', 'worker-1', '/a/proj/')).toBe(containerNameFor('t1', 'worker-1', '/a/proj'));
+    });
+
+    it.each(['docker', 'podman'] as const)('mounts the team state root and the worker directory for %s, with and without a worktree', (backend) => {
+      const root = teamStateRoot('/w/t1', 't1');
+      for (const cwd of ['/w/t1', '/w/t1/wt']) {
+        const env = { ...process.env, ...CONTAINER_ENV, OMC_TEAM_EXECUTION_BACKEND: backend };
+        const descriptor = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, cwd }, [], env);
+        expect(descriptor.binary).toBe(join(FAKE_BIN, backend));
+        expect(descriptor.args).toEqual(expect.arrayContaining([
+          '-v', `${root}:${root}:rw`,
+          '-v', `${cwd}:${cwd}:rw`,
+          '-w', cwd,
+          '-e', 'OMC_TEAM_STATE_ROOT',
+          '-e', 'OMC_TEAM_LEADER_CWD',
+        ]));
+        expect(containerRuntimeOfDescriptor(descriptor, containerNameFor('t1', 'worker-1', '/w/t1'))).toBe(backend);
+      }
+    });
+
+    it('passes --userns=keep-id only to podman', () => {
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const docker = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      const podman = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], { ...env, OMC_TEAM_EXECUTION_BACKEND: 'podman' });
+      expect(docker.args).not.toContain('--userns=keep-id');
+      expect(podman.args).toContain('--userns=keep-id');
+    });
+
+    it('attaches stdin always and a terminal only for interactive providers', () => {
+      const options = {
+        name: 'n', runtime: 'docker' as const, image: 'img:1', workspace: '/w/t1', stateRoot: '/w/t1/.omc/state/team/t1',
+        envNames: [], mounts: [], maskGit: false, uid: 1, gid: 1, providerArgv: ['claude'],
+      };
+      const promptMode = buildContainerRunArgv({ ...options, tty: false });
+      expect(promptMode.slice(0, 5)).toEqual(['run', '--rm', '--init', '-i', '--name']);
+      expect(promptMode).not.toContain('-t');
+      const interactive = buildContainerRunArgv({ ...options, tty: true });
+      expect(interactive.slice(0, 6)).toEqual(['run', '--rm', '--init', '-i', '-t', '--name']);
+    });
+
+    it('mounts the git top level and runs in the leader subdirectory', () => {
+      const repo = join(ROOT, 'subdir-repo');
+      const sub = join(repo, 'pkg');
+      mkdirSync(sub, { recursive: true });
+      execFileSync('git', ['init', '-q', repo]);
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, cwd: sub, leaderCwd: sub }, [], env);
+      const top = realpathSync(repo);
+      expect(descriptor.args).toEqual(expect.arrayContaining(['-v', `${top}:${top}:rw`, '-w', sub]));
+      expect(descriptor.args).not.toContain(`${sub}:${sub}:rw`);
+    });
+
+    it('fails closed without a leader directory', () => {
+      const env = { ...process.env, ...CONTAINER_ENV };
+      expect(() => buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, leaderCwd: undefined }, [], env))
+        .toThrow('team_container_unavailable');
+    });
+  });
+
   describe('cleanup', () => {
     it('removes each worker container by name on scale-down and shutdown', () => {
       const env = { ...process.env, ...CONTAINER_ENV };
       const first = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
       const second = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, workerName: 'worker-2' }, [], env);
-      removeWorkerContainer(first, 't1', 'worker-1');
-      removeWorkerContainer(second, 't1', 'worker-2');
+      removeWorkerContainer(first, 't1', 'worker-1', '/w/t1');
+      removeWorkerContainer(second, 't1', 'worker-2', '/w/t1');
       expect(dockerCalls().filter((call) => call[0] === 'rm')).toEqual([
-        ['rm', '-f', 'omc-team-t1-worker-1'],
-        ['rm', '-f', 'omc-team-t1-worker-2'],
+        ['rm', '-f', containerNameFor('t1', 'worker-1', '/w/t1')],
+        ['rm', '-f', containerNameFor('t1', 'worker-2', '/w/t1')],
       ]);
     });
 
@@ -268,15 +342,15 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       const env = { ...process.env, ...CONTAINER_ENV };
       const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
       process.env.FAKE_RM_MISSING = '1';
-      expect(() => removeWorkerContainer(descriptor, 't1', 'worker-1')).not.toThrow();
+      expect(() => removeWorkerContainer(descriptor, 't1', 'worker-1', '/w/t1')).not.toThrow();
       delete process.env.FAKE_RM_MISSING;
       process.env.FAKE_RM_FAIL = '1';
-      expect(() => removeWorkerContainer(descriptor, 't1', 'worker-1')).toThrow('team_container_remove_failed');
+      expect(() => removeWorkerContainer(descriptor, 't1', 'worker-1', '/w/t1')).toThrow('team_container_remove_failed');
     });
 
     it('does not call the runtime for a host launch', () => {
       const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], {});
-      removeWorkerContainer(descriptor, 't1', 'worker-1');
+      removeWorkerContainer(descriptor, 't1', 'worker-1', '/w/t1');
       expect(dockerCalls()).toEqual([]);
     });
   });

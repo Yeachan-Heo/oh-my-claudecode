@@ -3554,6 +3554,7 @@ export async function buildRecoveryPaneContext(
     descriptor,
     input.teamName,
     sagaInput.workerName,
+    input.cwd,
   );
   const sameProviderPath =
     process.platform === "win32"
@@ -3561,7 +3562,7 @@ export async function buildRecoveryPaneContext(
       : currentProviderPath === descriptor.binary;
   if (!sameProviderPath) throw new Error("provider path changed");
   // A killed pane can leave its container running under the deterministic name; the relaunch would fail on that name.
-  removeWorkerContainer(descriptor, input.teamName, sagaInput.workerName);
+  removeWorkerContainer(descriptor, input.teamName, sagaInput.workerName, input.cwd);
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
@@ -3653,10 +3654,11 @@ function currentLaunchBinaryPath(
   descriptor: { provider: CliAgentType; binary: string; args: readonly string[] },
   teamName: string,
   workerName: string,
+  leaderCwd: string,
 ): string {
   const runtime = containerRuntimeOfDescriptor(
     descriptor,
-    containerNameFor(teamName, workerName),
+    containerNameFor(teamName, workerName, leaderCwd),
   );
   return runtime
     ? resolveContainerRuntimeBinary(runtime)
@@ -6492,6 +6494,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             launchDescriptor,
             input.teamName,
             sagaInput.workerName,
+            input.cwd,
           );
           const sameProviderPath =
             process.platform === "win32"
@@ -8471,6 +8474,7 @@ export async function startTeamV2(
             teamName: sanitized,
             workerName,
             cwd: worktree?.path ?? leaderCwd,
+            leaderCwd,
             resolvedBinaryPath: binary,
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
@@ -11615,11 +11619,11 @@ export async function shutdownTeamV2(
   for (const worker of config.workers) {
     if (
       !worker.launch_descriptor ||
-      !isContainerLaunch(worker.launch_descriptor, sanitized, worker.name)
+      !isContainerLaunch(worker.launch_descriptor, sanitized, worker.name, cwd)
     )
       continue;
     try {
-      removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name);
+      removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name, cwd);
     } catch (err) {
       containerFailures.push(
         `${worker.name}: ${err instanceof Error ? err.message : String(err)}`,
