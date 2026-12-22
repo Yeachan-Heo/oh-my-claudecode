@@ -156,8 +156,18 @@ describe("scheduled sends", () => {
     await runDueChannelJobs(options);
 
     expect(turns).toHaveLength(1);
-    expect(turns[0].prompt).toBe("daily summary");
+    expect(turns[0].prompt).toBe("[schedule] daily summary");
     expect(sent).toEqual([{ chat: "room-1", text: "scheduled answer" }]);
+  });
+
+  it("runs a scheduled text that starts with a slash as text, behind the [schedule] tag", async () => {
+    await handleChatMessage(message("u-admin", "Admin", "/schedule 0 10 * * * /compact"), options);
+    clock.now = new Date(2026, 11, 19, 10, 30);
+
+    await runDueChannelJobs(options);
+
+    expect(turns.map((turn) => turn.prompt)).toContain("[schedule] /compact");
+    expect(turns.map((turn) => turn.prompt)).not.toContain("/compact");
   });
 
   it("sends once after a restart that stopped right after the claim was written", async () => {
@@ -232,7 +242,7 @@ describe("scheduled sends", () => {
 
     release();
     await Promise.all([chatTurn, dispatch]);
-    expect(order).toEqual(["start [Ala] hold", "end [Ala] hold", "start daily summary", "end daily summary"]);
+    expect(order).toEqual(["start [Ala] hold", "end [Ala] hold", "start [schedule] daily summary", "end [schedule] daily summary"]);
   });
 
   it("sends nothing while the adapter cannot cold-send", async () => {
@@ -272,7 +282,7 @@ describe("scheduled runs of several chats", () => {
     expect(sent.map((entry) => entry.text)).toEqual([
       "answer to other chat",
       "answer to [Ala] hold",
-      "answer to daily summary",
+      "answer to [schedule] daily summary",
     ]);
   });
 
@@ -297,12 +307,12 @@ describe("scheduled runs of several chats", () => {
     release();
     await Promise.all([held, dispatch]);
 
-    expect(turns.filter((turn) => turn.prompt === "ping")).toHaveLength(1);
+    expect(turns.filter((turn) => turn.prompt === "[schedule] ping")).toHaveLength(1);
     expect(jobs()[0].nextRun).toBe(new Date(2026, 11, 19, 8, 15).toISOString());
 
     clock.now = new Date(2026, 11, 19, 8, 12);
     await runDueChannelJobs(options);
-    expect(turns.filter((turn) => turn.prompt === "ping")).toHaveLength(1);
+    expect(turns.filter((turn) => turn.prompt === "[schedule] ping")).toHaveLength(1);
   });
 
   it("a tick does not wait for a chat whose turn is in progress, and the chat's due job runs once", async () => {
@@ -328,8 +338,8 @@ describe("scheduled runs of several chats", () => {
 
     release();
     await Promise.all([held, first]);
-    expect(turns.filter((turn) => turn.prompt === "daily summary")).toHaveLength(1);
-    expect(sent.map((entry) => entry.text)).toEqual(["answer to [Ala] hold", "answer to daily summary"]);
+    expect(turns.filter((turn) => turn.prompt === "[schedule] daily summary")).toHaveLength(1);
+    expect(sent.map((entry) => entry.text)).toEqual(["answer to [Ala] hold", "answer to [schedule] daily summary"]);
   });
 });
 

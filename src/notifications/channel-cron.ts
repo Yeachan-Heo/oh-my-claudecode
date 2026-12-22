@@ -259,7 +259,8 @@ async function runJob(
     answer = await options.runTurn({
       sessionKey: sessionKeyFor(options.adapter.id, job.chat, state.generation),
       chatDir: dir,
-      prompt: job.prompt,
+      // The tag keeps a scheduled text that starts with `/` from being read as a command or a skill.
+      prompt: `[schedule] ${job.prompt}`,
       context: readChannelMemory(dir),
     });
   } catch (error) {
