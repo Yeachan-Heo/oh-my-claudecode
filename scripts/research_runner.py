@@ -14,6 +14,7 @@ import os
 import sys
 import tempfile
 import traceback
+import types
 
 # Per stream of one cell. A longer output keeps its head and its tail, with the number of bytes cut between them.
 CAPTURE_MAX_BYTES = 1024 * 1024
@@ -101,7 +102,10 @@ def main():
     os.dup2(null, 0)
     os.close(null)
     sys.stdin = open(0, "r", encoding="utf-8", closefd=False)  # closing this object leaves descriptor 0 open
-    namespace = {"__name__": "__main__"}
+    # The code runs as the __main__ module, as in a script, so the functions and classes it defines can be pickled.
+    main_module = types.ModuleType("__main__")
+    sys.modules["__main__"] = main_module
+    namespace = main_module.__dict__
     for raw in protocol_in:
         try:
             request = json.loads(raw.decode("utf-8"))

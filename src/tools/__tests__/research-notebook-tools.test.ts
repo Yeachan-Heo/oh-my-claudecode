@@ -240,6 +240,15 @@ describe('research_exec', () => {
     expect(textOf(await exec('print(value)'))).toContain('5');
   });
 
+  it('pickles a function that the code defined', async () => {
+    await start('run-1');
+    const result = await exec(
+      'import pickle\ndef double(x):\n    return x * 2\nprint(pickle.loads(pickle.dumps(double))(21))',
+    );
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('42');
+  });
+
   it('keeps a variable between two calls', async () => {
     await start('run-1');
     await exec('value = 41');
