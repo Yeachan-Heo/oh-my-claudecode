@@ -129,7 +129,7 @@ describe('team cli', () => {
     const { cleanupStaleReservations } = await import('../../team/runtime-v2.js');
     const { currentProcessStartIdentity } = await import('../../team/team-owner-epoch.js');
     const { teamInstanceLifecycleLockPath } = await import('../../team/team-instance.js');
-    const { TeamPaths, teamWorkspaceHash, canonicalTeamStatePath } = await import('../../team/state-paths.js');
+    const { TeamPaths, teamWorkspaceHash, canonicalTeamStatePath, canonicalTeamStateRoot } = await import('../../team/state-paths.js');
     const { mkdir, writeFile } = await import('fs/promises');
     const { join } = await import('path');
 
@@ -150,7 +150,7 @@ describe('team cli', () => {
       team_name: teamName,
       cwd,
       workspace_hash: workspaceHash,
-      state_root: join(cwd, '.omc', 'state', 'team', teamName),
+      state_root: canonicalTeamStateRoot(cwd, teamName),
       phase: 'pending' as const,
       owner: {
         pid: 99999, // Dead PID (guaranteed to be unavailable)
@@ -178,5 +178,95 @@ describe('team cli', () => {
     await writeFile(reservationPath, JSON.stringify({ ...deadOwnerRes, phase: 'active' }));
     await cleanupStaleReservations(teamName, cwd);
     expect(existsSync(reservationPath)).toBe(true);
+  });
+
+  it('cleanupStaleReservations keeps a dead-owner pending reservation whose state root is not empty', async () => {
+    const { cleanupStaleReservations } = await import('../../team/runtime-v2.js');
+    const { teamInstanceLifecycleLockPath } = await import('../../team/team-instance.js');
+    const { TeamPaths, teamWorkspaceHash, canonicalTeamStatePath, canonicalTeamStateRoot } = await import('../../team/state-paths.js');
+    const { mkdir, writeFile } = await import('fs/promises');
+    const { join } = await import('path');
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const cwd = makeProject('omc-team-cli-stale-nonempty-root-');
+    const teamName = 'stale-nonempty-team';
+    const workspaceHash = teamWorkspaceHash(cwd, teamName);
+    const reservationPath = canonicalTeamStatePath(cwd, TeamPaths.teamInstanceReservation(workspaceHash, teamName));
+    const stateRoot = canonicalTeamStateRoot(cwd, teamName);
+    const stateConfigPath = join(stateRoot, 'config.json');
+
+    await mkdir(join(reservationPath, '..'), { recursive: true });
+    // Team state exists under the reserved root: the reservation is the only instance authority.
+    await mkdir(stateRoot, { recursive: true });
+    await writeFile(stateConfigPath, JSON.stringify({ name: teamName }));
+
+    await writeFile(reservationPath, JSON.stringify({
+      schema_version: 1,
+      kind: 'team-instance-reservation',
+      instance_id: INSTANCE_ID,
+      team_name: teamName,
+      cwd,
+      workspace_hash: workspaceHash,
+      state_root: stateRoot,
+      phase: 'pending',
+      owner: {
+        pid: 99999,
+        process_started_at: DEAD_OWNER_START_IDENTITY,
+        nonce: 'test-nonce',
+      },
+      reservation_path: reservationPath,
+      lifecycle_lock_path: teamInstanceLifecycleLockPath(cwd, teamName),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }));
+
+    await cleanupStaleReservations(teamName, cwd);
+
+    expect(existsSync(reservationPath)).toBe(true);
+    expect(existsSync(stateConfigPath)).toBe(true);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('failed_startup_root_not_empty'));
+  });
+
+  it('cleanupStaleReservations removes a dead-owner pending reservation together with its empty state root', async () => {
+    const { cleanupStaleReservations } = await import('../../team/runtime-v2.js');
+    const { teamInstanceLifecycleLockPath } = await import('../../team/team-instance.js');
+    const { TeamPaths, teamWorkspaceHash, canonicalTeamStatePath, canonicalTeamStateRoot } = await import('../../team/state-paths.js');
+    const { mkdir, writeFile } = await import('fs/promises');
+    const { join } = await import('path');
+
+    const cwd = makeProject('omc-team-cli-stale-empty-root-');
+    const teamName = 'stale-empty-team';
+    const workspaceHash = teamWorkspaceHash(cwd, teamName);
+    const reservationPath = canonicalTeamStatePath(cwd, TeamPaths.teamInstanceReservation(workspaceHash, teamName));
+    const stateRoot = canonicalTeamStateRoot(cwd, teamName);
+
+    await mkdir(join(reservationPath, '..'), { recursive: true });
+    // A failed start left an empty state root behind: nothing else holds authority over it.
+    await mkdir(stateRoot, { recursive: true });
+
+    await writeFile(reservationPath, JSON.stringify({
+      schema_version: 1,
+      kind: 'team-instance-reservation',
+      instance_id: INSTANCE_ID,
+      team_name: teamName,
+      cwd,
+      workspace_hash: workspaceHash,
+      state_root: stateRoot,
+      phase: 'pending',
+      owner: {
+        pid: 99999,
+        process_started_at: DEAD_OWNER_START_IDENTITY,
+        nonce: 'test-nonce',
+      },
+      reservation_path: reservationPath,
+      lifecycle_lock_path: teamInstanceLifecycleLockPath(cwd, teamName),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }));
+
+    await cleanupStaleReservations(teamName, cwd);
+
+    expect(existsSync(reservationPath)).toBe(false);
+    expect(existsSync(stateRoot)).toBe(false);
   });
 });

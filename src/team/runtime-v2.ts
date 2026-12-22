@@ -77,6 +77,7 @@ import type {
   TeamInstanceBinding,
   TeamInstanceDisposalAuthorization,
   TeamInstanceId,
+  TeamInstanceReservation,
   TmuxServerIdentity,
   TeamTask,
   TeamTaskDelegationPlan,
@@ -10495,14 +10496,19 @@ export async function monitorTeamV2(
 /**
  * Best-effort cleanup of stale (pending) team reservations owned by dead
  * processes. Acquires the lifecycle lock to ensure race-safe removal.
- * This allows new teams to be created even if a previous team's reservation
- * file was left behind due to process death during startup.
+ * A dead owner's reservation is released only when its state root is missing
+ * or empty. A non-empty root keeps its reservation by design: the reservation
+ * is then the only instance authority for that team's state. Recover such a
+ * team by shutting it down with its original instance id.
  */
 export async function cleanupStaleReservations(
   teamName: string,
   cwd: string,
 ): Promise<void> {
   const sanitized = sanitizeTeamName(teamName);
+  const logReleaseRefused = createSwallowedErrorLogger(
+    "team.runtime-v2.cleanupStaleReservations release refused",
+  );
   try {
     await withTeamInstanceLifecycleLock(
       cwd,
@@ -10557,8 +10563,17 @@ export async function cleanupStaleReservations(
           "pid" | "process_started_at"
         >;
         if (isProcessIdentityDead(ownerRecord)) {
-          // Owner process is dead; clean up this reservation
-          await unlink(reservationPath);
+          // Owner process is dead. Release through the failed-startup path:
+          // it removes an empty state root and refuses a non-empty one, so
+          // live team state keeps its instance authority.
+          try {
+            await releaseFailedStartupReservationUnderLock(
+              reservation as TeamInstanceReservation,
+            );
+          } catch (error) {
+            // Refused (for example a non-empty state root): the reservation stays.
+            logReleaseRefused(error);
+          }
         }
       },
       5_000,
