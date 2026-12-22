@@ -384,6 +384,26 @@ describe('test_report_import refusals', () => {
     }
   });
 
+  it('keeps snapshots out of the project when OMC_STATE_DIR is set', async () => {
+    const previous = sandbox.root;
+    sandbox.root = join(base, 'central-project');
+    vi.stubEnv('OMC_STATE_DIR', join(base, 'central-state'));
+    try {
+      mkdirSync(sandbox.root, { recursive: true });
+      writeFileSync(join(sandbox.root, '.omc-workspace'), '{}');
+      writeJson(join(sandbox.root, 'reports', 'vitest.json'), vitestReport([{ name: 'a.test.ts', tests: [{ title: 'ok', status: 'passed' }] }]));
+      const imported = await importPath('reports/vitest.json');
+      expect(imported.isError).toBeFalsy();
+      expect(readdirSync(sandbox.root)).not.toContain('.omc');
+      expect(
+        (await query(payloadOf(imported).reportId, { kind: 'summary' })).isError,
+      ).toBeFalsy();
+    } finally {
+      vi.unstubAllEnvs();
+      sandbox.root = previous;
+    }
+  });
+
   it('refuses a file over 10 MiB with REPORT_TOO_LARGE and stores no partial snapshot', async () => {
     writeFileSync(join(sandbox.root, 'reports', 'large.json'), `{"a":"${'x'.repeat(11 * 1024 * 1024)}"}`);
     const before = snapshotFiles();
