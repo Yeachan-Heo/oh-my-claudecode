@@ -87,8 +87,8 @@ export function rewritableVerdicts(calls: ReadonlyArray<{ command: string; resul
     .filter(([command]) => !RTK_COMMAND.test(command))
     .sort(([a, weightA], [b, weightB]) => weightB - weightA || (a < b ? -1 : 1))
     .slice(0, CLASSIFY_LIMIT);
-  if (heaviest.length > 0 && classifyWithRtk(PROBE_COMMAND).code === null) return null;
   const verdicts = new Map<string, boolean | null>();
+  let probed = false;
   for (const [command] of heaviest) {
     // The hook never sends a command with a secret placeholder to rtk, so rtk does not rewrite it.
     if (command.includes(SECRET_PLACEHOLDER)) {
@@ -96,6 +96,11 @@ export function rewritableVerdicts(calls: ReadonlyArray<{ command: string; resul
       continue;
     }
     const { code, rewritten } = classifyWithRtk(command);
+    // The probe runs once, after the first missing answer, so a run where rtk answers never spends a call on it.
+    if (code === null && !probed) {
+      probed = true;
+      if (classifyWithRtk(PROBE_COMMAND).code === null) return null;
+    }
     verdicts.set(command, code === null || !RTK_ANSWER_CODES.has(code) ? null : isRewrite(command, code, rewritten));
   }
   return verdicts;

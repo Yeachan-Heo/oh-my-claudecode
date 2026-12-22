@@ -4,13 +4,16 @@ import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { CLASSIFY_LIMIT, rewritableVerdicts } from '../features/session-history-search/discover.js';
 
-// Fake rtk on PATH: `rtk rewrite -- <command>` logs the command and exits 3 for "git status", "ls -la" and cmd-* commands, 1 otherwise.
+// Fake rtk on PATH: `rtk rewrite -- <command>` logs the command and exits 3 for "git status", "ls -la" and cmd-* commands, 0 with the command
+// printed back for same-* and 0 with no output for silent-*, 1 otherwise.
 function fakeRtk(log: string): string {
   return `#!/bin/sh
 printf '%s\\n' "$3" >> "${log}"
 case "$3" in
   "git status"|"ls -la"|cmd-*) echo "rtk $3"; exit 3 ;;
   slow-*) sleep 5; exit 0 ;;
+  same-*) echo "$3"; exit 0 ;;
+  silent-*) exit 0 ;;
   *) exit 1 ;;
 esac
 `;
@@ -73,6 +76,12 @@ describe.skipIf(process.platform === 'win32')('rewritableVerdicts', () => {
     const verdicts = rewritableVerdicts([call('git status', 4000), call('echo hi', 5)]);
     expect(verdicts?.get('git status')).toBe(true);
     expect(verdicts?.get('echo hi')).toBe(false);
+  });
+
+  it('does not count an exit code 0 answer as a rewrite when the text is unchanged or missing', () => {
+    const verdicts = rewritableVerdicts([call('same-cmd', 4000), call('silent-cmd', 5)]);
+    expect(verdicts?.get('same-cmd')).toBe(false);
+    expect(verdicts?.get('silent-cmd')).toBe(false);
   });
 
   it('asks rtk once per distinct command, heaviest first, and leaves out commands that already start with rtk', () => {
