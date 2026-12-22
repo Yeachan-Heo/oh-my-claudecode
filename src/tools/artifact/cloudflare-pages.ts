@@ -20,6 +20,10 @@ const BATCH_BYTES = 50 * 1024 * 1024;
 /** A request that does not answer in time fails instead of hanging the publish; uploads get longer. */
 const REQUEST_TIMEOUT_MS = 60_000;
 const UPLOAD_TIMEOUT_MS = 5 * 60_000;
+/** The IDs of deployments: letters, digits and hyphens. Any other ID from a receipt is never sent to the API. */
+const DEPLOYMENT_ID = /^[A-Za-z0-9-]+$/;
+/** The page a removal leaves on the branch: empty, with no content of the session. */
+const PLACEHOLDER_PAGE = '<!doctype html>\n<meta charset="utf-8">\n<title></title>\n';
 
 export interface CloudflarePagesSettings {
   readonly accountId?: string;
@@ -112,6 +116,7 @@ function stringsOf(value: unknown): string[] {
 
 /** Deletes one deployment, with its branch alias forced. A deployment that is already gone counts as deleted. */
 async function deleteDeployment(fetchFn: typeof fetch, c: Credentials, name: string, id: string): Promise<void> {
+  if (!DEPLOYMENT_ID.test(id)) throw new Error('The receipt holds a deployment ID that is not valid; nothing was sent.');
   try {
     // force: Cloudflare refuses a non-production deployment that has an active alias unless it is forced. The id is the
     // one a receipt names, so only the page of one session is removed.
@@ -154,6 +159,10 @@ export function createCloudflarePagesProvider(options: { env: NodeJS.ProcessEnv;
   const credentials = (): Credentials => {
     if (settings.accountId === undefined || settings.apiToken === undefined) {
       throw new Error('Cloudflare Pages credentials are not set.');
+    }
+    // A token with a space or a control character cannot be a header value. The message never shows the token.
+    if (/[\s\p{Cc}]/u.test(settings.apiToken)) {
+      throw new Error('CLOUDFLARE_API_TOKEN contains a space, a line break or a control character; the token was not sent.');
     }
     return { accountId: settings.accountId, apiToken: settings.apiToken };
   };
@@ -209,6 +218,28 @@ export function createCloudflarePagesProvider(options: { env: NodeJS.ProcessEnv;
     await call(fetchFn, 'POST', '/pages/assets/upsert-hashes', jwt, JSON.stringify({ hashes }));
   }
 
+  /** Creates one deployment on `branch`: uploads the assets the account lacks, then sends the manifest. */
+  async function deploy(p: ProjectRef, branch: string, files: readonly ArtifactFile[]): Promise<{ url: string; id: string }> {
+    // `_headers` is not an asset: Pages reads it from its own form field, so it stays out of the upload and the manifest.
+    const headers = files.find((file) => file.path === '_headers');
+    const assets = files.filter((file) => file !== headers);
+    const keys = new Map(assets.map((file) => [file, cloudflarePagesAssetId(file)] as const));
+    await uploadAssets(p, assets, keys);
+    const form = new FormData();
+    const manifest = Object.fromEntries(assets.map((file) => [`/${file.path}`, keys.get(file) ?? ''] as const));
+    form.set('manifest', JSON.stringify(manifest));
+    if (headers !== undefined) form.set('_headers', new Blob([headers.bytes], { type: 'text/plain' }), '_headers');
+    form.set('branch', branch);
+    form.set('commit_dirty', 'false');
+    const deployment = resultOf(await call(fetchFn, 'POST', `${projectPath(p)}/deployments`, p.apiToken, form));
+    const url = deployment.url;
+    const id = deployment.id;
+    if (typeof url !== 'string' || typeof id !== 'string') {
+      throw new Error('Cloudflare Pages returned no deployment URL or ID.');
+    }
+    return { url, id };
+  }
+
   return {
     id: 'cloudflare-pages',
     name: 'Cloudflare Pages',
@@ -224,54 +255,62 @@ export function createCloudflarePagesProvider(options: { env: NodeJS.ProcessEnv;
       }
       const p = project();
       await ensureProject(p);
-      // `_headers` is not an asset: Pages reads it from its own form field, so it stays out of the upload and the manifest.
-      const headers = request.files.find((file) => file.path === '_headers');
-      const assets = request.files.filter((file) => file !== headers);
-      const keys = new Map(assets.map((file) => [file, cloudflarePagesAssetId(file)] as const));
-      await uploadAssets(p, assets, keys);
-      const form = new FormData();
-      const manifest = Object.fromEntries(assets.map((file) => [`/${file.path}`, keys.get(file) ?? ''] as const));
-      form.set('manifest', JSON.stringify(manifest));
-      if (headers !== undefined) form.set('_headers', new Blob([headers.bytes], { type: 'text/plain' }), '_headers');
-      form.set('branch', settings.branch);
-      form.set('commit_dirty', 'false');
-      const deployment = resultOf(await call(fetchFn, 'POST', `${projectPath(p)}/deployments`, p.apiToken, form));
-      const url = deployment.url;
-      const deploymentId = deployment.id;
-      if (typeof url !== 'string' || typeof deploymentId !== 'string') {
-        throw new Error('Cloudflare Pages returned no deployment URL or ID.');
-      }
-      // A new publish replaces the page of the session: the previous deployment goes once the new one is up. A deployment
-      // that Cloudflare refuses to delete stays in the state, and the next remove deletes it.
+      const deployment = await deploy(p, settings.branch, request.files);
+      const objects = request.files.map((file) => file.path);
+      // A new publish replaces the page of the session. The new deployment is recorded before any earlier one is deleted, so
+      // a publish that stops in between still names every deployment that may be public.
       const previous = (request.previous?.state ?? {}) as Record<string, unknown>;
       const sameProject = previous.project === p.name;
       const superseded = sameProject
         ? [...(typeof previous.deploymentId === 'string' ? [previous.deploymentId] : []), ...stringsOf(previous.retired)]
         : [];
-      const retired: string[] = [];
+      const state = { project: p.name, branch: settings.branch, deploymentId: deployment.id };
+      request.record?.({ status: 'published', url: deployment.url, objects, state: { ...state, retired: superseded } });
+      // A deployment that Cloudflare refuses to delete stays in the state, and the next publish or delete tries it again.
+      const left: string[] = [];
       for (const id of superseded) {
         try {
           await deleteDeployment(fetchFn, p, p.name, id);
         } catch {
-          retired.push(id);
+          left.push(id);
         }
       }
-      return {
-        status: 'published',
-        url,
-        objects: request.files.map((file) => file.path),
-        state: { project: p.name, deploymentId, retired },
-      };
+      return { status: 'published', url: deployment.url, objects, state: { ...state, retired: left }, leftPublic: left };
     },
     async remove(receipt: ArtifactReceipt): Promise<void> {
-      const state = (receipt.state ?? {}) as { project?: unknown; deploymentId?: unknown; retired?: unknown };
-      const name = state.project;
-      const deploymentId = state.deploymentId;
-      if (typeof name !== 'string' || typeof deploymentId !== 'string') {
+      const state = (receipt.state ?? {}) as { project?: unknown; branch?: unknown; deploymentId?: unknown; retired?: unknown };
+      if (typeof state.project !== 'string' || typeof state.branch !== 'string' || typeof state.deploymentId !== 'string') {
         throw new Error(`The receipt of ${receipt.id} does not name a Cloudflare Pages deployment.`);
       }
-      const c = credentials();
-      for (const id of [deploymentId, ...stringsOf(state.retired)]) await deleteDeployment(fetchFn, c, name, id);
+      const p = project();
+      if (state.project !== p.name) {
+        throw new Error(`The receipt of ${receipt.id} names project ${state.project}, not CLOUDFLARE_PAGES_PROJECT_NAME; nothing was sent.`);
+      }
+      const ids = [state.deploymentId, ...stringsOf(state.retired)];
+      if (!ids.every((id) => DEPLOYMENT_ID.test(id))) {
+        throw new Error(`The receipt of ${receipt.id} holds a deployment ID that is not valid; nothing was sent.`);
+      }
+      // Cloudflare refuses to delete the newest deployment of a branch. The placeholder becomes the newest one first, so every
+      // deployment of the receipt can go; the branch then serves the empty placeholder page.
+      await deploy(p, state.branch, [{ path: 'index.html', bytes: Buffer.from(PLACEHOLDER_PAGE), contentType: 'text/html' }]);
+      const removed: string[] = [];
+      const kept: string[] = [];
+      const errors = new Set<string>();
+      for (const id of ids) {
+        try {
+          await deleteDeployment(fetchFn, p, p.name, id);
+          removed.push(id);
+        } catch (error) {
+          kept.push(id);
+          errors.add(error instanceof Error ? error.message : String(error));
+        }
+      }
+      if (kept.length > 0) {
+        throw new Error(
+          `Removed ${removed.length} of ${ids.length} deployment(s) of ${receipt.id}: ${removed.join(', ') || 'none'}. ` +
+            `Still public: ${kept.join(', ')} (${[...errors].join('; ')}). The branch serves an empty placeholder page; the receipt is kept, so the delete can be retried.`,
+        );
+      }
     },
   };
 }

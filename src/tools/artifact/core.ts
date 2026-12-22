@@ -232,6 +232,8 @@ export interface ArtifactPublishRequest {
   readonly manifest: ArtifactManifest;
   /** The receipt of the previous publish of this artifact, if any. */
   readonly previous?: ArtifactReceipt;
+  /** Saves a result before the provider does work that can fail after the upload, such as deleting earlier versions. */
+  readonly record?: (result: ArtifactPublishResult) => void;
 }
 
 export interface ArtifactPublishResult {
@@ -239,6 +241,8 @@ export interface ArtifactPublishResult {
   readonly url: string;
   readonly objects: readonly string[];
   readonly state: unknown;
+  /** Earlier versions the provider could not delete. They stay public and are named in the publish output. */
+  readonly leftPublic?: readonly string[];
 }
 
 export interface ArtifactProvider {
@@ -248,7 +252,7 @@ export interface ArtifactProvider {
   /** The destination this provider publishes to right now, such as s3:host/bucket/prefix. */
   target(): Promise<string>;
   publish(request: ArtifactPublishRequest): Promise<ArtifactPublishResult>;
-  /** Removes what the receipt lists. Anything the receipt does not list stays. */
+  /** Removes what the receipt lists. Anything the receipt does not list stays. Throws, naming what stays public, when a removal fails. */
   remove(receipt: ArtifactReceipt): Promise<void>;
 }
 
@@ -408,21 +412,36 @@ export async function publishArtifact(args: ArtifactPublishArgs, deps: ArtifactD
   const entry = sorted.some((file) => file.path === 'index.html') ? 'index.html' : (sorted[0]?.path ?? '');
   // A local record was never sent, so the provider reads only the receipt of a published artifact.
   const sentBefore = previous?.status === 'published' ? previous : undefined;
-  const result = await provider.publish({ id, entry, files: sorted, serverFiles, manifest, previous: sentBefore });
-  writeReceipt(deps.root, {
+  const receiptOf = (saved: ArtifactPublishResult): ArtifactReceipt => ({
     id,
-    status: result.status,
+    status: saved.status,
     provider: provider.id,
     target,
-    url: result.url,
-    objects: [...result.objects],
-    state: result.state,
+    url: saved.url,
+    objects: [...saved.objects],
+    state: saved.state,
     updated: new Date().toISOString(),
   });
+  const result = await provider.publish({
+    id,
+    entry,
+    files: sorted,
+    serverFiles,
+    manifest,
+    previous: sentBefore,
+    record: (saved) => writeReceipt(deps.root, receiptOf(saved)),
+  });
+  writeReceipt(deps.root, receiptOf(result));
   if (result.status === 'local') {
     return `Recorded ${id} locally for ${provider.name}; no credentials, so nothing was sent. Receipt .omc/artifacts/${id}.json`;
   }
-  return `Published ${id} with ${provider.name}: ${result.url}\n${sorted.length} file(s); receipt .omc/artifacts/${id}.json`;
+  const left = result.leftPublic ?? [];
+  const warning =
+    left.length > 0
+      ? `\nWarning: ${left.length} earlier deployment(s) of ${id} could not be deleted and stay public: ${left.join(', ')}. ` +
+        'They stay in the receipt; the next publish or artifact_delete tries them again.'
+      : '';
+  return `Published ${id} with ${provider.name}: ${result.url}\n${sorted.length} file(s); receipt .omc/artifacts/${id}.json${warning}`;
 }
 
 /** Lists the receipts under `.omc/artifacts`. */
