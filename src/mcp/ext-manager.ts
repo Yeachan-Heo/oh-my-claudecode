@@ -97,13 +97,29 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** The text of a proxied result: text parts as they are, other parts as a marker. */
-function contentText(content: unknown): string {
-  if (!Array.isArray(content)) return '';
-  return content
-    .map((part: { type?: unknown; text?: unknown }) =>
-      part.type === 'text' && typeof part.text === 'string' ? part.text : `[${String(part.type)} content]`)
-    .join('\n');
+/**
+ * The text of a proxied result: text parts and the text of embedded resources as they are, other parts as a marker.
+ * A result with no text part carries its structured content as JSON.
+ */
+function contentText(result: { content?: unknown; structuredContent?: unknown }): string {
+  const parts: Array<{ type?: unknown; text?: unknown; resource?: { text?: unknown } }> = Array.isArray(result.content)
+    ? result.content
+    : [];
+  const texts: string[] = [];
+  let hasText = false;
+  for (const part of parts) {
+    if (part.type === 'text' && typeof part.text === 'string') {
+      texts.push(part.text);
+      hasText = true;
+    } else if (part.type === 'resource' && typeof part.resource?.text === 'string') {
+      texts.push(part.resource.text);
+      hasText = true;
+    } else {
+      texts.push(`[${String(part.type)} content]`);
+    }
+  }
+  if (!hasText && result.structuredContent !== undefined) texts.push(JSON.stringify(result.structuredContent));
+  return texts.join('\n');
 }
 
 /** Caps and frames a proxied result: the frame's own bytes count against the limit. */
@@ -132,7 +148,7 @@ function proxiedTool(client: Client, remote: Tool, hostName: string): ToolDef {
           undefined,
           { timeout: CALL_LIMIT_MS },
         );
-        const text = contentText((result as { content?: unknown }).content);
+        const text = contentText(result as { content?: unknown; structuredContent?: unknown });
         return {
           content: [{ type: 'text', text: frameProxiedResult(text, hostName) }],
           ...(result.isError === true ? { isError: true } : {}),

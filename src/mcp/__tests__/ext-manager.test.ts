@@ -249,6 +249,13 @@ describe('extension manager', () => {
     expect(buildAllTools(EXT_ENV).map((tool) => tool.name)).toContain('ext__raw__hidden');
   });
 
+  it('keeps the text of an embedded resource, and the structured content of a result without text', async () => {
+    registerRawServer({});
+    await toolNamed('ext_enable').handler({ name: 'raw' });
+    expect(textOf(await toolNamed('ext__raw__resource').handler({}))).toContain('embedded body');
+    expect(textOf(await toolNamed('ext__raw__structured').handler({}))).toContain('{"answer":42}');
+  });
+
   it('closeAllExtServers ends an enabled server without telling the host', async () => {
     await toolNamed('ext_enable').handler({ name: 'echo' });
     const pid = Number(readFileSync(pidFile, 'utf8'));
