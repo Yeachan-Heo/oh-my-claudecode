@@ -148,14 +148,17 @@ export function buildDetachedTmuxServerKeepaliveArgs(
   if (!isAbsolute(socketPath) && !win32.isAbsolute(socketPath)) {
     throw new Error("tmux_private_socket_path_not_absolute");
   }
-  // Passing `;` as its own execFile argument is equivalent to the escaped
-  // separator in `tmux start-server \; set-option ...`; both commands are
-  // dispatched by the same client/server command queue.
   return [
     "-S",
     socketPath,
     "start-server",
     ";",
+    // Probe the empty target and arm expiry in the same queue, before
+    // disabling exit-empty. A failed identity read needs no unguarded kill.
+    ...(process.platform === "win32" ? [] : [
+      "display-message", "-p", "#{pid}", ";",
+      "run-shell", "-b", "-C", "-d", "15", "set-option -g exit-empty on", ";",
+    ]),
     "set-option",
     "-g",
     "exit-empty",
@@ -3163,6 +3166,7 @@ export async function createTeamSession(
     // TMUX is unset. Capture that server before mutating it.
     const existingDetachedIdentity =
       (await captureTmuxServerIdentity()) ?? undefined;
+    let bootstrapSession: string | undefined;
     const detachedSessionName = `${TMUX_SESSION_PREFIX}-${sanitizeName(teamName)}-${Date.now().toString(36)}`;
     const partialDetachedSession = (): TeamSession => ({
       sessionName: sessionAndWindow || `${detachedSessionName}:0`,
@@ -3251,21 +3255,38 @@ export async function createTeamSession(
       // Darwin limits Unix socket paths to a small fixed budget. Do not append
       // the team name to the caller's often-long TMPDIR; use a short private
       // path and retain enough entropy to avoid endpoint reuse.
-      const freshSocketPath = buildPrivateTmuxSocketPath();
-      freshSocketPathForEvidence = freshSocketPath;
+      freshSocketPathForEvidence = buildPrivateTmuxSocketPath();
       try {
         freshDetachedServerStarted = true;
+        const options = { stripTmux: true, timeout: 5_000 };
         const keepalive = await tmuxExecAsync(
-          buildDetachedTmuxServerKeepaliveArgs(freshSocketPath),
-          { stripTmux: true, timeout: 5_000 },
-        );
+          buildDetachedTmuxServerKeepaliveArgs(freshSocketPathForEvidence),
+          options,
+        ).catch(async (error: unknown) => {
+          // Older tmux cannot schedule a native command or run guards
+          // without a target. The failed queue never disabled exit-empty.
+          const stderr = String((error as { stderr?: string })?.stderr ?? "");
+          if (process.platform === "win32" ||
+              !/no current target|unknown option -- [Cd]|usage: run-shell/.test(stderr)) {
+            throw error;
+          }
+          freshSocketPathForEvidence = buildPrivateTmuxSocketPath();
+          bootstrapSession = `omc-bootstrap-${randomGuardMarker()}`;
+          // Multiple argv entries bypass the shell and its startup files.
+          return tmuxExecAsync([
+            "-S", freshSocketPathForEvidence,
+            "new-session", "-d", "-s", bootstrapSession, "-c", "/", "/bin/sleep", "15",
+            ";", "set-option", "-g", "exit-empty", "on",
+            ";", "set-window-option", "-t", `=${bootstrapSession}:`, "remain-on-exit", "off",
+          ], options);
+        });
         if (keepalive.stderr.trim()) {
           throw new Error(
             `Failed to hold detached tmux server: "${redactBoundedDiagnostic(keepalive.stderr)}"`,
           );
         }
         tmuxServerIdentity =
-          (await captureTmuxServerIdentity(freshSocketPath)) ?? undefined;
+          (await captureTmuxServerIdentity(freshSocketPathForEvidence)) ?? undefined;
         if (!tmuxServerIdentity) {
           throw new Error("tmux_server_identity_unavailable");
         }
@@ -3389,7 +3410,9 @@ export async function createTeamSession(
     if (freshDetachedServerIdentity) {
       const restored = await runGuardedNativeTmuxCommand(
         tmuxServerIdentity,
-        tmuxCommandString(["set-option", "-g", "exit-empty", "on"]),
+        tmuxCommandString(bootstrapSession
+          ? ["kill-session", "-t", `=${bootstrapSession}`]
+          : ["set-option", "-g", "exit-empty", "on"]),
       );
       if (restored.outcome !== "executed") {
         const cleaned = await cleanupDetachedSession();

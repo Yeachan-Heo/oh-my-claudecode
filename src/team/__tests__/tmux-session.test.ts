@@ -623,6 +623,10 @@ describe("detached tmux no-server startup handshake", () => {
       socketPath,
       "start-server",
       ";",
+      ...(process.platform === "win32" ? [] : [
+        "display-message", "-p", "#{pid}", ";",
+        "run-shell", "-b", "-C", "-d", "15", "set-option -g exit-empty on", ";",
+      ]),
       "set-option",
       "-g",
       "exit-empty",

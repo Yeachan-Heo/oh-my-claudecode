@@ -147,6 +147,14 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
     await mkdir(SMOKE_CACHE, { recursive: true });
     for (const entry of await readdir(REPO_ROOT)) {
       if (['bridge', 'node_modules', '.git'].includes(entry)) continue;
+      if (entry === 'skills') {
+        // The guard runtime requires the principles file to resolve inside its package.
+        const skills = join(SMOKE_CACHE, entry);
+        await rm(skills, { recursive: true, force: true });
+        await mkdir(join(skills, 'principles'), { recursive: true });
+        await link(join(REPO_ROOT, entry, 'principles', 'SKILL.md'), join(skills, 'principles', 'SKILL.md'));
+        continue;
+      }
       await rm(join(SMOKE_CACHE, entry), { force: true });
       await symlink(join(REPO_ROOT, entry), join(SMOKE_CACHE, entry));
     }
@@ -229,7 +237,7 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
       TEMP: privateTmp,
       TMP: privateTmp,
       PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
-      SHELL: '/bin/sh',
+      SHELL: '/bin/bash',
       TMUX: undefined,
       TMUX_PANE: undefined,
       PSMUX_SESSION: undefined,

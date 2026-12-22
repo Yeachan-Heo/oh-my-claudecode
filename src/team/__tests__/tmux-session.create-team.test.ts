@@ -15,6 +15,7 @@ const mockedCalls = vi.hoisted(() => ({
   tmuxSplitError: null as { stdout: string; stderr: string; message: string } | null,
   newWindowStdouts: [] as string[],
   newWindowError: null as { stdout: string; stderr: string; message: string } | null,
+  keepaliveError: '',
   freshServerAlive: false,
   freshServerKillCount: 0,
   freshSessionInventory: [] as string[],
@@ -177,6 +178,9 @@ vi.mock('child_process', async (importOriginal) => {
     }
 
     if (tmuxArgs[0] === 'start-server') {
+      if (mockedCalls.keepaliveError) {
+        throw Object.assign(new Error(mockedCalls.keepaliveError), { stderr: mockedCalls.keepaliveError });
+      }
       mockedCalls.freshServerAlive = true;
       mockedCalls.freshSessionInventory = [];
       return { stdout: '', stderr: '' };
@@ -300,6 +304,7 @@ describe('createTeamSession context resolution', () => {
   beforeEach(() => {
     mockedCalls.strictIdentityUnavailable = false;
     mockedCalls.forceWindowsStrictIdentity = false;
+    mockedCalls.keepaliveError = '';
     mockedCalls.omitGuardMarkerForCreationOutput = false;
     mockedCalls.execFileArgs = [];
     mockedCalls.splitCount = 0;
@@ -374,6 +379,27 @@ describe('createTeamSession context resolution', () => {
     });
     expect(session.tmuxServerIdentity?.socket_path).toBe(keepaliveCall?.[1]);
   });
+
+  it.skipIf(!supportsStrictTmuxFixture).each(['tmux: unknown option -- C', 'no current target'])(
+    'guards team creation and bootstrap cleanup after %s', async (stderr) => {
+      vi.stubEnv('TMUX', '');
+      vi.stubEnv('TMUX_PANE', '');
+      vi.stubEnv('CMUX_SURFACE_ID', '');
+      mockedCalls.keepaliveError = stderr;
+
+      const session = await createTeamSession('race-team', 0, '/tmp');
+
+      const socket = session.tmuxServerIdentity?.socket_path;
+      expect(socket).toMatch(/^\/tmp\/o-/);
+      const calls = mockedCalls.execFileArgs.filter(args => args[0] === '-S' && args[1] === socket);
+      const bootstrap = calls.find(args => args.includes('new-session'));
+      expect(bootstrap).toEqual(expect.arrayContaining(['-d', '-s', '-c', '/', '/bin/sleep', '15']));
+      const name = bootstrap![bootstrap!.indexOf('-s') + 1];
+      const guarded = calls.filter(args => args.includes('if-shell')).map(args => args.join(' '));
+      expect(guarded.find(cmd => cmd.includes('new-session'))).toContain('omc-team-race-team-');
+      expect(guarded.find(cmd => cmd.includes('kill-session'))).toContain(name);
+    },
+  );
 
   it.skipIf(!supportsStrictTmuxFixture)('accepts matching creation records when psmux omits trailing guard markers', async () => {
     vi.stubEnv('TMUX', '');
