@@ -77,8 +77,6 @@ export interface SshHost extends SshHostEntry {
 
 export type SshEntryCheck = { ok: true; entry: SshHostEntry } | { ok: false; reason: string };
 
-const WATCH_INTERVAL_MS = 2000;
-
 function isKeyFile(value: string): boolean {
   try {
     return statSync(value).isFile();
