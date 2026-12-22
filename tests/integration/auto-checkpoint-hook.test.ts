@@ -97,7 +97,7 @@ const WRITE_A = { tool_name: 'Write', tool_input: { file_path: 'a.txt' } };
 const BASH_AG1 = { tool_name: 'Bash', agent_id: 'ag1', tool_input: { command: 'ls' } };
 
 describe('auto checkpoints from the keyword and pre-tool hooks', () => {
-  it('writes one checkpoint per turn and agent, labelled with the turn and the prompt, and moves no HEAD', async () => {
+  it('writes one checkpoint per turn and none for a later agent whose tree is unchanged, and moves no HEAD', async () => {
     const dir = gitRepo();
     const home = tempDir('omc-auto-home-');
     const headBefore = git(dir, ['rev-parse', 'HEAD']);
@@ -105,7 +105,7 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
     await userTurn(dir, home, { OMC_AUTO_CHECKPOINT: '1' }, 'fix bug', [WRITE_A, WRITE_A, BASH_AG1]);
 
     const labels = listCheckpoints(dir).map((entry) => entry.label).sort();
-    expect(labels).toEqual(['auto t1 ag1: fix bug', 'auto t1 main: fix bug']);
+    expect(labels).toEqual(['auto t1 s1/main: fix bug']);
     expect(git(dir, ['rev-parse', 'HEAD'])).toBe(headBefore);
   });
 

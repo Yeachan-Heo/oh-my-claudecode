@@ -438,14 +438,17 @@ describe("snapshots seeded from the real index", () => {
   });
 });
 
-describe("first point of a turn", () => {
-  it("writes a ref for a turn whose tree is unchanged, so --turn finds the turn", () => {
+describe("turn lookup", () => {
+  it("refuses a turn that two sessions have, lists them, and picks one with the session option", () => {
     const dir = makeRepo();
-    createCheckpoint(dir, "auto t1 s1/main: task");
-    createCheckpoint(dir, "auto t2 s1/main: task");
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    const a = recordTurnPoint(dir, "sA", 1, "auto t1 sA/main: a");
+    writeFileSync(join(dir, "base.txt"), "v3\n");
+    const b = recordTurnPoint(dir, "sB", 1, "auto t1 sB/main: b");
 
-    expect(listCheckpoints(dir).map((entry) => entry.label).sort()).toEqual(["auto t1 s1/main: task", "auto t2 s1/main: task"]);
-    expect(checkpointIdForTurn(dir, 2)).toBe(listCheckpoints(dir).find((entry) => entry.label.startsWith("auto t2 "))?.id);
+    expect(() => checkpointIdForTurn(dir, 1)).toThrow(/exists in 2 sessions/);
+    expect(checkpointIdForTurn(dir, 1, { session: "sA" })).toBe(a);
+    expect(checkpointIdForTurn(dir, 1, { session: "sB" })).toBe(b);
   });
 });
 
