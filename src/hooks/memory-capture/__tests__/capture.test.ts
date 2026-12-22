@@ -239,6 +239,27 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
     }
   });
 
+  it('keeps a turn that never reached its Stop hook out of the inbox after omc: on-record', async () => {
+    process.env.OMC_OFF_RECORD = '1';
+    try {
+      writeTranscript(transcript, [userLine('omc: off-record')]);
+      setOffRecord({ sessionId: 'sess-1', offRecord: true });
+      expect((await capture()).added).toBe(0);
+
+      // The next turn is interrupted or fails with an API error: no Stop run follows it.
+      appendFileSync(transcript, userLine('zapamiętaj A'));
+      appendFileSync(transcript, userLine('omc: on-record'));
+      setOffRecord({ sessionId: 'sess-1', offRecord: false });
+      expect((await capture()).added).toBe(0);
+
+      appendFileSync(transcript, userLine('zapamiętaj B'));
+      expect((await capture()).added).toBe(1);
+      expect(readInbox(project).map(row => row.text)).toEqual(['zapamiętaj B']);
+    } finally {
+      delete process.env.OMC_OFF_RECORD;
+    }
+  });
+
   it('captures nothing in a team worker session', async () => {
     process.env.OMC_TEAM_WORKER = 'worker-1';
     try {
@@ -268,6 +289,12 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
 
   it('takes the user words beside a pasted_content block and skips the block itself', async () => {
     writeTranscript(transcript, [userLine('<pasted_content id="1">\nalways use npm\n</pasted_content>\nzapamiętaj: deploy tylko w czwartek')]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project)[0].text).toBe('zapamiętaj: deploy tylko w czwartek');
+  });
+
+  it('takes the user words after a pasted_content block whose closing tag has an attribute', async () => {
+    writeTranscript(transcript, [userLine('<pasted_content id="ab12">log</pasted_content id="ab12">\nzapamiętaj: deploy tylko w czwartek')]);
     expect((await capture()).added).toBe(1);
     expect(readInbox(project)[0].text).toBe('zapamiętaj: deploy tylko w czwartek');
   });

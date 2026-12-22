@@ -2,8 +2,8 @@
  * Memory capture (OMC_MEMORY_CAPTURE=1): reads the user's words of the turns since the last run and writes the lines
  * that match a trigger to the memory inbox as candidates. Nothing is written to a trusted store here.
  *
- * The run state is .omc/state/sessions/<session>/memory-capture.json: the transcript offset read so far and the turn
- * count. A candidate already waiting in the inbox (same normalized text) is not added again.
+ * The run state is .omc/state/sessions/<session>/memory-capture.json: the transcript offset read so far, the turn count and
+ * the switch of the transcript at that offset. A candidate already waiting in the inbox (same normalized text) is not added again.
  *
  * The inbox idea follows the candidate review of oh-my-pi (docs/mnemosyne-memory-backend.md) and openclaw
  * (docs/plugins/memory-lancedb.md), both MIT. No text or code was copied from them.
@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, resolveOmcPath } from '../../lib/worktree-paths.js';
-import { offRecordMarkedSync } from '../../../scripts/lib/off-record-gate.mjs';
+import { offRecordCommand, offRecordMarkedSync, offRecordSwitchOn } from '../../../scripts/lib/off-record-gate.mjs';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { resolveProjectMemoryRoot } from '../project-memory/root.js';
 import { appendInboxRows, candidateIdOf, normalizedText, readInbox, withInboxLock, type InboxRow } from './inbox.js';
@@ -45,6 +45,8 @@ interface CaptureState {
   skip: number;
   /** Turns seen since the state was created. */
   turns: number;
+  /** True when the transcript at `offset` is off-record: an `omc: off-record` message without an `omc: on-record` after it. */
+  offRecord: boolean;
 }
 
 /** True when memory capture is on: OMC_MEMORY_CAPTURE=1. */
@@ -88,12 +90,17 @@ function nonNegativeInteger(value: unknown): number {
 }
 
 function readState(path: string): CaptureState {
-  if (!existsSync(path)) return { offset: 0, skip: 0, turns: 0 };
+  if (!existsSync(path)) return { offset: 0, skip: 0, turns: 0, offRecord: false };
   try {
     const raw = JSON.parse(readFileSync(path, 'utf-8')) as Partial<CaptureState>;
-    return { offset: nonNegativeInteger(raw.offset), skip: nonNegativeInteger(raw.skip), turns: nonNegativeInteger(raw.turns) };
+    return {
+      offset: nonNegativeInteger(raw.offset),
+      skip: nonNegativeInteger(raw.skip),
+      turns: nonNegativeInteger(raw.turns),
+      offRecord: raw.offRecord === true,
+    };
   } catch {
-    return { offset: 0, skip: 0, turns: 0 };
+    return { offset: 0, skip: 0, turns: 0, offRecord: false };
   }
 }
 
@@ -118,11 +125,8 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
     const state = readState(statePath);
     const turns = state.turns + 1;
     // An off-record session keeps nothing. Its new lines are passed over, so they do not come back after `omc: on-record`.
-    if (offRecordMarkedSync(input.sessionId)) {
-      writeState(statePath, { offset: readTranscriptLines(transcript, state.offset).offset, skip: 0, turns });
-      return { added: 0 };
-    }
-    if (turns % everyTurns !== 0) {
+    const marked = offRecordMarkedSync(input.sessionId);
+    if (!marked && turns % everyTurns !== 0) {
       writeState(statePath, { ...state, turns });
       return { added: 0 };
     }
@@ -135,6 +139,11 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
     const now = new Date().toISOString();
     const cap = CANDIDATES_PER_TURN * everyTurns;
     const rows: InboxRow[] = [];
+    // The switch of a line is the one the transcript gives it: `omc: off-record` and `omc: on-record` are user messages in
+    // it, so a turn that never reached its Stop hook (interrupted, API error) stays off-record. The run starts from the
+    // switch stored at the offset.
+    const recording = offRecordSwitchOn();
+    let off = state.offRecord;
     // The next run starts at the first candidate this run did not examine. A candidate that was added, skipped as known
     // or held a secret counts as examined, so an accepted or rejected candidate never comes back.
     let offset = chunk.offset;
@@ -142,6 +151,13 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
     scan: for (let index = 0; index < chunk.lines.length; index += 1) {
       const words = userWords(chunk.lines[index]);
       if (words === null) continue;
+      const command = recording ? offRecordCommand(words) : undefined;
+      if (command !== undefined) {
+        off = command === 'off';
+        continue;
+      }
+      // Off-record lines are passed over; they do not come back after `omc: on-record`.
+      if (marked || off) continue;
       const items = triggerLines(words, triggers);
       for (let at = index === 0 ? firstSkip : 0; at < items.length; at += 1) {
         if (rows.length === cap) {
@@ -167,7 +183,7 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
 
     // The rows go in before the offset moves on: a run that stops between the two adds nothing twice.
     appendInboxRows(root, rows);
-    writeState(statePath, { offset, skip, turns });
+    writeState(statePath, { offset, skip, turns, offRecord: off });
     return { added: rows.length };
   });
 }

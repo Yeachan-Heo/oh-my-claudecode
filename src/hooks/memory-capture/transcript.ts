@@ -9,7 +9,7 @@ export const MAX_CANDIDATE_CHARS = 500;
 /** One run reads at most this many bytes of the transcript: a long backlog keeps its last part only. */
 export const MAX_READ_BYTES = 8 * 1024 * 1024;
 
-/** Host blocks inside a user message: they are not the user's words, so they are cut before anything else is read. */
+/** Host blocks inside a user message: they are not the user's words, so they are cut before anything else is read. A closing tag may carry attributes (`</pasted_content id="...">`). */
 const HOST_TAGS = [
   'system-reminder',
   'recalled-memory',
@@ -26,7 +26,7 @@ const HOST_TAGS = [
   'bash-stderr',
   'local-command-caveat',
 ];
-const HOST_BLOCK = new RegExp(`<(${HOST_TAGS.join('|')})\\b[^>]*>[\\s\\S]*?</\\1>`, 'g');
+const HOST_BLOCK = new RegExp(`<(${HOST_TAGS.join('|')})\b[^>]*>[\s\S]*?</\1\b[^>]*>`, 'g');
 /** A host block the host never closed (cut by the host or by a size limit): everything from its opening tag is host text. */
 const HOST_OPEN_TO_END = new RegExp(`<(${HOST_TAGS.join('|')})\\b[^>]*>[\\s\\S]*$`);
 
