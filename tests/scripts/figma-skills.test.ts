@@ -219,8 +219,11 @@ describe('scripts/figma-skills.mjs', () => {
       const dest = join(root, 'dest');
       const fetch = ['fetch', '--accept-figma-terms', '--dest', dest, '--lock', lockFile];
       expect(run(fetch).code).toBe(0);
+      const installed = join(dest, upstream.revision, 'figma-use', 'SKILL.md');
+      writeFileSync(installed, '# edited after fetch\n');
       const again = run(fetch);
       expect(again.code, again.output).toBe(0);
+      expect(readFileSync(installed, 'utf8')).toBe(USE_TEXT);
       const status = run(['status', '--dest', dest, '--lock', lockFile]);
       expect(status.stdout).toContain(`fetched ${upstream.revision}`);
       expect(readFileSync(join(dest, upstream.revision, 'figma-use', 'SKILL.md'), 'utf8')).toBe(USE_TEXT);
@@ -295,13 +298,33 @@ describe('scripts/figma-skills.mjs', () => {
       expect(run(['path', 'figma-use', '--dest', '', '--lock', lockFile]).code).toBe(2);
     });
 
-    it.skipIf(!process.env.GIT_DIR)('fixture git runs leave the repository named by GIT_DIR untouched', () => {
-      const outer = process.env.GIT_DIR as string;
-      const listed = () => execFileSync('git', ['--git-dir', outer, 'ls-files', '--cached'], { cwd: root, encoding: 'utf8' }).trim();
-      const before = listed();
-      const upstream = makeUpstream(root, { 'skills/figma-use/SKILL.md': USE_TEXT });
-      expect(existsSync(join(upstream.repo, '.git'))).toBe(true);
-      expect(listed()).toBe(before);
+    it('fetch ignores inherited GIT_* variables and writes into no repository they name', () => {
+      const outer = join(root, 'outer');
+      mkdirSync(outer);
+      git(outer, ['init', '-q']);
+      writeFiles(outer, { 'README.md': 'outer\n' });
+      git(outer, ['add', '-A']);
+      git(outer, ['commit', '-q', '-m', 'outer']);
+      const gitDir = join(outer, '.git');
+      const objects = () => git(outer, ['--git-dir', gitDir, 'cat-file', '--batch-all-objects', '--batch-check']);
+      const indexBefore = readFileSync(join(gitDir, 'index'));
+      const objectsBefore = objects();
+      const upstream = makeUpstream(root, {
+        'skills/figma-use/SKILL.md': USE_TEXT,
+        'skills/figma-code-connect/SKILL.md': CONNECT_TEXT,
+      });
+      const lockFile = join(root, 'lock.json');
+      lockFor(upstream.revision, upstream.repo, lockFile);
+      const env = cleanEnv({
+        GIT_DIR: gitDir,
+        GIT_INDEX_FILE: join(gitDir, 'index'),
+        GIT_OBJECT_DIRECTORY: join(gitDir, 'objects'),
+      });
+      const fetched = run(['fetch', '--accept-figma-terms', '--dest', join(root, 'dest'), '--lock', lockFile], env);
+      expect(fetched.code, fetched.output).toBe(0);
+      expect(existsSync(join(gitDir, 'FETCH_HEAD'))).toBe(false);
+      expect(readFileSync(join(gitDir, 'index'))).toEqual(indexBefore);
+      expect(objects()).toBe(objectsBefore);
     });
 
     it('lock refuses a module directory that is not in the upstream checkout', () => {

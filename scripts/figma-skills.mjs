@@ -112,9 +112,10 @@ function readLock(file) {
 
 function gitBytes(cwd, args) {
   const env = { ...process.env };
-  delete env.GIT_DIR;
-  delete env.GIT_WORK_TREE;
-  delete env.GIT_INDEX_FILE;
+  // Every GIT_* variable goes: a git hook exports GIT_DIR and GIT_OBJECT_DIRECTORY, and either would point git at another repository.
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_')) delete env[key];
+  }
   try {
     return execFileSync('git', args, {
       cwd,
