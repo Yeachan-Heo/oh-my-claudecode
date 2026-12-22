@@ -2,7 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const spawnSync = vi.fn();
 
-vi.mock("node:child_process", () => ({ spawnSync: (...args: unknown[]) => spawnSync(...args) }));
+// Partial mock: process-utils.ts calls promisify(execFile) at import time, so the other exports must stay.
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:child_process")>()),
+  spawnSync: (...args: unknown[]) => spawnSync(...args),
+}));
 
 const { readScreenLock } = await import("../presence.js");
 const { handoffAllows } = await import("../../notifications/platforms/handoff.js");
