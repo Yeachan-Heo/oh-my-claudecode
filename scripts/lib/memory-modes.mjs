@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { getOmcConfigDir } from './config-dir.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 
-const BUILTIN_DIR = fileURLToPath(new URL('../../templates/memory-modes/', import.meta.url));
+const BUILTIN_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'templates', 'memory-modes');
 const LANGUAGES = 'languages';
 const DEFAULT_MODE = 'code';
 const MODE_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*(?:--[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
