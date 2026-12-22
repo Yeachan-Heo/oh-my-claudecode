@@ -35,6 +35,8 @@ const DAY_MS = 24 * 3600_000;
 const STATE_LOCK_TIMEOUT_MS = 10_000;
 /** A PR lock spans several gh calls (each capped at 60 s by the runner), so it waits longer than a registry write. */
 const PR_LOCK_TIMEOUT_MS = 180_000;
+/** Recovering an interrupted release waits this long for a busy PR, then reports it: the next sweep retries it. */
+const RECOVERY_PR_LOCK_TIMEOUT_MS = 5_000;
 // Dead owners are reaped as soon as no tracked gh child is alive; an incomplete payload or an in-flight child marker
 // keeps the 30 s grace of a normal stale lock, so a paused publisher is not preempted.
 const EFFECTS_INCOMPLETE_GRACE_MS = 30_000;
@@ -285,12 +287,18 @@ function clearEffectChildPidFile(stateDir: string, key: string): void {
  * release each make several GitHub calls, and an older generation must not undo a newer one between them. The PR lock
  * is held across those calls; the registry lock (shorter, also taken here) still only covers the file.
  */
-function withPrLock<T>(ctx: FleetContext, repo: string, pr: number, action: () => T): T {
+function withPrLock<T>(
+  ctx: FleetContext,
+  repo: string,
+  pr: number,
+  action: () => T,
+  timeoutMs = ctx.prLockTimeoutMs ?? PR_LOCK_TIMEOUT_MS,
+): T {
   mkdirSync(ctx.stateDir, { recursive: true });
   const key = prKey(repo, pr);
   const handle = acquireFileLockSync(
     effectsLockPath(ctx.stateDir, key),
-    effectsLockOptions(ctx.stateDir, key, ctx.prLockTimeoutMs ?? PR_LOCK_TIMEOUT_MS),
+    effectsLockOptions(ctx.stateDir, key, timeoutMs),
   );
   if (!handle) throw new FleetLockBusyError(`another omc fleet process is changing ${key}; retry`);
   try {
@@ -905,8 +913,8 @@ function clearRestoreIntent(ctx: FleetContext, repo: string, pr: number): void {
 /**
  * Finishes releases that were interrupted after their label removal: the PR no longer carries omc:takeover, so the
  * sweep's own list cannot find it, and the registry is the only record that it still needs one.
- * An entry whose PR lock is held by another process is skipped and reported like a failed candidate; its intent stays
- * on disk and the other entries still run. A FleetError is reported the same way; any other error stops the sweep.
+ * An entry whose PR lock is held by another process is skipped and reported like a failed candidate after
+ * RECOVERY_PR_LOCK_TIMEOUT_MS, not the full PR lock wait; its intent stays on disk and the other entries still run. A FleetError is reported the same way; any other error stops the sweep.
  */
 function finishInterruptedReleases(
   ctx: FleetContext,
@@ -918,6 +926,7 @@ function finishInterruptedReleases(
     .filter((entry) => entry.restoreTakeover === true && entry.repo.toLowerCase() === requested);
   const restored = new Set<number>();
   const busy = new Set<number>();
+  const lockTimeoutMs = Math.min(ctx.prLockTimeoutMs ?? PR_LOCK_TIMEOUT_MS, RECOVERY_PR_LOCK_TIMEOUT_MS);
   for (const entry of pending) {
     try {
       withPrLock(ctx, entry.repo, entry.pr, () => {
@@ -927,7 +936,7 @@ function finishInterruptedReleases(
         editLabel(ctx, current.repo, current.pr, '--add-label', FLEET_TAKEOVER_LABEL);
         clearRestoreIntent(ctx, current.repo, current.pr);
         restored.add(current.pr);
-      });
+      }, lockTimeoutMs);
     } catch (error) {
       if (!(error instanceof FleetError)) throw error;
       busy.add(entry.pr);

@@ -1261,6 +1261,27 @@ describe('PR fleet sweep', () => {
     expect(readFleetState(stateDir).prs['github.com/o/r#81'].restoreTakeover).toBe(false);
   });
 
+  it('stops waiting for a busy PR during an interrupted release after a short limit', () => {
+    writeStopped({ 81: 4 });
+    const state = readFleetState(stateDir);
+    state.prs['github.com/o/r#81'] = { ...state.prs['github.com/o/r#81'], labelApplied: true, restoreTakeover: true };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+    const live = new Map([[81, new Set([FLEET_NEEDS_HUMAN_LABEL])]]);
+    const held = acquireFileLockSync(effectsLockPath(stateDir, 'github.com/o/r#81'));
+    expect(held).not.toBeNull();
+    const started = Date.now();
+    try {
+      // No prLockTimeoutMs override: the recovery must give up on its own short limit, not on the 180 s PR lock wait.
+      const outcomes = sweepFleetPrs({ stateDir, gh: sweepRunner(new Map(), live, []), settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+      expect(outcomes).toEqual([
+        { pr: 81, action: 'skipped', reason: 'another omc fleet process is changing github.com/o/r#81; retry' },
+      ]);
+    } finally {
+      releaseFileLockSync(held!);
+    }
+    expect(Date.now() - started).toBeLessThan(60_000);
+  });
+
   it('re-reads the pending restoration under the PR lock before replaying it', async () => {
     writeStopped({ 82: 4 });
     const state = readFleetState(stateDir);
