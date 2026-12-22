@@ -24,15 +24,18 @@ import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getE
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { shutdownDebugSessions } from '../tools/debug/session.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
+import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
 import { closeAllExtServers, configureExtManager, isExtManagerEnabled } from './ext-manager.js';
 import { closeAllSkillMcp } from './skill-mcp.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
-import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
+import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
 
 hardenWindowsExeSearch();
+installCrashHandlers('mcp');
 
 type StandaloneCallToolHandler = (
   request: CallToolRequest,
@@ -145,6 +148,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
   }
   // A debug adapter started by the debug tool is a child process too; close it with the server.
   await shutdownDebugSessions();
+  try {
+    terminateActiveSshProcesses();
+  } catch {
+    // Best-effort — do not block exit
+  }
   try {
     await cleanupOwnedBridgeSessions();
   } catch {
