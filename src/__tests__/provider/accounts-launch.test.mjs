@@ -71,11 +71,11 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     const { profile: loaded } = loadProfile(env);
     const accountsDir = statePath(loaded, env, 'accounts');
     const proxyDir = statePath(loaded, env, 'proxy');
-    const run = (args, extra = {}) => {
+    const run = (args, extra = {}, options = {}) => {
       rmSync(join(home, 'fake.json'), { force: true });
       const merged = { ...env, ...extra };
       for (const key of Object.keys(merged)) if (merged[key] === undefined) delete merged[key];
-      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, ...args], { env: merged, encoding: 'utf8', timeout: 30000 });
+      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, ...args], { env: merged, cwd: options.cwd, encoding: 'utf8', timeout: 30000 });
       let seen = null;
       try { seen = JSON.parse(readFileSync(join(home, 'fake.json'), 'utf8')); } catch { /* claude not called */ }
       return { status: r.status, stdout: r.stdout, stderr: r.stderr, called: seen !== null, argv: seen?.argv ?? null, env: seen?.env ?? null };
@@ -595,6 +595,52 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(r.called).toBe(false);
       expect(r.stderr).toMatch(/ANTHROPIC_API_KEY/);
       expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it.each([
+      ['the gateway keys', { ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT}`, ANTHROPIC_CUSTOM_HEADERS: `x-omc-accounts-token: ${TOKEN}`, OMC_ACCOUNT_POOL: 'anthropic', OMC_ALLOW_LOOPBACK_PROXY_PORT: String(PORT) }],
+      ['a foreign base URL', { ANTHROPIC_BASE_URL: FOREIGN_TARGET }],
+    ])('process transport: %s of the caller environment stay out of the child, which gets the account token only', (_, extra) => {
+      const f = fixture({ transport: 'process' });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', 'prompt'], extra);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.called).toBe(true);
+      for (const name of Object.keys(extra)) expect(r.env[name], name).toBeUndefined();
+      expect(r.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(KEY);
+    });
+
+    it.each([
+      ['the --settings file', 'argument', { env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }, 'env.ANTHROPIC_BASE_URL'],
+      ['the user settings.local.json', 'user-local', { apiKeyHelper: '/usr/bin/true' }, 'apiKeyHelper'],
+      ['the project settings.json', 'project', { env: { CLAUDE_CODE_OAUTH_TOKEN: 'x-oauth' } }, 'env.CLAUDE_CODE_OAUTH_TOKEN'],
+      ['the project settings.local.json', 'project-local', { env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }, 'env.ANTHROPIC_BASE_URL'],
+    ])('process transport refuses %s: exit 2, claude not called, the message names the file and the field only', (_, where, content, field) => {
+      const f = fixture({ transport: 'process' });
+      const project = join(f.dir, 'project');
+      mkdirSync(join(project, '.claude'), { recursive: true });
+      mkdirSync(join(f.home, '.claude'), { recursive: true });
+      const target = {
+        argument: f.original,
+        'user-local': join(f.home, '.claude', 'settings.local.json'),
+        project: join(project, '.claude', 'settings.json'),
+        'project-local': join(project, '.claude', 'settings.local.json'),
+      }[where];
+      writeFileSync(target, json(content), { mode: 0o600 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', f.original, 'prompt'], {}, { cwd: project });
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toContain(field);
+      expect(r.stderr).not.toContain(FOREIGN_TARGET);
+      expect(r.stderr).not.toContain('x-oauth');
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('process transport: an Anthropic base URL in the --settings env block passes the check, and the child gets the token', () => {
+      const f = fixture({ transport: 'process' });
+      writeFileSync(f.original, json({ env: { ANTHROPIC_BASE_URL: ANTHROPIC_TARGET } }), { mode: 0o600 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', f.original, 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(KEY);
     });
 
     it('(10) an unknown account or a missing session id: exit 2, claude not called', () => {
