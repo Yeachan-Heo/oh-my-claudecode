@@ -347,6 +347,10 @@ Fires when Claude Code loads a rule or instruction file natively. The load reaso
 
 The rules injector (`post-tool-rules-injector.mjs`) and the directory context injector skip the files that the journal lists, so the same file is not put into the context twice: the rule file or the `AGENTS.md` that Claude Code has loaded is left out, and the other sources are injected as before. `session-start.mjs` clears the journal of a session that resumes after a compaction (`source: compact`), since the files it lists are no longer in the context. The skipping is on by default and is turned off by `OMC_RULES_NATIVE_DEDUPE=0`, which restores the injection of every source. A journal event that arrives after the injector has already injected a file cannot remove that copy; the copy then appears twice in the context.
 
+### Rule symlinks (`OMC_RULES_FOLLOW_SYMLINKS`)
+
+The rules injector reads rule files from `.github/instructions`, `.cursor/rules` and `.claude/rules` in the file's directory and in each directory above it up to the project root, and from the user rules directory. Off by default: a symbolic link entry inside one of these directories is skipped, and a rule directory that is itself a link is read as before. `OMC_RULES_FOLLOW_SYMLINKS=1` follows a link entry when its real target lies inside the project root (project rules) or inside the real path of the user rule directory (user rules). A link whose target lies outside that boundary, or a link that cannot be resolved, is skipped. A rule directory whose real path lies outside the project root is not walked. Each real directory is walked once, so a link cycle stops.
+
 ### PostToolUseFailure
 
 Fires when a tool use fails.
@@ -387,6 +391,8 @@ With `OMC_SUBAGENT_STOP_GATE=1`, the tracker holds back the stop of a tracked su
 
 - **Any agent type:** with `OMC_BG_JOBS_GATE=1`, a background job the agent started that the host still lists as running; with `OMC_AGENT_YIELD=1`, a declared structured result that the agent has not submitted with `agent_yield`.
 - **OMC roles only** (`oh-my-claudecode:<role>`, or an unprefixed name of a shipped agent file): the final report is empty, shorter than 40 characters, or, for the eight roles with a final-response contract, lacks the section that contract requires. A report starting with `SUCCESS` or `FAILED:` passes the section check. Host agent types (`Explore`, `general-purpose`, custom types) are not held for their report.
+
+`OMC_SUBAGENT_REPORT_STRICT=1` (default off) changes how a final report is read in two places. A critic review record takes the verdict from the first `VERDICT:` line that starts a line (after an optional bullet, heading, quote or bold marker), not the last `VERDICT:` anywhere in the reply, so a verdict quoted in the body cannot override it. The report-section exemption of the completion gate passes a report only when it starts with the whole word `SUCCESS` or with `FAILED:`, so `SUCCESSFULLY ...` is no longer exempt. With the switch unset, both keep the reading they had before.
 
 Only the subagent hold (a running background job, an unsubmitted declared result) needs `OMC_SUBAGENT_STOP_GATE=1`. `OMC_AGENT_YIELD=1` alone turns on the omc-steps, the declaration, the recording and the `structured` field. `OMC_BG_JOBS_GATE=1` alone turns on the main Stop hook and the team loop. The declared structured result is set by an `omc-yield`, `omc-steps` or `omc-workpool` block in the Agent prompt (see `OMC_AGENT_YIELD`), so a host agent type holds it when its Agent call declared one.
 
@@ -445,6 +451,16 @@ The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry f
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PLAN_TURN_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+#### Stop-gate matching switches
+
+Three switches change what the Stop gate of `persistent-mode` and the stop-reason checks of `todo-continuation` accept, and the same checks in the plugin Stop hook (`scripts/persistent-mode.mjs`, with its standalone copy `templates/hooks/persistent-mode.mjs`). With all three unset, these checks match as on dev.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_STOP_GATE_STRICT_CRITIC_MATCH` | (unset) | `1` counts a Codex critic run only when it is one simple `omc ask codex --agent-prompt critic` command (optionally behind env assignments, `timeout`, `npx`, redirections or a trailing comment). Compound commands (`&&`, `;`, `\|`, `&`, newlines) and here-documents do not count, so text that follows the critic run in the same tool result is not attributed to it. Any other value keeps the default matcher, which counts the text anywhere in the command. |
+| `OMC_STOP_GATE_INACTIVE_FALLTHROUGH` | (unset) | `1` lets the lower-priority modes still block a Stop when team, ralplan or autoresearch is inactive or terminal; in the plugin Stop hook these are the team and OMC Teams checks, since the plugin has no ralplan check. It also makes the autoresearch phases `complete` and `canceled` terminal; unset, only `completed`, `cancelled`, `failed` and `stopped` are, and a mission in `complete` or `canceled` keeps blocking. Any other value ends the check at the first inactive or terminal result. |
+| `OMC_TODO_STOP_REASON_FIELDS` | (unset) | `1` reads the generic `reason` field in the user-abort and explicit-cancel checks, normalises hyphens and spaces in the rate-limit, auth and cancel checks, lets an empty `stop_reason` fall through to `stopReason`, and counts a numeric stop reason as text. Any other value matches the stop-reason fields as in the previous release. In the plugin Stop hook it covers the user-abort and auth checks (`scripts/lib/stop-reasons.mjs`, and the same functions in the template) and the rate-limit and cancel reasons of the autoresearch check, which are the only rate-limit and explicit-cancel checks that hook has. |
 
 #### Test summaries in progress detection (`scripts/lib/jev-progress.mjs`)
 
@@ -559,13 +575,15 @@ On a Stop re-entry (`stop_hook_active` or `stopHookActive`), it records a pass a
 
 #### Ultragoal Stop progress release (`scripts/lib/jev-progress.mjs`)
 
-Opt-in. Set `OMC_JEV_STOP_PROGRESS=1` to let the ultragoal Stop block release after a series of blocks without progress, instead of blocking until the reinforcement cap (`max_reinforcements`, default 50). Without the variable the Stop block, its counter and its output are exactly as before, and no progress state is written.
+Opt-in. Set `OMC_JEV_STOP_PROGRESS=1` to let the ultragoal Stop block release after a series of blocks without progress, instead of blocking until the reinforcement cap (`max_reinforcements`, default 50). Without the variable the Stop block, its counter and its output are exactly as before, and no progress state is written. The exception is a state that names its plan (`plan_id`, written by the CLI): its terminal judgement reads that plan's own `resolved` verdict, as written by the CLI, and ignores superseded goals.
 
 With the switch on, every Stop block of an active ultragoal session is judged in this order:
 
 1. **Acknowledged blocked exit**: a line of the last assistant message that starts with `BLOCKED:` (after optional markdown marks) followed by a reason of at least 20 characters releases the Stop. The reinforcement counter is not spent and the state file is not rewritten. Placeholder reasons (starting with `<`, or the template sentence) do not count. Every block message tells the model about this form.
-2. **Progress condition**: the calls since the previous Stop block are classified from the transcript tail (the last 2 MB). The work-state hash (`git status --porcelain` over only the paths this session saved, plus the number of rows in `.omc/ultragoal/ledger.jsonl`) is compared with the one saved at the previous block. Progress resets the series. A failed or timed-out `git` call keeps the previous part of the hash.
-3. **Release**: more than 6 consecutive blocks without progress (the 7th) release the Stop with a system message that names the block count. The reinforcement counter is not bumped on a release, and the series stays saved, so later blocks release again until progress returns. The existing cap releases with a message when it is reached.
+2. **Capped review refusal**: while the last `final_review_failed` row of the plan ledger is the capped refusal of the review blocker ceiling and no later row resumed the work, the Stop is released with a system message that hands the remaining blockers to the user. This release writes no `denials.jsonl` row.
+3. **Human-blocked classification**: while the last `blocker_classified` row of the plan ledger is `human_blocked` for the active goal and no later row changed that goal's state, the Stop is released and a `stop-acknowledged-exit` row is written to `denials.jsonl`. The ledger is the one of the plan the state names (`plan_id`), or the legacy `.omc/ultragoal/ledger.jsonl` without one.
+4. **Progress condition**: the calls since the previous Stop block are classified from the transcript tail (the last 2 MB). The work-state hash (`git status --porcelain` over only the paths this session saved, plus the number of goal state-change rows in the ledger of the resolved plan (`.omc/ultragoal/ledger.jsonl` without a plan): `goal_started`, `goal_completed`, `goal_failed`, `goal_review_blocked`, and `steering_accepted` for a kind other than `annotate_ledger`; notes, rejected steering and blocker classifications do not count) is compared with the one saved at the previous block. Progress resets the series. A failed or timed-out `git` call keeps the previous part of the hash.
+5. **Release**: more than 6 consecutive blocks without progress (the 7th) release the Stop with a system message that names the block count. The reinforcement counter is not bumped on a release, and the series stays saved, so later blocks release again until progress returns. The existing cap releases with a message when it is reached.
 
 A call is judged once, from its result: a call whose result is not in the transcript yet is not counted. It counts as progress when it saves a path this session had not saved yet (Write, Edit, MultiEdit, NotebookEdit; a save that reports an error saved nothing), prints a test summary that beats the best passing or lowest failing count seen, fails with an error signature not seen before, succeeds after the same tool call with the same input failed, or runs for 60 seconds or longer. Reads, searches, todo-list edits, repeated errors, further edits of an already saved path and calls whose result carries a guard-denial marker (a bracketed token with `denied` or `denial`, a 16-hex-digit id and `#<counter>`) are not progress, and a denied save does not remember its path; a denial overrides every other sign.
 
