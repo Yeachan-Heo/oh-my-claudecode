@@ -1,15 +1,25 @@
 // Completion claims: whether an assistant message says the work is finished. Shared by the workflow drift guard
 // and the finalize end gate; the phrases are English, Russian and Korean.
 
-// English completion claims are the words below, unless negated ("not done", "isn't fixed", "not yet implemented") or
-// deferred ("fixed in the follow-up"). Russian completion claims join the English ones: готово, сделано, исправил,
+// English completion claims are the words below. The finalize gate (claimsCompletion with { finalize: true }) also skips
+// claims negated right before them ("not done", "isn't fixed", "not yet implemented") and deferred ones ("fixed in the
+// follow-up", "fixed in the next release"). The drift guard does not skip them, as on dev. Russian completion claims join the English ones: готово, сделано, исправил,
 // исправлено, починил, выполнено, "всё работает", "всё ок". A claim negated right
 // before it ("не готово", "ещё не исправил", "почти готово") or asked ("Готово?",
 // "Исправил ли …") does not count, and neither does bare past tense such as
 // "сделал первую часть", which reports progress. \b is ASCII-only in JS, so the
 // Russian branch uses \p{L} lookarounds. Future auxiliaries can precede or
 // follow the predicate ("будет готово", "готово будет").
-const ENGLISH_COMPLETION_RE = /(?<!\b(?:not|never|almost|nearly|partly|partially|isn't|aren't|wasn't|weren't|hasn't|haven't)\s+(?:[\p{L}\p{N}'-]+\s+){0,2})\b(?:done|complete[sd]?|finished|implemented|fixed|resolved|all set|ready\s+(?:for\s+(?:review|merge|release|qa|testing)|to\s+(?:merge|ship|release|submit)))\b(?!\s+(?:in|as|at)\s+(?:the\s+|a\s+)?(?:follow[- ]?ups?|later|next|future)\b)/iu;
+const ENGLISH_COMPLETION_WORD = String.raw`\b(?:done|complete[sd]?|finished|implemented|fixed|resolved|all set|ready\s+(?:for\s+(?:review|merge|release|qa|testing)|to\s+(?:merge|ship|release|submit)))\b`;
+const ENGLISH_COMPLETION_RE = new RegExp(ENGLISH_COMPLETION_WORD, 'iu');
+// The finalize gate's English check. A negator right before the claim (not, never, isn't, ...) with up to two words between
+// them, none of them a finite verb, skips the claim: "not done" and "wasn't really fixed" do not count, but "not only fixed"
+// and "tests that weren't passing are fixed" do. A deferral skips it only when the target is a follow-up, a later or future
+// step, or a next release-like unit, so "fixed in next.config.js" and "fixed in the next commit" still count.
+const ENGLISH_FINALIZE_RE = new RegExp(
+  String.raw`(?<!\b(?:not(?!\s+(?:only|just)\b)|never|almost|nearly|partly|partially|isn't|aren't|wasn't|weren't|hasn't|haven't)\s+(?:(?!(?:is|are|was|were|am|has|have|had|do|does|did)\b)[\p{L}\p{N}'-]+\s+){0,2})${ENGLISH_COMPLETION_WORD}(?!\s+(?:in|as|at)\s+(?:the\s+|a\s+)?(?:follow[- ]?ups?|later|future|next\s+(?:release|sprint|iteration|version|milestone|cycle|phase|pass|round|week|quarter)s?)\b)`,
+  'iu',
+);
 const RUSSIAN_COMPLETION_RE = /(?<![\p{L}\p{N}_])(?<!(?<![\p{L}\p{N}_])(?:не|почти|частично|наполовину|буду|будешь|будет|будем|будете|будут)\s+(?:[\p{L}\p{N}_-]+\s+){0,2})(?:готово|готов[аы]?\s+к\s+(?:ревью|мерж\p{L}*|слиянию|релизу|деплою|выкатке|проверке|review|merge)|сделано|выполнено|выполнен[аы]?|исправлено|исправлен[аы]?|исправил[аи]?|починено|починил[аи]?|пофиксил[аи]?|реализовано|доделано|завершено|устранено|(?:вс[её]|теперь|снова|опять|уже|наконец)\s+работает|работает\s+(?:корректно|правильно|как\s+надо|как\s+ожидалось|исправно|стабильно)|вс[её]\s+(?:ок|окей|в\s+порядке))(?![\p{L}\p{N}_])(?!\s+(?:ли|буду|будешь|будет|будем|будете|будут)(?![\p{L}\p{N}_]))/iu;
 const QUESTION_END_RE = /\?[)\]"'”’!?]*$/u;
 const DECLARATION_AFTER_AUXILIARY = new Set(['be', 'been', 'have']);
@@ -42,10 +52,13 @@ function questionExemptionOn() {
   return process.env.OMC_DRIFT_GUARD_QUESTION_EXEMPT === '1';
 }
 
-export function claimsCompletion(message) {
-  const exempt = questionExemptionOn();
+// The finalize gate passes { finalize: true }: its English check skips negated and deferred claims, and questions are read
+// clause by clause without the environment switch. The drift guard calls it with no options, as on dev.
+export function claimsCompletion(message, { finalize = false } = {}) {
+  const exempt = finalize || questionExemptionOn();
+  const english = finalize ? ENGLISH_FINALIZE_RE : ENGLISH_COMPLETION_RE;
   if (KOREAN_COMPLETION_CLAIM_RE.test(message)) return true;
-  if (!exempt && ENGLISH_COMPLETION_RE.test(message)) return true;
+  if (!exempt && english.test(message)) return true;
   // Fold soft wraps before stripping emphasis. Preserve paragraph breaks,
   // explicit hard breaks and new Markdown blocks as clause boundaries.
   const folded = message.replace(/\r\n?/g, '\n')
@@ -58,7 +71,7 @@ export function claimsCompletion(message) {
   // A sentence ends at . ! ? ; (and any closing brackets or quotes after it) only
   // before a space or the end, so `index.ts` stays whole.
   for (const clause of plain.split(/[\r\n]|(?<=[.!?;]+[)\]"'”’]*)(?=\s|$)/u)) {
-    if (exempt && ENGLISH_COMPLETION_RE.test(clause) && !isEnglishQuestion(clause)) return true;
+    if (exempt && english.test(clause) && !isEnglishQuestion(clause)) return true;
     if (!QUESTION_END_RE.test(clause) && RUSSIAN_COMPLETION_RE.test(clause)) return true;
   }
   return false;
