@@ -166,16 +166,16 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(argv).not.toContain('/w/t1/.git:/w/t1/.git:rw');
     });
 
-    it('rollback removes every started container before it reports the start error', async () => {
+    it('rollback removes every started container, then reports cleanup failure with the start error as cause', async () => {
+      const cwd = join(ROOT, 'rollback-repo');
       const env = { ...process.env, ...CONTAINER_ENV };
-      const first = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
-      const second = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, workerName: 'worker-2' }, [], env);
+      const first = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, cwd, leaderCwd: cwd }, [], env);
+      const second = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, cwd, leaderCwd: cwd, workerName: 'worker-2' }, [], env);
       process.env.FAKE_RM_FAIL = '1';
-      process.env.OMC_STATE_DIR = join(ROOT, 'state');
       const startError = new Error('start_failed');
-      await expect(rollbackStartedNativeWorktreeStartup({
+      const thrown = await rollbackStartedNativeWorktreeStartup({
         teamName: 't1',
-        cwd: '/w/t1',
+        cwd,
         cause: startError,
         sessionName: 'omc-team-t1',
         workerPaneIds: [],
@@ -185,11 +185,19 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
           { workerName: 'worker-2', descriptor: second },
         ],
         instance: {} as never,
-      })).rejects.toBe(startError);
+      }).then(() => null, (error: unknown) => error);
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).message).toBe('worker_cleanup_incomplete');
+      expect((thrown as Error & { cause?: unknown }).cause).toBe(startError);
       expect(dockerCalls().filter((call) => call[0] === 'rm')).toEqual([
-        ['rm', '-f', containerNameFor('t1', 'worker-1', '/w/t1')],
-        ['rm', '-f', containerNameFor('t1', 'worker-2', '/w/t1')],
+        ['rm', '-f', containerNameFor('t1', 'worker-1', cwd)],
+        ['rm', '-f', containerNameFor('t1', 'worker-2', cwd)],
       ]);
+      const evidence = JSON.parse(readFileSync(join(teamStateRoot(cwd, 't1'), 'startup-failure.json'), 'utf8'));
+      expect(evidence.error).toBe('start_failed');
+      expect(evidence.rollback_error).toBe(
+        'worker_cleanup_incomplete:worker-1:container_remove_failed; worker_cleanup_incomplete:worker-2:container_remove_failed',
+      );
     });
 
     it('builds the removal argv from the deterministic name', () => {

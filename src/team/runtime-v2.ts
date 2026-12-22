@@ -7798,7 +7798,7 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
     // as cleanup uncertainty only when cleanup is otherwise required.
   }
   // Each container is removed by name before the panes: the pane kill stops only the runtime client, not the container it started.
-  // A failure is recorded and the rest of the containers and panes are still cleaned up; see the report at the end.
+  // A failure is recorded and the remaining containers and panes are still cleaned up.
   const cleanupErrors: unknown[] = [];
   for (const container of args.startedContainers) {
     try {
@@ -8014,9 +8014,9 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
   } catch {
     // Evidence write failures remain a cleanup failure.
   }
-  // Every container and pane was attempted. The caller reports the start error;
-  // the startup-failure evidence records what could not be cleaned up.
-  throw args.cause;
+  // Every container and pane was attempted. The cleanup failure is thrown; the start
+  // error stays in `cause`, and startup-failure.json records both.
+  throw startupCleanupIncompleteError(args.cause);
 }
 
 // ---------------------------------------------------------------------------
