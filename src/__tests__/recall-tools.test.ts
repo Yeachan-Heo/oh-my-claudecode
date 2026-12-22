@@ -293,7 +293,7 @@ describe('recall_search: the words of each store', () => {
       cwd: root,
       type: 'assistant',
       timestamp: '2026-12-10T10:00:00.000Z',
-      message: { role: 'assistant', content: [{ type: 'tool_result', tool_use_id: 'toolu_2', content: `recall_search: 1 hit(s) for "rollbackword"\n[1] scope=wiki ref=wiki:deploy score=1.00\n${'filler '.repeat(60)}rollbackword step` }] },
+      message: { role: 'assistant', content: [{ type: 'tool_result', tool_use_id: 'toolu_2', content: `recall_search: 1 hit(s) for "blue green"\n[1] scope=wiki ref=wiki:deploy score=1.00\n${'filler '.repeat(60)}rollbackword step` }] },
     }]);
 
     const reply = await (await recallHandler())({ query: 'rollbackword', scopes: ['sessions'], workingDirectory: root }) as Reply;
