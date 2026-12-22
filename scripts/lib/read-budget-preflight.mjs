@@ -47,10 +47,13 @@
 // Bash is gated too, but only for a bare `cat <file>`: `cat f | grep x`,
 // `cat f > g`, and `sed -n '1,200p' f` are all targeted reads and stay allowed.
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'fs';
+import { createRequire } from 'module';
 import { extname, isAbsolute, join, relative, resolve } from 'path';
 import { globToRegExp } from './glob.mjs';
 import { skeletonLanguage } from './code-skeleton.mjs';
+
+const require = createRequire(import.meta.url);
 
 const STATE_FILENAME = 'read-budget-warnings.json';
 const WARNING_RETENTION_SECONDS = 6 * 3600;
@@ -173,6 +176,36 @@ function extractBareCatPath(command) {
 
 // A binary has no line count worth computing and none of the remedies apply to
 // it, so the gate skips it instead of decoding megabytes as UTF-8 (issue #4062).
+/**
+ * Whether the skeleton of a file may stand in for the file: its real path lies in the working directory `cwd`, and no Read
+ * deny or ask rule of the project, user or managed settings can cover it. The rules are read with the readers of the
+ * provider worker (settings.cjs), and the cover test is readRuleCovers (instructions.cjs), which answers yes whenever it
+ * cannot tell. Fails closed: any error returns false, and the caller falls back to the budget gate.
+ *
+ * @param {string} absolutePath - File the Read tool names, absolute.
+ * @param {string} cwd - Working directory of the session, the workspace.
+ * @param {string} configDir - Claude Code configuration directory (the user settings file).
+ * @param {NodeJS.ProcessEnv} [env=process.env] - Environment, for the managed settings path.
+ * @returns {boolean}
+ */
+export function skeletonMayShow(absolutePath, cwd, configDir, env = process.env) {
+  try {
+    const { pathWithin } = require('../provider/lib/pathform.cjs');
+    const settings = require('../provider/lib/settings.cjs');
+    const { readRuleCovers } = require('../provider/lib/instructions.cjs');
+    const real = realpathSync(absolutePath);
+    if (!pathWithin(real, realpathSync(cwd))) return false;
+    const rules = [
+      ...settings.projectRestrictions(settings.projectSettingSources(cwd), cwd).read,
+      ...settings.settingsReadRules(join(configDir, 'settings.json'), 'user'),
+      ...settings.managedSettingsFiles(env).flatMap((file) => settings.settingsReadRules(file, 'managed')),
+    ];
+    return readRuleCovers(rules, [absolutePath, real]) === null;
+  } catch {
+    return false;
+  }
+}
+
 function looksBinary(absolutePath) {
   if (BINARY_EXTENSIONS.has(extname(absolutePath).toLowerCase())) return true;
   let fd;
