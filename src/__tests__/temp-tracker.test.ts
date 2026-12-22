@@ -100,6 +100,20 @@ describe('classifyTempFile', () => {
     expect(classifyTempFile(outside, { tmpRoot: root })?.category).toBe('test');
   });
 
+  it('treats folders whose names start with two dots as inside, for the scope, scratchpad and .git checks', () => {
+    // '..cache' is a folder name, not a parent step: only a relative path that is exactly '..' or starts with '../' leaves the folder.
+    const dotted = makeFile('test_dotted.py', join(root, '..cache'));
+    expect(classifyTempFile(dotted)?.category).toBe('test');
+
+    const scratch = join(root, 'work', 'scratch-dir');
+    const inDottedScratch = makeFile('test_ds.py', join(scratch, '..sub'));
+    expect(classifyTempFile(inDottedScratch, { scratchpadDir: scratch })).toBeNull();
+
+    const repo = join(root, '..repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    expect(classifyTempFile(makeFile('test_r.py', join(repo, 'src')))).toBeNull();
+  });
+
   it('rejects a file in the project directory under the temp root, and a file below a .git directory', () => {
     const projectDir = join(root, 'proj');
     const inProject = makeFile('test_p.py', join(projectDir, 'src'));

@@ -49,6 +49,7 @@ function categoryOf(name) {
   return null;
 }
 
+// True when path lies inside dir. Both are resolved paths.
 function isInside(dir, path) {
   const rel = relative(dir, path);
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
@@ -232,12 +233,6 @@ function appendLog(stateDir, now, action, path, reason) {
 
 // The reason of a row kept for a file in another temp folder: a cleaner whose TMPDIR differs does not classify that file.
 const OTHER_TEMP_ROOT = 'other temp root';
-
-// True when path lies inside dir. Both are resolved paths.
-function isInside(dir, path) {
-  const rel = relative(dir, path);
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
-}
 
 // Returns null when the entry may be deleted, or the reason it must only be dropped from tracking. The state file is read back
 // without an integrity check, so the file must still be one the tracker would track now: the scope rule runs again here.
