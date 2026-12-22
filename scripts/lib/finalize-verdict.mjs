@@ -17,6 +17,7 @@ import {
   repoState,
   writePrReceipt,
 } from './finalize-receipts.mjs';
+import { finalizeSectionProblems } from './finalize-config.mjs';
 
 const GH_TIMEOUT_MS = 20000;
 
@@ -91,7 +92,11 @@ function pullRequestReasons(cwd, state, network) {
  * always required. Without `lanes` every command counts. `network: false` reads the pull request receipt instead of calling gh.
  */
 export function evaluateFinalize(cwd, { omcRoot, config, lanes, network = true } = {}) {
-  const commands = Array.isArray(config?.commands) ? config.commands : [];
+  if (config === undefined || config === null) return verdict('NOT_CONFIGURED', ['no finalize commands are configured']);
+  // A section that is present but malformed blocks; it is never read as the absence of a section.
+  const problems = finalizeSectionProblems(config);
+  if (problems.length > 0) return verdict('BLOCKED', problems);
+  const commands = config.commands ?? [];
   if (commands.length === 0) return verdict('NOT_CONFIGURED', ['no finalize commands are configured']);
   const state = repoState(cwd, omcRoot);
   const reasons = [];

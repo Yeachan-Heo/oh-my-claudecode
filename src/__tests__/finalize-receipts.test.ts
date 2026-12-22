@@ -180,6 +180,20 @@ describe('project config reader', () => {
     writeFileSync(join(repo, '.claude', 'omc.jsonc'), '{ "finalize": ');
     expect(() => readProjectFinalizeSection(repo)).toThrow(/omc\.jsonc cannot be read/);
   });
+
+  it.each([
+    ['commands is a string', { commands: 'npm test' }, /finalize\.commands must be an array/],
+    ['commands is an object', { commands: { unit: { run: 'npm test' } } }, /finalize\.commands must be an array/],
+    ['requirePr is a string', { commands: [{ name: 'unit', run: 'true' }], requirePr: 'false' }, /finalize\.requirePr must be a boolean/],
+    ['requireReview is a number', { commands: [{ name: 'unit', run: 'true' }], requireReview: 1 }, /finalize\.requireReview must be a boolean/],
+    ['a key is misspelt', { commands: [{ name: 'unit', run: 'true' }], requirePR: true }, /finalize has an unknown key requirePR/],
+    ['a command has no run', { commands: [{ name: 'unit' }] }, /non-empty run/],
+  ])('a malformed finalize section throws with its path (%s) instead of reading as no section', (label, section, message) => {
+    const repo = makeRepo(`config-malformed-${label.replace(/\W+/g, '-')}`);
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'omc.jsonc'), JSON.stringify({ finalize: section }));
+    expect(() => readProjectFinalizeSection(repo)).toThrow(message);
+  });
 });
 
 describe('finalize init proposal and project section', () => {
