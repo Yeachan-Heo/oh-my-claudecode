@@ -197,11 +197,15 @@ export function createCloudflarePagesProvider(options: { env: NodeJS.ProcessEnv;
       }
       const p = project();
       await ensureProject(p);
-      const keys = new Map(request.files.map((file) => [file, cloudflarePagesAssetId(file)] as const));
-      await uploadAssets(p, request.files, keys);
+      // `_headers` is not an asset: Pages reads it from its own form field, so it stays out of the upload and the manifest.
+      const headers = request.files.find((file) => file.path === '_headers');
+      const assets = request.files.filter((file) => file !== headers);
+      const keys = new Map(assets.map((file) => [file, cloudflarePagesAssetId(file)] as const));
+      await uploadAssets(p, assets, keys);
       const form = new FormData();
-      const manifest = Object.fromEntries(request.files.map((file) => [`/${file.path}`, keys.get(file) ?? ''] as const));
+      const manifest = Object.fromEntries(assets.map((file) => [`/${file.path}`, keys.get(file) ?? ''] as const));
       form.set('manifest', JSON.stringify(manifest));
+      if (headers !== undefined) form.set('_headers', new Blob([headers.bytes], { type: 'text/plain' }), '_headers');
       form.set('branch', settings.branch);
       form.set('commit_dirty', 'false');
       const deployment = resultOf(await call(fetchFn, 'POST', `${projectPath(p)}/deployments`, p.apiToken, form));

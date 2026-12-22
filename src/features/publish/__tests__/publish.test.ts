@@ -325,7 +325,11 @@ describe('T3 Direct Upload with a fake Cloudflare API', () => {
       'POST /accounts/acc/pages/projects/omc-demo/deployments',
     ]);
     const manifest = manifestOf(calls);
-    expect(Object.keys(manifest).sort()).toEqual(['/_headers', '/index.html']);
+    // The page is the only asset; _headers goes in its own form field, with the security headers the page relies on.
+    expect(Object.keys(manifest)).toEqual(['/index.html']);
+    const headers = calls.find((call) => call.form)?.form?.get('_headers');
+    expect(headers).toBeInstanceOf(Blob);
+    expect(await (headers as Blob).text()).toContain('X-Robots-Tag: noindex');
     expect(Object.values(manifest).every((key) => /^[0-9a-f]{32}$/.test(key))).toBe(true);
     expect(calls[2]?.auth).toBe('Bearer tok-secret');
     expect(calls[4]?.auth).toBe('Bearer jwt-1');
