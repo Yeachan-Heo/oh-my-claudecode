@@ -782,6 +782,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REPLAY_CYCLE_RECENT_200",
+      "class": "public"
+    },
+    {
       "name": "OMC_REPLY_CARRY_CURSORS",
       "class": "internal"
     },
@@ -902,6 +906,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SLASH_SEED_AFTER_FILTERS",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
       "class": "public"
     },
@@ -910,7 +918,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_STOP_GATE_INACTIVE_FALLTHROUGH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STOP_GATE_STRICT_CRITIC_MATCH",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_QUESTIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_REPORT_STRICT",
       "class": "public"
     },
     {
@@ -927,6 +947,10 @@
     },
     {
       "name": "OMC_TASK_LIST_STOP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TODO_STOP_REASON_FIELDS",
       "class": "public"
     },
     {
@@ -963,6 +987,10 @@
     },
     {
       "name": "OMC_TEAM_LEADER_NUDGE_COOLDOWN_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS",
       "class": "internal"
     },
     {
@@ -1171,6 +1199,10 @@
     },
     {
       "name": "OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_THINKING_VALIDATOR_CURRENT_FAMILIES",
       "class": "internal"
     },
     {

@@ -33,7 +33,7 @@ import { currentBlockerClassification, hasPlanId, isCappedReviewRefusalCurrent, 
 import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
-import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
+import { isAuthenticationError, isContextLimitStop, isUserAbort, stopReasonValues } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
 
@@ -41,6 +41,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const SAFE_CONTINUE = { continue: true, suppressOutput: true };
+// checkAutoresearch returns this for a terminal mission only under OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1: the lower-priority
+// checks (team, OMC Teams) run first, and the release is the fallback. A distinct object, so it is never mistaken for SAFE_CONTINUE.
+const AUTORESEARCH_INACTIVE = { continue: true, suppressOutput: true };
 // Below the 20 s hooks.json timeout minus the run.cjs cushion (1.5 s on Windows), so that the
 // Jev requests and the bridge delegation of one Stop event are not cut by this watchdog.
 const DEFAULT_SAFETY_TIMEOUT_MS = 18000;
@@ -799,6 +802,8 @@ function readPendingWakeupStates(stateDir, sessionId) {
 function hasPendingScheduledWakeup(stateDir, sessionId) {
   const now = Date.now();
   return readPendingWakeupStates(stateDir, sessionId).some((state) => {
+    // A deactivated or non-pending wakeup is not owned async work, whatever its due time says.
+    if (state.active === false || state.pending === false) return false;
     const status = typeof state.status === "string" ? state.status.toLowerCase() : "";
     if (["completed", "complete", "cancelled", "canceled", "failed", "expired"].includes(status)) {
       return false;
@@ -1075,8 +1080,8 @@ async function checkAutoresearch(directory, sessionId, data) {
   // Match the cancellation, user-abort and rate-limit bypasses in
   // checkPersistentModes before continuing or expiring the mission.
   const prompt = typeof data.prompt === "string" ? data.prompt.trim() : "";
-  const reasons = [data.stop_reason ?? data.stopReason, data.end_turn_reason ?? data.endTurnReason]
-    .filter(reason => typeof reason === "string").map(reason => reason.toLowerCase());
+  const reasons = stopReasonValues(data, false);
+  const cancelReasons = stopReasonValues(data, true);
   const pausePatterns = [
     "user_cancel", "user_interrupt", "ctrl_c", "manual_stop",
     "rate_limit", "ratelimit", "too_many_requests", "429",
@@ -1087,13 +1092,17 @@ async function checkAutoresearch(directory, sessionId, data) {
   if (
     /^\/(?:oh-my-claudecode:)?cancel(?:\s+--force(?:\s+--all)?|\s+--all(?:\s+--force)?)?$/i.test(prompt) ||
     /^(?:cancelomc|stopomc)$/i.test(prompt) ||
-    reasons.some(reason => /^(?:abort|aborted|cancel|cancelled|canceled|cancel_force|force_cancel)$/.test(reason)) ||
+    cancelReasons.some(reason => /^(?:abort|aborted|cancel|cancelled|canceled|cancel_force|force_cancel)$/.test(reason)) ||
     reasons.some(reason => pausePatterns.some(pattern => reason.includes(pattern))) ||
     (/skill/i.test(data.tool_name ?? data.toolName) && typeof skill === "string" && /:cancel$/i.test(skill))
   ) return SAFE_CONTINUE;
 
   const phase = typeof state.current_phase === "string" ? state.current_phase.trim().toLowerCase() : "";
-  if (["completed", "failed", "stopped", "cancelled"].includes(phase)) return SAFE_CONTINUE;
+  // complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1, as in src/hooks/persistent-mode.
+  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === "1";
+  if (["completed", "failed", "stopped", "cancelled"].includes(phase) || (inactiveFallthrough && ["complete", "canceled"].includes(phase))) {
+    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
+  }
 
   let deadline = parseTimestamp(state.deadline_at);
   const started = parseTimestamp(state.started_at);
@@ -1120,7 +1129,7 @@ async function checkAutoresearch(directory, sessionId, data) {
     });
     if (!locked.acquired) reportLockFailure("Autoresearch stop");
     else if (locked.value === false) console.error("[OMC] Failed to persist stopped Autoresearch state.");
-    return SAFE_CONTINUE;
+    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
   }
 
   const mission = typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission";
@@ -2667,7 +2676,7 @@ async function main() {
 
     // Priority 2.5: Autoresearch (stateful single-mission runtime)
     const autoresearch = await checkAutoresearch(directory, stateSessionId, data);
-    if (autoresearch) {
+    if (autoresearch && autoresearch !== AUTORESEARCH_INACTIVE) {
       emit(autoresearch);
       return;
     }

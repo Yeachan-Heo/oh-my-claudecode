@@ -388,6 +388,8 @@ With `OMC_SUBAGENT_STOP_GATE=1`, the tracker holds back the stop of a tracked su
 - **Any agent type:** with `OMC_BG_JOBS_GATE=1`, a background job the agent started that the host still lists as running; with `OMC_AGENT_YIELD=1`, a declared structured result that the agent has not submitted with `agent_yield`.
 - **OMC roles only** (`oh-my-claudecode:<role>`, or an unprefixed name of a shipped agent file): the final report is empty, shorter than 40 characters, or, for the eight roles with a final-response contract, lacks the section that contract requires. A report starting with `SUCCESS` or `FAILED:` passes the section check. Host agent types (`Explore`, `general-purpose`, custom types) are not held for their report.
 
+`OMC_SUBAGENT_REPORT_STRICT=1` (default off) changes how a final report is read in two places. A critic review record takes the verdict from the first `VERDICT:` line that starts a line (after an optional bullet, heading, quote or bold marker), not the last `VERDICT:` anywhere in the reply, so a verdict quoted in the body cannot override it. The report-section exemption of the completion gate passes a report only when it starts with the whole word `SUCCESS` or with `FAILED:`, so `SUCCESSFULLY ...` is no longer exempt. With the switch unset, both keep the reading they had before.
+
 Only the subagent hold (a running background job, an unsubmitted declared result) needs `OMC_SUBAGENT_STOP_GATE=1`. `OMC_AGENT_YIELD=1` alone turns on the omc-steps, the declaration, the recording and the `structured` field. `OMC_BG_JOBS_GATE=1` alone turns on the main Stop hook and the team loop. The declared structured result is set by an `omc-yield`, `omc-steps` or `omc-workpool` block in the Agent prompt (see `OMC_AGENT_YIELD`), so a host agent type holds it when its Agent call declared one.
 
 `OMC_BG_JOBS_GATE=1` (default off) is the background-job gate: a background Bash or Agent call of a subagent is recorded by the PreToolUse hook (`state/sessions/<session>/owned-jobs/<agent_id>.json`), and only such a job that the host's list of running jobs (`background_tasks` of the stop payload) still shows as running holds the stop. The same switch makes the team loop name the teammates waiting on the leader.
@@ -445,6 +447,16 @@ The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry f
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PLAN_TURN_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+#### Stop-gate matching switches
+
+Three switches change what the Stop gate of `persistent-mode` and the stop-reason checks of `todo-continuation` accept, and the same checks in the plugin Stop hook (`scripts/persistent-mode.mjs`, with its standalone copy `templates/hooks/persistent-mode.mjs`). With all three unset, these checks match as on dev.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_STOP_GATE_STRICT_CRITIC_MATCH` | (unset) | `1` counts a Codex critic run only when it is one simple `omc ask codex --agent-prompt critic` command (optionally behind env assignments, `timeout`, `npx`, redirections or a trailing comment). Compound commands (`&&`, `;`, `\|`, `&`, newlines) and here-documents do not count, so text that follows the critic run in the same tool result is not attributed to it. Any other value keeps the default matcher, which counts the text anywhere in the command. |
+| `OMC_STOP_GATE_INACTIVE_FALLTHROUGH` | (unset) | `1` lets the lower-priority modes still block a Stop when team, ralplan or autoresearch is inactive or terminal; in the plugin Stop hook these are the team and OMC Teams checks, since the plugin has no ralplan check. It also makes the autoresearch phases `complete` and `canceled` terminal; unset, only `completed`, `cancelled`, `failed` and `stopped` are, and a mission in `complete` or `canceled` keeps blocking. Any other value ends the check at the first inactive or terminal result. |
+| `OMC_TODO_STOP_REASON_FIELDS` | (unset) | `1` reads the generic `reason` field in the user-abort and explicit-cancel checks, normalises hyphens and spaces in the rate-limit, auth and cancel checks, lets an empty `stop_reason` fall through to `stopReason`, and counts a numeric stop reason as text. Any other value matches the stop-reason fields as in the previous release. In the plugin Stop hook it covers the user-abort and auth checks (`scripts/lib/stop-reasons.mjs`, and the same functions in the template) and the rate-limit and cancel reasons of the autoresearch check, which are the only rate-limit and explicit-cancel checks that hook has. |
 
 #### Test summaries in progress detection (`scripts/lib/jev-progress.mjs`)
 
