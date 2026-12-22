@@ -233,7 +233,11 @@ function childEnv(): NodeJS.ProcessEnv {
 }
 
 async function captureScript(id: string, point: string, state: unknown, questions: QuestionSet): Promise<void> {
-  const requestFile = join(tmpDir, `request-${requestSeq++}.json`);
+  // readRequestFile (scripts/jev-resolve.mjs) removes the directory of its request file when that is an empty
+  // omc-jev- directory directly under os.tmpdir(). The shared tmpDir has that name, so the first capture removed it
+  // and every later write failed with ENOENT. Each request therefore gets its own directory, as a hook gives it.
+  const requestDir = mkdtempSync(join(tmpdir(), 'omc-jev-request-'));
+  const requestFile = join(requestDir, `request-${requestSeq++}.json`);
   writeFileSync(requestFile, JSON.stringify({ point, state, questions, heuristic: null, permissionMode: undefined, spawnMode: 'shadow' }));
   const body = await new Promise<PairBody>((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -250,6 +254,7 @@ async function captureScript(id: string, point: string, state: unknown, question
       stdio: ['ignore', 'ignore', 'inherit'],
     });
     child.on('exit', (code) => {
+      rmSync(requestDir, { recursive: true, force: true });
       if (pendingCapture === (undefined as never)) return;
       if (code !== 0) {
         clearTimeout(timer);
