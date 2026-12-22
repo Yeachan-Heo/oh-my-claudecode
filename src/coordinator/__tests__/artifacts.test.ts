@@ -72,6 +72,22 @@ describe('read_artifacts', () => {
     expect(await callCoordinatorTool('read_artifacts', { session: KEY, path: 'artifacts/link.txt' }, CALL)).toMatchObject({ error: { code: 'path_not_allowed' } });
   });
 
+  it('a session outside git reads the directory it runs in, never the repository of the server', async () => {
+    const plain = mkdtempSync(join(tmpdir(), 'coordinator-plain-'));
+    mkdirSync(join(plain, '.omc', 'plans'), { recursive: true });
+    writeFileSync(join(plain, '.omc', 'plans', 'own.md'), 'own plan\n');
+    updateRegistry((entries) => ({
+      entries: [...entries, {
+        key: 'artifacts-plain', id: 'dddddddd', sessionId: null, settingsPath: null, cwd: plain, idempotencyKey: null, name: 'p',
+        profile: null, registered: false, forked: false, createdAt: '', updatedAt: '',
+      }],
+      value: undefined,
+    }));
+    const result = await callCoordinatorTool('read_artifacts', { session: 'artifacts-plain' }, CALL);
+    expect((result as { data: { files: Array<{ path: string }> } }).data.files.map((file) => file.path)).toEqual(['plans/own.md']);
+    rmSync(plain, { recursive: true, force: true });
+  });
+
   it('a file over 256 KiB is file_too_large', async () => {
     writeFileSync(join(repo, '.omc', 'artifacts', 'big.bin'), Buffer.alloc(300 * 1024, 'a'));
     expect(await callCoordinatorTool('read_artifacts', { session: KEY, path: 'artifacts/big.bin' }, CALL)).toMatchObject({ error: { code: 'file_too_large' } });

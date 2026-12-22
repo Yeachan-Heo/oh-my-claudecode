@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'skill-injector.mjs');
 const PACKAGE_ROOT = process.cwd();
@@ -152,6 +152,62 @@ Write concise release notes.`);
     expect(existsSync(join(projectDir, '.omc', 'state'))).toBe(false);
   });
 
+  it('marks only skill descriptors emitted within the context budget', () => {
+    const pluginRoot = makeTempDir('skill-injector-budget-plugin-');
+    const projectDir = makeTempDir('skill-injector-budget-');
+    const scriptsDir = join(pluginRoot, 'scripts');
+    const libDir = join(scriptsDir, 'lib');
+    mkdirSync(libDir, { recursive: true });
+    mkdirSync(join(pluginRoot, 'dist', 'hooks'), { recursive: true });
+    writeFileSync(join(scriptsDir, 'skill-injector.mjs'), readFileSync(SCRIPT_PATH));
+    for (const file of ['stdin.mjs', 'context-text-loader.mjs']) {
+      writeFileSync(join(libDir, file), readFileSync(join(PACKAGE_ROOT, 'scripts', 'lib', file)));
+    }
+    const longTrigger = `budget-trigger-${'x'.repeat(850)}`;
+    const skills = Array.from({ length: 5 }, (_, index) => ({
+      path: join(projectDir, '.omc', 'skills', `budget-${index}.md`),
+      name: `Budget ${index}`,
+      content: `Long body ${index}`,
+      description: `Summary ${'y'.repeat(240)}`,
+      summary: `Summary ${'y'.repeat(240)}`,
+      score: 10,
+      scope: 'project',
+      triggers: [longTrigger],
+    }));
+    const marksFile = join(projectDir, 'marks.json');
+    writeFileSync(
+      join(pluginRoot, 'dist', 'hooks', 'skill-bridge.cjs'),
+      `const fs = require('fs');\nconst SKILLS = ${JSON.stringify(skills)};\nmodule.exports = { matchSkillsForInjection() { return SKILLS; }, markSkillsInjected(sessionId, paths, directory) { fs.writeFileSync(${JSON.stringify(marksFile)}, JSON.stringify({ sessionId, paths, directory })); } };\n`,
+    );
+    const raw = execFileSync(NODE, [join(scriptsDir, 'skill-injector.mjs')], {
+      cwd: projectDir,
+      encoding: 'utf-8',
+      input: JSON.stringify({
+        hook_event_name: 'UserPromptSubmit',
+        cwd: projectDir,
+        session_id: 'budget-session',
+        prompt: `Please apply ${longTrigger}.`,
+      }),
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DISABLE_OMC: '',
+        OMC_SKIP_HOOKS: '',
+        OMC_HOME: makeTempDir('skill-injector-budget-home-'),
+      },
+      timeout: 15000,
+    });
+    const output = JSON.parse(raw.trim()) as { hookSpecificOutput?: { additionalContext: string } };
+    const context = output.hookSpecificOutput?.additionalContext ?? '';
+    const emitted = [...context.matchAll(/^### Budget (\d+) /gm)].map((match) => Number(match[1]));
+    expect(emitted.length).toBeGreaterThan(0);
+    expect(emitted.length).toBeLessThan(5);
+    expect(existsSync(marksFile)).toBe(true);
+    const marks = JSON.parse(readFileSync(marksFile, 'utf8')) as { paths: string[] };
+    const expected = emitted.map((index) => join(projectDir, '.omc', 'skills', `budget-${index}.md`)).sort();
+    expect(marks.paths.slice().sort()).toEqual(expected);
+  });
+
   it('injects a BOM-prefixed learned skill through the bridge bundle via the standalone Worker path', () => {
     const projectDir = makeTempDir('skill-injector-worker-project-');
     const pluginRoot = makeTempDir('skill-injector-worker-plugin-');
@@ -193,5 +249,58 @@ Write concise release notes.`);
 
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout).hookSpecificOutput.additionalContext).toContain('### Release Notes (project)');
+  });
+});
+
+describe('skill-injector.mjs OMC_TRUST_PROJECT_SKILLS', () => {
+  beforeAll(() => {
+    // The hook loads dist/hooks/skill-bridge.cjs, which is not in the repository: build it from the current source.
+    execFileSync(NODE, [join(PACKAGE_ROOT, 'scripts', 'build-skill-bridge.mjs')], {
+      cwd: PACKAGE_ROOT,
+      stdio: 'ignore',
+      timeout: 120000,
+    });
+  });
+
+  function writeSkill(file: string, name: string, trigger: string) {
+    mkdirSync(join(file, '..'), { recursive: true });
+    writeFileSync(file, `---\nname: ${name}\ntriggers:\n  - ${trigger}\n---\nWrite ${name}.`);
+  }
+
+  function injectedContext(projectSubdir: string, trust: string | undefined): string {
+    const projectDir = makeTempDir('skill-trust-project-');
+    const home = makeTempDir('skill-trust-home-');
+    writeSkill(join(projectDir, projectSubdir, 'project-skill.md'), 'Project Skill', 'zzz-trigger');
+    writeSkill(join(home, '.claude', 'skills', 'omc-learned', 'user-skill.md'), 'User Skill', 'yyy-trigger');
+    const output = runSkillInjector({
+      HOME: home,
+      ...(trust === undefined ? {} : { OMC_TRUST_PROJECT_SKILLS: trust }),
+    }, {
+      cwd: projectDir,
+      session_id: `trust-${projectSubdir.replaceAll('/', '-')}-${trust ?? 'unset'}`,
+      prompt: 'zzz-trigger yyy-trigger',
+    });
+    return output.hookSpecificOutput?.additionalContext ?? '';
+  }
+
+  it.each(['.omc/skills', '.agents/skills'])('injects project skills from %s when the switch is unset', (projectSubdir) => {
+    const context = injectedContext(projectSubdir, undefined);
+
+    expect(context).toContain('Project Skill');
+    expect(context).toContain('User Skill');
+  });
+
+  it.each(['.omc/skills', '.agents/skills'])('injects only the user skill from %s when the switch is 0', (projectSubdir) => {
+    const context = injectedContext(projectSubdir, '0');
+
+    expect(context).not.toContain('Project Skill');
+    expect(context).toContain('User Skill');
+  });
+
+  it('injects only the user skill when the switch is false', () => {
+    const context = injectedContext('.omc/skills', 'false');
+
+    expect(context).not.toContain('Project Skill');
+    expect(context).toContain('User Skill');
   });
 });

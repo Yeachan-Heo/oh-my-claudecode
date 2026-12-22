@@ -78,7 +78,7 @@ function formatRollbackResult(result: RollbackResult): string {
 function runRollback(id: string, options: MigrateCommandOptions, logger: LoggerLike): number {
   let result: RollbackResult;
   try {
-    result = rollbackMigration(id, resolveToWorktreeRoot(process.cwd()));
+    result = rollbackMigration(id, resolveToWorktreeRoot());
   } catch (error) {
     logger.error((error as Error).message);
     return 1;
@@ -112,7 +112,7 @@ export function migrateCommand(options: MigrateCommandOptions, logger: LoggerLik
     return 2;
   }
 
-  const plan = buildMigrationPlan({ from, scope, projectRoot: resolveToWorktreeRoot(process.cwd()) });
+  const plan = buildMigrationPlan({ from, scope, projectRoot: resolveToWorktreeRoot() });
   if (!options.apply) {
     logger.log(options.json ? JSON.stringify(publicMigrationPlan(plan), null, 2) : formatMigrationPlan(plan));
     return 0;
