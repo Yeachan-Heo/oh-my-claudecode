@@ -6,6 +6,7 @@ import {
   ResearchRunnerOutputError,
   ResearchRunnerTimeoutError,
   executeInResearchRunner,
+  resolveResearchPython,
   stopAllResearchRunners,
 } from '../research-runner.js';
 
@@ -49,6 +50,20 @@ async function waitUntilGone(pid: number): Promise<boolean> {
 afterEach(async () => {
   await stopAllResearchRunners();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe('resolveResearchPython', () => {
+  it('uses python on Windows when the project has no .venv', () => {
+    const root = mkdtempSync(join(tmpdir(), 'research-runner-python-'));
+    roots.push(root);
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      expect(resolveResearchPython(root)).toBe('python');
+    } finally {
+      if (platform !== undefined) Object.defineProperty(process, 'platform', platform);
+    }
+  });
 });
 
 describe('executeInResearchRunner: a reply over the limit', () => {

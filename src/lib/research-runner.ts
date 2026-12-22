@@ -92,13 +92,17 @@ export function getResearchRunnerScriptPath(): string {
   return path.join(moduleDir, '..', 'scripts', 'research_runner.py');
 }
 
-/** The project's .venv interpreter when it exists, otherwise python3 from PATH. */
+/**
+ * The project's .venv interpreter when it exists. Otherwise `python` from PATH on Windows, where the python.org install
+ * has python.exe and python3 is often a Store stub, and `python3` elsewhere.
+ */
 export function resolveResearchPython(projectRoot: string): string {
-  const venvPython =
-    process.platform === 'win32'
-      ? path.join(projectRoot, '.venv', 'Scripts', 'python.exe')
-      : path.join(projectRoot, '.venv', 'bin', 'python');
-  return existsSync(venvPython) ? venvPython : 'python3';
+  const windows = process.platform === 'win32';
+  const venvPython = windows
+    ? path.join(projectRoot, '.venv', 'Scripts', 'python.exe')
+    : path.join(projectRoot, '.venv', 'bin', 'python');
+  if (existsSync(venvPython)) return venvPython;
+  return windows ? 'python' : 'python3';
 }
 
 function detach(runner: Runner): void {
@@ -145,7 +149,7 @@ function killRunnerTree(child: ChildProcessWithoutNullStreams): void {
 function startFailure(error: NodeJS.ErrnoException, python: string): Error {
   if (error.code === 'ENOENT') {
     return new ResearchRunnerStartError(
-      `no Python interpreter (${python}): create .venv in the project root or install python3 on PATH`,
+      `no Python interpreter (${python}): create .venv in the project root or install Python on PATH (python3, or python on Windows)`,
     );
   }
   return error;
