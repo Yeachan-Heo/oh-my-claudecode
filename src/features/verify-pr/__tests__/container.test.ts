@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execInRound, stopRound, scanArtifacts, startContainer } from '../container.js';
+import { secretFindings } from '../publish.js';
 import { consentPath, prepareRound, type PrepareContext } from '../prepare.js';
 import { installFakeTools, makeOrigin, prependPath, prViewJson, readDockerCalls, setGhRules, type GitOrigin } from './fakes.js';
 
@@ -149,6 +150,13 @@ describe('verify-pr container', () => {
     const before = readDockerCalls(binDir).length;
     await expect(execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).rejects.toThrow(/docker or podman/);
     expect(readDockerCalls(binDir)).toHaveLength(before);
+  });
+
+  it('reports a secret in logs/ as a warning only, and a secret anywhere else refuses', () => {
+    mkdirSync(join(roundDir, 'logs'), { recursive: true });
+    writeFileSync(join(roundDir, 'logs', 'exec-1.log'), 'token sk-ant-abcdef1234567890XYZ leaked\n');
+    writeFileSync(join(roundDir, 'report.md'), 'clean\n');
+    expect(secretFindings(scanArtifacts(roundDir, context()))).toEqual({ refusing: [], warnings: [join('logs', 'exec-1.log')] });
   });
 
   it('flags an artifact that carries a secret-like token and names the file', () => {
