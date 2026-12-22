@@ -31,8 +31,12 @@ no skill for the format is advertised in the session.
 - `pptx`: a skill renderer when one is advertised, because its template and layouts come from that skill. Otherwise
   `omc docs export`; each `#` heading starts a slide.
 - `docx`: `omc docs export` with `--reference-doc` keeps the styles of a reference document.
-- `pdf`: `omc docs export`. It needs typst or xelatex on PATH. A `--template` cannot be applied to pdf: the script exits 1.
+- `pdf`: `omc docs export`. It needs typst or xelatex on PATH. A `--template` cannot be applied by that fallback: with no advertised pdf skill the script exits 1. An advertised pdf skill is selected like any other renderer and receives the template; whether it applies one is that skill's contract, so the script does not refuse it.
 - `xlsx`: a skill renderer only.
+
+## Fallback command
+
+The `omc-docs-export` result carries `command`, an argument array for callers that spawn without a shell, and `shellCommand`: the same words, each in single quotes with every `'` written as `'\''`, for a POSIX shell. The skill runs `shellCommand`, so a file name with spaces or shell metacharacters stays one argument.
 
 ## Template
 

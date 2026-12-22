@@ -73,4 +73,45 @@ describe('state-root: workspace marker safety in the inline fallback', () => {
       rmSync(base, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === 'win32')('honors a safe workspace marker under the home directory', async () => {
+    // The marker sits in a project below HOME (a test directory), which is a safe workspace: its marker is honored.
+    const base = mkdtempSync(join(homedir(), 'omc-state-root-home-'));
+    const home = join(base, 'home');
+    const project = join(home, 'projects', 'app');
+    mkdirSync(join(project, 'src'), { recursive: true });
+    writeFileSync(join(project, '.omc-workspace'), '{}');
+    try {
+      for (const [name, resolve] of await resolvers()) {
+        const root = await withEnv({ ...UNSET_STATE_ENV, HOME: home, USERPROFILE: home, TMPDIR: join(base, 'tmp') }, () => resolve(join(project, 'src')));
+        expect(root, name).toBe(join(project, '.omc'));
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a lexically safe link in a custom TMPDIR that resolves into .config', async () => {
+    // The link sits outside TMPDIR: a link under TMPDIR is refused by its lexical path alone, which would hide the realpath step.
+    const base = mkdtempSync(join(homedir(), 'omc-state-root-canon-'));
+    const home = join(base, 'home');
+    const tmp = join(base, 'tmp');
+    const work = join(base, 'work');
+    const real = join(home, '.config', 'ws');
+    mkdirSync(real, { recursive: true });
+    mkdirSync(tmp);
+    mkdirSync(work);
+    writeFileSync(join(real, '.omc-workspace'), '{}');
+    symlinkSync(real, join(work, 'ws-link'), 'dir');
+    const project = join(work, 'ws-link', 'sub');
+    mkdirSync(project);
+    try {
+      for (const [name, resolve] of await resolvers()) {
+        const root = await withEnv({ ...UNSET_STATE_ENV, HOME: home, USERPROFILE: home, TMPDIR: tmp }, () => resolve(project));
+        expect(root, name).toBe(join(home, '.omc'));
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });

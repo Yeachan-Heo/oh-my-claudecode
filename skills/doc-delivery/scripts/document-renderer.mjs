@@ -178,6 +178,11 @@ function isFile(path) {
   }
 }
 
+// One POSIX shell word: the argument in single quotes, each ' written as '\'' so the shell expands nothing inside it.
+function shellQuote(arg) {
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
 function selectRenderer({ format, available, renderer, template, entry, markdown, out }) {
   const choice = chooseSkill(format, available, renderer, entry);
   const fromConfig = choice?.selection === 'config' && template === undefined;
@@ -195,7 +200,8 @@ function selectRenderer({ format, available, renderer, template, entry, markdown
     const outPath = out ?? dashSafe(join(dirname(markdown), `${basename(markdown, extname(markdown))}.${format}`));
     const command = ['omc', 'docs', 'export', dashSafe(markdown), '--to', format, '--out', outPath];
     if (templatePath !== null) command.push('--reference-doc', templatePath);
-    return { format, renderer: BUILTIN_RENDERER, template: templatePath, selection: 'builtin', command };
+    const shellCommand = command.map(shellQuote).join(' ');
+    return { format, renderer: BUILTIN_RENDERER, template: templatePath, selection: 'builtin', command, shellCommand };
   }
 
   // An explicit or saved choice that is not advertised is an error: the renderer is never replaced silently.

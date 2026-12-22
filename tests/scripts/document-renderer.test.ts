@@ -3,9 +3,9 @@
 // script in a child process inside a temporary directory and checks only its output and exit code (0 selected, 1 error,
 // 2 a choice is needed).
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -183,6 +183,36 @@ describe('document-renderer.mjs: templates and the omc docs export fallback', ()
   });
 });
 
+describe.skipIf(process.platform === 'win32')('document-renderer.mjs: shellCommand passes each name as one shell word', () => {
+  const METACHARS = "Q4 $(touch pwned) ; it's.md";
+
+  // Runs the fallback shellCommand through sh -c. The stub in place of omc writes its arguments NUL-separated to an absolute path.
+  function runShellCommand(name: string) {
+    const dir = tempDir();
+    const bin = tempDir();
+    write(join(dir, name), '# Notes\n');
+    const stub = write(join(bin, 'omc'), `#!/bin/sh\nprintf '%s\\0' "$@" > '${join(dir, 'argv.bin')}'\n`);
+    chmodSync(stub, 0o755);
+    const r = run(['--format', 'pdf', '--', name], dir);
+    expect(r.status).toBe(0);
+    const { shellCommand } = json(r) as { shellCommand: string };
+    const sh = spawnSync('sh', ['-c', shellCommand], {
+      encoding: 'utf8',
+      cwd: dir,
+      env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(sh.status).toBe(0);
+    const argv = readFileSync(join(dir, 'argv.bin'), 'utf8').split('\0').slice(0, -1);
+    return { argv, dir };
+  }
+
+  it.each(['Q4 Report.md', METACHARS])('sh -c passes %s to omc as one argument and runs no injected command', (name) => {
+    const { argv, dir } = runShellCommand(name);
+    expect(argv).toEqual(['docs', 'export', name, '--to', 'pdf', '--out', name.replace(/\.md$/, '.pdf')]);
+    expect(existsSync(join(dir, 'pwned'))).toBe(false);
+  });
+});
+
 // The shell block of SKILL.md that locates the script and runs it: the only fenced block that names the script.
 // The steps of SKILL.md are list items, so their fences and block lines are indented by three spaces: the indentation is removed.
 function locatorBlock(): string {
@@ -194,9 +224,10 @@ function locatorBlock(): string {
 // Runs the locator block the way the host gives it: `${CLAUDE_SKILL_DIR}` substituted with the skill directory (host), or left
 // for bash to expand against an unset variable (the file read as a compacted install gives it). `npmCopy` installs a copy of
 // the skill in the global npm package, under a private prefix.
-function runLocator({ host, plugin, omc, npmCopy }: { host: boolean; plugin?: string; omc?: string; npmCopy?: boolean }) {
+function runLocator({ host, plugin, omc, npmCopy, file }: { host: boolean; plugin?: string; omc?: string; npmCopy?: boolean; file?: string }) {
   const dir = tempDir();
-  write(join(dir, 'notes.md'), '# Notes\n');
+  const name = file ?? 'notes.md';
+  write(join(dir, name), '# Notes\n');
   const env: NodeJS.ProcessEnv = { ...process.env, npm_config_prefix: join(dir, 'npm prefix'), HOME: dir, USERPROFILE: dir };
   delete env.CLAUDE_SKILL_DIR;
   delete env.CLAUDE_PLUGIN_ROOT;
@@ -212,8 +243,8 @@ function runLocator({ host, plugin, omc, npmCopy }: { host: boolean; plugin?: st
   }
   const text = locatorBlock()
     .split('<format>').join('pdf')
-    .split(' --available-skill <name>').join('')
-    .split('<file.md>').join('notes.md');
+    .split(" --available-skill '<name>'").join('')
+    .split("'<file.md>'").join(`'${name}'`);
   const run = host ? text.split('${CLAUDE_SKILL_DIR}').join(SKILL_DIR) : text;
   const r = spawnSync('bash', ['-c', run], { encoding: 'utf8', cwd: dir, env, timeout: 60_000 });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
@@ -224,6 +255,12 @@ describe('doc-delivery SKILL.md: the locator block reaches the script', () => {
     const r = runLocator({ host: true });
     expect(r.status).toBe(0);
     expect(JSON.parse(r.stdout)).toMatchObject({ renderer: 'omc-docs-export' });
+  }, 60_000);
+
+  it('a Markdown name with a space reaches the script as one argument', () => {
+    const r = runLocator({ host: true, file: 'Q4 Report.md' });
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout).command).toEqual(['omc', 'docs', 'export', 'Q4 Report.md', '--to', 'pdf', '--out', 'Q4 Report.pdf']);
   }, 60_000);
 
   it('file read without substitution, plugin root set: the script runs', () => {
@@ -256,8 +293,13 @@ describe('doc-delivery SKILL.md: step 4 runs the script command', () => {
   it('step 4 runs the command the script returns, which carries --reference-doc for a template', () => {
     const step4 = SKILL_MD.split('\n').find((line) => line.startsWith('4. '));
     expect(step4).toBeDefined();
-    expect(step4).toContain('`command`');
+    expect(step4).toContain('`shellCommand`');
     expect(step4).toContain('--reference-doc');
+  });
+
+  it('the locator quotes the skill name and the Markdown path as single-quoted words after --', () => {
+    expect(SKILL_MD).toContain("-- '<file.md>'");
+    expect(SKILL_MD).toContain("--available-skill '<name>'");
   });
 });
 
@@ -269,6 +311,14 @@ describe('document-renderer.mjs: a template the builtin export cannot apply', ()
     expect(r.status).toBe(1);
     expect(r.stdout).toBe('');
     expect(r.stderr).toContain('applies only to pptx and docx');
+  });
+
+  it('--template with pdf and an advertised pdf skill is passed to that skill (exit 0), not refused', () => {
+    const dir = tempDir();
+    const template = write(join(dir, 'brand.pdf'), 'template');
+    const r = run(['--format', 'pdf', '--available-skill', 'pdfkit:pdf', '--template', template, 'notes.md'], dir);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ skill: 'pdfkit:pdf', template: resolve(template), selection: 'discovered' });
   });
 });
 
