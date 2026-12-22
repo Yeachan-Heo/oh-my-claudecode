@@ -11,7 +11,7 @@ import {
   type ImportedMessage,
 } from './types.js';
 
-const MESSAGE_NOTE = `\n[… message cut at ${MAX_MESSAGE_CHARS} characters …]`;
+const MESSAGE_NOTE = '\n\n[… message cut: its middle is elided to bound context …]\n\n';
 
 /** A message text that `boundMessageText` cuts. */
 const isOverMessageLimit = (text: string): boolean => text.length > MAX_MESSAGE_CHARS;
@@ -22,8 +22,12 @@ const neutraliseTags = (text: string): string => text.replace(/<(\/?)imported-se
 /** A header field on one line, with no double quote to end the quoted title early. */
 const headerField = (text: string): string => neutraliseTags(text).replace(/\s+/g, ' ').replace(/"/g, "'").trim();
 
+/** A message over the limit keeps its first and its last characters, with a note on the middle that was elided. */
 function boundMessageText(text: string): string {
-  return isOverMessageLimit(text) ? `${text.slice(0, MAX_MESSAGE_CHARS - MESSAGE_NOTE.length)}${MESSAGE_NOTE}` : text;
+  if (!isOverMessageLimit(text)) return text;
+  const budget = MAX_MESSAGE_CHARS - MESSAGE_NOTE.length;
+  const head = Math.ceil(budget / 2);
+  return `${text.slice(0, head)}${MESSAGE_NOTE}${text.slice(text.length - (budget - head))}`;
 }
 
 /**

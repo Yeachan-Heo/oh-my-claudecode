@@ -58,6 +58,14 @@ afterEach(() => {
 });
 
 describe('omc webchat copy', () => {
+  it('joins instruction words given without quotes', async () => {
+    writeFileSync(join(tempDir, 'a.txt'), 'x\n');
+
+    await runWebchat(['copy', '--add', 'a.txt', 'fix', 'the', 'bug']);
+
+    expect(outFile()).toContain('fix the bug');
+  });
+
   it('is off unless OMC_WEBCHAT=1 and exits with code 1', async () => {
     delete process.env.OMC_WEBCHAT;
     writeFileSync(join(tempDir, 'a.txt'), 'x\n');
