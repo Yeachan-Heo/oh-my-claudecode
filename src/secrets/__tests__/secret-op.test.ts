@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
+import { buildSync } from 'esbuild';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 import { readAudit } from '../../../scripts/lib/secret-audit.mjs';
 import { rewriteSecretCommand, secretStoreDenial } from '../../../scripts/lib/secret-substitute.mjs';
@@ -18,6 +19,27 @@ describe('the 1Password service token', () => {
     expect(secretStoreDenial('Grep', { pattern: 'ops_', path: token }, { dir })).not.toBeNull();
     expect(secretStoreDenial('Edit', { file_path: token, old_string: 'a', new_string: 'b' }, { dir })).not.toBeNull();
     expect(secretStoreDenial('Bash', { command: `cat ${token}` }, { dir })).not.toBeNull();
+  });
+
+  it.skipIf(IS_WINDOWS)('loads from a CJS bundle built like the CLI, with no secret-command.cjs beside it, and reads through the shared runner', () => {
+    fakeOpOnPath();
+    const bundleDir = join(home, 'bundle');
+    mkdirSync(bundleDir, { recursive: true });
+    const bundle = join(bundleDir, 'onepassword.cjs');
+    // The define and banner of scripts/build-cli.mjs: import.meta.url becomes the bundle's own file URL.
+    buildSync({
+      entryPoints: [join(import.meta.dirname, '../../../scripts/lib/onepassword.mjs')],
+      bundle: true,
+      platform: 'node',
+      target: 'node18',
+      format: 'cjs',
+      outfile: bundle,
+      banner: { js: 'const importMetaUrl = require("url").pathToFileURL(__filename);' },
+      define: { 'import.meta.url': 'importMetaUrl' },
+    });
+    const run = spawnSync(process.execPath, ['-e', 'console.log(JSON.stringify(require(process.argv[1]).opRead("op://V/I/f", { deadlineMs: 5000 })))', bundle], { encoding: 'utf8', timeout: 20_000 });
+    expect(run.stderr).toBe('');
+    expect(JSON.parse(run.stdout)).toEqual({ ok: true, value: '123:ABC' });
   });
 });
 
@@ -54,12 +76,12 @@ function setTerminal(on: boolean): void {
   }
 }
 
-/** A fake `op` on PATH that prints 123:ABC for op://V/I/f, and the service token file (mode 0600). */
-function fakeOpOnPath(): void {
+/** A fake `op` on PATH that prints 123:ABC for op://V/I/f after delayMs, and the service token file (mode 0600). */
+function fakeOpOnPath(delayMs = 0): void {
   const bin = join(home, 'bin');
   mkdirSync(bin, { recursive: true });
   const op = join(bin, 'op');
-  writeFileSync(op, `#!${process.execPath}\nif (process.argv[2] === 'read' && ['op://V/I/f', 'op://V/Deploy Keys/f'].includes(process.argv[3])) process.stdout.write('123:ABC\\n');\nelse process.exit(2);\n`);
+  writeFileSync(op, `#!${process.execPath}\nif (process.argv[2] === 'read' && ['op://V/I/f', 'op://V/Deploy Keys/f'].includes(process.argv[3])) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${delayMs}); process.stdout.write('123:ABC\\n'); }\nelse process.exit(2);\n`);
   chmodSync(op, 0o755);
   mkdirSync(dir, { recursive: true });
   const tokenFile = join(dir, 'op-token');
@@ -276,6 +298,16 @@ describe('1Password items in the secrets store', () => {
     expect(out.hookSpecificOutput?.updatedToolOutput).toEqual({ stdout: expect.stringContaining('OTHER (failed)'), stderr: '' });
     expect(JSON.stringify(out)).not.toContain('123:ABC');
   });
+
+  it.skipIf(IS_WINDOWS)('shares one budget across the reads of a command: an item the budget runs out before is not read, and the output is withheld', () => {
+    fakeOpOnPath(8_000);
+    store.setOpItem(dir, { name: 'SLOW_A', ref: 'op://V/I/f', policy: 'auto' }, T0);
+    store.setOpItem(dir, { name: 'SLOW_B', ref: 'op://V/I/f', policy: 'auto' }, T0);
+    const out = postToolUse('omc secret get SLOW_A --nonce a && omc secret get SLOW_B --nonce b', 'out 123:ABC');
+    expect(out.hookSpecificOutput?.additionalContext).toMatch(/SLOW_A \(timeout\), SLOW_B \(skipped\) could not be read to mask it/);
+    expect(out.hookSpecificOutput?.updatedToolOutput).toEqual({ stdout: expect.stringContaining('SLOW_A (timeout)'), stderr: '' });
+    expect(JSON.stringify(out)).not.toContain('123:ABC');
+  }, 20_000);
 
   it('withholds the output when the store cannot be read to mask an env secret the command used', () => {
     mkdirSync(dir, { recursive: true });

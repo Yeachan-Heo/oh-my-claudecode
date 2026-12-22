@@ -1304,7 +1304,9 @@ function withheldResponse(response, notice) {
 // no value in the store: when the command names it, its value is read again here, in memory only, and masked like an env value. Each
 // such read is audited. When a value the command used cannot be read, the output of that command is withheld whole: `withheld` is the
 // notice that replaces it, and it names the item or the store and the reason, never a value.
-const OP_MASK_READ_DEADLINE_MS = 5_000;
+// One budget for the 1Password reads of one command, well below the hook's limit. An item whose read starts after the budget is
+// spent is not read and counts as unread, so the output is withheld.
+const OP_MASK_READ_BUDGET_MS = 4_000;
 // The secret a command uses: the marker the model wrote, or the nonce read that the hook wrote in its place.
 const SECRET_NAMED_IN_COMMAND = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}|\bomc secret get ([A-Z][A-Z0-9_]{1,63}) --nonce\b/g;
 
@@ -1326,8 +1328,14 @@ async function loadSecretLiterals(toolInput) {
     const { recordAudit } = await import('./lib/secret-audit.mjs');
     const values = [];
     const unread = [];
+    const deadline = Date.now() + OP_MASK_READ_BUDGET_MS;
     for (const item of items) {
-      const read = opRead(item.ref, { deadlineMs: OP_MASK_READ_DEADLINE_MS });
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        unread.push(`${item.name} (skipped)`);
+        continue;
+      }
+      const read = opRead(item.ref, { deadlineMs: left });
       try {
         recordAudit(store.secretsDir(), { name: item.name, decision: read.ok ? 'read' : 'read-failed', reason: 'output masking' });
       } catch {
