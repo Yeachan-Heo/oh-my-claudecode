@@ -39,14 +39,28 @@ psm_review_trust() {
     psm_review_trust_class "$cross" "$assoc"
 }
 
+# Previous paths of renamed files: gh pr view --json files lists only the new name, the REST pull files carry previous_filename.
+# Usage: psm_review_previous_paths <repo> <pr_number>
+# Prints one previous path per renamed file; returns 1 when the REST listing fails.
+psm_review_previous_paths() {
+    local repo="$1"
+    local pr_number="$2"
+    gh api --paginate "repos/${repo}/pulls/${pr_number}/files" --jq '.[] | .previous_filename // empty' 2>/dev/null
+}
+
 # Mandatory escalation rule of one changed path. Prints the rule name; returns 1 when no rule applies.
 # The path list follows the review design of qwen-code (Apache-2.0, docs/design/2026-11-24-review-tiered-sandbox.md).
 # Usage: psm_review_path_rule <path>
 psm_review_path_rule() {
+    # Case-insensitive: .Claude/ and CLAUDE.md name the same files on macOS, Windows and GitHub.
+    ( shopt -s nocasematch; _psm_review_path_rule "$1" )
+}
+
+_psm_review_path_rule() {
     local path="$1"
     local base="${path##*/}"
     case "$path" in
-        .github/*|.claude/*|.omc/*|hooks/*|agents/*|skills/*|templates/*|*/.github/*|*/.claude/*|.husky/*|.gitmodules|.gitattributes)
+        .github/*|.claude/*|.claude-plugin/*|.omc/*|hooks/*|agents/*|skills/*|templates/*|*/.github/*|*/.claude/*|*/.claude-plugin/*|.husky/*|.gitmodules|.gitattributes)
             echo ci_or_agent_config
             return 0
             ;;
@@ -60,7 +74,7 @@ psm_review_path_rule() {
             ;;
     esac
     case "$base" in
-        CLAUDE.md|AGENTS.md|.mcp.json|settings.json|settings.local.json)
+        CLAUDE.md|CLAUDE.local.md|AGENTS.md|.mcp.json|settings.json|settings.local.json)
             echo ci_or_agent_config
             return 0
             ;;
@@ -78,11 +92,12 @@ psm_review_path_rule() {
 
 # Escalation reasons of a review: manual_required from the authority precheck (exit 3), the path rules
 # of the changed files, and files_truncated when gh listed fewer files than the PR changed.
-# Usage: psm_review_escalations <pr_info_json> <precheck_rc>
+# Usage: psm_review_escalations <pr_info_json> <precheck_rc> [previous paths, one per line]
 # Prints one reason per line; prints nothing when there is none.
 psm_review_escalations() {
     local pr_info="$1"
     local precheck_rc="$2"
+    local previous="${3:-}"
     local path rule listed changed
     if [[ "$precheck_rc" == "3" ]]; then
         echo manual_required
@@ -91,7 +106,7 @@ psm_review_escalations() {
         if rule=$(psm_review_path_rule "$path"); then
             echo "path:${rule}"
         fi
-    done < <(printf '%s' "$pr_info" | jq -r '.files[]?.path // empty' 2>/dev/null)
+    done < <({ printf '%s' "$pr_info" | jq -r '.files[]?.path // empty' 2>/dev/null; printf '%s\n' "$previous"; })
     # gh pr view --json files returns at most 100 files (GraphQL files(first: 100)); the rest of a longer PR is unchecked.
     listed=$(printf '%s' "$pr_info" | jq -r '(.files // []) | length' 2>/dev/null || true)
     changed=$(printf '%s' "$pr_info" | jq -r '.changedFiles // 0' 2>/dev/null || true)
@@ -106,7 +121,10 @@ psm_review_escalations() {
 psm_verify_pr_available() {
     local mode="$1"
     command -v omc >/dev/null 2>&1 || return 1
-    omc verify-pr "$mode" --help >/dev/null 2>&1 || return 1
+    # An unknown command makes omc print its general help with exit 0, so only a Usage line of verify-pr naming the mode proves the mode.
+    local help
+    help=$(omc verify-pr "$mode" --help 2>&1) || return 1
+    grep -Eq "^Usage: .*verify-pr.* ${mode}( |\$)" <<< "$help" || return 1
     if [[ "$mode" == "exec" ]]; then
         command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1 || return 1
     fi
@@ -144,18 +162,19 @@ psm_review_decide() {
         subject=escalated
     fi
 
+    # Same condition as dontAsk in psm.sh: a bypass flag would override the dontAsk mode of an escalated review.
+    # Checked before the probe gate, so auto without a confirmed probe refuses it as well.
+    if [[ "$risky" -eq 1 && "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]]; then
+        echo "refuse||PSM_SKIP_PERMISSIONS=1 is refused for a review that is not from a collaborator or has escalations"
+        return 0
+    fi
+
     if [[ "${OMC_PSM_REVIEW_SANDBOX_PROBE:-}" != "1" ]]; then
         if [[ "$mode" == "auto" ]]; then
             echo "ok|host|sandbox probe not confirmed; review runs on the host without the sandbox"
         else
             echo "refuse||sandbox probe not confirmed: run tests/probe-review-sandbox.sh, then set OMC_PSM_REVIEW_SANDBOX_PROBE=1"
         fi
-        return 0
-    fi
-
-    # Same condition as dontAsk in psm.sh: a bypass flag would override the dontAsk mode of an escalated review.
-    if [[ "$risky" -eq 1 && "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]]; then
-        echo "refuse||PSM_SKIP_PERMISSIONS=1 is refused for a review that is not from a collaborator or has escalations"
         return 0
     fi
 
@@ -213,7 +232,7 @@ psm_review_claude_args() {
     dir="${HOME}/.psm/review-sandbox"
     settings="${dir}/${alias}-pr-${pr_number}.json"
     mkdir -p "$dir"
-    printf '%s\n' '{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false}}' > "$settings"
+    printf '%s\n' '{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"autoAllowBashIfSandboxed":false}}' > "$settings"
 
     args="--settings $(printf '%q' "$settings") --setting-sources user"
     if [[ "$dont_ask" == "1" ]]; then

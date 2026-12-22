@@ -87,12 +87,13 @@ case "$cmd" in
     printf '%s' "$dir" > "$TMUX_STATE"
     ;;
   display-message) cat "$TMUX_STATE" ;;
-  capture-pane) echo ">" ;;
+  capture-pane) echo "${TMUX_PANE_TEXT:->}" ;;
   *) ;;
 esac
 STUB
 
-# omc stands for the verify-pr modes exec and vm: OMC_HAS_EXEC=1 / OMC_HAS_VM=1 make `verify-pr <mode> --help` succeed.
+# omc stands for the verify-pr modes exec and vm: OMC_HAS_EXEC=1 / OMC_HAS_VM=1 make `verify-pr <mode> --help` print the mode's Usage line.
+# Any other command prints omc's general help and exits 0, as commander does: the exit code alone proves no mode.
 # This is a stand-in: the real command ships outside this skill (omc verify-pr, src/cli/commands/verify-pr.ts).
 # Once omc has it, add checks on the real `omc verify-pr exec --help` and `omc verify-pr vm --help`.
 cat > "${BIN}/omc" << 'STUB'
@@ -100,11 +101,11 @@ cat > "${BIN}/omc" << 'STUB'
 echo "$*" >> "$OMC_LOG"
 if [[ "$1" == "verify-pr" && "$3" == "--help" ]]; then
   case "$2" in
-    exec) [[ "${OMC_HAS_EXEC:-0}" == "1" ]] ;;
-    vm) [[ "${OMC_HAS_VM:-0}" == "1" ]] ;;
-    *) false ;;
+    exec) [[ "${OMC_HAS_EXEC:-0}" == "1" ]] && { echo "Usage: omc verify-pr exec [options] <path>"; exit 0; } ;;
+    vm) [[ "${OMC_HAS_VM:-0}" == "1" ]] && { echo "Usage: omc verify-pr vm [options] <path>"; exit 0; } ;;
   esac
-  exit $?
+  echo "Usage: omc [options] [command]"
+  exit 0
 fi
 if [[ "$1" == "verify-pr" && "$2" == "vm" ]]; then [[ "${OMC_VM_FAIL:-0}" == "1" ]] && exit 1; exit 0; fi
 exit 2
@@ -288,6 +289,68 @@ expect_eq "tiered external with omc absent from PATH is refused" \
     "refuse||hardware-isolated review needs omc verify-pr vm" "$(decide tiered external '' "$PROBE" "PATH=${NO_OMC_BIN}")"
 
 echo ""
+echo "=== verify-pr detection ==="
+# The omc stub answers an unknown command with its general help and exit 0: only the Usage line names a mode.
+expect_eq "verify-pr exec alone does not stand in for vm" "refuse||hardware-isolated review needs omc verify-pr vm" \
+    "$(decide tiered external '' "$PROBE" OMC_HAS_EXEC=1 OMC_HAS_VM=0)"
+expect_eq "verify-pr vm alone does not stand in for exec" "refuse||external PR needs omc verify-pr exec (Docker or Podman)" \
+    "$(decide required external '' "$PROBE" OMC_HAS_VM=1 OMC_HAS_EXEC=0)"
+
+echo ""
+echo "=== bypass refusal before the probe gate ==="
+expect_eq "PSM_SKIP_PERMISSIONS is refused for an external PR in auto mode without the probe" \
+    "refuse||PSM_SKIP_PERMISSIONS=1 is refused for a review that is not from a collaborator or has escalations" \
+    "$(decide auto external '' PSM_SKIP_PERMISSIONS=1)"
+expect_eq "PSM_SKIP_PERMISSIONS is refused for an external PR in required mode without the probe" \
+    "refuse||PSM_SKIP_PERMISSIONS=1 is refused for a review that is not from a collaborator or has escalations" \
+    "$(decide required external '' PSM_SKIP_PERMISSIONS=1)"
+
+echo ""
+echo "=== escalation rules: plugin manifest, local context, case, renames ==="
+rename_escalation() {  # rename_escalation <pr_info JSON> <previous paths, one per line>
+    ( source "$LIB" && psm_review_escalations "$1" 0 "$2" | sort -u ) || true
+}
+expect_eq "claude plugin manifest escalates" ci_or_agent_config "$(path_rule .claude-plugin/plugin.json)"
+expect_eq "nested claude plugin manifest escalates" ci_or_agent_config "$(path_rule plugins/x/.claude-plugin/plugin.json)"
+expect_eq "CLAUDE.local.md escalates" ci_or_agent_config "$(path_rule CLAUDE.local.md)"
+expect_eq "nested CLAUDE.local.md escalates" ci_or_agent_config "$(path_rule docs/CLAUDE.local.md)"
+expect_eq "nested .claude skill escalates" ci_or_agent_config "$(path_rule packages/a/.claude/skills/x/SKILL.md)"
+expect_eq "lower-case claude.md escalates" ci_or_agent_config "$(path_rule claude.md)"
+expect_eq "upper-case .Claude agent escalates" ci_or_agent_config "$(path_rule .Claude/agents/x.md)"
+expect_eq "upper-case .CLAUDE-PLUGIN manifest escalates" ci_or_agent_config "$(path_rule .CLAUDE-PLUGIN/plugin.json)"
+expect_eq "Dockerfile keeps matching with its own case" build_or_tooling_script "$(path_rule Dockerfile)"
+expect_eq "previous path of a renamed CI file escalates" "path:ci_or_agent_config" \
+    "$(rename_escalation '{"changedFiles":1,"files":[{"path":"docs/ci.yml"}]}' '.github/workflows/ci.yml')"
+
+echo ""
+echo "=== sandbox settings and session record ==="
+settings_autoallow_off() {
+    ( HOME="${TMPDIR_TEST}/settings-home"; export HOME; source "$LIB" && psm_review_claude_args cc-sandbox 1 alias 7 >/dev/null && jq -e '.sandbox.autoAllowBashIfSandboxed == false' "${HOME}/.psm/review-sandbox/alias-pr-7.json" >/dev/null )
+}
+check "sandbox settings turn off autoAllowBashIfSandboxed" settings_autoallow_off
+
+metadata_through_symlink() {
+    local wt="${TMPDIR_TEST}/meta-symlink" target="${TMPDIR_TEST}/meta-target.json"
+    mkdir -p "$wt"
+    echo 'host settings' > "$target"
+    ln -sf "$target" "${wt}/.psm-session.json"
+    ( source "${SCRIPT_DIR}/../lib/session.sh" && psm_write_session_metadata "$wt" '{"id":"x"}' ) || return 1
+    [[ "$(cat "$target")" == "host settings" ]] || return 1
+    [[ ! -L "${wt}/.psm-session.json" ]] || return 1
+    jq -e '.id == "x"' "${wt}/.psm-session.json" >/dev/null
+}
+check "session record replaces a symlink from the PR and leaves its target alone" metadata_through_symlink
+
+metadata_into_directory() {
+    local wt="${TMPDIR_TEST}/meta-dir-wt" dir="${TMPDIR_TEST}/meta-dir"
+    mkdir -p "$wt" "$dir"
+    ln -sf "$dir" "${wt}/.psm-session.json"
+    if ( source "${SCRIPT_DIR}/../lib/session.sh" && psm_write_session_metadata "$wt" '{"id":"x"}' ) 2>/dev/null; then return 1; fi
+    [[ -z "$(ls -A "$dir")" ]]
+}
+check "session record is refused when its path is a directory" metadata_into_directory
+
+echo ""
 echo "=== registry metadata default ==="
 # The default for an absent metadata argument is an empty object (lib/session.sh, _psm_add_session_impl).
 registry_metadata_default() {
@@ -300,6 +363,18 @@ expect_eq "registry entry without metadata gets an empty object" "{}" "$(registr
 
 echo ""
 echo "=== psm review ==="
+
+# Claude's prompt never appears (a trust dialog or a refused sandbox start): the record names no sandbox.
+new_case prompt-timeout
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER TMUX_PANE_TEXT='Do you trust the files in this folder?'
+expect_eq "prompt timeout: psm review succeeds" 0 "$RC"
+check "prompt timeout: session record names no sandbox" jq -e '.executionBoundary.backend == "none"' "$(find_worktree)/.psm-session.json"
+
+# tmux cannot create the session: the registry entry names no tmux session.
+new_case tmux-error
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER TMUX_FAIL=1
+expect_eq "tmux error: psm review succeeds" 0 "$RC"
+check "tmux error: registry entry names no tmux session" grep -rq '"tmux": ""' "$HOME"
 
 # Default (no switch): today's behaviour, plain claude, recorded as host.
 new_case default

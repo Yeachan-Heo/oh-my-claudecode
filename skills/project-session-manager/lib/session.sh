@@ -148,8 +148,24 @@ psm_session_count() {
 psm_write_session_metadata() {
     local worktree_path="$1"
     local session_json="$2"
+    local dest="${worktree_path}/.psm-session.json"
+    local tmp
 
-    echo "$session_json" > "${worktree_path}/.psm-session.json"
+    # The worktree holds PR code: a symlink at dest would send a write to its target on the host.
+    # The record goes to a new file beside dest, renamed over it; rename replaces the link itself.
+    if [[ -d "$dest" ]]; then
+        echo "error|${dest} is a directory" >&2
+        return 1
+    fi
+    tmp=$(mktemp "${worktree_path}/.psm-session.json.XXXXXX") || return 1
+    if ! printf '%s\n' "$session_json" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -f "$tmp" "$dest" || {
+        rm -f "$tmp"
+        return 1
+    }
 }
 
 # Read session metadata from worktree
