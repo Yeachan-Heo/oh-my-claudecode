@@ -546,7 +546,7 @@ describe.skipIf(process.platform === 'win32')('omc profile import refuses entry 
     mkdirSync(join(staging, top), { recursive: true });
     writeFileSync(join(staging, top, 'settings.json'), '{}');
     const archive = join(tempRoot, 'unsafe.tgz');
-    execFileSync('tar', ['-czf', archive, '-C', staging, top]);
+    execFileSync('tar', ['-czf', archive, '-C', staging, '--no-unquote', top]);
 
     const result = await runProfile(['import', archive, '--name', 'druga']);
 
