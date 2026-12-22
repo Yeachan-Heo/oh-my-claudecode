@@ -107,6 +107,24 @@ describe('kiro request transform', () => {
     expect(current.userInputMessageContext.toolResults).toEqual([{ content: [{ text: '[image]' }], status: 'success', toolUseId: 'kiro-tool-2' }]);
     expect(current.images).toEqual([{ format: 'png', source: { bytes: 'AA==' } }]);
   });
+
+  it('an image of an unsupported type or source inside a tool result is left out, its placeholder stays, and the request is not refused', () => {
+    const ids = new wire.ToolIds();
+    const body = {
+      model: 'auto',
+      messages: [
+        { role: 'user', content: 'Take a screenshot' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: ids.toClient('kiro-tool-3'), name: 'Shot', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: ids.toClient('kiro-tool-3'), content: [
+          { type: 'image', source: { type: 'url', url: 'https://example.invalid/shot.png' } },
+          { type: 'image', source: { type: 'base64', media_type: 'image/bmp', data: 'AA==' } },
+        ] }] },
+      ],
+    };
+    const current = kiro.prepareRequest(body, ids).conversationState.currentMessage.userInputMessage;
+    expect(current.userInputMessageContext.toolResults).toEqual([{ content: [{ text: '[image]\n[image]' }], status: 'success', toolUseId: 'kiro-tool-3' }]);
+    expect(current.images).toBeUndefined();
+  });
 });
 
 describe('kiro event stream', () => {

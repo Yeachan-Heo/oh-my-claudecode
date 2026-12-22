@@ -273,13 +273,18 @@ function textOf(content) {
   return content.filter((b) => isObject(b) && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n');
 }
 
-function imagesOf(content) {
+// The images of a content list that Kiro takes. An image of another media type is a 400 of the whole request, except inside a tool result
+// (inToolResult): there it is left out and its placeholder text stays in the result (resultTextOf).
+function imagesOf(content, inToolResult = false) {
   if (!Array.isArray(content)) return [];
   const out = [];
   for (const block of content) {
     if (!isObject(block) || block.type !== 'image' || !isObject(block.source)) continue;
     const format = IMAGE_FORMATS[String(block.source.media_type ?? '').toLowerCase()];
-    if (!format) throw new wire.WireError(`Kiro does not support image type: ${block.source.media_type}`);
+    if (!format) {
+      if (inToolResult) continue;
+      throw new wire.WireError(`Kiro does not support image type: ${block.source.media_type}`);
+    }
     out.push({ format, source: { bytes: String(block.source.data ?? '') } });
   }
   return out;
@@ -309,12 +314,13 @@ function toolResultsOf(content, ids) {
     });
 }
 
-// Images inside tool results. Kiro takes no images in a result, so they travel in the user turn that carries the result.
+// Images inside tool results. Kiro takes no images in a result, so they travel in the user turn that carries the result; an image of another media type
+// or source is left out, its placeholder stays in the result.
 function toolResultImagesOf(content) {
   if (!Array.isArray(content)) return [];
   return content
     .filter((b) => isObject(b) && b.type === 'tool_result' && Array.isArray(b.content))
-    .flatMap((b) => imagesOf(b.content));
+    .flatMap((b) => imagesOf(b.content, true));
 }
 
 function toolUsesOf(content, ids) {
