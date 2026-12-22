@@ -38,7 +38,28 @@ const LOG_FILE = 'log.md';
 const ENVIRONMENT_FILE = 'environment.md';
 /** Graph schema. */
 export const SCHEMA_FILE = 'SCHEMA.md';
-const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE, SCHEMA_FILE]);
+const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE]);
+
+/**
+ * Whether filename is the graph schema file. SCHEMA.md is. A name that differs only in case is the same file on Windows
+ * and default macOS file systems, so it is refused too there. On a case-sensitive file system it is a page of its own,
+ * and stays one: the check compares the files, not the names.
+ */
+function isSchemaFile(wikiDir: string, filename: string): boolean {
+  if (filename === SCHEMA_FILE) return true;
+  if (filename.toLowerCase() !== SCHEMA_FILE.toLowerCase()) return false;
+  return isSameFile(join(wikiDir, SCHEMA_FILE), join(wikiDir, filename));
+}
+
+function isSameFile(first: string, second: string): boolean {
+  try {
+    const a = statSync(first);
+    const b = statSync(second);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Whether filename is the graph schema file. SCHEMA.md is. A name that differs only in case is the same file on Windows
@@ -355,7 +376,7 @@ export function listPages(root: string): string[] {
   if (!existsSync(wikiDir)) return [];
 
   return readdirSync(wikiDir)
-    .filter(f => isPageFilename(f) && !isSchemaFile(wikiDir, f))
+    .filter(f => isPageFilename(f) && !isSchemaFile(wikiDir, f) && !isSchemaFile(wikiDir, f))
     .sort();
 }
 
@@ -398,6 +419,8 @@ export function writePageUnsafe(root: string, page: WikiPage): void {
 
 /** Delete a wiki page. MUST be called inside withWikiLock. */
 export function deletePageUnsafe(root: string, filename: string): boolean {
+  // Case-insensitive: on Windows and macOS "LOG.md" opens log.md.
+  if (RESERVED_FILES.has(filename.toLowerCase()) || !filename.endsWith('.md')) return false;
   const wikiDir = getWikiDir(root);
   if (isSchemaFile(wikiDir, filename)) return false;
   const filePath = safeWikiPath(wikiDir, filename);
@@ -564,7 +587,9 @@ export function titleToSlug(title: string): string {
     .toLowerCase()
     .normalize('NFC');
   const mixed = /(?![a-z0-9])[\p{L}\p{N}]/u.test(words);
-  if (!mixed && base.length <= MAX_SLUG_LENGTH) {
+  if (!mixed && base.length <= MAX_SLUG_LENGTH && !RESERVED_FILES.has(`${base}.md`)) {
+    // "schema.md" is the graph schema's name on a case-insensitive file system, so the title "Schema" gets a hashed name.
+    {
     // "schema.md" is the graph schema's name on a case-insensitive file system, so the title "Schema" gets a hashed name.
     return base === 'schema' ? `schema-${hashTitle(base)}.md` : `${base}.md`;
   }
