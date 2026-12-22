@@ -15,11 +15,11 @@ import {
   closeSync,
   unlinkSync,
   writeSync,
-  readFileSync,
   statSync,
   constants as fsConstants,
 } from "fs";
 import * as path from "path";
+import { readRegularFile } from "../../scripts/lib/regular-file.mjs";
 import { ensureDirSync } from "./atomic-write.js";
 import { getProcessStartIdentitySync, isProcessAlive } from "../platform/index.js";
 
@@ -86,16 +86,17 @@ function pidReused(pid: number, processStart: unknown): boolean {
 function isLockStale(lockPath: string, staleLockMs: number): boolean {
   try {
     const stat = statSync(lockPath);
+    if (!stat.isFile()) return true;
     const ageMs = Date.now() - stat.mtimeMs;
     if (ageMs < staleLockMs) return false;
 
     // Read the holder from the lock payload
     try {
-      const raw = readFileSync(lockPath, "utf-8");
+      const raw = readRegularFile(lockPath);
       const payload = JSON.parse(raw) as { pid?: number; processStart?: unknown };
       if (payload.pid && isProcessAlive(payload.pid) && !pidReused(payload.pid, payload.processStart)) return false;
     } catch {
-      // Malformed or unreadable -- treat as stale if old enough
+      // Malformed, unreadable, or non-regular -- treat as stale if old enough
     }
     return true;
   } catch {

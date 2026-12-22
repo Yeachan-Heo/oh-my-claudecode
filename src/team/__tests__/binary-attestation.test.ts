@@ -7,6 +7,7 @@ import {
   attestBinary,
   attestWorkerBinary,
   BinaryAttestationRefusedError,
+  isWorkerBinaryAttestation,
   isWritableAncestor,
   SYMLINK_HOP_LIMIT,
   verifyAttestation,
@@ -204,6 +205,21 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     expect(refusalCode(() => verifyAttestation(attestation))).toBe('binary_replaced');
   });
 
+  it('reports binary_replaced when privilege bits are added after attestation', () => {
+    const { binary } = fixture();
+    const attestation = attestBinary(binary);
+    chmodSync(binary, 0o4755);
+    expect(refusalCode(() => verifyAttestation(attestation))).toBe('binary_replaced');
+  });
+
+  it('reports binary_replaced when the captured owner or mode differs on revalidation', () => {
+    const { binary } = fixture();
+    const attestation = attestBinary(binary);
+    if (attestation.status !== 'attested') throw new Error('expected an attested binary');
+    expect(refusalCode(() => verifyAttestation({ ...attestation, uid: attestation.uid + 1 }))).toBe('binary_replaced');
+    expect(refusalCode(() => verifyAttestation({ ...attestation, mode: attestation.mode ^ 0o100 }))).toBe('binary_replaced');
+  });
+
   it('reports binary_replaced when the same file is rewritten in place with the same size', () => {
     const { binary } = fixture();
     const attestation = attestBinary(binary);
@@ -255,6 +271,16 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     const { dir, binary } = fixture();
     chmodSync(dir, 0o1777);
     expect(refusalCode(() => attestBinary(binary))).toBeUndefined();
+  });
+
+  it('validates stored attestation payloads', () => {
+    expect(isWorkerBinaryAttestation({ status: 'skipped_platform' })).toBe(true);
+    expect(isWorkerBinaryAttestation({ status: 'attested', path: '/x', realpath: '/x', dev: '1', ino: '2', uid: 1,
+      mode: 493, size: '3', mtimeNs: '4', chain: [{ path: '/', dev: '1', ino: '2' }] })).toBe(true);
+    expect(isWorkerBinaryAttestation({ status: 'attested', path: '/x' })).toBe(false);
+    expect(isWorkerBinaryAttestation({ status: 'attested', path: '/x', realpath: '/x', dev: '1', ino: '2', uid: 1,
+      mode: 493, size: '3', mtimeNs: '4', chain: [{ path: '/', dev: 1, ino: '2' }] })).toBe(false);
+    expect(isWorkerBinaryAttestation(null)).toBe(false);
   });
 
   it('verification of a binary whose path was removed reports binary_replaced', () => {

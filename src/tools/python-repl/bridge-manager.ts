@@ -405,6 +405,12 @@ export async function spawnBridgeServer(
     detached: true,
   });
 
+  // A failed spawn (for example EACCES or ENOENT) is emitted as 'error'; without a listener it crashes Node
+  let spawnError: Error | null = null;
+  proc.on('error', (err) => {
+    spawnError = err;
+  });
+
   proc.unref();
 
   // Capture stderr for error reporting (capped at 64KB)
@@ -432,6 +438,11 @@ export async function spawnBridgeServer(
   // Wait for socket (Unix) or port file (Windows) to appear
   const startTime = Date.now();
   while (!isBridgeReady(socketPath, sessionId)) {
+    // Short-circuit: the process never started, so no socket will appear
+    if (spawnError !== null) {
+      throw spawnError;
+    }
+
     // Short-circuit: process exited before creating the socket/port file
     if (procExitCode !== null) {
       // Clean up any non-socket file that might exist (poisoning attempt)
@@ -546,8 +557,9 @@ export async function ensureBridge(sessionId: string, projectDir?: string): Prom
     if (stillOurs) {
       // Security validation 4: Socket/port check
       if (meta.socketPath.startsWith('tcp:')) {
-        // TCP mode - port file existence confirms bridge is ready
-        if (fs.existsSync(getBridgePortPath(sessionId))) {
+        // TCP mode - accept only on the TCP fallback, and only for the port the port file holds
+        const port = readTcpPort(sessionId);
+        if (USE_TCP_FALLBACK && port !== undefined && meta.socketPath === `tcp:${port}`) {
           return meta;
         }
       } else if (isSocket(meta.socketPath)) {
@@ -566,6 +578,26 @@ export async function ensureBridge(sessionId: string, projectDir?: string): Prom
   }
 
   return spawnBridgeServer(sessionId, projectDir);
+}
+
+/**
+ * Return the metadata of a live bridge for the session, or null.
+ *
+ * Read-only counterpart of ensureBridge: it applies the same identity and
+ * socket checks but never spawns a bridge and never deletes metadata.
+ */
+export async function findLiveBridge(sessionId: string): Promise<BridgeMeta | null> {
+  const meta = await safeReadJson<BridgeMeta>(getBridgeMetaPath(sessionId));
+  if (!meta || !isValidBridgeMeta(meta) || meta.sessionId !== sessionId) return null;
+
+  const isTcpMeta = meta.socketPath.startsWith('tcp:');
+  if (!isTcpMeta && meta.socketPath !== getBridgeSocketPath(sessionId)) return null;
+  if (!(await verifyProcessIdentity(meta))) return null;
+
+  if (isTcpMeta) {
+    return fs.existsSync(getBridgePortPath(sessionId)) ? meta : null;
+  }
+  return isSocket(meta.socketPath) ? meta : null;
 }
 
 // =============================================================================
@@ -652,12 +684,14 @@ export async function killBridgeWithEscalation(
   await deleteBridgeMeta(sessionId);
   ownedBridgeSessionIds.delete(sessionId);
 
-  const sessionDir = getSessionDir(sessionId);
-  const socketPath = meta.socketPath;
-  if (socketPath.startsWith('tcp:')) {
+  // Remove only this session's own socket, never a path taken from metadata
+  if (meta.socketPath.startsWith('tcp:')) {
     safeUnlinkPortFile(sessionId);
-  } else if (socketPath.startsWith(sessionDir)) {
-    safeUnlinkSocket(socketPath);
+  } else {
+    const ownSocketPath = getBridgeSocketPath(sessionId);
+    if (isSocket(ownSocketPath)) {
+      safeUnlinkSocket(ownSocketPath);
+    }
   }
 
   return {
