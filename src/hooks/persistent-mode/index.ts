@@ -59,7 +59,6 @@ import {
   restoreVerificationRequestIfAbsent,
   type VerificationState,
 } from '../ralph/index.js';
-import type { UserStory } from '../ralph/prd.js';
 import { StopContext, isUserAbort, isContextLimitStop, isRateLimitStop, isExplicitCancelCommand, isAuthenticationError, isScheduledWakeupStop, isOversizeToolResultRedirectStop } from '../todo-continuation/index.js';
 import {
   isAutopilotActive,
