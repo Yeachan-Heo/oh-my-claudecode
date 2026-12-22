@@ -94,9 +94,28 @@ export function chunks(text) {
   return out;
 }
 
-// Git commit SHAs (40 or 64 hex characters) are evidence, not secrets. mask() and redactPatterns() cut every run of 40 or more
-// word characters, which a SHA is too, so they read only the text between SHAs; maskSecrets keeps the SHAs itself (keepGitHashes).
+// Git commit SHAs (40 or 64 hex characters) are evidence only where git names them: in the output or the command of a git call,
+// or next to the words commit, tree and parent. Anywhere else a bare hex run of that length is masked like any other secret.
+// mask() and redactPatterns() cut every run of 40 or more word characters, which a SHA is too, so they read only the text
+// between the SHAs that stay; maskSecrets keeps every SHA shape (keepGitHashes) and unevidencedShasMasked masks the rest.
 const GIT_SHA = /(?<![A-Za-z0-9_=-])(?:[0-9a-f]{40}|[0-9a-f]{64})(?![A-Za-z0-9_=-])/g;
+const SHA_WORD_BEFORE = /\b(?:commit|tree|parent)\b["']?[ \t]*[:=]?[ \t]*["']?$/i;
+const GIT_COMMAND = /\bgit\b/;
+// A provider key: a hex prefix of 24 or more characters, a dot and the secret (z.ai and GLM keys). It is masked before the SHA
+// rules, which would take a 40 or 64 character prefix for a SHA and keep the secret after the dot.
+const BARE_KEY = /(?<![A-Za-z0-9_-])[0-9a-f]{24,}\.[A-Za-z0-9_-]{8,}/g;
+// The SHAs of text that stay: all of them in the output or the command of a git call, otherwise those next to commit, tree or parent.
+function unevidencedShasMasked(text, gitCall) {
+  if (gitCall) return text;
+  let out = '';
+  let last = 0;
+  for (const sha of text.matchAll(GIT_SHA)) {
+    if (SHA_WORD_BEFORE.test(text.slice(Math.max(0, sha.index - 24), sha.index))) continue;
+    out += text.slice(last, sha.index) + '***';
+    last = sha.index + sha[0].length;
+  }
+  return out + text.slice(last);
+}
 function maskBetweenShas(text, maskPart) {
   let out = '';
   let last = 0;
@@ -113,13 +132,19 @@ function maskBetweenShas(text, maskPart) {
 // such prefix.
 const maskWithRules = (part) => redactPatterns(mask(part));
 const GREP_PREFIX_LINE = /^([^:\n]+?[:-]\d+[:-])(.*)$/gm;
-function secretsOut(text) {
-  const masked = maskBetweenShas(maskSecrets(String(text ?? ''), { keepGitHashes: true }), maskWithRules);
+// gitCall: the text is the output or the command of a git call, so every SHA in it is kept.
+function secretsOut(text, { gitCall = false } = {}) {
+  const bare = String(text ?? '').replace(BARE_KEY, '[REDACTED]');
+  const masked = maskBetweenShas(unevidencedShasMasked(maskSecrets(bare, { keepGitHashes: true }), gitCall), maskWithRules);
   return masked.replace(GREP_PREFIX_LINE, (all, prefix, rest) => prefix + maskBetweenShas(rest, redactPatterns));
 }
 
-// Path fields (file targets, status lines, untracked and snapshot paths): the credential shapes only. The long-string rules of
-// maskSecrets and mask() would mangle a long file name, and a path holds no secret value that the shapes miss.
+// The input fields that name a file: their values are paths. Every other target is read as text by secretsOut.
+const PATH_TARGET_KEYS = new Set(['file_path', 'path', 'notebook_path']);
+
+// Path fields (file targets from file_path, path and notebook_path, status lines, untracked and snapshot paths): the credential
+// shapes only. The long-string rules of maskSecrets and mask() would mangle a long file name, and a path holds no secret value that
+// the shapes miss.
 function pathOut(text) {
   return maskSpecific(maskHighConfidenceSecrets(String(text ?? '')));
 }
@@ -513,7 +538,7 @@ function taskNotificationsOf(entries) {
 // `cat .env | head` withholds its output. Other targets (a file path, a grep path or pattern) are checked as one path.
 // A pathspec exclusion (`:(exclude)x`, `:!x`, `:^x`) or an `--exclude` option names a path without reading it, so the word is
 // not checked as a read of that path.
-const EXCLUSION_ARGUMENT = /(?::\((?:[a-z]+,)*exclude\)|:[!^]|--exclude(?:=|\s+))[^\s'"]*/g;
+const EXCLUSION_ARGUMENT = /(?::\((?:[a-z]+,)*exclude\)|:[!^]|--exclude(?:=|\s+))[^\s|;&<>()'"`=]*/g;
 function withheldTarget(entry, cwd, anchorRoot) {
   if (cwd === null || typeof entry.target !== 'string' || entry.target === '') return false;
   const options = { allowPlans: true, anchorRoot };
@@ -533,7 +558,7 @@ function traceCandidates(entries, { cwd = null, anchorRoot = null } = {}) {
     if (entry.kind !== 'tool_use') continue;
     const answer = results.get(entry.toolUseId);
     const withheld = withheldTarget(entry, cwd, anchorRoot);
-    candidates.push({ ts: entry.ts, kind: 'tool', tool: entry.tool, agent: entry.agent, target: entry.target, result: answer && !withheld ? answer.text : null, resultWithheld: withheld, isError: answer?.isError === true });
+    candidates.push({ ts: entry.ts, kind: 'tool', tool: entry.tool, agent: entry.agent, target: entry.target, targetKey: entry.targetKey, result: answer && !withheld ? answer.text : null, resultWithheld: withheld, isError: answer?.isError === true });
   }
   return candidates
     .map((candidate, index) => ({ candidate, index }))
@@ -555,8 +580,10 @@ function traceOf(candidates, budget) {
   let used = 0;
   for (let i = candidates.length - 1; i >= 0 && kept.length < LIMITS.traceEntries; i -= 1) {
     const c = candidates[i];
-    const target = c.target ? capped(c.target, LIMITS.targetChars, c.tool === 'Bash' ? secretsOut : pathOut).text : null;
-    const masked = c.result === null ? null : secretsOut(c.result);
+    const gitCall = c.tool === 'Bash' && GIT_COMMAND.test(c.target ?? '');
+    const targetMasker = PATH_TARGET_KEYS.has(c.targetKey) ? pathOut : (text) => secretsOut(text, { gitCall });
+    const target = c.target ? capped(c.target, LIMITS.targetChars, targetMasker).text : null;
+    const masked = c.result === null ? null : secretsOut(c.result, { gitCall });
     const excerpt = masked ? excerptOf(masked) : '';
     const cost = (target ?? '').length + excerpt.length;
     if (used + cost > budget) break;
