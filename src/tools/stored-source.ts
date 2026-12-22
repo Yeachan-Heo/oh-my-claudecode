@@ -88,9 +88,12 @@ function fromDocuments(spec: string, label: string, projectRoot: string, maxByte
     const kind = `doc:${label}`;
     const total = kindBytes(store, kind);
     if (total === null) return { error: 'the output index is unavailable' };
-    if (total === 0) return { error: `${spec}: no document has this label.` };
     if (total > maxBytes) return tooLarge(spec, maxBytes);
-    const text = kindTexts(store, kind).join('\n');
+    // The newest version of each document, each without its [path] line; several documents follow one another, one newline apart.
+    const texts = kindTexts(store, kind);
+    if (texts === null) return { error: 'the output index is unavailable' };
+    if (texts.length === 0) return { error: `${spec}: no document has this label.` };
+    const text = texts.join('\n');
     if (bytes(text) > maxBytes) return tooLarge(spec, maxBytes);
     return { label: spec, bytes: bytes(text), text };
   });
@@ -100,6 +103,7 @@ function fromAgent(spec: string, agentId: string, projectRoot: string, maxBytes:
   if (process.env.OMC_AGENT_RESULT !== '1') return { error: `${spec}: agent: requires OMC_AGENT_RESULT=1 (it keeps the subagent reports).` };
   const report = readStoredAgentReport(agentId, projectRoot);
   if ('error' in report) return { error: `${spec}: ${report.error}` };
+  if (report.truncated) return { error: `${spec}: the saved report was cut when it was saved, so it is not read as whole.` };
   if (bytes(report.text) > maxBytes) return tooLarge(spec, maxBytes);
   return { label: spec, bytes: bytes(report.text), text: report.text };
 }

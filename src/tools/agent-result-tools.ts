@@ -182,15 +182,15 @@ function page(text: string, offset: number, limit: number): string {
 
 /**
  * The saved report of one agent, as text, for another tool that takes a result as input (stored source). It is looked up as
- * agent_result looks it up in the project of `projectRoot`, and returns the same error text when the report is not there or damaged.
+ * agent_result looks it up in the project of `projectRoot`, and returns the same error text when the report is not there or damaged. It also says whether the report was cut when it was saved.
  */
-export function readStoredAgentReport(agentId: string, projectRoot: string): { text: string } | { error: string } {
+export function readStoredAgentReport(agentId: string, projectRoot: string): { text: string; truncated: boolean } | { error: string } {
   if (!AGENT_ID_PATTERN.test(agentId)) return { error: 'agent id: 1 to 128 letters, digits, "_" or "-".' };
   const located = locate(join(getOmcRoot(projectRoot), 'state', 'sessions'), agentId, undefined, process.env.CLAUDE_CODE_SESSION_ID);
   if ('error' in located) return { error: located.error };
   const read = readResult(located.file);
   if ('error' in read) return { error: read.error };
-  return { text: read.record.text };
+  return { text: read.record.text, truncated: read.record.truncated === true };
 }
 
 // One line per saved result, newest first: id, type, time and size, read from each file (a file that does not parse is named as such).
