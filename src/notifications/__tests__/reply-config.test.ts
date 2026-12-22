@@ -409,4 +409,18 @@ describe("reply config", () => {
     const { getReplyConfig: readOff } = await import("../config.js");
     expect(readOff()?.x).toBeUndefined();
   });
+
+  it("warns when reply.x is enabled without a chat bot, and returns no reply config", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        reply: { enabled: true, x: { enabled: true, botUserId: "777", accessToken: "token", allowFrom: ["111"] } },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+
+    expect(getReplyConfig()).toBeNull();
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("X reply adapter disabled"));
+  });
 });

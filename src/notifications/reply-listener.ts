@@ -69,7 +69,7 @@ import { pollXMentions } from "./x-poll.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
-import { parseMentionAllowedMentions } from "./config.js";
+import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
   getProcessStartIdentity,
@@ -147,6 +147,27 @@ const DAEMON_ENV_ALLOWLIST = [
   "COMSPEC",
 ] as const;
 
+/**
+ * Provider credentials the X agent needs to run `claude`. The daemon gets them only when reply.x is enabled, and they
+ * reach only the X agent's runs (see takeAgentCredentials), never the other children of the daemon.
+ */
+const AGENT_CREDENTIAL_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"] as const;
+
+/**
+ * Takes the provider credentials out of the daemon's environment and returns them. No child of the daemon inherits them
+ * from its environment; they are never logged or saved.
+ * @internal Exported for testing only.
+ */
+export function takeAgentCredentials(): Record<string, string> {
+  const credentials: Record<string, string> = {};
+  for (const key of AGENT_CREDENTIAL_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) credentials[key] = value;
+    delete process.env[key];
+  }
+  return credentials;
+}
+
 /** Default paths */
 const DEFAULT_STATE_DIR = getGlobalOmcStateRoot();
 const PID_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener.pid");
@@ -161,6 +182,10 @@ export interface ReplyListenerState {
   lastPollAt: string | null;
   telegramLastUpdateId: number | null;
   discordLastMessageId: string | null;
+  /** Discord: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
+  discordCutoffAt?: string | null;
+  /** Telegram: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
+  telegramCutoffAt?: string | null;
   /** Feishu cursor: create_time (ms) of the newest message handled; null until the first run sets it */
   feishuLastCreateTimeMs?: number | null;
   /** Feishu message IDs handled at feishuLastCreateTimeMs (messages in the same millisecond) */
@@ -219,11 +244,17 @@ export interface DaemonResponse {
  * Only includes allowlisted variables to prevent credential leakage.
  * @internal Exported for testing only.
  */
-export function createMinimalDaemonEnv(): NodeJS.ProcessEnv {
+export function createMinimalDaemonEnv(xEnabled = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of DAEMON_ENV_ALLOWLIST) {
     if (process.env[key] !== undefined) {
       env[key] = process.env[key];
+    }
+  }
+  // The provider credentials reach the daemon only for its X agent, so only when reply.x is enabled.
+  if (xEnabled) {
+    for (const key of AGENT_CREDENTIAL_KEYS) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
     }
   }
   // Forward OMC_* env vars so the daemon can call getNotificationConfig()
@@ -655,9 +686,9 @@ function discordSentAt(id: string): number {
  * after a start reads the backlog the platform still holds, and the dedup record lives in memory only: a restart would
  * inject those messages again. A carried cursor already starts after the backlog, so it needs no cut.
  */
-function routeCutoff(cursorEmpty: boolean, state: ReplyListenerState): number | null {
-  if (!cursorEmpty || state.startedAt === null) return null;
-  return Date.parse(state.startedAt);
+function routeCutoff(cutoffAt: string | null | undefined): number | null {
+  if (!cutoffAt) return null;
+  return Date.parse(cutoffAt);
 }
 
 const ROUTE_PLATFORM_LABEL: Record<InboundMessage["platform"], string> = {
@@ -705,7 +736,7 @@ export async function deliverRoutedMessages(
  * Poll the X mentions of the bot account on the configured interval. A poll still running is not started again, and
  * a failed poll is logged without the token and retried at the next interval.
  */
-function startXPolling(x: XReplyConfig): void {
+function startXPolling(x: XReplyConfig, agentCredentials: Record<string, string>): void {
   let polling = false;
   const poll = async (): Promise<void> => {
     if (polling) return;
@@ -721,6 +752,7 @@ function startXPolling(x: XReplyConfig): void {
         log,
         stateFile: join(DEFAULT_STATE_DIR, "x-poll-state.json"),
         ownerCwd: homedir(),
+        agentCredentials,
         claudeCommand: "claude",
         now: () => new Date(),
       });
@@ -1280,6 +1312,7 @@ export async function pollDiscord(
       content: string;
       message_reference?: { message_id: string };
       referenced_message?: { author: { id: string; bot?: boolean } } | null;
+      mentions?: Array<{ id: string }>;
     }>;
 
     if (!Array.isArray(messages) || messages.length === 0) return;
@@ -1287,7 +1320,9 @@ export async function pollDiscord(
     // Process messages in chronological order (oldest first; Discord returns newest first)
     const sorted = [...messages].reverse();
 
-    const cutoff = routeCutoff(state.discordLastMessageId === null, state);
+    // The cutoff is set once, by the first poll that finds the cursor empty, and kept for every later page and poll.
+    if (state.discordLastMessageId === null && state.discordCutoffAt === undefined) state.discordCutoffAt = state.startedAt;
+    const cutoff = routeCutoff(state.discordCutoffAt);
     for (const msg of sorted) {
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.message_reference?.message_id
@@ -1306,6 +1341,8 @@ export async function pollDiscord(
             text: msg.content,
             // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
             replyToBot: msg.referenced_message?.author.id === botId,
+            // A mention is a user entry of the message whose id is this bot account (Discord's `mentions` array).
+            mentionsBot: botId !== null && (msg.mentions ?? []).some((user) => user.id === botId),
             sentAt: discordSentAt(msg.id),
           },
           config,
@@ -1486,7 +1523,9 @@ export async function pollTelegram(
       ? await routeIdentity("telegram", () => telegramBotAccount(botToken))
       : null;
 
-    const cutoff = routeCutoff(state.telegramLastUpdateId === null, state);
+    // The cutoff is set once, by the first poll that finds the cursor empty, and kept for every later page and poll.
+    if (state.telegramLastUpdateId === null && state.telegramCutoffAt === undefined) state.telegramCutoffAt = state.startedAt;
+    const cutoff = routeCutoff(state.telegramCutoffAt);
     for (const update of updates) {
       const msg = update.message;
       if (!msg) {
@@ -1934,6 +1973,7 @@ export async function recordDaemonStartIdentity(
  */
 async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
+  const agentCredentials = takeAgentCredentials();
 
   const config = await buildDaemonConfig();
   if (!config) {
@@ -1941,7 +1981,7 @@ async function pollLoop(): Promise<void> {
     process.exit(1);
   }
 
-  if (config.x) startXPolling(config.x);
+  if (config.x) startXPolling(config.x, agentCredentials);
 
   const state = readDaemonState() || {
     isRunning: true,
@@ -2239,7 +2279,7 @@ export function startReplyListener(
       detached: true,
       stdio: "ignore",
       cwd: process.cwd(),
-      env: childEnv(createMinimalDaemonEnv()),
+      env: childEnv(createMinimalDaemonEnv(getReplyConfig()?.x !== undefined)),
     });
 
     child.unref();

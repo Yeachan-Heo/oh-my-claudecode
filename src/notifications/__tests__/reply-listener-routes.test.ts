@@ -6,7 +6,9 @@ import { request as httpsRequest } from "https";
 import type { EventEmitter } from "events";
 import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import {
+  createMinimalDaemonEnv,
   deliverRoutedMessages,
+  takeAgentCredentials,
   pollDiscord,
   resetBotIdentitiesForTests,
   pollTelegram,
@@ -18,7 +20,7 @@ import { registerMessage } from "../session-registry.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 
-// One fake Telegram endpoint: getUpdates returns the queued updates once, getMe returns @omc_bot (id 999), sendMessage is accepted.
+// One fake Telegram endpoint: getUpdates returns up to 100 queued updates per call, as Telegram does, getMe returns @omc_bot (id 999), sendMessage is accepted.
 const telegram = vi.hoisted(() => ({ updates: [] as unknown[], meFails: false }));
 const sandbox = vi.hoisted(() => ({ root: `${process.env.TMPDIR ?? "/tmp"}/omc-reply-routes-${process.pid}` }));
 
@@ -35,12 +37,14 @@ vi.mock("https", async () => {
       req.destroy = () => {};
       req.end = () => {
         setImmediate(() => {
-          const res = new EventEmitter() as EventEmitter & { statusCode?: number };
+          const res = new EventEmitter() as EventEmitter & { statusCode?: number; resume(): void };
           res.statusCode = telegram.meFails && String(options.path).endsWith("/getMe") ? 500 : 200;
+          // The sendMessage confirmation drains its response with resume(); the fake response has no stream to pause.
+          res.resume = () => {};
           callback(res);
           const path = String(options.path);
           const body = path.includes("/getUpdates")
-            ? { ok: true, result: telegram.updates.splice(0) }
+            ? { ok: true, result: telegram.updates.splice(0, 100) }
             : path.endsWith("/getMe")
               ? { ok: true, result: { id: 999, is_bot: true, first_name: "OMC", username: "omc_bot" } }
               : { ok: true, result: {} };
@@ -134,6 +138,36 @@ beforeEach(() => {
 afterEach(() => {
   if (originalRoutes === undefined) delete process.env.OMC_REPLY_ROUTES;
   else process.env.OMC_REPLY_ROUTES = originalRoutes;
+});
+
+describe("provider credentials of the X agent", () => {
+  const KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
+  const saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
+
+  beforeEach(() => {
+    for (const key of KEYS) process.env[key] = `value-of-${key}`;
+  });
+
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  it("gives the daemon the credentials only when reply.x is enabled", () => {
+    const off = createMinimalDaemonEnv(false);
+    const on = createMinimalDaemonEnv(true);
+    for (const key of KEYS) {
+      expect(off[key]).toBeUndefined();
+      expect(on[key]).toBe(`value-of-${key}`);
+    }
+  });
+
+  it("takes the credentials out of the daemon's environment, so no other child inherits them", () => {
+    expect(takeAgentCredentials()).toEqual(Object.fromEntries(KEYS.map((key) => [key, `value-of-${key}`])));
+    for (const key of KEYS) expect(process.env[key]).toBeUndefined();
+  });
 });
 
 describe("chat routes in the reply listener", () => {
@@ -285,6 +319,31 @@ describe("delivery of routed messages", () => {
 
     expect(sendToPane).not.toHaveBeenCalled();
     expect(state.telegramLastUpdateId).toBe(9);
+  });
+
+  it("does not route messages sent before the daemon started on any page of a backlog over 100 updates", async () => {
+    const routes = parseReplyRoutes([
+      { platform: "telegram", chat: "132", target: { pane: "%16" }, allowFrom: ["42"], activation: "always" },
+    ]);
+    const config = { ...daemonConfig(), routes };
+    for (let id = 101; id <= 205; id++) {
+      const old = update(id, 600 + id, `old ${id}`, 42, 132);
+      (old.message as { date?: number }).date = 1000;
+      telegram.updates.push(old);
+    }
+    const fresh = withFields(update(300, 700, "fresh run", 42, 132), { date: Math.floor(Date.now() / 1000) });
+    telegram.updates.push(fresh);
+    const state = { ...daemonState(), startedAt: new Date(Date.now() - 10_000).toISOString() };
+
+    // First poll takes updates 101-200 (the first page), the second takes 201-205 and the fresh message.
+    await pollTelegram(config, state, rateLimiter);
+    expect(state.telegramLastUpdateId).toBe(200);
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledWith("%16", expect.stringContaining("fresh run"), true);
+    expect(state.telegramLastUpdateId).toBe(300);
   });
 });
 
@@ -505,6 +564,7 @@ describe("reply priority over routes", () => {
     await pollTelegram(config, state, rateLimiter);
     await deliverRoutedMessages(config, state, rateLimiter);
 
+    expect(sendToPane).toHaveBeenCalledWith("%40", expect.stringContaining("answer"), expect.anything());
     expect(sendToPane).not.toHaveBeenCalledWith("%41", expect.anything(), expect.anything());
   });
 
@@ -611,6 +671,33 @@ describe("chat routes on Discord", () => {
 
     expect(sendToPane).toHaveBeenCalledTimes(1);
     expect(sendToPane).toHaveBeenCalledWith("%51", expect.stringContaining("discord reply text"), true);
+  });
+
+  it("injects a message that mentions the bot account, with no mentionPatterns", async () => {
+    stubDiscord("804", [
+      { ...discordMessage("804", snowflakeAt(Date.now()), `<@${DISCORD_BOT}> run tests`), mentions: [{ id: DISCORD_BOT, username: "omc", bot: true }] },
+    ]);
+    const config = discordConfig("804", "%53", "mention");
+    const state = daemonState();
+
+    await pollDiscord(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledWith("%53", expect.stringContaining("run tests"), true);
+  });
+
+  it("does not count a mention of another account as a mention", async () => {
+    stubDiscord("805", [
+      { ...discordMessage("805", snowflakeAt(Date.now()), `<@${DISCORD_OTHER_BOT}> run tests`), mentions: [{ id: DISCORD_OTHER_BOT, username: "other", bot: true }] },
+    ]);
+    const config = discordConfig("805", "%54", "mention");
+    const state = daemonState();
+
+    await pollDiscord(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
   });
 
   it("does not route a message sent before the daemon started, and advances the cursor past it", async () => {
