@@ -914,7 +914,8 @@ function clearRestoreIntent(ctx: FleetContext, repo: string, pr: number): void {
  * Finishes releases that were interrupted after their label removal: the PR no longer carries omc:takeover, so the
  * sweep's own list cannot find it, and the registry is the only record that it still needs one.
  * An entry whose PR lock is held by another process is skipped and reported like a failed candidate after
- * RECOVERY_PR_LOCK_TIMEOUT_MS, not the full PR lock wait; its intent stays on disk and the other entries still run. A FleetError is reported the same way; any other error stops the sweep.
+ * RECOVERY_PR_LOCK_TIMEOUT_MS, not the full PR lock wait; its intent stays on disk and the other entries still run.
+ * A FleetError is reported the same way; any other error stops the sweep.
  */
 function finishInterruptedReleases(
   ctx: FleetContext,
@@ -980,8 +981,8 @@ function finishPendingStops(ctx: FleetContext, repo: string, outcomes: SweepOutc
 /** Imports a stop GitHub records (another state root escalated the PR) so this registry reports and clears it too. */
 function adoptRemoteEscalation(ctx: FleetContext, key: string, repo: string, pr: number, now: number): FleetEntry {
   // GitHub is read before the registry lock: a 60 s gh call inside it would time out every other writer.
-  // A comment notifies this stop only when it was written after the stop's label. Without the label's time nothing can be
-  // attributed, so the notification is posted again: a duplicate comment is safer than a missing one.
+  // A comment notifies this stop only when it was written after the stop's label. Without the label's time nothing
+  // can be attributed, so the notification is posted again: a duplicate comment is safer than a missing one.
   const stoppedAt = latestStopLabeledAt(ctx, repo, pr);
   const notifiedAt = stoppedAt === null ? null : latestEscalationCommentAt(ctx, repo, pr, stoppedAt);
   // The takeover label must be on the PR before the stop is stored: a PR without it is invisible to list and sweep. A
