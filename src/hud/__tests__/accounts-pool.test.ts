@@ -164,12 +164,32 @@ describe('accountPoolView and renderAccountPool', () => {
     expect(renderAccountPool(view)).toBe('pool: a · auto · limit on a, continue: provider-accounts-launch --resume-on b --session s2');
   });
 
-  it('shows the notice command without control characters and at most 300 characters', () => {
+  it('shows the notice command without control characters', () => {
     writeState({ sessions: { s6: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
     writeNotice('s6', { t: new Date(T0).toISOString(), session_id: 's6', error: 'rate_limit', account: 'a', next: 'b', command: `\x1b]2;evil\x07cmd ${'x'.repeat(400)}` });
     const view = accountPoolView(accounts, 's6', T0, {});
     expect(view.notice?.command).toMatch(/^\]2;evilcmd x+$/);
-    expect(view.notice?.command?.length).toBe(300);
+    expect(view.notice?.command?.length).toBe(']2;evilcmd '.length + 400);
+  });
+
+  it('keeps a realistic long resume command whole, so the session id at its end stays', () => {
+    writeState({ sessions: { s6: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
+    const command = `OMC_PROVIDER_PROFILE='acme' OMC_PROVIDER_PROFILES_FILE='/home/user/${'p'.repeat(200)}/providers.jsonc' OMC_PROVIDER_STATE_DIR='/home/user/${'s'.repeat(200)}' '/usr/bin/node' '/home/user/.claude/plugins/cache/${'v'.repeat(120)}/scripts/provider/provider-accounts-launch.cjs' --resume-on 'b' --session '11111111-2222-4333-8444-555555555555'`;
+    expect(command.length).toBeGreaterThan(300);
+    writeNotice('s6', { t: new Date(T0).toISOString(), session_id: 's6', error: 'rate_limit', account: 'a', next: 'b', command });
+    const view = accountPoolView(accounts, 's6', T0, {});
+    expect(view.notice?.command).toBe(command);
+    expect(renderAccountPool(view)).toContain("--session '11111111-2222-4333-8444-555555555555'");
+  });
+
+  it('a command longer than 4096 characters is no command: the line names the notice file instead', () => {
+    writeState({ sessions: { s6: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
+    writeNotice('s6', { t: new Date(T0).toISOString(), session_id: 's6', error: 'rate_limit', account: 'a', next: 'b', command: `--resume-on 'b' --session ${'x'.repeat(4100)}` });
+    const view = accountPoolView(accounts, 's6', T0, {});
+    const file = join(accounts, 'notices', 's6.json');
+    expect(view.notice?.command).toBeNull();
+    expect(view.notice?.file).toBe(file);
+    expect(renderAccountPool(view)).toContain(`command in ${file}`);
   });
 
   it('a notice file that holds null is no notice and the view still renders', () => {
