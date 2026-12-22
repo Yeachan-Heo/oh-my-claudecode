@@ -11,11 +11,11 @@
 
 'use strict';
 
-const { join, basename, dirname, resolve } = require('path');
+const { join, basename, dirname, resolve, sep } = require('path');
 const { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } = require('fs');
 const { createHash } = require('crypto');
 const { execFileSync } = require('child_process');
-const { homedir } = require('os');
+const { homedir, tmpdir } = require('os');
 
 function findWorkspaceRoot(directory) {
   if (process.env.OMC_DISABLE_MULTIREPO === '1') return null;
@@ -78,18 +78,46 @@ function probeGitRoot(directory) {
   catch (error) { if (error?.code === 'ENOENT' || (error?.status === 128 && /not a git repository/i.test(String(error?.stderr ?? '')))) return null; throw error; }
 }
 
+const SENSITIVE_DIR_NAMES = new Set([
+  'ssh', '.ssh', '.gnupg', '.aws', '.azure', '.gcloud', '.kube', '.pki', '.config', '.claude', '.claude.json', '.codex', '.gemini',
+  '.cursor', '.vscode', '.ollama', '.docker', '.npm', '.cache', '.local',
+  'desktop', 'documents', 'downloads', 'pictures', 'photos', 'music', 'movies', 'videos', 'public', 'library',
+]);
+
+// The temp directory and the system roots, as isSensitiveStateLocation in src/lib/worktree-paths.ts lists them.
+function sensitiveAbsoluteRoots() {
+  const roots = [resolve(tmpdir())];
+  if (process.platform === 'win32') {
+    roots.push('C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)', 'C:\\ProgramData');
+    const drive = /^[a-zA-Z]:/.exec(resolve(homedir()));
+    if (drive) roots.push(`${drive[0]}\\Windows`, `${drive[0]}\\Program Files`, `${drive[0]}\\Program Files (x86)`, `${drive[0]}\\ProgramData`);
+  } else {
+    roots.push('/var', '/usr', '/etc', '/opt', '/private/var');
+  }
+  return roots;
+}
+
+// Mirrors isSensitiveStateLocation (without its realpath step). The walk up to the filesystem root ends it and does not refuse
+// it: a workspace is unsafe only at home or the filesystem root itself, under a dot directory (except .omc), under a sensitive
+// directory name, or under the temp directory or a system root.
 function isSafeWorkspaceRoot(workspaceRoot) {
   const home = resolve(homedir());
-  const normalized = workspaceRoot.replace(/\\/g, '/');
-  let cursor = workspaceRoot;
+  const candidate = resolve(workspaceRoot);
+  if (candidate === home || dirname(candidate) === candidate) return false;
+  let cursor = candidate;
   while (true) {
     const name = basename(cursor).toLowerCase();
-    if (cursor === home || cursor === '/' || cursor === '/tmp' || name.startsWith('.') || ['.ssh', '.gnupg', '.aws', '.config', '.claude', '.codex', '.cache', '.npm', 'desktop', 'documents', 'downloads', 'pictures', 'music'].includes(name)) return false;
+    if ((name.startsWith('.') && name !== '.omc') || SENSITIVE_DIR_NAMES.has(name)) return false;
     const parent = dirname(cursor);
     if (parent === cursor) break;
     cursor = parent;
   }
-  return normalized !== '';
+  const fold = (path) => (process.platform === 'win32' ? path.toLowerCase() : path);
+  const target = fold(candidate);
+  return !sensitiveAbsoluteRoots().some((root) => {
+    const base = fold(resolve(root));
+    return target === base || target.startsWith(base.endsWith(sep) ? base : base + sep);
+  });
 }
 
 /**

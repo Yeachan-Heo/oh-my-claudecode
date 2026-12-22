@@ -272,18 +272,48 @@ describe('document-renderer.mjs: a template the builtin export cannot apply', ()
   });
 });
 
-describe('document-renderer.mjs: the saved choice is read from the nearest .git only', () => {
-  // house:slides is advertised, so a read of the saved choice would select it (selection config). Without the saved choice no
-  // pptx candidate is advertised (discovery matches names ending in :pptx) and the builtin export is selected.
-  it('a .omc-workspace marker above a sub-repo does not supply its saved choice', () => {
+// The workspace marker is refused under the temp directory (a system root of isSensitiveStateLocation), and the test temp
+// directory is the parent of every workspace here. The child process gets a temp directory of its own, next to the workspace.
+function childTempEnv(): Record<string, string> {
+  const temp = join(tempDir(), 'child-tmp');
+  return { TMPDIR: temp, TMP: temp, TEMP: temp };
+}
+
+describe('document-renderer.mjs: the saved choice comes from the .omc root of a workspace marker or of the git root', () => {
+  // house:slides is advertised, so a saved choice selects it (selection config). A read that ignores the marker falls back to
+  // the builtin export, because no pptx candidate is advertised beyond house:slides.
+  it('a .omc-workspace marker above a sub-repo supplies its saved choice', () => {
     const ws = tempDir();
     write(join(ws, '.omc-workspace'), '{}');
     write(join(ws, '.omc', 'document-renderers.json'), JSON.stringify({ pptx: { skill: 'house:slides' } }));
     const repo = join(ws, 'repo');
     mkdirSync(join(repo, '.git'), { recursive: true });
-    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', 'notes.md'], repo);
+    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', 'notes.md'], repo, childTempEnv());
     expect(r.status).toBe(0);
-    expect(json(r)).toMatchObject({ renderer: 'omc-docs-export', selection: 'builtin' });
+    expect(json(r)).toMatchObject({ skill: 'house:slides', selection: 'config' });
+  });
+
+  it('the marker supplies the saved choice the same way when CLAUDE_PLUGIN_ROOT is set', () => {
+    const ws = tempDir();
+    write(join(ws, '.omc-workspace'), '{}');
+    write(join(ws, '.omc', 'document-renderers.json'), JSON.stringify({ pptx: { skill: 'house:slides' } }));
+    const repo = join(ws, 'repo');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', 'notes.md'], repo, { ...childTempEnv(), CLAUDE_PLUGIN_ROOT: PLUGIN_ROOT });
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ skill: 'house:slides', selection: 'config' });
+  });
+
+  it('a marker under a dot directory or a sensitive directory name supplies nothing', () => {
+    const base = tempDir();
+    for (const parts of [['.hidden', 'ws'], ['Documents', 'ws']]) {
+      const ws = join(base, ...parts);
+      write(join(ws, '.omc-workspace'), '{}');
+      write(join(ws, '.omc', 'document-renderers.json'), JSON.stringify({ pptx: { skill: 'house:slides' } }));
+      const r = run(['--format', 'pptx', '--available-skill', 'house:slides', 'notes.md'], ws, childTempEnv());
+      expect(r.status).toBe(0);
+      expect(json(r)).toMatchObject({ renderer: 'omc-docs-export', selection: 'builtin' });
+    }
   });
 
   it('a linked worktree (a .git file) does not read the saved choice of its main checkout', () => {
