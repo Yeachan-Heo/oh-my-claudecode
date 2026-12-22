@@ -385,6 +385,8 @@ function eventFrame(event: AgentEvent): [string, Json] {
       return ['tool.start', { id: event.id, name: event.name, input: event.input }];
     case 'tool_call_update':
       return ['tool.end', { id: event.id, status: event.status, ...(event.output !== undefined ? { output: event.output } : {}) }];
+    case 'steer_dropped':
+      return ['steer.dropped', { text: event.text }];
   }
 }
 

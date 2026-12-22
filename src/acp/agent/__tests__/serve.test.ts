@@ -270,6 +270,19 @@ describe('omc serve (06.6)', () => {
     expect(events).toContain('"text":"answer to more"');
   });
 
+  it('a steer the run ends before sending is reported as steer.dropped before run.cancelled', async () => {
+    const runId = await startRun('slow');
+    await readEvents(runId, (text) => text.includes('working'));
+
+    const steered = await post(`/v1/runs/${runId}/steer`, { text: 'more' });
+    expect(steered.status).toBe(200);
+    await post(`/v1/runs/${runId}/stop`, {});
+
+    const events = await readEvents(runId, (text) => text.includes('event: run.cancelled'));
+    expect(events).toContain('event: steer.dropped\ndata: {"text":"more"}\n\n');
+    expect(events.indexOf('event: steer.dropped')).toBeLessThan(events.indexOf('event: run.cancelled'));
+  });
+
   it('closing the server interrupts a turn that is still running', async () => {
     const local = await startServe({ port: 0, env: ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-')) });
     const response = await fetch(`http://127.0.0.1:${local.port}/v1/runs`, { method: 'POST', headers: AUTH, body: JSON.stringify({ prompt: 'slow' }) });

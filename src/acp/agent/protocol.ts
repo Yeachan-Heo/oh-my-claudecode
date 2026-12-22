@@ -171,7 +171,10 @@ class AcpAgentServer {
     const { session } = this.sessionFor(sessionId);
     const text = promptText(recordOf(params).prompt);
     const stopReason = await session.prompt(text, {
-      onEvent: (event) => this.peer.notify('session/update', { sessionId, update: eventUpdate(event) }),
+      onEvent: (event) => {
+        const update = eventUpdate(event);
+        if (update) this.peer.notify('session/update', { sessionId, update });
+      },
       onPermission: (request) => this.requestPermission(sessionId, request),
     });
     return { stopReason };
@@ -245,7 +248,7 @@ function promptText(prompt: unknown): string {
 }
 
 /** ACP session/update payload for one engine event. */
-function eventUpdate(event: AgentEvent): Record<string, unknown> {
+function eventUpdate(event: AgentEvent): Record<string, unknown> | undefined {
   switch (event.type) {
     case 'text':
       return { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: event.text } };
@@ -258,6 +261,9 @@ function eventUpdate(event: AgentEvent): Record<string, unknown> {
         status: event.status,
         ...(event.output !== undefined ? { content: [{ type: 'content', content: { type: 'text', text: event.output } }] } : {}),
       };
+    case 'steer_dropped':
+      // Only the HTTP serve layer steers an AgentSession, so ACP sessions never receive this event.
+      return undefined;
   }
 }
 

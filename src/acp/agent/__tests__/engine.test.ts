@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { AgentSession } from '../engine.js';
+import { type AgentEvent, AgentSession } from '../engine.js';
 import { assistantText, makeQuery, type QueryControl, queryControls, type Responder, resultMessage } from './helpers/agent-harness.js';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => ({
@@ -76,6 +76,55 @@ describe('AgentSession steer (06.6)', () => {
 type ToolServer = { instance: { _registeredTools: Record<string, unknown> } };
 
 const toolNames = (server: ToolServer): string[] => Object.keys(server.instance._registeredTools).sort();
+
+describe('AgentSession steer that the turn ends before sending', () => {
+  it('a cancelled turn reports the steer it never sent as steer.dropped, before it resolves', async () => {
+    vi.mocked(query).mockImplementationOnce(((params: Parameters<typeof query>[0]) =>
+      makeQuery(params as never, async function* (_text: string, control: QueryControl) {
+        yield assistantText('s', 'one');
+        await control.interrupted;
+        yield resultMessage('s', 'error_during_execution');
+      })) as typeof query);
+    const session = new AgentSession({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
+    const events: AgentEvent[] = [];
+    const done = session.prompt('first', {
+      onEvent: (event) => {
+        events.push(event);
+      },
+      onPermission: async () => false,
+    });
+    session.steer('later');
+    await session.cancel();
+
+    await expect(done).resolves.toBe('cancelled');
+    expect(events).toContainEqual({ type: 'steer_dropped', text: 'later' });
+    session.close();
+  });
+
+  it('a turn that hits the turn limit reports the steer it never sent as steer.dropped', async () => {
+    vi.mocked(query).mockImplementationOnce(((params: Parameters<typeof query>[0]) =>
+      makeQuery(params as never, async function* () {
+        yield assistantText('s', 'one');
+        yield resultMessage('s', 'error_max_turns');
+      })) as typeof query);
+    const session = new AgentSession({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-')) });
+    const events: AgentEvent[] = [];
+    const done = session.prompt('first', {
+      onEvent: (event) => {
+        events.push(event);
+      },
+      onPermission: async () => false,
+    });
+    session.steer('later');
+
+    await expect(done).resolves.toBe('max_turn_requests');
+    expect(events).toEqual([
+      { type: 'text', text: 'one' },
+      { type: 'steer_dropped', text: 'later' },
+    ]);
+    session.close();
+  });
+});
 
 describe('AgentSession tool server', () => {
   it('gives two sessions in one directory their own tool server, with the same tools', () => {

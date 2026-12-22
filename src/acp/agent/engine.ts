@@ -19,10 +19,12 @@ import { AcpError } from '../jsonrpc.js';
 
 export type StopReason = 'end_turn' | 'cancelled' | 'max_turn_requests';
 
+/** A steered text the turn ended before the SDK received it, reported once for each, before the turn's final event. */
 export type AgentEvent =
   | { type: 'text'; text: string }
   | { type: 'tool_call'; id: string; name: string; input: unknown }
-  | { type: 'tool_call_update'; id: string; status: 'completed' | 'failed'; output?: string };
+  | { type: 'tool_call_update'; id: string; status: 'completed' | 'failed'; output?: string }
+  | { type: 'steer_dropped'; text: string };
 
 export interface PermissionRequest {
   toolUseId: string;
@@ -228,7 +230,7 @@ export class AgentSession {
     if (!turn) return;
     this.turn = undefined;
     this.pendingResults = 0;
-    this.steers.length = 0;
+    this.reportDroppedSteers(turn);
     const cancelled = this.cancelling;
     this.cancelling = false;
     if (cancelled) turn.resolve('cancelled');
@@ -240,14 +242,19 @@ export class AgentSession {
     } else turn.resolve('end_turn');
   }
 
+  /** Reports each steered text the SDK never received. Steers exist only while a turn runs, so the turn is the one that ends. */
+  private reportDroppedSteers(turn: Turn): void {
+    for (const text of this.steers.splice(0)) turn.handlers.onEvent({ type: 'steer_dropped', text });
+  }
+
   private fail(error: Error): void {
     this.ended = error;
     this.pendingResults = 0;
-    this.steers.length = 0;
     const turn = this.turn;
     if (!turn) return;
     this.turn = undefined;
     this.cancelling = false;
+    this.reportDroppedSteers(turn);
     turn.reject(error);
   }
 
