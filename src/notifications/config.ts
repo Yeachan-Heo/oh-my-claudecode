@@ -534,6 +534,11 @@ const EVENT_WATCH_EVENTS: ReadonlySet<NotificationEvent> = new Set<NotificationE
   "deploy-drift",
 ]);
 
+/** True for the events sent by `omc event-watch`: they take no chat reply and no pane. */
+export function isEventWatchEvent(event: NotificationEvent): boolean {
+  return EVENT_WATCH_EVENTS.has(event);
+}
+
 /**
  * Check if an event is allowed by the given verbosity level.
  *

@@ -122,6 +122,7 @@ import {
   getVerbosity,
   getTmuxTailLines,
   isEventAllowedByVerbosity,
+  isEventWatchEvent,
   isCompactionEventSwitchedOn,
   shouldIncludeTmuxTail,
 } from "./config.js";
@@ -254,8 +255,9 @@ export async function notify(
       sessionId: data.sessionId,
       message: "", // Will be formatted below
       timestamp: data.timestamp || new Date().toISOString(),
-      tmuxSession: data.tmuxSession ?? getCurrentTmuxSession() ?? undefined,
-      tmuxPaneId: data.tmuxPaneId ?? getCurrentTmuxPaneId() ?? undefined,
+      // Event-watch events have no pane of their own: never take the pane of the process that sends them.
+      tmuxSession: data.tmuxSession ?? (isEventWatchEvent(event) ? undefined : getCurrentTmuxSession()) ?? undefined,
+      tmuxPaneId: data.tmuxPaneId ?? (isEventWatchEvent(event) ? undefined : getCurrentTmuxPaneId()) ?? undefined,
       projectPath: data.projectPath,
       projectName:
         data.projectName ||
@@ -374,11 +376,12 @@ export async function notify(
       await appendRecord(ledgerRecord).catch(() => undefined);
     }
 
-    // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
-    // a pane: a chat reply to it would otherwise be typed into that shell.
+    // NEW: Register message IDs for reply correlation. A cron output and an event-watch event take no reply, so
+    // they never register a pane: a chat reply to them would otherwise be typed into that shell.
     if (
       result.anySuccess &&
       payload.event !== "cron-output" &&
+      !isEventWatchEvent(payload.event) &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {
       try {
