@@ -234,9 +234,10 @@ function isSessionVerdict(error) {
 
 // The extracts of one batch into `answers` (session id -> { text, costUsd }). A batch is one request. A batch that times out, fails
 // with a 5xx or gets a verdict on the whole request is asked session by session; a session still without an answer is asked alone.
-// `pass.answered` turns true at the first answer of the pass. A session's own verdict goes into `failures`. A single request that
-// fails with a retriable error is charged to its session when the endpoint answered another request of the pass. When it answered
-// none, the pass stops here and the id of that session is returned: nothing is charged, and the next pass starts with another session.
+// `pass.answered` turns true at the first answer of the pass. A session's own verdict goes into `failures` once the pass has answered;
+// before that it is held (`pass.held`), and two 400 verdicts held that way stop the pass as a configuration error. A single request that
+// fails with a retriable error is charged to its session when the endpoint answered and no request of the pass failed just before it.
+// Otherwise the pass stops here and the id of that session is returned: nothing is charged, and the next pass starts with another session.
 // Throws for every other failure; the answers written before stay in `answers`.
 async function extractAnswers(env, batch, holdFile, answers, failures, pass) {
   if (batch.length > 1) {
@@ -244,8 +245,10 @@ async function extractAnswers(env, batch, holdFile, answers, failures, pass) {
     try {
       shared = await ask(env, EXTRACT_ROLE, batchExtractPrompt(batch), holdFile);
       pass.answered = true;
+      pass.errorsInRow = 0;
     } catch (error) {
       if (!isSessionVerdict(error) && error?.kind !== 'retriable') throw error;
+      pass.errorsInRow = isSessionVerdict(error) ? 0 : pass.errorsInRow + 1;
     }
     const parts = shared ? splitBatchAnswer(shared.text, batch.map((item) => item.session.sid)) : new Map();
     let cost = shared?.costUsd ?? 0;
@@ -261,14 +264,27 @@ async function extractAnswers(env, batch, holdFile, answers, failures, pass) {
     try {
       const single = await ask(env, EXTRACT_ROLE, extractPrompt(condensed), holdFile);
       pass.answered = true;
+      pass.errorsInRow = 0;
       answers.set(session.sid, { text: single.text, costUsd: single.costUsd });
     } catch (error) {
       if (isSessionVerdict(error)) {
-        failures.set(session.sid, error);
+        pass.errorsInRow = 0;
+        if (pass.answered) {
+          failures.set(session.sid, error);
+          continue;
+        }
+        // Held until the pass ends (see runRebuild): a verdict before any answer may be a configuration error that no session caused.
+        pass.held.set(session.sid, { session, error });
+        if (error.status === 400 && [...pass.held.values()].filter(({ error: held }) => held.status === 400).length >= 2) {
+          pass.configError = true;
+          return session.sid;
+        }
         continue;
       }
       if (error?.kind !== 'retriable') throw error;
-      if (!pass.answered) return session.sid;
+      // Stopped at a retriable failure before any answer, or at a second one in a row: the endpoint is down, nothing is charged.
+      if (!pass.answered || pass.errorsInRow > 0) return session.sid;
+      pass.errorsInRow += 1;
       failures.set(session.sid, error);
     }
   }
@@ -356,12 +372,13 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     }
     queue.push({ session, condensed: condense(entries), retry: jobs[session.sid]?.state === 'pending' });
   }
-  // A session pending from an earlier pass waits behind the others, so it does not hold the queue for the sessions behind it.
-  queue.sort((a, b) => Number(a.retry) - Number(b.retry));
+  // A session pending from an earlier pass waits behind the others, so it does not hold the queue for the sessions behind it; among the
+  // pending ones the session asked longest ago (the `at` of its record) comes first.
+  queue.sort((a, b) => Number(a.retry) - Number(b.retry) || (a.retry ? jobs[a.session.sid].at - jobs[b.session.sid].at : 0));
   const batchSize = backgroundBatchSize(env);
   const endpointBackend = backgroundBackendOf(env) === 'endpoint';
-  // Whether the endpoint answered a request of this pass (see extractAnswers).
-  const pass = { answered: false };
+  // The endpoint's answers and failures of this pass, and the sessions held before any answer (see extractAnswers).
+  const pass = { answered: false, errorsInRow: 0, held: new Map(), configError: false };
   for (let start = 0; start < queue.length; start += batchSize) {
     const batch = queue.slice(start, start + batchSize);
     const answers = new Map();
@@ -395,6 +412,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
       }
     } else {
       for (const { session } of rest) {
+        if (pass.held.has(session.sid)) continue; // charged after the pass, see below
         const own = failures.get(session.sid);
         if (own || failure?.claudeCall === 'empty') {
           // Its own request was sent and gave no usable answer: charged per transcript time. On the endpoint a fatal answer is retried
@@ -423,6 +441,16 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     }
     writeJobs(dir, jobs);
     if (stops) break;
+  }
+  // The sessions held before any answer are charged now, unless the pass stopped on a configuration error (see extractAnswers).
+  if (!pass.configError) {
+    for (const { session } of pass.held.values()) {
+      const attempts = attemptsOf(jobs, session) + 1;
+      const pending = endpointBackend && attempts < MAX_PENDING_ATTEMPTS;
+      jobs[session.sid] = { mtimeMs: session.mtimeMs, state: pending ? 'pending' : 'failed', attempts, at: now };
+      report[pending ? 'pending' : 'failed'] += 1;
+    }
+    writeJobs(dir, jobs);
   }
   if (report.extracted > 0 || (!report.unavailable && summaryIsStale(dir))) {
     renewLease(dir, owner);
