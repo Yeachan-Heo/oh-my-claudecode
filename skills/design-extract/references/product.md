@@ -32,7 +32,7 @@ From CI files, Dockerfiles and scripts, write `20_product/deployment-plan.md` an
 
 ## 8. Consensus on contested decisions
 
-When a finding is a judgement (for example, whether a module is a bounded context), ask at least three advisors with `omc ask`, one per provider (for example `claude`, `codex`, `gemini`), using the same question and the same evidence. Accept the finding only when at least 67 percent agree (two of three). Otherwise write it as an open question in `prd.md`. Do not send secrets or file contents outside the repository in these prompts.
+When a finding is a judgement (for example, whether a module is a bounded context), ask at least three advisors with `omc ask`, one per provider (for example `claude`, `codex`, `gemini`), using the same question and the same evidence. Accept the finding only when at least two of the three agree. Otherwise write it as an open question in `prd.md`. Do not send secrets or file contents outside the repository in these prompts.
 
 ## 9. Log
 

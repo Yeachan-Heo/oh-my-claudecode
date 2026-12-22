@@ -252,7 +252,13 @@ function tokenJsonCandidates(text) {
       if (!key.startsWith('$')) visit(child, [...segments, ...segmentsOf(key)]);
     }
   };
-  visit(JSON.parse(text), []);
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error('invalid JSON'); // the parser's message quotes the file, so only this fixed reason is recorded
+  }
+  visit(data, []);
   return found;
 }
 
@@ -340,7 +346,7 @@ function resolveTokens(candidates) {
 }
 
 function describeSource(candidate) {
-  return `\`${candidate.value}\` (${candidate.source}, ${candidate.confidence}, ${candidate.file})`.replace(/\|/g, '\\|');
+  return `\`${candidate.value.replace(/\s+/g, ' ')}\` (${candidate.source}, ${candidate.confidence}, ${candidate.file})`.replace(/\|/g, '\\|');
 }
 
 function renderConflicts(conflicts, unreadable) {
@@ -355,7 +361,7 @@ function renderConflicts(conflicts, unreadable) {
     }
   }
   if (unreadable.length > 0) {
-    lines.push('', '## Unreadable sources', '', 'These files could not be parsed, so no token was taken from them. Read them by hand.', '');
+    lines.push('', '## Unreadable sources', '', 'These sources could not be read, so no token was taken from them. Read them by hand.', '');
     for (const { file, reason } of unreadable) lines.push(`- \`${file}\`: ${reason}`);
   }
   return `${lines.join('\n')}\n`;
