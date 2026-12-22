@@ -11,6 +11,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { jevSessionStrict } from '../jev-resolve.mjs';
 import { readRegularFile } from './regular-file.mjs';
+import { jevSessionStrict } from '../jev-resolve.mjs';
 
 // Default start directory: --cwd, then CLAUDE_PROJECT_DIR, then the working directory of the process CLAUDE_PID (Linux: /proc/<pid>/cwd; other systems skip it), then process.cwd().
 // Claude Code does not export CLAUDE_PROJECT_DIR to the Bash tool, but exports CLAUDE_PID: the launcher called from a session inherits that session's project, not whatever `cd` the caller made.

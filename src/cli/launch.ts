@@ -1747,6 +1747,8 @@ export async function launchCommand(args: string[]): Promise<void> {
     launchArgs = withProfileMainModel(argsAfterProfile, config.modelProfiles?.[modelProfile]?.main);
   }
 
+  // Read the raw flag before normalization maps --madmax/--yolo away.
+  const madmaxRequested = hasMadmaxFlag(launchArgs);
   const normalizedArgs = normalizeClaudeLaunchArgs(launchArgs);
   const sessionId = `omc-${Date.now()}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
 

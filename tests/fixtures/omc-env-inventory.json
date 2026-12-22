@@ -458,6 +458,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_HUB",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HUB_SECRET",
+      "class": "public"
+    },
+    {
       "name": "OMC_HUD_UNBUILT_VERSION",
       "class": "internal"
     },
@@ -475,6 +483,10 @@
     },
     {
       "name": "OMC_JEV_CHECKPOINT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ENDPOINT",
       "class": "public"
     },
     {
@@ -499,6 +511,10 @@
     },
     {
       "name": "OMC_JEV_MAX_RPM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_MODEL",
       "class": "public"
     },
     {
@@ -1124,6 +1140,10 @@
     {
       "name": "OMC_TEAM_TASK_LEASE_MS",
       "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_TRACK_RECORD",
+      "class": "internal"
     },
     {
       "name": "OMC_TEAM_WORKER",
