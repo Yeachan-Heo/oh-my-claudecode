@@ -25,25 +25,37 @@ import {
   type TriggerConfig,
 } from '../../mail/trigger.js';
 import {
+  claimsFile,
   cursorFile,
   FIRST_POLL_WINDOW_MINUTES,
   handledFile,
+  isClaimed,
   leaseFile,
   planPoll,
   raiseCursor,
+  readClaims,
   readCursor,
   readHandled,
   recordHandled,
   startCursor,
   writeCursor,
 } from '../../mail/cursor.js';
-import { acquireLease, type LeaseOwner, processLeaseOwner, refreshLease, releaseLease } from '../channel-lease.js';
+import {
+  acquireLease,
+  holdsLease,
+  type LeaseOwner,
+  processLeaseOwner,
+  refreshLease,
+  releaseLease,
+  startLeaseKeepAlive,
+} from '../channel-lease.js';
 import { type ChannelEvent, type ChannelSourceContext, registerChannelSource } from '../channel-sources.js';
 import {
   authenticationResult,
   bodyText,
   dropReason,
   headerValue,
+  messageIdOf,
   parseEnvelopeList,
   parseMessage,
   replyMessage,
@@ -168,9 +180,12 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
   const lease = leaseFile(poll.stateDir, poll.config.address);
   // Without the account lease this session does not list the mailbox and does not touch the cursor.
   if (!takeLease(lease, owner)) return;
+  // A poll can outlast LEASE_TTL_MS (a slow export or attachment), so the lease is refreshed until the poll ends.
+  const stopKeepAlive = startLeaseKeepAlive(lease, owner);
   try {
     await pollLeased(poll, lease, owner);
   } finally {
+    stopKeepAlive();
     releaseLease(lease, owner);
   }
 }
@@ -201,9 +216,14 @@ async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner): 
   if (plan.renumbered) {
     poll.log(`mailbox UIDs fell below the cursor ${stored?.lastUid ?? 0}: cursor moved to ${plan.base.lastUid}, nothing delivered`);
   }
+  // The cursor is written only while this session still holds the lease.
+  if (!holdsLease(lease, owner)) return;
   if (own?.lastUid !== plan.base.lastUid) writeCursor(file, plan.base);
   const fresh = envelopes.filter((envelope) => plan.fresh.includes(envelope.id)).sort((a, b) => a.id - b.id);
+  const claims = readClaims(claimsFile(poll.stateDir, poll.config.address));
   for (const envelope of fresh) {
+    // A mail that a live claim holds is handled by the session that holds it.
+    if (isClaimed(claims, { uid: envelope.id, uidValidity: envelope.uidValidity }, Date.now())) continue;
     if (!takeLease(lease, owner)) {
       poll.log('mail lease lost: the next poll goes on from the cursor');
       return;
@@ -224,11 +244,17 @@ async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner): 
         poll.log(`email ${envelope.id} given up after ${failures} failed reads: ${errorMessage(error)}`);
       }
     }
+    if (!holdsLease(lease, owner)) {
+      poll.log('mail lease lost: the cursor is not moved');
+      return;
+    }
     raiseCursor(file, envelope.id);
   }
   // A first poll ends with the cursor past everything listed, so mail older than the window above the oldest delivered UID
   // is not sent by a later poll.
-  if (stored === undefined) raiseCursor(file, Math.max(0, ...envelopes.map((envelope) => envelope.id)));
+  if (stored === undefined && holdsLease(lease, owner)) {
+    raiseCursor(file, Math.max(0, ...envelopes.map((envelope) => envelope.id)));
+  }
 }
 
 async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promise<void> {
@@ -261,7 +287,7 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
     }
   }
   // A Message-ID that the trigger or a push already handed over is not handed over again.
-  const messageId = headerValue(message.headers, 'message-id');
+  const messageId = messageIdOf(message.headers);
   const handledKey = messageId === undefined ? undefined : `mid:${messageId}`;
   const handledPath = handledFile(poll.stateDir, config.address);
   if (handledKey !== undefined && readHandled(handledPath).includes(handledKey)) {

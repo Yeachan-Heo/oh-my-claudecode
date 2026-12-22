@@ -52,6 +52,12 @@ export function headerValue(headers: readonly EmailHeader[], name: string): stri
   return headers.find((header) => header.name === name)?.value;
 }
 
+/** The Message-ID of a mail. An absent or blank header counts as no Message-ID. */
+export function messageIdOf(headers: readonly EmailHeader[]): string | undefined {
+  const value = headerValue(headers, 'message-id');
+  return value === undefined || value.trim() === '' ? undefined : value;
+}
+
 /** The address in a header value: the one in angle brackets when there is one. Lowercase. */
 export function addressOf(value: string): string | undefined {
   const found = /<([^<>\s]+@[^<>\s]+)>/.exec(value)?.[1] ?? /([^\s<>"',;]+@[^\s<>"',;]+)/.exec(value)?.[1];

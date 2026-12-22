@@ -13,7 +13,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { IngressResult, IngressRoute } from '../ingress/http.js';
-import { bodyText, dropReason, headerValue, parseMessage, type EmailEnvelope } from '../mcp/sources/email-message.js';
+import { bodyText, dropReason, headerValue, messageIdOf, parseMessage, type EmailEnvelope } from '../mcp/sources/email-message.js';
+import { acquireLease, holdsLease, type LeaseOwner, processLeaseOwner, releaseLease } from '../mcp/channel-lease.js';
 import { getNotificationConfig } from '../notifications/config.js';
 import { sendDiscordBot, sendTelegram } from '../notifications/dispatcher.js';
 import { redactTokens } from '../notifications/redact.js';
@@ -28,7 +29,24 @@ import {
   type MailauthLoader,
   type TrustLevel,
 } from './admit.js';
-import { cursorFile, handledFile, markSeen, planPoll, readCursor, readHandled, startCursor, writeCursor, writeJsonFile } from './cursor.js';
+import {
+  CLAIM_REFRESH_MS,
+  claimsFile,
+  cursorFile,
+  handledFile,
+  isClaimed,
+  leaseFile,
+  markSeen,
+  type MailClaim,
+  planPoll,
+  readClaims,
+  readCursor,
+  readHandled,
+  startCursor,
+  writeClaims,
+  writeCursor,
+  writeJsonFile,
+} from './cursor.js';
 import { mailEnvelopeText, mailPrompt, runIsolated } from './isolated.js';
 
 type RunHimalaya = (args: readonly string[]) => Promise<string>;
@@ -39,6 +57,9 @@ const MAX_PUSH_MESSAGES = 20;
 /** A job that throws is tried this many times in all, then given up. Same bound as MAX_READ_FAILURES in email.ts. */
 const MAX_MAIL_ATTEMPTS = 3;
 const RETRY_DELAY_MS = 30_000;
+/** The account lease is taken for one short change of the claims: tried this many times, this far apart. */
+const LEASE_ATTEMPTS = 30;
+const LEASE_RETRY_MS = 1_000;
 /** Telegram refuses a message of more than 4096 characters. */
 const TELEGRAM_TEXT_LIMIT = 4096;
 /** Admission refusals that hand the mail to the normal path of the mailbox source, which applies its own gates. */
@@ -91,6 +112,8 @@ export interface MailTrigger {
   log: (line: string) => void;
   /** Wait between two attempts of a failed job. Absent: RETRY_DELAY_MS. */
   retryDelayMs?: number;
+  /** The owner of the account lease and of this session's claims. Absent: the process. Tests give each session its own. */
+  lease?: LeaseOwner;
 }
 
 export function mailStateDir(): string {
@@ -187,6 +210,8 @@ interface MailJob {
   id: string;
   /** Set for a poll job. The cursor moves to it when the job ends, unless the queue was reset meanwhile. */
   uid: number | undefined;
+  /** Message-ID of the mail, when known. It names the claim of the mail and its handled key. */
+  messageId?: string;
   /** The queue epoch when the job was queued. A cursor reset bumps the epoch. */
   epoch: number;
   /** One attempt. Resolves to the key to record as handled, or undefined. Throws when the mail may pass on a later attempt. */
@@ -204,7 +229,8 @@ interface MailQueue {
 const queues = new Map<string, MailQueue>();
 
 function queueOf(trigger: MailTrigger): MailQueue {
-  const key = cursorFile(trigger.stateDir, trigger.account);
+  // One queue per session. Sessions are separate processes; the owner's pid tells apart the sessions of one process.
+  const key = `${(trigger.lease ?? processLeaseOwner).pid}:${cursorFile(trigger.stateDir, trigger.account)}`;
   let queue = queues.get(key);
   if (queue === undefined) {
     queue = { jobs: [], epoch: 0, draining: false };
@@ -227,7 +253,8 @@ function enqueue(queue: MailQueue, job: Omit<MailJob, 'epoch'>): void {
 export async function runTriggerPoll(trigger: MailTrigger, envelopes: readonly EmailEnvelope[], run: RunHimalaya): Promise<void> {
   assertSafeAccount(trigger.account);
   const queue = queueOf(trigger);
-  await withAccountLock(trigger.account, async () => {
+  const owner = trigger.lease ?? processLeaseOwner;
+  await withAccountState(trigger, async () => {
     const file = cursorFile(trigger.stateDir, trigger.account);
     const own = readCursor(file);
     const stored = startCursor(own, trigger.legacyCursor);
@@ -238,33 +265,57 @@ export async function runTriggerPoll(trigger: MailTrigger, envelopes: readonly E
       trigger.log(`no cursor and no email/state.json: admitting only mail of the last ${windowMinutes} minutes`);
     }
     const plan = planPoll(envelopes, stored, notBeforeMs);
+    const claimsPath = claimsFile(trigger.stateDir, trigger.account);
+    const now = Date.now();
+    let claims = readClaims(claimsPath);
     if (plan.renumbered) {
       trigger.log(`mailbox UIDs fell below the cursor ${stored?.lastUid ?? 0}: cursor moved to ${plan.base.lastUid}, nothing delivered`);
       queue.epoch += 1;
       // The running job (index 0) keeps its place; queued poll jobs have UIDs of the old numbering and are dropped.
       queue.jobs = queue.jobs.filter((job, index) => index === 0 || job.uid === undefined);
+      // The claims of the dropped jobs go with them. The running job (index 0) keeps its claim.
+      const running = queue.jobs[0]?.uid;
+      claims = claims.filter((claim) => claim.uid === undefined || claim.uid === running);
     }
     if (own?.lastUid !== plan.base.lastUid) writeCursor(file, plan.base);
     for (const uid of plan.fresh) {
       const envelope = envelopes.find((item) => item.id === uid);
-      if (envelope !== undefined) {
-        enqueue(queue, {
-          id: `uid:${uid}`,
-          uid,
-          run: (state) => pollMail(trigger, run, envelope, state),
-          giveUp: () => {
-            trigger.log(`mail ${uid} handed to the normal path`);
-            return trigger.passThrough(envelope);
-          },
-        });
+      if (envelope === undefined || isClaimed(claims, { uid, uidValidity: envelope.uidValidity }, now)) continue;
+      // The mail is read now, so its claim carries the Message-ID from the start. A failed read leaves the job to read it again.
+      let raw: string | undefined;
+      try {
+        raw = await run(['message', 'export', String(uid), '--full']);
+      } catch {
+        raw = undefined;
       }
+      const messageId = raw === undefined ? undefined : messageIdOf(parseMessage(raw).headers);
+      if (isClaimed(claims, { messageId }, now)) continue;
+      claims = [...claims, { uid, uidValidity: envelope.uidValidity, messageId, owner: owner.pid, refreshedAt: now }];
+      enqueue(queue, {
+        id: `uid:${uid}`,
+        uid,
+        messageId,
+        run: (state) => pollMail(trigger, run, envelope, raw, state),
+        giveUp: () => {
+          trigger.log(`mail ${uid} handed to the normal path`);
+          return trigger.passThrough(envelope);
+        },
+      });
     }
+    writeClaims(claimsPath, claims, now);
   });
   kick(trigger, queue);
 }
 
-async function pollMail(trigger: MailTrigger, run: RunHimalaya, envelope: EmailEnvelope, state: JobState): Promise<string | undefined> {
-  const raw = await run(['message', 'export', String(envelope.id), '--full']);
+async function pollMail(
+  trigger: MailTrigger,
+  run: RunHimalaya,
+  envelope: EmailEnvelope,
+  read: string | undefined,
+  state: JobState,
+): Promise<string | undefined> {
+  // The mail read when the job was queued is used as it is; without it, the job reads the mail now.
+  const raw = read ?? (await run(['message', 'export', String(envelope.id), '--full']));
   return handleRaw(trigger, { raw, eventKey: `mail:${trigger.account}:uid:${envelope.id}`, label: `mail ${envelope.id}`, envelope }, state);
 }
 
@@ -285,7 +336,7 @@ interface RawMail {
  */
 async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): Promise<string | undefined> {
   const message = parseMessage(mail.raw);
-  const messageId = headerValue(message.headers, 'message-id');
+  const messageId = messageIdOf(message.headers);
   const recorded = messageId === undefined ? mail.eventKey : `mid:${messageId}`;
   if (state.admitted === undefined) {
     if (messageId !== undefined && readHandled(handledFile(trigger.stateDir, trigger.account)).includes(recorded)) {
@@ -454,21 +505,38 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
   }
   assertSafeAccount(trigger.account);
   const queue = queueOf(trigger);
-  const handled = readHandled(handledFile(trigger.stateDir, trigger.account));
-  let accepted = false;
-  for (const message of messages) {
-    // Without raw the mail carries no authentication, so it can only be unverified and the default minimum refuses it.
-    const raw = message.raw ?? syntheticMail(message, Date.now());
-    const eventKey = `mail:${trigger.account}:push:${message.id}`;
-    const messageId = headerValue(parseMessage(raw).headers, 'message-id');
-    const id = messageId === undefined ? eventKey : `mid:${messageId}`;
-    if (handled.includes(id) || queue.jobs.some((job) => job.id === id)) continue;
-    enqueue(queue, {
-      id,
-      uid: undefined,
-      run: (state) => handleRaw(trigger, { raw, eventKey, label: `push ${message.id}` }, state),
+  const owner = trigger.lease ?? processLeaseOwner;
+  let accepted: boolean;
+  try {
+    accepted = await withAccountState(trigger, () => {
+      const handled = readHandled(handledFile(trigger.stateDir, trigger.account));
+      const claimsPath = claimsFile(trigger.stateDir, trigger.account);
+      const now = Date.now();
+      let claims = readClaims(claimsPath);
+      let took = false;
+      for (const message of messages) {
+        // Without raw the mail carries no authentication, so it can only be unverified and the default minimum refuses it.
+        const raw = message.raw ?? syntheticMail(message, now);
+        const eventKey = `mail:${trigger.account}:push:${message.id}`;
+        const messageId = messageIdOf(parseMessage(raw).headers);
+        const id = messageId === undefined ? eventKey : `mid:${messageId}`;
+        if (handled.includes(id) || queue.jobs.some((job) => job.id === id) || isClaimed(claims, { messageId }, now)) continue;
+        if (messageId !== undefined) claims = [...claims, { messageId, owner: owner.pid, refreshedAt: now }];
+        enqueue(queue, {
+          id,
+          uid: undefined,
+          messageId,
+          run: (state) => handleRaw(trigger, { raw, eventKey, label: `push ${message.id}` }, state),
+        });
+        took = true;
+      }
+      if (took) writeClaims(claimsPath, claims, now);
+      return took;
     });
-    accepted = true;
+  } catch (error) {
+    // The lease is held by another session: the relay posts again.
+    trigger.log(`push not taken: ${errorMessage(error)}`);
+    return { status: 503 };
   }
   if (!accepted) return { status: 200 };
   kick(trigger, queue);
@@ -485,6 +553,7 @@ function kick(trigger: MailTrigger, queue: MailQueue): void {
 async function drain(trigger: MailTrigger, queue: MailQueue): Promise<void> {
   if (queue.draining) return;
   queue.draining = true;
+  const stopRefresh = startClaimRefresh(trigger);
   try {
     for (let job = queue.jobs[0]; job !== undefined; job = queue.jobs[0]) {
       const recorded = await attempt(trigger, job);
@@ -492,6 +561,7 @@ async function drain(trigger: MailTrigger, queue: MailQueue): Promise<void> {
       queue.jobs.shift();
     }
   } finally {
+    stopRefresh();
     queue.draining = false;
   }
 }
@@ -524,7 +594,7 @@ async function attempt(trigger: MailTrigger, job: MailJob): Promise<string | und
 /** Moves the cursor past a poll job and records the handled key. A cursor reset since the job was queued skips the move. */
 async function commit(trigger: MailTrigger, queue: MailQueue, job: MailJob, recorded: string | undefined): Promise<void> {
   try {
-    await withAccountLock(trigger.account, async () => {
+    await withAccountState(trigger, () => {
       if (recorded !== undefined) {
         const file = handledFile(trigger.stateDir, trigger.account);
         writeJsonFile(file, { seen: markSeen(readHandled(file), recorded) });
@@ -533,10 +603,62 @@ async function commit(trigger: MailTrigger, queue: MailQueue, job: MailJob, reco
         const file = cursorFile(trigger.stateDir, trigger.account);
         if (job.uid > (readCursor(file)?.lastUid ?? 0)) writeCursor(file, { lastUid: job.uid });
       }
+      const claimsPath = claimsFile(trigger.stateDir, trigger.account);
+      writeClaims(claimsPath, readClaims(claimsPath).filter((claim) => !isJobClaim(claim, job)), Date.now());
     });
   } catch (error) {
     trigger.log(`${job.id} state not saved: ${errorMessage(error)}`);
   }
+}
+
+/**
+ * Runs one change of the account's claims or cursor. The account lease keeps the other sessions out of it. When this session
+ * already holds the lease (its own poll), the change runs under that lease. The in-process lock orders one session's changes.
+ */
+function withAccountState<T>(trigger: MailTrigger, task: () => T | Promise<T>): Promise<T> {
+  return withAccountLock(trigger.account, async (): Promise<T> => {
+    const owner = trigger.lease ?? processLeaseOwner;
+    const lease = leaseFile(trigger.stateDir, trigger.account);
+    if (holdsLease(lease, owner)) return task();
+    for (let tries = 1; !acquireLease(lease, owner); tries += 1) {
+      if (tries >= LEASE_ATTEMPTS) throw new Error('the mail lease is held by another session');
+      await sleep(trigger.retryDelayMs ?? LEASE_RETRY_MS);
+    }
+    try {
+      return await task();
+    } finally {
+      releaseLease(lease, owner);
+    }
+  });
+}
+
+/** A claim that a job holds: the poll job by its UID, the push job by its Message-ID. */
+function isJobClaim(claim: MailClaim, job: MailJob): boolean {
+  return (job.uid !== undefined && claim.uid === job.uid) || (job.messageId !== undefined && claim.messageId === job.messageId);
+}
+
+/**
+ * While its queue has work, the session refreshes its own claims on a timer (unref). Queued mail therefore keeps its claim
+ * behind a long run, and only a session that stopped (the process died) lets its claims expire.
+ */
+function startClaimRefresh(trigger: MailTrigger): () => void {
+  const timer = setInterval(() => {
+    refreshOwnClaims(trigger).catch((error: unknown) => {
+      trigger.log(`mail claims not refreshed: ${errorMessage(error)}`);
+    });
+  }, CLAIM_REFRESH_MS);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+async function refreshOwnClaims(trigger: MailTrigger): Promise<void> {
+  const owner = trigger.lease ?? processLeaseOwner;
+  await withAccountState(trigger, () => {
+    const file = claimsFile(trigger.stateDir, trigger.account);
+    const now = Date.now();
+    const claims = readClaims(file).map((claim) => (claim.owner === owner.pid ? { ...claim, refreshedAt: now } : claim));
+    writeClaims(file, claims, now);
+  });
 }
 
 function sleep(ms: number): Promise<void> {
