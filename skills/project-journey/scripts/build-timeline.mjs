@@ -3,12 +3,12 @@
 // ledger. Times are local. Prints one JSON summary line; `--usage` also writes the token usage by ISO week.
 //
 // Usage: build-timeline.mjs --out DIR [--project NAME] [--usage]
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
-import { projectRootOf } from '../../owner-goals/scripts/lib/store.mjs';
+import { keepOutOfGit, projectRootOf } from '../../owner-goals/scripts/lib/store.mjs';
 import {
   dayHeading,
   estimateTokens,
@@ -18,6 +18,7 @@ import {
   localTime,
   oneLine,
   readSessions,
+  stateDirsOf,
   tsvFilesIn,
   tsvRows,
 } from './lib/journey.mjs';
@@ -50,24 +51,28 @@ export function sessionEvents(sessions) {
   return events;
 }
 
-// Rows of the verification ledger (`verify`) and of every decision trail (`decision`) in the state directory. A decision row is a
-// tab-separated line whose first cell is a timestamp; the other cells make the title. Lines whose first cell is not a timestamp are skipped.
-export function stateEvents(stateDir) {
+// Rows of the verification ledger (`verify`) and of every decision trail (`decision`) in the state directories. Both files are tab-separated
+// with a header row, and a row whose timestamp cell is not a timestamp is skipped. A decision row reads `ts task decision rejected evidence`:
+// the task cell is a JSON identity and stays out of the title, which is made of the decision, what was rejected and the evidence.
+export function stateEvents(stateDirs) {
   const events = [];
-  const ledger = join(stateDir, 'verification-ledger.tsv');
-  const [header = [], ...ledgerRows] = tsvRows(ledger);
-  for (const row of ledgerRows) {
-    const cell = (name) => (row[header.indexOf(name)] ?? '').trim();
-    const ms = Date.parse(cell('ts'));
-    if (!Number.isFinite(ms)) continue;
-    const ref = cell('ref');
-    events.push({ ms, kind: 'verify', title: oneLine(`${cell('verdict')}: ${cell('evidence')}${ref ? ` (${ref})` : ''}`) });
-  }
-  for (const file of tsvFilesIn(stateDir, /^decision-trail-.*\.tsv$/)) {
-    for (const cells of tsvRows(file)) {
-      const ms = Date.parse(cells[0]);
+  for (const dir of stateDirs) {
+    const [header = [], ...ledgerRows] = tsvRows(join(dir, 'verification-ledger.tsv'));
+    for (const row of ledgerRows) {
+      const cell = (name) => (row[header.indexOf(name)] ?? '').trim();
+      const ms = Date.parse(cell('ts'));
       if (!Number.isFinite(ms)) continue;
-      events.push({ ms, kind: 'decision', title: oneLine(cells.slice(1).map((cell) => cell.trim()).filter(Boolean).join(' | ')) });
+      const ref = cell('ref');
+      events.push({ ms, kind: 'verify', title: oneLine(`${cell('verdict')}: ${cell('evidence')}${ref ? ` (${ref})` : ''}`) });
+    }
+    for (const file of tsvFilesIn(dir, /^decision-trail-.*\.tsv$/)) {
+      const [trailHeader = [], ...trailRows] = tsvRows(file);
+      for (const row of trailRows) {
+        const cell = (name) => (row[trailHeader.indexOf(name)] ?? '').trim();
+        const ms = Date.parse(cell('ts'));
+        if (!Number.isFinite(ms)) continue;
+        events.push({ ms, kind: 'decision', title: oneLine(['decision', 'rejected', 'evidence'].map(cell).filter(Boolean).join(' | ')) });
+      }
     }
   }
   return events;
@@ -138,13 +143,13 @@ export function renderUsage({ project, sessions }) {
   ].join('\n');
 }
 
-export async function buildProject({ root, project, stateDir = join(root, '.omc', 'state') }) {
+export async function buildProject({ root, project }) {
   const stats = {};
   const sessions = await readSessions({ root, includeSubagents: true, stats });
   const sources = { commits: 0, sessions: 0, decisions: 0, verifications: 0 };
   const commits = commitEvents(root);
   const sessionRows = sessionEvents(sessions);
-  const state = existsSync(stateDir) ? stateEvents(stateDir) : [];
+  const state = stateEvents(await stateDirsOf(root));
   sources.commits = commits.length;
   sources.sessions = sessions.filter((session) => session.prompts.length > 0).length;
   sources.decisions = state.filter((event) => event.kind === 'decision').length;
@@ -170,9 +175,10 @@ async function main(argv) {
   const outDir = resolve(values.out);
   const built = await buildProject({ root, project });
   mkdirSync(outDir, { recursive: true });
+  keepOutOfGit(outDir);
   const file = join(outDir, 'timeline.md');
-  writeFileSync(file, built.text);
-  if (values.usage) writeFileSync(join(outDir, 'usage.md'), renderUsage({ project, sessions: built.sessions }));
+  writeFileSync(file, built.text, { mode: 0o600 });
+  if (values.usage) writeFileSync(join(outDir, 'usage.md'), renderUsage({ project, sessions: built.sessions }), { mode: 0o600 });
   process.stdout.write(`${JSON.stringify({
     file,
     events: built.events.length,
@@ -184,7 +190,8 @@ async function main(argv) {
   })}\n`);
 }
 
-const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+// realpath: argv keeps the path the script was started by (a symlink may be on it), while import.meta.url is the real file.
+const isMain = process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   main(process.argv.slice(2)).catch((error) => {
     process.stderr.write(`build-timeline: ${error.message}\n`);

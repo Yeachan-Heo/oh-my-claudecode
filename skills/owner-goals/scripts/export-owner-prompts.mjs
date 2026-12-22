@@ -2,11 +2,10 @@
 // Exports the prompts the owner typed in a window into the --out folder: owner-prompts.md (oldest first), excluded-agent-written-prompts.md
 // (what the provenance check removed, for audit) and, with --since, new-owner-prompts.md. Claude Code transcripts and Codex interactive
 // sessions are read. Ported from the owner-goals export of claude-mem (see lib/owner-prompts.mjs). Secrets are masked before writing.
-import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { listTranscripts, readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
@@ -20,6 +19,7 @@ import {
   normalizeText,
   stripMemoryTags,
 } from './lib/owner-prompts.mjs';
+import { keepOutOfGit } from './lib/store.mjs';
 
 hardenWindowsExeSearch();
 
@@ -186,23 +186,6 @@ function writeOutput(out, name, text) {
   writeFileSync(join(out, name), text, { mode: 0o600 });
 }
 
-// Adds the output folder to the checkout's local exclude file when git would otherwise track it. The entry is the output folder itself, or the
-// owner-goals store (.omc/owner-goals) when the output folder sits inside it, because the store holds the quotes too. A folder outside the
-// checkout, or the checkout itself, gets no entry. Reports to stderr.
-function keepOutOfGit(out) {
-  const git = (args) => spawnSync('git', ['-C', out, ...args], { encoding: 'utf-8' });
-  if (git(['rev-parse', '--is-inside-work-tree']).status !== 0) return;
-  if (git(['check-ignore', '-q', '.']).status === 0) return;
-  const top = realpathSync(git(['rev-parse', '--show-toplevel']).stdout.trim());
-  const inside = relative(top, realpathSync(out)).split(sep).join('/');
-  if (inside === '' || inside === '..' || inside.startsWith('../') || isAbsolute(inside)) return;
-  const folder = /^\.omc\/owner-goals(\/|$)/.test(inside) ? '.omc/owner-goals' : inside;
-  const exclude = resolve(out, git(['rev-parse', '--git-path', 'info/exclude']).stdout.trim());
-  mkdirSync(dirname(exclude), { recursive: true });
-  appendFileSync(exclude, `\n/${folder}/\n`);
-  process.stderr.write(`added /${folder}/ to ${exclude} so the prompts stay out of git\n`);
-}
-
 export async function main(argv) {
   const options = parseOptions(argv);
   const window = windowOf(options, Date.now());
@@ -220,7 +203,8 @@ export async function main(argv) {
   process.stdout.write(`${JSON.stringify(summary)}\n`);
 }
 
-const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+// realpath: argv keeps the path the script was started by (a symlink may be on it), while import.meta.url is the real file.
+const isMain = process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   main(process.argv.slice(2)).catch((error) => {
     process.stderr.write(`${error.message}\n`);

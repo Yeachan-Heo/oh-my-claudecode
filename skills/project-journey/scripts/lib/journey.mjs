@@ -3,10 +3,11 @@
 import { spawnSync } from 'node:child_process';
 import { createReadStream, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { join, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { maskSecrets } from '../../../../scripts/lib/jev-mask.mjs';
 import { listTranscripts, readTranscript } from '../../../../scripts/lib/transcript-reader.mjs';
-import { isOwnerTyped } from '../../../owner-goals/scripts/lib/owner-prompts.mjs';
+import { resolveOmcStateRoot } from '../../../../scripts/lib/state-root.mjs';
+import { agentWrittenPrompts, isOwnerTyped, normalizeText, stripMemoryTags } from '../../../owner-goals/scripts/lib/owner-prompts.mjs';
 import { projectRootOf } from '../../../owner-goals/scripts/lib/store.mjs';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -52,9 +53,10 @@ export function estimateTokens(text) {
   return Math.ceil(Buffer.byteLength(text, 'utf8') / 4);
 }
 
-// One line of text, secrets masked: the form of every title in the journey files.
+// One line of text, secrets masked: the form of every title in the journey files. Masking runs before the line breaks are joined, because
+// a value split over lines is recognized by its line ends.
 export function oneLine(text) {
-  return maskSecrets(text.replace(/\s+/g, ' ').trim());
+  return maskSecrets(text).replace(/\s+/g, ' ').trim();
 }
 
 // Project root of a working directory (the main checkout for a worktree), or null outside git. Results are memoized per directory.
@@ -89,6 +91,32 @@ export async function firstCwd(file) {
   }
 }
 
+// The owner's prompts of a transcript, as the owner-goals export keeps them: memory-tagged blocks stripped, empty prompts dropped, and the
+// prompts an agent wrote first left out. The agent text is the assistant text and the tool input of the same transcript, grouped per record.
+function ownerPrompts(entries) {
+  const typed = [];
+  const records = new Map();
+  for (const entry of entries) {
+    const epoch = Date.parse(entry.ts);
+    if (!Number.isFinite(epoch)) continue;
+    if (isOwnerTyped(entry)) {
+      const text = stripMemoryTags(entry.text ?? '');
+      if (text !== '') typed.push({ epoch, text });
+    } else if (entry.role === 'assistant' && (entry.kind === 'text' || entry.kind === 'tool_use')) {
+      const piece = entry.kind === 'text' ? entry.text ?? '' : entry.input ?? '';
+      const record = records.get(entry.ts) ?? { epoch, parts: [] };
+      record.parts.push(piece);
+      records.set(entry.ts, record);
+    }
+  }
+  const chunks = [...records.values()].map((record) => ({ epoch: record.epoch, text: normalizeText(record.parts.join(' ')) }));
+  const written = agentWrittenPrompts(typed, chunks);
+  return typed
+    .filter((prompt) => !written.has(prompt))
+    .map((prompt) => ({ ms: prompt.epoch, text: prompt.text }))
+    .sort((a, b) => a.ms - b.ms);
+}
+
 // The sessions of every Claude transcript modified since `since` (epoch ms), oldest first. A session has its root (the project root of
 // its working directory, or the directory itself outside git, or '' without a working directory), its owner prompts (the prompts the
 // owner typed), the last assistant text of the main thread and its usage rows. With `root`, only the transcripts of that project are
@@ -109,12 +137,8 @@ export async function readSessions({ since = 0, root = null, includeSubagents = 
     if (root !== null && (unplaced || sessionRoot !== root)) continue;
     stats.transcripts_read += 1;
     const subagent = file.includes(`${sep}subagents${sep}`);
-    const { entries } = await readTranscript(file, { dedupeUserPrompts: true });
-    const prompts = subagent ? [] : entries
-      .filter((entry) => isOwnerTyped(entry))
-      .map((entry) => ({ ms: Date.parse(entry.ts), text: entry.text ?? '' }))
-      .filter((prompt) => Number.isFinite(prompt.ms))
-      .sort((a, b) => a.ms - b.ms);
+    const { entries } = await readTranscript(file, { dedupeUserPrompts: true, withInput: true });
+    const prompts = subagent ? [] : ownerPrompts(entries);
     const texts = entries.filter((entry) => entry.kind === 'text' && !entry.isSidechain && Number.isFinite(Date.parse(entry.ts)));
     const last = texts.length > 0 ? texts[texts.length - 1] : null;
     const usage = entries
@@ -126,11 +150,29 @@ export async function readSessions({ since = 0, root = null, includeSubagents = 
       root: sessionRoot,
       unplaced,
       prompts,
-      lastText: last ? { ms: Date.parse(last.ts), text: last.text ?? '' } : null,
+      lastText: last ? { ms: Date.parse(last.ts), text: stripMemoryTags(last.text ?? '') } : null,
       usage,
     });
   }
   return sessions.sort((a, b) => (a.prompts[0]?.ms ?? Infinity) - (b.prompts[0]?.ms ?? Infinity));
+}
+
+// The state directories of a project: `<omc root>/<project id>/state`, where the native ledger and decision trail writers keep their files, and
+// the legacy `<omc root>/state`. The omc root is the one every skill script resolves. Under a workspace marker the root is shared by sibling
+// projects, so the legacy directory is left out there, as the native trail reader leaves it out.
+export async function stateDirsOf(root) {
+  const omcRoot = await resolveOmcStateRoot(root);
+  const projects = existsSync(omcRoot) ? readdirSync(omcRoot).sort().map((name) => join(omcRoot, name, 'state')) : [];
+  return inSharedWorkspace(root) ? projects : [join(omcRoot, 'state'), ...projects];
+}
+
+// Whether a `.omc-workspace` marker sits in `root` or above it. OMC_DISABLE_MULTIREPO turns the marker off, as in the native resolver.
+function inSharedWorkspace(root) {
+  if (process.env.OMC_DISABLE_MULTIREPO === '1') return false;
+  for (let dir = resolve(root); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.omc-workspace'))) return true;
+    if (dirname(dir) === dir) return false;
+  }
 }
 
 // Cells of each non-empty line of a tab-separated file; a missing file has no rows.
