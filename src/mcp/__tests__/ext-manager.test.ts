@@ -224,6 +224,23 @@ describe('extension manager', () => {
     expect(Buffer.byteLength(textOf(result), 'utf8')).toBeLessThanOrEqual(64 * 1024);
   });
 
+  it('a server that exits on its own leaves the list, and the host is told', async () => {
+    registerRawServer({ pidFile: join(root, 'raw.pid') });
+    expect((await toolNamed('ext_enable').handler({ name: 'raw' })).isError).toBeFalsy();
+    const pid = Number(readFileSync(join(root, 'raw.pid'), 'utf8'));
+    process.kill(pid, 'SIGKILL');
+    expect(await waitUntil(() => !buildAllTools(EXT_ENV).some((tool) => tool.name === 'ext__raw__say'))).toBe(true);
+    expect(onChange).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps isError on a failed tool result, and marks non-text content', async () => {
+    registerRawServer({});
+    await toolNamed('ext_enable').handler({ name: 'raw' });
+    const result = await toolNamed('ext__raw__fail').handler({});
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('[image content]');
+  });
+
   it('closeAllExtServers ends an enabled server without telling the host', async () => {
     await toolNamed('ext_enable').handler({ name: 'echo' });
     const pid = Number(readFileSync(pidFile, 'utf8'));
