@@ -64,14 +64,14 @@ function rootRelative(root: string, cwd: string, files: string[]): string[] {
   return files.map((file) => relative(root, resolve(cwd, file)).split(sep).join('/'));
 }
 
-function packOf(root: string, instructions: string, options: PackOptions) {
+function packOf(root: string, words: string[], options: PackOptions) {
   const cwd = process.cwd();
   return {
     root,
     addFiles: rootRelative(root, cwd, options.add),
     readFiles: rootRelative(root, cwd, options.read),
     includeMap: options.map === true,
-    instructions,
+    instructions: words.join(' '),
   };
 }
 
@@ -115,7 +115,7 @@ function addPackOptions(cmd: Command): Command {
     .option('--add <file>', 'file the answer may change; a relative path is from the current directory (repeat for more files)', collect, [])
     .option('--read <file>', 'file given to the chat as context only; a relative path is from the current directory (repeat for more files)', collect, [])
     .option('--map', 'include the list of tracked files (cut at OMC_WEBCHAT_MAP_BYTES, default 8000)', false)
-    .argument('[instructions]', 'what the chat should do', '');
+    .argument('[instructions...]', 'what the chat should do; unquoted words are joined by spaces');
 }
 
 export function webchatCommand(): Command {
@@ -126,10 +126,10 @@ export function webchatCommand(): Command {
     cmd
       .command('copy')
       .description('Copy the listed files, an optional list of tracked files and the instructions to the clipboard'),
-  ).action(async (instructions: string, options: PackOptions) => {
+  ).action(async (words: string[] = [], options: PackOptions) => {
     await guarded(() => {
       const root = repositoryRoot(process.cwd());
-      const pack = buildWebchatPack(packOf(root, instructions, options));
+      const pack = buildWebchatPack(packOf(root, words, options));
       const method = copyClipboardText(pack, root);
       console.log(method === 'OSC 52' ? 'Sent code context to the terminal clipboard (OSC 52).' : 'Copied code context to clipboard');
     });
@@ -156,7 +156,7 @@ export function webchatCommand(): Command {
     cmd
       .command('run')
       .description('Keep the clipboard in step with the chat: copy the context, then apply each answer after an Enter'),
-  ).action(async (instructions: string, options: PackOptions) => {
+  ).action(async (words: string[] = [], options: PackOptions) => {
     await guarded(async () => {
       const root = repositoryRoot(process.cwd());
       const env = process.env;
@@ -166,7 +166,7 @@ export function webchatCommand(): Command {
         await runWebchatLoop(
           root,
           {
-            buildPack: () => buildWebchatPack({ ...packOf(root, instructions, options), env }),
+            buildPack: () => buildWebchatPack({ ...packOf(root, words, options), env }),
             copyClipboard: (text) => copyClipboardText(text, root, env),
             readClipboard: () => readClipboardText(root, env),
             fileSignature: () => fileSignature(root, listed),
