@@ -455,9 +455,8 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run for 
     tempDirs = [];
   });
 
-  it.each(SECRET_CASES)(
-    'masks a key that escape sequences split or move, in every evidence file: $name',
-    async ({ secret, stream: streamText, tails }) => {
+  // Runs `--run` on a fake pane that draws `streamText` and returns the evidence directory.
+  const runPaneStream = async (streamText: string, secret: string): Promise<string> => {
     const dir = tempDir();
     const stream = join(dir, 'stream.ans');
     const pipeCommand = join(dir, 'pipe-command');
@@ -487,9 +486,27 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run for 
     const out = join(dir, 'out');
 
     expect(await captureTerminalCommand({ run: 'unused', out, browser: false, dwellMs: 0 })).toBe(0);
+    return out;
+  };
 
-    for (const file of [...EVIDENCE_FILES, 'terminal-raw.ansi']) {
-      for (const tail of tails) expect(readFileSync(join(out, file), 'utf8'), `${file}: ${tail}`).not.toContain(tail);
-    }
+  it.each(SECRET_CASES)(
+    'masks a key that escape sequences split or move, in every evidence file: $name',
+    async ({ secret, stream, tails }) => {
+      const out = await runPaneStream(stream, secret);
+      for (const file of [...EVIDENCE_FILES, 'terminal-raw.ansi']) {
+        for (const tail of tails) expect(readFileSync(join(out, file), 'utf8'), `${file}: ${tail}`).not.toContain(tail);
+      }
+    },
+  );
+
+  it('keeps the text around a quoted JSON value that is cut at the line end, when another key is split by a colour', async () => {
+    // The JSON value of `password` is cut and closed with an escaped quote, so the mask ends in `***\"`.
+    const stream = `{"input":"{\\"password\\": \\"correct horse\n` + `Key ${sgrSplit(GITHUB_TOKEN, 14)}\n` + 'done\n';
+    const out = await runPaneStream(stream, GITHUB_TOKEN);
+
+    const text = readFileSync(join(out, 'terminal.txt'), 'utf8');
+    expect(text).toContain('done');
+    expect(text).not.toContain('correct horse');
+    expect(text).not.toContain(GITHUB_TOKEN.slice(14));
   });
 });

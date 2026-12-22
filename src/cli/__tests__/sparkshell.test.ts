@@ -143,12 +143,28 @@ describe('omc sparkshell', () => {
   it('drops the base64 lines a tail holds when it has neither the BEGIN nor the END line of the key', async () => {
     const dir = fakeClaudeDir();
     const script =
-      `process.stdout.write('a'.repeat(300) + '\\n' + 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\\r\\n' + 'xyz/QRS12abcdefghijklmnopqrstuvwxyz0123456789\\r\\n' + 'done\\n');`;
+      "process.stdout.write('a'.repeat(300) + '\\n' + 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\\r\\n' + 'xyz/QRS12abcdefgh\\r\\n' + 'done\\n');";
     await runSparkshell(['--max-bytes', '200', '--', ...node(script)], envWith(dir, 'ok'));
 
     const stdin = readFileSync(join(dir, 'stdin.txt'), 'utf8');
     expect(stdin).toContain('done');
-    expect(stdin).not.toContain('xyz/QRS12abcdefghijklmnopqrstuvwxyz0123456789');
+    expect(stdin).not.toContain('xyz/QRS12abcdefgh');
+  });
+
+  it.each([
+    { name: 'a password with spaces around =', prefix: 'pass', cut: 'word = hunter2swordfish ', value: 'hunter2swordfish' },
+    { name: 'an Authorization header with a Bearer scheme', prefix: 'Auth', cut: 'horization: Bearer abc123def ', value: 'abc123def' },
+  ])('drops the value after the words a cut leaves between the name and it: $name', async ({ prefix, cut, value }) => {
+    const dir = fakeClaudeDir();
+    // The cut starts inside the name, so the tail (the last 100 bytes) is the rest of the name, the words between it and the value, the
+    // value, and padding.
+    const padding = 'end '.repeat(20).slice(0, 100 - cut.length);
+    const script = `process.stdout.write('a'.repeat(300) + ${JSON.stringify(prefix)} + ${JSON.stringify(cut + padding)});`;
+    await runSparkshell(['--max-bytes', '200', '--', ...node(script)], envWith(dir, 'ok'));
+
+    const stdin = readFileSync(join(dir, 'stdin.txt'), 'utf8');
+    expect(stdin).not.toContain(value);
+    expect(stdin).toContain('end end');
   });
 
   it('drops the value of a flag that the cut split from the flag, so the value never reaches the model', async () => {

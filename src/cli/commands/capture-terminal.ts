@@ -514,8 +514,11 @@ const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
 
 type TextSanitizer = (text: string) => string;
 
-/** A mask the sanitizers insert: a run of `*`, a second run after a space (`*** ***`), and the quote a mask may end with. */
-const MASK_IN_OUTPUT = /\*+(?:[ \t]\*+)?["']?/g;
+/**
+ * A mask the sanitizers insert: a run of `*`, a second run after a space (`*** ***`), and the quote a mask may end with. Inside JSON that
+ * quote is escaped (`***\"`), so the backslashes before it are part of the mask too.
+ */
+const MASK_IN_OUTPUT = /\*+(?:[ \t]\*+)?(?:\\*["'])?/g;
 
 /**
  * The characters of `source` that `masked` keeps. `masked` is `source` with some parts replaced by masks, so without the masks it is a
