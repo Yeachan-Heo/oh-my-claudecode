@@ -1,6 +1,7 @@
 /**
  * Off-record sessions: a session the user switched with the prompt `omc: off-record` sends nothing out
- * (notifications, Jev requests, the Jev compaction module). `omc: on-record` switches it back.
+ * (notifications, Jev requests, the Jev compaction module). `omc: on-record` switches it back. `omc: no-recall` and
+ * `omc: help` are read by parseRecordSwitch; the hooks act on them only with the switch on.
  *
  * The switch is the environment variable OMC_OFF_RECORD=1, default off: without it nothing here changes
  * behaviour. The state is one empty marker file per session, <Jev log directory>/off-record/<session id>. The Jev
@@ -12,21 +13,42 @@ import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ensureDirSync } from "./atomic-write.mjs";
 
-const OFF_RECORD_PREFIX = "omc: off-record";
-const ON_RECORD_PREFIX = "omc: on-record";
-
 /** Whether the off-record switch (OMC_OFF_RECORD=1) is on. */
 export function offRecordSwitchOn(env = process.env) {
   return String(env.OMC_OFF_RECORD ?? "").trim() === "1";
 }
 
+// A record command is the first line of a prompt, the word after `omc: ` in any letter case. `off-record`, `on-record`
+// and `help` take nothing else on that line; `no-recall` takes the prompt text after it.
+const RECORD_LINE = /^omc: (off-record|on-record|help|no-recall)(?=\s|$)/;
+const RECORD_COMMAND_OF_WORD = { "off-record": "off", "on-record": "on", help: "help", "no-recall": "no-recall" };
+
+/**
+ * The record command of a prompt, read from its first line: "off", "on", "no-recall" or "help", else null.
+ * `rest` is the prompt text after the command (the rest of the first line and the lines after it).
+ */
+export function parseRecordSwitch(prompt) {
+  const none = { command: null, rest: "" };
+  if (typeof prompt !== "string") return none;
+  const lines = prompt.split(/\r?\n/);
+  const first = lines[0].trim();
+  const match = RECORD_LINE.exec(first.toLowerCase());
+  if (!match) return none;
+  const word = match[1];
+  const afterWord = first.slice(match[0].length).trim();
+  if (word !== "no-recall" && afterWord !== "") return none;
+  return { command: RECORD_COMMAND_OF_WORD[word], rest: [afterWord, ...lines.slice(1)].join("\n").trim() };
+}
+
+/** Whether the first line of the prompt is the no-recall command. */
+export function isNoRecallPrompt(prompt) {
+  return parseRecordSwitch(prompt).command === "no-recall";
+}
+
 /** "off" or "on" when the first line of the prompt is the switch command, else undefined. */
 export function offRecordCommand(prompt) {
-  if (typeof prompt !== "string") return undefined;
-  const firstLine = prompt.split(/\r?\n/, 1)[0].trim();
-  if (firstLine === OFF_RECORD_PREFIX) return "off";
-  if (firstLine === ON_RECORD_PREFIX) return "on";
-  return undefined;
+  const { command } = parseRecordSwitch(prompt);
+  return command === "off" || command === "on" ? command : undefined;
 }
 
 // The session id as a file name, the same rule the compaction module applies (safeName).
