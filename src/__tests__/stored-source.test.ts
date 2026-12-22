@@ -73,7 +73,7 @@ async function toolFrom(env: Record<string, string>, name: string): Promise<Tool
 const replyText = (reply: Reply) => reply.content.map((part) => part.text).join('\n');
 
 // Stores a subagent report the way the SubagentStop hook does: the file agent_result reads, with its byte count and digest.
-function saveAgentReport(session: string, agentId: string, text: string): void {
+function saveAgentReport(session: string, agentId: string, text: string, truncated = false): void {
   const dir = join(getOmcRoot(validateWorkingDirectory()), 'state', 'sessions', session, 'agent-results');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, `${agentId}.json`), JSON.stringify({
@@ -82,6 +82,7 @@ function saveAgentReport(session: string, agentId: string, text: string): void {
     sha256: createHash('sha256').update(text, 'utf8').digest('hex'),
     agent_type: 'oh-my-claudecode:executor',
     completed_at: '2026-12-18T00:00:00.000Z',
+    truncated,
   }));
 }
 
@@ -135,7 +136,7 @@ describe('resolveStoredSource: the saved result a source names', () => {
     const { resolveStoredSource } = await load(STORED_ENV);
     const result = resolveStoredSource('doc:srcnotes', validateWorkingDirectory()) as { text: string; label: string };
     expect(result.label).toBe('doc:srcnotes');
-    expect(result.text).toContain('stored notes for the source test');
+    expect(result.text).toBe('stored notes for the source test');
   });
 
   it('reads the report of an agent with agent: when OMC_AGENT_RESULT=1 and the session holds it', async () => {
@@ -143,6 +144,76 @@ describe('resolveStoredSource: the saved result a source names', () => {
     const { resolveStoredSource } = await load({ ...STORED_ENV, OMC_AGENT_RESULT: '1', CLAUDE_CODE_SESSION_ID: 'sess-source' });
     const result = resolveStoredSource('agent:agentsrc1', validateWorkingDirectory()) as { text: string };
     expect(result.text).toBe('REPORT of the subagent');
+  });
+
+  it('reads only the newest version of a path after two store_add of it', async () => {
+    const storeAdd = await toolFrom(STORED_ENV, 'store_add');
+    for (const version of ['version one', 'version two']) {
+      vi.stubGlobal('fetch', async () => new Response(version, { headers: { 'content-type': 'text/plain' } }));
+      await storeAdd.handler({ url: 'https://example.com/versions', label: 'srcver' });
+      vi.unstubAllGlobals();
+    }
+
+    const { resolveStoredSource } = await load(STORED_ENV);
+    expect((resolveStoredSource('doc:srcver', validateWorkingDirectory()) as { text: string }).text).toBe('version two');
+  });
+
+  it('reads the documents of one label one after another, each without its [path] line', async () => {
+    const storeAdd = await toolFrom(STORED_ENV, 'store_add');
+    for (const [url, text] of [['https://example.com/first', 'first doc'], ['https://example.com/second', 'second doc']]) {
+      vi.stubGlobal('fetch', async () => new Response(text, { headers: { 'content-type': 'text/plain' } }));
+      await storeAdd.handler({ url, label: 'srcmany' });
+      vi.unstubAllGlobals();
+    }
+
+    const { resolveStoredSource } = await load(STORED_ENV);
+    expect((resolveStoredSource('doc:srcmany', validateWorkingDirectory()) as { text: string }).text).toBe('first doc\nsecond doc');
+  });
+
+  it('counts a document limit in bytes: 1 500 characters of 2 bytes fit 3 000 and not 2 999', async () => {
+    const storeAdd = await toolFrom(STORED_ENV, 'store_add');
+    vi.stubGlobal('fetch', async () => new Response('ż'.repeat(1500), { headers: { 'content-type': 'text/plain' } }));
+    await storeAdd.handler({ url: 'https://example.com/wide', label: 'srcwide' });
+    vi.unstubAllGlobals();
+
+    const atLimit = await load({ ...STORED_ENV, OMC_STORED_SOURCE_MAX_BYTES: '3000' });
+    const fits = atLimit.resolveStoredSource('doc:srcwide', validateWorkingDirectory()) as { text: string; bytes: number };
+    expect(fits.bytes).toBe(3000);
+    expect(fits.text).toBe('ż'.repeat(1500));
+
+    const below = await load({ ...STORED_ENV, OMC_STORED_SOURCE_MAX_BYTES: '2999' });
+    expect((below.resolveStoredSource('doc:srcwide', validateWorkingDirectory()) as { error?: string }).error).toContain('too large (limit 2999)');
+  });
+
+  it('refuses a doc:<label> when the index cannot be read, and does not read it as an empty source', async () => {
+    const storeAdd = await toolFrom(STORED_ENV, 'store_add');
+    vi.stubGlobal('fetch', async () => new Response('stored before the damage', { headers: { 'content-type': 'text/plain' } }));
+    await storeAdd.handler({ url: 'https://example.com/damaged', label: 'srcdamaged' });
+    vi.unstubAllGlobals();
+
+    // kindTexts answers null for a damaged index, as the module does when a body page is unreadable.
+    vi.doMock('../../scripts/lib/fts-store.mjs', async (importOriginal) => ({
+      ...(await importOriginal<Record<string, unknown>>()),
+      kindTexts: () => null,
+    }));
+    try {
+      const { resolveStoredSource } = await load(STORED_ENV);
+      expect((resolveStoredSource('doc:srcdamaged', validateWorkingDirectory()) as { error?: string }).error).toContain('the output index is unavailable');
+    } finally {
+      vi.doUnmock('../../scripts/lib/fts-store.mjs');
+    }
+  });
+
+  it('refuses an agent: report over the limit in bytes, where its characters fit', async () => {
+    saveAgentReport('sess-wide', 'agentwide1', 'ż'.repeat(1500));
+    const { resolveStoredSource } = await load({ ...STORED_ENV, OMC_AGENT_RESULT: '1', CLAUDE_CODE_SESSION_ID: 'sess-wide', OMC_STORED_SOURCE_MAX_BYTES: '2999' });
+    expect((resolveStoredSource('agent:agentwide1', validateWorkingDirectory()) as { error?: string }).error).toContain('too large (limit 2999)');
+  });
+
+  it('refuses an agent: report that was cut when it was saved', async () => {
+    saveAgentReport('sess-cut', 'agentcut1', 'REPORT cut at save', true);
+    const { resolveStoredSource } = await load({ ...STORED_ENV, OMC_AGENT_RESULT: '1', CLAUDE_CODE_SESSION_ID: 'sess-cut' });
+    expect((resolveStoredSource('agent:agentcut1', validateWorkingDirectory()) as { error?: string }).error).toContain('cut when it was saved');
   });
 
   it('refuses a source over OMC_STORED_SOURCE_MAX_BYTES, in bytes', async () => {
@@ -182,6 +253,29 @@ describe('sandbox_run with source: the program reads the file OMC_SOURCE names',
     expect(bytes(replyText(reply))).toBeLessThan(1000);
     expect(existsSync(path)).toBe(false);
     expect(existsSync(dirname(path))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a sha: source over the limit in bytes, where its characters fit, and runs nothing', async () => {
+    // 2 000 characters of 2 bytes: 4 000 bytes, inside a limit of 2 001 characters, over a limit of 3 000 bytes.
+    const sandbox = await toolFrom(STORED_ENV, 'sandbox_run');
+    const produced = await sandbox.handler({ language: 'bash', code: "printf 'ż%.0s' $(seq 1 2000)" });
+    const sha = SHA_IN_TEXT.exec(replyText(produced as Reply))?.[1];
+    expect(sha).toBeDefined();
+
+    const limited = await toolFrom({ ...STORED_ENV, OMC_STORED_SOURCE_MAX_BYTES: '3000' }, 'sandbox_run');
+    const reply = (await limited.handler({ language: 'bash', code: 'echo ran', source: `sha:${sha}` })) as Reply;
+    expect(reply.isError).toBe(true);
+    expect(replyText(reply)).toContain('too large (limit 3000)');
+    expect(replyText(reply)).not.toContain('ran');
+  });
+
+  it('refuses an agent: report that was cut when it was saved, and runs nothing', async () => {
+    saveAgentReport('sess-cut-run', 'agentcut2', 'REPORT cut at save', true);
+    const sandbox = await toolFrom({ ...STORED_ENV, OMC_AGENT_RESULT: '1', CLAUDE_CODE_SESSION_ID: 'sess-cut-run' }, 'sandbox_run');
+    const reply = (await sandbox.handler({ language: 'bash', code: 'echo ran', source: 'agent:agentcut2' })) as Reply;
+    expect(reply.isError).toBe(true);
+    expect(replyText(reply)).toContain('cut when it was saved');
+    expect(replyText(reply)).not.toContain('ran');
   });
 
   it('refuses an unknown source kind and runs nothing', async () => {

@@ -566,20 +566,52 @@ function checkKind(kind) {
   if (typeof kind !== 'string' || !KIND_PATTERN.test(kind)) throw new TypeError('kind must start with tool:, run: or doc:');
 }
 
+// A store_add document is stored as `[<rel>]` and a newline, then its text, under the key `<kind>:<rel>:<sha256>`. A path keeps one
+// row per content; the newest row of a path (by created, then id) is the version read, the older ones are left out.
+const documentHead = (rel) => `[${rel}]\n`;
+
+// The newest row of each document path of one kind, oldest first. A row carries its id and its stored bytes.
+function latestDocuments(db, kind) {
+  const prefix = `${kind}:`;
+  const latest = new Map();
+  for (const row of db.prepare('SELECT id, source_key, bytes FROM sources WHERE kind = ? ORDER BY created, id').all(kind)) {
+    const rel = row.source_key.slice(prefix.length, row.source_key.lastIndexOf(':'));
+    latest.delete(rel);
+    latest.set(rel, row);
+  }
+  return latest;
+}
+
 /**
- * Total bytes of the sources of one kind (`doc:<label>`), 0 when there are none. Returns null for a null store or a damaged index.
+ * Total bytes of the newest version of each document of one kind (`doc:<label>`), the `[path]` line not counted; 0 when there are
+ * none. Null for a null store or a damaged index.
  */
 export function kindBytes(store, kind) {
   checkKind(kind);
   if (!store) return null;
-  return run(store, null, (db) => db.prepare('SELECT COALESCE(SUM(bytes), 0) AS total FROM sources WHERE kind = ?').get(kind).total);
+  return run(store, null, (db) => {
+    let total = 0;
+    for (const [rel, row] of latestDocuments(db, kind)) total += row.bytes - Buffer.byteLength(documentHead(rel), 'utf8');
+    return total;
+  });
 }
 
-/** The texts of the sources of one kind, oldest first. [] for none, a null store or a damaged index. */
+/**
+ * The texts of the newest version of each document of one kind, oldest first, each without its `[path]` line; [] for none. Null for
+ * a null store or a damaged index. A document without its `[path]` line is an error.
+ */
 export function kindTexts(store, kind) {
   checkKind(kind);
-  if (!store) return [];
-  return run(store, [], (db) => db.prepare('SELECT body FROM sources WHERE kind = ? ORDER BY created, id').all(kind).map((row) => row.body));
+  if (!store) return null;
+  return run(store, null, (db) => {
+    const body = db.prepare('SELECT body FROM sources WHERE id = ?');
+    return [...latestDocuments(db, kind)].map(([rel, row]) => {
+      const text = body.get(row.id).body;
+      const head = documentHead(rel);
+      if (!text.startsWith(head)) throw new Error(`a document of ${kind} has no [path] line`);
+      return text.slice(head.length);
+    });
+  });
 }
 
 // Deletes the sources older than the index's retention (none for a null retention). Returns the number of sources removed.
