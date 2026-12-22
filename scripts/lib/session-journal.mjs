@@ -47,7 +47,7 @@ export const NOT_USER_PREFIXES = [
   'Base directory for this skill:', 'Caveat:', '[Request interrupted', 'This session is being continued from a previous conversation',
   '<side-sessions-event>', '<ci-monitor-event>', '<scheduled-task', '<cross-session-message', 'Another Claude session sent a message:',
   '<task-notification', '[SYSTEM NOTIFICATION', '<system-reminder>', '<teammate-message', '<agent-message', '[MESSAGE FROM NON-USER SOURCE',
-  '<local-command-stdout>', '<local-command-stderr>',
+  '<command-name>', '<command-message>', '<local-command-stdout>', '<local-command-stderr>',
 ];
 
 /** Is the journal on for this environment? Only exactly `1` (surrounding spaces ignored) turns it on. */
