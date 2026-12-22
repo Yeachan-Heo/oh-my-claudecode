@@ -85,6 +85,7 @@ beforeEach(() => {
 afterAll(() => {
   rmSync(stateHome, { recursive: true, force: true });
   delete process.env.OMC_HOME;
+  fakeChatStarted.handler = undefined;
 });
 
 describe("Slack messages are injected only from authorized users", () => {
@@ -278,6 +279,24 @@ function useFakeChatEnv(): void {
   });
 }
 
+/** The handler the daemon gave the fake chat adapter when its inbound loop started. */
+const fakeChatStarted: { handler?: InboundHandler } = {};
+
+/**
+ * Registers the fake chat adapter. The route parser accepts a platform only while its adapter is registered, so this runs
+ * before the routes of a describe are parsed. The registry has no removal: the adapter stays registered for this file, and
+ * it starts only while OMC_FAKECHAT=1, which every test of these describes unsets.
+ */
+function registerFakeChat(): void {
+  registerPlatform({
+    id: FAKE_ID,
+    send: () => Promise.reject(new Error("the fake adapter does not send")),
+    startInbound: async (onMessage) => {
+      fakeChatStarted.handler = onMessage;
+    },
+  });
+}
+
 /**
  * Starts the daemon's inbound loop (startAdapterInbound with its default handler) over a fake chat adapter that takes
  * input, and returns the function that delivers one message to that adapter.
@@ -286,28 +305,28 @@ function startDaemonInbound(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
 ): (message: InboundMessage) => Promise<InboundDisposition> {
-  const started: { handler?: InboundHandler } = {};
-  registerPlatform({
-    id: FAKE_ID,
-    send: () => Promise.reject(new Error("the fake adapter does not send")),
-    startInbound: async (onMessage) => {
-      started.handler = onMessage;
-    },
-  });
+  registerFakeChat();
+  fakeChatStarted.handler = undefined;
   startAdapterInbound(config, state, new RateLimiter(100), new AbortController().signal, () => {});
-  const onMessage = started.handler;
+  const onMessage = fakeChatStarted.handler;
   if (onMessage === undefined) throw new Error("the fake adapter did not start its inbound loop");
   return async (message) => (await onMessage(message)) as InboundDisposition;
 }
 
 describe("a routed message is accepted only when its conversation's activation injects it", () => {
   useFakeChatEnv();
-  const config = {
-    routes: parseReplyRoutes([
-      { platform: FAKE_ID, chat: "room-1", target: { pane: "%61" }, allowFrom: ["42"], activation: "mention", mentionPatterns: ["@omc"] },
-    ]),
-  } as unknown as ReplyListenerDaemonConfig;
+  let config: ReplyListenerDaemonConfig;
   const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+
+  // parseReplyRoutes rejects a platform without a registered adapter, and describe bodies run before any test.
+  beforeAll(() => {
+    registerFakeChat();
+    config = {
+      routes: parseReplyRoutes([
+        { platform: FAKE_ID, chat: "room-1", target: { pane: "%61" }, allowFrom: ["42"], activation: "mention", mentionPatterns: ["@omc"] },
+      ]),
+    } as unknown as ReplyListenerDaemonConfig;
+  });
 
   it("a message without a mention is kept as context and accepts nothing, so the chat gets no waiting entry", async () => {
     const deliver = startDaemonInbound(config, state);
