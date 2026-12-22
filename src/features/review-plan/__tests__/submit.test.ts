@@ -103,6 +103,8 @@ interface RunInput {
   round?: number;
   dryRun?: boolean;
   calls?: Call[];
+  /** The head that the saved review names; null for a review that names none. */
+  reviewHead?: string | null;
 }
 
 interface Run {
@@ -122,6 +124,7 @@ async function writeFixtures(
   uncovered: string[],
   planFiles: string[] = ['src/a.ts'],
   excluded: string[] = [],
+  reviewHead: string | null = HEAD,
 ): Promise<void> {
   reportFile = join(dir, 'report.md');
   artifactFile = join(dir, 'sess-1.json');
@@ -145,6 +148,7 @@ async function writeFixtures(
       reviewId: 'sess-1',
       updatedAt: '2026-12-18T00:00:00.000Z',
       verdict,
+      ...(reviewHead === null ? {} : { headSha: reviewHead }),
       openQuestions: [],
       findings: [finding],
       reportPath: reportFile,
@@ -164,7 +168,14 @@ async function writeFixtures(
 }
 
 async function run(input: RunInput = {}): Promise<Run> {
-  await writeFixtures(input.verdict ?? 'COMMENT', input.planHead ?? HEAD, input.uncovered ?? [], input.planFiles, input.excluded);
+  await writeFixtures(
+    input.verdict ?? 'COMMENT',
+    input.planHead ?? HEAD,
+    input.uncovered ?? [],
+    input.planFiles,
+    input.excluded,
+    input.reviewHead === undefined ? HEAD : input.reviewHead,
+  );
   const calls: Call[] = input.calls ?? [];
   const warnings: string[] = [];
   const options: SubmitOptions = {
@@ -235,6 +246,22 @@ describe('omc review submit', () => {
     const calls: Call[] = [];
 
     await expect(run({ planHead: OTHER_HEAD, dryRun, calls })).rejects.toThrow(/the plan is for/);
+    expect(callsMatching(calls, '--method POST')).toHaveLength(0);
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it.each([false, true])('refuses a review that names another head, though the plan is for the head (dry-run %s)', async (dryRun) => {
+    const calls: Call[] = [];
+
+    await expect(run({ reviewHead: OTHER_HEAD, dryRun, calls })).rejects.toThrow(/repeat the review on the head/);
+    expect(callsMatching(calls, '--method POST')).toHaveLength(0);
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it.each([false, true])('refuses a review that names no head before anything is posted (dry-run %s)', async (dryRun) => {
+    const calls: Call[] = [];
+
+    await expect(run({ reviewHead: null, dryRun, calls })).rejects.toThrow(/does not name its head/);
     expect(callsMatching(calls, '--method POST')).toHaveLength(0);
     expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
   });

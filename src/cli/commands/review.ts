@@ -40,7 +40,8 @@ Usage:
   omc review submit <pr> --repo o/r --artifact <review-id|file> --plan <file> [--round N] [--dry-run]
                                                   Publish the saved review with the ledger marker and dismiss your
                                                   superseded CHANGES_REQUESTED reviews. Needs OMC_ENABLE_REVIEW_SUBMIT=1;
-                                                  the plan must be for the pull request head and cover every file of it.
+                                                  the plan and the review (headSha) must be for the pull request head, and
+                                                  the plan must cover every file of it.
                                                   --round defaults to one above your highest round on the pull request
 
 A review id is the id of the session that saved it. A file is a path to a review JSON file.

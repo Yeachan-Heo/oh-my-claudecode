@@ -16,6 +16,8 @@ import { getOmcRoot } from '../lib/worktree-paths.js';
 
 /** A review id is the id of the session that saved it: a file name without a path. */
 export const REVIEW_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
+/** The full SHA of a commit: 40 hexadecimal characters. */
+export const HEAD_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const SHORT_SUMMARY_MAX = 60;
 
 export const REVIEW_SCHEMA_VERSION = 1;
@@ -54,6 +56,11 @@ export type FindingInput = z.infer<typeof findingSchema>;
 export const reportFindingsSchema = {
   level: z.enum(REVIEW_LEVELS).optional().describe('The review effort the findings came from.'),
   session: z.string().max(200).optional().describe('Session to save under; default: the session the server started in'),
+  headSha: z
+    .string()
+    .regex(HEAD_SHA_PATTERN)
+    .optional()
+    .describe('Full 40-character SHA of the reviewed commit. For a pull request, the pull request head. omc review submit publishes only a review that names the current head.'),
   findings: z.array(findingSchema).describe('The complete list. An empty array means nothing was found.'),
 };
 
@@ -80,6 +87,8 @@ export interface StoredReview {
   schemaVersion: typeof REVIEW_SCHEMA_VERSION;
   reviewId: string;
   level?: (typeof REVIEW_LEVELS)[number];
+  /** Full SHA of the reviewed commit, as given to report_findings; absent when the review does not name one. */
+  headSha?: string;
   updatedAt: string;
   verdict: ReviewVerdict;
   openQuestions: StoredFinding[];
@@ -107,6 +116,7 @@ const storedReviewSchema = z.object({
   schemaVersion: z.literal(REVIEW_SCHEMA_VERSION),
   reviewId: z.string(),
   level: z.enum(REVIEW_LEVELS).optional(),
+  headSha: z.string().regex(HEAD_SHA_PATTERN).optional(),
   updatedAt: z.string(),
   verdict: z.enum(['APPROVE', 'REQUEST CHANGES', 'COMMENT']),
   openQuestions: z.array(storedFindingSchema),
@@ -284,6 +294,7 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
     schemaVersion: REVIEW_SCHEMA_VERSION,
     reviewId,
     ...(parsed.data.level ? { level: parsed.data.level } : {}),
+    ...(parsed.data.headSha ? { headSha: parsed.data.headSha.toLowerCase() } : {}),
     updatedAt: new Date().toISOString(),
     verdict: reviewVerdict(findings),
     openQuestions: openQuestionsOf(findings),
@@ -298,7 +309,7 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
 export const reportFindingsTool = {
   name: 'report_findings',
   description:
-    'Record the findings of the code review in this session as typed data. A later call replaces the whole list. Outcomes go on every finding in a call after fixes, or on none.',
+    'Record the findings of the code review in this session as typed data. A later call replaces the whole list. Pass headSha, the full SHA of the reviewed commit, so the review can be published. Outcomes go on every finding in a call after fixes, or on none.',
   schema: reportFindingsSchema,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   handler: async (args: unknown) => reportFindingsHandler(args),

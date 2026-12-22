@@ -1474,6 +1474,8 @@ Saves the findings of a code review in this session as typed data; the review ve
 report_findings(findings=[{severity: "HIGH", confidence: "HIGH", file: "src/auth.ts", line: 42, summary: "Token is not checked.", failureScenario: "A request without a token reaches the handler."}])
 ```
 
+Pass `headSha`, the full 40-character SHA of the reviewed commit (the pull request head for a pull request review). It is optional for saving; `omc review submit` publishes only a review that names the current head, and refuses one that names none or another.
+
 ### Binary analysis (`binary`)
 
 The `binary` group analyzes a file with Ghidra. It needs a Ghidra install (`GHIDRA_INSTALL_DIR`), a JDK 17 or later and `pyghidra` for `python3`; `omc doctor binary` checks the three. `binary_open` analyzes a file and makes it the current binary; the other tools work on it. The Ghidra project files are kept in the OMC state directory (`state/binary`). `binary_edit` renames a function, comments an address or retypes a function return type. `binary_script` runs Python in Ghidra, and the read-only role guard refuses both writing tools.

@@ -4,7 +4,7 @@
  *
  * The dismissal rules, the ledger marker and the dismissal message follow docs/design/review-auto-dismiss-stale-changes-requested.md
  * of qwen-code (Apache-2.0). The plan must be for the pull request head, and the review is posted on that head: a plan for
- * another head is refused before anything is posted. A review of the account that already holds the same report on the same
+ * another head, or a review that names another head, is refused before anything is posted. A review of the account that already holds the same report on the same
  * head is reused, so a repeated submission posts nothing twice. Dismissals run only when the posted event is COMMENT and the
  * plan covers every file of the pull request. Any open thread of the account blocks them. A failed read or dismissal is a
  * warning and a counter; it never undoes the posted review.
@@ -369,7 +369,7 @@ function dismissSuperseded(ctx: DismissalContext): DismissalPass {
 /**
  * Publishes the saved review and, when the event is COMMENT and the plan proves coverage, dismisses the superseded
  * reviews. Refused unless OMC_ENABLE_REVIEW_SUBMIT=1, and nothing is called before that check. Refused as well when the
- * plan is not for the pull request head, before anything is posted.
+ * plan is not for the pull request head, or when the review does not name that head, before anything is posted.
  */
 export function submitReview(options: SubmitOptions): SubmitResult {
   if (process.env.OMC_ENABLE_REVIEW_SUBMIT !== '1') {
@@ -392,6 +392,13 @@ export function submitReview(options: SubmitOptions): SubmitResult {
   if (plan.head !== headSha) {
     throw new SubmitError(
       `the plan is for ${plan.head}, but the pull request head is ${headSha}: run omc review plan on the head and submit with that plan`,
+    );
+  }
+  if (saved.headSha !== headSha) {
+    throw new SubmitError(
+      saved.headSha === undefined
+        ? `the review does not name its head: repeat the review on ${headSha} and save it with headSha ${headSha}`
+        : `the review is for ${saved.headSha}, but the pull request head is ${headSha}: repeat the review on the head`,
     );
   }
 
