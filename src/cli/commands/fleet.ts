@@ -9,6 +9,7 @@ import { Command } from 'commander';
 import { join } from 'path';
 import { defaultGhRunner } from '../../factory/map-ingest.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { terminalText } from '../../lib/terminal-text.js';
 import {
   FLEET_TAKEOVER_LABEL,
   FLEET_VERDICTS,
@@ -105,7 +106,8 @@ export function fleetCommand(): Command {
     .action((options: { repo?: string; json?: boolean }) => {
       runFleet((ctx) => {
         const repo = resolveFleetRepo(ctx, options.repo);
-        const rows = listFleetPrs(ctx, repo);
+        // A PR title is written by its author: terminal controls and bidi marks are escaped before printing, in both formats.
+        const rows = listFleetPrs(ctx, repo).map((row) => ({ ...row, title: terminalText(row.title) }));
         if (options.json) return JSON.stringify(rows, null, 2);
         if (rows.length === 0) return `no open PR under ${FLEET_TAKEOVER_LABEL} in ${repo}`;
         return rows.map((row) => `${row.repo}#${row.pr}\t${row.state}\t${row.title}`).join('\n');
