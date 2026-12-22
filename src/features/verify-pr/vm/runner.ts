@@ -120,10 +120,10 @@ export async function runVmRound(options: VmRunOptions): Promise<VmRunResult> {
  * Both fetches are forced: the cache ref keeps the previous round's base, which need not be an ancestor of this one.
  */
 function ensureBaseCommit(clone: string, baseOid: string): void {
-  if (spawnSync('git', ['-C', clone, 'cat-file', '-e', `${baseOid}^{commit}`], { stdio: 'ignore' }).status === 0) return;
-  const cache = execFileSync('git', ['-C', clone, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8' }).trim();
-  execFileSync('git', ['-C', cache, 'fetch', '-q', '--', 'origin', `+${baseOid}:refs/omc/fetch/base`], { stdio: 'pipe' });
-  execFileSync('git', ['-C', clone, 'fetch', '-q', '--', cache, '+refs/omc/fetch/base:refs/omc/fetch/base'], { stdio: 'pipe' });
+  if (spawnSync('git', ['-C', clone, 'cat-file', '-e', `${baseOid}^{commit}`], { stdio: 'ignore', windowsHide: true }).status === 0) return;
+  const cache = execFileSync('git', ['-C', clone, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', windowsHide: true }).trim();
+  execFileSync('git', ['-C', cache, 'fetch', '-q', '--', 'origin', `+${baseOid}:refs/omc/fetch/base`], { stdio: 'pipe', windowsHide: true });
+  execFileSync('git', ['-C', clone, 'fetch', '-q', '--', cache, '+refs/omc/fetch/base:refs/omc/fetch/base'], { stdio: 'pipe', windowsHide: true });
 }
 
 interface RunningVmm {
