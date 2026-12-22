@@ -1,12 +1,12 @@
 /**
- * The three memory layers behind the mem tools. Rows come from registered sources (transcripts; observations and
- * summaries are written by their hooks through upsert) and are kept in the `mem` FTS index of each project. A row is
- * read back by a 10-character id: the first 10 hex digits of the SHA-1 of `<kind>:<reference>:<position>`. Secrets are
- * masked before a row is stored.
+ * The mem index behind the mem tools: the prior transcripts of one project, indexed into the `mem` FTS store. A row is read
+ * back by a 10-character id: the first 10 hex digits of the SHA-1 of `<reference>:<position>`. Only rows whose working
+ * directory (`cwd`) lies inside the project are indexed. Secrets are masked before a row is stored.
  */
 
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync, type Stats } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   getMeta,
   getRow,
@@ -22,20 +22,13 @@ import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { buildCurrentProjectTargets, extractTranscriptTexts } from '../session-history-search/index.js';
 
-/** A row as a source reads it. `pos` orders the rows of one reference (a transcript line). */
-export interface MemRow {
+/** A row as the transcript reader returns it. `pos` orders the rows of one transcript file. */
+interface MemRow {
   pos: number;
   text: string;
   /** Row time in milliseconds. */
   created: number;
   session: string | null;
-}
-
-/** A kind of rows: `list` names the references of a project, `read` returns the rows of one reference. */
-export interface MemSource {
-  kind: string;
-  list(projectRoot: string): string[];
-  read(ref: string): MemRow[];
 }
 
 export interface MemHit {
@@ -55,25 +48,26 @@ export interface MemEntry {
   text: string;
 }
 
-const SOURCE_KIND_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const KIND = 'transcript';
+// v2: rows whose cwd lies outside the project are not indexed. A state written by an earlier version has another key, so
+// every transcript is read again and its rows are replaced.
+const STATE_PREFIX = 'transcript-state:v2:';
 const TITLE_CHARS = 80;
 const SEARCH_CANDIDATES = 50;
 const TRANSCRIPT_TARGETS = new Set(['project-transcript', 'legacy-transcript']);
 
-const sources = new Map<string, MemSource>();
-
-/** Registers a kind of rows. A kind can be registered once. */
-export function registerMemSource(source: MemSource): void {
-  if (!SOURCE_KIND_PATTERN.test(source.kind)) throw new TypeError(`mem source kind must match ${SOURCE_KIND_PATTERN}: ${source.kind}`);
-  if (sources.has(source.kind)) throw new Error(`mem source ${source.kind} is already registered`);
-  sources.set(source.kind, source);
+function rowId(ref: string, pos: number): string {
+  return createHash('sha1').update(`${KIND}:${ref}:${pos}`).digest('hex').slice(0, 10);
 }
 
-function rowId(kind: string, ref: string, pos: number): string {
-  return createHash('sha1').update(`${kind}:${ref}:${pos}`).digest('hex').slice(0, 10);
+/** The cwd rule of the current-project search, over the project root alone: the cwd is the root or lies inside it. */
+function isInProject(cwd: unknown, projectRoot: string): boolean {
+  if (typeof cwd !== 'string' || !isAbsolute(cwd)) return false;
+  const rel = relative(projectRoot, resolve(cwd));
+  return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
 }
 
-function readTranscript(ref: string): MemRow[] {
+function readTranscript(ref: string, projectRoot: string): MemRow[] {
   const fallback = Math.floor(statSync(ref).mtimeMs);
   const rows: MemRow[] = [];
   readFileSync(ref, 'utf-8').split('\n').forEach((raw, index) => {
@@ -86,6 +80,7 @@ function readTranscript(ref: string): MemRow[] {
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     const entry = parsed as Record<string, unknown>;
+    if (!isInProject(entry.cwd, projectRoot)) return;
     const texts = extractTranscriptTexts(entry);
     if (texts.length === 0) return;
     const time = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : Number.NaN;
@@ -99,53 +94,48 @@ function readTranscript(ref: string): MemRow[] {
   return rows;
 }
 
-registerMemSource({
-  kind: 'transcript',
-  list: (projectRoot) => buildCurrentProjectTargets(projectRoot)
-    .filter((target) => TRANSCRIPT_TARGETS.has(target.sourceType))
-    .map((target) => target.filePath),
-  read: readTranscript,
-});
-
 /** The `mem` index of a project, under the project's OMC state root. Null when the FTS engine is unavailable. */
 export function openMemStore(projectRoot: string): FtsStore | null {
   return openStore('mem', { stateRoot: getOmcRoot(projectRoot), retentionDays: null });
 }
 
 /**
- * Indexes the registered sources of a project. A reference whose size and modification time did not change since the last
- * pass is skipped. Returns the number of rows that were added or changed (0 when the index is off).
+ * Indexes the transcripts of a project. A file whose size and modification time did not change since the last pass is
+ * skipped; any other file has its rows replaced, so rows that no longer belong to the project are removed. Returns the
+ * number of rows that were added or changed (0 when the index is off).
  */
 export function indexMemSources(store: FtsStore | null, projectRoot: string): number {
   if (!store) return 0;
   let added = 0;
-  for (const source of sources.values()) {
-    for (const ref of source.list(projectRoot)) {
-      let stat: Stats;
-      try {
-        stat = statSync(ref);
-      } catch {
-        continue;
-      }
-      const stateKey = `source:${source.kind}:${ref}`;
-      const state = JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size });
-      if (getMeta(store, stateKey) === state) continue;
-      let rows: MemRow[];
-      try {
-        rows = source.read(ref);
-      } catch {
-        continue;
-      }
-      const result = upsert(store, source.kind, ref, rows.map((row) => ({
-        key: rowId(source.kind, ref, row.pos),
-        pos: row.pos,
-        text: row.text,
-        created: row.created,
-        session: row.session,
-      })));
-      added += result?.added ?? 0;
-      setMeta(store, stateKey, state);
+  for (const target of buildCurrentProjectTargets(projectRoot)) {
+    if (!TRANSCRIPT_TARGETS.has(target.sourceType)) continue;
+    const ref = target.filePath;
+    let stat: Stats;
+    try {
+      stat = statSync(ref);
+    } catch {
+      continue;
     }
+    const stateKey = `${STATE_PREFIX}${ref}`;
+    const state = JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size });
+    if (getMeta(store, stateKey) === state) continue;
+    let rows: MemRow[];
+    try {
+      rows = readTranscript(ref, projectRoot);
+    } catch {
+      continue;
+    }
+    const result = upsert(store, KIND, ref, rows.map((row) => ({
+      key: rowId(ref, row.pos),
+      pos: row.pos,
+      text: row.text,
+      created: row.created,
+      session: row.session,
+    })));
+    // A damaged index was replaced by an empty one: no state is written, so the next pass reads this file again.
+    if (result === null) continue;
+    added += result.added;
+    setMeta(store, stateKey, state);
   }
   return added;
 }
@@ -161,21 +151,19 @@ function entryOf(row: Row): MemEntry {
 
 export interface MemSearchOptions {
   query: string;
-  /** The kind to search; default `transcript`. Other kinds are returned only when named. */
-  kind?: string;
   /** Keep rows created at or after this time, in milliseconds. */
   since?: number;
   /** 1..20, default 10. */
   limit?: number;
 }
 
-/** The rows that match the query, best first, one per row id. */
+/** The transcript rows that match the query, best first, one per row id. */
 export function searchMem(store: FtsStore | null, options: MemSearchOptions): MemHit[] {
   const limit = options.limit ?? 10;
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new TypeError('limit must be 1..20');
   const hits = search(store, options.query, {
     limit: SEARCH_CANDIDATES,
-    kind: options.kind ?? 'transcript',
+    kind: KIND,
     since: options.since ?? null,
   });
   const out: MemHit[] = [];
