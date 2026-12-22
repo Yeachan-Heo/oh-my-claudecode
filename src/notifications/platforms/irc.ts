@@ -40,6 +40,8 @@ export interface IrcIdleTimings {
 }
 const IDLE_TIMINGS: IrcIdleTimings = { pingMs: 120_000, deadMs: 30_000 };
 const IDLE_PING_TOKEN = "omc-idle";
+/** Pause before a channel that refused the join, or kicked the listener, is joined again. */
+const REJOIN_DELAY_MS = 30_000;
 const JOIN_REFUSED_CODES = new Set(["471", "473", "474", "475", "476", "477"]);
 const ACCOUNT_TAG_CAP = "account-tag";
 const SETTINGS_ERROR =
@@ -308,6 +310,8 @@ export interface IrcInboundOptions {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   /** Silence limits of the connection; injected by tests. */
   idle?: IrcIdleTimings;
+  /** Pause before joining again after a refused join or a kick; injected by tests. */
+  rejoinMs?: number;
 }
 
 /** A PRIVMSG to a configured channel from another nick becomes an inbound message; anything else is ignored. */
@@ -331,11 +335,25 @@ function inboundMessage(settings: IrcSettings, message: IrcMessage, accountTags:
   return { platform: "irc", chat, senderId, sender, messageId: randomUUID(), text };
 }
 
+/** The configured channel a server line says the listener has left: a refused join, or a KICK of our own nick. */
+function lostChannel(settings: IrcSettings, message: IrcMessage, nick: string): { channel: string; reason: string } | null {
+  if (JOIN_REFUSED_CODES.has(message.command)) {
+    const channel = settings.channels.find((item) => sameName(message.params[1], item));
+    return channel === undefined ? null : { channel, reason: message.command };
+  }
+  if (message.command === "KICK" && sameName(message.params[1], nick)) {
+    const channel = settings.channels.find((item) => sameName(message.params[0], item));
+    return channel === undefined ? null : { channel, reason: "KICK" };
+  }
+  return null;
+}
+
 /** Run the listener until the signal aborts. A connection that ends on its own is reopened after the first pause. */
 export async function runIrcInbound(options: IrcInboundOptions): Promise<void> {
   const { settings, onMessage, signal, log } = options;
   const sleep = options.sleep ?? delay;
   const idle = options.idle ?? IDLE_TIMINGS;
+  const rejoinMs = options.rejoinMs ?? REJOIN_DELAY_MS;
   let failures = 0;
   let warnedNoAccountTag = false;
   while (!signal.aborted) {
@@ -348,6 +366,12 @@ export async function runIrcInbound(options: IrcInboundOptions): Promise<void> {
           if (message.command === "001" && !session.accountTags && !warnedNoAccountTag) {
             warnedNoAccountTag = true;
             log("WARN: irc server did not confirm account-tag; senders are matched by nick, and anyone can take a nick");
+          }
+          const lost = lostChannel(settings, message, session.nick);
+          if (lost) {
+            log(`WARN: irc left ${lost.channel} (${lost.reason}); joining again in ${rejoinMs / 1000} s`);
+            // A write after the connection closed does nothing, so a timer left behind is harmless.
+            setTimeout(() => session.write(`JOIN ${lost.channel}`), rejoinMs).unref();
           }
           const inbound = inboundMessage(settings, message, session.accountTags);
           if (inbound) onMessage(inbound);
@@ -400,7 +424,7 @@ export async function sendIrc(
             return;
           }
           if (message.command !== "JOIN") return;
-          if (!sameName(nickOf(message.prefix), nick) || !sameName(message.params[0], channel)) return;
+          if (!sameName(nickOf(message.prefix), session.nick) || !sameName(message.params[0], channel)) return;
           posted = true;
           for (const line of lines) session.write(`PRIVMSG ${channel} :${line}`);
           session.quit("sent");

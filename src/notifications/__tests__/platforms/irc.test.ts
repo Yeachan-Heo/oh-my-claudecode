@@ -34,10 +34,11 @@ interface IrcStub {
 
 /** A loopback IRC server: answers NICK and USER with 001, echoes JOIN unless told not to. */
 async function startIrcStub(
-  options: { echoJoin?: boolean; closeAtOnce?: boolean; takenNick?: string; refuseJoin?: boolean; answerPing?: boolean; accountTag?: boolean } = {},
+  options: { echoJoin?: boolean; closeAtOnce?: boolean; takenNick?: string; refuseJoin?: boolean; answerPing?: boolean; accountTag?: boolean; refuseFirstJoin?: boolean; nickLimit?: number } = {},
 ): Promise<IrcStub> {
   const lines: string[] = [];
   const sockets: Socket[] = [];
+  let joins = 0;
   let current: Socket | undefined;
   const server = createServer((socket) => {
     current = socket;
@@ -60,11 +61,14 @@ async function startIrcStub(
         lines.push(line);
         const [command, ...rest] = line.split(" ");
         if (command === "NICK") {
-          nick = rest[0];
+          nick = rest[0].slice(0, options.nickLimit);
           if (nick === options.takenNick) socket.write(`:irc.test 433 * ${nick} :Nickname is already in use\r\n`);
         }
         if (command === "USER" && nick !== options.takenNick) socket.write(`:irc.test 001 ${nick} :Welcome\r\n`);
-        if (command === "JOIN" && options.refuseJoin) socket.write(`:irc.test 473 ${nick} ${rest[0]} :Cannot join channel (+i)\r\n`);
+        if (command === "JOIN") joins += 1;
+        if (command === "JOIN" && (options.refuseJoin || (options.refuseFirstJoin && joins === 1))) {
+          socket.write(`:irc.test 473 ${nick} ${rest[0]} :Cannot join channel (+i)\r\n`);
+        }
         else if (command === "JOIN" && (options.echoJoin ?? true)) socket.write(`:${nick}!u@irc.test JOIN ${rest[0]}\r\n`);
         if (command === "CAP" && options.accountTag && rest[0] === "REQ") socket.write(":irc.test CAP * ACK :account-tag\r\n");
         if (command === "PING" && options.answerPing !== false) socket.write(`:irc.test PONG irc.test ${rest[0]}\r\n`);
@@ -263,6 +267,30 @@ describe("irc inbound", () => {
     expect(warnings).toHaveLength(1);
   });
 
+  it("joins the channel again after a refused join and after a kick", async () => {
+    const stub = await startIrcStub({ refuseFirstJoin: true });
+    const controller = new AbortController();
+    const log = vi.fn();
+    const guard = setTimeout(() => controller.abort(), 3000);
+    const run = runIrcInbound({
+      settings: ircSettings(ircEnv(stub.port))!,
+      onMessage: vi.fn(),
+      signal: controller.signal,
+      log,
+      rejoinMs: 20,
+    });
+    await waitFor(() => stub.lines.filter((line) => line === "JOIN #omc").length === 2);
+    stub.push(":op!o@h KICK #omc omc :bye");
+    await waitFor(() => stub.lines.filter((line) => line === "JOIN #omc").length === 3);
+    controller.abort();
+    await run;
+    clearTimeout(guard);
+    await stub.close();
+
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/left #omc \(473\)/));
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/left #omc \(KICK\)/));
+  });
+
   it("drops a connection that goes silent without closing, and reconnects", async () => {
     const stub = await startIrcStub({ answerPing: false });
     const controller = new AbortController();
@@ -375,6 +403,15 @@ describe("irc send", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/timed out/);
+  });
+
+  it("matches the join echo to the nick the server registered, when it shortens the send nick", async () => {
+    const stub = await startIrcStub({ nickLimit: 9 });
+    const result = await sendIrc(payload, ircEnv(stub.port, { OMC_IRC_NICK: "omcbotlongnick" }), { timeoutMs: 2000 });
+    await stub.close();
+
+    expect(stub.lines).toContain("NICK omcbotlongnick-tx");
+    expect(result).toEqual({ platform: "irc", success: true });
   });
 
   it("fails without settings", async () => {
