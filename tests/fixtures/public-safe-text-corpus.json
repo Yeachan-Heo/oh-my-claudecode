@@ -4,7 +4,7 @@
   "sample_encoding": "Each sample is a template. Substitute every {NAME} placeholder with the joined parts of tokens[NAME], and {NAME_LOWER} with the lowercased join. Samples are assembled at test time so this fixture carries no literal credential-looking string.",
   "bucket_semantics": "public_safe is accepted by every owner and by the publication policy. private_looking is rejected by every owner and by the publication policy. internal_state_prose is the two-tier set from Refs #5136 direction 2: the four owners validate LoopX's own state and accept it, while the stricter publication policy (ALL_CATEGORIES / find_private_text_match) still rejects it.",
   "contract_signals": {
-    "assignment_punctuation": "A credential label followed by ':' or '=' is a credential when its value is a quoted literal without a space or has a secret shape (a digit or a base64-only character), and a number of at most five digits is not one (short_number_value). Prefixed labels (DB_password=, clientSecret:, GITLAB_token=) follow the same value rule. No length applies.",
+    "assignment_punctuation": "A credential label followed by ':' or '=' is a credential when its value is a quoted literal without a space or has a secret shape (a digit or a base64-only character), and a number of at most five digits is not one (short_number_value). Prefixed labels (DB_password=, clientSecret:, GITLAB_token=) follow the same value rule. No length applies. A value with one of !@#%^&* or a digit is a secret value; a value that is a call (md5(input)) or an identifier chain (res.v2.next) is code. A camel-case label (maxToken) carries an unquoted value only as code.",
     "plain_assignment_value": "A credential word followed by ':' or '=' and then a bare word, nothing, a quoted sentence (a quoted literal with a space), or a number of at most five digits (for example secret: env) is code that names a credential, not a credential value. The boundary owners pass it; the publication tier still names the word as credential_word.",
     "short_number_value": "A label followed by ':' or '=' and a number of at most five digits is code, not a credential value. No credential word arm covers the token label, so such a row is public-safe in both tiers; a credential word beside it is still named by the publication tier.",
     "shaped_value_token": "A connector (whitespace, comma, semicolon, dash, or a copula such as 'is' or 'set to') followed by a token that contains a digit or one of the base64-only characters + / =.",
@@ -14,6 +14,7 @@
     "unlabeled_secret_shape": "A credential value that arrives with no label at all -- a raw token, a private key block -- caught by the ported shape detector.",
     "non_credential_local_path": "A local filesystem path, which every tier in scope rejects.",
     "non_credential_prose": "Text with no credential label and no other recognized category.",
+    "opaque_value_below_floor": "An env line (NAME=) or a header (X-...-Key:) whose letter-only value is shorter than 16 characters is not a credential value: the 16-letter floor is the only signal.",
     "remote_location_undecided": "A raw remote location. The internal-state policy these four owners enforce never rejected a URL and still does not; the publication tier recognizes it, and deciding per face whether internal state may carry one is the caller migration still open in #5136."
   },
   "tokens": {
@@ -102,6 +103,15 @@
     "HF_TOKEN_VALUE": ["hf", "_abcdefghijklmnopqrstuvwxyz012345"],
     "DB_PREFIX": ["DB", "_"],
     "PREFIXED_VALUE": ["hunter2", "hunter2"],
+    "SPECIAL_PASSWORD": ["P@s", "sw0rd!2024"],
+    "SPECIAL_TAIL": ["Tr!c", "ky-pass-99"],
+    "UPPER_PASSWORD_KEY": ["POSTGRES_", "PASS", "WORD"],
+    "UPPER_PASSWORD_VALUE": ["Xy#9", "kLmQ2pVz"],
+    "BACKTICK_SECRET": ["s3cr3t", "Pass99"],
+    "LETTERS_OPAQUE": ["AbCdEfGh", "IjKlMnOpQrSt"],
+    "LETTERS_BELOW_FLOOR": ["AbCdEfGh", "IjKlMno"],
+    "X_API_KEY_HEADER": ["X-Api-", "Key"],
+    "REGEX_BS": ["\\\\"],
     "CLIENT_SECRET_VALUE": ["abc123def456", "ghi789"],
     "OPAQUE_VALUE": [
       "aB3",
@@ -180,6 +190,14 @@
       "template": "{TOKEN_LOWER} = {ONE_DIGIT}",
       "shape": "short_number_value"
     }
+    ,{"id": "regex_source_token_word", "template": "new RegExp('{REGEX_BS}btoken{REGEX_BS}b')", "shape": "non_credential_prose", "note": "A JS regex source with doubled backslashes is code, not a UNC path."},
+    {"id": "regex_source_bfoo_space", "template": "const re = '{REGEX_BS}bfoo{REGEX_BS}s+';", "shape": "non_credential_prose"},
+    {"id": "code_camel_token_number", "template": "maxToken: 200000,", "shape": "plain_assignment_value", "note": "A camel-case label carries a value only when quoted."},
+    {"id": "code_next_page_token_chain", "template": "nextPageToken: res.v2.next,", "shape": "plain_assignment_value"},
+    {"id": "code_access_token_call", "template": "accessToken: base64Encode(raw),", "shape": "plain_assignment_value"},
+    {"id": "code_get_token_call", "template": "const token = oauth2Client.getToken();", "shape": "plain_assignment_value"},
+    {"id": "code_env_secret_member", "template": "const value = env.S3_SECRET;", "shape": "plain_assignment_value"},
+    {"id": "env_letter_run_below_floor", "template": "{API_KEY}={LETTERS_BELOW_FLOOR}", "shape": "opaque_value_below_floor"}
   ],
   "private_looking": [
     {
@@ -500,6 +518,12 @@
       "shape": "unlabeled_secret_shape",
       "note": "Same class as a label-free value: recognized only by the ported value-shape arm."
     }
+    ,{"id": "special_char_password_assignment", "template": "{PASSWORD_LOWER}={SPECIAL_PASSWORD}", "shape": "assignment_punctuation", "note": "A value with !, @, #, %, ^, &, * or a digit is a credential value, whatever the punctuation."},
+    {"id": "special_char_prefixed_password_assignment", "template": "{DB_PREFIX}{PASSWORD}={SPECIAL_TAIL}", "shape": "assignment_punctuation"},
+    {"id": "special_char_upper_key_colon", "template": "{UPPER_PASSWORD_KEY}: {UPPER_PASSWORD_VALUE}", "shape": "assignment_punctuation"},
+    {"id": "backtick_quoted_secret_value", "template": "{PASSWORD_LOWER}: `{BACKTICK_SECRET}`", "shape": "assignment_punctuation", "note": "A backtick-quoted literal without a space is a quoted value."},
+    {"id": "env_letter_run_at_floor", "template": "{API_KEY}={LETTERS_OPAQUE}", "shape": "assignment_punctuation", "note": "An env line with a letter-only value of 16 characters is a credential value."},
+    {"id": "header_letter_run_at_floor", "template": "{X_API_KEY_HEADER}: {LETTERS_OPAQUE}", "shape": "assignment_punctuation"}
   ],
   "internal_state_prose": [
     {
@@ -587,6 +611,7 @@
       "shape": "credential_word_only",
       "note": "The contract's stated limit, pinned rather than argued: a letter-only run of fifteen characters or fewer beside the label, with no quotes and no assignment punctuation, is prose to this owner. The publication tier still rejects the mention, and the tier documents itself as not a credential-storage exemption. Fifteen letters is one below the ceiling."
     }
+    ,{"id": "code_password_call_with_word", "template": "password: md5(input),", "shape": "plain_assignment_value", "note": "A call after a credential word is code: the publication tier still names the word."}
   ],
   "local_path_shapes": [
     {
@@ -652,5 +677,6 @@
       "classify_path": true,
       "note": "The text-owner publication helper does not carry the boundary-assignment shape; the public-output guard and presentation do, and classify_private_text names it."
     }
+    ,{"id": "path_list_home_after_colon", "value": "PYTHONPATH=/usr/lib:/home/alice/lib", "public_safe_local_path": false, "publication_tier_path": true, "classify_path": true, "note": "A home directory as a later element of a colon-separated list is a local path."}
   ]
 }

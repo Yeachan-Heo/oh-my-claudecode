@@ -7,7 +7,7 @@
  */
 
 import { execFileSync } from 'child_process';
-import { readFileSync, readlinkSync } from 'fs';
+import { lstatSync, readFileSync, readlinkSync } from 'fs';
 import { join } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { addedLinesByFile, readPublicBoundarySettings, scanLines } from '../../../scripts/lib/public-boundary.mjs';
@@ -113,10 +113,12 @@ function indexBlobs(root: string, objects: string[]): Buffer[] {
   return blobs;
 }
 
-// The content a tracked working-tree entry publishes. A symlink (120000) is its target, the text its blob holds.
+// The content a tracked working-tree entry publishes. A symlink (120000) is its target, the text its blob holds. Without
+// core.symlinks the entry is a plain file holding that text, so only a symlink on disk is read as a link.
 function workingContent(root: string, file: string, mode: string): Buffer {
+  const path = join(root, file);
   try {
-    return mode === '120000' ? Buffer.from(readlinkSync(join(root, file))) : readFileSync(join(root, file));
+    return mode === '120000' && lstatSync(path).isSymbolicLink() ? Buffer.from(readlinkSync(path)) : readFileSync(path);
   } catch {
     throw new PublicCheckError(`cannot read ${file}`);
   }
