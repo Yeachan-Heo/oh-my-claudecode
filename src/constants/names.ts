@@ -37,6 +37,8 @@ export const TOOL_CATEGORIES = {
   GEOIP: 'geoip',
   MEMORY_DIRECTIVES: 'memory-directives',
   REPORT_METRIC: 'report-metric',
+  PATCH: 'patch',
+  ENCODING: 'encoding',
   DESKTOP: 'desktop',
   AGENT: 'agent',
   ACP: 'acp',

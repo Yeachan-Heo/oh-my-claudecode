@@ -15,6 +15,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
+import { patchTargetsOf, patchWrittenTargetsOf, patchWriterRoot } from './patch-targets.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
 export const TDD_STATE_NAME = 'tdd-guard';
@@ -43,16 +44,21 @@ const MODES = new Map([
 
 // The tools that write a file. The PreToolUse guard refuses them and the PostToolUse recorder sets the state for them (isTddWriteCall).
 const TDD_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-// The MCP write tools of this plugin (server `t`), by bare name (the name without its server prefix): ast_grep_replace writes only with
+// The MCP write tools of the patch group, by bare name (the name without its server prefix): they name their files in path fields or
+// patch headers. apply_patch_undo is not one: it names no file, so the guard cannot judge its target.
+const TDD_PATCH_WRITE_TOOLS = new Set(['apply_patch', 'text_edit']);
+// The MCP write tools of this plugin (server `t`), by bare name: a call of the patch group always writes, ast_grep_replace writes only with
 // dryRun false (its default is true), lsp_rename only with apply true and OMC_LSP_APPLY=1 (lsp/apply-edit.ts lspApplyEnabled), and
 // lsp_replace_symbol whenever OMC_LSP_APPLY=1 (it has no apply flag and refuses without the variable).
 const TDD_MCP_WRITE_TOOLS = new Map([
+  ['apply_patch', () => true],
+  ['text_edit', () => true],
   ['ast_grep_replace', (input) => input.dryRun === false],
   ['lsp_rename', (input) => input.apply === true && process.env.OMC_LSP_APPLY === '1'],
   ['lsp_replace_symbol', () => process.env.OMC_LSP_APPLY === '1'],
 ]);
 
-/** The bare name of a tool: an MCP name without its server prefix (mcp__plugin_oh-my-claudecode_t__ast_grep_replace is ast_grep_replace). */
+/** The bare name of a tool: an MCP name without its server prefix (mcp__plugin_oh-my-claudecode_t__apply_patch is apply_patch). */
 function bareToolName(toolName) {
   return typeof toolName === 'string' && toolName.startsWith('mcp__') ? toolName.slice(toolName.lastIndexOf('__') + 2) : toolName;
 }
@@ -160,12 +166,13 @@ function isDirectoryPath(path) {
   }
 }
 
-/** True when the rules refuse a write to `rel` (relative to `root`): a source file (isGuardedSource), or an MCP write to a directory or a
- * pattern. A pattern (`src/**`, `src/*.Core`) and a path without an extension are refused; a path with an extension is refused only when
+/** True when the rules refuse a write to `rel` (relative to `root`): a source file (isGuardedSource), or a write of an ast-grep or LSP
+ * tool to a directory or a pattern (the built-in writers and the patch group name files). A pattern (`src/**`, `src/*.Core`) and a path without an extension are refused; a path with an extension is refused only when
  * it is a directory on disk (`src/MyApp.Core`), checked with statSync. Test files and test directories are not guarded. */
 export function isGuardedWrite(toolName, rel, root) {
   if (isGuardedSource(rel)) return true;
-  if (TDD_WRITE_TOOLS.has(toolName) || rel.split('/').includes('.omc') || isTestPath(rel)) return false;
+  if (TDD_WRITE_TOOLS.has(toolName) || TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName))) return false;
+  if (rel.split('/').includes('.omc') || isTestPath(rel)) return false;
   const name = basename(rel);
   if (name.includes('*') || extname(name) === '') return true;
   return isDirectoryPath(join(root, rel));
@@ -189,10 +196,35 @@ export function tddWriteRefusal(mode, state) {
   return isStamp(green) ? ORDER_REFUSAL : ORDER_REFUSAL_FIRST;
 }
 
-/** The state fields that a successful write (TDD_WRITE_TOOLS) sets: `lastTestEditAt` when the path is a test file. */
-export function tddFieldsOfWrite(data, cwd) {
-  const rel = relativeWritePath(data, cwd);
-  return rel !== null && isTestPath(rel) ? ['lastTestEditAt'] : [];
+/** The project-relative paths ('/' separated) that a write call names. A built-in writer or an ast-grep or LSP tool names one
+ * (relativeWritePath). A patch or text call names its path fields and the files of its patch headers, resolved against the project
+ * root as the MCP writer resolves them. Paths outside the root are left out. */
+export function tddWriteTargets(toolName, data, cwd) {
+  return tddTargets(toolName, data, cwd, patchTargetsOf);
+}
+
+// The targets of tddWriteTargets. patchPaths gives the files a patch input names (all of its headers, or only the written ones).
+function tddTargets(toolName, data, cwd, patchPaths) {
+  if (!TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName))) {
+    const rel = relativeWritePath(data, cwd);
+    return rel === null ? [] : [rel];
+  }
+  const root = patchWriterRoot(cwd);
+  const inputs = [data?.tool_input, data?.toolInput].filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input));
+  const values = inputs.flatMap((input) => [...WRITE_PATH_FIELDS.map((field) => input[field]), ...patchPaths(input)]);
+  const rels = [];
+  for (const value of values) {
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    const rel = relative(root, resolve(root, value));
+    if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+    rels.push(rel.split(sep).join('/'));
+  }
+  return rels;
+}
+
+/** The state fields that a successful write (isTddWriteCall) sets: `lastTestEditAt` when one of its paths is a test file. */
+export function tddFieldsOfWrite(toolName, data, cwd) {
+  return tddTargets(toolName, data, cwd, patchWrittenTargetsOf).some(isTestPath) ? ['lastTestEditAt'] : [];
 }
 
 const TEST_RUNNERS = new Set(['vitest', 'jest', 'pytest', 'phpunit', 'rspec']);
