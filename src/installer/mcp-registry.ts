@@ -57,7 +57,7 @@ export function getUnifiedMcpRegistryPath(): string {
   return process.env.OMC_MCP_REGISTRY_PATH?.trim() || getGlobalOmcConfigPath('mcp-registry.json');
 }
 
-function getUnifiedMcpRegistryStatePath(): string {
+export function getUnifiedMcpRegistryStatePath(): string {
   return getGlobalOmcStatePath('mcp-registry-state.json');
 }
 
