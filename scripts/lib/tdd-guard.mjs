@@ -43,17 +43,22 @@ const MODES = new Map([
 
 // The tools that write a file. The PreToolUse guard refuses them and the PostToolUse recorder sets the state for them (isTddWriteCall).
 const TDD_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-// The MCP write tools of this plugin (server `t`): ast_grep_replace writes only with dryRun false (its default is true), lsp_rename
-// only with apply true. The hook does not read OMC_LSP_APPLY, so apply true counts as a write.
+// The MCP write tools of this plugin (server `t`), by bare name (the name without its server prefix): ast_grep_replace writes only with
+// dryRun false (its default is true), lsp_rename only with apply true. The hook does not read OMC_LSP_APPLY, so apply true counts as a write.
 const TDD_MCP_WRITE_TOOLS = new Map([
-  ['mcp__t__ast_grep_replace', (input) => input.dryRun === false],
-  ['mcp__t__lsp_rename', (input) => input.apply === true],
+  ['ast_grep_replace', (input) => input.dryRun === false],
+  ['lsp_rename', (input) => input.apply === true],
 ]);
+
+/** The bare name of a tool: an MCP name without its server prefix (mcp__plugin_oh-my-claudecode_t__ast_grep_replace is ast_grep_replace). */
+function bareToolName(toolName) {
+  return typeof toolName === 'string' && toolName.startsWith('mcp__') ? toolName.slice(toolName.lastIndexOf('__') + 2) : toolName;
+}
 
 /** True when a tool call writes a file the guard tracks: a write tool of TDD_WRITE_TOOLS, or an MCP write of this plugin. */
 export function isTddWriteCall(toolName, toolInput) {
   if (TDD_WRITE_TOOLS.has(toolName)) return true;
-  const writes = TDD_MCP_WRITE_TOOLS.get(toolName);
+  const writes = TDD_MCP_WRITE_TOOLS.get(bareToolName(toolName));
   return writes !== undefined && writes(toolInput && typeof toolInput === 'object' ? toolInput : {});
 }
 
