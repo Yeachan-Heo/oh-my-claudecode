@@ -64,7 +64,7 @@ describe('alias-retirement registry', () => {
     }
   });
 
-  it('built-in loader exposes 119 entries (117 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+  it('built-in loader exposes 137 entries (135 canonical + 2 aliases) after the 5.0.0 retirement', () => {
     // This is the baseline that retirement must not silently change without an eligibility receipt.
     // Raised 37 -> 40 canonical when execute/review/research shipped as real
     // skill directories; this is an addition, not an alias retirement.
@@ -109,6 +109,15 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 95 -> 97 canonical when agent-quality and actions-audit (manual
     // skills) shipped as real skill directories; additions, not alias retirements.
+    // Raised 97 -> 100 canonical when repo-health, data-analysis and
+    // bot-webhook-ui shipped as real skill directories; additions, not alias
+    // retirements.
+    // Raised 100 -> 111 canonical when km, doc-delivery, whats-new,
+    // learn-codebase, beads, doc-sync, release-watch, plan-clusters,
+    // design-audit, pathfinder and screenpipe shipped as real skill
+    // directories; additions, not alias retirements.
+    // Raised 111 -> 115 canonical when compress-file, design-lineage, issues and
+    // guard shipped as real skill directories; additions, not alias retirements.
     // Raised 97 -> 109 canonical when the eleven retired-name stubs and
     // adversarial-qa shipped as real skill directories; this is an addition,
     // not an alias retirement.
@@ -125,10 +134,10 @@ describe('alias-retirement registry', () => {
     // agent-reproduce-feature shipped as real skill directories; this is an addition,
     // not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(119);
+    expect(all).toHaveLength(137);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(117);
+    expect(canonical).toHaveLength(135);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

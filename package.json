@@ -1,6 +1,6 @@
 {
   "name": "oh-my-claude-sisyphus",
-  "version": "5.26.0",
+  "version": "5.29.1",
   "description": "Multi-agent orchestration system for Claude Code - Inspired by oh-my-opencode",
   "type": "module",
   "main": "dist/index.js",
@@ -62,7 +62,7 @@
     "prompt-ssot:measure": "tsx scripts/measure-prompt-ssot.ts",
     "jev-points:build": "node scripts/build-jev-points-docs.mjs",
     "jev-points:check": "node scripts/build-jev-points-docs.mjs --check",
-    "build": "npm run build:contained-fs && node scripts/generate-skill-entitlements.mjs --verify && tsc -p tsconfig.build.json && node scripts/build-workflow-stage-prompts.mjs && node scripts/build-skill-bridge.mjs && node scripts/build-mcp-server.mjs && npm run build:tool-worker && npm run generate:prompt-projections && npm run build:claude-md-coordinator && npm run build:runtime-cli && npm run build:team-server && npm run build:cli",
+    "build": "npm run build:contained-fs && node scripts/generate-skill-entitlements.mjs --verify && node scripts/build-runtime-record-schemas.mjs && tsc -p tsconfig.build.json && node scripts/build-workflow-stage-prompts.mjs && node scripts/build-skill-bridge.mjs && node scripts/build-mcp-server.mjs && npm run build:tool-worker && npm run generate:prompt-projections && npm run build:claude-md-coordinator && npm run build:runtime-cli && npm run build:team-server && npm run build:cli",
     "build:bridge": "node scripts/build-skill-bridge.mjs",
     "build:claude-md-coordinator": "node scripts/build-claude-md-coordinator.mjs",
     "build:cli": "node scripts/build-cli.mjs",
@@ -117,9 +117,11 @@
     "chalk": "^5.3.0",
     "commander": "^12.1.0",
     "jsonc-parser": "^3.3.1",
+    "markdown-it": "^15.0.3",
     "safe-regex": "^2.1.1",
     "tsx": "^4.19.2",
     "vscode-languageserver-protocol": "^3.17.5",
+    "yaml": "^2.9.1",
     "zod": "^3.23.8"
   },
   "devDependencies": {
@@ -138,6 +140,9 @@
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.53.0",
     "vitest": "^4.1.11"
+  },
+  "optionalDependencies": {
+    "maxmind": "^5.1.1"
   },
   "engines": {
     "node": "20.x || 22.x || 23.x || 24.x || 25.x || 26.x"

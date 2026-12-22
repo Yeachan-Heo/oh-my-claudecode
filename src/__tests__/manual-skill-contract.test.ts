@@ -18,8 +18,11 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'agent-reproduce-align', maxBytes: 8192 },
   { name: 'agent-reproduce-feature', maxBytes: 8192 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
+  { name: 'bot-webhook-ui', maxBytes: 4000 },
   { name: 'ccg', maxBytes: 700 },
   { name: 'co-change', maxBytes: 6000 },
+  { name: 'compress-file', maxBytes: 6000 },
+  { name: 'data-analysis', maxBytes: 4500 },
   { name: 'deep-dive', maxBytes: 700 },
   { name: 'find-simplifications', maxBytes: 6000 },
   { name: 'goal-draft', maxBytes: 9500 },
@@ -31,8 +34,10 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'prompt-craft', maxBytes: 5120 },
   { name: 'refactor', maxBytes: 6144 },
+  { name: 'repo-health', maxBytes: 6000 },
   { name: 'repo-hygiene', maxBytes: 6000 },
   { name: 'sciomc', maxBytes: 700 },
+  { name: 'screenpipe', maxBytes: 4096 },
   { name: 'tech-debt-audit', maxBytes: 6000 },
   { name: 'test-audit', maxBytes: 4096 },
   { name: 'ultraqa', maxBytes: 700 },
@@ -79,6 +84,14 @@ describe('manual skill contract', () => {
     }
 
     expect(statSync(skillPath).size, `${name} SKILL.md bytes`).toBeLessThan(maxBytes);
+  });
+
+  it('compress-file is a manual skill, so the contract checks apply to it', () => {
+    expect(MANUAL_SKILLS.map((skill) => skill.name)).toContain('compress-file');
+  });
+
+  it('compress-file is routed from the skill map', () => {
+    expect(readFileSync(join(REPO_ROOT, 'skills', 'map', 'SKILL.md'), 'utf8')).toContain('compress-file');
   });
 });
 
