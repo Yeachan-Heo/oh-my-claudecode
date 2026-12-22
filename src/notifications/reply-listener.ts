@@ -724,12 +724,37 @@ let personaProviderEnv: Record<string, string> = {};
 const SCHEDULE_TICK_MS = 60_000;
 
 /** Runs the due jobs of every active adapter that can cold-send. */
-async function runScheduledTurns(log: (message: string) => void): Promise<void> {
+export async function runScheduledTurns(log: (message: string) => void): Promise<void> {
   for (const adapter of platformAdapters()) {
     const chat = chatAdapter(adapter.id);
     if (!chat || !isAdapterActivated(chat.id)) continue;
     await runDueChannelJobs(personaOptionsFor(chat, DEFAULT_STATE_DIR, { env: process.env, providerEnv: personaProviderEnv, log }), log);
   }
+}
+
+/**
+ * Starts the scheduled chat turns while the group persona is on: one tick every `intervalMs`, and a tick that is still
+ * running is skipped. Starts nothing and returns false while the persona is off. The timer stops when `signal` aborts.
+ */
+export function startScheduledChatTurns(
+  log: (message: string) => void,
+  signal: AbortSignal,
+  intervalMs = SCHEDULE_TICK_MS,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!groupPersonaEnabled(env)) return false;
+  let scheduling = false;
+  const scheduler = setInterval(() => {
+    if (scheduling) return;
+    scheduling = true;
+    runScheduledTurns(log)
+      .catch((error) => log(`ERROR: scheduled chat turns failed: ${String(error)}`))
+      .finally(() => {
+        scheduling = false;
+      });
+  }, intervalMs);
+  signal.addEventListener("abort", () => clearInterval(scheduler), { once: true });
+  return true;
 }
 
 /**
@@ -2892,20 +2917,8 @@ async function pollLoop(): Promise<void> {
     log(`${adapter.id} adapter listener started`);
   }
 
-  // Scheduled chat turns: checked once a minute while the group persona is on. A tick that is still running is skipped.
-  if (groupPersonaEnabled()) {
-    let scheduling = false;
-    const scheduler = setInterval(() => {
-      if (scheduling) return;
-      scheduling = true;
-      runScheduledTurns(log)
-        .catch((error) => log(`ERROR: scheduled chat turns failed: ${String(error)}`))
-        .finally(() => {
-          scheduling = false;
-        });
-    }, SCHEDULE_TICK_MS);
-    adapterAbort.signal.addEventListener("abort", () => clearInterval(scheduler), { once: true });
-  }
+  // Scheduled chat turns: checked once a minute while the group persona is on.
+  startScheduledChatTurns(log, adapterAbort.signal);
 
   // Graceful shutdown handlers
   const shutdown = () => {

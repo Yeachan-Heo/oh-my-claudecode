@@ -245,6 +245,67 @@ describe("scheduled sends", () => {
   });
 });
 
+describe("scheduled runs of several chats", () => {
+  it("runs a chat's due job while another chat holds its turn", async () => {
+    clock.now = new Date(2026, 11, 19, 8, 0);
+    await handleChatMessage({ ...message("u-admin", "Admin", "/schedule 30 9 * * * other chat"), chat: "room-2" }, options);
+    await handleChatMessage(message("u-admin", "Admin", "/schedule 0 9 * * * daily summary"), options);
+    clock.now = new Date(2026, 11, 19, 9, 30);
+    sent = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    options.runTurn = async (input) => {
+      turns.push(input);
+      if (input.prompt === "[Ala] hold") await gate;
+      return `answer to ${input.prompt}`;
+    };
+
+    const held = handleChatMessage(message("u-ala", "Ala", "hold"), options);
+    const dispatch = runDueChannelJobs(options);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sent).toEqual([{ chat: "room-2", text: "answer to other chat" }]);
+
+    release();
+    await Promise.all([held, dispatch]);
+    expect(sent.map((entry) => entry.text)).toEqual([
+      "answer to other chat",
+      "answer to [Ala] hold",
+      "answer to daily summary",
+    ]);
+  });
+
+  it("runs a job delayed by a turn once, and counts its next time from the run", async () => {
+    clock.now = new Date(2026, 11, 19, 8, 0);
+    await handleChatMessage(message("u-admin", "Admin", "/schedule */5 * * * * ping"), options);
+    clock.now = new Date(2026, 11, 19, 8, 5);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    options.runTurn = async (input) => {
+      turns.push(input);
+      if (input.prompt === "[Ala] hold") await gate;
+      return `answer to ${input.prompt}`;
+    };
+
+    const held = handleChatMessage(message("u-ala", "Ala", "hold"), options);
+    const dispatch = runDueChannelJobs(options);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    clock.now = new Date(2026, 11, 19, 8, 11);
+    release();
+    await Promise.all([held, dispatch]);
+
+    expect(turns.filter((turn) => turn.prompt === "ping")).toHaveLength(1);
+    expect(jobs()[0].nextRun).toBe(new Date(2026, 11, 19, 8, 15).toISOString());
+
+    clock.now = new Date(2026, 11, 19, 8, 12);
+    await runDueChannelJobs(options);
+    expect(turns.filter((turn) => turn.prompt === "ping")).toHaveLength(1);
+  });
+});
+
 describe("deliverAsync", () => {
   it("runs an async effect once and records it as sent", async () => {
     const store = openClaimStore(dir, "dummy", "default");

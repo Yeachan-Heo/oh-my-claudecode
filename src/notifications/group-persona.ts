@@ -270,6 +270,8 @@ export function headlessTurnRunner(options: HeadlessTurnOptions): TurnRunner {
       cwd: workDir,
       sessionsFile: join(input.chatDir, SESSIONS_FILE),
       claudeCommand: options.claudeCommand,
+      // The persona has no tools: it answers from the prompt and the channel memory, never from the files of the host.
+      allowedTools: [],
       appendSystemPrompt: input.context === "" ? undefined : input.context,
       env: options.providerEnv,
     });

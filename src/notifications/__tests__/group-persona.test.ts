@@ -396,6 +396,30 @@ describe("group persona: headless turn runner", () => {
     expect(second).toContain("--resume");
   });
 
+  it("gives the persona no tools: the full argument list has an empty --tools and no --allowedTools", async () => {
+    const bin = join(dir, "bin");
+    const argsFile = join(dir, "tools-args.txt");
+    mkdirSync(bin, { recursive: true });
+    const claude = join(bin, "claude-tools");
+    writeFileSync(claude, `#!/bin/sh\nprintf '%s\\n' "$@" > "${argsFile}"\necho "reply"\n`);
+    chmodSync(claude, 0o755);
+    const run = headlessTurnRunner({ claudeCommand: claude, providerEnv: {} });
+
+    await run({ sessionKey: "dummy:room-2#0", chatDir: join(dir, "chat-tools"), prompt: "[Ala] hi", context: "" });
+
+    expect(readFileSync(argsFile, "utf8").split("\n").slice(0, -1)).toEqual([
+      "--print",
+      "--permission-prompts",
+      "none",
+      "--tools",
+      "",
+      "--session-id",
+      routeSessionId("dummy:room-2#0"),
+      "--",
+      "[Ala] hi",
+    ]);
+  });
+
   it("names the chat directory without the characters a chat id may contain", () => {
     expect(chatDirName("group:g1")).toMatch(/^[A-Za-z0-9._-]+$/);
     expect(chatDirName("group:g1")).not.toBe(chatDirName("group_g1"));

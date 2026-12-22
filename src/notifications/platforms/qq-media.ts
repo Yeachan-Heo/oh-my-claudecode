@@ -14,6 +14,8 @@ import { postQqApi, qqBotSettings, qqChatPath, qqReplyFields } from "./qqbot.js"
 
 const MIB = 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 30_000;
+/** The upload carries the whole file as base64 in one body, so it gets more time than a plain API request. */
+const FILE_UPLOAD_TIMEOUT_MS = 120_000;
 /** QQ file types of the kinds: 1 image, 2 video, 3 voice, 4 file. */
 export const QQ_MEDIA_TYPE = { image: 1, video: 2, voice: 3, file: 4 } as const;
 export type QqMediaKind = keyof typeof QQ_MEDIA_TYPE;
@@ -72,7 +74,7 @@ export async function sendQqMedia(options: QqMediaOptions): Promise<Notification
         ? { file_type: QQ_MEDIA_TYPE.voice, voice_wav_url: loaded.url.href, srv_send_msg: false }
         : { file_type: QQ_MEDIA_TYPE[kind], url: loaded.url.href, srv_send_msg: false };
   try {
-    const uploaded = (await postQqApi(api, filesPath, upload, fetchImpl)) as { file_info?: unknown } | null;
+    const uploaded = (await postQqApi(api, filesPath, upload, fetchImpl, FILE_UPLOAD_TIMEOUT_MS)) as { file_info?: unknown } | null;
     if (typeof uploaded?.file_info !== "string") return fail("QQ Bot upload returned no file_info");
     await postQqApi(
       api,

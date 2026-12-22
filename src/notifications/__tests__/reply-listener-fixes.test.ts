@@ -59,12 +59,76 @@ import {
   recordDaemonStartIdentity,
   sendReplyInjectionSteps,
   SlackConnectionStateTracker,
+  runScheduledTurns,
   startReplyListener,
+  startScheduledChatTurns,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
+import { addChatJob } from "../channel-cron.js";
 
 const STATE_DIR = join(stateHome, "state");
+
+// The scheduled chat turns of the daemon: a due job of an active adapter is run and sent, and the tick runs only while the
+// group persona is on. The adapter is registered under its own id, so the other tests keep their sends apart.
+describe("scheduled chat turns in the daemon", () => {
+  const cronBin = join(stateHome, "cron-bin");
+  const cronSent: string[] = [];
+  const savedPathCron = process.env.PATH;
+  const cronRoom = join(STATE_DIR, "channels", "dummy-cron", chatDirName("room-1"));
+
+  beforeAll(() => {
+    mkdirSync(cronBin, { recursive: true });
+    writeFileSync(join(cronBin, "claude"), `#!/bin/sh\necho "cron answer"\n`, { mode: 0o755 });
+    registerPlatform({
+      id: "dummy-cron",
+      canColdSend: true,
+      send: async () => ({ platform: "dummy-cron", success: true }),
+      sendToChat: async (_chat, text) => {
+        cronSent.push(text);
+        return { platform: "dummy-cron", success: true };
+      },
+    });
+  });
+
+  beforeEach(() => {
+    cronSent.length = 0;
+    process.env.PATH = `${cronBin}:${savedPathCron}`;
+    process.env.OMC_DUMMY_CRON = "1";
+    rmSync(join(STATE_DIR, "channels", "dummy-cron"), { recursive: true, force: true });
+    mkdirSync(cronRoom, { recursive: true });
+    // Due at once: the yearly job of January 1st, last due in 2021.
+    addChatJob(cronRoom, "room-1", "0 0 1 1 *", "yearly summary", new Date(2020, 0, 2));
+  });
+
+  afterEach(() => {
+    process.env.PATH = savedPathCron;
+    delete process.env.OMC_DUMMY_CRON;
+  });
+
+  it("sends a due job of an active adapter once, and a second tick does not send it again", async () => {
+    await runScheduledTurns(() => {});
+    await runScheduledTurns(() => {});
+
+    expect(cronSent).toEqual(["cron answer"]);
+  });
+
+  it("runs the scheduled turns on each tick only while the group persona is on", async () => {
+    const off = new AbortController();
+    expect(startScheduledChatTurns(() => {}, off.signal, 10, {})).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(cronSent).toEqual([]);
+    off.abort();
+
+    const on = new AbortController();
+    expect(startScheduledChatTurns(() => {}, on.signal, 10, { OMC_CHANNEL_GROUP_PERSONA: "1" })).toBe(true);
+    for (let waited = 0; cronSent.length === 0 && waited < 5000; waited += 20) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    on.abort();
+    expect(cronSent).toEqual(["cron answer"]);
+  });
+});
 
 // The daemon's chat path: a message of a registered chat adapter goes through handleAdapterMessage. A stub `claude` on
 // PATH stands in for the model; the switch, the routes and the admin list are set per test.

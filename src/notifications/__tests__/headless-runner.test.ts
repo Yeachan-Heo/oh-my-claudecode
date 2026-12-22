@@ -98,6 +98,14 @@ describe("headless runner", () => {
     expect(calls()[0]).toEqual(expect.arrayContaining(["--allowedTools", "Read,Edit"]));
   });
 
+  it("gives a run with an empty tool list no tools: --tools with an empty value, and no --allowedTools", async () => {
+    await runHeadlessTurn({ ...options, allowedTools: [] });
+
+    expect(calls()).toEqual([
+      ["--print", "--permission-prompts", "none", "--tools", "", "--session-id", routeSessionId(options.routeKey), "--", "look at the issue"],
+    ]);
+  });
+
   it("refuses a tool name that would split into two tools", () => {
     expect(() => runHeadlessTurn({ ...options, allowedTools: ["Read,Bash"] })).toThrow();
     expect(() => runHeadlessTurn({ ...options, allowedTools: [""] })).toThrow();
@@ -126,9 +134,22 @@ describe("headless runner", () => {
   });
 
   it("takes the provider credentials out of an environment and returns them", () => {
-    const env: NodeJS.ProcessEnv = { PATH: "/bin", ANTHROPIC_API_KEY: "sk-test", AWS_REGION: "eu-central-1" };
+    const env: NodeJS.ProcessEnv = {
+      PATH: "/bin",
+      ANTHROPIC_API_KEY: "sk-test",
+      AWS_REGION: "eu-central-1",
+      CLAUDE_CODE_OAUTH_TOKEN: "oauth-test",
+      CLAUDE_CODE_USE_FOUNDRY: "1",
+      AWS_BEARER_TOKEN_BEDROCK: "bedrock-test",
+    };
 
-    expect(takeProviderAuthEnv(env)).toEqual({ ANTHROPIC_API_KEY: "sk-test", AWS_REGION: "eu-central-1" });
+    expect(takeProviderAuthEnv(env)).toEqual({
+      ANTHROPIC_API_KEY: "sk-test",
+      AWS_REGION: "eu-central-1",
+      CLAUDE_CODE_OAUTH_TOKEN: "oauth-test",
+      CLAUDE_CODE_USE_FOUNDRY: "1",
+      AWS_BEARER_TOKEN_BEDROCK: "bedrock-test",
+    });
     expect(env).toEqual({ PATH: "/bin" });
   });
 

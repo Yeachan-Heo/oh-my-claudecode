@@ -187,22 +187,32 @@ export async function runDueChannelJobs(options: PersonaOptions, log: (message: 
   const adapterDir = join(options.stateRoot, "channels", adapter.id);
   if (!existsSync(adapterDir)) return;
   const store = openClaimStore(options.stateRoot, adapter.id, CLAIM_ACCOUNT);
-  const now = options.now();
 
-  for (const entry of readdirSync(adapterDir, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.name === CLAIM_ACCOUNT) continue;
-    const dir = join(adapterDir, entry.name);
-    for (const job of readJobs(dir)) {
-      if (Date.parse(job.nextRun) > now.getTime()) continue;
-      await queueChatTurn(dir, async () => {
-        // The list was read before earlier jobs ran: a job removed meanwhile is not run.
-        if (!readJobs(dir).some((current) => current.id === job.id)) return;
-        await runJob(job, dir, store, options, now, log);
-      });
+  // Chats run side by side: a chat that holds its queue with a turn does not hold the due jobs of another chat.
+  const chats = readdirSync(adapterDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && entry.name !== CLAIM_ACCOUNT)
+    .map((entry) => join(adapterDir, entry.name))
+    .filter((dir) => readJobs(dir).some((job) => Date.parse(job.nextRun) <= options.now().getTime()));
+  await Promise.all(chats.map((dir) => runChatJobs(dir, store, options, log)));
+}
+
+/**
+ * The due jobs of one chat, one after the other, in the chat's queue. Each job reads the time when its turn in the queue
+ * comes: a job that waited behind a turn is run once, and its next time is counted from the run, not from the tick.
+ */
+function runChatJobs(dir: string, store: ClaimStore, options: PersonaOptions, log: (message: string) => void): Promise<void> {
+  return queueChatTurn(dir, async () => {
+    for (const { id } of readJobs(dir)) {
+      // Read again for each job: a job removed meanwhile is not run, and a job added meanwhile waits for the next tick.
+      const job = readJobs(dir).find((current) => current.id === id);
+      if (job === undefined) continue;
+      const at = options.now();
+      if (Date.parse(job.nextRun) > at.getTime()) continue;
+      await runJob(job, dir, store, options, at, log);
       // Only the time of this job moves. The list is read again, so jobs added or removed during the run survive.
-      setNextRun(dir, job.id, nextFire(parseCron(job.cron), now).toISOString());
+      setNextRun(dir, job.id, nextFire(parseCron(job.cron), at).toISOString());
     }
-  }
+  });
 }
 
 function setNextRun(dir: string, id: string, nextRun: string): void {

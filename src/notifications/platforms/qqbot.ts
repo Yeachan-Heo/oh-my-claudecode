@@ -217,20 +217,21 @@ export function qqChatPath(chat: string, leaf: "messages" | "files"): string | n
 
 /**
  * POSTs one JSON body to an API path with the bot's access token and returns the parsed response. Throws on a refused
- * request, so the caller decides what a failure means.
+ * request, so the caller decides what a failure means. `timeoutMs` bounds the whole request, body upload included.
  */
 export async function postQqApi(
   settings: QqBotSettings & { appId: string; clientSecret: string },
   path: string,
   body: unknown,
   fetchImpl: typeof fetch,
+  timeoutMs = REQUEST_TIMEOUT_MS,
 ): Promise<unknown> {
   const accessToken = await new QqBotToken(settings, fetchImpl).get();
   const response = await fetchImpl(`${settings.apiBase}${path}`, {
     method: "POST",
     headers: { Authorization: `QQBot ${accessToken}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.json().catch(() => null);

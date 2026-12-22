@@ -20,7 +20,9 @@ export const PROVIDER_AUTH_ENV: readonly string[] = [
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
   "ANTHROPIC_BASE_URL",
+  "CLAUDE_CODE_OAUTH_TOKEN",
   "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_FOUNDRY",
   "CLAUDE_CODE_USE_VERTEX",
   "ANTHROPIC_VERTEX_PROJECT_ID",
   "CLOUD_ML_REGION",
@@ -28,6 +30,7 @@ export const PROVIDER_AUTH_ENV: readonly string[] = [
   "AWS_ACCESS_KEY_ID",
   "AWS_SECRET_ACCESS_KEY",
   "AWS_SESSION_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK",
   "AWS_PROFILE",
   "AWS_REGION",
   "AWS_DEFAULT_REGION",
@@ -46,7 +49,7 @@ export interface HeadlessRunOptions {
   sessionsFile: string;
   /** The Claude Code command: `claude` in production, a stub in tests */
   claudeCommand: string;
-  /** Tools the run may use without asking. Widened only by configuration. */
+  /** Tools the run may use without asking. An empty list gives the run no tools at all. Widened only by configuration. */
   allowedTools?: readonly string[];
   /** Text appended to the system prompt of the run, for example the channel memory. Omitted when empty. */
   appendSystemPrompt?: string;
@@ -90,14 +93,15 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
     writeSessions(options.sessionsFile, sessions);
   }
 
+  // An empty list means no tools: `--tools ""` disables the built-in tools, which `--allowedTools` cannot express.
+  const toolArgs = tools.length === 0 ? ["--tools", ""] : ["--allowedTools", tools.join(",")];
   const systemArgs = options.appendSystemPrompt ? ["--append-system-prompt", options.appendSystemPrompt] : [];
   // "--" ends the options: a prompt that starts with a dash is text, never a flag of the run.
   const args = [
     "--print",
     "--permission-prompts",
     "none",
-    "--allowedTools",
-    tools.join(","),
+    ...toolArgs,
     ...sessionArgs,
     ...systemArgs,
     "--",
