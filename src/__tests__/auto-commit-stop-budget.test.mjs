@@ -3,13 +3,17 @@
 // that, so the failure cleanup (unstaging the turn's files) and the notice still run.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as autoCommit from '../../scripts/lib/auto-commit.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+// scripts/lib/hook-timeout.cjs: run.cjs ends a Windows hook this much before the manifest timeout.
+const WINDOWS_TIMEOUT_CUSHION_MS = 1500;
+// scripts/lib/hook-timeout.cjs: WINDOWS_GENERIC_STARTUP_MS, the hook process start on Windows.
+const WINDOWS_HOOK_START_MS = 600;
 
 describe('turn commit inside the Stop hook budget', () => {
   it('gives the git commit less time than the Stop auto-commit hook timeout', () => {
@@ -18,7 +22,10 @@ describe('turn commit inside the Stop hook budget', () => {
     const entry = entries.find((hook) => hook.args?.some((arg) => arg.endsWith('/scripts/auto-commit.mjs')));
     expect(entry).toBeDefined();
     expect(autoCommit.COMMIT_TIMEOUT_MS).toBeGreaterThan(0);
-    expect(autoCommit.COMMIT_TIMEOUT_MS).toBeLessThanOrEqual((entry.timeout - 2) * 1000);
+    // The budget, the index restore after a failure and the Windows hook start must fit the Windows kill point.
+    expect(autoCommit.COMMIT_TIMEOUT_MS + autoCommit.RESTORE_TIMEOUT_MS + WINDOWS_HOOK_START_MS).toBeLessThanOrEqual(
+      entry.timeout * 1000 - WINDOWS_TIMEOUT_CUSHION_MS,
+    );
   });
 });
 
@@ -60,6 +67,29 @@ describe('turn commit behaviour in a temporary repository', () => {
   }
 
   const turn = { sessionId: 's1', turn: 1, prompt: 'edit', startDirty: {} };
+
+  it('commits a rename and a deletion by their paths', () => {
+    const dir = repo();
+    git(dir, ['mv', 'a.txt', 'renamed.txt']);
+    rmSync(join(dir, 'pages', 'd.ts'));
+
+    expect(autoCommit.commitTurnChanges(dir, turn)).toEqual({ committed: true, failed: false });
+    expect(git(dir, ['ls-tree', '-r', '--name-only', 'HEAD']).split('\n').sort()).toEqual(['pages/[id].ts', 'renamed.txt']);
+  });
+
+  it.skipIf(process.platform === 'win32')('skips a nested repository and a directory symlink, and commits the file beside them', () => {
+    const dir = repo();
+    git(dir, ['init', '-q', 'nested']);
+    symlinkSync(join(dir, 'pages'), join(dir, 'link'), 'dir');
+    writeFileSync(join(dir, 'a.txt'), 'turn edit\n');
+
+    expect(autoCommit.commitTurnChanges(dir, turn)).toEqual({ committed: true, failed: false });
+    const files = git(dir, ['ls-tree', '-r', '--name-only', 'HEAD']).split('\n');
+    expect(files).toContain('a.txt');
+    expect(files).toContain('link');
+    expect(files.some((file) => file.startsWith('nested'))).toBe(false);
+    expect(git(dir, ['status', '--porcelain'])).toContain('?? nested/');
+  });
 
   it('commits nothing and leaves the index alone during a merge', () => {
     const dir = repo();
