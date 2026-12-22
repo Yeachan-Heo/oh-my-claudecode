@@ -67,17 +67,18 @@ async function confirmHuddleJoin(driver: PageDriver): Promise<HuddleResult> {
   let gone = 0;
   for (;;) {
     if (ADMISSION_TEXT.test(await driver.text())) return { status: 'manual', manualAction: 'slack-admission-required' };
+    // A microphone that is not drawn yet is read again on the next poll. Only a poll that reads it muted counts toward
+    // the settle window, so a null read is never taken for muted.
     const micOn = await readToggle(driver, mic);
-    if (micOn === null) throw new Error('microphone state is not readable after joining the huddle');
     if (micOn) await setToggle(driver, 'microphone', mic, false);
     // A hidden button left in the page does not count as on the page.
     if (await driver.visible(join)) {
       gone = 0;
-      if (Date.now() >= deadline) throw new Error('slack huddle join not confirmed: the join button is still on the page');
     } else {
-      gone += 1;
+      gone = micOn === false ? gone + 1 : 0;
       if (gone >= JOIN_SETTLE_POLLS) return { status: 'joined', muted: true };
     }
+    if (Date.now() >= deadline) throw new Error('slack huddle join not confirmed before the deadline');
     await sleep(POLL_MS);
   }
 }

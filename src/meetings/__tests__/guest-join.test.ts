@@ -69,7 +69,8 @@ describe('joinAsGuest (Teams)', () => {
 
   it('waits for the form the client draws after the page loads, then fills it and joins', async () => {
     const page = new FakePage({}, 'Join now');
-    page.later(5, (p) => {
+    // The old flow read the page 5 times before it looked for the name field: the form comes well after that.
+    page.later(20, (p) => {
       Object.assign(p.elements, teamsForm({ [TEAMS.join]: { onClick: leaveOnJoin } }));
     });
     expect(await runFlow(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({ status: 'joined' });
