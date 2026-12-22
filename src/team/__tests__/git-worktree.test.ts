@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readdirSync, readFileSync, symlinkSync } from 'fs';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import {
@@ -12,6 +12,7 @@ import {
   installWorktreeRootAgents,
   restoreWorktreeRootAgents,
   prepareWorkerWorktreeForRemoval,
+  workerWorktreeChanged,
 } from '../git-worktree.js';
 
 describe('git-worktree', () => {
@@ -271,6 +272,31 @@ describe('git-worktree', () => {
       expect(() => removeWorkerWorktree(teamName, 'worker-agents-edited', repoDir)).toThrow(/agents_dirty/);
       expect(existsSync(info.path)).toBe(true);
       expect(readFileSync(agentsPath, 'utf-8')).toBe('worker edited instructions\n');
+    });
+  });
+
+  describe('workerWorktreeChanged', () => {
+    it('ignores generated session state under .omc/state/sessions', () => {
+      const info = createWorkerWorktree(teamName, 'worker-readonly', repoDir);
+      expect(workerWorktreeChanged(repoDir, teamName, 'worker-readonly', info.path)).toBe(false);
+      const sessionFile = join(info.path, '.omc', 'state', 'sessions', 'sess-1', 'read-dedup-main.json');
+      mkdirSync(dirname(sessionFile), { recursive: true });
+      writeFileSync(sessionFile, '{}');
+      expect(workerWorktreeChanged(repoDir, teamName, 'worker-readonly', info.path)).toBe(false);
+      writeFileSync(join(info.path, 'source.ts'), 'changed\n');
+      expect(workerWorktreeChanged(repoDir, teamName, 'worker-readonly', info.path)).toBe(true);
+    });
+
+    it('uses an explicit per-task baseline commit instead of the worktree creation commit', () => {
+      const info = createWorkerWorktree(teamName, 'worker-task-baseline', repoDir);
+      writeFileSync(join(info.path, 'source.ts'), 'changed\n');
+      execFileSync('git', ['add', 'source.ts'], { cwd: info.path, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'task A'], { cwd: info.path, stdio: 'pipe' });
+      const taskBase = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: info.path, encoding: 'utf-8' }).trim();
+      expect(workerWorktreeChanged(repoDir, teamName, 'worker-task-baseline', info.path)).toBe(true);
+      expect(workerWorktreeChanged(repoDir, teamName, 'worker-task-baseline', info.path, taskBase)).toBe(false);
+      writeFileSync(join(info.path, 'next.ts'), 'task B\n');
+      expect(workerWorktreeChanged(repoDir, teamName, 'worker-task-baseline', info.path, taskBase)).toBe(true);
     });
   });
 
