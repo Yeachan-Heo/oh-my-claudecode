@@ -589,6 +589,152 @@ describe('omc session export', () => {
   });
 });
 
+// A session started in a subdirectory of the repository is stored under the encoded subdirectory.
+const SUBDIR = resolve(repoRoot, 'src');
+
+function subdirTranscript(sessionId: string, rows: Row[]): void {
+  writeJsonl(join(root, 'claude', 'projects', encodeProjectPath(SUBDIR), `${sessionId}.jsonl`), rows);
+}
+
+describe('omc session commands from a subdirectory of the repository', () => {
+  it('timeline finds a session stored under the subdirectory', async () => {
+    subdirTranscript(SESSION, timelineRows());
+    const logger = newLogger();
+
+    const code = await sessionTimelineCommand(SESSION, { workingDirectory: SUBDIR, json: true }, logger);
+
+    expect(code).toBe(0);
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(JSON.parse(String(logger.log.mock.calls[0][0]))).toHaveLength(7);
+  });
+
+  it('turns finds a session stored under the subdirectory', async () => {
+    subdirTranscript(SESSION, turnRows());
+    const logger = newLogger();
+
+    const code = await sessionTurnsCommand(SESSION, { workingDirectory: SUBDIR, json: true }, logger);
+
+    expect(code).toBe(0);
+    expect(logger.error).not.toHaveBeenCalled();
+    expect((JSON.parse(String(logger.log.mock.calls[0][0])) as { turns: TurnJson[] }).turns).toHaveLength(2);
+  });
+
+  it('usage without --session counts the sessions stored under the subdirectory', async () => {
+    subdirTranscript(SESSION, usageRows());
+    subdirTranscript('session-b', timelineRows('session-b'));
+    const logger = newLogger();
+
+    const code = await sessionUsageCommand({ workingDirectory: SUBDIR, json: true }, logger);
+
+    expect(code).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as UsageJson;
+    expect(parsed.sessions.map((session) => session.sessionId).sort()).toEqual([SESSION, 'session-b']);
+  });
+
+  it('compare finds both sessions stored under the subdirectory', async () => {
+    subdirTranscript(SESSION, turnRows());
+    subdirTranscript('session-b', turnRows('session-b'));
+    const logger = newLogger();
+
+    const code = await sessionCompareCommand(SESSION, 'session-b', { workingDirectory: SUBDIR }, logger);
+
+    expect(code).toBe(0);
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('export finds a session stored under the subdirectory', async () => {
+    subdirTranscript(SESSION, exportRows());
+    const logger = newLogger();
+
+    const code = await sessionExportCommand(SESSION, { workingDirectory: SUBDIR }, logger);
+
+    expect(code).toBe(0);
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(String(logger.log.mock.calls[0][0])).toContain('## Turn 1');
+  });
+});
+
+// Rows as Claude Code writes them. A task notification is a user-role row with origin.kind task-notification and
+// promptSource system, and its text starts with the system marker; an older form carries only the bare envelope.
+function taskNotificationRow(sessionId: string, ts: string): Row {
+  return {
+    type: 'user',
+    sessionId,
+    cwd: repoRoot,
+    timestamp: ts,
+    origin: { kind: 'task-notification', producer: 'session-task' },
+    promptSource: 'system',
+    message: {
+      role: 'user',
+      content: '[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\n\n<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>',
+    },
+  };
+}
+
+function bareTaskNotificationRow(sessionId: string, ts: string): Row {
+  return {
+    type: 'user', sessionId, cwd: repoRoot, timestamp: ts,
+    message: { role: 'user', content: '<task-notification>\n<task-id>b2</task-id>\n<status>completed</status>\n</task-notification>' },
+  };
+}
+
+function interruptionRow(sessionId: string, ts: string): Row {
+  return {
+    type: 'user', sessionId, cwd: repoRoot, timestamp: ts,
+    message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] },
+  };
+}
+
+describe('system notices are not user turns', () => {
+  function noticeRows(sessionId = SESSION): Row[] {
+    return [
+      prompt(sessionId, '2026-03-09T10:00:00.000Z', 'one'),
+      assistant(sessionId, '2026-03-09T10:00:01.000Z', 'n1', [text('working')]),
+      taskNotificationRow(sessionId, '2026-03-09T10:00:02.000Z'),
+      interruptionRow(sessionId, '2026-03-09T10:00:03.000Z'),
+      assistant(sessionId, '2026-03-09T10:00:04.000Z', 'n2', [text('more')]),
+      bareTaskNotificationRow(sessionId, '2026-03-09T10:00:05.000Z'),
+      prompt(sessionId, '2026-03-09T10:00:06.000Z', 'two'),
+      assistant(sessionId, '2026-03-09T10:00:07.000Z', 'n3', [text('done')]),
+    ];
+  }
+
+  it('turns counts two turns and keeps the answers of the notices inside the turn they follow', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), noticeRows());
+    const logger = newLogger();
+
+    await sessionTurnsCommand(SESSION, { workingDirectory: repoRoot, json: true }, logger);
+
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as { turns: TurnJson[] };
+    expect(parsed.turns.map((turn) => turn.responseChars)).toEqual([11, 4]);
+  });
+
+  it('timeline has no prompt event for a notice or an interruption', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), noticeRows());
+    const logger = newLogger();
+
+    await sessionTimelineCommand(SESSION, { workingDirectory: repoRoot, json: true }, logger);
+
+    const events = JSON.parse(String(logger.log.mock.calls[0][0])) as TimelineJson[];
+    expect(events.filter((event) => event.kind === 'prompt')).toHaveLength(2);
+  });
+
+  it('export writes the typed prompts as the user lines and no notice text', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), noticeRows());
+    const logger = newLogger();
+
+    await sessionExportCommand(SESSION, { workingDirectory: repoRoot }, logger);
+
+    const markdown = String(logger.log.mock.calls[0][0]);
+    expect(markdown.match(/^## Turn /gm)).toHaveLength(2);
+    expect(markdown).toContain('User: one');
+    expect(markdown).toContain('User: two');
+    expect(markdown).not.toContain('task-notification');
+    expect(markdown).not.toContain('SYSTEM NOTIFICATION');
+    expect(markdown).not.toContain('Request interrupted');
+  });
+});
+
 describe('transcript reader probe', () => {
   it('--stats counts usage rows, repeated message ids, sidechain rows and compaction rows', () => {
     const file = join(projectDir, `${SESSION}.jsonl`);
