@@ -71,7 +71,7 @@ describe('Builtin Skills', () => {
   describe('createBuiltinSkills()', () => {
     it('should return correct number of skills (120 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 122 entries: 120 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + session-audit + aside + import-session + migrate-config + ui-design-qa) + 2 aliases (cancel-ralph, psm)
+      // 122 entries: 120 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + session-audit + streamdeck-cmux + aside + import-session + migrate-config + ui-design-qa) + 2 aliases (cancel-ralph, psm)
       expect(skills).toHaveLength(122);
     });
 
@@ -230,6 +230,7 @@ describe('Builtin Skills', () => {
         'statechart',
         'show-me-your-work',
         'skill',
+        'streamdeck-cmux',
         'skillify',
         'task-list',
         'tdd',
@@ -1029,7 +1030,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 120 canonical skills: 88 + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + session-audit + aside + import-session + migrate-config + ui-design-qa.
+      // 120 canonical skills: 88 + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + session-audit + streamdeck-cmux + aside + import-session + migrate-config + ui-design-qa.
       expect(names).toHaveLength(120);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
