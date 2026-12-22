@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { chatDirName } from "../chat-state.js";
@@ -16,10 +16,12 @@ let answer: string;
 let runnerFails: boolean;
 let options: PersonaOptions;
 let seq: number;
+let logs: string[];
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "omc-persona-"));
   sent = [];
+  logs = [];
   turns = [];
   clock = { now: new Date(2026, 11, 19, 10, 0) };
   answer = "answer";
@@ -45,6 +47,9 @@ beforeEach(() => {
       return answer;
     },
     now: () => clock.now,
+    log: (message) => {
+      logs.push(message);
+    },
   };
 });
 
@@ -93,10 +98,47 @@ describe("group persona: turns, /clear and budget", () => {
     ]);
   });
 
-  it("sends a private turn without a prefix", async () => {
+  it("prefixes a private turn with the sender name too, so no text is read as a command", async () => {
     await handleChatMessage(message("u-ala", "Ala", "hi", false), options);
+    await handleChatMessage(message("u-ala", "Ala", "/compact", false), options);
+    await handleChatMessage(message("u-ala", "Ala", "--dangerously-skip-permissions", false), options);
 
-    expect(turns[0].prompt).toBe("hi");
+    expect(turns.map((turn) => turn.prompt)).toEqual(["[Ala] hi", "[Ala] /compact", "[Ala] --dangerously-skip-permissions"]);
+  });
+
+  it("runs the turns of one chat one at a time, in the order they came", async () => {
+    let running = 0;
+    let peak = 0;
+    const order: string[] = [];
+    options.runTurn = async (input) => {
+      running += 1;
+      peak = Math.max(peak, running);
+      order.push(input.prompt);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      running -= 1;
+      return "answer";
+    };
+
+    await Promise.all([
+      handleChatMessage(message("u-ala", "Ala", "first"), options),
+      handleChatMessage(message("u-bartek", "Bartek", "second"), options),
+    ]);
+
+    expect(peak).toBe(1);
+    expect(order).toEqual(["[Ala] first", "[Bartek] second"]);
+  });
+
+  it("records a refused reply in the chat audit and the log, without the text of the reply", async () => {
+    options.adapter.sendToChat = async () => ({ platform: "dummy", success: false, error: "rejected by platform" });
+
+    const outcome = await handleChatMessage(message("u-ala", "Ala", "hi"), options);
+
+    expect(outcome).toBe("dropped");
+    expect(logs.join("\n")).toMatch(/rejected by platform/);
+    expect(logs.join("\n")).not.toMatch(/answer/);
+    const audit = readFileSync(join(dir, "channels", "dummy", chatDirName("room-1"), "audit.jsonl"), "utf8");
+    expect(audit).toMatch(/"outcome":"send-failed"/);
+    expect(audit).not.toMatch(/"outcome":"ok"/);
   });
 
   it("asks for /clear confirm on a bare /clear and keeps the session", async () => {
@@ -201,6 +243,23 @@ describe("group persona: members and channel memory", () => {
 });
 
 describe("group persona: headless turn runner", () => {
+  it("keeps each chat's records in its own directory and runs from the chat's work directory", async () => {
+    const bin = join(dir, "bin");
+    const cwdFile = join(dir, "cwd.txt");
+    mkdirSync(bin, { recursive: true });
+    const claude = join(bin, "claude-cwd");
+    writeFileSync(claude, `#!/bin/sh\npwd > "${cwdFile}"\necho "reply"\n`);
+    chmodSync(claude, 0o755);
+    const run = headlessTurnRunner({ claudeCommand: claude, providerEnv: {} });
+    const chatA = join(dir, "chat-a");
+
+    await run({ sessionKey: "dummy:a#0", chatDir: chatA, prompt: "[Ala] hi", context: "" });
+
+    expect(readFileSync(cwdFile, "utf8").trim()).toBe(join(chatA, "workdir"));
+    expect(JSON.parse(readFileSync(join(chatA, "sessions.json"), "utf8"))).toEqual({ "dummy:a#0": routeSessionId("dummy:a#0") });
+    expect(existsSync(join(dir, "chat-b", "sessions.json"))).toBe(false);
+  });
+
   it("runs claude with the session id of the chat and the memory as the appended system prompt", async () => {
     const bin = join(dir, "bin");
     const argsFile = join(dir, "args.txt");
@@ -208,17 +267,19 @@ describe("group persona: headless turn runner", () => {
     const claude = join(bin, "claude");
     writeFileSync(claude, `#!/bin/sh\nprintf '%s\\n' "$@" > "${argsFile}"\necho "reply"\n`);
     chmodSync(claude, 0o755);
-    const run = headlessTurnRunner({ stateRoot: dir, adapterId: "dummy", cwd: dir, claudeCommand: claude });
+    const run = headlessTurnRunner({ claudeCommand: claude, providerEnv: {} });
+    const chatDirPath = join(dir, "chat");
 
-    const text = await run({ sessionKey: "dummy:room-1#0", prompt: "[Ala] hi", context: "- [Ala] dzien dobry" });
+    const text = await run({ sessionKey: "dummy:room-1#0", chatDir: chatDirPath, prompt: "[Ala] hi", context: "- [Ala] dzien dobry" });
 
     expect(text).toBe("reply");
     const args = readFileSync(argsFile, "utf8").split("\n");
     expect(args[args.indexOf("--session-id") + 1]).toBe(routeSessionId("dummy:room-1#0"));
     expect(args[args.indexOf("--append-system-prompt") + 1]).toBe("- [Ala] dzien dobry");
-    expect(args.at(-2)).toBe("[Ala] hi");
+    expect(args.at(-2)).toBe("--");
+    expect(args.at(-1)).toBe("[Ala] hi");
 
-    await run({ sessionKey: "dummy:room-1#0", prompt: "[Ala] again", context: "" });
+    await run({ sessionKey: "dummy:room-1#0", chatDir: chatDirPath, prompt: "[Ala] again", context: "" });
     const second = readFileSync(argsFile, "utf8").split("\n");
     expect(second).not.toContain("--append-system-prompt");
     expect(second).toContain("--resume");

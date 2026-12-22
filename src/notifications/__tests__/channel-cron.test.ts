@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { jobClaimKey, nextFire, parseCron, runDueChannelJobs, type ChatJob } from "../channel-cron.js";
+import { addChatJob, jobClaimKey, nextFire, parseCron, runDueChannelJobs, type ChatJob } from "../channel-cron.js";
 import { chatDirName } from "../chat-state.js";
 import { claimDelivery, claimStatus, deliverAsync, markSending, openClaimStore } from "../delivery-claims.js";
 import { handleChatMessage, type PersonaOptions, type TurnInput } from "../group-persona.js";
@@ -42,6 +42,7 @@ beforeEach(() => {
       return "scheduled answer";
     },
     now: () => clock.now,
+    log: () => {},
   };
 });
 
@@ -120,6 +121,28 @@ describe("/schedule", () => {
   });
 });
 
+describe("/schedule list and /unschedule", () => {
+  it("lists the chat's jobs, removes one by id for an admin only, and a removed job does not run", async () => {
+    await handleChatMessage(message("u-admin", "Admin", "/schedule 0 9 * * * daily summary"), options);
+    const id = jobs()[0].id;
+
+    await handleChatMessage(message("u-admin", "Admin", "/schedule list"), options);
+    expect(lastSent()).toContain(id);
+
+    await handleChatMessage(message("u-ala", "Ala", `/unschedule ${id}`), options);
+    expect(lastSent()).toMatch(/not allowed/);
+    expect(jobs()).toHaveLength(1);
+
+    await handleChatMessage(message("u-admin", "Admin", `/unschedule ${id}`), options);
+    expect(lastSent()).toBe(`unscheduled ${id}`);
+    expect(jobs()).toHaveLength(0);
+
+    clock.now = new Date(2026, 11, 19, 9, 30);
+    await runDueChannelJobs(options);
+    expect(turns).toHaveLength(0);
+  });
+});
+
 describe("scheduled sends", () => {
   beforeEach(async () => {
     await handleChatMessage(message("u-admin", "Admin", "/schedule 0 9 * * * daily summary"), options);
@@ -157,6 +180,59 @@ describe("scheduled sends", () => {
     expect(sent).toHaveLength(0);
     expect(turns).toHaveLength(0);
     expect(claimStatus(store, jobClaimKey(job))).toBe("unknown");
+  });
+
+  it("keeps a job claimed while its run is in progress, so a restart during the run replays it", async () => {
+    const store = openClaimStore(dir, "dummy", "default");
+    const job = jobs()[0];
+    let duringRun: string | undefined;
+    options.runTurn = async (input) => {
+      turns.push(input);
+      duringRun = claimStatus(store, jobClaimKey(job));
+      return "scheduled answer";
+    };
+
+    await runDueChannelJobs(options);
+
+    expect(duringRun).toBe("claimed");
+    expect(sent).toEqual([{ chat: "room-1", text: "scheduled answer" }]);
+  });
+
+  it("keeps a job that was added while a run was in progress", async () => {
+    options.runTurn = async (input) => {
+      turns.push(input);
+      addChatJob(input.chatDir, "room-1", "0 18 * * *", "evening", clock.now);
+      return "scheduled answer";
+    };
+
+    await runDueChannelJobs(options);
+
+    expect(jobs().map((job) => job.prompt).sort()).toEqual(["daily summary", "evening"]);
+    expect(jobs().find((job) => job.prompt === "daily summary")?.nextRun).toBe(new Date(2026, 11, 20, 9, 0).toISOString());
+  });
+
+  it("runs a scheduled turn only after the chat turn in progress", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const order: string[] = [];
+    options.runTurn = async (input) => {
+      turns.push(input);
+      order.push(`start ${input.prompt}`);
+      if (input.prompt === "[Ala] hold") await gate;
+      order.push(`end ${input.prompt}`);
+      return "answer";
+    };
+
+    const chatTurn = handleChatMessage(message("u-ala", "Ala", "hold"), options);
+    const dispatch = runDueChannelJobs(options);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(order).toEqual(["start [Ala] hold"]);
+
+    release();
+    await Promise.all([chatTurn, dispatch]);
+    expect(order).toEqual(["start [Ala] hold", "end [Ala] hold", "start daily summary", "end daily summary"]);
   });
 
   it("sends nothing while the adapter cannot cold-send", async () => {

@@ -128,6 +128,27 @@ export function readChannelMemory(dir: string): string {
   return firstBreak === -1 ? tail : tail.slice(firstBreak + 1);
 }
 
+/** The tail of the queued turns of each chat directory. Settled tails are removed, so the map holds only busy chats. */
+const chatQueues = new Map<string, Promise<void>>();
+
+/**
+ * Runs `task` once every task queued before it for the same chat directory has settled. Turns of a chat and its
+ * scheduled runs share this queue, so one chat runs one `claude` at a time and a session is never resumed while its
+ * first run is still starting.
+ */
+export function queueChatTurn<T>(dir: string, task: () => Promise<T>): Promise<T> {
+  const run = (chatQueues.get(dir) ?? Promise.resolve()).then(task);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  chatQueues.set(dir, tail);
+  void tail.then(() => {
+    if (chatQueues.get(dir) === tail) chatQueues.delete(dir);
+  });
+  return run;
+}
+
 /** The last `limit` entries of the audit log, oldest first. */
 export function readAudit(dir: string, limit: number): AuditEntry[] {
   const path = join(dir, AUDIT_FILE);

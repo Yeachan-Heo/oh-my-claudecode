@@ -1,19 +1,22 @@
 /**
- * Group persona for chat adapters: one session per chat (the route key has no sender), every turn of a group chat
- * prefixed with the sender's name, and chat commands. A command is answered without a run. The runs go through a
- * TurnRunner; production runs `claude --print` per chat with headlessTurnRunner.
+ * Group persona for chat adapters: one session per chat (the route key has no sender), every turn prefixed with the
+ * sender's name, and chat commands. A command is answered without a run. The turns of a chat run one at a time, and
+ * the scheduled runs of the chat wait in the same queue. Each chat keeps its own state directory: its session records
+ * and a fixed work directory, so a restart from another project resumes the same sessions in the same place.
+ * The runs go through a TurnRunner; production runs `claude --print` per chat with headlessTurnRunner.
  *
  * Switches: OMC_CHANNEL_GROUP_PERSONA=1 turns the layer on; OMC_CHANNEL_GROUP_ADMINS lists the logins that may
- * clear the session and schedule sends.
+ * clear the session and manage the schedules.
  */
 
 import { mkdirSync } from "fs";
-import { dirname, join } from "path";
+import { join } from "path";
 import {
   appendAudit,
   appendChannelMemory,
   chatDir,
   consumeRun,
+  queueChatTurn,
   readAudit,
   readChannelMemory,
   readChatState,
@@ -24,7 +27,7 @@ import {
 import { runHeadlessTurn } from "./headless-runner.js";
 import type { InboundMessage } from "./inbound-router.js";
 import { redactTokens } from "./redact.js";
-import { addChatJob, type ChatJob } from "./channel-cron.js";
+import { addChatJob, listChatJobs, removeChatJob, type ChatJob } from "./channel-cron.js";
 import type { ChatAdapter } from "./platforms/registry.js";
 import type { NotificationResult } from "./types.js";
 
@@ -32,12 +35,16 @@ import type { NotificationResult } from "./types.js";
 export const DEFAULT_MAX_RUNS_PER_DAY = 50;
 const AUDIT_SHOWN = 50;
 const CLEAR_CONFIRM_REQUEST = "send /clear confirm";
+/** The session records of one chat, inside its state directory. */
+const SESSIONS_FILE = "sessions.json";
+/** The directory the runs of one chat start in, inside its state directory. */
+const WORK_DIR = "workdir";
 
 export function groupPersonaEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.OMC_CHANNEL_GROUP_PERSONA === "1";
 }
 
-/** Logins allowed to clear a session and to schedule sends: a comma list, blanks ignored. */
+/** Logins allowed to clear a session and to manage the schedules: a comma list, blanks ignored. */
 export function groupAdmins(env: NodeJS.ProcessEnv = process.env): string[] {
   return (env.OMC_CHANNEL_GROUP_ADMINS ?? "")
     .split(",")
@@ -48,7 +55,9 @@ export function groupAdmins(env: NodeJS.ProcessEnv = process.env): string[] {
 export interface TurnInput {
   /** Names the session of the chat: the same key for every sender of the chat and generation. */
   sessionKey: string;
-  /** The text of the turn. A group turn starts with `[<sender>] `. */
+  /** The state directory of the chat: its session records and work directory live here. */
+  chatDir: string;
+  /** The text of the turn. It always starts with `[<sender>] `. */
   prompt: string;
   /** Text added to the system prompt of the run; empty when there is none. */
   context: string;
@@ -60,11 +69,13 @@ export type TurnRunner = (input: TurnInput) => Promise<string>;
 export interface PersonaOptions {
   stateRoot: string;
   adapter: ChatAdapter;
-  /** Logins that may run admin commands (`/clear confirm`, `/schedule`). */
+  /** Logins that may run admin commands (`/clear confirm`, `/schedule`, `/unschedule`). */
   admins: readonly string[];
   maxRunsPerDay: number;
   runTurn: TurnRunner;
   now: () => Date;
+  /** Receives a line for each reply the adapter refused. The line never contains the text of the reply. */
+  log: (message: string) => void;
 }
 
 /**
@@ -83,10 +94,10 @@ export async function handleChatMessage(message: InboundMessage, options: Person
     state.members = members;
     writeChatState(dir, state);
   }
-  // An answer is delivered when it was sent; a refusal or a failure is dropped, whether or not its text was sent.
-  const reply = (body: string): Promise<"delivered" | "dropped"> => sendReply(options.adapter, message.chat, body);
+  const reply = async (body: string): Promise<"delivered" | "dropped"> =>
+    (await sendReply(options, message.chat, body)).success ? "delivered" : "dropped";
   const refuse = async (body: string): Promise<"dropped"> => {
-    await sendReply(options.adapter, message.chat, body);
+    await sendReply(options, message.chat, body);
     return "dropped";
   };
 
@@ -112,6 +123,25 @@ export async function handleChatMessage(message: InboundMessage, options: Person
     if (line === "") return refuse("usage: /remember <text>");
     appendChannelMemory(dir, `[${who}] ${line}`);
     return reply("remembered");
+  }
+  if (text === "/schedule list") {
+    if (!admin) {
+      appendAudit(dir, { sender: who, kind: "schedule", outcome: "refused", detail: "not an admin" }, now);
+      return refuse("not allowed: /schedule list needs an admin login");
+    }
+    const jobs = listChatJobs(dir);
+    return reply(jobs.length > 0 ? jobs.map((job) => `${job.id} ${job.cron}, next ${job.nextRun}`).join("\n") : "no scheduled jobs");
+  }
+  if (text === "/unschedule" || text.startsWith("/unschedule ")) {
+    if (!admin) {
+      appendAudit(dir, { sender: who, kind: "schedule", outcome: "refused", detail: "not an admin" }, now);
+      return refuse("not allowed: /unschedule needs an admin login");
+    }
+    const id = text.slice("/unschedule".length).trim();
+    if (id === "") return refuse("usage: /unschedule <id>");
+    const removed = removeChatJob(dir, id);
+    appendAudit(dir, { sender: who, kind: "schedule", outcome: removed ? "removed" : "not-found", detail: id }, now);
+    return reply(removed ? `unscheduled ${id}` : `no scheduled job ${id}`);
   }
   if (text === "/schedule" || text.startsWith("/schedule ")) {
     const args = parseScheduleArgs(text.slice("/schedule".length).trim());
@@ -141,73 +171,109 @@ export async function handleChatMessage(message: InboundMessage, options: Person
     return reply(lines.length > 0 ? lines.join("\n") : "no entries");
   }
 
+  return queueChatTurn(dir, () => runChatTurn(message, dir, who, now, options));
+}
+
+/** One turn of a chat: the budget, the run, then the answer. Called only from the chat's queue. */
+async function runChatTurn(
+  message: InboundMessage,
+  dir: string,
+  who: string,
+  now: Date,
+  options: PersonaOptions,
+): Promise<"delivered" | "dropped"> {
   if (!consumeRun(dir, now, options.maxRunsPerDay)) {
     appendAudit(dir, { sender: who, kind: "turn", outcome: "budget-exceeded", detail: `limit ${options.maxRunsPerDay} per day` }, now);
-    return refuse("daily run limit for this chat is reached");
+    await sendReply(options, message.chat, "daily run limit for this chat is reached");
+    return "dropped";
   }
 
-  const prompt = message.group === true ? `[${who}] ${message.text}` : message.text;
+  // Read after the queue reached this turn, so a `/clear confirm` that came before it is in effect.
+  const state = readChatState(dir);
   let answer: string;
   try {
     answer = await options.runTurn({
       sessionKey: sessionKeyFor(options.adapter.id, message.chat, state.generation),
-      prompt,
+      chatDir: dir,
+      prompt: `[${who}] ${message.text}`,
       context: readChannelMemory(dir),
     });
   } catch (error) {
     const detail = redactTokens(error instanceof Error ? error.message : String(error));
     appendAudit(dir, { sender: who, kind: "turn", outcome: "error", detail }, now);
-    return refuse("OMC could not answer this message. The chat audit has the failure.");
+    await sendReply(options, message.chat, "OMC could not answer this message. The chat audit has the failure.");
+    return "dropped";
   }
   if (answer.trim() === "") {
     appendAudit(dir, { sender: who, kind: "turn", outcome: "empty", detail: "" }, now);
     return "dropped";
   }
+  const sent = await sendReply(options, message.chat, answer);
+  if (!sent.success) {
+    appendAudit(dir, { sender: who, kind: "turn", outcome: "send-failed", detail: redactTokens(sent.error ?? "send failed") }, now);
+    return "dropped";
+  }
   appendAudit(dir, { sender: who, kind: "turn", outcome: "ok", detail: "" }, now);
-  return reply(answer);
+  return "delivered";
+}
+
+export interface PersonaWiring {
+  /** The environment the switches and the admin list are read from. */
+  env: NodeJS.ProcessEnv;
+  /** Provider credentials for the `claude` runs only (see takeProviderAuthEnv). */
+  providerEnv: Record<string, string>;
+  log: (message: string) => void;
 }
 
 /** The persona options of one adapter in production: the state root, the admins, the budget and a headless runner. */
-export function personaOptionsFor(adapter: ChatAdapter, stateRoot: string, env: NodeJS.ProcessEnv = process.env): PersonaOptions {
+export function personaOptionsFor(adapter: ChatAdapter, stateRoot: string, wiring: PersonaWiring): PersonaOptions {
   return {
     stateRoot,
     adapter,
-    admins: groupAdmins(env),
+    admins: groupAdmins(wiring.env),
     maxRunsPerDay: DEFAULT_MAX_RUNS_PER_DAY,
-    runTurn: headlessTurnRunner({ stateRoot, adapterId: adapter.id, cwd: process.cwd(), claudeCommand: "claude" }),
+    runTurn: headlessTurnRunner({ claudeCommand: "claude", providerEnv: wiring.providerEnv }),
     now: () => new Date(),
+    log: wiring.log,
   };
 }
 
 export interface HeadlessTurnOptions {
-  stateRoot: string;
-  adapterId: string;
-  cwd: string;
   /** The Claude Code command: `claude` in production, a stub in tests */
   claudeCommand: string;
+  /** Added to the environment of each run: the provider login, when the daemon has one */
+  providerEnv: Record<string, string>;
 }
 
-/** A TurnRunner that runs `claude --print` once per turn, in the session named by the turn. */
+/**
+ * A TurnRunner that runs `claude --print` once per turn. The session is the one named by the turn, its records are in
+ * the chat's state directory, and the run starts in the chat's work directory.
+ */
 export function headlessTurnRunner(options: HeadlessTurnOptions): TurnRunner {
-  const sessionsFile = join(options.stateRoot, "channels", options.adapterId, "sessions.json");
   return async (input) => {
-    mkdirSync(dirname(sessionsFile), { recursive: true, mode: 0o700 });
+    const workDir = join(input.chatDir, WORK_DIR);
+    mkdirSync(workDir, { recursive: true, mode: 0o700 });
     const result = await runHeadlessTurn({
       routeKey: input.sessionKey,
       prompt: input.prompt,
-      cwd: options.cwd,
-      sessionsFile,
+      cwd: workDir,
+      sessionsFile: join(input.chatDir, SESSIONS_FILE),
       claudeCommand: options.claudeCommand,
       appendSystemPrompt: input.context === "" ? undefined : input.context,
+      env: options.providerEnv,
     });
     if (!result.ok) throw new Error(result.error);
     return result.stdout;
   };
 }
 
-async function sendReply(adapter: ChatAdapter, chat: string, body: string): Promise<"delivered" | "dropped"> {
-  const result: NotificationResult = await adapter.sendToChat(chat, body);
-  return result.success ? "delivered" : "dropped";
+/** Sends a reply to the chat. A refused send is logged with its redacted error, never with the text of the reply. */
+async function sendReply(options: PersonaOptions, chat: string, body: string): Promise<NotificationResult> {
+  const result = await options.adapter.sendToChat(chat, body);
+  if (!result.success) {
+    options.log(`WARN: ${options.adapter.id} reply not sent: ${redactTokens(result.error ?? "send failed")}`);
+  }
+  return result;
 }
 
 /** Splits `<cron> <prompt>`: the first five fields are the cron expression, the rest is the prompt. Null when either is missing. */
