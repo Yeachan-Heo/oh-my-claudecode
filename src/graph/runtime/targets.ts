@@ -228,7 +228,7 @@ function writeTargetRecord(runDir: RunDirHandle, record: TargetRecord): void {
   });
 }
 
-/** Writes the `git archive` of `revision` to the run's source.tar; kubernetes targets stream this file. */
+/** Writes the `git archive` of `revision` to `archive`; kubernetes targets stream this file. */
 function writeRevisionArchive(repoDir: string, revision: string, archive: string): void {
   // Written under a staging name and renamed into place, so a reader of the archive never sees a partial file.
   const staging = join(dirname(archive), `.source-${randomBytes(6).toString("hex")}.tar`);
@@ -322,8 +322,18 @@ export function prepareGraphTarget(options: PrepareGraphTargetOptions): Resolved
   const repoDir = gitOutput(startDir, ["rev-parse", "--show-toplevel"]).trim();
   const subdir = relative(repoDir, startDir).split(sep).join("/");
   const revision = gitOutput(repoDir, ["rev-parse", "--verify", "HEAD"]).trim();
-  const workspace = join(runDir.path, "workspace");
-  const archive = join(runDir.path, "source.tar");
+  if (subdir !== "") {
+    try {
+      gitOutput(repoDir, ["cat-file", "-e", `${revision}:${subdir}`]);
+    } catch {
+      throw new GraphTargetError(
+        `start directory "${subdir}" is not part of revision ${revision}: start in a directory that the commit contains`,
+      );
+    }
+  }
+  // Keyed by revision: a revision never reads the extraction or the archive of another one, even when a start was interrupted.
+  const workspace = join(runDir.path, `workspace-${revision}`);
+  const archive = join(runDir.path, `source-${revision}.tar`);
   const workdir = subdir === "" ? workspace : join(workspace, subdir);
   const resolved: ResolvedGraphTarget = { name: targetName, target, revision, workspace, archive, workdir, subdir };
 
@@ -467,6 +477,8 @@ export function graphTargetCommandLaunch(
       gid,
       // Rootless podman maps the container's uid 0 to the host user; keep-id keeps the caller's uid writable.
       ...(spec.kind === "podman" && uid !== 0 ? { userns: "keep-id" as const } : {}),
+      // Podman copies its own proxy variables into a container unless told not to; the client keeps them, the container does not get them.
+      ...(spec.kind === "podman" ? { httpProxy: false as const } : {}),
       entrypoint: "sh",
       providerArgv: ["-c", options.command],
     }),

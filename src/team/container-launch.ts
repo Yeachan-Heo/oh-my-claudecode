@@ -143,6 +143,8 @@ export interface ContainerRunOptions {
   entrypoint?: string;
   /** `keep-id` keeps the caller's uid in a rootless podman user namespace, so the mounted workspace stays writable. */
   userns?: 'keep-id';
+  /** `false` adds `--http-proxy=false` (podman): the runtime does not copy its proxy variables into the container. */
+  httpProxy?: false;
   /**
    * Argv after the image. Without an entrypoint its first word is the provider name from its contract,
    * not a host path.
@@ -162,6 +164,7 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
     '--name', options.name,
     '--user', `${options.uid}:${options.gid}`,
     ...(options.userns === undefined ? [] : [`--userns=${options.userns}`]),
+    ...(options.httpProxy === false ? ['--http-proxy=false'] : []),
     '--cap-drop', 'ALL',
     '--security-opt', 'no-new-privileges',
     '--tmpfs', '/tmp',

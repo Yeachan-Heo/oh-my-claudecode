@@ -90,7 +90,8 @@ function callsOf(binary: string): string[][] {
   if (!existsSync(CALL_LOG)) return [];
   return readFileSync(CALL_LOG, "utf8")
     .split("---\n")
-    .map((chunk) => chunk.split("\n").filter((line) => line !== ""))
+    // Each recorded line ends with a newline, so only the last element is the empty tail; an empty argument stays.
+    .map((chunk) => chunk.split("\n").slice(0, -1))
     .filter((call) => call[0] === binary)
     .map((call) => call.slice(1));
 }
@@ -301,7 +302,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
 
       expect(() => prepareFor(fx, RUN, "box")).toThrow(/uncommitted changes/);
       expect(callsOf("docker")).toEqual([]);
-      expect(existsSync(join(fx.runsRoot, RUN, "workspace"))).toBe(false);
+      expect(existsSync(join(fx.runsRoot, RUN, `workspace-${git(fx.repo, ["rev-parse", "HEAD"]).trim()}`))).toBe(false);
     });
 
     it("keeps the default runs root and registry inside the repo (.omc) out of the dirty check", async () => {
@@ -336,6 +337,24 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
 
       writeFileSync(join(fx.repo, "hello.txt"), "edited\n");
       expect(() => prepareIn("run-third")).toThrow(/uncommitted changes/);
+    });
+
+    it("refuses a start in a directory that the revision does not contain", () => {
+      const fx = fixture();
+      mkdirSync(join(fx.repo, "empty"));
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+
+      expect(() =>
+        prepareGraphTarget({
+          env: ENABLED,
+          targetName: "box",
+          runsRoot: fx.runsRoot,
+          runId: RUN,
+          repoDir: join(fx.repo, "empty"),
+          registryPath: fx.registry,
+        }),
+      ).toThrow(/is not part of revision/);
+      expect(callsOf("docker")).toEqual([]);
     });
 
     it("keeps the state of a start below the repo root out of the dirty check, but not a stray untracked file", () => {
@@ -396,6 +415,21 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       const second = prepareFor(fx, RUN, "box")!;
 
       expect(readFileSync(join(second.workspace, "node-output.txt"), "utf8")).toBe("written by a node\n");
+    });
+
+    it("does not run the workspace of an earlier revision after a first start was interrupted before its target record", () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const first = prepareFor(fx, RUN, "box")!;
+      // An interrupted first start leaves its extraction but no target record, which is written after it.
+      rmSync(join(fx.runsRoot, RUN, "target.json"));
+      writeFileSync(join(fx.repo, "hello.txt"), "next\n");
+      git(fx.repo, ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-am", "next"]);
+
+      const second = prepareFor(fx, RUN, "box")!;
+
+      expect(second.revision).not.toBe(first.revision);
+      expect(readFileSync(join(second.workspace, "hello.txt"), "utf8")).toBe("next\n");
     });
 
     it("leaves no partial workspace when an extraction fails, and the next start extracts again", () => {
@@ -595,6 +629,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       expect(clientEnv).toContain("SSH_AUTH_SOCK=/tmp/agent.sock");
       expect(clientEnv).toContain("HTTPS_PROXY=http://proxy.example:3128");
       const run = callsOf("podman").find((argv) => argv[0] === "run")!;
+      expect(run).toContain("--http-proxy=false");
       expect(run.join(" ")).not.toContain("remote-machine");
       expect(run.join(" ")).not.toContain("/tmp/agent.sock");
       expect(run.join(" ")).not.toContain("proxy.example");
