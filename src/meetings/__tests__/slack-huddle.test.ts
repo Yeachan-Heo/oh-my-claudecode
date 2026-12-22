@@ -113,6 +113,12 @@ describe('joinSlackHuddle', () => {
     expect(page.clicks).toEqual([SLACK.join, SLACK.mic.selector]);
   });
 
+  it('refuses to join when the microphone does not mute before the join', async () => {
+    const page = new FakePage({ [SLACK.mic.selector]: { pressed: false, stuck: true }, [SLACK.join]: {} });
+    await expect(runFlow(joinSlackHuddle(page, HUDDLE))).rejects.toThrow(/microphone did not change/);
+    expect(page.clicks).toEqual([SLACK.mic.selector]);
+  });
+
   it('refuses to join when the microphone state is not readable', async () => {
     const page = new FakePage({ [SLACK.mic.selector]: {}, [SLACK.join]: {} });
     await expect(runFlow(joinSlackHuddle(page, HUDDLE))).rejects.toThrow(/microphone/);
