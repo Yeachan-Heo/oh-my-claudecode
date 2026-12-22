@@ -4,9 +4,9 @@
 // `key: value` lines. Nothing leaves the machine. Prompt text appears in the file only with --with-titles.
 //
 // Usage: year-review.mjs [--year YYYY] [--with-titles]
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { projectRootOf } from '../../owner-goals/scripts/lib/store.mjs';
@@ -18,6 +18,13 @@ const TITLE_CHARACTERS = 200;
 const DAY_MS = 86_400_000;
 
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+
+// The session a subagent transcript (`<session>/subagents/*.jsonl`) belongs to, or null for any other transcript.
+function subagentOwnerOf(file) {
+  const parts = file.split(sep);
+  const at = parts.lastIndexOf('subagents');
+  return at > 0 ? parts[at - 1] : null;
+}
 
 // Summarizes the year: the sessions and prompts of the year, the usage of the year (a repeated message id counted once) and the
 // commits made in the year in the projects the sessions ran in. A session counts when it has an owner prompt in the year.
@@ -47,9 +54,14 @@ export async function summarizeYear(year, { sessions }) {
     longest = Math.max(longest, run);
     previous = ms;
   }
+  // A counted session brings its own usage and that of its subagent transcripts, which hold most of its tokens.
+  const countedSessions = new Set(counted.map(({ session }) => session));
+  const countedIds = new Set([...countedSessions].map((session) => basename(session.file, '.jsonl')));
   const seen = new Set();
   const usage = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
-  for (const { session } of counted) {
+  for (const session of sessions) {
+    const owner = subagentOwnerOf(session.file);
+    if (owner === null ? !countedSessions.has(session) : !countedIds.has(owner)) continue;
     for (const row of session.usage) {
       if (!inYear(row.ms)) continue;
       if (row.messageId) {
@@ -65,7 +77,7 @@ export async function summarizeYear(year, { sessions }) {
   const unreadRoots = [];
   for (const root of roots) {
     try {
-      for (const hash of gitLines(root, ['log', '--branches', `--since=${year}-01-01`, `--until=${Number(year) + 1}-01-01`, '--format=%H'])) hashes.add(hash);
+      for (const hash of gitLines(root, ['log', '--branches', `--since=${year}-01-01T00:00:00`, `--until=${year}-12-31T23:59:59`, '--format=%H'])) hashes.add(hash);
     } catch (error) {
       unreadRoots.push(`${basename(root)}: ${error.message}`);
     }
@@ -80,6 +92,7 @@ export async function summarizeYear(year, { sessions }) {
     busiest_day: busiest,
     longest_streak_days: longest,
     commits: hashes.size,
+    unplaced_transcripts: sessions.filter((session) => session.unplaced && session.prompts.some((prompt) => inYear(prompt.ms))).length,
     unread_roots: unreadRoots,
     titles: counted.map(({ own }) => {
       const prompt = own[0];
@@ -136,10 +149,9 @@ async function main(argv) {
   });
   const year = values.year ?? String(new Date().getFullYear());
   if (!/^\d{4}$/.test(year)) throw new Error(`not a year: ${year}`);
-  const stats = {};
-  const summary = await summarizeYear(year, { sessions: await readSessions({ stats }) });
+  const summary = await summarizeYear(year, { sessions: await readSessions({ includeSubagents: true }) });
   if (summary.sessions === 0) {
-    process.stdout.write(`brak danych: no sessions in ${year}\n`);
+    process.stdout.write(`no data: no sessions in ${year}\n`);
     return;
   }
   const cwd = process.cwd();
@@ -157,7 +169,7 @@ async function main(argv) {
     `busiest_day: ${busiest}`,
     `longest_streak_days: ${summary.longest_streak_days}`,
     `commits: ${summary.commits}`,
-    `unplaced_transcripts: ${stats.unplaced_transcripts}`,
+    `unplaced_transcripts: ${summary.unplaced_transcripts}`,
     `unread_roots: ${summary.unread_roots.length}`,
     ...summary.unread_roots.map((line) => `unread_root: ${line}`),
     `file: ${file}`,
@@ -165,7 +177,8 @@ async function main(argv) {
   ].join('\n'));
 }
 
-const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+// realpath: argv keeps the path the script was started by (a symlink may be on it), while import.meta.url is the real file.
+const isMain = process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   main(process.argv.slice(2)).catch((error) => {
     process.stderr.write(`year-review: ${error.message}\n`);
