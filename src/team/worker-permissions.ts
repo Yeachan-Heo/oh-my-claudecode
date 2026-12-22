@@ -16,6 +16,7 @@ import { collectEvidence, settingValues, type EvidenceOptions } from '../policy/
 import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
 import type { CliHome } from '../shared/types.js';
 import type { CliAgentType } from './model-contract.js';
+import { cliHomeEnv } from './stage-router.js';
 
 export type WorkerPermissionSwitch = 'bypass' | 'guarded' | 'probe';
 
@@ -181,7 +182,7 @@ type ProbeOutcome =
  * keeps the host's mode, with denied prompts for Claude. An unreadable policy gives no bypass and one log line.
  */
 function probeProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): WorkerPermission {
-  const outcome = request.agentType === 'claude' ? probeClaudeSettings(request) : probeCodexConfig(codexHome(request, env));
+  const outcome = request.agentType === 'claude' ? probeClaudeSettings(request) : probeCodexSettings(request, env);
   if (outcome.status === 'unreadable') {
     logUnreadablePolicy(request, outcome.reason);
     return {
@@ -222,13 +223,29 @@ function probeClaudeSettings(request: WorkerPermissionRequest): ProbeOutcome {
   }
 }
 
+/** The Codex home a worker starts with, as an env that carries its CODEX_HOME, or the reason that home cannot be told. */
+export type CodexWorkerHome = { env: NodeJS.ProcessEnv } | { unknown: string };
+
 /**
- * The Codex home of the worker: its account's CLI home when the role names one (the worker runs with that
- * CODEX_HOME), else the host's CODEX_HOME, else ~/.codex.
+ * The Codex home a worker reads its config from. An account names it: the worker's provider env sets CODEX_HOME to the
+ * account dir over any passthrough value. Without an account the leader's CODEX_HOME never reaches the worker, so the Codex
+ * default applies, unless OMC_TEAM_WORKER_ENV_PASSTHROUGH names CODEX_HOME: the pane shell then takes the leader's value
+ * and a login rc may replace it. That home is not known from here, so nothing is guessed (the probe reads it as unreadable).
  */
-function codexHome(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): string {
-  if (request.cliHome?.variable === 'CODEX_HOME') return request.cliHome.dir;
-  return env.CODEX_HOME?.trim() || join(homedir(), '.codex');
+export function codexWorkerHome(env: NodeJS.ProcessEnv, cliHome: CliHome | undefined): CodexWorkerHome {
+  if (cliHome) return { env: { ...env, ...cliHomeEnv(cliHome) } };
+  const passthrough = (env.OMC_TEAM_WORKER_ENV_PASSTHROUGH ?? '').split(',').map((key) => key.trim().toUpperCase());
+  if (passthrough.includes('CODEX_HOME')) {
+    return { unknown: 'OMC_TEAM_WORKER_ENV_PASSTHROUGH names CODEX_HOME and the role has no account' };
+  }
+  return { env: { ...env, CODEX_HOME: undefined } };
+}
+
+/** The Codex policy of the worker's home. An unknown home is unreadable: no other home is read in its place. */
+function probeCodexSettings(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): ProbeOutcome {
+  const home = codexWorkerHome(env, request.cliHome);
+  if ('unknown' in home) return { status: 'unreadable', reason: home.unknown };
+  return probeCodexConfig(home.env.CODEX_HOME?.trim() || join(homedir(), '.codex'));
 }
 
 /** A TOML table header such as `[profiles.review]` or `[[mcp]]`, with an optional comment. */

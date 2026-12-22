@@ -333,6 +333,19 @@ describe('probe profile', () => {
     return resolveWorkerPermission({ agentType: 'claude', role: 'executor', env, cwd, stateRoot, evidence });
   }
 
+  /** The Codex probe of the worker's account: its CLI home is the codex dir that the tests write config.toml into. */
+  function probeCodex() {
+    return resolveWorkerPermission({
+      agentType: 'codex',
+      role: 'executor',
+      env,
+      cwd,
+      stateRoot,
+      evidence,
+      cliHome: { account: 'codex', variable: 'CODEX_HOME', dir: join(root, 'codex') },
+    });
+  }
+
   /** The native Claude flags: denied prompts, the state root and the team API rule. The host mode stays. */
   function nativeClaudeFlags(): string[] {
     return ['--settings', DENY_SETTINGS, '--add-dir', stateRoot, '--allowedTools', 'Bash(omc team api:*)'];
@@ -372,27 +385,27 @@ describe('probe profile', () => {
 
   it('codex: a configured approval policy keeps the host mode without a bypass flag', () => {
     writeFileSync(join(root, 'codex', 'config.toml'), 'model = "gpt-5"\napproval_policy = "on-request"\n');
-    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    const permission = probeCodex();
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual(['--add-dir', stateRoot]);
   });
 
   it('codex: a top-level profile selects a table with a policy, so it counts as configured', () => {
     writeFileSync(join(root, 'codex', 'config.toml'), 'profile = "review"\n[profiles.review]\napproval_policy = "never"\n');
-    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    const permission = probeCodex();
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual(['--add-dir', stateRoot]);
   });
 
   it('codex: no configuration keeps the provider bypass', () => {
     writeFileSync(join(root, 'codex', 'config.toml'), 'model = "gpt-5"\n[profiles.review]\napproval_policy = "never"\n');
-    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    const permission = probeCodex();
     expect(permission.mode).toBe('bypass');
   });
 
   it('codex: a config line outside the key form gives no bypass and a log line', () => {
     writeFileSync(join(root, 'codex', 'config.toml'), 'this is not toml\n');
-    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    const permission = probeCodex();
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual(['--add-dir', stateRoot]);
     expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex');
@@ -400,7 +413,7 @@ describe('probe profile', () => {
 
   it('codex: an array item that starts with [ is not read past, so the later approval key cannot be missed', () => {
     writeFileSync(join(root, 'codex', 'config.toml'), 'notify = [\n  ["a"],\n]\napproval_policy = "never"\n');
-    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    const permission = probeCodex();
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual(['--add-dir', stateRoot]);
     // Valid TOML with a top-level approval key: the probe reads it as configured and writes no log. A parser that took
@@ -435,6 +448,71 @@ describe('codex probe reads the worker account and TOML keys', () => {
     });
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual(['--add-dir', '/s']);
+  });
+
+  /** Runs `run` with the home directory set to `home` (os.homedir() reads HOME, or USERPROFILE on Windows), then restores it. */
+  function withHome<T>(home: string, run: () => T): T {
+    const saved: Record<string, string | undefined> = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    try {
+      return run();
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  it('without an account reads ~/.codex, not the leader CODEX_HOME', () => {
+    const fakeHome = mkdtempSync(join(homedir(), 'omc-probe-home-'));
+    dirs.push(fakeHome);
+    mkdirSync(join(fakeHome, '.codex'));
+    writeFileSync(join(fakeHome, '.codex', 'config.toml'), 'approval_policy = "never"\n');
+    const permission = withHome(fakeHome, () =>
+      resolveWorkerPermission({
+        agentType: 'codex',
+        role: 'executor',
+        env: { OMC_TEAM_WORKER_PERMISSIONS: 'probe', CODEX_HOME: codexHome('model = "gpt"\n') },
+        cwd: '/tmp',
+      }),
+    );
+    expect(permission.mode).toBe('native');
+    expect(permission.flags).toEqual([]);
+  });
+
+  it('without an account and with OMC_TEAM_WORKER_ENV_PASSTHROUGH naming CODEX_HOME, the home is unknown: unreadable, one log line', () => {
+    const host = codexHome('approval_policy = "never"\n');
+    const state = mkdtempSync(join(homedir(), 'omc-probe-state-'));
+    dirs.push(state);
+    const permission = resolveWorkerPermission({
+      agentType: 'codex',
+      role: 'executor',
+      env: { OMC_TEAM_WORKER_PERMISSIONS: 'probe', CODEX_HOME: host, OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'OMC_OTHER, CODEX_HOME' },
+      cwd: '/tmp',
+      stateRoot: state,
+    });
+    expect(permission.mode).toBe('native');
+    expect(permission.flags).toEqual(['--add-dir', state]);
+    expect(permission.reason).toContain('unreadable');
+    const lines = readFileSync(join(state, 'permission-probe.log'), 'utf8').split('\n').filter(Boolean);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('codex');
+    expect(lines[0]).toContain('OMC_TEAM_WORKER_ENV_PASSTHROUGH names CODEX_HOME');
+  });
+
+  it('an account names its home over a passthrough of CODEX_HOME', () => {
+    const account = codexHome('sandbox_mode = "read-only"\n');
+    const permission = resolveWorkerPermission({
+      agentType: 'codex',
+      role: 'executor',
+      env: { OMC_TEAM_WORKER_PERMISSIONS: 'probe', CODEX_HOME: codexHome('model = "gpt"\n'), OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'CODEX_HOME' },
+      cwd: '/tmp',
+      cliHome: { account: 'a', variable: 'CODEX_HOME', dir: account },
+    });
+    expect(permission.mode).toBe('native');
+    expect(permission.reason).not.toContain('unreadable');
   });
 
   it('reads dotted, quoted and multi-line top-level keys as TOML', () => {
