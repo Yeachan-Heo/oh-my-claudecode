@@ -9,7 +9,7 @@
  */
 
 import { spawn } from "child_process";
-import { accessSync, constants as fsConstants, mkdtempSync, readFileSync, rmSync, statSync } from "fs";
+import { accessSync, closeSync, constants as fsConstants, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { basename, delimiter, extname, join } from "path";
 import { killProcessTreeSync } from "../platform/process-utils.js";
@@ -29,7 +29,7 @@ export interface Transcript {
 
 export const TRANSCRIBE_TIMEOUT_MS = 60_000;
 
-/** Largest recognizer output, in bytes, that is kept; a recognizer that prints more is stopped. */
+/** Largest recognizer output, in bytes, that is kept: stdout is stopped beyond it, and a transcript file is cut to it. */
 const STT_OUTPUT_MAX_BYTES = 64 * 1024;
 /** Largest endpoint response, in bytes, that is read. */
 const STT_RESPONSE_MAX_BYTES = 256 * 1024;
@@ -186,6 +186,34 @@ export async function transcribeQueued(audioPath: string, options: QueueOptions 
   throw new Error(failures.join("; "));
 }
 
+/** The first STT_OUTPUT_MAX_BYTES bytes of a transcript file, cut back to a whole UTF-8 character. The rest is not read. */
+function readTranscript(file: string, size: number): string {
+  const length = Math.min(size, STT_OUTPUT_MAX_BYTES);
+  const buffer = Buffer.alloc(length);
+  const fd = openSync(file, "r");
+  try {
+    let filled = 0;
+    while (filled < length) {
+      const read = readSync(fd, buffer, filled, length - filled, filled);
+      if (read === 0) break;
+      filled += read;
+    }
+    return dropSilence(wholeUtf8(buffer.subarray(0, filled)).toString("utf8"));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The bytes without an incomplete character at the end, so a cut never leaves a broken UTF-8 sequence. */
+function wholeUtf8(bytes: Buffer): Buffer {
+  for (let i = bytes.length - 1; i >= Math.max(0, bytes.length - 4); i -= 1) {
+    if ((bytes[i] & 0xc0) === 0x80) continue; // a continuation byte: the lead byte is before it
+    const width = bytes[i] >= 0xf0 ? 4 : bytes[i] >= 0xe0 ? 3 : bytes[i] >= 0xc0 ? 2 : 1;
+    return bytes.length - i >= width ? bytes : bytes.subarray(0, i);
+  }
+  return bytes;
+}
+
 /** One local recognizer on one file: it runs in an empty scratch directory, and its transcript is the file it writes there. */
 async function runLocal(
   bin: string,
@@ -204,10 +232,7 @@ async function runLocal(
     } catch {
       throw new Error(`speech recognizer ${recognizer.name} wrote no transcript`);
     }
-    if (size > STT_OUTPUT_MAX_BYTES) {
-      throw new Error(`speech recognizer ${recognizer.name} wrote more than ${STT_OUTPUT_MAX_BYTES} bytes`);
-    }
-    return dropSilence(readFileSync(transcript, "utf8"));
+    return readTranscript(transcript, size);
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }

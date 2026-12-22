@@ -19,7 +19,7 @@
 
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
-import { dirname, join, relative, sep } from 'path';
+import { basename, dirname, join, relative, sep } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { untrustedEnvelope } from './context-text-sanitize.mjs';
 import { findMediaPaths } from './media-paths.mjs';
@@ -30,7 +30,6 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const MIN_AUDIO_BYTES = 1024;
 const VIDEO_MAX_BYTES = 50 * 1024 * 1024;
 const DEADLINE_LINE = '[Media] deadline reached';
-const OMITTED_LINE = '[Media] a file is left out: the context has no room for it';
 const BLOCK_SEPARATOR = '\n\n';
 // Room kept for the line that cutText adds when it cuts a transcript (that line is shorter than this).
 const CUT_NOTE_RESERVE = 100;
@@ -68,6 +67,11 @@ function cutText(text, maxChars) {
   return `${text.slice(0, maxChars)}\n[transcript cut: ${text.length - maxChars} characters left out]`;
 }
 
+/** The short line of a file with no room left: it names the file without its path. */
+function omittedLine(item) {
+  return `[Media] ${basename(item.path)} is left out: the context has no room for it`;
+}
+
 function cachePath(omcRoot, sha) {
   return join(omcRoot, 'state', 'media-cache', `${sha}.txt`);
 }
@@ -97,6 +101,11 @@ async function describeAudio(item, { settings, deadlineAt, omcRoot, room }) {
   if (item.size < MIN_AUDIO_BYTES) return '[Audio] (empty or corrupt file)';
   // The size is checked before the file is read, so a huge file is never hashed or sent.
   if (item.size > settings.maxBytes) return `[Audio] ${item.path}: file is larger than OMC_MEDIA_MAX_BYTES`;
+  const head = `[Audio] ${item.path}\n`;
+  const overhead = head.length + untrustedEnvelope('', 'file-content').length + CUT_NOTE_RESERVE;
+  const maxChars = Math.min(settings.maxChars, room - overhead);
+  // No room left: the file is not recognized, and its short line goes into the context instead.
+  if (!(maxChars > 0)) return omittedLine(item);
   let sha;
   let text;
   try {
@@ -113,10 +122,6 @@ async function describeAudio(item, { settings, deadlineAt, omcRoot, room }) {
     if (Date.now() >= deadlineAt) return DEADLINE_LINE;
     return `[Audio] transcription failed: ${oneLine(error)}`;
   }
-  const head = `[Audio] ${item.path}\n`;
-  const overhead = head.length + untrustedEnvelope('', 'file-content').length + CUT_NOTE_RESERVE;
-  const maxChars = Math.min(settings.maxChars, room - overhead);
-  if (!(maxChars > 0)) return OMITTED_LINE;
   return head + untrustedEnvelope(cutText(text, maxChars), 'file-content');
 }
 
@@ -163,26 +168,29 @@ export async function mediaContext(data, maxChars = Infinity) {
     const blocks = [];
     let used = 0;
     const roomLeft = () => maxChars - used - (blocks.length === 0 ? 0 : BLOCK_SEPARATOR.length);
-    // Keeps the block when it fits the room left, and the omission line otherwise. False when not even the line fits.
-    const place = (block) => {
-      const room = roomLeft();
-      const kept = block.length <= room ? block : OMITTED_LINE;
+    // Keeps the block when it fits `room`, and the file's short line otherwise. False when not even the line fits.
+    const place = (block, line, room) => {
+      const kept = block.length <= room ? block : line;
       if (kept.length > room) return false;
       used += (blocks.length === 0 ? 0 : BLOCK_SEPARATOR.length) + kept.length;
       blocks.push(kept);
       return true;
     };
-    for (const item of items) {
+    for (const [index, item] of items.entries()) {
       if (Date.now() >= deadlineAt) {
-        place(DEADLINE_LINE);
+        place(DEADLINE_LINE, DEADLINE_LINE, roomLeft());
         break;
       }
-      const room = roomLeft();
+      // The later files keep room for their short lines, so a file with no room left is still named.
+      const keptForLater = items
+        .slice(index + 1)
+        .reduce((sum, next) => sum + BLOCK_SEPARATOR.length + omittedLine(next).length, 0);
+      const room = roomLeft() - keptForLater;
       const block =
         item.kind === 'video'
           ? await describeVideo(item, { media, deadlineAt, omcRoot, project })
           : await describeAudio(item, { settings, deadlineAt, omcRoot, room });
-      if (!place(block) || block === DEADLINE_LINE) break;
+      if (!place(block, omittedLine(item), room) || block === DEADLINE_LINE) break;
     }
     return blocks.join(BLOCK_SEPARATOR);
   } catch (error) {
