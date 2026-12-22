@@ -1,3 +1,4 @@
+/* global Response */
 // Shared background model call (scripts/lib/background-model.mjs): the claude child by default, the endpoint profile with
 // OMC_BACKGROUND_BACKEND=endpoint. The endpoint is a loopback HTTP server; the claude binary is a fake on OMC_CLAUDE_CHILD_BIN.
 import http from 'node:http';

@@ -1,3 +1,4 @@
+/* global Headers */
 // OpenAI-compatible chat client (scripts/lib/openai-compat-client.mjs) against a loopback HTTP server that stands in for the provider.
 import http from 'node:http';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
