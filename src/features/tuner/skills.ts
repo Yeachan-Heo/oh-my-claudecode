@@ -167,6 +167,11 @@ export async function tuneSkills({ directory, now = Date.now() }: { directory: s
       report.lines.push(`${name}: unchanged`);
       continue;
     }
+    // The skill may have been edited while the model answered. That edit is kept and the proposal is dropped.
+    if (readFileSync(skill.path, 'utf8') !== originalText) {
+      report.lines.push(`${name}: proposal refused (the skill changed during the call)`);
+      continue;
+    }
     const backupDir = backupDirOf(projectRoot, name);
     mkdirSync(backupDir, { recursive: true });
     atomicWriteFileSync(join(backupDir, `${stampOf(now)}.md`), original);

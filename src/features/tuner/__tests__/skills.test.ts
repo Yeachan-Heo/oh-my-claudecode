@@ -154,6 +154,22 @@ describe('skill tuner', () => {
     expect(existsSync(box.log)).toBe(false);
   });
 
+  it('does not overwrite an edit that the user made while the model answered', async () => {
+    setTunerMode(box.project, 'on');
+    const file = writeSkill('flaky', OLD_BODY);
+    activate('flaky', 'sess1', 'Reset the fake timers instead.');
+    const edited = skillText('flaky', 'Edited by hand during the call.');
+    process.env.FAKE_EDIT_PATH = file;
+    process.env.FAKE_EDIT_TEXT = edited;
+    setAnswer(box, NEW_BODY);
+
+    const report = await tuneSkills({ directory: box.project, now: NOW });
+
+    expect(report.lines.join('\n')).toMatch(/changed during the call/);
+    expect(readFileSync(file, 'utf8')).toBe(edited);
+    expect(existsSync(backupDir('flaky'))).toBe(false);
+  });
+
   it('revert restores the newest backup of the skill', async () => {
     setTunerMode(box.project, 'on');
     const file = writeSkill('flaky', OLD_BODY);
