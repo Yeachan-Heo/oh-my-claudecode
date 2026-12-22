@@ -6,7 +6,7 @@
  *
  * Actions:
  * - execute: Run Python code in the persistent environment
- * - interrupt: Send interrupt to running code with signal escalation
+ * - interrupt: Stop running code; the session state is kept, signals only escalate
  * - reset: Clear the execution namespace
  * - get_state: Get memory usage and variable list
  *
@@ -470,43 +470,45 @@ async function handleGetState(sessionId: string, socketPath: string): Promise<st
 }
 
 /**
- * Handle the 'interrupt' action - stop running code with signal escalation.
+ * Handle the 'interrupt' action. The bridge stops the running execute and keeps the session
+ * namespace. Signal escalation is only for a bridge that does not answer or code that does not
+ * stop within the grace period (for example a long C call).
  */
 async function handleInterrupt(
   sessionId: string,
   socketPath: string,
   gracePeriodMs: number = 5000
 ): Promise<string> {
-  // First try graceful interrupt via socket
+  let result: InterruptResult | null = null;
   try {
-    const result = await sendSocketRequest<InterruptResult>(
+    result = await sendSocketRequest<InterruptResult>(
       socketPath,
       'interrupt',
       {},
       Math.min(gracePeriodMs, 5000)
     );
-
-    return formatInterruptResult(
-      {
-        ...result,
-        status: result.status || 'interrupted',
-        terminatedBy: 'graceful',
-      },
-      sessionId
-    );
   } catch {
-    // Graceful interrupt failed - escalate with signals
-    const escalationResult = await killBridgeWithEscalation(sessionId, { gracePeriodMs });
+    result = null;
+  }
 
+  if (result && result.status !== 'still_running') {
     return formatInterruptResult(
-      {
-        status: 'force_killed',
-        terminatedBy: escalationResult.terminatedBy,
-        terminationTimeMs: escalationResult.terminationTimeMs,
-      },
+      result.status === 'interrupted' ? { ...result, terminatedBy: 'graceful' } : result,
       sessionId
     );
   }
+
+  // Graceful interrupt failed - escalate with signals
+  const escalationResult = await killBridgeWithEscalation(sessionId, { gracePeriodMs });
+
+  return formatInterruptResult(
+    {
+      status: 'force_killed',
+      terminatedBy: escalationResult.terminatedBy,
+      terminationTimeMs: escalationResult.terminationTimeMs,
+    },
+    sessionId
+  );
 }
 
 // =============================================================================

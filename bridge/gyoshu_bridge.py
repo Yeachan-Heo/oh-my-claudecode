@@ -13,7 +13,7 @@ Protocol Format (JSON-RPC 2.0):
 
 Methods:
 - execute(code, timeout) - Execute Python code in persistent namespace
-- interrupt() - Set interrupt flag for running execution
+- interrupt() - Stop running execution; session state is kept
 - reset() - Clear execution namespace
 - get_state() - Get memory and variable info
 - ping() - Health check
@@ -31,6 +31,8 @@ import traceback
 import threading
 import gc
 import argparse
+import ctypes
+import queue
 import ast
 import socket as socket_module
 import stat
@@ -55,18 +57,32 @@ ERROR_INTERNAL = -32603  # Internal JSON-RPC error
 ERROR_EXECUTION = -32000  # Application-specific: execution error
 ERROR_TIMEOUT = -32001  # Application-specific: timeout
 
-# Global protocol output stream (set per-connection in socket mode)
-_protocol_out: Optional[io.TextIOWrapper] = None
+class _Channel:
+    """Response stream of one client connection.
+
+    The executor thread and the reader thread of a connection can both answer on it,
+    so writes are serialized.
+    """
+
+    def __init__(self, stream: io.TextIOWrapper) -> None:
+        self.stream = stream
+        self.lock = threading.Lock()
+
+
+# Channel the current thread answers on. Set per thread: the executor thread sets it
+# for each queued request, each reader thread once for its connection.
+_channel = threading.local()
 
 
 def _send_protocol(data: dict) -> None:
-    """Write NDJSON message to protocol channel."""
-    global _protocol_out
-    if _protocol_out:
-        _protocol_out.write(
-            json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
-        )
-        _protocol_out.flush()
+    """Write NDJSON message to the current thread's connection."""
+    channel: Optional[_Channel] = getattr(_channel, "current", None)
+    if channel is None:
+        return
+    line = json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with channel.lock:
+        channel.stream.write(line)
+        channel.stream.flush()
 
 
 def send_response(
@@ -527,7 +543,6 @@ class ExecutionState:
 
     def __init__(self):
         self._namespace: Dict[str, Any] = {}
-        self._interrupt_flag = threading.Event()
         self._execution_lock = threading.Lock()
 
         # Initialize the restricted execution namespace.
@@ -551,7 +566,6 @@ class ExecutionState:
         with self._execution_lock:
             self._namespace.clear()
             self._initialize_namespace()
-            self._interrupt_flag.clear()
             gc.collect()
 
         return {
@@ -574,22 +588,61 @@ class ExecutionState:
             "variable_count": len(user_vars),
         }
 
-    def interrupt(self) -> Dict[str, Any]:
-        """Set interrupt flag to stop execution."""
-        self._interrupt_flag.set()
-        return {"status": "interrupt_requested"}
-
     @property
     def namespace(self) -> Dict[str, Any]:
         return self._namespace
 
-    @property
-    def interrupt_flag(self) -> threading.Event:
-        return self._interrupt_flag
-
 
 # Global execution state
 _state = ExecutionState()
+
+
+INTERRUPT_WAIT_S = 2.0
+
+
+class _InterruptGate:
+    """Stops the code running on the executor thread.
+
+    The executor thread arms the gate just before exec() and disarms it right after.
+    interrupt() raises KeyboardInterrupt on the executor thread only while the gate is
+    armed, so an interrupt that arrives when nothing runs cannot reach the next execute.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._executor_id: Optional[int] = None
+        self._done = threading.Event()
+        self._done.set()
+
+    def arm(self) -> None:
+        with self._lock:
+            self._executor_id = threading.get_ident()
+            self._done = threading.Event()
+
+    def disarm(self) -> None:
+        with self._lock:
+            # Cancel a KeyboardInterrupt that was queued but not raised yet.
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                ctypes.c_ulong(threading.get_ident()), None
+            )
+            self._executor_id = None
+            self._done.set()
+
+    def interrupt(self) -> str:
+        """Return idle when nothing runs, interrupted when the code stopped in time,
+        still_running when it did not stop within INTERRUPT_WAIT_S.
+        """
+        with self._lock:
+            if self._executor_id is None:
+                return "idle"
+            done = self._done
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                ctypes.c_ulong(self._executor_id), ctypes.py_object(KeyboardInterrupt)
+            )
+        return "interrupted" if done.wait(INTERRUPT_WAIT_S) else "still_running"
+
+
+_interrupt_gate = _InterruptGate()
 
 
 # =============================================================================
@@ -612,7 +665,6 @@ def execute_code(
     code: str,
     namespace: Dict[str, Any],
     timeout: Optional[float] = None,
-    interrupt_flag: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Execute Python code and capture output.
 
@@ -620,7 +672,6 @@ def execute_code(
         code: Python code to execute
         namespace: Execution namespace (modified in place)
         timeout: Maximum execution time in seconds (None = no limit)
-        interrupt_flag: Event to check for interrupt requests
 
     Returns:
         Dict with success, stdout, stderr, exception info
@@ -658,8 +709,12 @@ def execute_code(
             # Compile code for better error messages
             compiled = compile(tree, "<gyoshu>", "exec")
 
-            # Execute in provided namespace
-            exec(compiled, namespace)
+            # Execute in provided namespace; interrupt() can stop it only inside this block
+            try:
+                _interrupt_gate.arm()
+                exec(compiled, namespace)
+            finally:
+                _interrupt_gate.disarm()
 
         result["success"] = True
 
@@ -669,6 +724,8 @@ def execute_code(
         result["traceback"] = "Execution timed out"
 
     except KeyboardInterrupt:
+        # An interrupt may have landed inside the finally above; disarm again to be sure.
+        _interrupt_gate.disarm()
         result["exception"] = "Execution interrupted"
         result["exception_type"] = "KeyboardInterrupt"
         result["traceback"] = "Interrupted by user"
@@ -732,9 +789,6 @@ def handle_execute(id: str, params: Dict[str, Any]) -> None:
     if not isinstance(timeout, (int, float)) or timeout <= 0:
         timeout = 300
 
-    # Clear interrupt flag before execution
-    _state.interrupt_flag.clear()
-
     # Record start time
     start_time = time.time()
     started_at = datetime.now(timezone.utc).isoformat()
@@ -744,7 +798,6 @@ def handle_execute(id: str, params: Dict[str, Any]) -> None:
         code=code,
         namespace=_state.namespace,
         timeout=timeout,
-        interrupt_flag=_state.interrupt_flag,
     )
 
     # Calculate duration
@@ -780,9 +833,11 @@ def handle_execute(id: str, params: Dict[str, Any]) -> None:
 
 
 def handle_interrupt(id: str, params: Dict[str, Any]) -> None:
-    """Handle 'interrupt' method - signal interrupt to running code."""
-    result = _state.interrupt()
-    send_response(id, result=result)
+    """Handle 'interrupt' method - stop the running execute, keeping session state.
+
+    Runs on a reader thread, so it is answered while execute holds the executor thread.
+    """
+    send_response(id, result={"status": _interrupt_gate.interrupt()})
 
 
 def handle_reset(id: str, params: Dict[str, Any]) -> None:
@@ -1011,8 +1066,6 @@ def _bind_unix(server: socket_module.socket, socket_path: str) -> None:
 
 def run_socket_server(socket_path: str) -> None:
     """Run the JSON-RPC server over Unix socket or TCP localhost fallback."""
-    global _protocol_out
-
     port_file: Optional[str] = None
     stop_event = threading.Event()
     expected_parent_pid = _get_expected_parent_pid()
@@ -1076,21 +1129,57 @@ def run_socket_server(socket_path: str) -> None:
         parent_watch = threading.Thread(target=watch_parent, daemon=True)
         parent_watch.start()
 
+    def accept_connections() -> None:
+        try:
+            while not stop_event.is_set():
+                try:
+                    conn, addr = server.accept()
+                except socket_module.timeout:
+                    continue
+                except OSError:
+                    if stop_event.is_set():
+                        break
+                    raise
+                # TCP security: only accept connections from localhost
+                if not HAS_AF_UNIX and addr and addr[0] != "127.0.0.1":
+                    conn.close()
+                    continue
+                threading.Thread(target=_serve_connection, args=(conn,), daemon=True).start()
+        except Exception as e:
+            if not stop_event.is_set():
+                print(f"[gyoshu_bridge] Server error: {e}", file=sys.stderr)
+                traceback.print_exc(file=sys.stderr)
+            request_shutdown("[gyoshu_bridge] Accept failed; shutting down bridge")
+
+    threading.Thread(target=accept_connections, daemon=True).start()
+
     try:
+        # Requests run on this thread, so the SIGALRM timeout keeps working.
         while not stop_event.is_set():
             try:
-                conn, addr = server.accept()
-            except socket_module.timeout:
+                channel, conn, kind, line = _work.get(timeout=PARENT_WATCH_INTERVAL_S)
+            except queue.Empty:
                 continue
-            except OSError:
-                if stop_event.is_set():
-                    break
-                raise
-            # TCP security: only accept connections from localhost
-            if not HAS_AF_UNIX and addr and addr[0] != "127.0.0.1":
-                conn.close()
+            if kind == _CLOSE:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
                 continue
-            handle_socket_connection(conn)
+            _channel.current = channel
+            try:
+                if kind == _OVERSIZED:
+                    send_response(
+                        None, error=make_error(ERROR_INVALID_REQUEST, "Request too large")
+                    )
+                else:
+                    process_request(line)
+            except KeyboardInterrupt:
+                # An interrupt that landed after its execute had ended; nothing is running to stop.
+                pass
+            except Exception as e:
+                print(f"[gyoshu_bridge] Connection error: {e}", file=sys.stderr)
+                traceback.print_exc(file=sys.stderr)
     except Exception as e:
         if not stop_event.is_set():
             print(f"[gyoshu_bridge] Server error: {e}", file=sys.stderr)
@@ -1106,13 +1195,34 @@ def run_socket_server(socket_path: str) -> None:
                 pass
 
 
-def handle_socket_connection(conn: socket_module.socket) -> None:
-    """Handle a single client connection."""
-    global _protocol_out
+# Work for the executor thread, in arrival order: (channel, conn, kind, line).
+_REQUEST = "request"
+_OVERSIZED = "oversized"
+_CLOSE = "close"
+_work: "queue.Queue" = queue.Queue()
 
+
+def _is_interrupt_request(line: str) -> bool:
+    """True when the line is an interrupt request. Checked on the reader thread."""
+    if '"interrupt"' not in line:
+        return False
     try:
-        _protocol_out = conn.makefile("w", buffering=1, encoding="utf-8")
+        request = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(request, dict) and request.get("method") == "interrupt"
 
+
+def _serve_connection(conn: socket_module.socket) -> None:
+    """Read one client connection on its own thread.
+
+    interrupt is answered on this thread, so it reaches the gate while the executor
+    thread is busy. Every other request is queued for the executor thread, which answers
+    in arrival order. The executor closes the connection after the queued answers.
+    """
+    channel = _Channel(conn.makefile("w", buffering=1, encoding="utf-8"))
+    _channel.current = channel
+    try:
         reader = conn.makefile("rb")
         while True:
             line_bytes, was_oversized = read_bounded_line(
@@ -1121,22 +1231,20 @@ def handle_socket_connection(conn: socket_module.socket) -> None:
             if line_bytes is None:
                 break
             if was_oversized:
-                send_response(
-                    None, error=make_error(ERROR_INVALID_REQUEST, "Request too large")
-                )
+                _work.put((channel, conn, _OVERSIZED, None))
                 continue
             line = line_bytes.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
-            process_request(line)
+            if _is_interrupt_request(line):
+                process_request(line)
+            else:
+                _work.put((channel, conn, _REQUEST, line))
     except Exception as e:
         print(f"[gyoshu_bridge] Connection error: {e}", file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
     finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        _work.put((channel, conn, _CLOSE, None))
 
 
 # =============================================================================
