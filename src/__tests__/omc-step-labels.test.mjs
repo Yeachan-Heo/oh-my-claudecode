@@ -153,6 +153,26 @@ describe('the label of a step (OMC_STEP_LABELS=1)', () => {
     }
   });
 
+  it('names the calls of one API response whose rows are split by their results: one request with both calls', async () => {
+    // One row per block, the result of each between them; the API form joins the two rows of the one response.
+    const a1 = toolStep(call('a1', 'Bash', { command: 'npx vitest run parser' }));
+    const a2 = toolStep(call('a2', 'Read', { file_path: 'src/parser.ts' }));
+    const messages = [first, a1, toolResults(result('a1', 'FAIL parser flaky')), a2, toolResults(result('a2', 'export function parse'))];
+    const api = [
+      { role: 'user', content: [{ type: 'text', text: first.text }] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'a1', name: 'Bash', input: { command: 'npx vitest run parser' } }, { type: 'tool_use', id: 'a2', name: 'Read', input: { file_path: 'src/parser.ts' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a1', content: 'FAIL parser flaky' }, { type: 'tool_result', tool_use_id: 'a2', content: 'export function parse' }] },
+    ];
+    const fake = fakeDollar({ env: ON, messages, api, complete: () => ({ isAnswered: true, text: ANSWER }) });
+    await turnStep(load(), fake, at(1));
+    await settled();
+    expect(fake.calls.complete).toHaveLength(1);
+    expect(fake.calls.complete[0].prompt.split('\n').filter((line) => line.startsWith('- '))).toEqual([
+      '- Bash(command: npx vitest run parser) -> FAIL parser flaky',
+      '- Read(file_path: src/parser.ts) -> export function parse',
+    ]);
+  });
+
   it('asks nothing at the first request of a turn, though the calls of the transcript before it are there', async () => {
     const fake = fakeDollar({ env: ON, messages: [first, ...BATCH3], complete: () => ({ isAnswered: true, text: ANSWER }) });
     await turnStep(load(), fake, at(0));
