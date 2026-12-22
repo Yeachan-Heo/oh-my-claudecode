@@ -1059,7 +1059,7 @@ describe('run-provider-advisor script contract', () => {
 
       expect(result.status).toBe(1);
       expect(result.stderr).toContain('opencode.exe');
-      expect(result.stderr).toContain('npm package opencode-ai');
+      expect(result.stderr).toContain('opencode-ai npm package');
       expect(JSON.parse(readFileSync(capturePath, 'utf8'))).toEqual([]);
     } finally {
       rmSync(wd, { recursive: true, force: true });
