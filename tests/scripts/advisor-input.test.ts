@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const requireCjs = createRequire(import.meta.url);
 const { shownFromPrompt } = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 'advisor-input.cjs')) as {
-  shownFromPrompt: (prompt: string) => Record<string, number[]>;
+  shownFromPrompt: (prompt: string, files?: string[]) => Record<string, number[]>;
 };
 
 describe('advisor input: shown lines are keyed by file name', () => {
@@ -47,5 +47,11 @@ describe('advisor input: shown lines are keyed by file name', () => {
       '=== diff file notes (2 lines) ===', '7\t+q',
     ].join('\n');
     expect(Object.keys(shownFromPrompt(prompt))).toEqual(['a.md', 'b.md', 'd.md', 'notes (2 lines)']);
+  });
+
+  it('with the names of the input, a name that ends like a suffix is kept whole, and two names that fit one header give no key', () => {
+    const prompt = ['=== diff file notes (deleted) ===', '1\t+a', '=== diff file x (deleted) ===', '2\t-b'].join('\n');
+    expect(JSON.stringify(shownFromPrompt(prompt, ['notes (deleted)', 'x']))).toBe('{"notes (deleted)":[1],"x":[2]}');
+    expect(JSON.stringify(shownFromPrompt('=== diff file notes (deleted) ===\n1\t+a', ['notes', 'notes (deleted)']))).toBe('{}');
   });
 });
