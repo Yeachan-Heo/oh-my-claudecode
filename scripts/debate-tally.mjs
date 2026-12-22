@@ -7,9 +7,11 @@
 // seats.json: [{ "seat": "a", "provider": "codex", "verdict": "APPROVE" }, ...]
 //
 // Usage: node scripts/debate-tally.mjs --summary <summary.json>
-// summary.json: the summary of a council debate run. Each seat with an answer file contributes the verdict of the
-// last VERDICT: line of that answer; a missing or malformed line is ABSTAIN and an answer without a line adds a
-// warning. The result adds a tally line, a recommendation and the strongest dissenting sentence, quoted verbatim.
+// summary.json: the summary of a council debate or panel run. Each seat with an answer file contributes the verdict of
+// the last VERDICT: line of that answer; a missing or malformed line is ABSTAIN and an answer without a line adds a
+// warning. A blind seat (seats[].blind true) does not vote and its answer is not read. A non-empty vetoes[] keeps the
+// recommendation from being act. A veto role with verdict none in ratified[] is a warning. The result adds a tally
+// line, a recommendation and the strongest dissenting sentence, quoted verbatim.
 // The verdict never changes code.
 //
 // stdout: JSON result. Exit: 0 ok, 1 no_quorum (or an invalid council summary), 2 input error,
@@ -24,7 +26,10 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
-export const VERDICTS = ['APPROVE', 'REJECT', 'ABSTAIN', 'REVISE'];
+// A panel seat gives APPROVE, COMMENT or REJECT; a debate seat also gives ABSTAIN or REVISE. COMMENT is a counted vote
+// that is not an approval. The tally line shows COMMENT and REVISE only when a seat gave them.
+export const VERDICTS = ['APPROVE', 'COMMENT', 'REJECT', 'ABSTAIN', 'REVISE'];
+const OPTIONAL_VERDICTS = new Set(['COMMENT', 'REVISE']);
 
 // Model family by provider CLI name. Cursor and muse are absent on purpose:
 // the CLI name does not show which model vendor answers (skills/arena/SKILL.md).
@@ -68,7 +73,7 @@ export function tallyDebate(seats) {
   }
   const entries = seats.map(readSeat);
 
-  const counts = { APPROVE: 0, REJECT: 0, ABSTAIN: 0, REVISE: 0 };
+  const counts = Object.fromEntries(VERDICTS.map((verdict) => [verdict, 0]));
   for (const entry of entries) counts[entry.verdict] += 1;
 
   const voters = entries.filter((entry) => entry.verdict !== 'ABSTAIN');
@@ -140,7 +145,8 @@ function checkSummary(summary) {
 }
 
 // Recommendation from the counts. A unanimous APPROVE acts; an APPROVE majority with dissent acts with a note; a
-// REJECT majority does not act; anything else is inconclusive and the debate should run again.
+// REJECT majority does not act; anything else is inconclusive and the debate should run again. COMMENT and REVISE are
+// votes that did not approve, so they count as dissent.
 export function recommend(counts, voting, quorumMet) {
   if (!quorumMet || voting === 0) return 'inconclusive';
   if (counts.APPROVE === voting) return 'act';
@@ -149,23 +155,32 @@ export function recommend(counts, voting, quorumMet) {
   return 'inconclusive';
 }
 
+// The prose sentences of an answer, one list per line: a line that verdictWordOf reads as a VERDICT line is skipped (the
+// same rule as the panel ratification), and so are the lines inside a fenced code block. Lines are never joined.
+function proseSentences(text) {
+  const sentences = [];
+  let fenced = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced || verdictWordOf(line) !== '') continue;
+    for (const sentence of line.split(/(?<=[.!?])\s+/)) {
+      const trimmed = sentence.trim();
+      if (trimmed !== '') sentences.push(trimmed);
+    }
+  }
+  return sentences;
+}
+
 // The longest sentence, verbatim, of the answers of the seats that dissent from the recommendation's verdict.
 function strongestDissent(recommendation, seats, texts) {
   const majority = { act: 'APPROVE', 'act-with-note': 'APPROVE', 'do-not-act': 'REJECT' }[recommendation];
   if (!majority) return null;
   const sentences = seats
     .filter((seat) => seat.verdict !== 'ABSTAIN' && seat.verdict !== majority)
-    .flatMap((seat) => {
-      const text = texts.get(seat.seat);
-      if (!text) return [];
-      return text
-        .split('\n')
-        .filter((line) => !/^\s*VERDICT:/i.test(line))
-        .join(' ')
-        .split(/(?<=[.!?])\s+/)
-        .map((sentence) => sentence.trim())
-        .filter((sentence) => sentence !== '');
-    });
+    .flatMap((seat) => proseSentences(texts.get(seat.seat) ?? ''));
   if (sentences.length === 0) return null;
   return sentences.reduce((longest, sentence) => (sentence.length > longest.length ? sentence : longest));
 }
@@ -175,9 +190,16 @@ export function tallyDebateSummary(summary, runDir) {
   checkSummary(summary);
   const texts = new Map();
   const unparsed = [];
+  const blind = [];
   const seats = summary.seats.map((seat, index) => {
     if (!seat || typeof seat !== 'object' || typeof seat.seat !== 'string' || typeof seat.provider !== 'string') {
       throw new InvalidSummary(`Invalid council summary: seats[${index}] needs "seat" and "provider"`);
+    }
+    // A blind seat does not vote: its answer is not read, so none of its sentences is quoted.
+    if (seat.blind === true) {
+      blind.push(seat.seat);
+      texts.set(seat.seat, null);
+      return { seat: seat.seat, provider: seat.provider, verdict: '' };
     }
     const text = typeof seat.answer === 'string' ? readAnswer(runDir, seat.answer) : null;
     texts.set(seat.seat, text);
@@ -189,15 +211,25 @@ export function tallyDebateSummary(summary, runDir) {
   const tally = tallyDebate(seats);
   const quorumMet = summary.quorum.met === true;
   const status = quorumMet ? tally.status : 'no_quorum';
+  // A veto in vetoes[] keeps act out of the result. A veto role whose ratification gave no verdict is only a warning.
+  const vetoes = Array.isArray(summary.vetoes) ? summary.vetoes : [];
+  const unratified = (Array.isArray(summary.ratified) ? summary.ratified : []).filter((entry) => (
+    entry && entry.chair !== true && entry.blind !== true && entry.verdict === 'none'
+  ));
   // Only a tally with quorum from known families, at least two of them, supports a recommendation.
-  const recommendation = recommend(tally.counts, tally.voting, status === 'ok');
-  const line = VERDICTS.filter((verdict) => verdict !== 'REVISE' || tally.counts.REVISE > 0)
+  const counted = recommend(tally.counts, tally.voting, status === 'ok');
+  const recommendation = vetoes.length > 0 && counted === 'act' ? 'inconclusive' : counted;
+  const line = VERDICTS.filter((verdict) => !OPTIONAL_VERDICTS.has(verdict) || tally.counts[verdict] > 0)
     .map((verdict) => `${verdict} ${tally.counts[verdict]}`)
     .join(', ');
   const warnings = [
     ...tally.warnings,
     ...unparsed.map((seat) => `seat ${seat}: the answer has no parsable VERDICT line; counted as ABSTAIN`),
+    ...blind.map((seat) => `seat ${seat}: blind; its vote is not counted`),
+    ...vetoes.map((veto) => `veto by seat ${veto.seat} (${veto.persona}): ${veto.reason}`),
+    ...unratified.map((entry) => `veto role seat ${entry.seat} (${entry.persona}) gave no verdict in the ratification`),
   ];
+  if (vetoes.length > 0) warnings.push('a veto blocks act: the recommendation is not act');
   return {
     ...tally,
     status,
@@ -205,6 +237,8 @@ export function tallyDebateSummary(summary, runDir) {
     line,
     recommendation,
     strongest_dissent: strongestDissent(recommendation, tally.seats, texts),
+    vetoes,
+    unratified,
     run_id: summary.run_id,
     run_status: summary.status,
     depth: typeof summary.depth === 'string' ? summary.depth : null,

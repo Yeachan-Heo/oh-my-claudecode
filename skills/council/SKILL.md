@@ -19,8 +19,10 @@ Ask several models the same question, let them critique each other, check their 
 
 ## Run
 
-1. Preflight a panel first when its size matters: `omc council run "<task>" --depth standard --members 5 --max-calls 20 --dry-run`. It prints the provider call count and writes `preflight.json`; no provider is called.
-2. Start the round: `omc council run "<task>" --context-file <file>`. Repeat `--context-file` for each artifact. The command prints the run directory and returns at once.
+The task text never goes into the command line. Write it to a file with the write tool, then pass it as `"$(cat <task-file>)"`: backticks or `$(...)` in the task would run in the shell before omc sees it.
+
+1. Preflight a panel first when its size matters: `omc council run "$(cat <task-file>)" --depth standard --members 5 --max-calls 20 --dry-run`. It prints the provider call count and writes `preflight.json` and a `summary.json` with `status: dry-run`; no provider is called. `omc council wait` returns at once for a dry run.
+2. Start the round: `omc council run "$(cat <task-file>)" --context-file <file>`. Repeat `--context-file` for each artifact. The command prints the run directory and returns at once.
 3. Wait: `omc council wait --run-dir <dir> --timeout 570`. Exit 2 means the round is still running; wait again.
 4. Read `<dir>/summary.json`:
    - `status`: `complete`, `partial` (some seats failed or were blind, or no chair synthesis was written) or `failed` (no quorum).
