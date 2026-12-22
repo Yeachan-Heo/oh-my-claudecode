@@ -64,6 +64,10 @@ export function writeWorkContextMode(omcRoot: string, mode: WorkContextMode): vo
 /** The hook note for knowledge work, without its trailing blank line. At most 520 bytes. */
 export const KNOWLEDGE_WORK_NOTE: string;
 
+/** The word stems that mark knowledge work and dev work; each stem matches at the start of a word. */
+export const KNOWLEDGE_TERMS: readonly string[];
+export const DEV_TERMS: readonly string[];
+
 /**
  * Project file paths relative to the project root, with forward slashes. Breadth first, so root files come first; two
  * directory levels at most; at most `limit` files and 200 directories read and scheduled. Dot directories and node_modules
