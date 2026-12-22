@@ -75,37 +75,35 @@ function runLaunch(options: ChannelOptions, claudeArgs: string[]): void {
 }
 
 /**
- * Starts claude. A native claude.exe is found by name, so its arguments reach it unchanged. The npm install is
- * claude.cmd, which spawnSync cannot find or run without a shell: when no claude.exe is on PATH, the command goes
- * through cmd.exe as runClaudeDirect in launch.ts does.
+ * Starts claude. On Windows the command always goes through cmd.exe, as runClaudeDirect in launch.ts does: a direct
+ * spawn of 'claude' searches the project directory before PATH on Node 20, so a claude.exe planted there would run.
+ * cmd.exe honours NoDefaultCurrentDirectoryInExePath, which the CLI entry sets. Elsewhere claude is spawned directly.
  */
 function spawnClaude(args: string[]): ReturnType<typeof spawnSync> {
-  const direct = spawnSync('claude', args, { stdio: 'inherit' });
-  if (process.platform !== 'win32' || (direct.error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
-    return direct;
-  }
+  if (process.platform !== 'win32') return spawnSync('claude', args, { stdio: 'inherit' });
   const comspec = process.env.COMSPEC || 'cmd.exe';
   const commandLine = ['claude', ...args].map(cmdArgument).join(' ');
   return spawnSync(comspec, ['/d', '/s', '/c', commandLine], { stdio: 'inherit', windowsVerbatimArguments: true });
 }
 
 /**
- * One argument on the cmd.exe command line. cmd.exe expands %name% and leaves %% as it is, so a percent sign cannot
- * reach claude.cmd unchanged. A quoted argument that ends with a backslash swallows the next one. Both are refused
- * with a message; a native claude.exe takes them.
+ * One argument on the cmd.exe command line, quoted as quoteForCmd does. Four forms do not reach claude.cmd unchanged
+ * and are refused with a message: a percent sign (cmd.exe expands %name%), a line break or NUL, a backslash before a
+ * quote (the quote is read as literal, so the closing quote is lost), and a final backslash in a quoted argument (the
+ * closing quote is read as literal, so the next argument joins this one).
  */
 function cmdArgument(arg: string): string {
   if (/[\0\r\n%]/.test(arg)) {
-    throw new Error(
-      'an argument has a line break, a NUL or a % sign, which claude.cmd cannot receive through cmd.exe; install claude.exe to pass it unchanged',
-    );
+    throw new Error('an argument has a line break, a NUL or a % sign, which claude.cmd cannot receive through cmd.exe');
   }
-  if (/\s/.test(arg) && arg.endsWith('\\')) {
-    throw new Error(
-      'an argument with a space ends with a backslash, which cmd.exe would join to the next argument; install claude.exe to pass it unchanged',
-    );
+  if (/\\"/.test(arg)) {
+    throw new Error('an argument has a backslash before a quote, which claude.cmd cannot receive through cmd.exe');
   }
-  return quoteForCmd(arg);
+  const quoted = quoteForCmd(arg);
+  if (quoted !== arg && arg.endsWith('\\')) {
+    throw new Error('an argument is quoted for cmd.exe and ends with a backslash, which cmd.exe would join to the next argument');
+  }
+  return quoted;
 }
 
 function runPrintConfig(options: ChannelOptions): void {

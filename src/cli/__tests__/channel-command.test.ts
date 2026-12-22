@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -103,21 +103,21 @@ describe('omc channel', () => {
       }
     }
 
-    it('runs a claude.exe found on PATH directly, so its arguments reach it unchanged', async () => {
+    it('never runs claude directly on Windows, even when a claude on PATH would be found', async () => {
       process.env.OMC_CHANNEL = '1';
-      await launchOnWindows(['--model', 'sonnet', 'coverage 90%']);
+      // A claude on PATH records a direct start in a file of its own; the cmd.exe fake records its arguments to ARGV_OUT.
+      writeFileSync(join(dir, 'bin', 'claude'), '#!/bin/sh\ntouch "$ARGV_OUT.direct"\n', { mode: 0o755 });
+      await launchOnWindows(['--model', 'sonnet', 'run the tests']);
 
+      expect(existsSync(`${argvFile}.direct`)).toBe(false);
       const argv = readFileSync(argvFile, 'utf8').trim().split('\n');
-      expect(argv.slice(0, 3)).toEqual([
-        '--mcp-config',
-        expect.any(String),
-        '--dangerously-load-development-channels=server:omc-channel',
-      ]);
-      expect(argv.slice(3)).toEqual(['--model', 'sonnet', 'coverage 90%']);
+      expect(argv.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+      expect(argv[3]).toMatch(/^claude --mcp-config /);
+      expect(argv[3]).toMatch(/ --dangerously-load-development-channels=server:omc-channel --model sonnet "run the tests"$/);
       expect(process.exitCode).toBe(0);
     });
 
-    it('starts claude.cmd through cmd.exe when no claude.exe is on PATH', async () => {
+    it('starts claude through cmd.exe, which looks it up on PATH', async () => {
       process.env.OMC_CHANNEL = '1';
       process.env.PATH = join(dir, 'empty');
       await launchOnWindows(['--model', 'sonnet']);
@@ -133,6 +133,8 @@ describe('omc channel', () => {
       ['a percent sign', 'coverage 90%'],
       ['a line break', 'line 1\nline 2'],
       ['a space and a final backslash', 'dir with space\\'],
+      ['a backslash before a quote', 'say \\"no\\"'],
+      ['a final backslash in an argument quoted for cmd.exe', 'C:\\kopie(1)\\'],
     ])('refuses an argument with %s before starting claude.cmd', async (_kind, prompt) => {
       process.env.OMC_CHANNEL = '1';
       process.env.PATH = join(dir, 'empty');
