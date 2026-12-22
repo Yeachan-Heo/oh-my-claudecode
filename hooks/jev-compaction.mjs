@@ -9033,6 +9033,9 @@ async function memoryFlush($, cfg) {
     if (typeof sessionId !== 'string' || sessionId === '') return;
     const record = { ts: isoNow(), point: POINT, event: 'memory_flush', session_id: sessionId, agent_id: null, tokens, threshold: win.threshold };
     if (cfg.memoryFlush === 'shadow') { await writeRecord($, cfg, { ...record, result: 'shadow' }); return; }
+    // The file of the previous cycle must not come back as the current facts: in active it is emptied before the request (an empty file reads as none).
+    // A failed write does not stop the request.
+    try { await $.fs.write(`${cfg.memoryDir}/${memoryFlushFileName(sessionId)}`, ''); } catch { /* the request goes on */ }
     const got = await withDeadline($, Promise.resolve().then(() => $.model.fork({ prompt: memoryFlushPrompt() })), MEMORY_FLUSH_MS);
     const reply = got.value;
     if (reply?.isAnswered !== true) {

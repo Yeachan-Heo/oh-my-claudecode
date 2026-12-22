@@ -137,8 +137,8 @@ describe('SessionStart after a compaction with OMC_MEMORY_FLUSH=active', () => {
   let home;
   const factFile = () => join(home, '.omc', 'state', 'jev', 'memory-flush', `${SESSION}.md`);
 
-  // The hook's output, run with a fresh HOME and the switch in the environment, in `cwd`; the block inside it, or '' when there is none.
-  function sessionStart(source, env = {}, cwd = project) {
+  // The hook's additionalContext, run with a fresh HOME and the environment in `cwd`; '' when there is none.
+  function startContext(source, env = {}, cwd = project) {
     const base = { ...process.env, HOME: home, USERPROFILE: home };
     for (const key of ['OMC_MEMORY_FLUSH', 'OMC_JEV_LOG_DIR', 'OMC_STATE_DIR', 'CLAUDE_PLUGIN_ROOT', 'OMC_JEV', 'OMC_SESSION_START_CONTEXT_BUDGET']) delete base[key];
     const stdout = execFileSync(process.execPath, [SESSION_START], {
@@ -148,11 +148,26 @@ describe('SessionStart after a compaction with OMC_MEMORY_FLUSH=active', () => {
       timeout: 15000,
     });
     if (stdout.trim() === '') return '';
-    const context = JSON.parse(stdout)?.hookSpecificOutput?.additionalContext ?? '';
+    return JSON.parse(stdout)?.hookSpecificOutput?.additionalContext ?? '';
+  }
+
+  // The saved-facts block of the hook's output, or '' when there is none.
+  function sessionStart(source, env = {}, cwd = project) {
+    const context = startContext(source, env, cwd);
     const start = context.indexOf(MEMORY_FLUSH_HEADER);
     if (start < 0) return '';
     const end = context.indexOf('</session-restore>', start);
     return context.slice(start, end < 0 ? undefined : end).trim();
+  }
+
+  // A PreCompact checkpoint of SESSION in `dir`: the restore that SessionStart after a compaction gives (scripts/lib/precompact-restore.mjs).
+  function writeCheckpoint(dir) {
+    const checkpoints = join(dir, '.omc', 'state', 'checkpoints');
+    mkdirSync(checkpoints, { recursive: true });
+    const createdAt = new Date().toISOString();
+    writeFileSync(join(checkpoints, `checkpoint-${createdAt.replace(/[:.]/g, '-')}.json`), JSON.stringify({
+      created_at: createdAt, session_id: SESSION, trigger: 'auto', active_modes: {}, todo_summary: { pending: 2, in_progress: 1, completed: 4 }, wisdom_exported: false,
+    }));
   }
 
   beforeEach(() => {
@@ -182,6 +197,33 @@ describe('SessionStart after a compaction with OMC_MEMORY_FLUSH=active', () => {
 
   it('keeps the file when the context budget has no room for the block', () => {
     expect([sessionStart('compact', { OMC_MEMORY_FLUSH: 'active', OMC_SESSION_START_CONTEXT_BUDGET: '20' }), existsSync(factFile())]).toEqual(['', true]);
+  });
+
+  it('keeps the file when a notepad fills the budget and cuts the saved facts', () => {
+    const facts = `- decision: ${'k'.repeat(1000)}`;
+    writeFileSync(factFile(), facts);
+    mkdirSync(join(project, '.omc'), { recursive: true });
+    writeFileSync(join(project, '.omc', 'notepad.md'), `## Priority Context\n${'P'.repeat(5000)}\n`);
+    const context = startContext('compact', { OMC_MEMORY_FLUSH: 'active', OMC_SESSION_START_CONTEXT_BUDGET: '6000' });
+    expect([context.includes('[NOTEPAD - Priority Context]'), context.includes(facts), existsSync(factFile())]).toEqual([true, false, true]);
+  });
+
+  it('keeps the checkpoint restore whole when the facts and a notepad are over the budget, and the facts make way', () => {
+    const facts = `- decision: ${'k'.repeat(1000)}`;
+    writeFileSync(factFile(), facts);
+    writeCheckpoint(project);
+    const restoreOnly = startContext('compact', { OMC_MEMORY_FLUSH: 'off' });
+    const restoreEnd = '</session-restore>\n\n---\n';
+    expect(restoreOnly).toContain('[PRECOMPACT CHECKPOINT RESTORED]');
+    const restoreBlock = restoreOnly.slice(0, restoreOnly.indexOf(restoreEnd) + restoreEnd.length);
+    // The replay marker of the restore is cleared, so the second run restores the same checkpoint and its text is the same.
+    rmSync(join(project, '.omc', 'state', 'checkpoints-restored'), { recursive: true, force: true });
+    writeFileSync(join(project, '.omc', 'notepad.md'), `## Priority Context\n${'P'.repeat(500)}\n`);
+    // The budget fits the restore and the facts together, but not with the notepad as well.
+    const factsBlock = `<session-restore kind="facts">\n\n${MEMORY_FLUSH_HEADER}\n${facts}\n\n</session-restore>\n\n---\n`;
+    const budget = String(restoreOnly.length + factsBlock.length + 50);
+    const context = startContext('compact', { OMC_MEMORY_FLUSH: 'active', OMC_SESSION_START_CONTEXT_BUDGET: budget });
+    expect([context.includes(restoreBlock), context.includes(facts), existsSync(factFile())]).toEqual([true, false, true]);
   });
 
   it('adds nothing after a startup, or with the switch off', () => {
@@ -239,7 +281,7 @@ describe('the own threshold saves the facts before a compaction (OMC_MEMORY_FLUS
     expect(fake.calls.fork).toHaveLength(2);
   });
 
-  it('writes no file when the fork does not answer, and does not ask again in that cycle', async () => {
+  it('writes no facts when the fork does not answer, and does not ask again in that cycle', async () => {
     const fake = fakeDollar({ env: ON, messages: withRows([]), usage: usageAt(96500), fork: () => ({ isAnswered: false, reason: 'model blocked' }) });
     const handlers = hooksWith();
     await turn(handlers, fake);
@@ -247,7 +289,7 @@ describe('the own threshold saves the facts before a compaction (OMC_MEMORY_FLUS
     await turn(handlers, fake);
     await memoryFlushForTests.settled();
     expect(fake.calls.fork).toHaveLength(1);
-    expect(fake.files.has(FILE)).toBe(false);
+    expect(fake.files.get(FILE)).toBe('');
     expect(flushRecords(fake)).toMatchObject([{ result: 'unanswered', reason: 'model blocked' }]);
   });
 
@@ -286,7 +328,7 @@ describe('the own threshold saves the facts before a compaction (OMC_MEMORY_FLUS
     expect(fake.calls.fork).toHaveLength(2);
   });
 
-  it('writes no file when a compaction starts while the fork answers, since the answer would be restored one cycle late', async () => {
+  it('writes no facts when a compaction starts while the fork answers, since the answer would be restored one cycle late', async () => {
     const messages = withRows([]);
     let answer;
     const fake = fakeDollar({ env: { ...ACTIVE_ENV, OMC_JEV: 'compaction', OMC_MEMORY_FLUSH: 'active' }, messages, usage: usageAt(96500), fork: () => new Promise((resolve) => { answer = resolve; }) });
@@ -296,7 +338,16 @@ describe('the own threshold saves the facts before a compaction (OMC_MEMORY_FLUS
     await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'manual', messages }), async () => ({ messages: [{ role: 'user', text: 'SUMMARY', toolUses: [] }] }));
     answer({ isAnswered: true, text: '- decision: keep the module' });
     await memoryFlushForTests.settled();
-    expect([fake.files.has(FILE), flushRecords(fake)]).toMatchObject([false, [{ result: 'late' }]]);
+    expect([fake.files.get(FILE), flushRecords(fake)]).toMatchObject(['', [{ result: 'late' }]]);
+  });
+
+  it('empties the file of the previous cycle when a new active cycle starts, so an unanswered request leaves no old facts', async () => {
+    const fake = fakeDollar({ env: ON, messages: withRows([]), usage: usageAt(96500), fork: () => ({ isAnswered: false, reason: 'model blocked' }) });
+    fake.files.set(FILE, `${MEMORY_FLUSH_HEADER}\n- decision: from the previous cycle`);
+    await turn(hooksWith(), fake);
+    await memoryFlushForTests.settled();
+    expect(memoryFlushBlock(fake.files.get(FILE))).toBeNull();
+    expect(flushRecords(fake)).toMatchObject([{ result: 'unanswered' }]);
   });
 
   it('does nothing on a host without model.fork: no request, no record, and the cycle is not marked', async () => {

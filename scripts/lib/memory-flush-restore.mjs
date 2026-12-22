@@ -1,7 +1,7 @@
 /**
  * The facts saved before a compaction, read back by SessionStart after it (OMC_MEMORY_FLUSH=active). The hooks module writes
  * <jev state dir>/memory-flush/<session>.md (scripts/lib/omc-compaction-extras.mjs names the file). Reading gives one start block
- * (scripts/lib/start-blocks.mjs shape); the file is removed only when that block is confirmed, i.e. once the SessionStart context carries it.
+ * (scripts/lib/start-blocks.mjs shape); the file is removed only when that block is confirmed, i.e. once the SessionStart context carries it whole.
  * Advisory: a missing or unreadable file gives null, and nothing is read with the switch off.
  */
 

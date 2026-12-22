@@ -1084,7 +1084,6 @@ function buildSessionStartAdditionalContext(messages) {
     /\[PROJECT MEMORY\]/,
     /\[SESSION AUDIT\]/,
     /\[NOTEPAD - Priority Context\]/,
-    /\[OMC: facts saved before the compaction\]/,
     /<repo-map>/,
     /The repo map refresh is off/,
     /\[PENDING TASKS DETECTED\]/,
@@ -1895,7 +1894,8 @@ async function main() {
       const factsClaim = await readFactsRestoreClaim(data.source, noWorkspaceSessionId);
       const factsDelivered = factsClaim ? fitStartBlocks(noWorkspaceBlocks, [factsClaim], resolveSessionStartContextBudget()) : [];
       const additionalContext = buildSessionStartAdditionalContext([...noWorkspaceBlocks, ...factsDelivered]);
-      if (factsDelivered.length > 0) commitDeliveredStartBlocks([factsClaim], factsDelivered, additionalContext);
+      // The facts file goes only when the whole block is in the final context: a block the budget cut keeps its file.
+      if (factsDelivered.length > 0 && additionalContext.includes(factsDelivered[0])) factsClaim.commit();
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
           continue: true,
@@ -1987,7 +1987,7 @@ async function main() {
       }
     }
     // Facts saved before the compaction (OMC_MEMORY_FLUSH=active): the model's note of the session, one block of at most 1200 bytes, fitted like
-    // the handoff block. Its file is confirmed after the final context (below), so a block the budget cuts keeps its file.
+    // the handoff block, after the checkpoint restore and the compaction registry (no priority of its own). Its file is confirmed only when the whole block is in the final context (below).
     const factsClaim = await readFactsRestoreClaim(data.source, sessionId);
     const factsDelivered = factsClaim ? fitStartBlocks(messages, [factsClaim], resolveSessionStartContextBudget()) : [];
     if (factsDelivered.length > 0) messages = [...messages, ...factsDelivered];
@@ -2527,9 +2527,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     }
 
     // Claim only what the final context carries (after the context is built, as the restore claim is).
-    if (factsDelivered.length > 0) {
-      commitDeliveredStartBlocks([factsClaim], factsDelivered, additionalContext);
-    }
+    // The facts file goes only when the whole block is in the final context: a block the budget cut keeps its file.
+    if (factsDelivered.length > 0 && additionalContext.includes(factsDelivered[0])) factsClaim.commit();
     if (handoffDelivered.length > 0) {
       commitDeliveredStartBlocks([handoffClaim.block], handoffDelivered, additionalContext);
     }
