@@ -106,6 +106,17 @@ describe('runInChildProcess', () => {
 });
 
 describe('runInWorker', () => {
+  it('stops a worker task at once when its signal aborts, without waiting for its time limit', async () => {
+    // The busy task spins in the worker thread. Without the signal the run would last the full 30 s limit, and without the
+    // terminate call the promise would wait for the spinning thread.
+    const controller = new AbortController();
+    const started = Date.now();
+    const outcome = expect(runInWorker('busy', { ms: 60_000 }, 30_000, controller.signal)).rejects.toThrow('was aborted');
+    setTimeout(() => controller.abort(), 100);
+    await outcome;
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 40_000);
+
   it('returns the payload of the echo task', async () => {
     await expect(runInWorker('echo', { x: 1 }, 1000)).resolves.toEqual({ x: 1 });
   });
