@@ -84,6 +84,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A brief is vague | `sharpen`; playback before starting: `in-your-own-words` |
 | A reply was too dense | `bro` |
 | Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
+| A prompt, skill or spec must shrink for a model reader without losing rules | `compress-file` (manual: `/oh-my-claudecode:compress-file`) |
 | The period's authored work needs summarizing | `what-did-i-get-done` |
 | A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
 | A measured target needs climbing over multiple rounds | `hillclimb` |
@@ -93,6 +94,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A published release needs watching for 24 hours | `release-watch` — run `/oh-my-claudecode:release-watch` manually |
 | The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember` |
 | Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
+| A source query needs routing, evidence cards or an ops brief | `connectors` — manual only, needs `OMC_CONNECTORS=1` |
 
 ## Rules
 

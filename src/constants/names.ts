@@ -34,6 +34,7 @@ export const TOOL_CATEGORIES = {
   SSH: 'ssh',
   IMAGE: 'image',
   MEMORY_DIRECTIVES: 'memory-directives',
+  REPORT_METRIC: 'report-metric',
   DESKTOP: 'desktop',
   AGENT: 'agent',
   ACP: 'acp',

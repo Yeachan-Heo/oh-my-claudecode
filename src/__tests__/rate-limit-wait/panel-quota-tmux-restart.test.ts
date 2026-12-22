@@ -25,7 +25,14 @@ describe.runIf(tmuxInstalled)('panel quota adapter: a tmux server that restarted
   });
 
   function startServer(socket: string, command: string): void {
-    expect(tmux(socket, 'new-session', '-d', '-s', 'omc-team-restart', command).status).toBe(0);
+    const started = tmux(socket, 'new-session', '-d', '-s', 'omc-team-restart', command);
+    expect(started.status, started.stderr).toBe(0);
+  }
+
+  // kill-server returns before the old server has closed the socket; a new-session sent in that window reaches the dying
+  // server and fails. Wait until the endpoint stops answering before the replacement server starts.
+  function waitForStop(socket: string): void {
+    for (let i = 0; i < 100 && tmux(socket, 'has-session').status === 0; i++) spawnSync('sleep', ['0.05']);
   }
 
   it('refuses capture, the provider check and the keys for the pane of the earlier server run, and types nothing into the new one', () => {
@@ -42,6 +49,7 @@ describe.runIf(tmuxInstalled)('panel quota adapter: a tmux server that restarted
 
     // The server restarts at the same endpoint; the new server gives the same pane id to another worker.
     tmux(socket, 'kill-server');
+    waitForStop(socket);
     startServer(socket, 'cat');
     expect(tmux(socket, 'list-panes', '-a', '-F', '#{pane_id}').stdout.trim(), 'the id is reused').toBe(id);
 

@@ -1533,6 +1533,7 @@ async function main() {
     const data = JSON.parse(input);
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
     if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, data);
+    if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('PostToolUse', data), () => {});
     contextText = await loadContextText();
     await setJevHookContext(data);
 
@@ -1589,6 +1590,13 @@ async function main() {
             if (text) listOutput = listReplyOutput(text);
           }
         }
+      } catch { /* never breaks the hook */ }
+    }
+
+    // Opt-in report chart (OMC_REPORT_METRIC=1): saves the chart of a report_metric call for the HUD. Never affects the hook.
+    if (process.env.OMC_REPORT_METRIC === '1') {
+      try {
+        await (await import(pathToFileURL(join(__dirname, 'lib', 'report-metric.mjs')).href)).recordReportMetric(data);
       } catch { /* never breaks the hook */ }
     }
 
