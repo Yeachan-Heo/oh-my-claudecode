@@ -5,6 +5,7 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { processPermissionRequest, type PermissionRequestInput } from '../../src/hooks/permission-handler/index.js';
+import { referencesCommand } from '../../src/cli/commands/references.js';
 import {
   addReference,
   isInsideReferenceClone,
@@ -409,6 +410,40 @@ describe('repository references: read permission inside a clone', () => {
     for (const tool of ['Bash', 'Read', 'Grep', 'Glob']) expect(matcher.test(tool), tool).toBe(true);
     expect(matcher.test('Edit')).toBe(false);
     expect(matcher.test('Write')).toBe(false);
+  });
+});
+
+describe('omc references command (add, rm, sync)', () => {
+  const cli = (args: string[]) => referencesCommand().parseAsync(args, { from: 'user' });
+  const projectFile = () => JSON.parse(readFileSync(join(project, '.omc', 'references.json'), 'utf8')).references;
+
+  afterEach(() => {
+    process.exitCode = undefined;
+  });
+
+  it('adds a folder relative to the project and refuses a bare name that is an existing folder', async () => {
+    mkdirSync(join(project, 'packages', 'api'), { recursive: true });
+    await cli(['add', 'docs', './d', '--description', 'project docs', '--cwd', project]);
+    expect(projectFile()).toEqual({ docs: { path: '../d', description: 'project docs' } });
+    expect(process.exitCode).toBeUndefined();
+
+    await cli(['add', 'api', 'packages/api', '--cwd', project]);
+    expect(process.exitCode).toBe(1);
+    expect(projectFile()).not.toHaveProperty('api');
+  });
+
+  it('refuses a repository in the project file, reports a missing alias and a failed sync with exit 1', async () => {
+    await cli(['add', 'sdk', 'owner/repo', '--cwd', project]);
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+
+    await cli(['rm', 'nope', '--cwd', project]);
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+
+    writeUser({ r: { repository: `file://${join(root, 'missing.git')}` } });
+    await cli(['sync', '--cwd', project]);
+    expect(process.exitCode).toBe(1);
   });
 });
 

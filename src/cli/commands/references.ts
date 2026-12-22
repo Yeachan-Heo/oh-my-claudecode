@@ -59,6 +59,7 @@ export function referencesCommand(): Command {
           branch: options.branch,
           description: options.description,
           hidden: options.hidden,
+          cwd: projectDir(options.cwd),
         });
         const file = addReference(projectDir(options.cwd), scopeOf(options.user), alias, spec);
         console.log(`Saved @${alias} to ${file}`);

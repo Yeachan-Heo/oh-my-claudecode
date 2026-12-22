@@ -245,6 +245,9 @@ function cloneReference(entry) {
 
 // The config value for a command-line target: a folder path, or a repository for anything else.
 export function referenceSpecFromTarget(target, options = {}) {
+  if (!looksLikePath(target) && options.cwd && existsSync(resolve(options.cwd, target))) {
+    throw new Error(`ambiguous target "${target}": an existing folder has that name; write ./${target} for the folder`);
+  }
   const meta = {};
   if (options.description) meta.description = options.description;
   if (options.hidden) meta.hidden = true;

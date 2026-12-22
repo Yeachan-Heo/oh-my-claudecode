@@ -38,7 +38,7 @@ export interface ReferenceSpec {
 
 export function referenceSpecFromTarget(
   target: string,
-  options?: { branch?: string; description?: string; hidden?: boolean },
+  options?: { branch?: string; description?: string; hidden?: boolean; cwd?: string },
 ): ReferenceSpec;
 export function referenceConfigFile(cwd: string, scope: 'project' | 'user'): string;
 export function addReference(cwd: string, scope: 'project' | 'user', alias: string, spec: ReferenceSpec): string;
