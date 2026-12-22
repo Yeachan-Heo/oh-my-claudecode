@@ -19,6 +19,14 @@ const FILES: Record<string, string> = {
   'c.ts': 'import { parse } from "./a";\n\nparse("2");\n',
 };
 
+// Sixty files with fifteen definitions each: a map larger than the context budget leaves room for.
+const WIDE_FILES: Record<string, string> = Object.fromEntries(
+  Array.from({ length: 60 }, (_, file) => [
+    `w${file}.ts`,
+    Array.from({ length: 15 }, (_, def) => `export function wide${file}x${def}(v: number): number {\n  return v + ${def};\n}\n`).join('\n'),
+  ]),
+);
+
 // Six files with six definitions each: far more than a 60-token map holds.
 const MANY_FILES: Record<string, string> = Object.fromEntries(
   Array.from({ length: 6 }, (_, file) => [
@@ -117,6 +125,7 @@ function sessionStartOutput(
       OMC_DISABLE_MULTIREPO: '1',
       OMC_NOTIFY: '0',
       OMC_HOOK_BACKGROUND_CHILD: '1',
+      npm_config_prefix: join(root, 'npm-prefix'),
       ...env,
     },
   });
@@ -227,6 +236,33 @@ describe('repo map in the SessionStart context', () => {
     await waitFor(() => existsSync(marker), 20_000);
     expect(readFileSync(marker, 'utf8')).toBe(built.workspace);
   }, 30_000);
+
+  it('keeps the context within 9800 characters with OMC_REPO_MAP_START_TOKENS=4096 and a large notepad', async () => {
+    const built = await fixture(false, WIDE_FILES);
+    mkdirSync(join(built.workspace, '.omc'), { recursive: true });
+    writeFileSync(
+      join(built.workspace, '.omc', 'notepad.md'),
+      `## Priority Context\n${'- keep this priority line of the release notes\n'.repeat(90)}`,
+    );
+    // Without OMC_STATE_DIR the map cache sits in the workspace's .omc folder, where the notepad is read from.
+    const previous = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    try {
+      await repoMapTool.handler({ path: built.workspace });
+    } finally {
+      if (previous !== undefined) process.env.OMC_STATE_DIR = previous;
+    }
+
+    const context = runSessionStart('startup', built, {
+      OMC_REPO_MAP_START: '1',
+      OMC_REPO_MAP_START_TOKENS: '4096',
+      OMC_STATE_DIR: '',
+    });
+
+    expect(context.length).toBeLessThanOrEqual(9800);
+    expect(context).toContain('keep this priority line');
+    expect(repoMapBlock(context)).toBeDefined();
+  }, 60_000);
 
   it('starts no refresh child when the switch is off', async () => {
     const built = await fixture(false);

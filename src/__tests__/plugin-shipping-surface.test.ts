@@ -123,6 +123,14 @@ afterEach(() => {
   }
 });
 
+describe('plugin shipping surface of this repository', () => {
+  it('requires bridge/repo-map-refresh.cjs, the refresh child that SessionStart starts', async () => {
+    const module = await shippingSurface;
+    const surface = module.inspectPluginShippingSurface(join(__dirname, '..', '..'));
+    expect(surface.requiredPaths).toContain('bridge/repo-map-refresh.cjs');
+  });
+});
+
 describe('plugin shipping surface transaction', () => {
   it('resolves runtime dependencies beneath a symlinked trusted package root', async () => {
     const fixture = createFixture({ trackCli: false });
