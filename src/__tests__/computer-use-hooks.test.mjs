@@ -121,6 +121,23 @@ describe('computer guard (PreToolUse, opt-in OMC_COMPUTER=1)', () => {
     expect(computerGuardReason(preToolUse(CUA_LAUNCH, { name: 'Keeper' }))).not.toBeNull();
   });
 
+  it('denies Proton Pass by its display name, program name and bundle id', () => {
+    for (const input of [{ name: 'Proton Pass' }, { name: 'ProtonPass.exe' }, { launch_path: '/usr/bin/proton-pass' }, { bundle_id: 'me.proton.pass' }]) {
+      expect(computerGuardReason(preToolUse(CUA_LAUNCH, input))).not.toBeNull();
+    }
+  });
+
+  it('denies Warp and Hyper by bundle id', () => {
+    expect(computerGuardReason(preToolUse(CUA_LAUNCH, { bundle_id: 'dev.warp.Warp-Stable' }))).not.toBeNull();
+    expect(computerGuardReason(preToolUse(CUA_LAUNCH, { bundle_id: 'co.zeit.hyper' }))).not.toBeNull();
+  });
+
+  it('denies Keeper by a name that starts with it, and allows Bookkeeper and Timekeeper', () => {
+    expect(computerGuardReason(preToolUse(CUA_LAUNCH, { name: 'KeeperPasswordManager.exe' }))).not.toBeNull();
+    expect(computerGuardReason(preToolUse(CUA_LAUNCH, { name: 'Bookkeeper' }))).toBeNull();
+    expect(computerGuardReason(preToolUse(CUA_LAUNCH, { name: 'Timekeeper' }))).toBeNull();
+  });
+
   it('denies a terminal by a short name, a path, a .exe name, or a long name or bundle id', () => {
     const terminals = [
       { name: 'pwsh' }, { name: 'D:\\tools\\pwsh.exe' }, { name: 'cmd' }, { name: 'CMD.EXE' }, { name: 'kgx' },
@@ -206,11 +223,11 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
   });
 
   it('masks a credential that lies across the cut before the cut, so no part of it is returned', () => {
-    // The row starts with `  [7] <text> "` (14 bytes), then the filler, then the URL. The password starts at byte 11938 of the row.
-    // The focused row is shortened to the budget, so the cut falls inside the password. The masking runs before the cut, so no part of it is returned.
+    // The row starts with `  [7] <text> "` (14 bytes), then the filler, then the URL. The password starts at byte 11946 of the row.
+    // The focused row is shortened to 11941 bytes of its value, so the cut keeps the first 9 characters of the password and the masking must run before the cut. The masking runs before the cut, so no part of it is returned.
     const password = 'S3cretPassw0rd';
     const url = `postgres://admin:${password}@db`;
-    const row = `  [7] <text> "${'x'.repeat(11907)}${url}${'x'.repeat(20000)}" focused`;
+    const row = `  [7] <text> "${'x'.repeat(11915)}${url}${'x'.repeat(20000)}" focused`;
     const out = runDirect(POST, {
       hook_event_name: 'PostToolUse',
       tool_name: CUA_TREE,
