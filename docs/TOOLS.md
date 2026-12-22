@@ -1188,7 +1188,7 @@ Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It rea
 
 #### `github_view`
 
-Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, gh picks the repository of the working directory, as its own default (`gh repo set-default`) sets it, with its host. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
+Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository is the one of the working directory. With the caller's login, gh picks it as its own default (`gh repo set-default`) sets it, with its host. Under a `githubIdentity` profile, the `origin` remote of the directory names it, so in a fork the fork is read. An `origin` with userinfo (`bot@` or `token@`) is read without that userinfo. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
 
 The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.
 
@@ -1214,8 +1214,10 @@ By default the github tools run `gh` with the caller's login. Name an identity i
 | `kind` | Credential | Writes |
 |--------|------------|--------|
 | `pat` | Token in `OMC_GITHUB_BOT_TOKEN` | yes |
-| `oauth` | `gh auth login` into the profile directory | yes |
+| `oauth` | `gh auth login` into the profile directory, for github.com only | yes |
 | `app-installation` | GitHub App private key in `OMC_GITHUB_APP_PRIVATE_KEY`, `appId`, `installationId`, `permissions`, optional `apiBaseUrl` | no, reads only |
+
+A profile reads only its own host. `pat` and `oauth` read github.com, and a `repo` on another host is refused before any token is read; `app-installation` reads the host of its `apiBaseUrl`. Under a profile gh runs with `GH_HOST` set to that host, whatever the caller's environment sets.
 
 An `app-installation` read mints an installation token that names only the repository being read and the configured `permissions`. The reply is refused (`installation-mismatch`, `permissions-mismatch`) unless it names exactly that repository (letter case aside) and grants no more than was asked, GitHub's own `metadata: read` aside. The token is minted for each fetch and never stored; a stored view is read without one. `apiBaseUrl` defaults to `https://api.github.com`. `apiBaseUrl` must be `https`, because gh does not read over `http`: a profile with another scheme does not load. For a GitHub Enterprise host, gh runs with `GH_HOST` set to the host and port of `apiBaseUrl`, and the token in `GH_ENTERPRISE_TOKEN`; `GH_TOKEN` serves github.com and *.ghe.com.
 
