@@ -82,6 +82,8 @@ const BUDGET_BYTES: Record<string, number> = {
   research: 3100,
   ssh: 1900,
   image: 2600,
+  path: 3000,
+  geoip: 600,
   acp: 900,
   binary: 2500,
   'memory-directives': 700,
@@ -89,18 +91,33 @@ const BUDGET_BYTES: Record<string, number> = {
 };
 
 let savedHome: string | undefined;
+let savedOmcHome: string | undefined;
+let savedXdgConfigHome: string | undefined;
+let savedCwd: string;
 let emptyHome: string;
 
 beforeAll(() => {
-  // The ssh budget is measured with an empty host registry: keep the user's state out of the measurement.
+  // The ssh budget is measured with an empty host registry. The user registry is read from OMC_HOME (or the XDG config
+  // dir, or HOME) and the project registry from the working directory, so all three are pointed at an empty place.
   savedHome = process.env.HOME;
+  savedOmcHome = process.env.OMC_HOME;
+  savedXdgConfigHome = process.env.XDG_CONFIG_HOME;
+  savedCwd = process.cwd();
   emptyHome = mkdtempSync(join(tmpdir(), 'omc-enable-tools-'));
   process.env.HOME = emptyHome;
+  process.env.OMC_HOME = join(emptyHome, 'omc-home');
+  delete process.env.XDG_CONFIG_HOME;
+  process.chdir(emptyHome);
 });
 
 afterAll(() => {
+  process.chdir(savedCwd);
   if (savedHome === undefined) delete process.env.HOME;
   else process.env.HOME = savedHome;
+  if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedOmcHome;
+  if (savedXdgConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = savedXdgConfigHome;
   rmSync(emptyHome, { recursive: true, force: true });
 });
 
@@ -159,7 +176,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     );
     for (const tool of tools) {
       expect(tool.annotations, tool.name).toBeDefined();
-      expect(tool.description.length, tool.name).toBeLessThanOrEqual(4096);
+      expect((tool.describe?.() ?? tool.description).length, tool.name).toBeLessThanOrEqual(4096);
     }
   });
 

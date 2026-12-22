@@ -263,7 +263,8 @@ export function jevProfilePoints(env = process.env) {
  */
 export function parseJevEnv(point, env = process.env, permissionMode) {
   const raw = (env.OMC_JEV || "").trim();
-  if (!jevMayAsk(env) || raw === "off") return "off";
+  const strict = jevSessionStrict(env);
+  if (!jevMayAsk(env) || (strict ? raw.toLowerCase() : raw) === "off") return "off";
   // The profile lists its points (shadow) before the OMC_JEV entries, which decide the points they name.
   const profile = jevProfilePoints(env);
   let sawAll = false;
@@ -277,8 +278,13 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
     if (!token) continue;
     const colon = token.lastIndexOf(":");
     const name = colon === -1 ? token : token.slice(0, colon);
-    const isActive = colon !== -1 && token.slice(colon + 1) === "active";
-    const isOff = colon !== -1 && token.slice(colon + 1).trim().toLowerCase() === "off";
+    const suffix = colon === -1 ? "" : token.slice(colon + 1);
+    const offSuffix = suffix.trim().toLowerCase(); // `point: off` is off, with the spaces trimmed as before
+    const modifier = strict ? offSuffix : suffix.toLowerCase();
+    // Strict: only active, shadow and off are modifiers; an entry with any other suffix is ignored (as parseJevCore).
+    if (strict && colon !== -1 && !["active", "shadow", "off"].includes(modifier)) continue;
+    const isActive = modifier === "active";
+    const isOff = offSuffix === "off";
     if (name === "all") {
       if (isOff) {
         // `all:off` withdraws the wildcard instead of enabling it.
@@ -286,10 +292,12 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
         activateAll = false;
       } else {
         sawAll = true;
+        // Strict: the last `all` entry decides, so a bare `all` clears an earlier `all:active`.
         if (isActive) activateAll = true;
+        else if (strict) activateAll = false;
       }
     } else if (name === point) {
-      explicitShadow = colon !== -1 && token.slice(colon + 1) === "shadow"; // `point:shadow` wins over `all:active` and over an earlier `point:active` (last entry of the name wins)
+      explicitShadow = modifier === "shadow"; // `point:shadow` wins over `all:active` and over an earlier `point:active` (last entry of the name wins)
       // `point:off` turns the point off even under `all`; a later non-off entry for the point turns it back on.
       if (isOff) {
         off = true;
@@ -297,7 +305,9 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
       } else {
         off = false;
         listed = true;
+        // Strict: the last entry of the name decides, so a bare entry after `point:active` clears the activation.
         if (isActive) active = true;
+        else if (strict) active = false;
       }
     }
   }
@@ -534,6 +544,14 @@ async function logDirFor(env) {
 /** The Jev endpoint every channel sends to. Mirror of `endpoint` in config.ts. */
 export function resolveJevEndpoint(env = process.env) {
   return env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT;
+}
+
+/**
+ * OMC_JEV_SESSION_STRICT=1 turns on the stricter reading of OMC_JEV in every channel (the switch of the session launcher): the suffix rule,
+ * the last entry of a name deciding, and a case-insensitive `off` for the whole variable. By default the released reading runs.
+ */
+export function jevSessionStrict(env = process.env) {
+  return String(env.OMC_JEV_SESSION_STRICT ?? "").trim() === "1";
 }
 
 /**
@@ -844,7 +862,6 @@ export async function resolveRequest(
     if (!response.ok) {
       if (!guard && response.status === ACCOUNT_PAYMENT_STATUS) {
         failure = { status: response.status }; // no breaker to tell, but the account probe needs the 402 in the log
-        dropBody(response);
       }
       if (guard) {
         const retryAfter = response.headers?.get?.("retry-after") ?? undefined;
@@ -853,8 +870,9 @@ export async function resolveRequest(
         if (guard.settings.breaker && response.status === 429 && guard.breaker.retryAfterSeconds(retryAfter) === undefined) {
           failure.body = await readErrorBody(response, guard.breaker.RETRY_BODY_MAX_CHARS);
         }
-        dropBody(response);
       }
+      // Every failed status, also with the shared breaker off: an unended body would keep this process alive.
+      dropBody(response);
       throw new Error("jev request failed: HTTP " + response.status);
     }
     const body = validateJevResponse(await response.json());
