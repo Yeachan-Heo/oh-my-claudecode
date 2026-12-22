@@ -436,7 +436,7 @@ describe('repository references: validation, clone and cache', () => {
     expect(source).toMatch(/import \{ hardenWindowsExeSearch \} from '\.\/lib\/windows-search\.mjs';/);
     // Anchored to whole lines: a comment or a dead branch with the same text does not count as the call.
     const call = source.search(/^hardenWindowsExeSearch\(\);$/m);
-    const sync = source.search(/^\s+syncReferences\(cwd\);$/m);
+    const sync = source.search(/^\s+syncReferences\(cwd, \{ strict: false \}\);$/m);
     expect(call).toBeGreaterThan(-1);
     expect(sync).toBeGreaterThan(call);
   });
