@@ -7,14 +7,16 @@
  * delivery window with a queue, a stable idempotency key and a queue that drains later. The code is written for this
  * repository. Off unless OMC_REVIEW_NOTIFY=1.
  *
- * The local files are <state>/review-notify.json (mode 0600, read only) and <state>/review-notify/ledger.jsonl (one
- * record per decision; the latest record of a key is its status). A send or drain holds <state>/review-notify/delivery.lock
- * from the duplicate check to the record of its message, so two runs cannot post the same request.
+ * The local files are <state>/review-notify.json (mode 0600, read only, not tracked by git) and
+ * <state>/review-notify/ledger.jsonl (one record per decision; the latest record of a key is its status). A send or drain
+ * holds <state>/review-notify/delivery.lock from the duplicate check to the record of its message, so two runs cannot
+ * post the same request.
  */
 
 import { spawnSync } from "child_process";
+import { createHash } from "crypto";
 import { appendFileSync, mkdirSync, readFileSync, statSync } from "fs";
-import { dirname, join } from "path";
+import { basename, dirname, join } from "path";
 import { acquireFileLock, lockPathFor, releaseFileLock, withFileLockSync } from "../../lib/file-lock.js";
 import { getOmcRoot } from "../../lib/worktree-paths.js";
 import {
@@ -159,6 +161,11 @@ function ledgerKey(job: Job): string {
   return `${job.pr.key}:${job.reviewer.toLowerCase()}:${job.headSha}:${job.sink.sink_instance_key}`;
 }
 
+/** The uuid Feishu deduplicates on. The same ledger key always gives the same value; Feishu takes at most 50 characters. */
+function messageUuid(job: Job): string {
+  return createHash("sha256").update(ledgerKey(job)).digest("hex").slice(0, 32);
+}
+
 function appendLedger(stateDir: string, record: LedgerRecord): void {
   const path = ledgerPath(stateDir);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -292,6 +299,8 @@ async function sendAndVerify(env: ReviewNotifyEnv, job: Job, openId: string): Pr
       chatId,
       text: `Review requested for ${job.pr.key}: ${withoutMentionTags(job.summary)}\n${job.pr.url}`,
       mentions: [{ openId, name: job.reviewer }],
+      // Every attempt for this ledger key carries the same uuid, also when a drain retries: a retry after a lost answer is one message.
+      uuid: messageUuid(job),
       token,
     });
     if (!messageId) return finish(env, job, "failed", "send_no_message_id");
@@ -460,10 +469,27 @@ function requireTimeZone(timeZone: string): string {
   return timeZone;
 }
 
-/** Reads and checks review-notify.json. It must not be readable by other users: it names Feishu destinations. */
+/** True when git tracks the file. A committed config comes from the repository, not from the user who runs review-notify. */
+function trackedByGit(path: string): boolean {
+  const result = spawnSync("git", ["ls-files", "--error-unmatch", "--", basename(path)], {
+    cwd: dirname(path),
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  // Outside a repository, or without git, the status is not 0: the file is then not tracked.
+  return result.status === 0;
+}
+
+/**
+ * Reads and checks review-notify.json. It must not be readable by other users: it names Feishu destinations. It must not be
+ * tracked by git either: before_send runs from it, so a repository must not supply it.
+ */
 export function loadReviewNotifyConfig(path: string): ReviewNotifyConfig {
   // Windows has no owner-only mode bits, so the check below cannot tell a private file there: the command refuses to run.
   if (process.platform === "win32") throw new ReviewNotifyError("review-notify does not run on Windows: it cannot check that review-notify.json is private");
+  if (trackedByGit(path)) {
+    throw new ReviewNotifyError(`${path} is tracked by git: the repository would supply its own review-notify config, and that config names a command to run. Untrack it (git rm --cached) and keep it out of version control`);
+  }
   if ((statSync(path).mode & 0o077) !== 0) throw new ReviewNotifyError(`${path} must be readable by its owner only (mode 0600)`);
   let raw: Record<string, unknown>;
   try {
