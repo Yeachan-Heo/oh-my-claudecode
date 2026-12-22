@@ -1838,7 +1838,7 @@ ls .omc/sessions/*.json
 
 ### Publish a Session (opt-in)
 
-`omc publish <session-id>` renders a session as one static page (`index.html` and `_headers`) and publishes it to Cloudflare Pages. It is off by default: set `OMC_PUBLISH=1`. Without `--yes` nothing is sent and the exit code is 2, so the command first shows the message count, the masked count and the destination. `artifact_publish` refuses `cloudflare-pages`: only `omc publish` publishes there, because it masks secrets and asks for consent. The page is staged in `.omc/publish-*`, and that folder is removed after a publish, after a failure and after a refused consent.
+`omc publish <session-id>` renders a session as one static page (`index.html` and `_headers`) and publishes it to Cloudflare Pages. It is off by default: set `OMC_PUBLISH=1`. Without `--yes` nothing is sent and the exit code is 2, so the command first shows the message count, the masked count and the destination. `artifact_publish` refuses `cloudflare-pages`: only `omc publish` publishes there, because it masks secrets and asks for consent. The page is staged in `.omc/publish-*/site`. The staging folder holds a `.gitignore` with `*`, so git ignores what an interrupted run leaves behind, and only `site/` is published. The staging folder is removed after a publish, after a failure and after a refused consent.
 
 - Credentials: `CLOUDFLARE_ACCOUNT_ID` (or `CF_ACCOUNT_ID`), `CLOUDFLARE_API_TOKEN` (or `CF_API_TOKEN`, Pages write permission), `CLOUDFLARE_PAGES_PROJECT_NAME`, optional `CLOUDFLARE_PAGES_BRANCH` (default `main`).
 - `OMC_PUBLISH_CREATE_PROJECT=1` creates the Pages project when it does not exist.
@@ -1847,7 +1847,7 @@ ls .omc/sessions/*.json
 - Each publish replaces the whole site of the Pages project: the manifest holds only the files of this session. Give these pages a project of their own; the project's address shows the last publish.
 - A new publish of the same session replaces its page: the previous deployment is deleted once the new one is up. A previous deployment that Cloudflare refuses to delete stays in the receipt, and the next delete removes it.
 - Without credentials the publish keeps a local record in `.omc/artifacts/session-<id>.json` (`status: local`) and sends nothing.
-- The page is public: tokens are masked before rendering, and a folder that still holds a credential is refused.
+- The page is public: secrets are masked before rendering (the Jev masks of `maskSecrets` first, then the key-shape rules), and a folder that still holds a credential is refused. Not masked: the words after the first one of a value with spaces (`password: correct horse battery` keeps `horse battery`), and the lines after the first one of a quoted value that spans lines. The consent step names these.
 - The messages come from the session's Claude transcript, `<claude config>/projects/<encoded project>/<session-id>.jsonl`. The folder is the project root (the worktree root). A session started in a subfolder of the project keeps its transcript under that subfolder's folder, so it is not found and the command exits 1. A session without a transcript, or with no message in it, is refused with exit 1 before anything is sent.
 - Subagent records, meta records (injected caveats and expanded skill prompts) and compaction summaries are not published.
 

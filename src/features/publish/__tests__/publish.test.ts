@@ -5,12 +5,18 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { encodeProjectPath } from '../../../utils/encode-project-path.js';
 import { cloudflarePagesAssetId, createCloudflarePagesProvider } from '../../../tools/artifact/cloudflare-pages.js';
-import { deleteArtifact, publishArtifact, type ArtifactReceipt } from '../../../tools/artifact/core.js';
+import { collectArtifactFiles, deleteArtifact, publishArtifact, type ArtifactReceipt } from '../../../tools/artifact/core.js';
 import { artifactProviders } from '../../../tools/artifact/providers.js';
 import { listProjectTranscripts, type SessionTarget } from '../../session-artifacts.js';
 import { redactSession, renderSessionPage, type PublishSession } from '../render-html.js';
 import { publishSession } from '../publish-session.js';
 import { readSessionFile } from '../session.js';
+
+vi.mock('../../../tools/artifact/core.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../tools/artifact/core.js')>();
+  // Every call passes through to the real function; one test replaces a single call to refuse the page.
+  return { ...actual, collectArtifactFiles: vi.fn(actual.collectArtifactFiles) };
+});
 
 let root: string;
 let fixtures: string;
@@ -224,7 +230,37 @@ describe('T1b the page holds no secret value, quoted, assigned or JSON-encoded',
     for (const page of pages) {
       for (const secret of SECRETS) expect(page).not.toContain(secret);
     }
-    expect(pages.join('\n')).toContain('****');
+    expect(pages.join('\n')).toContain('***');
+  });
+});
+
+describe('T1c the page holds no secret of the Jev masks, of the Cookie and Authorization headers, or of the separated values', () => {
+  const cases: Array<[string, string, string]> = [
+    ['a PEM private key', '-----BEGIN RSA PRIVATE KEY-----\nMIIEfakeZmyslone1234\n-----END RSA PRIVATE KEY-----', 'MIIEfakeZmyslone1234'],
+    ['a password in a URL', 'postgres://admin:Zmyslone77@db.example.test/app', 'Zmyslone77'],
+    ['a password in a URL after DATABASE_URL=', 'DATABASE_URL=postgres://admin:Zmyslone77@db.example.test/app', 'Zmyslone77'],
+    ['an Authorization Basic value', 'Authorization: Basic dXNlcjpmYWtlcGFzcw==', 'dXNlcjpmYWtlcGFzcw'],
+    ['an Authorization token value', 'Authorization: token fakeopaque123456', 'fakeopaque123456'],
+    ['a Cookie header', 'Cookie: sid=fakecookie987654', 'fakecookie987654'],
+    ['a value with a comma', 'PASSWORD=Zm,Zmyslone77', 'Zmyslone77'],
+    ['a password on the next line', 'password:\n  Zmyslone77', 'Zmyslone77'],
+    ['a JSON apiKey on the next line', '{\n  "apiKey":\n  "Zmyslone77ab"\n}', 'Zmyslone77ab'],
+    ['a mysql password flag', 'mysql --password Zmyslone77', 'Zmyslone77'],
+    ['a curl user and password', 'curl -u admin:Zmyslone77 https://x.test', 'Zmyslone77'],
+  ];
+
+  it.each(cases)('masks %s on the page, and the final check passes', async (_label, text, secret) => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [textTarget([text])],
+      confirm: true,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(0);
+    expect((await pageTexts(calls)).join('\n')).not.toContain(secret);
   });
 });
 
@@ -244,7 +280,7 @@ describe('T1 render: escaped content, masked keys, strict headers', () => {
     const files = renderSessionPage(masked.session);
     const html = files['index.html'] ?? '';
     expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
-    expect(html).toContain('sk-ant-api****');
+    expect(html).toContain('key sk-ant-***');
     expect(html).not.toContain('sk-ant-api03');
     expect(html).not.toContain('<script');
     expect(files['_headers']).toContain("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'");
@@ -282,6 +318,39 @@ describe('T2b ordinary code does not block the publish', () => {
     expect(page).toContain('const key: ****');
     expect(page).toContain('tokens: ****');
     expect(page).toContain('PASS: ****');
+  });
+
+  it.each(['I renamed the bot', 'see Dependabot', 'the token bearer', 'bump by dependabot\n'])(
+    'publishes a message that ends with %j, where the Bot and Bearer rules find no value',
+    async (text) => {
+      const { fetchFn } = cloudflareFake({ projectStatus: 200 });
+      const result = await publishSession({
+        projectRoot: root,
+        sessionId: 'abc',
+        targets: [textTarget([text])],
+        confirm: true,
+        env: CLOUD_ENV,
+        fetchFn,
+      });
+      expect(result.exitCode).toBe(0);
+    },
+  );
+
+  it.each([
+    ['export API_KEY=\\"zmyslone123\\"', 'zmyslone123'],
+    ['sh -c "export TOKEN=\\"$TOKEN\\""', '$TOKEN'],
+  ])('publishes the quoted code %j with its value masked', async (text, secret) => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [textTarget([text])],
+      confirm: true,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(0);
+    expect((await pageTexts(calls)).join('\n')).not.toContain(secret);
   });
 });
 
@@ -620,6 +689,52 @@ describe('T6 records that are not what the user typed', () => {
   });
 });
 
+describe('the page is checked in site/, and the staging folder ignores itself', () => {
+  it('checks site/ inside a folder whose .gitignore is *, before consent, and sends nothing without --yes', async () => {
+    const real = await vi.importActual<typeof import('../../../tools/artifact/core.js')>('../../../tools/artifact/core.js');
+    const seen: Array<{ folder: string; gitignore: string; index: boolean }> = [];
+    vi.mocked(collectArtifactFiles).mockImplementationOnce((dir: string) => {
+      seen.push({
+        folder: dir.split(/[\\/]/).pop() ?? '',
+        gitignore: readFileSync(join(dir, '..', '.gitignore'), 'utf8'),
+        index: existsSync(join(dir, 'index.html')),
+      });
+      return real.collectArtifactFiles(dir);
+    });
+    const fetchFn = vi.fn(refusedFetch()) as unknown as typeof fetch;
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [transcriptTarget()],
+      confirm: false,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(2);
+    expect(seen).toEqual([{ folder: 'site', gitignore: '*\n', index: true }]);
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(readdirSync(join(root, '.omc')).filter((name) => name.startsWith('publish-'))).toEqual([]);
+  });
+
+  it('refuses a page that the check finds a credential in, without --yes: exit 1 and no request', async () => {
+    vi.mocked(collectArtifactFiles).mockImplementationOnce(() => {
+      throw new Error('index.html contains a token that looks like a credential; remove it before publishing.');
+    });
+    const fetchFn = vi.fn(refusedFetch()) as unknown as typeof fetch;
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [transcriptTarget()],
+      confirm: false,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.lines.join('\n')).toContain('contains a token');
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+});
+
 describe('the staging folder', () => {
   const staged = (): string[] =>
     existsSync(join(root, '.omc')) ? readdirSync(join(root, '.omc')).filter((name) => name.startsWith('publish-')) : [];
@@ -661,6 +776,7 @@ describe('T4 consent', () => {
     expect(text).toContain('1 masked');
     expect(text).toContain('expected https://omc-demo.pages.dev');
     expect(text).toContain('--yes');
+    expect(text).toContain('Not masked');
     expect(existsSync(join(root, '.omc', 'artifacts'))).toBe(false);
   });
 
