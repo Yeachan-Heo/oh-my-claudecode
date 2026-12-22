@@ -256,6 +256,37 @@ describe("irc inbound", () => {
     ]);
   });
 
+  it("logs one line per nick for a message with no account, and keeps listening", async () => {
+    const stub = await startIrcStub({ accountTag: true });
+    const controller = new AbortController();
+    const received: string[] = [];
+    const log = vi.fn();
+    const guard = setTimeout(() => controller.abort(), 3000);
+    const run = runIrcInbound({
+      settings: ircSettings(ircEnv(stub.port))!,
+      onMessage: (message) => {
+        received.push(message.sender);
+        if (message.sender === "alice") controller.abort();
+      },
+      signal: controller.signal,
+      log,
+    });
+    await waitFor(() => stub.lines.includes("JOIN #omc"));
+    stub.push(":carol!c@h PRIVMSG #omc :one");
+    stub.push(":carol!c@h PRIVMSG #omc :two");
+    stub.push(":dave!d@h PRIVMSG #omc :three");
+    stub.push("@account=alice :alice!a@h PRIVMSG #omc :four");
+    await run;
+    clearTimeout(guard);
+    await stub.close();
+
+    expect(received).toEqual(["alice"]);
+    const warnings = log.mock.calls.map(([text]) => String(text)).filter((text) => text.includes("dropped a message"));
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain("carol");
+    expect(warnings[1]).toContain("dave");
+  });
+
   it("warns once at start when the server does not confirm account-tag", async () => {
     const stub = await startIrcStub();
     const controller = new AbortController();

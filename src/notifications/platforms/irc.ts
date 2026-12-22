@@ -322,7 +322,12 @@ export interface IrcInboundOptions {
 }
 
 /** A PRIVMSG to a configured channel from another nick becomes an inbound message; anything else is ignored. */
-function inboundMessage(settings: IrcSettings, message: IrcMessage, accountTags: boolean): InboundMessage | null {
+function inboundMessage(
+  settings: IrcSettings,
+  message: IrcMessage,
+  accountTags: boolean,
+  unidentified: (nick: string) => void,
+): InboundMessage | null {
   if (message.command !== "PRIVMSG") return null;
   const sender = nickOf(message.prefix);
   const target = message.params[0];
@@ -336,7 +341,10 @@ function inboundMessage(settings: IrcSettings, message: IrcMessage, accountTags:
   if (accountTags) {
     // The server names the account only for a logged in sender; a message without one is not identified.
     const account = message.tags?.get("account");
-    if (account === undefined) return null;
+    if (account === undefined) {
+      unidentified(sender);
+      return null;
+    }
     senderId = account;
   }
   return { platform: "irc", chat, senderId, sender, messageId: randomUUID(), text };
@@ -363,6 +371,7 @@ export async function runIrcInbound(options: IrcInboundOptions): Promise<void> {
   const rejoinMs = options.rejoinMs ?? REJOIN_DELAY_MS;
   let failures = 0;
   let warnedNoAccountTag = false;
+  const warnedNicks = new Set<string>();
   while (!signal.aborted) {
     const started = Date.now();
     try {
@@ -380,7 +389,11 @@ export async function runIrcInbound(options: IrcInboundOptions): Promise<void> {
             // A write after the connection closed does nothing, so a timer left behind is harmless.
             setTimeout(() => session.write(`JOIN ${lost.channel}`), rejoinMs).unref();
           }
-          const inbound = inboundMessage(settings, message, session.accountTags);
+          const inbound = inboundMessage(settings, message, session.accountTags, (nick) => {
+            if (warnedNicks.has(nick)) return;
+            warnedNicks.add(nick);
+            log(`WARN: irc dropped a message from ${nick}: the server reported no account for the sender`);
+          });
           if (inbound) onMessage(inbound);
         },
         signal,
