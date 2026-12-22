@@ -1,0 +1,215 @@
+/**
+ * The hub's one page: sessions with their state, the last finished turn, a message field, a form for a new session,
+ * and the open questions and permission requests. The script builds every node with createElement and textContent,
+ * so session text from the host is shown as text and never parsed as markup. The nonce admits this one script under
+ * the page's Content-Security-Policy.
+ */
+
+const PAGE = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OMC hub</title>
+<style nonce="__NONCE__">
+body { font: 14px/1.4 system-ui, sans-serif; margin: 0; padding: 12px; background: #fafafa; color: #111; }
+main { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(320px, 2fr); gap: 16px; }
+section { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 12px; }
+h1 { font-size: 18px; margin: 0 0 8px; }
+h2 { font-size: 15px; margin: 12px 0 8px; }
+ul { list-style: none; padding: 0; margin: 0; }
+li { margin: 4px 0; }
+input, textarea, select { width: 100%; box-sizing: border-box; margin: 4px 0; }
+label { display: block; margin-top: 6px; }
+pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh; overflow: auto; }
+.card { border: 1px solid #ccc; border-radius: 4px; padding: 8px; margin-bottom: 8px; }
+#statusline { color: #555; font-size: 12px; font-weight: normal; margin-left: 8px; }
+</style>
+</head>
+<body>
+<header><h1>OMC hub <span id="statusline"></span></h1></header>
+<main>
+<section>
+<h2>Sessions</h2>
+<ul id="sessions"></ul>
+<h2>New session</h2>
+<form id="new-session">
+<label>Directory <input id="new-cwd" required></label>
+<label>Name <input id="new-name"></label>
+<label>Permission mode <select id="new-permission"><option>default</option><option>acceptEdits</option><option>plan</option><option>auto</option><option>dontAsk</option></select></label>
+<label>First prompt <textarea id="new-prompt" rows="3" required></textarea></label>
+<button type="submit">Start</button>
+</form>
+</section>
+<section>
+<h2 id="selected">No session selected</h2>
+<pre id="tail"></pre>
+<form id="send">
+<textarea id="send-prompt" rows="3" placeholder="Message to the selected session"></textarea>
+<button type="submit">Send</button>
+<button type="button" id="stop">Stop session</button>
+</form>
+</section>
+<section>
+<h2>Questions</h2>
+<div id="questions"></div>
+<h2>Permissions</h2>
+<div id="permissions"></div>
+</section>
+</main>
+<script nonce="__NONCE__">
+(function () {
+  'use strict';
+  var selected = null;
+  var source = null;
+  var lastSessions = [];
+  var chosen = {};
+  var lastQuestions = '';
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, text, className) {
+    var node = document.createElement(tag);
+    if (text !== undefined) node.textContent = String(text);
+    if (className) node.className = className;
+    return node;
+  }
+  function button(label, onClick) {
+    var node = el('button', label);
+    node.addEventListener('click', onClick);
+    return node;
+  }
+  function say(text) { $('statusline').textContent = text; }
+  function api(method, path, body) {
+    var init = { method: method, credentials: 'same-origin', headers: {} };
+    if (body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+    return fetch(path, init).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) throw new Error((data.error && data.error.code) || ('HTTP ' + res.status));
+        return data;
+      });
+    });
+  }
+  function run(action) {
+    return action().then(refresh).catch(function (error) { say(error.message || String(error)); });
+  }
+
+  function renderSessions(data) {
+    var list = $('sessions');
+    list.textContent = '';
+    lastSessions = data.sessions || [];
+    lastSessions.forEach(function (row) {
+      var item = el('li');
+      item.appendChild(button(row.name || row.id || '?', function () { select(row.id); }));
+      item.appendChild(el('span', ' ' + (row.state || 'unknown')));
+      list.appendChild(item);
+    });
+  }
+
+  function renderQuestions(data) {
+    var box = $('questions');
+    // The refresh runs every 3 s: an unchanged list is left alone, so an open dropdown and the focus survive it.
+    var content = JSON.stringify(data.questions || []);
+    if (content === lastQuestions) return;
+    lastQuestions = content;
+    var before = chosen;
+    chosen = {};
+    box.textContent = '';
+    if (!(data.questions || []).length) box.appendChild(el('p', 'No open questions.'));
+    (data.questions || []).forEach(function (item) {
+      var card = el('div', undefined, 'card');
+      card.appendChild(el('p', 'Session ' + item.session));
+      var fields = [];
+      (item.questions || []).forEach(function (question) {
+        card.appendChild(el('p', question.question));
+        var choice = el('select');
+        var key = item.question_id + '\\n' + question.question;
+        var kept = before[key] ? before[key].value : '';
+        (question.options || []).forEach(function (option) {
+          var node = el('option', option.label);
+          node.value = option.label;
+          choice.appendChild(node);
+        });
+        // A refresh every 3 s rebuilds this box: keep the option the person picked, when it still exists.
+        if (kept && (question.options || []).some(function (option) { return option.label === kept; })) choice.value = kept;
+        chosen[key] = choice;
+        card.appendChild(choice);
+        fields.push({ question: question.question, choice: choice, multi: question.multiSelect === true });
+      });
+      card.appendChild(button('Answer', function () {
+        var answers = {};
+        fields.forEach(function (field) { answers[field.question] = field.multi ? [field.choice.value] : field.choice.value; });
+        run(function () { return api('POST', '/api/questions/' + encodeURIComponent(item.question_id) + '/answer', { answers: answers }); });
+      }));
+      box.appendChild(card);
+    });
+  }
+
+  function renderPermissions(data) {
+    var box = $('permissions');
+    box.textContent = '';
+    if (!(data.requests || []).length) box.appendChild(el('p', 'No open permission requests.'));
+    (data.requests || []).forEach(function (item) {
+      var card = el('div', undefined, 'card');
+      card.appendChild(el('p', 'Session ' + item.session + ' asks to use ' + item.tool_name));
+      card.appendChild(el('pre', JSON.stringify(item.tool_input || {}, null, 2)));
+      var path = '/api/permissions/' + encodeURIComponent(item.request_id) + '/decision';
+      card.appendChild(button('Allow', function () { run(function () { return api('POST', path, { decision: 'allow' }); }); }));
+      card.appendChild(button('Deny', function () { run(function () { return api('POST', path, { decision: 'deny' }); }); }));
+      box.appendChild(card);
+    });
+  }
+
+  function select(id) {
+    selected = id;
+    var row = lastSessions.filter(function (item) { return item.id === id; })[0];
+    $('selected').textContent = row ? (row.name || row.id) : id;
+    $('tail').textContent = '';
+    if (source) source.close();
+    source = new EventSource('/api/sessions/' + encodeURIComponent(id) + '/events?after_seq=0');
+    source.onmessage = function (message) {
+      var event = JSON.parse(message.data);
+      if (event.type === 'turn_completed') $('tail').textContent = String(event.last_assistant_message || '').slice(-4000);
+    };
+  }
+
+  function refresh() {
+    return Promise.all([api('GET', '/api/sessions'), api('GET', '/api/questions'), api('GET', '/api/permissions')]).then(function (all) {
+      renderSessions(all[0]);
+      renderQuestions(all[1]);
+      renderPermissions(all[2]);
+      var refused = (all[1].errors || []).length + (all[2].errors || []).length;
+      say(refused ? refused + ' session(s) refused the list' : 'Updated ' + new Date().toLocaleTimeString());
+    }).catch(function (error) { say(error.message || String(error)); });
+  }
+
+  $('new-session').addEventListener('submit', function (event) {
+    event.preventDefault();
+    var body = { cwd: $('new-cwd').value, prompt: $('new-prompt').value, permission_mode: $('new-permission').value };
+    if ($('new-name').value) body.name = $('new-name').value;
+    run(function () { return api('POST', '/api/sessions', body); });
+  });
+  $('send').addEventListener('submit', function (event) {
+    event.preventDefault();
+    if (!selected) return say('Select a session first.');
+    var prompt = $('send-prompt').value;
+    run(function () { return api('POST', '/api/sessions/' + encodeURIComponent(selected) + '/prompt', { prompt: prompt }); });
+  });
+  $('stop').addEventListener('click', function () {
+    if (!selected) return say('Select a session first.');
+    run(function () { return api('POST', '/api/sessions/' + encodeURIComponent(selected) + '/stop', {}); });
+  });
+
+  refresh();
+  setInterval(refresh, 3000);
+})();
+</script>
+</body>
+</html>
+`;
+
+export function hubPage(nonce: string): string {
+  return PAGE.split('__NONCE__').join(nonce);
+}
