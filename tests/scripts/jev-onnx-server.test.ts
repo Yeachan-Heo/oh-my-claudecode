@@ -164,8 +164,8 @@ describe('the question shapes the senders really send', () => {
 
   it('answers every question set the registry sends, as it goes out on the wire', async () => {
     const sets = sentSets();
-    // Registry (scripts/lib/jev-points.mjs): model-routing and session-routing (which shares its questions) send four sets.
-    expect(sets.length).toBe(4);
+    // Registry (scripts/lib/jev-points.mjs): model-routing, delegation and session-routing each send one set; session-routing shares the model-routing set.
+    expect(sets.length).toBe(3);
     const classify = async (_input: unknown, labels: string[]) => whole(labels.map(() => 1 / labels.length));
     const state = { task: 'fix typo', results: { r1: 'output' }, blocks: { b1: 'text' }, items: { i1: 'x' }, fragment: { text: 'pasted' } };
     for (const { path, set } of sets) {
