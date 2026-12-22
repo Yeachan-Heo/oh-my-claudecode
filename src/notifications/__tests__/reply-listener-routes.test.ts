@@ -362,7 +362,7 @@ describe("bot identity failures", () => {
       sessionId: `sess-identity-${messageId}`,
       tmuxPaneId: pane,
       tmuxSessionName: "omc",
-      event: "ask-user-question",
+      event: "session-idle",
       createdAt: new Date().toISOString(),
     });
   // The outage line is written once per outage; the log file is shared by the cases, so the count is taken as a difference.
@@ -400,7 +400,7 @@ describe("bot identity failures", () => {
 
     telegram.updates.push(
       withFields(update(20, 530, "answer", 42, -1), { reply_to_message: { message_id: 5200, from: BOT_ACCOUNT, text: "question" } }),
-      update(21, 531, "run tests", 42),
+      update(21, 531, "run tests", 42, -1),
     );
     await pollTelegram(config, state, rateLimiter);
     await deliverRoutedMessages(config, state, rateLimiter);
@@ -412,7 +412,7 @@ describe("bot identity failures", () => {
 
     clock += 30_000;
     telegram.meFails = false;
-    telegram.updates.push(update(22, 532, "run tests", 42));
+    telegram.updates.push(update(22, 532, "run tests", 42, -1));
     await pollTelegram(config, state, rateLimiter);
     await deliverRoutedMessages(config, state, rateLimiter);
 
@@ -450,7 +450,7 @@ describe("bot identity failures", () => {
     // After the wait getMe is read again; it succeeds, and the route gets its message.
     clock += 20_000;
     telegram.meFails = false;
-    telegram.updates.push(update(42, 542, "run tests", 42));
+    telegram.updates.push(update(42, 542, "run tests", 42, -1));
     await pollTelegram(config, state, rateLimiter);
     await deliverRoutedMessages(config, state, rateLimiter);
     expect(getMeCalls()).toBe(2);
@@ -490,7 +490,7 @@ describe("reply priority over routes", () => {
       sessionId: "sess-priority",
       tmuxPaneId: "%40",
       tmuxSessionName: "omc",
-      event: "ask-user-question",
+      event: "session-idle",
       createdAt: new Date().toISOString(),
     });
     const config: ReplyListenerDaemonConfig = {
@@ -515,7 +515,7 @@ describe("reply priority over routes", () => {
       sessionId: "sess-priority-positive",
       tmuxPaneId: "%42",
       tmuxSessionName: "omc",
-      event: "ask-user-question",
+      event: "session-idle",
       createdAt: new Date().toISOString(),
     });
     const config: ReplyListenerDaemonConfig = {
