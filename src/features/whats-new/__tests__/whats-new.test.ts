@@ -16,14 +16,23 @@ import {
   writeLedger,
   type WhatsNewEntry,
 } from '../index.js';
+import { JEV_POINT_NAMES } from '../../../../scripts/lib/jev-points.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
 const NOTICE_MODULE = join(REPO_ROOT, 'dist', 'notifications', 'index.js');
 const CURRENT = '5.13.0';
 const NO_TOKEN = () => false;
 
+/** The point names an OMC_JEV value names that the registry does not declare; `all` and `off` are not point names. */
+function unknownOmcJevPoints(value: string): string[] {
+  return value
+    .split(',')
+    .map((part) => part.trim().split(':')[0])
+    .filter((name) => name !== '' && name !== 'all' && name !== 'off' && !JEV_POINT_NAMES.includes(name));
+}
+
 const TEST_MANIFEST: WhatsNewEntry[] = [
-  { id: 'OMC_JEV', env: 'OMC_JEV', value: 'compaction', since: CURRENT, summary: 'Test switch A', decision: 'required' },
+  { id: 'OMC_JEV', env: 'OMC_JEV', value: 'test-a', since: CURRENT, summary: 'Test switch A', decision: 'required' },
   { id: 'OMC_TEST_B', env: 'OMC_TEST_B', value: '1', since: CURRENT, summary: 'Test switch B', decision: 'required' },
   {
     id: 'OMC_TEST_C',
@@ -238,7 +247,7 @@ describe('whats-new consent', () => {
     expect(recorded.exitCode).toBe(0);
 
     const written = JSON.parse(readFileSync(settings, 'utf8'));
-    expect(written.env).toEqual({ OMC_JEV: 'compaction' });
+    expect(written.env).toEqual({ OMC_JEV: 'test-a' });
     expect(written.theme).toBe('dark');
     expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
 
@@ -281,7 +290,7 @@ describe('whats-new consent', () => {
     const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
     expect(result.exitCode).toBe(0);
     expect(lstatSync(settings).isSymbolicLink()).toBe(true);
-    expect(JSON.parse(readFileSync(target, 'utf8')).env).toEqual({ OMC_JEV: 'compaction' });
+    expect(JSON.parse(readFileSync(target, 'utf8')).env).toEqual({ OMC_JEV: 'test-a' });
     expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
   });
 
@@ -297,9 +306,9 @@ describe('whats-new consent', () => {
     expect(existsSync(`${settings}.bak`)).toBe(false);
   });
 
-  it('record on accepts OMC_JEV already listing compaction and keeps the other points', () => {
+  it('record on accepts a value that already equals the switch', () => {
     const settings = join(config, 'settings.json');
-    const before = '{\n  "env": {\n    "OMC_JEV": "model-routing:active,compaction"\n  }\n}\n';
+    const before = '{\n  "env": {\n    "OMC_JEV": "test-a"\n  }\n}\n';
     writeFileSync(settings, before);
 
     const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
@@ -309,25 +318,18 @@ describe('whats-new consent', () => {
     expect(readLedger(ledgerPath()).answered).toEqual({ OMC_JEV: 'on' });
   });
 
-  it('record on counts compaction:abc as listing compaction in the released reading only', () => {
-    const settings = join(config, 'settings.json');
-    const before = '{\n  "env": {\n    "OMC_JEV": "compaction:abc"\n  }\n}\n';
-    writeFileSync(settings, before);
+  describe('the OMC_JEV entries of the real manifest', () => {
+    it('name only points that the registry declares', () => {
+      for (const entry of WHATS_NEW_MANIFEST.filter((item) => item.env === 'OMC_JEV')) {
+        expect(unknownOmcJevPoints(entry.value), entry.id).toEqual([]);
+      }
+    });
 
-    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
-    expect(result.exitCode).toBe(0);
-    expect(readFileSync(settings, 'utf8')).toBe(before);
-  });
-
-  it('record on with OMC_JEV_SESSION_STRICT=1 in settings.json does not count an unknown suffix as listing compaction', () => {
-    const settings = join(config, 'settings.json');
-    const before = '{\n  "env": {\n    "OMC_JEV": "compaction:abc",\n    "OMC_JEV_SESSION_STRICT": "1"\n  }\n}\n';
-    writeFileSync(settings, before);
-
-    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
-    expect(result.exitCode).toBe(2);
-    expect(result.output).toContain('compaction:abc');
-    expect(readFileSync(settings, 'utf8')).toBe(before);
+    it('the checker flags an unknown point name and accepts the all, off and modifier words', () => {
+      expect(unknownOmcJevPoints('compaction')).toEqual(['compaction']);
+      expect(unknownOmcJevPoints('all:active,task-size:active')).toEqual([]);
+      expect(unknownOmcJevPoints('model-routing:shadow,off')).toEqual([]);
+    });
   });
 
   it('record on names the --force hazard when the existing value is a list of points', () => {
@@ -362,7 +364,7 @@ describe('whats-new consent', () => {
 
     const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', force: true, manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
     expect(result.exitCode).toBe(0);
-    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_JEV: 'compaction' });
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_JEV: 'test-a' });
     expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
   });
 
@@ -375,7 +377,7 @@ describe('whats-new consent', () => {
     expect(whatsNewRecord({ id: 'OMC_TEST_B', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN }).exitCode).toBe(0);
 
     const written = JSON.parse(readFileSync(settings, 'utf8'));
-    expect(written.env).toEqual({ OMC_JEV: 'compaction', OMC_TEST_B: '1' });
+    expect(written.env).toEqual({ OMC_JEV: 'test-a', OMC_TEST_B: '1' });
     expect(written.theme).toBe('dark');
     expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
   });

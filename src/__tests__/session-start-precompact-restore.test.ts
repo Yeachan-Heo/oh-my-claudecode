@@ -265,6 +265,36 @@ describe('session-start.mjs PreCompact checkpoint restore (issue #3730)', () => 
     expect(context).toContain('- ultragoal (cycle 0) story G002-second artifact .omc/ultragoal/goals.json');
   });
 
+  it('restores the current work block (last request, last action, recent files) at compaction', () => {
+    writeCheckpoint(project, new Date().toISOString(), {
+      session_id: 'current-work-restore',
+      current_work: {
+        last_user_message: 'fix the login redirect',
+        last_tool_call: { tool: 'Edit', where: '/work/login.ts' },
+        recent_files: ['/work/login.ts', '/work/session.ts'],
+      },
+    });
+
+    const { stdout } = runHookWithPlugin(
+      {
+        hook_event_name: 'SessionStart',
+        source: 'compact',
+        session_id: 'current-work-restore',
+        cwd: project,
+      },
+      project,
+      home,
+      {},
+    );
+
+    const context = parseContext(stdout);
+    expect(context).toContain('PRECOMPACT CHECKPOINT RESTORED');
+    expect(context).toContain('Current work at compaction time:');
+    expect(context).toContain('- Last user request: fix the login redirect');
+    expect(context).toContain('- Last action: Edit (/work/login.ts)');
+    expect(context).toContain('- Recent files: /work/login.ts, /work/session.ts');
+  });
+
   it('does not restore on plain startup (no source)', () => {
     writeCheckpoint(project, new Date().toISOString());
 

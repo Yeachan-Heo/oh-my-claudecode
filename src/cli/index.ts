@@ -1678,7 +1678,7 @@ const whatsNewCmd = program
 Examples:
   $ omc whats-new                         List the switches that wait for a decision
   $ omc whats-new --json                  Output the list as JSON
-  $ omc whats-new record OMC_JEV on       Write the switch to settings.json and stop asking`)
+  $ omc whats-new record OMC_REPLY_ENABLED on       Write the switch to settings.json and stop asking`)
   .action(async (_options, command) => {
     const result = whatsNewList({ json: command.optsWithGlobals().json ?? false });
     (result.exitCode === 0 ? console.log : console.error)(result.output);

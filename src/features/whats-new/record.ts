@@ -11,7 +11,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { getRuntimePackageRoot } from '../../installer/index.js';
-import { parseJevCore } from '../../hooks/jev/config.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import type { WhatsNewEntry } from './types.js';
@@ -44,15 +43,9 @@ function currentEnvValue(settingsPath: string, name: string): unknown {
   return parsed.data.env?.[name];
 }
 
-/** Whether the current value already achieves the manifest switch, including semantic Jev point lists. */
-function switchAlreadySatisfied(entry: WhatsNewEntry, current: unknown, strict: string | undefined): boolean {
-  if (typeof current !== 'string') return false;
-  if (current === entry.value) return true;
-  if (entry.env === 'OMC_JEV' && entry.value === 'compaction') {
-    const config = parseJevCore({ OMC_JEV: current, OMC_JEV_SESSION_STRICT: strict });
-    return !config.masterOff && !config.offPoints.has('compaction') && config.points.has('compaction');
-  }
-  return false;
+/** Whether settings.json already holds the manifest value of the switch. */
+function switchAlreadySatisfied(entry: WhatsNewEntry, current: unknown): boolean {
+  return current === entry.value;
 }
 
 export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force?: boolean } = {}): void {
@@ -60,10 +53,7 @@ export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force
   const backupPath = `${settingsPath}.bak`;
   const targetPath = settingsWriteTarget(settingsPath);
   const current = existsSync(targetPath) ? currentEnvValue(targetPath, entry.env) : undefined;
-  // The reading of OMC_JEV follows OMC_JEV_SESSION_STRICT as the hooks see it: settings.json first, then the process environment.
-  const strictInSettings = existsSync(targetPath) ? currentEnvValue(targetPath, 'OMC_JEV_SESSION_STRICT') : undefined;
-  const strict = typeof strictInSettings === 'string' ? strictInSettings : process.env.OMC_JEV_SESSION_STRICT;
-  if (switchAlreadySatisfied(entry, current, strict)) return;
+  if (switchAlreadySatisfied(entry, current)) return;
   if (current !== undefined && options.force !== true) {
     // --force replaces the whole value. A comma-separated value holds other points, which the user must keep by hand.
     const listNote =
