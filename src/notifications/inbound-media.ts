@@ -223,16 +223,44 @@ export function slackInboundFiles(files: readonly SlackFile[], botToken: string)
     }));
 }
 
-/**
- * GET a URL into `dest` with owner-only mode. The URL must be https on an allowed host; it is refused before any
- * request otherwise. The body is cut off as soon as it passes `maxBytes`, and nothing is written in that case.
- */
-async function fetchToFile(url: string, dest: string, maxBytes: number, headers: Record<string, string>): Promise<void> {
+/** Redirects one download may follow. */
+const MAX_REDIRECTS = 3;
+const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+
+/** The URL as a download target: https on an allowed host. Throws before any request otherwise. */
+function allowedDownloadUrl(url: string): URL {
   const target = new URL(url);
   if (target.protocol !== "https:" || !ALLOWED_DOWNLOAD_HOSTS.has(target.hostname)) {
     throw new Error("download host is not allowed");
   }
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(ATTACHMENT_DOWNLOAD_TIMEOUT_MS) });
+  return target;
+}
+
+/**
+ * GET that follows redirects by hand: every hop must pass allowedDownloadUrl, and the headers (the Slack bot token) go
+ * only to the host of the first URL. One time limit covers all hops.
+ */
+async function fetchFollowingRedirects(url: string, headers: Record<string, string>): Promise<Response> {
+  const origin = allowedDownloadUrl(url);
+  const signal = AbortSignal.timeout(ATTACHMENT_DOWNLOAD_TIMEOUT_MS);
+  let target = origin;
+  for (let redirects = 0; ; redirects += 1) {
+    const sent = target.hostname === origin.hostname ? headers : {};
+    const response = await fetch(target.href, { headers: sent, redirect: "manual", signal });
+    if (!REDIRECT_STATUSES.has(response.status)) return response;
+    await response.body?.cancel();
+    const location = response.headers.get("location");
+    if (location === null || redirects === MAX_REDIRECTS) throw new Error("download redirects too often");
+    target = allowedDownloadUrl(new URL(location, target).href);
+  }
+}
+
+/**
+ * GET a URL into `dest` with owner-only mode. The URL and every redirect target must be https on an allowed host. The
+ * body is cut off as soon as it passes `maxBytes`, and nothing is written in that case.
+ */
+async function fetchToFile(url: string, dest: string, maxBytes: number, headers: Record<string, string>): Promise<void> {
+  const response = await fetchFollowingRedirects(url, headers);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {

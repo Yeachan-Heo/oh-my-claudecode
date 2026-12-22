@@ -107,7 +107,8 @@ describe("renderInboundParts", () => {
       [
         {
           name: "broken.png",
-          download: async () => {
+          download: async (dest) => {
+            writeFileSync(dest, "partial");
             throw new Error("HTTP 404");
           },
         },
@@ -196,12 +197,60 @@ describe("discordInboundFiles", () => {
   });
 
   it("refuses a declared length over the limit without reading the body", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(Buffer.alloc(64), { headers: { "content-length": "64" } })));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(Buffer.alloc(8), { headers: { "content-length": "64" } })));
     const files = discordInboundFiles([{ id: "1", filename: "a.zip", url: "https://cdn.discordapp.com/a.zip" }]);
 
     const parts = await renderInboundParts(files, options(16));
 
     expect(parts).toEqual(["[attachment: skipped: too large (limit 16)]"]);
+  });
+
+  it("refuses a redirect to a host outside the allowed list", async () => {
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) =>
+      init?.redirect === "manual"
+        ? new Response(null, { status: 302, headers: { location: "https://evil.example/a.jpg" } })
+        : new Response(JPEG),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const files = discordInboundFiles([{ id: "1", filename: "a.jpg", url: "https://cdn.discordapp.com/a.jpg" }]);
+
+    const parts = await renderInboundParts(files, options());
+
+    expect(parts).toEqual(["[attachment: unavailable]"]);
+    expect(fetchMock.mock.calls.map((call) => call[0])).toEqual(["https://cdn.discordapp.com/a.jpg"]);
+    expect(existsSync(join(inbox, "a.jpg"))).toBe(false);
+  });
+
+  it("follows a redirect to another allowed host without sending the bot token there", async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) =>
+      init?.redirect === "manual" && url.startsWith("https://files.slack.com/")
+        ? new Response(null, { status: 302, headers: { location: "https://cdn.discordapp.com/x.jpg" } })
+        : new Response(JPEG),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const [file] = slackInboundFiles([{ id: "F1", name: "x.jpg", url_private_download: "https://files.slack.com/x.jpg" }], "xoxb-test");
+
+    const parts = await renderInboundParts([file], options());
+
+    expect(parts).toEqual([`[attachment: ${join(inbox, "x.jpg")}]`]);
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ headers: { Authorization: "Bearer xoxb-test" } });
+    expect(fetchMock.mock.calls[1][0]).toBe("https://cdn.discordapp.com/x.jpg");
+    expect((fetchMock.mock.calls[1][1] as { headers: Record<string, string> }).headers).toEqual({});
+  });
+
+  it("gives up after 3 redirects", async () => {
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) =>
+      init?.redirect === "manual"
+        ? new Response(null, { status: 302, headers: { location: "https://cdn.discordapp.com/loop.jpg" } })
+        : new Response(JPEG),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const files = discordInboundFiles([{ id: "1", filename: "loop.jpg", url: "https://cdn.discordapp.com/loop.jpg" }]);
+
+    const parts = await renderInboundParts(files, options());
+
+    expect(parts).toEqual(["[attachment: unavailable]"]);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });
 
