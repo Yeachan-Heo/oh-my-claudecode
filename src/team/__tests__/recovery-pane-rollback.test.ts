@@ -280,20 +280,19 @@ async function expectRecoveryLockReleased(teamName: string, workerName: string, 
     workerName,
     instanceId: TEAM_INSTANCE_ID,
   }, followupRecoveryId);
-  let timeout: NodeJS.Timeout | undefined;
-  const followup = await Promise.race([
-    executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName, requestId, instanceId: TEAM_INSTANCE_ID }),
-    new Promise<never>((_, reject) => {
-      timeout = setTimeout(() => reject(new Error('recovery lock remained held after terminal failure')), 2_000);
-    }),
-  ]);
-  if (timeout) clearTimeout(timeout);
+  // No wall-clock race. The followup returns by itself: a free lock yields team_mutation_busy at whatever speed
+  // the machine allows, while a lock that is really held exhausts its own 10 s budget and yields
+  // runtime_owner_unavailable, which the outcome assertion rejects. The case timeout (vitest testTimeout 30 s)
+  // covers the first attempt plus that worst-case lock wait.
+  const followup = await executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName, requestId, instanceId: TEAM_INSTANCE_ID });
   expect(followup).toMatchObject({
     outcome: 'failed',
     committed: false,
     error: 'team_mutation_busy',
     recoveryId: followupRecoveryId,
   });
+  // Direct probe: a zero-wait acquisition succeeds only when no owner holds the lifecycle lock.
+  await expect(withTeamInstanceLifecycleLock(cwd, teamName, () => 'free', 0)).resolves.toBe('free');
   const config = JSON.parse(readFileSync(absPath(cwd, TeamPaths.config(teamName)), 'utf8'));
   expect(config.active_recovery?.recovery_id).not.toBe(followupRecoveryId);
 }
