@@ -29,6 +29,8 @@ const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const KILL_GRACE_MS = 1000;
 // run.cjs stops a hook that runs past its own limit: it prints this on stderr, prints no output and exits 0.
 const RUN_CJS_TIMEOUT_RE = /timed out after \d+ms/;
+// A hook that blocks the host exits with code 2 and prints the reason on stderr (budget-guard does so); stdout stays empty.
+const BLOCK_EXIT_CODE = 2;
 const STDERR_SCAN_BYTES = 4096;
 
 /** The time limit of each Stop hook in milliseconds: the timeout of its entry in hooks.json. */
@@ -127,13 +129,20 @@ function runSource(source, limitMs, pluginRoot, input) {
     child.on('exit', () => {
       if (timedOut) finish('timeout');
     });
-    child.on('close', () => {
+    child.on('close', (code) => {
       if (timedOut) return;
-      if (RUN_CJS_TIMEOUT_RE.test(Buffer.concat(errChunks).toString('utf-8'))) {
+      const stderr = Buffer.concat(errChunks).toString('utf-8');
+      if (RUN_CJS_TIMEOUT_RE.test(stderr)) {
         finish('timeout');
         return;
       }
-      const parsed = parseHookOutput(Buffer.concat(chunks).toString('utf-8'));
+      const stdout = Buffer.concat(chunks).toString('utf-8');
+      if (code === BLOCK_EXIT_CODE && stdout.trim() === '') {
+        const reason = stderr.trim() || `${source} blocked the stop with exit code ${BLOCK_EXIT_CODE}.`;
+        finish('block', { decision: 'block', reason });
+        return;
+      }
+      const parsed = parseHookOutput(stdout);
       finish(parsed.status, parsed.output);
     });
 

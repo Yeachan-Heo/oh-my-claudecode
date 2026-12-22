@@ -11,6 +11,7 @@ import {
 } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { pathToFileURL } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { combineStopOutputs } from '../../scripts/lib/stop-primary.mjs';
 
@@ -64,10 +65,10 @@ function stopInput(): Record<string, unknown> {
   return { session_id: SESSION_ID, cwd: project, hook_event_name: 'Stop', stop_hook_active: false };
 }
 
-function runDispatch(env: NodeJS.ProcessEnv): { output: Output; elapsedMs: number } {
+function runDispatch(env: NodeJS.ProcessEnv, extra: Record<string, unknown> = {}): { output: Output; elapsedMs: number } {
   const started = Date.now();
   const result = spawnSync(process.execPath, [DISPATCH], {
-    input: JSON.stringify(stopInput()),
+    input: JSON.stringify({ ...stopInput(), ...extra }),
     encoding: 'utf-8',
     timeout: 45_000,
     env,
@@ -135,6 +136,60 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
 
     expect(output).toEqual({ decision: 'block', reason: 'P', systemMessage: 'B' });
     expect(decisionRows().at(-1)).toMatchObject({ outcome: 'block', winner: 'persistent-mode' });
+  }, 30_000);
+
+  it('keeps the hookSpecificOutput of the winning block when another block is deferred', () => {
+    emitStub('persistent-mode', {
+      decision: 'block',
+      reason: 'P',
+      hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'INSTRUCTION' },
+    });
+    emitStub('code-simplifier', { decision: 'block', reason: 'C' });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({
+      decision: 'block',
+      reason: 'P\nDeferred: code-simplifier',
+      hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'INSTRUCTION' },
+    });
+  }, 30_000);
+
+  it('starts each source with OMC_STOP_DISPATCH_CHILD=1 and passes the hook input on its stdin', () => {
+    writeStub(
+      'persistent-mode',
+      "let input = '';\nprocess.stdin.on('data', (chunk) => { input += chunk; });\nprocess.stdin.on('end', () => {\n  process.stdout.write(JSON.stringify({ decision: 'block', reason: JSON.stringify({ child: process.env.OMC_STOP_DISPATCH_CHILD, input: JSON.parse(input) }) }));\n});\n",
+    );
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ decision: 'block', reason: JSON.stringify({ child: '1', input: stopInput() }) });
+  }, 30_000);
+
+  it('blocks on the real budget-guard exit code 2, with its reason from stderr', () => {
+    const transcript = join(project, 'transcript.jsonl');
+    writeFileSync(
+      transcript,
+      `${JSON.stringify({ type: 'assistant', message: { id: 'msg-1', usage: { input_tokens: 500, output_tokens: 500 } } })}\n`,
+      'utf-8',
+    );
+    const sessionDir = join(project, '.omc', 'state', 'sessions', SESSION_ID);
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(join(sessionDir, 'ralph-state.json'), JSON.stringify({ active: true }), 'utf-8');
+    // The real script, imported by a stub: it runs its own main on import and exits with its own code.
+    writeStub('budget-guard', `await import(${JSON.stringify(pathToFileURL(BUDGET_GUARD).href)});\n`);
+
+    const { output } = runDispatch(
+      { ...dispatcherEnv(true), OMC_BUDGET_ENFORCE: 'active', OMC_RUN_BUDGET_TOKENS: '100' },
+      { transcript_path: transcript },
+    );
+
+    expect(output).toEqual({ decision: 'block', reason: expect.stringContaining('Run budget exhausted') });
+    expect(decisionRows().at(-1)).toMatchObject({
+      outcome: 'block',
+      winner: 'budget-guard',
+      sources: { 'budget-guard': 'block' },
+    });
   }, 30_000);
 
   it('answers continue when no source blocks', () => {
