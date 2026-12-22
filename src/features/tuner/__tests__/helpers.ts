@@ -11,6 +11,11 @@ const fs = require('node:fs');
 let prompt = '';
 try { prompt = fs.readFileSync(0, 'utf8'); } catch { prompt = ''; }
 fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ argv: process.argv.slice(2), prompt }) + '\\n');
+if (process.env.FAKE_EDIT_PATH) fs.writeFileSync(process.env.FAKE_EDIT_PATH, process.env.FAKE_EDIT_TEXT);
+if (process.env.FAKE_MODE === 'subscription') {
+  process.stdout.write(JSON.stringify({ type: 'result', is_error: true, result: 'Claude AI usage limit reached' }) + '\\n');
+  process.exit(1);
+}
 if (process.env.FAKE_MODE === 'quota') {
   process.stdout.write(JSON.stringify({ type: 'result', is_error: true, result: 'Credit balance is too low' }) + '\\n');
   process.exit(1);
@@ -32,6 +37,8 @@ export interface Message {
   role: 'user' | 'assistant';
   text: string;
   ts: string;
+  /** Extra top-level fields of the record, such as isSidechain. */
+  extra?: Record<string, unknown>;
 }
 
 export const HOUR = 60 * 60 * 1000;
@@ -54,6 +61,8 @@ export function sandbox(): Sandbox & { restore: () => void } {
     FAKE_ANSWER_FILE: join(root, 'answer.txt'),
     FAKE_MODE: '',
     OMC_TUNER_DAILY_CALLS: '',
+    FAKE_EDIT_PATH: '',
+    FAKE_EDIT_TEXT: '',
   };
   const saved = new Map<string, string | undefined>();
   for (const [key, value] of Object.entries(env)) {
@@ -87,17 +96,31 @@ export function readCalls(box: Sandbox): Array<{ argv: string[]; prompt: string 
   return readFileSync(box.log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
 }
 
+function transcriptText(sessionId: string, messages: Message[]): string {
+  return messages.map((message) => JSON.stringify({
+    type: message.role,
+    sessionId,
+    timestamp: message.ts,
+    message: { role: message.role, content: message.text },
+    ...message.extra,
+  })).join('\n') + '\n';
+}
+
 // The Claude Code transcript of a session of the project: <config>/projects/<encoded project>/<session>.jsonl.
 export function writeTranscript(box: Sandbox, sessionId: string, messages: Message[]): string {
   const dir = join(box.config, 'projects', encodeProjectPath(box.project));
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${sessionId}.jsonl`);
-  writeFileSync(file, messages.map((message) => JSON.stringify({
-    type: message.role,
-    sessionId,
-    timestamp: message.ts,
-    message: { role: message.role, content: message.text },
-  })).join('\n') + '\n');
+  writeFileSync(file, transcriptText(sessionId, messages));
+  return file;
+}
+
+// A subagent transcript of a session: <config>/projects/<encoded project>/<session>/subagents/agent-<id>.jsonl.
+export function writeSubagentTranscript(box: Sandbox, sessionId: string, agentId: string, messages: Message[]): string {
+  const dir = join(box.config, 'projects', encodeProjectPath(box.project), sessionId, 'subagents');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `agent-${agentId}.jsonl`);
+  writeFileSync(file, transcriptText(sessionId, messages));
   return file;
 }
 

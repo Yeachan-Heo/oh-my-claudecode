@@ -5,6 +5,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { buildCurrentProjectTargets } from '../session-history-search/index.js';
+import { isSessionTranscript } from '../session-history-search/transcript.js';
 
 export interface TranscriptFile {
   sessionId: string;
@@ -22,7 +23,7 @@ export interface TranscriptMessage {
 // The transcript file of each session of the project (<session>.jsonl).
 export function projectTranscriptFiles(projectRoot: string): TranscriptFile[] {
   return buildCurrentProjectTargets(projectRoot)
-    .filter((target) => target.sourceType === 'project-transcript' && target.filePath.endsWith('.jsonl'))
+    .filter((target) => target.sourceType === 'project-transcript' && isSessionTranscript(target.filePath))
     .map((target) => ({ sessionId: basename(target.filePath, '.jsonl'), filePath: target.filePath }));
 }
 
@@ -35,7 +36,7 @@ export function mtimeOf(filePath: string): number {
   }
 }
 
-// The text messages of a transcript: user and assistant text blocks. Tool results and records without text are left out.
+// The text messages of a transcript: user and assistant text blocks. Tool results, sidechain, meta and compact-summary records and records without text are left out.
 export function readMessages({ sessionId, filePath }: TranscriptFile): TranscriptMessage[] {
   let content: string;
   try {
@@ -46,12 +47,14 @@ export function readMessages({ sessionId, filePath }: TranscriptFile): Transcrip
   const messages: TranscriptMessage[] = [];
   for (const line of content.split('\n')) {
     if (!line.trim()) continue;
-    let record: { type?: unknown; timestamp?: unknown; message?: { content?: unknown } };
+    let record: { type?: unknown; timestamp?: unknown; isSidechain?: unknown; isMeta?: unknown; isCompactSummary?: unknown; message?: { content?: unknown } };
     try {
       record = JSON.parse(line);
     } catch {
       continue;
     }
+    // Subagent records and records the host injects (skill text, compact summaries) are not what the user typed.
+    if (record.isSidechain === true || record.isMeta === true || record.isCompactSummary === true) continue;
     if (record.type !== 'user' && record.type !== 'assistant') continue;
     const blocks = record.message?.content;
     const parts = typeof blocks === 'string'

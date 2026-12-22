@@ -5,7 +5,7 @@ import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-mem
 import type { ProjectMemory, UserDirective } from '../../../hooks/project-memory/types.js';
 import { confirmCorrection, rejectCorrection, reviewCorrections, tunePreferences } from '../preferences.js';
 import { setTunerMode } from '../state.js';
-import { HOUR, readCalls, sandbox, setAnswer, writeTranscript, type Sandbox } from './helpers.js';
+import { HOUR, readCalls, sandbox, setAnswer, writeSubagentTranscript, writeTranscript, type Sandbox } from './helpers.js';
 
 const NOW = Date.parse('2026-12-18T12:00:00.000Z');
 
@@ -53,6 +53,37 @@ async function setUpCorrection(evidence: string): Promise<void> {
 }
 
 describe('preference tuner', () => {
+  it('reads the user statements of the session only: a subagent transcript is not a user message', async () => {
+    setTunerMode(box.project, 'on');
+    await memoryWithDirective('Always run tests', NOW - 2 * HOUR);
+    writeTranscript(box, 'sess-later', [{ role: 'user', text: 'Please fix the lint errors.', ts: new Date(NOW - HOUR).toISOString() }]);
+    writeSubagentTranscript(box, 'sess-later', 'a1', [
+      { role: 'user', text: 'Do not run tests in this task', ts: new Date(NOW - HOUR / 2).toISOString() },
+    ]);
+    setAnswer(box, JSON.stringify({ correction: 'Do not run tests', evidence: 'Do not run tests in this task' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+
+    expect((await directives())[0].provisional).toBeUndefined();
+    expect(readCalls(box)[0].prompt).not.toContain('Do not run tests in this task');
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['isSidechain', { isSidechain: true }],
+    ['isMeta', { isMeta: true }],
+    ['isCompactSummary', { isCompactSummary: true }],
+  ])('a user record flagged %s is not a user statement', async (_flag, extra) => {
+    setTunerMode(box.project, 'on');
+    await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
+    writeTranscript(box, 'sess-later', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR).toISOString(), extra }]);
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+
+    expect(readCalls(box)).toHaveLength(0);
+    expect((await directives())[0].provisional).toBeUndefined();
+  });
+
   it('proposes a provisional correction with its quote; the start context shows it when the tuner is on', async () => {
     await setUpCorrection('we use spaces now');
 
