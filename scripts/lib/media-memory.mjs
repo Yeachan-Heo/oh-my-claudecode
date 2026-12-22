@@ -307,13 +307,21 @@ function runTool(command, args, timeoutMs) {
   });
 }
 
+// The time limit of one tool run: its own, or what is left of the hook's budget when that is less (undefined when neither).
+function toolLimitMs(timeoutMs, deadline) {
+  if (deadline === undefined) return timeoutMs;
+  return Math.min(timeoutMs ?? Infinity, deadline - SIDE_RESERVE_MS - Date.now());
+}
+
 /** OCR of an image with tesseract (text on stdout). */
-export function ocrOutput({ timeoutMs = TOOL_TIMEOUT_MS } = {}) {
+export function ocrOutput({ timeoutMs = TOOL_TIMEOUT_MS, deadline } = {}) {
   return {
     kind: 'ocr',
     producer: 'tesseract',
     async produce(file) {
-      const out = await runTool('tesseract', [file.path, 'stdout'], timeoutMs);
+      const limit = toolLimitMs(timeoutMs, deadline);
+      if (limit <= 0) return { text: '', coverage: 'unavailable' };
+      const out = await runTool('tesseract', [file.path, 'stdout'], limit);
       return out === UNAVAILABLE ? { text: '', coverage: 'unavailable' } : { text: out.trim(), coverage: 'complete' };
     },
   };
@@ -330,20 +338,22 @@ function summarizeProbe(json) {
 }
 
 /** Duration and streams of an audio or video file with ffprobe. */
-export function probeOutput({ timeoutMs = TOOL_TIMEOUT_MS } = {}) {
+export function probeOutput({ timeoutMs = TOOL_TIMEOUT_MS, deadline } = {}) {
   return {
     kind: 'probe',
     producer: 'ffprobe',
     async produce(file) {
+      const limit = toolLimitMs(timeoutMs, deadline);
+      if (limit <= 0) return { text: '', coverage: 'unavailable' };
       const args = ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file.path];
-      const out = await runTool('ffprobe', args, timeoutMs);
+      const out = await runTool('ffprobe', args, limit);
       return out === UNAVAILABLE ? { text: '', coverage: 'unavailable' } : { text: summarizeProbe(JSON.parse(out)), coverage: 'complete' };
     },
   };
 }
 
 // The transcript of an audio file, cached by its SHA-256 under the media cache so the same bytes are recognised once.
-export function transcriptOutput({ transcribe, cacheDir, timeoutMs }) {
+export function transcriptOutput({ transcribe, cacheDir, timeoutMs, deadline }) {
   return {
     kind: 'transcript',
     producer: 'stt',
@@ -353,7 +363,17 @@ export function transcriptOutput({ transcribe, cacheDir, timeoutMs }) {
       if (cachePath && existsSync(cachePath)) {
         return { text: String(JSON.parse(readFileSync(cachePath, 'utf8')).text ?? ''), coverage: 'complete' };
       }
-      const { text } = await transcribe(file.path, { timeoutMs });
+      const limit = toolLimitMs(timeoutMs, deadline);
+      if (limit <= 0) return { text: '', coverage: 'unavailable' };
+      let result;
+      try {
+        result = await transcribe(file.path, { timeoutMs: limit });
+      } catch (error) {
+        // Cut off by the hook's budget: the answer goes out without a transcript, and the next Read tries again.
+        if (deadline !== undefined && Date.now() >= deadline - SIDE_RESERVE_MS) return { text: '', coverage: 'unavailable' };
+        throw error;
+      }
+      const { text } = result;
       if (cachePath) {
         ensureDirSync(cacheDir);
         atomicWriteFileSync(cachePath, JSON.stringify({ text }));
@@ -363,12 +383,15 @@ export function transcriptOutput({ transcribe, cacheDir, timeoutMs }) {
   };
 }
 
-function policyOutputsFor(kind, { omcRoot, deps }) {
-  if (kind === 'image') return [ocrOutput()];
+function policyOutputsFor(kind, { omcRoot, deps, deadline }) {
+  if (kind === 'image') return [ocrOutput({ deadline })];
   if (kind === 'audio') {
-    return [probeOutput(), transcriptOutput({ transcribe: deps.transcribe ?? null, cacheDir: join(omcRoot, 'state', 'media-cache') })];
+    return [
+      probeOutput({ deadline }),
+      transcriptOutput({ transcribe: deps.transcribe ?? null, cacheDir: join(omcRoot, 'state', 'media-cache'), deadline }),
+    ];
   }
-  return [probeOutput()];
+  return [probeOutput({ deadline })];
 }
 
 /**
@@ -401,7 +424,7 @@ export async function addMediaFile({ omcRoot, sessionId, filePath, loadDeps = as
   const done = new Set(readMediaEntries(dir)
     .filter((e) => e.fileVersionId === file.fileVersionId && e.coverage === 'complete')
     .map((e) => e.kind));
-  const outputs = policyOutputsFor(rec.kind, { omcRoot, deps }).filter((output) => !done.has(output.kind));
+  const outputs = policyOutputsFor(rec.kind, { omcRoot, deps, deadline }).filter((output) => !done.has(output.kind));
   const policy = outputs.length > 0
     ? await runPolicy({ dir, invocationId: randomUUID(), file, outputs })
     : { ok: true, published: 0 };

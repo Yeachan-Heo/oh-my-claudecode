@@ -349,6 +349,26 @@ describe('current version and copies', () => {
 describe('audio and the side read', () => {
   const MP3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(16)]);
 
+  it('bounds speech by the time left before the hook deadline', async () => {
+    const speech = vi.fn(async () => ({ text: 'HELLO' }));
+    const loadDeps = async () => ({ transcribe: speech, select: null });
+    await withPath(binDir(), () => addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('timed.mp3', MP3), loadDeps, deadline: Date.now() + 10_000 }));
+    const { timeoutMs } = speech.mock.calls[0][1];
+    expect(timeoutMs).toBeGreaterThan(0);
+    expect(timeoutMs).toBeLessThanOrEqual(8_000);
+  });
+
+  it('records the transcript unavailable and runs no speech once the hook deadline has passed', async () => {
+    const dir = mediaStoreDir(stateBase, SESSION);
+    const speech = vi.fn(async () => ({ text: 'HELLO' }));
+    const loadDeps = async () => ({ transcribe: speech, select: null });
+    const late = await withPath(binDir(), () => addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('late-talk.mp3', MP3), loadDeps, deadline: Date.now() - 1 }));
+    expect(late.recognized).toBe(true);
+    expect(late.policy.ok).toBe(true);
+    expect(speech).not.toHaveBeenCalled();
+    expect(readMediaEntries(dir).find((e) => e.kind === 'transcript')).toMatchObject({ coverage: 'unavailable' });
+  });
+
   it('replaces an unavailable transcript with a complete one, and runs no speech again for a complete one', async () => {
     const dir = mediaStoreDir(stateBase, SESSION);
     const path = writeFile('talk.mp3', MP3);
