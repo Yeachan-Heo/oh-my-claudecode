@@ -17,7 +17,7 @@ import type { Readable } from 'node:stream';
 import { probeGitTopLevel } from '../../lib/worktree-paths.js';
 import { buildWebchatPack } from '../../features/webchat/pack.js';
 import { copyClipboardText, readClipboardText } from '../../features/webchat/clipboard.js';
-import { applyWebchatBlocks, parseWebchatBlocks } from '../../features/webchat/patch.js';
+import { applyWebchatBlocks, parseWebchatAnswer, skippedMessage } from '../../features/webchat/patch.js';
 import { fileSignature, runWebchatLoop } from '../../features/webchat/run.js';
 import { WebchatError } from '../../features/webchat/types.js';
 
@@ -144,7 +144,8 @@ export function webchatCommand(): Command {
       await guarded(() => {
         const root = repositoryRoot(process.cwd());
         const answer = options.fromFile ? readFileSync(options.fromFile, 'utf-8') : readClipboardText(root);
-        const blocks = parseWebchatBlocks(answer, { root });
+        const { blocks, skipped } = parseWebchatAnswer(answer, { root });
+        for (const skip of skipped) console.error(`Warning: ${skippedMessage(skip)}`);
         if (blocks.length === 0) throw new WebchatError('no file block or SEARCH/REPLACE section found in the answer');
         const changes = applyWebchatBlocks(root, blocks, { dryRun: options.dryRun === true });
         for (const change of changes) console.log(`${change.action}: ${change.path}`);

@@ -55,6 +55,16 @@ export interface WebchatChange {
   action: 'create' | 'overwrite' | 'edit';
 }
 
+/** A fenced block that parseWebchatAnswer passed over because the line above its fence is not a path. */
+export interface SkippedBlock {
+  /** The 1-based line of the opening fence. */
+  line: number;
+  /** The line above the fence, masked, without control characters and cut to 80 characters; null when the fence is the first line. */
+  above: string | null;
+}
+
+const ABOVE_LIMIT = 80;
+
 /** True when root holds a regular file at candidate. */
 function isExistingFile(candidate: string, root: string | undefined): boolean {
   if (root === undefined) return false;
@@ -103,8 +113,9 @@ function pathName(line: string): string {
 }
 
 /**
- * The path on the line directly above index, or null when that line is not a path. A line that reads as a path but cannot be taken (a heading,
- * a list item, a quote, a note or a colon around it, or a name with a space that the repository does not hold) refuses the answer: it is not prose.
+ * The path on the line directly above index, or null when that line is not a bare path. A line whose name is a path once its decoration (a heading,
+ * a list marker, a quote, a note in parentheses, a trailing colon or emphasis) is removed refuses the answer: that path cannot be taken. Any other
+ * line, such as a label (`File: a.ts`), a sentence around a name or an unknown name with a space, returns null; the caller lists the block as skipped.
  */
 function pathAbove(lines: string[], index: number, root: string | undefined): string | null {
   if (index === 0) return null;
@@ -235,13 +246,14 @@ function blockFromBody(path: string, body: string[], openedAt: number): WebchatB
 }
 
 /**
- * Reads every block of an answer. A fenced block with no path line above it is prose
- * and is skipped; a block that cannot be read (a fence never closed, a broken section)
+ * Reads every block of an answer. A fenced block with no path line above it is prose:
+ * it is not a block, and it is listed in `skipped`. A block that cannot be read (a fence never closed, a broken section)
  * is a WebchatError, so a cut-off answer changes nothing. `root` lets a bare file name
  * (such as Makefile) count as a path when that file exists.
  */
-export function parseWebchatBlocks(text: string, options: { root?: string } = {}): WebchatBlock[] {
+export function parseWebchatAnswer(text: string, options: { root?: string } = {}): { blocks: WebchatBlock[]; skipped: SkippedBlock[] } {
   const { root } = options;
+  const skipped: SkippedBlock[] = [];
   if (text.trimStart().startsWith(HEADER_FIRST_LINE)) {
     throw new WebchatError('the text is the context package itself, not an answer');
   }
@@ -260,6 +272,8 @@ export function parseWebchatBlocks(text: string, options: { root?: string } = {}
         blocks.push(block);
       } else if (body.some((line) => line.trim() === SEARCH_MARKER)) {
         throw new WebchatError(`line ${i + 1}: SEARCH/REPLACE sections without a path line above the fence`);
+      } else {
+        skipped.push(skippedBlock(lines, i));
       }
       i = close;
     } else if (trimmed === SEARCH_MARKER) {
@@ -270,7 +284,30 @@ export function parseWebchatBlocks(text: string, options: { root?: string } = {}
       i = parsed.next - 1;
     }
   }
-  return blocks;
+  return { blocks, skipped };
+}
+
+/** The blocks of an answer, without the skipped list; see parseWebchatAnswer. */
+export function parseWebchatBlocks(text: string, options: { root?: string } = {}): WebchatBlock[] {
+  return parseWebchatAnswer(text, options).blocks;
+}
+
+/** The warning that names a skipped block: its line and the line above it. */
+export function skippedMessage(skip: SkippedBlock): string {
+  return skip.above === null
+    ? `line ${skip.line}: block skipped, there is no line above the fence to name a path`
+    : `line ${skip.line}: block skipped, the line above is not a path: "${skip.above}"`;
+}
+
+/** The skipped block of the fence at index: the line above it is masked as the package masks secrets, then stripped of control characters and cut. */
+function skippedBlock(lines: string[], index: number): SkippedBlock {
+  if (index === 0) return { line: 1, above: null };
+  const masked = loadAdvisorInput()
+    .maskSecrets(lines[index - 1])
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
+    .trim();
+  const chars = Array.from(masked);
+  return { line: index + 1, above: chars.length > ABOVE_LIMIT ? `${chars.slice(0, ABOVE_LIMIT).join('')}...` : masked };
 }
 
 function refuse(path: string, reason: string): WebchatError {

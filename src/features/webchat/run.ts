@@ -9,7 +9,7 @@
 
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import { applyWebchatBlocks, parseWebchatBlocks } from './patch.js';
+import { applyWebchatBlocks, parseWebchatAnswer, skippedMessage } from './patch.js';
 
 const POLL_INTERVAL_MS = 500;
 export const COPIED_MESSAGE = 'Copied code context to clipboard';
@@ -48,13 +48,15 @@ async function offerAnswer(root: string, text: string, io: WebchatRunIo): Promis
   // The clipboard read blocks, so input typed during it is still in the terminal. One turn of the loop reads it into the queue before the prompt
   // is armed, and nextLine drops it: a stray Enter cannot apply the changes.
   await io.sleep(0);
-  let blocks;
+  let parsed;
   try {
-    blocks = parseWebchatBlocks(text, { root });
+    parsed = parseWebchatAnswer(text, { root });
   } catch (error) {
     io.log(`Not applied: ${message(error)}`);
     return true;
   }
+  for (const skip of parsed.skipped) io.log(`Warning: ${skippedMessage(skip)}`);
+  const { blocks } = parsed;
   if (blocks.length === 0) return true;
   let changes;
   try {
