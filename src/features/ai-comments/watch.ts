@@ -338,13 +338,13 @@ function isUnder(rel: string, dir: string): boolean {
 
 /** `git check-ignore` runs in the repository root. A path with a trailing slash is a directory. */
 function isGitIgnored(root: string, rel: string): boolean {
-  const options: SpawnSyncOptions = { cwd: root, stdio: 'ignore' };
+  const options: SpawnSyncOptions = { cwd: root, stdio: 'ignore', windowsHide: true };
   return spawnSync('git', ['check-ignore', '-q', '--', rel], options).status === 0;
 }
 
 /** The directories (relative, slash-separated) that git ignores and holds no tracked file; empty outside a repository. */
 function ignoredDirectories(root: string): Set<string> {
-  const result = spawnSync('git', ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory'], { cwd: root, encoding: 'utf8' });
+  const result = spawnSync('git', ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory'], { cwd: root, encoding: 'utf8', windowsHide: true });
   if (result.status !== 0) return new Set();
   const dirs = String(result.stdout)
     .split('\n')
@@ -358,8 +358,8 @@ function ignoredDirectories(root: string): Set<string> {
  * every line of such a file is uncommitted.
  */
 function uncommittedLines(root: string, rel: string): Set<number> | 'all' {
-  if (spawnSync('git', ['ls-files', '--error-unmatch', '--', rel], { cwd: root, stdio: 'ignore' }).status !== 0) return 'all';
-  const diff = spawnSync('git', ['diff', '--unified=0', '--no-color', 'HEAD', '--', rel], { cwd: root, encoding: 'utf8' });
+  if (spawnSync('git', ['ls-files', '--error-unmatch', '--', rel], { cwd: root, stdio: 'ignore', windowsHide: true }).status !== 0) return 'all';
+  const diff = spawnSync('git', ['diff', '--unified=0', '--no-color', 'HEAD', '--', rel], { cwd: root, encoding: 'utf8', windowsHide: true });
   if (diff.status !== 0) return 'all';
   const lines = new Set<number>();
   for (const match of String(diff.stdout).matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)) {
