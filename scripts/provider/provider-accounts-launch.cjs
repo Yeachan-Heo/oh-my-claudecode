@@ -25,7 +25,8 @@ const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { ProfileError, accountsOf, loadProfile, statePath } = require('./lib/profile.cjs');
 const accounts = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
-const { configDirOf, isAnthropicUrl } = require('./lib/env.cjs');
+const { configDirOf, isAnthropicUrl, withoutGatewayEnv } = require('./lib/env.cjs');
+const { settingsArgFiles, subscriptionSettingsFiles, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
@@ -141,10 +142,14 @@ function runChild(claude, args, env, cleanup) {
 
 // --resume-on with the process transport: the child gets the token of the account in its environment, and no gateway starts. The token is read
 // into memory here and never printed. Refused: an API key or an auth token in the environment, which would take precedence over the account token.
+// The gateway keys leave the child environment (withoutGatewayEnv), and no settings file the child reads (user, local, project, --settings) may set an
+// apiKeyHelper, a credential variable or a foreign base URL in its env block: Claude Code applies that block over the environment.
 function startProcessResume(profile) {
   for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) {
     if ((process.env[name] ?? '').trim() !== '') fail(2, `${name} is set and would take precedence over the account token; start aborted`);
   }
+  const refusal = subscriptionSettingsRefusal(subscriptionSettingsFiles({ configDir: configDirOf(process.env, homedir()), projectDir: process.cwd(), settingsFiles: settingsArgFiles(argv) }));
+  if (refusal) fail(2, `${refusal}; start aborted`);
   const entry = accountsOf(profile).find((item) => item.id === resume.account);
   const read = obtainKey(keySourcesOf(entry.key), process.env);
   if (!read.key) fail(3, mask(read.error));
@@ -152,13 +157,12 @@ function startProcessResume(profile) {
   const claude = settingsLib.resolveClaudeBinary(profile, process.env, __filename);
   if (!claude) fail(127, 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or profile.claudeBinary)');
   const env = {
-    ...process.env,
+    ...withoutGatewayEnv(process.env),
     CLAUDE_CODE_OAUTH_TOKEN: read.key,
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
     OMC_ACCOUNTS_STATE_DIR: statePath(profile, process.env, 'accounts'),
     OMC_ACCOUNTS_PROFILE: profile.name,
   };
-  delete env.OMC_ACCOUNT_POOL;
   runChild(claude, ['--resume', resume.session, ...resume.rest], env, { unstarted: () => {}, ended: () => {} });
 }
 
