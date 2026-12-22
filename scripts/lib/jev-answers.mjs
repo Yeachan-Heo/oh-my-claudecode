@@ -4,7 +4,7 @@
  * functions with no imports; the types are in jev-answers.d.mts.
  *
  * The readers look at the fields of an answer only. A caller that needs the
- * answer type checks `type` first (jevNoulOf does for Noul). An answer marked
+ * answer type checks `type` first. An answer marked
  * `truncated: true` (the local decision server cut the state to its token limit)
  * reads as no answer: the readers return undefined for it, as for a missing field.
  */

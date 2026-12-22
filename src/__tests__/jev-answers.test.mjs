@@ -1,28 +1,24 @@
 /**
  * The shared readers of Jev answers (scripts/lib/jev-answers.mjs) against their
- * callers on the script side (jev-shadow, jev-eval, persistent-mode,
- * keyword-detector) and in the TypeScript client. A probability below, at and
- * above the threshold, a boolean, a missing value and a non-finite value read
- * the same way on both sides. A value outside the 0-1 range is unreadable on
- * every path: null in the eval shape, no in the client, and no probability on
- * the script side, where the caller keeps its heuristic. The test pins those.
+ * callers on the script side (jev-eval, keyword-detector) and in the TypeScript
+ * client. A probability below, at and above the threshold, a boolean, a missing
+ * value and a non-finite value read the same way on both sides. A value outside
+ * the 0-1 range is unreadable on every path: null in the eval shape, no in the
+ * client, and no probability on the script side, where the caller keeps its
+ * heuristic. The test pins those.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { comparePair } from '../../scripts/jev-eval.mjs';
-import { NOUL_YES_THRESHOLD, choiceOf, isYesProbability, noulAsBoolean, noulIsYes, noulProbability, scoreOf } from '../../scripts/lib/jev-answers.mjs';
-import { jevNoulOf } from '../../scripts/lib/jev-shadow.mjs';
+import { NOUL_YES_THRESHOLD, choiceOf, noulAsBoolean, noulIsYes, noulProbability, scoreOf } from '../../scripts/lib/jev-answers.mjs';
 import { NOUL_YES_THRESHOLD as REGISTRY_NOUL_YES_THRESHOLD } from '../../scripts/lib/jev-points.mjs';
 import { noulAnswerIsYes } from '../hooks/jev/client.ts';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
 const noulAnswer = (noul) => ({ type: 'noul', noul });
-
-// The script-side decision: persistent-mode and keyword-detector read the answer with jevNoulOf and test the probability.
-const scriptSaysYes = (answer) => isYesProbability(jevNoulOf({ mode: 'active', answer }, 'question'));
 
 // Values on which the TypeScript client and the script side must give the same yes or no.
 const AGREEING = [0.49, 0.5, 0.51, true, false, undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
@@ -32,18 +28,12 @@ describe('Noul threshold', () => {
     expect(REGISTRY_NOUL_YES_THRESHOLD).toBe(NOUL_YES_THRESHOLD);
   });
 
-  it('reads a missing probability as not yes', () => {
-    expect(isYesProbability(undefined)).toBe(false);
+  it('reads a missing answer as not yes', () => {
+    expect(noulIsYes(undefined)).toBe(false);
   });
 });
 
 describe('script call sites of the yes decisions', () => {
-  it('persistent-mode reads the task-complete answer through isYesProbability and keeps no copy of the threshold', () => {
-    const source = readFileSync(join(ROOT, 'scripts', 'persistent-mode.mjs'), 'utf8');
-    expect(source).toMatch(/isYesProbability\(jevNoulOf\(result, "task_complete"\)\)/);
-    expect(source).not.toMatch(/(?:>=|>)\s*0\.5\b/);
-  });
-
   it('keyword-detector keeps no copy of the threshold and no retired intent point (#5039)', () => {
     const source = readFileSync(join(ROOT, 'scripts', 'keyword-detector.mjs'), 'utf8');
     expect(source).not.toMatch(/point: 'model-routing'/);
@@ -60,7 +50,6 @@ describe('Noul probability below, at and above the threshold', () => {
     const answer = noulAnswer(noul);
     expect(noulAnswerIsYes(answer)).toBe(yes);
     expect(noulIsYes(answer)).toBe(yes);
-    expect(scriptSaysYes(answer)).toBe(yes);
     expect(noulAsBoolean(answer)).toBe(yes);
     expect(comparePair(true, answer)).toBe(yes);
     expect(comparePair(false, answer)).toBe(!yes);
@@ -77,7 +66,6 @@ describe('Noul probability at the bounds of 0-1', () => {
     expect(noulAsBoolean(answer)).toBe(yes);
     expect(noulAnswerIsYes(answer)).toBe(yes);
     expect(noulIsYes(answer)).toBe(yes);
-    expect(scriptSaysYes(answer)).toBe(yes);
     expect(comparePair(true, answer)).toBe(yes);
     expect(comparePair(false, answer)).toBe(!yes);
   });
@@ -90,7 +78,7 @@ describe('Noul boolean', () => {
   ])('reads the boolean %s as %s on both sides', (noul, yes) => {
     const answer = noulAnswer(noul);
     expect(noulAnswerIsYes(answer)).toBe(yes);
-    expect(scriptSaysYes(answer)).toBe(yes);
+    expect(noulIsYes(answer)).toBe(yes);
     expect(noulAsBoolean(answer)).toBe(yes);
     expect(noulProbability(answer)).toBe(yes ? 1 : 0);
   });
@@ -99,7 +87,7 @@ describe('Noul boolean', () => {
 describe('Noul value missing, not finite or outside 0-1', () => {
   it('reads a missing value as no, and as null in the eval shape', () => {
     expect(noulAnswerIsYes({ type: 'noul' })).toBe(false);
-    expect(scriptSaysYes({ type: 'noul' })).toBe(false);
+    expect(noulIsYes({ type: 'noul' })).toBe(false);
     expect(noulAsBoolean({ type: 'noul' })).toBeNull();
     expect(comparePair(true, { type: 'noul' })).toBeNull();
   });
@@ -110,9 +98,7 @@ describe('Noul value missing, not finite or outside 0-1', () => {
     expect(noulIsYes(answer)).toBe(false);
     expect(noulAsBoolean(answer)).toBeNull();
     expect(noulProbability(answer)).toBeUndefined();
-    expect(jevNoulOf({ mode: 'active', answer }, 'question')).toBeUndefined();
-    // The script helper maps an absent probability to no; the real caller keeps its heuristic.
-    expect(scriptSaysYes(answer)).toBe(false);
+    // noulIsYes maps an unreadable value to no; the real script caller keeps its heuristic.
     expect(comparePair(true, answer)).toBeNull();
     expect(comparePair(false, answer)).toBeNull();
   });
@@ -128,7 +114,7 @@ describe('Noul script side and TypeScript client agree', () => {
   it('give the same yes or no for every agreeing input', () => {
     for (const noul of AGREEING) {
       const answer = noulAnswer(noul);
-      expect(noulAnswerIsYes(answer), String(noul)).toBe(scriptSaysYes(answer));
+      expect(noulAnswerIsYes(answer), String(noul)).toBe(noulIsYes(answer));
     }
   });
 });
@@ -141,7 +127,7 @@ describe('answers the local decision server marks truncated', () => {
     expect(noulProbability(cut)).toBeUndefined();
     expect(noulAsBoolean(cut)).toBeNull();
     expect(noulAnswerIsYes(cut)).toBe(false);
-    expect(scriptSaysYes(cut)).toBe(false);
+    expect(noulIsYes(cut)).toBe(false);
     expect(comparePair(true, cut)).toBeNull();
     expect(noulAnswerIsYes({ ...cut, truncated: false })).toBe(true);
   });

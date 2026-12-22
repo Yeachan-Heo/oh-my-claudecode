@@ -36,7 +36,6 @@ import {
   rotateJevLog,
 } from "../jev-resolve.mjs";
 import { privatePathMask } from "./jev-private-paths.mjs";
-import { noulProbability } from "./jev-answers.mjs";
 
 const SWEEP_THROTTLE_MS = 60 * 60 * 1000; // 1 hour
 const ACTIVE_RESOLVER_TIMEOUT_BUFFER_MS = 500;
@@ -432,31 +431,6 @@ export function sweepStaleTempDirs(maxAgeMs = 24 * 60 * 60 * 1000) {
 }
 
 /**
- * Read the active Noul answer of a recordJevShadow() result as a probability
- * of "yes" (0-1). The API returns a number; a boolean is accepted too and maps
- * to 1 or 0. Returns undefined for a shadow, off or degraded call, a missing
- * answer, an answer whose type is not "noul", or a value that is not a finite
- * number in 0-1, so the caller falls back to its heuristic. When the result
- * carries an `answers` map the answer is read by `questionName` only: a name
- * the map lacks returns undefined, never another question's answer. Without a
- * map the single `answer` is read.
- */
-export function jevNoulOf(result, questionName) {
-  if (result?.mode !== "active") return undefined;
-  // With an answers map the answer is read by question name only: a name the
-  // map lacks must not fall back to result.answer, which can be the answer to
-  // a different question. Without a map the single answer is used.
-  const answer =
-    result.answers && typeof result.answers === "object"
-      ? Object.hasOwn(result.answers, questionName)
-        ? result.answers[questionName]
-        : undefined
-      : result.answer;
-  if (answer?.type !== "noul") return undefined;
-  return noulProbability(answer);
-}
-
-/**
  * Fire-and-record one script-side judgment.
  * - Shadow mode: fire-and-forget, returns undefined immediately
  * - Active mode: waits (sync) for Jev answer, returns { mode, answer, answers, ... }
@@ -727,21 +701,6 @@ function requestLogContext(point) {
   return context;
 }
 
-/** request_id of this process's last request for the point (OMC_JEV_LOG_CONTEXT=1), to pass to a later recordJevApplied. */
-export function jevLastRequestId(point) {
-  return lastRequestIds.get(point);
-}
-
-/**
- * The served model of this process's last answer for the point. Capture it
- * with an answer the caller keeps for later, whose row is written only after
- * further requests for the point replaced the point's last answer, and pass
- * it to recordJevApplied as `servedModel`.
- */
-export function jevLastModel(point) {
-  return lastModelByPoint.get(point);
-}
-
 /**
  * Remember the served model of an answered request (the resolver result carries it without
  * OMC_JEV_ROW_TELEMETRY), for the applied rows of this process: by request_id where the result
@@ -765,12 +724,11 @@ function rememberJevModel(point, parsed) {
  * OMC_JEV_LOG_CONTEXT=1 the line carries the hook call's ids and the
  * request_id of this process's last request for the point, which is also in
  * that request's shadow.jsonl line; a caller that records after a later request
- * for the same point passes the earlier request's id (jevLastRequestId) as
- * `requestId`. Only with OMC_JEV_APPLIED_LOG=1; never throws.
+ * for the same point passes the earlier request's id as `requestId`. Only with OMC_JEV_APPLIED_LOG=1; never throws.
  * The line names the served model itself (`jev_model`): the model of the point's last answer in
  * this process (by `requestId` where the ids travel), `null` when the response named none, and no
  * field at all when no request of the point was answered here (a marker-only line). An explicit
- * `servedModel` (a string or null from jevLastModel, captured with the answer the row applies)
+ * `servedModel` (a string or null, the model of the answer the row applies)
  * replaces the point's last answer: a caller that keeps the row for later, until further requests
  * for the point have been answered, names the model of its own answer this way. `extra` holds
  * further top-level fields of the line. `fallbackLogDir` is the

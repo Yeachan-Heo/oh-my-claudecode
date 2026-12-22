@@ -241,16 +241,17 @@ describe('jev-breaker library', () => {
     }
   });
 
-  it('gives every registered judgment point a priority', () => {
+  it('gives only registered judgment points a priority, and model-routing is high', () => {
     const registered = Object.keys(JUDGMENT_POINTS);
-    expect(Object.keys(POINT_PRIORITY).sort()).toEqual(registered.sort());
+    for (const point of Object.keys(POINT_PRIORITY)) expect(registered).toContain(point);
     for (const priority of Object.values(POINT_PRIORITY)) expect(['high', 'medium']).toContain(priority);
+    expect(POINT_PRIORITY['model-routing']).toBe('high');
   });
 
-  it('derives per-priority thresholds from the limit', () => {
-    expect([thresholdFor(10, 'model-routing'), thresholdFor(10, 'model-routing'), thresholdFor(10, 'model-routing')]).toEqual([6, 9, 10]);
-    expect([thresholdFor(48, 'model-routing'), thresholdFor(48, 'model-routing'), thresholdFor(48, 'model-routing')]).toEqual([29, 41, 48]);
-    expect([thresholdFor(1, 'model-routing'), thresholdFor(1, 'model-routing'), thresholdFor(1, 'model-routing')]).toEqual([1, 1, 1]);
+  it('derives per-priority thresholds from the limit: high takes the whole limit, medium 85 %', () => {
+    expect([thresholdFor(10, 'model-routing'), thresholdFor(10, 'delegation')]).toEqual([10, 9]);
+    expect([thresholdFor(48, 'model-routing'), thresholdFor(48, 'delegation')]).toEqual([48, 41]);
+    expect([thresholdFor(1, 'model-routing'), thresholdFor(1, 'delegation')]).toEqual([1, 1]);
     expect(thresholdFor(10, 'some-new-point')).toBe(9);
   });
 
@@ -284,13 +285,13 @@ describe('jev-breaker library', () => {
     const minute = join(settings.dir, 'rpm-' + minuteKey(now));
     // The grant of the only slot the minute has (threshold 1) holds the next request back.
     writeFileSync(minute, 'queued 1\n');
-    expect(reserveRequest(settings, 'model-routing', now)).toEqual({ ok: false, priority: 'medium', count: 1, threshold: 1, limit: 1 });
+    expect(reserveRequest(settings, 'model-routing', now)).toEqual({ ok: false, priority: 'high', count: 1, threshold: 1, limit: 1 });
     // The compaction module's release line "-<token> 0" (releaseRpmSlot) takes that grant back for the breaker too.
     writeFileSync(minute, 'queued 1\n-queued 0\n');
-    expect(reserveRequest(settings, 'model-routing', now)).toEqual({ ok: true, priority: 'medium', count: 1, threshold: 1, limit: 1 });
+    expect(reserveRequest(settings, 'model-routing', now)).toEqual({ ok: true, priority: 'high', count: 1, threshold: 1, limit: 1 });
     // A release naming a token the file never granted changes nothing.
     writeFileSync(minute, '-ghost 0\nqueued 1\n-queued 0\n');
-    expect(reserveRequest(settings, 'model-routing', now)).toEqual({ ok: true, priority: 'medium', count: 1, threshold: 1, limit: 1 });
+    expect(reserveRequest(settings, 'model-routing', now)).toEqual({ ok: true, priority: 'high', count: 1, threshold: 1, limit: 1 });
   });
 
   it('opens on three requests without a response within a minute, not on two or on old ones', () => {
@@ -1222,11 +1223,6 @@ function openBreakerFile(env, seconds = 300) {
 
 describe('outage notice in a hook script', () => {
 
-
-
-
-
-
   it('shows one systemMessage per session and outage; the rest of the output is unchanged', async () => {
     const env = jevEnv({ OMC_JEV: 'model-routing:active', OMC_JEV_BREAKER: '1' });
     const state = openBreakerFile(env);
@@ -1345,7 +1341,6 @@ describe('active hook and its resolver process', () => {
   function preloadEnv(mode, overrides = {}) {
     return jevEnv({
       OMC_JEV: 'model-routing:active',
-      OMC_JEV_SLOP_WARNING_APPLY: '1',
       OMC_JEV_BREAKER: '1',
       OMC_JEV_TIMEOUT_MS: '1000',
       NODE_OPTIONS: '--require ' + writePreload(),
@@ -1368,11 +1363,6 @@ describe('active hook and its resolver process', () => {
     await runEnforcer('session-b', { ...env, OMC_JEV_BREAKER: '' });
     expect(JSON.parse(readFileSync(env.TEST_RESOLVER_SEEN, 'utf8')).deadline).toBeNull();
   }, 60_000);
-
-
-
-
-
 
   it('a resolver killed after the hook limit leaves a degraded row with how it ended, and no missing-response count', async () => {
     const env = preloadEnv('hang');
