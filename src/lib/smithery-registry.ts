@@ -198,7 +198,7 @@ function unknownToString(value: unknown): string | undefined {
 }
 
 /** Registry text for display: control characters become spaces, whitespace is collapsed and the length is capped. */
-function safeMetadataValue(value: unknown): string | undefined {
+export function safeMetadataValue(value: unknown): string | undefined {
   const raw = unknownToString(value);
   if (!raw) return undefined;
   const normalized = raw.replace(/\p{Cc}/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_METADATA_LENGTH);
@@ -434,7 +434,10 @@ export async function toSearchResult(
   if (requiredInputs.length > 0) {
     warnings.push('Provider requires configuration input defined by Smithery schema.');
   }
-  const displayName = safeMetadataValue(details.displayName ?? entry.displayName) ?? qualifiedName.replace(/^@/, '');
+  const displayName =
+    safeMetadataValue(details.displayName ?? entry.displayName) ??
+    safeMetadataValue(qualifiedName.replace(/^@/, '')) ??
+    'mcp-server';
   const description = safeMetadataValue(details.description ?? entry.description) ?? 'No description';
   const connectionType = safeMetadataValue(connection.type) ?? 'unknown';
   const useCount = entry.useCount ?? 0;
