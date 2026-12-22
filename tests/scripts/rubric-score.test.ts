@@ -255,7 +255,24 @@ describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
   const stepStart = (n: number) => skill.indexOf(`**${n}.`);
   const step0 = skill.slice(stepStart(0), stepStart(1));
   const step2 = skill.slice(stepStart(2), stepStart(3));
+  const step3 = skill.slice(stepStart(3), stepStart(4));
   const step4 = skill.slice(stepStart(4), skill.indexOf('## Stop rules'));
+
+  it('documents exit 1 for an unreadable or malformed rubrics.json', () => {
+    expect(step2).toMatch(/unreadable or malformed/);
+  });
+
+  it('runs the guards on each round copy and never gives pass on a failed or unverified guard', () => {
+    expect(step4).toMatch(/Run the guards from step 1 on the `round-N\/` copy/);
+    expect(skill).toMatch(/any guard failed/);
+    expect(skill).toMatch(/A failed or unverified guard never gives `pass`/);
+  });
+
+  it('makes round-N a copy of the previous round and keeps run state under getOmcRoot()', () => {
+    expect(step3).toMatch(/copy of `round-\(N-1\)\/`/);
+    expect(skill).toContain('<getOmcRoot()>/artifacts/refine/');
+    expect(skill).not.toContain('.omc/artifacts/refine/');
+  });
 
   it('documents every non-zero exit code the CLI returns', () => {
     const source = readFileSync(SCRIPT, 'utf8');
@@ -286,6 +303,13 @@ describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
 
   it('describes the prd profile as the four PRD categories only', () => {
     expect(skill).toMatch(/prd[^\n]*four PRD categories/);
+  });
+
+  it('marks the refine, api-design and string-review map rows as manual routes', () => {
+    const map = readFileSync(join(REPO, 'skills', 'map', 'SKILL.md'), 'utf8');
+    for (const name of ['refine', 'api-design', 'string-review']) {
+      expect(map).toContain(`run \`/oh-my-claudecode:${name}\` manually`);
+    }
   });
 
   it('describes the map route row without a frozen rubric', () => {

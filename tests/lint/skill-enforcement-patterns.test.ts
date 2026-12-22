@@ -333,6 +333,16 @@ describe("enforcement patterns in process skills", () => {
     expect(sectionLines(text, "Terminal State")?.join("\n")).toContain("OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS");
   });
 
+  it("keeps the review Iron Law to correctness and risk and returns review and verify to the caller in a launch run", () => {
+    const review = readSkill(REPO_ROOT, "review");
+    expect(review).toContain("The Iron Law covers correctness and risk findings");
+    const reviewTerminal = sectionLines(review, "Terminal State")?.join("\n") ?? "";
+    expect(reviewTerminal).toContain("In a launch or team run, return to the caller");
+    expect(reviewTerminal).toContain("once the author has applied the fix");
+    const verifyTerminal = sectionLines(readSkill(REPO_ROOT, "verify"), "Terminal State")?.join("\n") ?? "";
+    expect(verifyTerminal).toContain("In a launch or team run, return to the caller");
+  });
+
   it("tells the ultragoal model in SKILL.md itself to read enforcement.md before any work", () => {
     const text = readFileSync(join(REPO_ROOT, "skills", "ultragoal", "SKILL.md"), "utf-8");
     expect(text).toMatch(/^Before any work, read \[enforcement\.md\]\(enforcement\.md\)/m);
