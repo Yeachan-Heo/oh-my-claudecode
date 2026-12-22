@@ -12,6 +12,8 @@ import { MAX_ENTRY_BYTES, type OpenArchive } from '../archive-reader.js';
 const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
 /** The deepest element nesting of a part. The parts of the packages nest far less. */
 const MAX_XML_DEPTH = 256;
+/** The most elements one part may hold. Nesting depth does not bound this: empty elements add no depth. */
+export const MAX_XML_ELEMENTS = 1_000_000;
 /** The most columns of a worksheet (column XFD). */
 const MAX_COLUMNS = 16384;
 /** The line that ends a read stopped by the output limit. Its bytes are kept back from the limit, so it always fits. */
@@ -197,25 +199,60 @@ async function readDocx(load: PartLoader, out: Output): Promise<void> {
   const doc = await requirePart(load, 'word/document.xml', 'docx');
   const body = descendants(doc, 'body')[0];
   if (!body) throw new Error('Not a docx file: word/document.xml has no body');
-  docxBlocks(body, out);
+  docxBlocks(body, headingLevels(await load('word/styles.xml')), out);
 }
 
 /** The paragraphs and tables of a body, in order. Content controls wrap their content, so they are entered. */
-function docxBlocks(container: XmlElement, out: Output): void {
+function docxBlocks(container: XmlElement, headings: ReadonlyMap<string, number>, out: Output): void {
   for (const child of elements(container)) {
     if (out.done) return;
-    if (child.name === 'p') out.add(paragraphMarkdown(child));
+    if (child.name === 'p') out.add(paragraphMarkdown(child, headings));
     else if (child.name === 'tbl') docxTable(child, out);
-    else if (child.name === 'sdt' || child.name === 'sdtContent') docxBlocks(child, out);
+    else if (child.name === 'sdt' || child.name === 'sdtContent' || child.name === 'customXml') {
+      docxBlocks(child, headings, out);
+    } else if (child.name === 'AlternateContent') {
+      const branch = chosenBranch(child);
+      if (branch) docxBlocks(branch, headings, out);
+    }
   }
 }
 
-function paragraphMarkdown(p: XmlElement): string {
-  const text = textOf(p, 't').trim();
+/** The elements of a tracked change that are not accepted text: a move keeps its source in w:moveFrom, and a deletion is w:del. */
+const NOT_ACCEPTED: ReadonlySet<string> = new Set(['moveFrom', 'del']);
+/** The English id that Word and LibreOffice give the built-in heading styles, used when styles.xml does not name the style. */
+const ENGLISH_HEADING_ID = /^Heading([1-6])$/;
+
+function paragraphMarkdown(p: XmlElement, headings: ReadonlyMap<string, number>): string {
+  const text = textOf(p, 't', NOT_ACCEPTED).trim();
   if (text === '') return '';
   const style = descendants(p, 'pStyle')[0]?.attrs.get('w:val') ?? '';
-  const heading = /^Heading([1-6])$/.exec(style);
-  return heading ? `${'#'.repeat(Number(heading[1]))} ${text}` : text;
+  const english = ENGLISH_HEADING_ID.exec(style);
+  const level = headings.get(style) ?? (english ? Number(english[1]) : outlineLevelOf(p));
+  return level ? `${'#'.repeat(level)} ${text}` : text;
+}
+
+/**
+ * The heading level of each paragraph style, by style id. Word keeps the English name of a built-in style (`heading 1`) in every
+ * language, so the name finds the level of a German `berschrift1` or a Polish `Nagwek1`. Other styles use their outline level.
+ */
+function headingLevels(styles: XmlElement | undefined): Map<string, number> {
+  const levels = new Map<string, number>();
+  if (!styles) return levels;
+  for (const style of descendants(styles, 'style')) {
+    const id = style.attrs.get('w:styleId');
+    if (style.attrs.get('w:type') !== 'paragraph' || !id) continue;
+    const name = elements(style, 'name')[0]?.attrs.get('w:val') ?? '';
+    const named = /^heading ([1-6])$/i.exec(name);
+    const level = named ? Number(named[1]) : outlineLevelOf(style);
+    if (level) levels.set(id, level);
+  }
+  return levels;
+}
+
+/** The heading level (1 to 6) of the w:outlineLvl under `el`: outline level 0 is level 1. Outline levels 6 to 8 are not headings. */
+function outlineLevelOf(el: XmlElement): number | undefined {
+  const value = descendants(el, 'outlineLvl')[0]?.attrs.get('w:val');
+  return value !== undefined && /^[0-5]$/.test(value) ? Number(value) + 1 : undefined;
 }
 
 /**
@@ -228,7 +265,7 @@ function docxTable(tbl: XmlElement, out: Output): void {
   for (const tr of wrappedElements(tbl, 'tr')) {
     const cells = wrappedElements(tr, 'tc').map((tc) =>
       descendants(tc, 'p')
-        .map((p) => textOf(p, 't').trim())
+        .map((p) => textOf(p, 't', NOT_ACCEPTED).trim())
         .filter((text) => text !== '')
         .join(' '),
     );
@@ -575,12 +612,13 @@ function malformedXml(part: string): Error {
  * '?', so an unclosed comment, CDATA section or processing instruction is refused at its first character, and the scan
  * stays linear.
  */
-function parseXml(xml: string, part: string): XmlElement {
+export function parseXml(xml: string, part: string): XmlElement {
   const token =
     /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<!(?!--|\[CDATA\[)[^>]*>|<(\/?)([^\s\/<>!?][^\s\/<>]*)((?:\s+[^\s=\/<>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/y;
   const root: XmlElement = { name: '', attrs: new Map(), children: [] };
   const open: XmlElement[] = [root];
   let position = 0;
+  let count = 0;
   for (let match = token.exec(xml); match !== null; match = token.exec(xml)) {
     position = token.lastIndex;
     const [, cdata, closing, qname, attrs, selfClosing, text] = match;
@@ -596,6 +634,7 @@ function parseXml(xml: string, part: string): XmlElement {
         open.pop();
       } else {
         if (open.length > MAX_XML_DEPTH) throw malformedXml(part);
+        if (++count > MAX_XML_ELEMENTS) throw malformedXml(part);
         const element: XmlElement = { name, attrs: parseAttributes(attrs), children: [] };
         parent.children.push(element);
         if (!selfClosing) open.push(element);

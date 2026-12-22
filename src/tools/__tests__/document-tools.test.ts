@@ -451,6 +451,56 @@ function para(runs: string): string {
   return `<a:p>${runs}</a:p>`;
 }
 
+describe('document_read on docx headings, tracked changes and wrappers', () => {
+  const STYLES =
+    `${XML_HEAD}<w:styles ${W_NS}>` +
+    '<w:style w:type="paragraph" w:styleId="Berschrift1"><w:name w:val="heading 1"/></w:style>' +
+    '<w:style w:type="paragraph" w:styleId="Nagwek2"><w:name w:val="Other"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>' +
+    '</w:styles>';
+
+  it('finds a heading by the English style name in styles.xml, and an outline level, in any language', async () => {
+    const body = docxPara('Kapitel', 'Berschrift1') + docxPara('Abschnitt', 'Nagwek2') + docxPara('Text');
+    const path = writeFile(
+      'german.docx',
+      buildZip([
+        { name: 'word/document.xml', data: docxDocument(body) },
+        { name: 'word/styles.xml', data: STYLES },
+      ]),
+    );
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('# Kapitel\n\n## Abschnitt\n\nText');
+  });
+
+  it('skips deleted text and the source of a tracked move, and keeps the moved text once', async () => {
+    const body =
+      '<w:p><w:r><w:t>Keep</w:t></w:r><w:del w:id="1" w:author="a"><w:r><w:t>Removed</w:t></w:r></w:del></w:p>' +
+      '<w:p><w:moveFrom w:id="2" w:author="a"><w:r><w:t>Source</w:t></w:r></w:moveFrom>' +
+      '<w:moveTo w:id="3" w:author="a"><w:r><w:t>Target</w:t></w:r></w:moveTo></w:p>';
+    const path = writeFile('tracked.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(body) }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('Keep');
+    expect(result.text).toContain('Target');
+    expect(result.text).not.toContain('Removed');
+    expect(result.text).not.toContain('Source');
+  });
+
+  it('reads a paragraph of a body-level custom XML and the Choice of an alternate content, not its Fallback', async () => {
+    const mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"';
+    const body =
+      '<w:customXml w:element="meta"><w:p><w:r><w:t>Inside custom XML</w:t></w:r></w:p></w:customXml>' +
+      `<mc:AlternateContent ${mc}><mc:Choice Requires="w14"><w:p><w:r><w:t>Choice text</w:t></w:r></w:p></mc:Choice>` +
+      '<mc:Fallback><w:p><w:r><w:t>Fallback text</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent>';
+    const path = writeFile('wrappers.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(body) }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('Inside custom XML');
+    expect(result.text).toContain('Choice text');
+    expect(result.text).not.toContain('Fallback text');
+  });
+});
+
 describe('document_read on tabs, breaks and content controls', () => {
   it('keeps a tab and a line break as a tab and a new line, but not the tab stops of a paragraph', async () => {
     const tabStops = '<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t>Plain</w:t></w:r></w:p>';
