@@ -4,6 +4,7 @@ import os from "os";
 import path from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { rollbackPacketCommand } from "../../../cli/rollback-packet.js";
+import { clearWorktreeCache } from "../../../lib/worktree-paths.js";
 import { createCheckpoint } from "../../checkpoint/index.js";
 import {
   checkRollbackPacket,
@@ -244,6 +245,31 @@ describe("rollback packet create and check", () => {
       }),
     ).toThrow(/credential_value/);
     expect(fs.existsSync(path.join(repo, ".omc", "rollback-packets"))).toBe(false);
+  });
+
+  it("keeps packets and linkage in the state directory when OMC_STATE_DIR is set", () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "rollback-state-"));
+    const previous = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    clearWorktreeCache();
+    try {
+      const { file } = createRollbackPacket(repo, {
+        goalId: "G002-x",
+        commit: short,
+        trigger: "validation_regression",
+        summary: "testy czerwone",
+      });
+      expect(file.includes(path.basename(stateDir))).toBe(true);
+      expect(fs.existsSync(path.join(repo, ".omc", "rollback-packets"))).toBe(false);
+      linkCommit(repo, short, "G002-x");
+      expect(showCommitLinks(repo, short)).toEqual([expect.objectContaining({ goal_id: "G002-x" })]);
+      expect(checkRollbackPacket(repo, file)).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous;
+      clearWorktreeCache();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 
   it("refuses a linkage file with a broken line, and names the line", () => {

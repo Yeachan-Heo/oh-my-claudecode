@@ -832,10 +832,10 @@ omc rollback-packet link --commit abcdef1 --goal-id G002-x
 omc rollback-packet show --commit abcdef1
 ```
 
-- `create` writes `.omc/rollback-packets/<packet_id>.json` with a `git_revert` step and a `validation` step (`git diff --check`); `--commit` is resolved to the full sha
+- `create` writes `<packet_id>.json` to `rollback-packets/` under the OMC state root (`.omc/` in the repository, or `$OMC_STATE_DIR/<project>/` when `OMC_STATE_DIR` is set) with a `git_revert` step and a `validation` step (`git diff --check`); `--commit` is resolved to the full sha
 - `--kind history_rewrite` makes a gated step and needs `--checkpoint <id>` from `omc checkpoint list`; the packet then names that checkpoint as its recovery point
 - `check` exits 1 with one line per finding: `no_link`, `history_rewrite_requires_gate`, `history_rewrite_requires_recovery_point`, `boundary_flag_not_false`, `absolute_path` and others; it reads text fields with the public boundary rules and prints no matched text
-- `link` records a commit against a goal in `.omc/rollback-packets/linkage.jsonl` (`--relation compensates|supersedes|validates`); a packet of that goal then passes `no_link`
+- `link` records a commit against a goal in `rollback-packets/linkage.jsonl` of the same state root (`--relation compensates|supersedes|validates`); a packet of that goal then passes `no_link`
 - `show --commit <sha>` prints the goal that the commit compensates, supersedes or validates
 
 ### `omc lookout`
