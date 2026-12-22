@@ -78,22 +78,25 @@ export class BoundedWorkQueue<T> {
 
 export interface LarkConsumerHandle {
   child: ChildProcess;
-  /** Resolves with the exit code once the process has closed its output */
+  /** Resolves with the exit code once the process has closed its output (null when it was ended by a signal) */
   closed: Promise<number | null>;
+  /** Ends the process with SIGTERM */
   stop(): void;
 }
 
 /**
  * Starts one `lark-cli event consume` process. Each stdout line is a JSON event; a line that is not JSON is reported and
- * skipped. The process writes nothing to stdin and its stderr is not read, so a noisy CLI cannot block the daemon.
+ * skipped. The process keeps its stdin open: lark-cli ends an unbounded consume when stdin reaches EOF, so the pipe lives
+ * until the consumer is stopped or the daemon exits. Each stderr line goes to `onStderr`; the caller redacts it.
  */
 export function startLarkEventConsumer(options: {
   command: string;
   args: string[];
   onEvent: (event: unknown) => void;
   onError?: (error: unknown) => void;
+  onStderr?: (line: string) => void;
 }): LarkConsumerHandle {
-  const child = spawn(options.command, options.args, { stdio: ["ignore", "pipe", "ignore"] });
+  const child = spawn(options.command, options.args, { stdio: ["pipe", "pipe", "pipe"] });
   const lines = createInterface({ input: child.stdout });
   lines.on("line", (line) => {
     if (line.trim() === "") return;
@@ -111,44 +114,48 @@ export function startLarkEventConsumer(options: {
       options.onError?.(error);
     }
   });
+  const errorLines = createInterface({ input: child.stderr });
+  errorLines.on("line", (line) => {
+    if (line.trim() !== "") options.onStderr?.(line);
+  });
   child.on("error", (error) => options.onError?.(error));
   const closed = new Promise<number | null>((resolve) => {
     child.on("close", (code) => resolve(code));
   });
-  return { child, closed, stop: () => void child.kill() };
+  return { child, closed, stop: () => void child.kill("SIGTERM") };
 }
 
-/** The Lark `im.message.receive_v1` event as the message shape the reply listener reads; undefined for any other event. */
+/**
+ * The `im.message.receive_v1` line of `lark-cli event consume` as the message shape the reply listener reads; undefined for
+ * any other line. The line is the flat ImMessageReceiveOutput of lark-cli v1.0.101: `content` is the rendered text of the
+ * message, `reply_to` the parent message and `mentions[].id` the mentioned open_id.
+ */
 export function feishuMessageFromEvent(event: unknown): FeishuMessage | undefined {
-  const payload = event as {
-    header?: { event_type?: unknown };
-    event?: {
-      sender?: { sender_id?: { open_id?: unknown }; sender_type?: unknown };
-      message?: {
-        message_id?: unknown;
-        chat_id?: unknown;
-        message_type?: unknown;
-        content?: unknown;
-        create_time?: unknown;
-        parent_id?: unknown;
-        mentions?: unknown;
-      };
-    };
+  const line = event as {
+    type?: unknown;
+    message_id?: unknown;
+    chat_id?: unknown;
+    message_type?: unknown;
+    create_time?: unknown;
+    sender_id?: unknown;
+    sender_type?: unknown;
+    reply_to?: unknown;
+    content?: unknown;
+    mentions?: unknown;
   };
-  if (payload.header?.event_type !== "im.message.receive_v1") return undefined;
-  const message = payload.event?.message;
-  const openId = payload.event?.sender?.sender_id?.open_id;
-  if (!message || typeof message.message_id !== "string" || typeof message.chat_id !== "string" || typeof openId !== "string") {
+  if (line.type !== "im.message.receive_v1") return undefined;
+  if (typeof line.message_id !== "string" || typeof line.chat_id !== "string" || typeof line.sender_id !== "string") {
     return undefined;
   }
   return {
-    message_id: message.message_id,
-    msg_type: typeof message.message_type === "string" ? message.message_type : "",
-    create_time: typeof message.create_time === "string" ? message.create_time : "",
-    chat_id: message.chat_id,
-    sender: { id: openId, sender_type: typeof payload.event?.sender?.sender_type === "string" ? payload.event.sender.sender_type : undefined },
-    body: typeof message.content === "string" ? { content: message.content } : undefined,
-    parent_id: typeof message.parent_id === "string" ? message.parent_id : undefined,
-    mentions: Array.isArray(message.mentions) ? message.mentions : undefined,
+    message_id: line.message_id,
+    msg_type: typeof line.message_type === "string" ? line.message_type : "",
+    create_time: typeof line.create_time === "string" ? line.create_time : "",
+    chat_id: line.chat_id,
+    sender: { id: line.sender_id, sender_type: typeof line.sender_type === "string" ? line.sender_type : undefined },
+    // The reply path parses the JSON body of a text message, so the rendered text is wrapped in that shape
+    body: typeof line.content === "string" ? { content: JSON.stringify({ text: line.content }) } : undefined,
+    parent_id: typeof line.reply_to === "string" && line.reply_to !== "" ? line.reply_to : undefined,
+    mentions: Array.isArray(line.mentions) ? line.mentions : undefined,
   };
 }

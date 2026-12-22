@@ -343,7 +343,8 @@ export async function buildDaemonConfig(): Promise<ReplyListenerDaemonConfig | n
     if (!replyConfig) return null;
     const notifConfig = getNotificationConfig();
     const platformConfig = getReplyListenerPlatformConfig(notifConfig);
-    return { ...replyConfig, ...platformConfig };
+    const config: ReplyListenerDaemonConfig = { ...replyConfig, ...platformConfig };
+    return { ...config, routes: servedLarkRoutes(config) };
   } catch {
     return null;
   }
@@ -519,26 +520,32 @@ export function handleApprovalReply(
 ): "approved" | "denied" | null {
   const decision = parseApprovalReply(text);
   if (decision === null) return null;
+  return recordApprovalDecision(approvalRef, decision, platform) ? decision : null;
+}
+
+/**
+ * Records a decision on an approval gate. False when the gate did not take it: a stale or cross-session ref, or a decision
+ * that already stands (the first decision stands, approved or denied). Only a recorded decision may be announced.
+ */
+function recordApprovalDecision(
+  approvalRef: NonNullable<SessionMapping["approvalRef"]>,
+  decision: ApprovalDecision,
+  platform: string,
+): boolean {
   try {
-    writeApprovalDecision(
-      approvalRef.runsRoot,
-      approvalRef.runId,
-      approvalRef.activationId,
-      decision,
-      `reply:${platform}`,
-    );
+    writeApprovalDecision(approvalRef.runsRoot, approvalRef.runId, approvalRef.activationId, decision, `reply:${platform}`);
   } catch (error) {
     // A stale or cross-session approvalRef must never throw out of the
     // poll loop: stale entries are pruned by their 24h TTL; log and skip.
     log(
       `Approval reply ignored for stale ref ${approvalRef.runId}/${approvalRef.activationId}: ${error instanceof Error ? error.message : String(error)}`,
     );
-    return null;
+    return false;
   }
   log(
     `Approval ${decision} recorded for run ${approvalRef.runId} activation ${approvalRef.activationId} via ${platform} reply`,
   );
-  return decision;
+  return true;
 }
 
 // ============================================================================
@@ -1578,21 +1585,30 @@ export async function pollFeishu(
     return;
   }
 
-  // Fail-closed: with no authorized sender nothing is read
-  if ((config.authorizedFeishuOpenIds ?? []).length === 0) {
+  // Fail-closed: with no authorized sender and no Lark route nothing is read; a route names its own senders
+  const routed = process.env.OMC_REPLY_ROUTES === "1" && (config.routes ?? []).some((route) => route.platform === "feishu");
+  if ((config.authorizedFeishuOpenIds ?? []).length === 0 && !routed) {
     return;
   }
 
-  // The realtime consumer delivers the events instead of polling
-  if (larkRealtime !== null) return;
+  // The realtime consumers deliver the events instead of polling; while they start, their backlog read owns the cursor
+  if (larkRealtime !== null || larkStarting) return;
 
-  const target: FeishuTarget = {
+  await readFeishuHistory(config, state, rateLimiter, {
     appId: feishuAppId,
     appSecret: feishuAppSecret,
     chatId: feishuChatId,
     domain: config.feishuDomain ?? "feishu",
-  };
+  });
+}
 
+/** Reads the chat from the saved cursor and hands each new message to its handler. The first run only sets the cursor. */
+async function readFeishuHistory(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  target: FeishuTarget,
+): Promise<void> {
   try {
     const cursorMs = state.feishuLastCreateTimeMs;
     if (cursorMs == null) {
@@ -1697,9 +1713,70 @@ function recordRealtimeCursor(state: ReplyListenerState, msg: FeishuMessage): vo
 }
 
 /** The realtime consumer of the assistant app, while it runs pollFeishu does not poll */
-let larkRealtime: LarkConsumerHandle | null = null;
+let larkRealtime: LarkConsumerSupervisor | null = null;
 /** The consumer of the approval card clicks, stopped with the message consumer */
-let larkCardConsumer: LarkConsumerHandle | null = null;
+let larkCardConsumer: LarkConsumerSupervisor | null = null;
+/** True from the start of the backlog read until the consumers run: pollFeishu does not read meanwhile */
+let larkStarting = false;
+/** Message ids the realtime consumer handled since the daemon started; a redelivered event is not handled twice */
+const realtimeMessageIds = new Set<string>();
+const REALTIME_MESSAGE_ID_LIMIT = 500;
+/** A consumer that exits without being stopped starts again after 1 s, 2 s, 4 s ... up to one minute */
+const LARK_RESTART_BASE_MS = 1_000;
+const LARK_RESTART_MAX_MS = 60_000;
+
+/** A lark-cli consumer that is started again when it exits, until it is stopped */
+interface LarkConsumerSupervisor {
+  stop(): void;
+}
+
+/**
+ * Keeps one `lark-cli event consume <key>` process running. An exit that is not a stop starts it again after a pause that
+ * grows with each quick exit. Its stderr goes to the log with the app secret removed.
+ */
+function superviseLarkConsumer(options: {
+  label: string;
+  args: string[];
+  secret: string;
+  onEvent: (event: unknown) => void;
+}): LarkConsumerSupervisor {
+  let stopped = false;
+  let failures = 0;
+  let current: LarkConsumerHandle | null = null;
+  let restart: ReturnType<typeof setTimeout> | undefined;
+  const redact = (text: string): string => {
+    const clean = redactTokens(text);
+    return options.secret === "" ? clean : clean.split(options.secret).join("[redacted]");
+  };
+  const start = (): void => {
+    const startedAt = Date.now();
+    const handle = startLarkEventConsumer({
+      command: process.env.OMC_LARK_CLI?.trim() || "lark-cli",
+      args: options.args,
+      onEvent: options.onEvent,
+      onError: (error) => log(`WARN: lark-cli ${options.label}: ${redact(error instanceof Error ? error.message : String(error))}`),
+      onStderr: (line) => log(`lark-cli ${options.label} stderr: ${redact(line)}`),
+    });
+    current = handle;
+    void handle.closed.then((code) => {
+      current = null;
+      if (stopped) return;
+      // A consumer that ran for a minute counts as healthy: its next exit starts the pauses again
+      failures = Date.now() - startedAt >= LARK_RESTART_MAX_MS ? 1 : failures + 1;
+      const pauseMs = Math.min(LARK_RESTART_BASE_MS * 2 ** (failures - 1), LARK_RESTART_MAX_MS);
+      log(`lark-cli ${options.label} exited with code ${code}; starting it again in ${pauseMs} ms`);
+      restart = setTimeout(start, pauseMs);
+    });
+  };
+  start();
+  return {
+    stop: () => {
+      stopped = true;
+      clearTimeout(restart);
+      current?.stop();
+    },
+  };
+}
 
 /** Handlers of realtime Lark events that run at the same time, and the events that may wait. One handler at a time keeps the order of the chat. */
 const LARK_CONSUME_CONCURRENCY = 1;
@@ -1712,8 +1789,8 @@ const LARK_CONSUME_CAPACITY = 64;
  *
  * @internal Exported for testing only.
  */
-export function startLarkRealtime(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): void {
-  if (larkRealtime !== null || !larkProviderEnabled(process.env) || process.env.OMC_FEISHU_CONSUME !== "1") return;
+export async function startLarkRealtime(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void> {
+  if (larkRealtime !== null || larkStarting || !larkProviderEnabled(process.env) || process.env.OMC_FEISHU_CONSUME !== "1") return;
   if (!config.feishuAppId || !config.feishuAppSecret || !config.feishuChatId) return;
   const target: FeishuTarget = {
     appId: config.feishuAppId,
@@ -1721,6 +1798,12 @@ export function startLarkRealtime(config: ReplyListenerDaemonConfig, state: Repl
     chatId: config.feishuChatId,
     domain: config.feishuDomain ?? "feishu",
   };
+  // The messages since the saved cursor are read before the consumers start, so the realtime cursor cannot pass them
+  larkStarting = true;
+  await readFeishuHistory(config, state, rateLimiter, target);
+  if (!larkStarting) return; // stopped while the backlog was read
+  larkStarting = false;
+  realtimeMessageIds.clear();
   const queue = new BoundedWorkQueue<FeishuMessage>({
     concurrency: LARK_CONSUME_CONCURRENCY,
     capacity: LARK_CONSUME_CAPACITY,
@@ -1730,52 +1813,49 @@ export function startLarkRealtime(config: ReplyListenerDaemonConfig, state: Repl
       log(`WARN: Lark event failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
     },
   });
-  const consumer = startLarkEventConsumer({
-    command: process.env.OMC_LARK_CLI?.trim() || "lark-cli",
+  larkRealtime = superviseLarkConsumer({
+    label: "message consumer",
     args: ["event", "consume", "im.message.receive_v1"],
+    secret: target.appSecret,
     onEvent: (event) => {
       const msg = feishuMessageFromEvent(event);
       if (!msg || msg.chat_id !== target.chatId) return;
+      // Feishu may deliver an event again: a message the cursor or this consumer already took is not handled twice
+      if (state.feishuLastMessageIds?.includes(msg.message_id) || realtimeMessageIds.has(msg.message_id)) return;
+      realtimeMessageIds.add(msg.message_id);
+      const oldest = realtimeMessageIds.values().next().value;
+      if (realtimeMessageIds.size > REALTIME_MESSAGE_ID_LIMIT && oldest !== undefined) realtimeMessageIds.delete(oldest);
       recordRealtimeCursor(state, msg);
       if (!queue.push(msg)) log(`WARN: Lark event queue full; dropped ${queue.dropped} event(s) so far`);
     },
-    onError: (error) => log(`WARN: lark-cli consumer: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
-  });
-  larkRealtime = consumer;
-  void consumer.closed.then((code) => {
-    larkRealtime = null;
-    log(`lark-cli consumer exited with code ${code}`);
   });
 
-  // Approval cards: a click is a card.action.trigger event of its own consumer
-  const cardConsumer = startLarkEventConsumer({
-    command: process.env.OMC_LARK_CLI?.trim() || "lark-cli",
+  // Approval cards: a click is a card.action.trigger line of its own consumer. The card record names the app that sent
+  // the card, and Feishu delivers a click only to that app, so a click of another app's card is ignored.
+  larkCardConsumer = superviseLarkConsumer({
+    label: "card consumer",
     args: ["event", "consume", "card.action.trigger"],
+    secret: target.appSecret,
     onEvent: (event) => {
       const outcome = handleCardAction(event, {
         stateDir: getGlobalOmcStateRoot(),
         appId: target.appId,
         nowMs: Date.now(),
-        decide: (ref, decision) => {
-          handleApprovalReply(ref, decision === "approved" ? "approve" : "deny", "feishu-card");
-        },
+        decide: (ref, decision) => recordApprovalDecision(ref, decision, "feishu-card"),
       });
       if (outcome.status === "decided") {
         log(`Approval ${outcome.decision} from a Lark card`);
         void finishLarkCard(target, outcome.messageId, outcome.decision);
+      } else {
+        log(`Lark card click ignored: ${outcome.reason}`);
       }
     },
-    onError: (error) => log(`WARN: lark-cli card consumer: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
-  });
-  larkCardConsumer = cardConsumer;
-  void cardConsumer.closed.then((code) => {
-    larkCardConsumer = null;
-    log(`lark-cli card consumer exited with code ${code}`);
   });
 }
 
 /** Stops the realtime consumers of the assistant app; the daemon calls it on shutdown. */
 export function stopLarkRealtime(): void {
+  larkStarting = false;
   larkRealtime?.stop();
   larkRealtime = null;
   larkCardConsumer?.stop();
@@ -1833,7 +1913,7 @@ async function routeFeishuMessage(
     sender: senderId,
     messageId: msg.message_id,
     text,
-    mentionsBot: Array.isArray(msg.mentions) && msg.mentions.length > 0,
+    mentionsBot: mentionsOpenId(msg.mentions, await botOpenIdOf(target)),
   };
   const candidates = (config.routes ?? []).filter((route) => route.platform === "feishu");
   if (!msg.parent_id || !resolveRoute(message, candidates, (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId)) {
@@ -1870,7 +1950,7 @@ async function isReplyToBot(target: FeishuTarget, parentId: string): Promise<boo
 function routeLark(message: InboundMessage, msg: FeishuMessage, config: ReplyListenerDaemonConfig): boolean {
   if (!resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId)) return false;
   if (larkProviderEnabled(process.env) && message.appId !== undefined) {
-    captureItem(getGlobalOmcStateRoot(), {
+    const captured = captureItem(getGlobalOmcStateRoot(), {
       kind: "message",
       messageId: msg.message_id,
       route: larkRouteName(message.appId, message.chat),
@@ -1879,25 +1959,85 @@ function routeLark(message: InboundMessage, msg: FeishuMessage, config: ReplyLis
       text: message.text,
       createTimeMs: Number(msg.create_time),
     });
+    // The event is in the inbox already: it was routed before, so a redelivery is not injected a second time
+    if (!captured) return true;
   }
   return routeInbound(message, config);
 }
 
-/** Marks the messages of a Lark batch that was injected as processing, with a reaction. Failures are logged only. */
+/**
+ * Marks the messages of a Lark batch that was injected as processing, then adds a reaction to each. The local mark comes
+ * first, so a failed token read leaves no injected message in "captured". Failures are logged only.
+ */
 async function markLarkProcessing(config: ReplyListenerDaemonConfig, appId: string, chat: string, messages: InboundMessage[]): Promise<void> {
-  if (!larkProviderEnabled(process.env) || !config.feishuAppId || !config.feishuAppSecret) return;
+  if (!larkProviderEnabled(process.env)) return;
+  const route = larkRouteName(appId, chat);
+  try {
+    for (const message of messages) markProcessing(getGlobalOmcStateRoot(), route, message.messageId);
+  } catch (error) {
+    log(`WARN: Lark inbox update failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  }
+  if (!config.feishuAppId || !config.feishuAppSecret) return;
   const domain = config.feishuDomain ?? "feishu";
   try {
     const token = await getTenantToken({ fetch, appId: config.feishuAppId, appSecret: config.feishuAppSecret, domain, now: Date.now() });
     for (const message of messages) {
-      markProcessing(getGlobalOmcStateRoot(), larkRouteName(appId, chat), message.messageId);
       await reactProcessing({ domain, messageId: message.messageId, token }).catch((error) => {
         log(`WARN: Lark reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
       });
     }
   } catch (error) {
-    log(`WARN: Lark inbox update failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    log(`WARN: Lark reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
   }
+}
+
+const LARK_OPEN_BASE: Record<FeishuDomain, string> = {
+  feishu: "https://open.feishu.cn",
+  lark: "https://open.larksuite.com",
+};
+/** The open_id of the bot, read once per app. Undefined when Lark does not answer: then no mention addresses the bot. */
+const botOpenIds = new Map<string, string>();
+async function botOpenIdOf(target: FeishuTarget): Promise<string | undefined> {
+  const known = botOpenIds.get(target.appId);
+  if (known !== undefined) return known;
+  try {
+    const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+    const response = await fetch(`${LARK_OPEN_BASE[target.domain]}/open-apis/bot/v3/info`, { headers: { Authorization: `Bearer ${token}` } });
+    const body = (await response.json()) as { code?: unknown; bot?: { open_id?: unknown } };
+    const openId = body.bot?.open_id;
+    if (body.code !== 0 || typeof openId !== "string") throw new Error(`no bot open_id (code ${String(body.code)})`);
+    botOpenIds.set(target.appId, openId);
+    return openId;
+  } catch (error) {
+    log(`WARN: Lark bot info failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    return undefined;
+  }
+}
+
+/** Whether a Lark mention list names the bot. A realtime line gives the id as text, the history as an {open_id} object. */
+function mentionsOpenId(mentions: unknown[] | undefined, openId: string | undefined): boolean {
+  if (openId === undefined) return false;
+  return (mentions ?? []).some((mention) => {
+    const id = (mention as { id?: unknown } | null)?.id;
+    return id === openId || (typeof id === "object" && id !== null && (id as { open_id?: unknown }).open_id === openId);
+  });
+}
+
+/**
+ * The Lark routes the daemon can serve: a route reads one chat through the app the daemon runs (OMC_FEISHU_APP_ID and
+ * OMC_FEISHU_CHAT_ID). Any other Lark route is dropped with a message instead of waiting silently.
+ *
+ * @internal Exported for testing only.
+ */
+export function servedLarkRoutes(config: ReplyListenerDaemonConfig): ReplyListenerDaemonConfig["routes"] {
+  return config.routes?.filter((route) => {
+    if (route.platform !== "feishu") return true;
+    const served = route.appId === config.feishuAppId && route.chat === config.feishuChatId;
+    if (!served) {
+      log(`WARN: Lark route for chat ${route.chat} of app ${route.appId ?? "-"} is dropped: the daemon reads chat ${config.feishuChatId ?? "-"} of app ${config.feishuAppId ?? "-"}`);
+    }
+    return served;
+  });
 }
 
 async function handleFeishuMessage(
@@ -2045,7 +2185,7 @@ async function pollLoop(): Promise<void> {
   await recordDaemonStartIdentity(state);
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
-  startLarkRealtime(config, state, rateLimiter);
+  void startLarkRealtime(config, state, rateLimiter);
   let lastPruneAt = Date.now();
 
   // Start Slack Socket Mode listener if configured

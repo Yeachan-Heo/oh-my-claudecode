@@ -894,10 +894,12 @@ export async function sendFeishu(
       domain,
       now: Date.now(),
     });
-    // An approval gate is a card with two buttons; the click decides it (lark-cards.ts). Without a listed operator no
-    // button could be pressed, so the gate goes out as text.
+    // An approval gate is a card with two buttons; the click decides it (lark-cards.ts). Only the card consumer reads the
+    // clicks, and it runs with OMC_FEISHU_CONSUME=1; without a listed operator no button could be pressed. Otherwise the
+    // gate goes out as text.
     const operators = config.authorizedOpenIds ?? [];
-    if (payload.approval && operators.length > 0 && larkProviderEnabled(process.env)) {
+    const clicksRead = larkProviderEnabled(process.env) && process.env.OMC_FEISHU_CONSUME === "1";
+    if (payload.approval && operators.length > 0 && clicksRead) {
       const messageId = await sendApprovalCard({
         // The click is read by the reply daemon, which runs in another directory: both use the global state root
         stateDir: getGlobalOmcStateRoot(),
@@ -908,7 +910,7 @@ export async function sendFeishu(
         operators,
         approvalRef: payload.approval,
         title: "Approval requested",
-        summary: payload.message,
+        summary: config.mention ? `${config.mention} ${payload.message}` : payload.message,
         nowMs: Date.now(),
       });
       return { platform: "feishu", success: true, messageId };

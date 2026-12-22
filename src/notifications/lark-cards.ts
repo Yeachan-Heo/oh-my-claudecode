@@ -74,10 +74,14 @@ export function approvalDigest(ref: ApprovalRef, title: string): string {
   return createHash("sha256").update(JSON.stringify([ref.runsRoot, ref.runId, ref.activationId, title])).digest("hex").slice(0, 32);
 }
 
-/** The card: a summary and two buttons. Each button carries the decision and the digest. */
+/**
+ * The card: a summary and two buttons. Each button carries the decision and the digest. `update_multi` lets the app
+ * replace the card by a PATCH (buildResultCard), which Lark refuses otherwise.
+ */
 export function buildApprovalCard(options: { title: string; summary: string; digest: string }): Record<string, unknown> {
   const value = (decision: "approve" | "deny") => ({ kind: "approval", decision, digest: options.digest });
   return {
+    config: { update_multi: true },
     header: { template: "orange", title: { tag: "plain_text", content: options.title } },
     elements: [
       { tag: "div", text: { tag: "plain_text", content: options.summary } },
@@ -95,6 +99,7 @@ export function buildApprovalCard(options: { title: string; summary: string; dig
 /** The result card that replaces the approval card once the decision is recorded. */
 export function buildResultCard(decision: ApprovalDecision): Record<string, unknown> {
   return {
+    config: { update_multi: true },
     header: { template: decision === "approved" ? "green" : "red", title: { tag: "plain_text", content: `Decision: ${decision}` } },
     elements: [{ tag: "div", text: { tag: "plain_text", content: "The decision was recorded." } }],
   };
@@ -138,32 +143,43 @@ function ignored(reason: string): CardOutcome {
   return { status: "ignored", reason };
 }
 
+/** The button value of a click. lark-cli passes it as a JSON string; anything else is not a button of ours. */
+function buttonValue(raw: unknown): { decision?: unknown; digest?: unknown } | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    return typeof value === "object" && value !== null ? (value as { decision?: unknown; digest?: unknown }) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Checks one card.action.trigger event against the pending card and, when everything matches, decides the gate once
- * through `decide`. Any mismatch returns "ignored" with the reason and decides nothing.
+ * Checks one card.action.trigger line of `lark-cli event consume card.action.trigger` against the pending card and, when
+ * everything matches, decides the gate once through `decide`. `decide` returns false when the gate did not take the
+ * decision; the card then opens again and nothing is decided. Any mismatch returns "ignored" with the reason.
  */
 export function handleCardAction(
   payload: unknown,
   options: {
     stateDir: string;
+    /** The app whose cards this consumer reads; the card record names the app that sent the card */
     appId: string;
     nowMs: number;
-    decide: (ref: ApprovalRef, decision: ApprovalDecision) => void;
+    decide: (ref: ApprovalRef, decision: ApprovalDecision) => boolean;
   },
 ): CardOutcome {
-  const event = payload as {
-    header?: { event_id?: unknown; app_id?: unknown };
-    event?: {
-      operator?: { open_id?: unknown };
-      action?: { value?: { decision?: unknown; digest?: unknown } };
-      context?: { open_chat_id?: unknown; open_message_id?: unknown };
-    };
+  const click = payload as {
+    event_id?: unknown;
+    operator_id?: unknown;
+    message_id?: unknown;
+    chat_id?: unknown;
+    action_value?: unknown;
   };
-  const eventId = event.header?.event_id;
+  const eventId = click.event_id;
   if (typeof eventId !== "string" || eventId === "") return ignored("no event id");
-  if (event.header?.app_id !== options.appId) return ignored("another app");
 
-  const messageId = event.event?.context?.open_message_id;
+  const messageId = click.message_id;
   if (typeof messageId !== "string") return ignored("no card");
   let card: PendingCard | null;
   try {
@@ -173,31 +189,34 @@ export function handleCardAction(
   }
   if (card === null) return ignored("unknown card");
   if (card.appId !== options.appId) return ignored("another app");
-  if (event.event?.context?.open_chat_id !== card.chatId) return ignored("another chat");
+  if (click.chat_id !== card.chatId) return ignored("another chat");
 
-  const value = event.event?.action?.value;
-  if (value?.digest !== card.digest) return ignored("digest changed");
-  const operator = event.event?.operator?.open_id;
+  const value = buttonValue(click.action_value);
+  if (value === null) return ignored("unknown button");
+  if (value.digest !== card.digest) return ignored("digest changed");
+  const operator = click.operator_id;
   if (typeof operator !== "string" || !card.operators.includes(operator)) return ignored("operator not listed");
   if (options.nowMs > card.expiresAtMs) return ignored("card expired");
   if (card.eventIds.includes(eventId)) return ignored("repeated event");
   if (card.decided !== undefined) return ignored("already decided");
 
-  const decision: ApprovalDecision | null = value?.decision === "approve" ? "approved" : value?.decision === "deny" ? "denied" : null;
+  const decision: ApprovalDecision | null = value.decision === "approve" ? "approved" : value.decision === "deny" ? "denied" : null;
   if (decision === null) return ignored("unknown button");
 
+  const eventIds = [...card.eventIds, eventId].slice(-EVENT_ID_LIMIT);
   // The card is closed before the gate is decided, so a repeated click finds it decided.
-  writeCard(options.stateDir, {
-    ...card,
-    decided: decision,
-    eventIds: [...card.eventIds, eventId].slice(-EVENT_ID_LIMIT),
-  });
+  writeCard(options.stateDir, { ...card, decided: decision, eventIds });
+  let recorded: boolean;
   try {
-    options.decide(card.approvalRef, decision);
+    recorded = options.decide(card.approvalRef, decision);
   } catch (error) {
-    // The gate was not decided: the card opens again, so a click with another event id can decide it
-    writeCard(options.stateDir, { ...card, eventIds: [...card.eventIds, eventId].slice(-EVENT_ID_LIMIT) });
+    writeCard(options.stateDir, { ...card, eventIds });
     throw error;
+  }
+  if (!recorded) {
+    // The gate did not take the decision (an earlier one stands, or its run is gone): the card opens again
+    writeCard(options.stateDir, { ...card, eventIds });
+    return ignored("decision not recorded");
   }
   return { status: "decided", decision, messageId };
 }

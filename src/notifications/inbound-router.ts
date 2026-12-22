@@ -25,7 +25,7 @@ export interface InboundMessage {
   replyToBot?: boolean;
   /** Feishu/Lark: the app that received the message; a route with an appId only takes messages of that app */
   appId?: string;
-  /** The message mentions the bot (a Feishu mention list is not empty) */
+  /** The message mentions the bot itself (a Lark mention of the bot's open_id; a mention of anyone else does not count) */
   mentionsBot?: boolean;
 }
 
@@ -88,6 +88,10 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
   const thread = entry.thread === undefined ? undefined : idString(entry.thread, `${field}.thread`);
   if (scope === "thread" && thread === undefined) {
     throw new Error(`${field}: scope "thread" needs a thread`);
+  }
+  // The Lark reply path carries no thread id, so a thread route could never match: it is refused
+  if (platform === "feishu" && thread !== undefined) {
+    throw new Error(`${field}: a Lark route cannot name a thread (the Lark reply path has no thread id)`);
   }
 
   // A Lark route names its app: the same chat is read through one app only.

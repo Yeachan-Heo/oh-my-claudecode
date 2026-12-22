@@ -88,6 +88,45 @@ describe("startLarkEventConsumer", () => {
     expect(errors).toHaveLength(1);
   });
 
+  it("keeps its stdin open: a consumer that would end on stdin EOF keeps running until it is stopped", async () => {
+    const fake = join(dir, "fake-lark-cli-stdin.mjs");
+    writeFileSync(
+      fake,
+      'process.stdin.resume();\nprocess.stdin.on("end", () => process.exit(0));\nconsole.log(JSON.stringify({ n: 1 }));\n',
+    );
+    const events: unknown[] = [];
+    const consumer = startLarkEventConsumer({
+      command: process.execPath,
+      args: [fake, "event", "consume", "im.message.receive_v1"],
+      onEvent: (event) => events.push(event),
+    });
+
+    await vi.waitFor(() => expect(events).toEqual([{ n: 1 }]));
+    const outcome = await Promise.race([
+      consumer.closed.then(() => "closed"),
+      new Promise((resolve) => setTimeout(() => resolve("running"), 300)),
+    ]);
+    expect(outcome).toBe("running");
+
+    consumer.stop();
+    await expect(consumer.closed).resolves.toBeNull();
+  });
+
+  it("hands each stderr line to onStderr and keeps the exit code", async () => {
+    const fake = join(dir, "fake-lark-cli-err.mjs");
+    writeFileSync(fake, 'console.error("auth failed for app cli_test");\nprocess.exit(3);\n');
+    const stderr: string[] = [];
+    const consumer = startLarkEventConsumer({
+      command: process.execPath,
+      args: [fake],
+      onEvent: () => undefined,
+      onStderr: (line) => stderr.push(line),
+    });
+
+    await expect(consumer.closed).resolves.toBe(3);
+    expect(stderr).toEqual(["auth failed for app cli_test"]);
+  });
+
   it("reports a missing lark-cli through onError instead of throwing", async () => {
     const errors: unknown[] = [];
     const consumer = startLarkEventConsumer({
@@ -124,39 +163,56 @@ describe("startLarkEventConsumer", () => {
 });
 
 describe("feishuMessageFromEvent", () => {
-  const event = {
-    header: { event_type: "im.message.receive_v1", event_id: "e-1", app_id: "cli_assistant" },
-    event: {
-      sender: { sender_id: { open_id: "ou_owner" }, sender_type: "user" },
-      message: {
-        message_id: "om_1",
-        chat_id: "oc_group",
-        message_type: "text",
-        content: JSON.stringify({ text: "@_user_1 status" }),
-        create_time: "1700000000000",
-        mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" } }],
-      },
-    },
+  // One line of `lark-cli event consume im.message.receive_v1` (lark-cli v1.0.101, ImMessageReceiveOutput)
+  const line = {
+    type: "im.message.receive_v1",
+    event_id: "e-1",
+    timestamp: "1700000000000",
+    id: "om_1",
+    message_id: "om_1",
+    create_time: "1700000000000",
+    chat_id: "oc_group",
+    chat_type: "group",
+    message_type: "text",
+    sender_id: "ou_owner",
+    sender_type: "user",
+    content: "@Bot status",
+    mentions: [{ key: "@_user_1", id: "ou_bot", name: "Bot" }],
   };
 
-  it("maps an im.message.receive_v1 event to a message", () => {
-    expect(feishuMessageFromEvent(event)).toEqual({
+  it("maps a flat im.message.receive_v1 line to a message the reply path reads", () => {
+    expect(feishuMessageFromEvent(line)).toEqual({
       message_id: "om_1",
       msg_type: "text",
       create_time: "1700000000000",
       chat_id: "oc_group",
       sender: { id: "ou_owner", sender_type: "user" },
-      body: { content: JSON.stringify({ text: "@_user_1 status" }) },
+      body: { content: JSON.stringify({ text: "@Bot status" }) },
       parent_id: undefined,
-      mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" } }],
+      mentions: [{ key: "@_user_1", id: "ou_bot", name: "Bot" }],
     });
   });
 
-  it("returns undefined for a message event without its message", () => {
-    expect(feishuMessageFromEvent({ header: { event_type: "im.message.receive_v1" } })).toBeUndefined();
+  it("takes the parent of a reply from reply_to", () => {
+    expect(feishuMessageFromEvent({ ...line, reply_to: "om_parent" })?.parent_id).toBe("om_parent");
+    expect(feishuMessageFromEvent({ ...line, reply_to: "" })?.parent_id).toBeUndefined();
+  });
+
+  it("does not read the nested V2 envelope, which lark-cli does not print", () => {
+    expect(
+      feishuMessageFromEvent({
+        header: { event_type: "im.message.receive_v1" },
+        event: { message: { message_id: "om_1", chat_id: "oc_group" }, sender: { sender_id: { open_id: "ou_owner" } } },
+      }),
+    ).toBeUndefined();
+  });
+
+  it("returns undefined for a line without its sender or message id", () => {
+    expect(feishuMessageFromEvent({ ...line, sender_id: undefined })).toBeUndefined();
+    expect(feishuMessageFromEvent({ ...line, message_id: undefined })).toBeUndefined();
   });
 
   it("ignores other event types", () => {
-    expect(feishuMessageFromEvent({ header: { event_type: "card.action.trigger" } })).toBeUndefined();
+    expect(feishuMessageFromEvent({ type: "card.action.trigger" })).toBeUndefined();
   });
 });
