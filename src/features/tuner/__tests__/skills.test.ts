@@ -98,6 +98,7 @@ describe('skill tuner', () => {
 
     const fresh = new Date(NOW + 26 * HOUR);
     utimesSync(replay, fresh, fresh);
+    appendReplayEvent(box.project, 'sess1', { agent: 'system', event: 'skill_activated', skill_name: 'flaky', skill_source: 'project' });
     setAnswer(box, skillText('flaky', 'Third version of the body.'));
     const again = await tuneSkills({ directory: box.project, now: NOW + 27 * HOUR });
     expect(again.calls).toBe(1);
@@ -152,6 +153,31 @@ describe('skill tuner', () => {
     expect(report.calls).toBe(0);
     expect(report.lines.join('\n')).toMatch(/off/);
     expect(existsSync(box.log)).toBe(false);
+  });
+
+  it('accepts a proposal wrapped in a code fence', async () => {
+    setTunerMode(box.project, 'on');
+    const file = writeSkill('flaky', OLD_BODY);
+    activate('flaky', 'sess1', 'Reset the fake timers instead.');
+    setAnswer(box, '```markdown\n' + NEW_BODY + '```');
+
+    const report = await tuneSkills({ directory: box.project, now: NOW });
+
+    expect(report.lines).toContain('flaky: tuned');
+    expect(readFileSync(file, 'utf8')).toBe(NEW_BODY);
+  });
+
+  it('a replay event that is not an activation does not tune the skill again', async () => {
+    setTunerMode(box.project, 'on');
+    writeSkill('flaky', OLD_BODY);
+    activate('flaky', 'sess1', 'Reset the fake timers instead.');
+    setAnswer(box, NEW_BODY);
+    await tuneSkills({ directory: box.project, now: NOW });
+
+    appendReplayEvent(box.project, 'sess1', { agent: 'system', event: 'tool_use' });
+    const later = await tuneSkills({ directory: box.project, now: NOW + 25 * HOUR });
+
+    expect(later.calls).toBe(0);
   });
 
   it('does not overwrite an edit that the user made while the model answered', async () => {

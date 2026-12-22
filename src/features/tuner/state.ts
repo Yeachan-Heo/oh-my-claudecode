@@ -23,6 +23,8 @@ export interface TunerState {
   lastRunAt?: number;
   /** Epoch ms of the last skill tuning attempt, by skill name. */
   skillTunedAt: Record<string, number>;
+  /** Skill activations that a tuning has used: the count of skill_activated events by skill name and session. */
+  skillActivations?: Record<string, Record<string, number>>;
 }
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -48,6 +50,14 @@ export function tunerLockPath(directory: string): string {
 
 const isNumberList = (value: unknown): number[] => (Array.isArray(value) ? value.filter((v) => typeof v === 'number') : []);
 
+function readActivations(value: unknown): Record<string, Record<string, number>> {
+  if (!value || typeof value !== 'object') return {};
+  return Object.fromEntries(Object.entries(value).map(([name, sessions]) => [
+    name,
+    Object.fromEntries(Object.entries(sessions && typeof sessions === 'object' ? sessions : {}).filter((entry): entry is [string, number] => typeof entry[1] === 'number')),
+  ]));
+}
+
 export function readTunerState(directory: string): TunerState {
   let value: Record<string, unknown>;
   try {
@@ -64,6 +74,7 @@ export function readTunerState(directory: string): TunerState {
     calls: { skills: isNumberList(calls.skills), preferences: isNumberList(calls.preferences) },
     lastRunAt: typeof value.lastRunAt === 'number' ? value.lastRunAt : undefined,
     skillTunedAt: Object.fromEntries(Object.entries(tuned).filter((entry): entry is [string, number] => typeof entry[1] === 'number')),
+    skillActivations: readActivations(value.skillActivations),
   };
 }
 

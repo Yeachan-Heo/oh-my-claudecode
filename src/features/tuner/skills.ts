@@ -42,9 +42,9 @@ function backupDirOf(projectRoot: string, name: string): string {
   return join(getOmcRoot(projectRoot), 'tuner', 'skills', name);
 }
 
-// The sessions in which the skill was activated after `sinceMs` (the replay file is newer than the last tuning).
-function activatedSessions(projectRoot: string, name: string, sinceMs: number): Set<string> {
-  const sessions = new Set<string>();
+// The count of activations of the skill in each session whose replay file is newer than `sinceMs` (the last tuning).
+function activationCounts(projectRoot: string, name: string, sinceMs: number): Map<string, number> {
+  const counts = new Map<string, number>();
   for (const target of listSessionArtifacts(projectRoot)) {
     if (target.sourceType !== 'omc-session-replay' || !target.fileSessionId) continue;
     let content: string;
@@ -54,17 +54,17 @@ function activatedSessions(projectRoot: string, name: string, sinceMs: number): 
     } catch {
       continue;
     }
-    const activated = content.split('\n').some((line) => {
+    const activations = content.split('\n').filter((line) => {
       try {
         const event = JSON.parse(line) as { event?: unknown; skill_name?: unknown };
         return event.event === 'skill_activated' && event.skill_name === name;
       } catch {
         return false;
       }
-    });
-    if (activated) sessions.add(target.fileSessionId);
+    }).length;
+    if (activations > 0) counts.set(target.fileSessionId, activations);
   }
-  return sessions;
+  return counts;
 }
 
 // The transcript text of the sessions, the newest transcript last; at most FRAGMENT_CHARS characters from its end.
@@ -106,6 +106,13 @@ export function skillProposalError(text: string, name: string, original: string)
   return null;
 }
 
+// The answer without the code fence that the model may put around the whole file.
+function unfence(text: string): string {
+  const trimmed = text.trim();
+  const fenced = /^```[\w-]*\n([\s\S]*)\n```$/.exec(trimmed);
+  return fenced ? fenced[1] : trimmed;
+}
+
 // The file name of a backup: the time with no characters that are unsafe in a file name; it sorts by time.
 const stampOf = (now: number): string => new Date(now).toISOString().replace(/[:.]/g, '-');
 
@@ -131,9 +138,13 @@ export async function tuneSkills({ directory, now = Date.now() }: { directory: s
       report.lines.push(`${name}: skipped (the name is not a file name)`);
       continue;
     }
-    const lastTuned: number | undefined = readTunerState(projectRoot).skillTunedAt[name];
+    const tunerState = readTunerState(projectRoot);
+    const lastTuned: number | undefined = tunerState.skillTunedAt[name];
     if (lastTuned !== undefined && now - lastTuned < DAY_MS) continue;
-    const sessions = activatedSessions(projectRoot, name, lastTuned ?? 0);
+    // Only the activations that no tuning has used yet count as new.
+    const used: Record<string, number> = tunerState.skillActivations?.[name] ?? {};
+    const counts = activationCounts(projectRoot, name, lastTuned ?? 0);
+    const sessions = new Set([...counts].filter(([id, count]) => count > (used[id] ?? 0)).map(([id]) => id));
     if (sessions.size === 0) continue;
     const fragments = fragmentsOf(projectRoot, sessions);
     if (!fragments) continue;
@@ -157,13 +168,18 @@ export async function tuneSkills({ directory, now = Date.now() }: { directory: s
 
     report.calls += 1;
     const state = readTunerState(projectRoot);
-    writeTunerState(projectRoot, { ...state, skillTunedAt: { ...state.skillTunedAt, [name]: now } });
-    const error = skillProposalError(call.text, name, originalText);
+    writeTunerState(projectRoot, {
+      ...state,
+      skillTunedAt: { ...state.skillTunedAt, [name]: now },
+      skillActivations: { ...state.skillActivations, [name]: { ...used, ...Object.fromEntries(counts) } },
+    });
+    const proposal = unfence(call.text);
+    const error = skillProposalError(proposal, name, originalText);
     if (error) {
       report.lines.push(`${name}: proposal refused (${error})`);
       continue;
     }
-    if (call.text.trim() === originalText.trim()) {
+    if (proposal.trim() === originalText.trim()) {
       report.lines.push(`${name}: unchanged`);
       continue;
     }
@@ -176,7 +192,7 @@ export async function tuneSkills({ directory, now = Date.now() }: { directory: s
     mkdirSync(backupDir, { recursive: true });
     atomicWriteFileSync(join(backupDir, `${stampOf(now)}.md`), original);
     pruneBackups(backupDir);
-    atomicWriteFileSync(skill.path, `${call.text}\n`);
+    atomicWriteFileSync(skill.path, `${proposal}\n`);
     report.lines.push(`${name}: tuned`);
   }
   return report;
