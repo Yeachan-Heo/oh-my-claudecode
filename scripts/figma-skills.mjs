@@ -110,11 +110,30 @@ function readLock(file) {
   return validateLock(lock);
 }
 
+// `git rev-parse --local-env-vars` (git 2.47), less GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT, which are transport settings, plus GIT_NAMESPACE.
+const REPOSITORY_ENV = new Set([
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_CONFIG',
+  'GIT_DIR',
+  'GIT_GRAFT_FILE',
+  'GIT_IMPLICIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_NAMESPACE',
+  'GIT_NO_REPLACE_OBJECTS',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_PREFIX',
+  'GIT_REPLACE_REF_BASE',
+  'GIT_SHALLOW_FILE',
+  'GIT_WORK_TREE',
+]);
+
 function gitBytes(cwd, args) {
   const env = { ...process.env };
-  // Every GIT_* variable goes: a git hook exports GIT_DIR and GIT_OBJECT_DIRECTORY, and either would point git at another repository.
+  // Repository-pointing variables go: a git hook exports GIT_DIR and GIT_OBJECT_DIRECTORY, and either would point git at another repository.
+  // Transport settings stay (GIT_SSL_*, GIT_SSH*, GIT_CONFIG_*, GIT_EXEC_PATH): the fetch needs them to reach the upstream.
   for (const key of Object.keys(env)) {
-    if (key.startsWith('GIT_')) delete env[key];
+    if (REPOSITORY_ENV.has(key)) delete env[key];
   }
   try {
     return execFileSync('git', args, {

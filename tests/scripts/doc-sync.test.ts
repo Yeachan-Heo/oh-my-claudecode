@@ -344,6 +344,18 @@ describe('doc-sync scan', () => {
     expect(run(cwd, ['scan', '--doc', 'missing.md']).status).toBe(1);
   });
 
+  it('accepts a tracked page at any depth with --doc and still rejects an untracked or outside path', () => {
+    const cwd = makeRepo();
+    write(cwd, 'skills/map/SKILL.md', '# Map\n\nEntry point: `src/old.ts`.\n');
+    write(cwd, 'skills/map/DRAFT.md', '# Draft\n');
+    git(cwd, ['add', 'skills/map/SKILL.md']);
+    const result = scan(cwd, ['--doc', 'skills/map/SKILL.md']);
+    expect(result.docs.map((d) => d.path)).toContain('skills/map/SKILL.md');
+    expect(scan(cwd).docs.map((d) => d.path)).not.toContain('skills/map/SKILL.md');
+    expect(run(cwd, ['scan', '--doc', 'skills/map/DRAFT.md']).status).toBe(1);
+    expect(run(cwd, ['scan', '--doc', '../outside.md']).status).toBe(1);
+  });
+
   it('uses HEAD~1 as the comparison base when the current branch is main', () => {
     const cwd = makeRepo();
     git(cwd, ['checkout', '-q', 'main']);

@@ -56,20 +56,27 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// Tracked markdown only, at most DOC_DEPTH path segments deep, outside SKIP_DIRS. An untracked or ignored draft is not
-// listed, so it is never reported as clean or edited. Root documents sort first, then the deeper ones.
-function findMarkdownDocs() {
-  const tracked = git(['ls-files', '-z']).split('\0').filter((path) => path.endsWith('.md'));
-  return tracked
-    .filter((path) => path.split('/').length <= DOC_DEPTH)
-    .filter((path) => !path.split('/').slice(0, -1).some((dir) => SKIP_DIRS.has(dir)))
+// Every tracked markdown file that exists and is not a symlink, at any depth. An untracked or ignored draft is not listed,
+// so it is never reported as clean or edited.
+function trackedMarkdown() {
+  return git(['ls-files', '-z'])
+    .split('\0')
+    .filter((path) => path.endsWith('.md'))
     .filter((path) => {
       try {
         return existsSync(path) && !lstatSync(path).isSymbolicLink();
       } catch {
         return false;
       }
-    })
+    });
+}
+
+// The automatic list: tracked markdown at most DOC_DEPTH path segments deep, outside SKIP_DIRS. Root documents sort first,
+// then the deeper ones.
+function findMarkdownDocs(tracked) {
+  return tracked
+    .filter((path) => path.split('/').length <= DOC_DEPTH)
+    .filter((path) => !path.split('/').slice(0, -1).some((dir) => SKIP_DIRS.has(dir)))
     .sort((a, b) => a.split('/').length - b.split('/').length || (a < b ? -1 : a > b ? 1 : 0));
 }
 
@@ -450,10 +457,11 @@ function scan(args) {
   const base = resolveBase(explicitBase);
   const facts = diffFacts(base);
   const dirty = dirtyDocs();
-  const found = findMarkdownDocs();
-  // A --doc page is reported even past the cap, so a page the caller maps is never skipped for sorting late.
+  const tracked = trackedMarkdown();
+  const found = findMarkdownDocs(tracked);
+  // A --doc page is reported even past the cap and at any depth, so a page the caller maps is never skipped.
   for (const path of extraDocs) {
-    if (!found.includes(path)) fail(`--doc is not a scanned document (tracked Markdown, depth up to ${DOC_DEPTH}): ${path}`);
+    if (!tracked.includes(path)) fail(`--doc is not a tracked Markdown file of this repository: ${path}`);
   }
   const selected = [...new Set([...found.slice(0, DOC_CAP), ...extraDocs])];
   const docs = selected.map((path) => {
