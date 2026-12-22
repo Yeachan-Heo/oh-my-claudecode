@@ -1143,8 +1143,10 @@ function buildSessionStartAdditionalContext(messages) {
         // With the text cleaning switch or the memory frame on, the section is cut by whole lines (see compactBudgetedLines);
         // otherwise by characters, as it always was.
         const omission = () => compactBudgetedText(sessionStartOmissionNotice(budget), remainingBudget);
-        if (remainingBudget <= 120) selected.push(omission());
-        else if (contextText || projectMemoryFrameEnabled()) selected.push(compactBudgetedLines(message, remainingBudget) ?? compactBudgetedText(message, remainingBudget));
+        if (remainingBudget <= 120) {
+          // The notice is given once: an earlier left-out section may have given it already.
+          if (!omissionNoticeSelected) selected.push(omission());
+        } else if (contextText || projectMemoryFrameEnabled()) selected.push(compactBudgetedLines(message, remainingBudget) ?? compactBudgetedText(message, remainingBudget));
         else selected.push(compactBudgetedText(message, remainingBudget));
       }
       break;
@@ -1863,7 +1865,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
   if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
-  return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads].filter(Boolean), tree };
+  return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads].filter(Boolean), tree, autoMemory };
 }
 
 // The [ESCALATIONS] block, or null. A failure of the escalation store never breaks session start.
@@ -2627,17 +2629,22 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const { advisories: workspaceAdvisories, tree } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree, autoMemory } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     if (advisories.length > 0) {
-      const withAdvisories = [...messages, ...advisories];
-      const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
-      // The blocks fitted before the advisories (restore, handoff, plan) stay whole with them: an advisory that pushes one of
-      // them out (auto memory is the largest) is dropped together with the other advisories.
+      // The blocks fitted before the advisories (restore, handoff, plan) stay whole with them. When the advisories push one of
+      // them out, the auto memory advisory (the largest) is dropped first; all advisories are dropped only when the blocks still
+      // do not fit without it.
       const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered].filter((block) => block && messages.includes(block));
-      if (fittedBlocks.every((block) => withAdvisoriesContext.includes(block))) {
-        messages = withAdvisories;
-        additionalContext = withAdvisoriesContext;
+      const fittingWith = (texts) => {
+        const candidate = [...messages, ...texts];
+        const candidateContext = buildSessionStartAdditionalContext(candidate);
+        return fittedBlocks.every((block) => candidateContext.includes(block)) ? { messages: candidate, additionalContext: candidateContext } : null;
+      };
+      const kept = fittingWith(advisories) ?? fittingWith(advisories.filter((advisory) => advisory !== autoMemory));
+      if (kept) {
+        messages = kept.messages;
+        additionalContext = kept.additionalContext;
       }
     }
 

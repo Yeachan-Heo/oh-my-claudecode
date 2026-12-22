@@ -25,6 +25,7 @@ fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({
   anthropicBaseUrl: process.env.ANTHROPIC_BASE_URL ?? null,
   prompt: stdin,
 }) + '\\n');
+if (process.env.FAKE_FAIL_ON && stdin.includes(process.env.FAKE_FAIL_ON)) process.exit(1);
 if (process.env.FAKE_SLEEP_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_SLEEP_MS));
 const result = phase === 'summary'
   ? (process.env.FAKE_SUMMARY ?? 'Summary line.')
@@ -141,6 +142,23 @@ describe('auto memory pipeline: switch and selection', () => {
     expect(rebuild(box, box.project).status).toBe(0);
     expect(calls(box).filter((c) => c.phase === 'summary')).toHaveLength(2);
     expect(existsSync(join(storeOf(box, box.project), 'memory_summary.md'))).toBe(true);
+  }, 120000);
+
+  it('stops at a session whose call fails: three failed runs, then the next run reads the older session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'bad-session', { idleMs: 13 * HOUR, firstUser: 'POISON: the build breaks.' });
+    writeSession(box, box.project, 'old-session', { idleMs: 72 * HOUR });
+    const env = { FAKE_FAIL_ON: 'POISON' };
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      expect(rebuild(box, box.project, [], env).status).toBe(0);
+      expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(attempt);
+      expect(existsSync(join(storeOf(box, box.project), 'raw', 'old-session.md'))).toBe(false);
+    }
+    expect(rebuild(box, box.project, [], env).status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(4);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'old-session.md'))).toBe(true);
+    const jobs = JSON.parse(readFileSync(join(storeOf(box, box.project), 'jobs.json'), 'utf8'));
+    expect(jobs['bad-session']).toMatchObject({ state: 'failed', attempts: 3 });
   }, 120000);
 
   it.skipIf(process.getuid?.() === 0)('records a transcript that cannot be read as failed, so the same file time is not read again', () => {

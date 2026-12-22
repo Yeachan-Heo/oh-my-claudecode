@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
-import { existsSync, readdirSync } from 'fs';
-import { basename, dirname, join } from 'path';
+import { existsSync, readdirSync, realpathSync } from 'fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { readTranscript, type TranscriptEntry } from '../../../scripts/lib/transcript-reader.mjs';
 import { resolveToWorktreeRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { buildAllProjectTargets, buildCurrentProjectTargets } from './index.js';
@@ -63,15 +63,28 @@ function unknownScope(project: string): never {
 
 // The transcripts of the current project, found the way `omc session search` finds them: the worktree root, and also the
 // directory the command runs in when it is below the root (Claude Code keeps a session under the encoded name of that directory).
-function currentProjectTargets(workingDirectory: string) {
-  const root = resolveToWorktreeRoot(workingDirectory);
-  return buildCurrentProjectTargets(root, workingDirectory === root ? [root] : [root, workingDirectory]);
+// The directory is taken as the command gave it: validateWorkingDirectory returns the root for any directory of the same repository.
+// Both paths are compared by their real paths, so a symlinked directory (macOS /var) is still found below the root.
+function currentProjectTargets(workingDirectory?: string) {
+  const root = resolveToWorktreeRoot(validateWorkingDirectory(workingDirectory));
+  const directory = realPathOrSelf(resolve(workingDirectory ?? process.cwd()));
+  const below = relative(realPathOrSelf(root), directory);
+  const inside = below !== '' && below !== '..' && !below.startsWith(`..${sep}`) && !isAbsolute(below);
+  return buildCurrentProjectTargets(root, inside ? [root, directory] : [root]);
+}
+
+function realPathOrSelf(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
 }
 
 // Transcript files of the scope, one per session. The scope is the current project (default) or all projects.
 export function listSessionTranscripts(scope: TranscriptScope): SessionTranscriptRef[] {
   const targets = scope.project === undefined || scope.project === 'current'
-    ? currentProjectTargets(validateWorkingDirectory(scope.workingDirectory))
+    ? currentProjectTargets(scope.workingDirectory)
     : scope.project === 'all'
       ? buildAllProjectTargets()
       : unknownScope(scope.project);

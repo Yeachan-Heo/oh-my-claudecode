@@ -227,6 +227,9 @@ describe('session start: [AUTO MEMORY] block', () => {
     expect(context).toContain('<handoff-context');
     expect(context).toContain('Handoff: finish the parser change.');
     expect(context).not.toContain('[AUTO MEMORY]');
+    // Without the auto memory the advisories still fit: the project memory (or at least the notepad) stays within the budget.
+    expect(context).toMatch(/\[PROJECT MEMORY\]|NOTEPAD-PRIORITY/);
+    expect(context.length).toBeLessThanOrEqual(1200);
   }, 120000);
 
   it('starts the rebuild detached: the hook returns long before the fake binary ends its 15 second work', async () => {
