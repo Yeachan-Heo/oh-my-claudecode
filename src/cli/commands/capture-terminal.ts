@@ -326,7 +326,7 @@ async function waitForText(tmux: TmuxRun, text: string, timeoutMs: number): Prom
 
 /** tmux ends an argument at a `;` that is its last character; a backslash before that `;` keeps it as text. */
 function tmuxArg(arg: string): string {
-  return arg.endsWith(';') ? `${arg.slice(0, -1)}\;` : arg;
+  return arg.endsWith(';') ? `${arg.slice(0, -1)}\\;` : arg;
 }
 
 /** tmux expands `#` and `%` in a pipe-pane command (formats and strftime), so each is doubled to reach the shell as written. */
