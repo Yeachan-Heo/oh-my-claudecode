@@ -47,9 +47,8 @@ function fakeOpOnPath(): void {
   const op = join(bin, 'op');
   writeFileSync(op, `#!${process.execPath}\nif (process.argv[2] === 'read' && process.argv[3] === 'op://V/I/f') process.stdout.write('123:ABC\\n');\nelse process.exit(2);\n`);
   chmodSync(op, 0o755);
-  const tokenDir = join(home, 'claude', '.omc', 'secrets');
-  mkdirSync(tokenDir, { recursive: true });
-  const tokenFile = join(tokenDir, 'op-token');
+  mkdirSync(dir, { recursive: true });
+  const tokenFile = join(dir, 'op-token');
   writeFileSync(tokenFile, 'ops_test_service_token\n');
   chmodSync(tokenFile, 0o600);
   vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);

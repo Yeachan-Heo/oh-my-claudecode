@@ -1,15 +1,15 @@
 /**
  * 1Password references read with the `op` CLI, under a service account.
  *
- * `opRead` runs `op read <ref>` as argv without a shell. The service token comes from a file under the Claude config
- * directory (`.omc/secrets/op-token`), must not be readable by others, and reaches the child only through its
+ * `opRead` runs `op read <ref>` as argv without a shell. The service token comes from `op-token` in the secrets directory
+ * (`secretsDir()`, which the secret store guard covers), must not be readable by others, and reaches the child only through its
  * environment. The child gets nothing else from this process except PATH and HOME, and the two switches that keep
  * the desktop app and biometric unlock out of the call. The token and the value never reach a log, an argument or an error.
  */
 
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { getClaudeConfigDir } from "../utils/config-dir.js";
+import { secretsDir } from "../../scripts/lib/secret-store.mjs";
 // The shared argv runner (no shell, stderr dropped) that the provider key helper and the notification helper use.
 import { runSecretCommand } from "../../scripts/lib/secret-command.cjs";
 
@@ -23,9 +23,9 @@ export function isOpReference(ref: string): boolean {
   return OP_REFERENCE.test(ref);
 }
 
-/** The service account token file: .omc/secrets/op-token under the Claude config directory. */
+/** The service account token file: op-token in the secrets directory, so the agent's file tools are denied it. */
 export function opTokenFile(): string {
-  return join(getClaudeConfigDir(), ".omc", "secrets", "op-token");
+  return join(secretsDir(), "op-token");
 }
 
 function readServiceToken(): { ok: true; token: string } | { ok: false; status: OpReadStatus } {
