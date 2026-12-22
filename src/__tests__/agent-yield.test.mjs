@@ -262,6 +262,36 @@ describe('agent_yield hook (PreToolUse)', () => {
     expect(JSON.parse(readFileSync(recordFile(), 'utf8')).terminal).toBeNull();
   });
 
+  it('checks and records the agent_yield tool under the plugin prefix, as Claude Code names it', () => {
+    const plugin = 'mcp__plugin_oh-my-claudecode_t__agent_yield';
+    seed({ schema: { type: 'object', required: ['files'] } });
+    const refused = call({ data: {} }, { tool: plugin });
+    expect(refused.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(refused.hookSpecificOutput.permissionDecisionReason).toContain('files');
+
+    const accepted = call({ data: { files: ['a'] } }, { tool: plugin });
+    expect(accepted.hookSpecificOutput.permissionDecision).toBe('allow');
+    expect(JSON.parse(readFileSync(recordFile(), 'utf8')).terminal).toEqual({ failed: false, data: { files: ['a'] } });
+  });
+
+  it('does not record or allow a plugin-prefixed agent_yield of another plugin or another server of this plugin', () => {
+    seed({ schema: { type: 'object' } });
+    for (const foreign of ['mcp__plugin_other-plugin_t__agent_yield', 'mcp__plugin_oh-my-claudecode_foo__agent_yield']) {
+      const out = call({ data: { a: 1 } }, { tool: foreign });
+      expect(out.hookSpecificOutput?.permissionDecisionReason).not.toBe('agent_yield recorded');
+    }
+    expect(JSON.parse(readFileSync(recordFile(), 'utf8')).terminal).toBeNull();
+  });
+
+  it('the PreToolUse matcher that runs the enforcer covers the plugin-prefixed name', () => {
+    // The plugin names its tools mcp__plugin_<plugin>_<server>__<tool> (the tools lists of agents/*.md use mcp__plugin_oh-my-claudecode_t__*).
+    const plugin = 'mcp__plugin_oh-my-claudecode_t__agent_yield';
+    const preToolUse = JSON.parse(readFileSync(join(resolve(process.cwd()), 'hooks', 'hooks.json'), 'utf8')).hooks.PreToolUse;
+    const group = preToolUse.find((g) => g.hooks.some((h) => h.args?.some((a) => a.endsWith('pre-tool-enforcer.mjs'))));
+    expect(group).toBeDefined();
+    expect(group.matcher === '*' || group.matcher.split('|').includes(plugin)).toBe(true);
+  });
+
   it('refuses a yielded value over the size limit and stores nothing for it', () => {
     const outcome = recordYield(join(home, '.omc'), SESSION, AGENT, { data: 'x'.repeat(300 * 1024) });
 
