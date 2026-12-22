@@ -3,6 +3,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rea
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 
+import { migrateCommand } from '../../../cli/commands/migrate.js';
 import { applyMigrationPlan, rollbackMigration } from '../apply.js';
 import { getUnifiedMcpRegistryPath, getUnifiedMcpRegistryStatePath } from '../../../installer/mcp-registry.js';
 import { getGlobalOmcConfigCandidates, getGlobalOmcStatePath } from '../../../utils/paths.js';
@@ -119,6 +120,56 @@ describe('config migration user scope', () => {
     buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot }),
     { overwrite },
   );
+
+  /** Applies the Cursor user servers. The sync then rewrites the managed block of config.toml, so apply changes that target. */
+  const applyFromCursor = () => {
+    mkdirSync(join(testRoot, '.cursor'), { recursive: true });
+    writeFileSync(join(testRoot, '.cursor', 'mcp.json'), JSON.stringify({ mcpServers: { gamma: { command: 'gamma-bin' } } }));
+    return applyMigrationPlan(buildMigrationPlan({ from: 'cursor', scope: 'user', projectRoot: testRoot }), { overwrite: false });
+  };
+
+  /** The rollback of `id` as the CLI prints it: the exit code and every line it logs. */
+  const rollbackOutput = (id: string) => {
+    const lines: string[] = [];
+    const logger = {
+      log: (message?: unknown) => { lines.push(String(message)); },
+      error: (message?: unknown) => { lines.push(String(message)); },
+    };
+    const code = migrateCommand({ rollback: id }, logger);
+    return { code, text: lines.join('\n') };
+  };
+
+  /**
+   * Applies from Codex with --overwrite over two existing files, and kills the process on the second file write. Returns what the
+   * checks need: the file writes in apply order, the bytes they replaced, the targets before apply, and the manifest path.
+   */
+  const applyKilledInFileWrites = () => {
+    mkdirSync(join(codexDir, 'prompts'), { recursive: true });
+    writeFileSync(join(codexDir, 'prompts', 'review.md'), '---\ndescription: Review\n---\n\nBody\n');
+    writeFileSync(join(codexDir, 'AGENTS.md'), '# Codex rules\n');
+    const fileWrites = () => buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot }).items
+      .filter(item => item.kind !== 'mcp')
+      .flatMap(item => item.writes ?? []);
+    const probe = fileWrites();
+    expect(probe).toHaveLength(2);
+    for (const write of probe) {
+      mkdirSync(dirname(write.path), { recursive: true });
+      writeFileSync(write.path, 'old contents\n');
+    }
+    const old = probe.map(write => readFileSync(write.path));
+    const before = targets();
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const writes = plan.items.filter(item => item.kind !== 'mcp').flatMap(item => item.writes ?? []);
+    writeFault.path = writes[1].path;
+    writeFault.crash = true;
+    const id = idOfFailedApply(() => applyMigrationPlan(plan, { overwrite: true }));
+    writeFault.path = null;
+    writeFault.crash = false;
+    writeFault.dead = false;
+
+    return { id, writes, old, before, manifestPath: join(getGlobalOmcStatePath('migrations', id), 'manifest.json') };
+  };
 
   beforeEach(() => {
     originalEnv = { ...process.env };
@@ -736,6 +787,7 @@ describe('config migration user scope', () => {
     const result = rollbackMigration(id, testRoot);
 
     expect(result.refused.length).toBeGreaterThan(0);
+    expect(result.applyUnfinished).toBe(true);
     expect(result.userBeforeFile).toBe(join(dirname(manifestPath), 'user-before.json'));
     expect(result.removed).toEqual([]);
     expect(result.reverted).toEqual([]);
@@ -751,13 +803,26 @@ describe('config migration user scope', () => {
     expect(existsSync(manifestPath)).toBe(false);
   });
 
-  it('refuses before any write when config.toml has a second hard link, and changes no target', () => {
-    linkSync(codexPath, join(testRoot, 'codex-copy.toml'));
+  it('refuses the rollback before any write when config.toml gains a second hard link after apply, and finishes once the link is gone', () => {
     const before = targets();
+    const { id, manifestPath } = applyFromCursor();
+    const applied = targets();
+    const copy = join(testRoot, 'codex-copy.toml');
+    linkSync(codexPath, copy);
 
-    expect(() => applyUser()).toThrow(/hard links/);
+    const first = rollbackMigration(id, testRoot);
+
+    expect(first.refused).toEqual([{ target: codexPath, reason: 'hard-links' }]);
+    expect(targets()).toEqual(applied);
+    expect(existsSync(manifestPath)).toBe(true);
+
+    rmSync(copy);
+    const retry = rollbackMigration(id, testRoot);
+
+    expect(retry.refused).toEqual([]);
+    expect(retry.removed).toEqual(['gamma']);
     expect(targets()).toEqual(before);
-    expect(existsSync(registryPath)).toBe(false);
+    expect(existsSync(manifestPath)).toBe(false);
   });
 
   it('removes the file a config.toml link points to when apply created it, and keeps the link', () => {
@@ -768,7 +833,8 @@ describe('config migration user scope', () => {
     const before = targets();
     expect(before.codex).toBeNull();
 
-    const { id } = applyUser();
+    // The Cursor import changes config.toml, so apply writes through the link and creates the file it points to.
+    const { id } = applyFromCursor();
     expect(readBytes(dotfile)).not.toBeNull();
 
     const result = rollbackMigration(id, testRoot);
@@ -780,13 +846,95 @@ describe('config migration user scope', () => {
     expect(targets()).toEqual(before);
   });
 
-  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('refuses before any write when config.toml is read-only, and changes no target', () => {
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('refuses the rollback before any write when config.toml becomes read-only after apply, and finishes once it is writable again', () => {
+    const before = targets();
+    const { id, manifestPath } = applyFromCursor();
+    const applied = targets();
+    chmodSync(codexPath, 0o444);
+
+    const first = rollbackMigration(id, testRoot);
+
+    expect(first.refused).toEqual([{ target: codexPath, reason: 'not-writable' }]);
+    expect(targets()).toEqual(applied);
+    expect(existsSync(manifestPath)).toBe(true);
+
+    chmodSync(codexPath, 0o644);
+    const retry = rollbackMigration(id, testRoot);
+
+    expect(retry.refused).toEqual([]);
+    expect(retry.removed).toEqual(['gamma']);
+    expect(targets()).toEqual(before);
+    expect(existsSync(manifestPath)).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('applies and rolls back with config.toml read-only when apply leaves it unchanged', () => {
     chmodSync(codexPath, 0o444);
     const before = targets();
 
-    expect(() => applyUser()).toThrow(/not writable/);
+    const { id } = applyUser();
+    expect(targets().codex).toEqual(before.codex);
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.removed).toEqual(['alpha']);
     expect(targets()).toEqual(before);
-    expect(existsSync(registryPath)).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('says that nothing was written to the four targets when config.toml cannot take its bytes back', () => {
+    const { id } = applyFromCursor();
+    chmodSync(codexPath, 0o444);
+
+    const { code, text } = rollbackOutput(id);
+
+    expect(code).toBe(1);
+    expect(text).toContain(`refused: ${codexPath} (not-writable); left in place`);
+    expect(text).toContain('nothing was written to the four MCP targets');
+  });
+
+  // A process killed between two file writes: the first file was overwritten, and rollback puts its bytes back.
+  it('restores a file apply overwrote before the process died, from the record the manifest held ahead of the file writes', () => {
+    const { id, writes, old, before, manifestPath } = applyKilledInFileWrites();
+    expect(readFileSync(writes[0].path).toString()).toBe(writes[0].content.toString());
+    expect(readFileSync(writes[1].path)).toEqual(old[1]);
+    expect(readJson(manifestPath).files.map((file: { path: string }) => file.path)).toEqual(writes.map(write => write.path));
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(readFileSync(writes[0].path)).toEqual(old[0]);
+    expect(readFileSync(writes[1].path)).toEqual(old[1]);
+    expect(targets()).toEqual(before);
+    expect(existsSync(manifestPath)).toBe(false);
+  });
+
+  // The manifest is written again once the sync has read the targets; a process that dies in the file phase keeps that copy.
+  it('keeps userAfter in the manifest when the process dies in the file phase, and rollback puts the four targets back', () => {
+    const { id, before, manifestPath } = applyKilledInFileWrites();
+    expect(readJson(manifestPath)).toHaveProperty('userAfter');
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(result.removed).toEqual(['alpha']);
+    expect(targets()).toEqual(before);
+    expect(existsSync(manifestPath)).toBe(false);
+  });
+
+  it('tells the user to restore the targets from the copy when apply stopped before it read them', () => {
+    writeFileSync(registryPath, JSON.stringify({ other: { command: 'other-bin' } }));
+    syncFault.crashAfterSync = true;
+    const id = idOfFailedApply(() => applyUser());
+    syncFault.crashAfterSync = false;
+    writeFault.dead = false;
+    const copy = join(getGlobalOmcStatePath('migrations', id), 'user-before.json');
+
+    const { code, text } = rollbackOutput(id);
+
+    expect(code).toBe(1);
+    expect(text).toContain('apply did not finish');
+    expect(text).toContain(copy);
+    expect(text).not.toContain('undo the change named above');
   });
 
   it('treats a registry that apply created and the user then deleted as the state before apply, so the rollback finishes', () => {

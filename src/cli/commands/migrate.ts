@@ -72,10 +72,14 @@ function formatRollbackResult(result: RollbackResult): string {
   for (const refusal of result.refused) {
     lines.push(`  refused: ${refusal.name ?? refusal.target} (${refusal.reason}); left in place`);
   }
-  if (result.userBeforeFile) {
+  if (result.userBeforeFile && result.applyUnfinished) {
+    lines.push('  user scope: apply did not finish, so the manifest holds no record of what it left; nothing was written to the four MCP targets');
+    lines.push(`  the copy from before apply is ${result.userBeforeFile}: registry, registry state and config.toml are base64 there, claudeServers is the mcpServers object`);
+    lines.push(`  restore the targets that changed from that copy, then run omc migrate --rollback ${result.id} again`);
+  } else if (result.userBeforeFile) {
     lines.push('  user scope: nothing was written to the four MCP targets (~/.claude.json, config.toml, the registry, the managed-server state)');
     lines.push(`  files from this apply are rolled back separately; the copy from before apply is ${result.userBeforeFile}`);
-    lines.push(`  after you undo your own change, run omc migrate --rollback ${result.id} again`);
+    lines.push(`  after you undo the change named above, run omc migrate --rollback ${result.id} again`);
   }
   return lines.join('\n');
 }

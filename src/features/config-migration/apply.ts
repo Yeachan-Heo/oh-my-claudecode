@@ -135,7 +135,8 @@ interface Manifest {
 export interface RollbackRefusal {
   target: string;
   name?: string;
-  reason: 'changed-since-apply';
+  /** hard-links and not-writable: the target cannot take its bytes back, so rollback refuses before any write. */
+  reason: 'changed-since-apply' | 'hard-links' | 'not-writable';
 }
 
 export interface RollbackResult {
@@ -149,6 +150,8 @@ export interface RollbackResult {
   refused: RollbackRefusal[];
   /** Set when a user-scope rollback was refused: the copy of the user-scope targets as they were before apply. */
   userBeforeFile?: string;
+  /** Set with userBeforeFile when apply stopped before it read the user-scope targets afterwards: the manifest has no record of what it left. */
+  applyUnfinished?: boolean;
 }
 
 function newMigrationId(): string {
@@ -265,22 +268,21 @@ function entryHashes(servers: Record<string, unknown>): Record<string, string> {
 }
 
 /**
- * Refuses a target that exists and could not take its bytes back: a second hard link would be split by the rename, and a file or
- * directory that cannot be written stops the write. A missing target, or a link to one, is created, so it is not checked.
+ * The reason a target that exists cannot take its bytes back at rollback, or null when it can. A second hard link would be split by
+ * the rename, and a file or directory that cannot be written stops the write. A missing target, or a link to one, is created, so it
+ * is not checked.
  */
-function assertReplaceable(path: string): void {
-  if (!existsSync(path)) return;
+function replaceabilityRefusal(path: string): 'hard-links' | 'not-writable' | null {
+  if (!existsSync(path)) return null;
   const target = lstatSync(path).isSymbolicLink() ? realpathSync(path) : path;
-  const { nlink } = lstatSync(target);
-  if (nlink > 1) {
-    throw new Error(`cannot change ${target}: it has ${nlink} hard links, and a write would split them. Nothing was written.`);
-  }
+  if (lstatSync(target).nlink > 1) return 'hard-links';
   try {
     accessSync(target, constants.W_OK);
     accessSync(dirname(target), constants.W_OK);
   } catch {
-    throw new Error(`cannot change ${target}: the file or its directory is not writable. Nothing was written.`);
+    return 'not-writable';
   }
+  return null;
 }
 
 /** The user-scope targets before apply. */
@@ -356,12 +358,6 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
   // the registry file at its main path only, the one apply writes.
   const registryMerged = userItems.length > 0 ? readUnifiedMcpRegistryStrict() : null;
   const userBefore = userItems.length > 0 ? captureUserBefore() : null;
-  // Checked before the first write: a target that exists must take its bytes back at rollback, which a hard link or a read-only file stops.
-  if (userItems.length > 0) {
-    for (const path of [getUnifiedMcpRegistryPath(), getUnifiedMcpRegistryStatePath(), getCodexConfigPath(), getClaudeMcpConfigPath()]) {
-      assertReplaceable(path);
-    }
-  }
 
   const fileBefore = new Map<string, Buffer | null>();
   const fileModeBefore = new Map<string, number | null>();
@@ -390,9 +386,25 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
     if (relative) backups.set(path, relative);
   }
 
-  // Phase 3: write the targets. A record is added before its write, so a failed write still leaves a record for rollback.
+  // Phase 3: write the targets. Every planned file gets its record here, before the first file write, with its hash from before apply
+  // and from apply: a process that dies part-way leaves rollback a record for each file, and a file not yet written still matches its
+  // hash from before.
   const servers: ServerRecord[] = [];
   const files: FileRecord[] = [];
+  for (const item of fileItems) {
+    for (const write of item.writes ?? []) {
+      const before = fileBefore.get(write.path) ?? null;
+      files.push({
+        path: write.path,
+        kind: 'file',
+        existedBefore: before !== null,
+        sha256Before: before ? sha256Text(before) : null,
+        sha256After: sha256Text(write.content),
+        backup: backups.get(write.path) ?? null,
+        modeBefore: fileModeBefore.get(write.path) ?? null,
+      });
+    }
+  }
   const written: AppliedItem[] = [];
   // Set only once the user-scope targets have been read after the sync; see captureUserAfter.
   let userAfter: UserAfter | undefined;
@@ -461,23 +473,14 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
       for (const item of userItems) written.push(toApplied(item));
     }
 
+    // Written before the first file write, so a process that dies in the file phase leaves a manifest with a record for every file.
+    if (fileItems.length > 0) atomicWriteJsonSync(manifestPath, manifestOf());
     for (const item of fileItems) {
       for (const write of item.writes ?? []) {
-        const before = fileBefore.get(write.path) ?? null;
         const beforeMode = fileModeBefore.get(write.path) ?? null;
         // The source's mode when it has one, else the target's own: a rewritten file keeps the mode it had.
         const mode = write.mode ?? beforeMode ?? undefined;
         atomicWriteFileSync(write.path, write.content);
-        // Recorded before the mode is set, as for the project file: a failing chmod leaves the written file in the manifest.
-        files.push({
-          path: write.path,
-          kind: 'file',
-          existedBefore: before !== null,
-          sha256Before: before ? sha256Text(before) : null,
-          sha256After: sha256Text(write.content),
-          backup: backups.get(write.path) ?? null,
-          modeBefore: beforeMode,
-        });
         if (mode !== undefined) chmodSync(write.path, mode);
       }
       written.push(toApplied(item));
@@ -688,7 +691,8 @@ function refusalsFor(target: string, names: string[] = []): RollbackRefusal[] {
 
 /**
  * Undoes the user-scope records, all or nothing. Every target is read and judged first: each one is before apply, as apply left
- * it (after), or changed since (other). When one is changed, nothing is written and every record stays in the manifest. Otherwise
+ * it (after), or changed since (other). When one is changed, or one that rollback would write cannot take its bytes back (a second
+ * hard link, a read-only file), nothing is written and every record stays in the manifest. Otherwise
  * the targets that are after go back to their state before apply, in the order ~/.claude.json, config.toml, the managed-server
  * state, the registry; then all records are settled together. The sync is never run here: it would rewrite the targets from the
  * registry.
@@ -732,9 +736,21 @@ function rollbackUserScope(
   if (states.claude === 'other') {
     refused.push(...refusalsFor(claudePath, namesChanged(entryHashes(claudeNow ?? {}), userAfter?.claudeNames)));
   }
+  // A target that rollback writes must take its bytes back. One that cannot refuses the whole user scope before the first write.
+  const toWrite: [string, TargetState][] = [
+    [claudePath, states.claude],
+    [codexPath, states.codex],
+    [statePath, states.registryState],
+    [registryPath, states.registry],
+  ];
+  for (const [path, state] of toWrite) {
+    const reason = state === 'after' ? replaceabilityRefusal(path) : null;
+    if (reason) refused.push({ target: path, reason });
+  }
   if (refused.length > 0) {
     result.refused.push(...refused);
     result.userBeforeFile = userBeforePath;
+    if (userAfter === undefined) result.applyUnfinished = true;
     return;
   }
 
@@ -762,7 +778,7 @@ function rollbackUserScope(
  * exactly. A project server whose entry still matches its recorded hash is removed
  * or reverted. User scope is all or nothing: when one of its four targets changed
  * since apply, nothing is written and every user record stays in the manifest, with
- * the changed targets named; otherwise every user target goes back to its state
+ * the changed targets named (a target that cannot take its bytes back counts too); otherwise every user target goes back to its state
  * before apply. Anything else changed since apply is refused and named. A rollback
  * that fails part-way leaves each target before or after apply, and rewrites the
  * manifest with the records it did not settle, so a retry is correct.
