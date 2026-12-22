@@ -148,6 +148,18 @@ describe("group persona in the daemon", () => {
     expect(existsSync(chatDirPath)).toBe(false);
   });
 
+  it("gives the provider login to the daemon environment only while the persona switch is on", () => {
+    process.env.ANTHROPIC_API_KEY = "sk-test";
+    try {
+      expect(createMinimalDaemonEnv().ANTHROPIC_API_KEY).toBeUndefined();
+
+      process.env.OMC_CHANNEL_GROUP_PERSONA = "1";
+      expect(createMinimalDaemonEnv().ANTHROPIC_API_KEY).toBe("sk-test");
+    } finally {
+      delete process.env.ANTHROPIC_API_KEY;
+    }
+  });
+
   it("lets a message_tool route keep the message, and the persona does not answer it", async () => {
     process.env.OMC_CHANNEL_GROUP_PERSONA = "1";
     process.env.OMC_REPLY_ROUTES = "1";
