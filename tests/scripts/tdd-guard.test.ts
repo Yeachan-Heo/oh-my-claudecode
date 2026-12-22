@@ -189,6 +189,40 @@ describe('TDD guard, order mode (OMC_TDD_GUARD=always) through the production ho
     expect(afterTest.denied, 'the sibling test edit is recorded and lets the source edit through').toBe(false);
   });
 
+  it('refuses an apply_patch or text_edit of a source file before any test edit, as it refuses an Edit', () => {
+    const patch = runHook('pre-tool-enforcer.mjs', {
+      cwd: ws,
+      tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch',
+      tool_input: { input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** End Patch' },
+    }, TDD_ALWAYS);
+    expect(patch.denied, `apply_patch is guarded: ${patch.detail}`).toBe(true);
+    expect(patch.reason).toContain('no test file was edited yet');
+    const edit = runHook('pre-tool-enforcer.mjs', {
+      cwd: ws,
+      tool_name: 'mcp__plugin_oh-my-claudecode_t__text_edit',
+      tool_input: { path: 'src/a.ts', old_string: 'a', new_string: 'b' },
+    }, TDD_ALWAYS);
+    expect(edit.denied, `text_edit is guarded: ${edit.detail}`).toBe(true);
+    expect(edit.reason).toContain('no test file was edited yet');
+  });
+
+  it('counts a test edit made by apply_patch as a test edit, so the source edit goes through', () => {
+    const post = runHook('post-tool-verifier.mjs', {
+      cwd: ws,
+      hook_event_name: 'PostToolUse',
+      tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch',
+      tool_input: { input: '*** Begin Patch\n*** Add File: src/a.test.ts\n+x\n*** End Patch' },
+      tool_response: { success: true },
+    }, TDD_ALWAYS);
+    expect(post.detail, `the PostToolUse hook ends: ${post.detail}`).toBe('');
+    const source = runHook('pre-tool-enforcer.mjs', {
+      cwd: ws,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' },
+    }, TDD_ALWAYS);
+    expect(source.denied, `the patch test edit is recorded: ${source.reason}`).toBe(false);
+  });
+
   it('refuses an Edit of a source file before any test edit', () => {
     const run = PRE_EDIT('src/a.ts');
     expect(run.denied, `permissionDecision is deny; ${run.detail}`).toBe(true);

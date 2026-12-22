@@ -15,6 +15,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
+import { patchTargetsOf } from './patch-targets.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
 export const TDD_STATE_NAME = 'tdd-guard';
@@ -41,8 +42,27 @@ const MODES = new Map([
   ['always-strict', { strict: true, needsSkill: false }],
 ]);
 
-// The tools that write a file. The PreToolUse guard refuses them and the PostToolUse recorder sets the state for them, so both read this set.
-export const TDD_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+// The built-in tools that write a file. The PreToolUse guard refuses them and the PostToolUse recorder sets the state for them,
+// as for the MCP writes of TDD_MCP_WRITE_TOOLS.
+const TDD_BUILTIN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+// The MCP write tools of the patch group, by bare name (the name without its server prefix). A call of either always writes.
+// apply_patch_undo is not here: it names no file, so the guard cannot judge its target.
+const TDD_MCP_WRITE_TOOLS = new Map([
+  ['apply_patch', () => true],
+  ['text_edit', () => true],
+]);
+
+/** The bare name of a tool: an MCP name without its server prefix (mcp__plugin_oh-my-claudecode_t__apply_patch is apply_patch). */
+function bareToolName(toolName) {
+  return typeof toolName === 'string' && toolName.startsWith('mcp__') ? toolName.slice(toolName.lastIndexOf('__') + 2) : toolName;
+}
+
+/** True when a tool call writes a file the guard tracks: a built-in write tool, or an MCP write of the patch group. */
+export function isTddWriteCall(toolName, toolInput) {
+  if (TDD_BUILTIN_WRITE_TOOLS.has(toolName)) return true;
+  const writes = TDD_MCP_WRITE_TOOLS.get(bareToolName(toolName));
+  return writes !== undefined && writes(toolInput && typeof toolInput === 'object' ? toolInput : {});
+}
 
 const WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
 const TEST_DIRS = new Set(['test', 'tests', '__tests__', 'spec', 'e2e', '__mocks__', 'fixtures']);
@@ -144,10 +164,30 @@ export function tddWriteRefusal(mode, state) {
   return isStamp(green) ? ORDER_REFUSAL : ORDER_REFUSAL_FIRST;
 }
 
-/** The state fields that a successful write (TDD_WRITE_TOOLS) sets: `lastTestEditAt` when the path is a test file. */
-export function tddFieldsOfWrite(data, cwd) {
-  const rel = relativeWritePath(data, cwd);
-  return rel !== null && isTestPath(rel) ? ['lastTestEditAt'] : [];
+/** The project-relative paths ('/' separated) that a write call names. A built-in writer names one (relativeWritePath). A patch or
+ * text call names its path fields and the files of its patch headers, resolved against the project root as the MCP writer resolves
+ * them. Paths outside the root are left out. */
+export function tddWriteTargets(toolName, data, cwd) {
+  if (!TDD_MCP_WRITE_TOOLS.has(bareToolName(toolName))) {
+    const rel = relativeWritePath(data, cwd);
+    return rel === null ? [] : [rel];
+  }
+  const root = tddProjectRoot(cwd);
+  const inputs = [data?.tool_input, data?.toolInput].filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input));
+  const values = inputs.flatMap((input) => [...WRITE_PATH_FIELDS.map((field) => input[field]), ...patchTargetsOf(input)]);
+  const rels = [];
+  for (const value of values) {
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    const rel = relative(root, resolve(root, value));
+    if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+    rels.push(rel.split(sep).join('/'));
+  }
+  return rels;
+}
+
+/** The state fields that a successful write (isTddWriteCall) sets: `lastTestEditAt` when one of its paths is a test file. */
+export function tddFieldsOfWrite(toolName, data, cwd) {
+  return tddWriteTargets(toolName, data, cwd).some(isTestPath) ? ['lastTestEditAt'] : [];
 }
 
 const TEST_RUNNERS = new Set(['vitest', 'jest', 'pytest', 'phpunit', 'rspec']);

@@ -148,6 +148,24 @@ describe('freezeVerdict', () => {
     expect(freezeVerdict('Write', { file_path: join(base, 'src', 'file.txt', 'x') }, base, guard())).not.toBeNull();
   });
 
+  it('judges every target of the patch and text tools by their MCP names, and refuses apply_patch_undo', () => {
+    const patch = 'mcp__plugin_oh-my-claudecode_t__apply_patch';
+    const headers = (...lines: string[]) => ({ input: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') });
+    expect(freezeVerdict(patch, headers('*** Update File: src/a.ts', '@@', '-a', '+b', '*** Update File: README.md', '@@', '-a', '+b'), base, guard())).toEqual({
+      path: 'README.md',
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict(patch, headers('*** Update File: src/a.ts', '@@', '-a', '+b', '*** Move to: README.md'), base, guard())).not.toBeNull();
+    expect(freezeVerdict(patch, headers('*** Update File: src/a.ts', '@@', '-a', '+b'), base, guard())).toBeNull();
+    expect(freezeVerdict('mcp__plugin_oh-my-claudecode_t__text_edit', { path: 'README.md', old_string: 'a', new_string: 'b' }, base, guard())).not.toBeNull();
+    expect(freezeVerdict('mcp__plugin_oh-my-claudecode_t__text_edit', { path: 'src/a.ts', old_string: 'a', new_string: 'b' }, base, guard())).toBeNull();
+    expect(freezeVerdict('mcp__plugin_oh-my-claudecode_t__apply_patch_undo', { id: '00000000-0000-4000-8000-000000000000' }, base, guard())).toEqual({
+      path: 'apply_patch_undo',
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict('mcp__plugin_oh-my-claudecode_t__apply_patch_undo', { id: 'x' }, base, { careful: true, freeze: null })).toBeNull();
+  });
+
   it('judges every path field of a call, not only the first', () => {
     expect(freezeVerdict('Write', { file_path: join(base, 'src', 'a.ts'), path: join(base, 'README.md') }, base, guard())).toEqual({
       path: join(base, 'README.md'),
