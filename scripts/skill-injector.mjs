@@ -3,6 +3,7 @@
 /**
  * Skill Injector Hook (UserPromptSubmit)
  * Injects relevant learned skills into context based on prompt triggers.
+ * With OMC_TOP_OF_MIND_* set, the top-of-mind block (lib/top-of-mind.mjs) goes into the same context, first.
  *
  * STANDALONE SCRIPT - uses compiled bridge bundle from dist/hooks/skill-bridge.cjs
  * Without the bundle (dist/ missing or broken) it answers continue without injection and reports on stderr.
@@ -204,60 +205,87 @@ function formatSkillsMessage(skills, sanitize = null, envelope = null) {
 
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the skill descriptors read from skill files are cleaned
 // before they are injected. The module is loaded only when the switch is on; with the switch off the text is unchanged.
+// The learned-skill descriptors that match the prompt, or '' when none match or the bridge is missing.
+async function learnedSkillsContext(data) {
+  const prompt = data.prompt || '';
+  if (!bridge || !prompt) return '';
+  const directory = data.cwd || process.cwd();
+
+  // Resolve session id: payload wins over env var (hook context)
+  const rawSessionId = resolveHookSessionId(data);
+  const sessionId = validateSessionId(rawSessionId) ?? (data.session_id || data.sessionId || 'unknown');
+
+  const matchingSkills = findMatchingSkills(prompt, directory, sessionId);
+
+  // Record skill activations to flow trace (best-effort)
+  if (matchingSkills.length > 0) {
+    try {
+      const { recordSkillActivated } = await import('../dist/hooks/subagent-tracker/flow-tracer.js');
+      for (const skill of matchingSkills) {
+        recordSkillActivated(directory, sessionId, skill.name, skill.scope || 'learned');
+      }
+    } catch { /* silent - trace is best-effort */ }
+  }
+
+  if (matchingSkills.length === 0) return '';
+  const sanitize = await loadContextText();
+  const envelope = await loadEnvelope();
+  return formatSkillsMessage(matchingSkills, sanitize, envelope);
+}
+
+// Top-of-mind is off unless one of its sources is set. Its module is loaded only then, so with the switches off this
+// hook reads these variables and loads nothing else.
+function topOfMindRequested() {
+  return (process.env.OMC_TOP_OF_MIND_TEXT || '').trim() !== '' ||
+    (process.env.OMC_TOP_OF_MIND_FILE || '').trim() !== '' ||
+    process.env.OMC_TOP_OF_MIND_DIRECTIVES === '1';
+}
+
+// The blocks of one additionalContext field are joined with this separator.
+const CONTEXT_SEPARATOR = '\n\n';
+
+// A failing top-of-mind block must not take the learned skills down with it.
+async function topOfMindContextFor(data, reservedChars) {
+  try {
+    const { topOfMindContext } = await import('./lib/top-of-mind.mjs');
+    return await topOfMindContext(data, reservedChars);
+  } catch (error) {
+    console.error(`[omc top-of-mind] ${error instanceof Error ? error.message : String(error)}`);
+    return '';
+  }
+}
+
 // Main
 async function main() {
   try {
-    if (!bridge) {
+    const topOfMindOn = topOfMindRequested();
+    if (!bridge && !topOfMindOn) {
       console.log(JSON.stringify({ continue: true }));
       return;
     }
     const input = await readStdin();
-    if (!input.trim()) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-      return;
-    }
 
     let data = {};
-    try { data = JSON.parse(input); } catch { /* ignore parse errors */ }
+    try { data = JSON.parse(input) ?? {}; } catch { /* ignore parse errors */ }
 
-    const prompt = data.prompt || '';
-    const directory = data.cwd || process.cwd();
-
-    // Resolve session id: payload wins over env var (hook context)
-    const rawSessionId = resolveHookSessionId(data);
-    const sessionId = validateSessionId(rawSessionId) ?? (data.session_id || data.sessionId || 'unknown');
-
-    // Skip if no prompt
-    if (!prompt) {
+    // One additionalContext: the top-of-mind block first, then the learned skills. The host caps the field, so the
+    // block gets the room that the learned skills leave.
+    const learned = await learnedSkillsContext(data).catch(() => '');
+    const topOfMind = topOfMindOn
+      ? await topOfMindContextFor(data, learned ? learned.length + CONTEXT_SEPARATOR.length : 0)
+      : '';
+    const context = [topOfMind, learned].filter(Boolean).join(CONTEXT_SEPARATOR);
+    if (!context) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
-
-    const matchingSkills = findMatchingSkills(prompt, directory, sessionId);
-
-    // Record skill activations to flow trace (best-effort)
-    if (matchingSkills.length > 0) {
-      try {
-        const { recordSkillActivated } = await import('../dist/hooks/subagent-tracker/flow-tracer.js');
-        for (const skill of matchingSkills) {
-          recordSkillActivated(directory, sessionId, skill.name, skill.scope || 'learned');
-        }
-      } catch { /* silent - trace is best-effort */ }
-    }
-
-    if (matchingSkills.length > 0) {
-      const sanitize = await loadContextText();
-      const envelope = await loadEnvelope();
-      console.log(JSON.stringify({
-        continue: true,
-        hookSpecificOutput: {
-          hookEventName: 'UserPromptSubmit',
-          additionalContext: formatSkillsMessage(matchingSkills, sanitize, envelope)
-        }
-      }));
-    } else {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-    }
+    console.log(JSON.stringify({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'UserPromptSubmit',
+        additionalContext: context
+      }
+    }));
   } catch (error) {
     // On any error, allow continuation
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
