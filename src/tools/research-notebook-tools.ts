@@ -164,6 +164,12 @@ async function runExec(input: ExecInput): Promise<ToolResult> {
       const run = await readRun(runDir);
       if (run === null) return fail(`research_exec: no research run ${runId}; call research_start first`);
       if (run.status === 'closed') return fail(`research_exec: run ${runId} is closed`);
+      if (run.status === 'incomplete') {
+        // A drafted run goes on with this call. Its cells are recorded from now on, also when the call times out or fails.
+        run.status = 'active';
+        run.updatedAt = new Date().toISOString();
+        await writeRun(runDir, run);
+      }
       const timeoutMs = input.timeout * 1000;
       let reply: RunnerReply;
       try {
@@ -201,11 +207,6 @@ async function runExec(input: ExecInput): Promise<ToolResult> {
           error: reply.error,
         }),
       );
-      if (run.status === 'incomplete') {
-        run.status = 'active';
-        run.updatedAt = new Date().toISOString();
-        await writeRun(runDir, run);
-      }
       return execResult(reply);
     },
     QUEUE_TIMEOUT_MS,

@@ -32,7 +32,15 @@ import {
 } from './bridge-manager.js';
 import { PYTHON_REPL_SANDBOX_BOUNDARY } from './sandbox.js';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
-import { appendCell, executionCell, readRun, researchRunDir, timeoutCell, type NotebookCell } from '../../lib/research-notebook.js';
+import {
+  appendCell,
+  executionCell,
+  readRun,
+  researchRunDir,
+  timeoutCell,
+  writeRun,
+  type NotebookCell,
+} from '../../lib/research-notebook.js';
 import { isToolGroupEnabled } from '../../../scripts/lib/tool-groups.mjs';
 
 // =============================================================================
@@ -366,8 +374,8 @@ function formatGeneralError(error: Error, sessionId: string, action: string): st
 
 /**
  * Adds a cell for this execution to the notebook of the research run with the same id, when the research group is
- * enabled and the run is active. The caller holds the session lock. A write error goes to stderr and leaves the result
- * of the execution as it is.
+ * enabled and the run is not closed. A drafted run (status incomplete) becomes active again with the cell. The caller
+ * holds the session lock. A write error goes to stderr and leaves the result of the execution as it is.
  */
 async function recordResearchCell(sessionId: string, cell: NotebookCell): Promise<void> {
   if (!isToolGroupEnabled(TOOL_CATEGORIES.RESEARCH, process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
@@ -375,8 +383,14 @@ async function recordResearchCell(sessionId: string, cell: NotebookCell): Promis
   }
   try {
     const runDir = researchRunDir(sessionId);
-    if ((await readRun(runDir))?.status !== 'active') return;
+    const run = await readRun(runDir);
+    if (run === null || run.status === 'closed') return;
     await appendCell(runDir, cell);
+    if (run.status === 'incomplete') {
+      run.status = 'active';
+      run.updatedAt = new Date().toISOString();
+      await writeRun(runDir, run);
+    }
   } catch (error) {
     console.error(`python_repl: the research notebook was not updated: ${(error as Error).message}`);
   }

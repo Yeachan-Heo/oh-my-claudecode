@@ -202,6 +202,15 @@ describe('research_exec', () => {
     expect(text).toContain('--- stderr ---\nwarn');
   });
 
+  it('makes a drafted run active again when its next research_exec times out', async () => {
+    await start('run-1');
+    await researchCompleteTool.handler({ researchSessionID: 'run-1', summary: 'Draft', final: false });
+    expect(readRun().status).toBe('incomplete');
+    expect((await exec('while True:\n    pass', 'run-1', { timeout: 1 })).isError).toBe(true);
+    expect(readRun().status).toBe('active');
+    expect(readNotebook().cells).toHaveLength(1);
+  });
+
   it('keeps the namespace and the protocol when the code calls exit() or quit()', async () => {
     await start('run-1');
     await exec('value = 7');
