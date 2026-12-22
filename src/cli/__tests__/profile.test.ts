@@ -396,6 +396,48 @@ describe('omc profile export / import', () => {
     expect(local).toEqual({ env: {} });
   });
 
+  it('exports no settings backups or temp copies, and no credentials temp copies', async () => {
+    await runProfile(['create', 'praca']);
+    const source = profileDir('praca');
+    writeFileSync(join(source, 'settings.json'), '{"a":1}');
+    writeFileSync(join(source, 'settings.json.bak'), '{"env":{"ANTHROPIC_AUTH_TOKEN":"BACKUP-TOKEN"}}');
+    writeFileSync(join(source, 'settings.local.json.tmp.1'), '{"env":{"ANTHROPIC_API_KEY":"LOCAL-TMP-KEY"}}');
+    writeFileSync(join(source, '.credentials.json.tmp.1'), '{"claudeAiOauth":{"accessToken":"TMP-OAUTH"}}');
+    const archive = join(tempRoot, 'copies.tgz');
+
+    expect((await runProfile(['export', 'praca', archive])).code).toBe(0);
+
+    const entries = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' });
+    expect(entries).toContain('praca/settings.json');
+    expect(entries).not.toContain('settings.json.bak');
+    expect(entries).not.toContain('settings.local.json.tmp.1');
+    expect(entries).not.toContain('.credentials.json.tmp.1');
+  });
+
+  it('removes TOKEN, SECRET and PASSWORD name parts and env URLs with a password, but keeps MAX_OUTPUT_TOKENS', async () => {
+    await runProfile(['create', 'praca']);
+    writeFileSync(
+      join(profileDir('praca'), 'settings.json'),
+      JSON.stringify({
+        env: {
+          AWS_BEARER_TOKEN_BEDROCK: 'bedrock-key',
+          HTTPS_PROXY: 'http://user:haslo@proxy:8080',
+          HTTP_PROXY: 'http://proxy:8080',
+          CLAUDE_CODE_MAX_OUTPUT_TOKENS: '8000',
+        },
+      }),
+    );
+    const archive = join(tempRoot, 'env.tgz');
+
+    expect((await runProfile(['export', 'praca', archive])).code).toBe(0);
+    expect((await runProfile(['import', archive, '--name', 'druga'])).code).toBe(0);
+
+    const settings = JSON.parse(readFileSync(join(profileDir('druga'), 'settings.json'), 'utf8'));
+    expect(settings).toEqual({
+      env: { HTTP_PROXY: 'http://proxy:8080', CLAUDE_CODE_MAX_OUTPUT_TOKENS: '8000' },
+    });
+  });
+
   it('exports a profile with OMC symlinks without following them and without their targets', async () => {
     await runProfile(['create', 'praca']);
     const source = profileDir('praca');
@@ -485,6 +527,26 @@ describe('omc profile export / import', () => {
     expect(existsSync(join(profileDir('praca'), 'settings.json'))).toBe(true);
   });
 
+  it('imports an archive whose listing is larger than 1 MiB', async () => {
+    const staging = join(tempRoot, 'staging');
+    const top = join(staging, 'praca');
+    mkdirSync(join(top, 'plugins', 'cache'), { recursive: true });
+    for (let i = 0; i < 20000; i++) {
+      writeFileSync(join(top, 'plugins', 'cache', `plugin-${String(i).padStart(6, '0')}-with-a-long-name.json`), '{}');
+    }
+    writeFileSync(join(top, 'settings.json'), '{}');
+    const archive = join(tempRoot, 'large.tgz');
+    execFileSync('tar', ['-czf', archive, '-C', staging, 'praca']);
+    // The listing is read in full; the default 1 MiB limit of execFileSync would fail here.
+    const listing = execFileSync('tar', ['-tvzf', archive], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    expect(listing.length).toBeGreaterThan(1024 * 1024);
+
+    const result = await runProfile(['import', archive, '--name', 'druga']);
+
+    expect(result.code).toBe(0);
+    expect(existsSync(join(profileDir('druga'), 'settings.json'))).toBe(true);
+  }, 120_000);
+
   it('refuses an archive that contains a symlink and writes nothing', async () => {
     const staging = join(tempRoot, 'staging');
     mkdirSync(join(staging, 'praca'), { recursive: true });
@@ -537,6 +599,9 @@ describe('omc profile export / import', () => {
 });
 
 describe.skipIf(process.platform === 'win32')('omc profile import refuses entry names that are unsafe on Windows', () => {
+  // --no-unquote is a GNU tar option; bsdtar (macOS) does not know it.
+  const gnuTar = execFileSync('tar', ['--version'], { encoding: 'utf8' }).includes('GNU tar');
+
   it.each([
     ['backslash separators and a parent segment', 'praca\\..\\..\\outside'],
     ['a UNC-style name', '\\\\server\\share'],
@@ -546,7 +611,7 @@ describe.skipIf(process.platform === 'win32')('omc profile import refuses entry 
     mkdirSync(join(staging, top), { recursive: true });
     writeFileSync(join(staging, top, 'settings.json'), '{}');
     const archive = join(tempRoot, 'unsafe.tgz');
-    execFileSync('tar', ['-czf', archive, '-C', staging, '--no-unquote', top]);
+    execFileSync('tar', ['-czf', archive, '-C', staging, ...(gnuTar ? ['--no-unquote'] : []), top]);
 
     const result = await runProfile(['import', archive, '--name', 'druga']);
 
@@ -648,6 +713,21 @@ describe('omc profile create --alias', () => {
     });
 
     expect(readFileSync(process.env.OMC_TEST_OUT, 'utf8')).toBe('launch --profile praca --print ');
+  });
+
+  it('writes a .cmd launcher on Windows instead of an extensionless shell script', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      const created = await runProfile(['create', 'praca', '--alias']);
+
+      expect(created.code).toBe(0);
+      const bin = join(process.env.HOME!, '.local', 'bin');
+      expect(readFileSync(join(bin, 'praca.cmd'), 'utf8')).toContain('omc launch --profile praca %*');
+      expect(existsSync(join(bin, 'praca'))).toBe(false);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
   });
 
   it('refuses reserved alias names and names already on PATH, creating no profile', async () => {
@@ -775,6 +855,37 @@ describe.skipIf(process.platform === 'win32')('omc launch with profiles', () => 
 
     expect(readFileSync(outFile, 'utf8')).toBe(profileDir('kopia'));
     expect(readFileSync(join(profilesRoot(), '.active'), 'utf8').trim()).toBe('praca');
+  });
+
+  async function launchFailsWithHint(): Promise<string> {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => {
+      throw new Error('process.exit');
+    }) as never);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(launchCommand(['--print'])).rejects.toThrow('process.exit');
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(existsSync(outFile)).toBe(false);
+      return errorSpy.mock.calls.flat().join('\n');
+    } finally {
+      exit.mockRestore();
+      errorSpy.mockRestore();
+    }
+  }
+
+  it('stops with a hint when the sticky profile directory is gone, instead of launching the default directory', async () => {
+    await runProfile(['create', 'praca']);
+    await runProfile(['use', 'praca']);
+    rmSync(profileDir('praca'), { recursive: true, force: true });
+
+    expect(await launchFailsWithHint()).toContain('omc profile use');
+  });
+
+  it('stops with a hint when the sticky file holds a name that is not a profile', async () => {
+    mkdirSync(profilesRoot(), { recursive: true });
+    writeFileSync(join(profilesRoot(), '.active'), 'Praca Zla!\n');
+
+    expect(await launchFailsWithHint()).toContain('omc profile use');
   });
 
   it('exits 1 when --profile names a profile that does not exist', async () => {
