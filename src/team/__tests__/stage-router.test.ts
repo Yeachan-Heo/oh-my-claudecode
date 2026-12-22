@@ -262,6 +262,45 @@ describe('stage-router resolveRoleAssignment', () => {
       expect(out.provider).toBe('claude');
       expect(out.agent).toBe('omc');
     });
+
+    it('does not pass an external provider model id to the pinned orchestrator', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { orchestrator: { provider: 'codex', model: 'gpt-5.3-codex' } } },
+      };
+      const out = resolveRoleAssignment('orchestrator', cfg);
+      expect(out.provider).toBe('claude');
+      expect(out.model).toBe(resolveRoleAssignment('orchestrator', EMPTY).model);
+    });
+
+    it('does not pass an external provider model id to the orchestrator fallback', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { orchestrator: { provider: 'gemini', model: 'gemini-2.5-pro' } } },
+      };
+      const snap = buildResolvedRoutingSnapshot(cfg);
+      expect(snap.orchestrator.fallback.provider).toBe('claude');
+      expect(snap.orchestrator.fallback.model).toBe(buildResolvedRoutingSnapshot(EMPTY).orchestrator.fallback.model);
+    });
+
+    it('keeps a tier name for the pinned orchestrator and its fallback when the spec names an external provider', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { orchestrator: { provider: 'codex', model: 'LOW' } } },
+      };
+      const expected = resolveRoleAssignment('orchestrator', {
+        team: { roleRouting: { orchestrator: { provider: 'claude', model: 'LOW' } } },
+      }).model;
+      expect(expected).not.toBe(resolveRoleAssignment('orchestrator', EMPTY).model);
+      expect(resolveRoleAssignment('orchestrator', cfg).model).toBe(expected);
+      expect(buildResolvedRoutingSnapshot(cfg).orchestrator.fallback.model).toBe(expected);
+    });
+
+    it('does not pass a codex model id to the orchestrator fallback', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { orchestrator: { provider: 'codex', model: 'gpt-5.3-codex' } } },
+      };
+      const snap = buildResolvedRoutingSnapshot(cfg);
+      expect(snap.orchestrator.fallback.provider).toBe('claude');
+      expect(snap.orchestrator.fallback.model).toBe(buildResolvedRoutingSnapshot(EMPTY).orchestrator.fallback.model);
+    });
   });
 
   describe('alias normalization', () => {
