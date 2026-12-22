@@ -346,6 +346,39 @@ describe('UserPromptExpansion skill block (scripts/skill-state-expansion.mjs)', 
   });
 });
 
+describe('skill states in the keyword path (scripts/keyword-detector.mjs)', () => {
+  const KEYWORD_SCRIPT = join(process.cwd(), 'scripts', 'keyword-detector.mjs');
+  const RALPH_PROMPT = '/oh-my-claudecode:ralph fix the regression in src/app.ts';
+  let cwd: string;
+
+  const runKeywordPrompt = (env: Record<string, string>): string => execFileSync(process.execPath, [KEYWORD_SCRIPT], {
+    cwd,
+    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd, session_id: 'skill-states-session', prompt: RALPH_PROMPT }),
+    encoding: 'utf-8',
+    timeout: 20_000,
+    env: sandboxEnv(join(cwd, '.test-home'), env),
+  }).trim();
+
+  beforeEach(() => {
+    cwd = mkdtempSync(join(tmpdir(), 'omc-skill-keyword-'));
+    mkdirSync(join(cwd, '.test-home'), { recursive: true });
+  });
+
+  afterEach(() => {
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it('starts an enabled keyword skill', () => {
+    expect(runKeywordPrompt({ OMC_SKILL_STATES: '1' })).toContain('[MAGIC KEYWORD: RALPH]');
+  });
+
+  it('does not start a keyword skill that is off, and hands the model no SKILL.md to follow', () => {
+    writeJson(join(cwd, '.test-home', '.claude', '.omc-config.json'), { skills: { disabled: ['ralph'] } });
+
+    expect(runKeywordPrompt({ OMC_SKILL_STATES: '1' })).not.toContain('MAGIC KEYWORD: RALPH');
+  });
+});
+
 describe('omc skills command (src/cli/commands/skill-states.ts)', () => {
   let root: string;
   let configDir: string;

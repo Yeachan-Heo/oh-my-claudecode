@@ -39,6 +39,14 @@ import { choiceOf } from './lib/jev-answers.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
+import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
+
+// Opt-in skill states (OMC_SKILL_STATES=1): a keyword that names a bundled skill which is off for this user or project starts nothing.
+function keywordSkillOff(name, directory) {
+  if (!skillStatesEnabled()) return false;
+  const key = bundledSkillKey(`oh-my-claudecode:${name}`, { cwd: directory });
+  return key !== null && skillStateOf(key, resolveSkillStatesFailOpen({ cwd: directory })).state === 'off';
+}
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -2474,6 +2482,10 @@ async function main() {
       return;
     }
 
+    if (isExplicitRalplanSlashInvocation(prompt) && keywordSkillOff('ralplan', directory)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
     if (isExplicitRalplanSlashInvocation(prompt)) {
       const activationError = activateRalplanStartupState(directory, prompt, sessionId, omcRoot);
       if (activationError) {
@@ -2608,6 +2620,7 @@ async function main() {
     if (NO_IMPLEMENT_PATTERN.test(cleanPrompt) && !/^\s*\//.test(prompt)) {
       resolved = resolved.filter((m) => !CODE_EDITING_SKILLS.has(m.name));
     }
+    resolved = resolved.filter((m) => !keywordSkillOff(m.name, directory));
 
     const permissionMode = data.permission_mode;
     if (isJevShadowOptedIn('skill-trigger', process.env, permissionMode)) {
@@ -2902,11 +2915,11 @@ async function main() {
           approvedExecutionLaunchHint: Boolean(ralphHint),
         });
 
-        if (isTeamFollowup) {
+        if (isTeamFollowup && !keywordSkillOff('team', directory)) {
           console.log(JSON.stringify(createHookOutput(createSkillInvocation('team', prompt, '', directory))));
           return;
         }
-        if (isRalphFollowup) {
+        if (isRalphFollowup && !keywordSkillOff('ralph', directory)) {
           console.log(JSON.stringify(createHookOutput(createSkillInvocation('ralph', prompt, '', directory))));
           return;
         }
