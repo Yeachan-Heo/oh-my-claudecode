@@ -17,7 +17,12 @@ export function providerErrorMessage(rawText: string, apiKey: string): string {
   } catch {
     message = undefined;
   }
-  return redactProviderText(message ?? 'provider returned an error', apiKey).slice(0, ERROR_EXCERPT_CHARS);
+  return providerExcerpt(message ?? 'provider returned an error', apiKey);
+}
+
+/** One text of a provider reply, masked and cut to a short excerpt. Every error text of a reply goes through it. */
+export function providerExcerpt(text: string, apiKey: string): string {
+  return redactProviderText(text, apiKey).slice(0, ERROR_EXCERPT_CHARS);
 }
 
 /** The body as text. Refused, and the stream cancelled, once it passes PROVIDER_BODY_MAX_BYTES. */

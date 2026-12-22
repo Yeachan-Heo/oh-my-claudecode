@@ -173,6 +173,14 @@ describe('generate_image: OpenRouter', () => {
     expect(bodyOf(0).image_config).toEqual({ aspect_ratio: '16:9' });
   });
 
+  it('cuts a long error text of a reply with status 200 to 300 characters and masks the key in it', async () => {
+    fetchMock.mockResolvedValueOnce(json({ error: { message: `bad key ${KEY} ${'A'.repeat(5000)}` } }));
+    const result = await generateImageTool.handler({ subject: 'a fox' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).not.toContain(KEY);
+    expect(textOf(result)).not.toContain('A'.repeat(301));
+  });
+
   it('refuses a reply that carries no image', async () => {
     fetchMock.mockResolvedValueOnce(json({ choices: [{ message: { content: 'I cannot draw that.' } }] }));
     const result = await generateImageTool.handler({ subject: 'a fox' });
@@ -279,6 +287,15 @@ describe('generate_image: Alibaba', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('DASHSCOPE_API_KEY');
     expect(textOf(result)).toContain('OMC_IMAGE_BASE_URL');
+  });
+
+  it('cuts a long Bailian error message to 300 characters and masks the key in it', async () => {
+    fetchMock.mockResolvedValueOnce(json({ code: 'InvalidParameter', message: `bad key ${KEY} ${'A'.repeat(5000)}` }));
+    const result = await generateImageTool.handler({ subject: 'a fox' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('Alibaba image request failed: InvalidParameter: bad key [redacted] ');
+    expect(textOf(result)).not.toContain(KEY);
+    expect(textOf(result)).not.toContain('A'.repeat(301));
   });
 
   it('names the code and the message of a Bailian error', async () => {

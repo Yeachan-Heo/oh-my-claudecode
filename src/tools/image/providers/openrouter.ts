@@ -4,7 +4,7 @@
  * source tool (gajae-code image-gen.ts, MIT licence).
  */
 
-import { parseJsonReply, postRequest } from '../http.js';
+import { parseJsonReply, postRequest, providerErrorMessage } from '../http.js';
 import { imageFromUrl } from '../download.js';
 import type { ImageProvider, InlineImage, ProviderCall, ProviderResult } from '../types.js';
 
@@ -79,7 +79,7 @@ export const openrouterImageProvider: ImageProvider = {
       call.apiKey,
     );
     const reply = parseJsonReply<OpenRouterReply>(rawText, 'OpenRouter');
-    if (reply.error) throw new Error(`OpenRouter image request failed: ${reply.error.message ?? 'no message'}`);
+    if (reply.error) throw new Error(`OpenRouter image request failed: ${providerErrorMessage(rawText, call.apiKey)}`);
     const message = reply.choices?.[0]?.message ?? {};
 
     const images: InlineImage[] = [];
