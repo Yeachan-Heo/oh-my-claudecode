@@ -1,9 +1,10 @@
 import { createHash } from 'crypto';
 import { existsSync, readdirSync } from 'fs';
-import { basename, dirname, join } from 'path';
+import { basename, dirname, join, resolve } from 'path';
 import { readTranscript, type TranscriptEntry } from '../../../scripts/lib/transcript-reader.mjs';
 import { resolveToWorktreeRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { buildAllProjectTargets, buildCurrentProjectTargets } from './index.js';
+import { uniqueSortedTargets } from '../session-targets.js';
 
 // Shared by the omc session transcript commands: finds a session transcript, loads it with its subagent transcripts,
 // groups the entries into records (one JSONL line each) and leaves out rows that repeat after a compaction.
@@ -61,13 +62,22 @@ function unknownScope(project: string): never {
   throw new Error(`Unknown project scope: ${project} (use current or all)`);
 }
 
+// The current project is the worktree root and the directory the command runs in, the same roots omc session search uses,
+// so a session started in a subdirectory of the repository is found.
+function currentProjectTargets(scope: TranscriptScope) {
+  const workingDirectory = validateWorkingDirectory(scope.workingDirectory);
+  const root = resolveToWorktreeRoot(workingDirectory);
+  const literal = scope.workingDirectory ? resolve(scope.workingDirectory) : workingDirectory;
+  return buildCurrentProjectTargets(root, [...new Set([root, literal])]);
+}
+
 // Transcript files of the scope, one per session. The scope is the current project (default) or all projects.
 export function listSessionTranscripts(scope: TranscriptScope): SessionTranscriptRef[] {
-  const targets = scope.project === undefined || scope.project === 'current'
-    ? buildCurrentProjectTargets(resolveToWorktreeRoot(validateWorkingDirectory(scope.workingDirectory)))
+  const targets = uniqueSortedTargets(scope.project === undefined || scope.project === 'current'
+    ? currentProjectTargets(scope)
     : scope.project === 'all'
       ? buildAllProjectTargets()
-      : unknownScope(scope.project);
+      : unknownScope(scope.project));
   return targets
     .filter((target) => target.sourceType === 'project-transcript' && isSessionTranscript(target.filePath))
     .map((target) => ({ sessionId: basename(target.filePath, '.jsonl'), file: target.filePath }));

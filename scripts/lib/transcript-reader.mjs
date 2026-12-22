@@ -6,7 +6,8 @@
 //   { ts, role, model, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent, line }
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
 // such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
-// written by the assistant), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
+// written by the assistant; or a system notice, a background task notification or the interruption marker), 'text'
+// (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
 // `line` numbers the records of one file from 1 (lines that are not JSON objects are not numbered), so the entries
 // of one record share it. `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript.
@@ -20,6 +21,17 @@ import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// User-role text that Claude Code writes for the system: background task notifications and the interruption marker.
+// A row marks a notification with its origin or prompt source; the text starts with the marker otherwise.
+const SYSTEM_NOTICE_PREFIXES = ['<task-notification>', '[SYSTEM NOTIFICATION - NOT USER INPUT]', '[Request interrupted by user'];
+
+function isSystemNotice(record, text) {
+  if (isObject(record.origin) && record.origin.kind === 'task-notification') return true;
+  if (record.promptSource === 'system') return true;
+  const body = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trimStart();
+  return SYSTEM_NOTICE_PREFIXES.some((prefix) => body.startsWith(prefix));
+}
 
 // Input fields that name what a tool call acts on; the first one present is the target.
 const TARGET_KEYS = ['file_path', 'path', 'notebook_path', 'command', 'pattern', 'url', 'description'];
@@ -61,7 +73,8 @@ export function entriesOf(record, agent = null) {
     if (!isObject(block)) continue;
     const base = { ts, role, model, tool: null, toolUseId: null, target: null, text: null, chars: 0, messageId, isSidechain, agent };
     if (block.type === 'text' && typeof block.text === 'string') {
-      entries.push({ ...base, kind: role === 'user' ? (meta ? 'meta' : 'user') : 'text', text: block.text, chars: block.text.length });
+      const kind = role === 'user' ? (meta || isSystemNotice(record, block.text) ? 'meta' : 'user') : 'text';
+      entries.push({ ...base, kind, text: block.text, chars: block.text.length });
     } else if (block.type === 'thinking' || block.type === 'redacted_thinking') {
       entries.push({ ...base, kind: 'thinking' });
     } else if (block.type === 'tool_use') {
