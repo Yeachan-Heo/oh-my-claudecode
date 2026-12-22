@@ -158,11 +158,12 @@ const SKILL_ROOTS = [OmcPaths.SKILLS, '.agents/skills'];
 const SKILL_DEPTH = 10;
 
 /**
- * The bundle id of a skill file: its path under its skill folder without `.md`, the separators made `--`. The same file has the same id
+ * The bundle id of a skill file: its location without `.md`, the leading dot of the skill folder dropped and the separators made `--`, so
+ * `.omc/skills/review.md` is `omc--skills--review`. Two skill folders with the same file path get two ids. The same file has the same id
  * on every device, and the id is a file name the bundle and the skill folder can hold. Empty when nothing is left.
  */
-function skillIdOf(relativePath: string): string {
-  return relativePath.slice(0, -'.md'.length).split(sep).join('--').replace(/[^A-Za-z0-9._-]/g, '-').replace(/\.{2,}/g, '.');
+function skillIdOf(location: string): string {
+  return location.slice(0, -'.md'.length).replace(/^\./, '').split('/').join('--').replace(/[^A-Za-z0-9._-]/g, '-').replace(/\.{2,}/g, '.');
 }
 
 /**
@@ -173,6 +174,11 @@ function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: 
   const found: Array<{ id: string; path: string; location: string }> = [];
   for (const rel of SKILL_ROOTS) {
     const root = join(projectRoot, rel);
+    // A skill folder that is itself a symbolic link is left out whole: its files are not the project's, and the import refuses to write there.
+    if (lstatOrNull(root)?.isSymbolicLink()) {
+      skipped.push(`${root}: symbolic link`);
+      continue;
+    }
     const walk = (dir: string, depth: number): void => {
       if (depth > SKILL_DEPTH || !existsSync(dir)) return;
       const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -183,9 +189,10 @@ function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: 
         } else if (entry.isDirectory()) {
           walk(path, depth + 1);
         } else if (entry.isFile() && entry.name.endsWith('.md')) {
-          const id = skillIdOf(relative(root, path));
+          const location = `${rel}/${relative(root, path).split(sep).join('/')}`;
+          const id = skillIdOf(location);
           if (id === '') skipped.push(`${path}: no bundle id`);
-          else found.push({ id, path, location: `${rel}/${relative(root, path).split(sep).join('/')}` });
+          else found.push({ id, path, location });
         }
       }
     };

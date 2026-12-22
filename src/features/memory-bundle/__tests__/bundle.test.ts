@@ -352,13 +352,33 @@ describe('omc memory export, lint and import', () => {
     const bundle = join(target, 'B');
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
     const skills = [...readBundleDir(bundle).keys()].filter((path) => path.startsWith('skills/')).sort();
-    expect(skills).toEqual(['skills/deploy--SKILL.md', 'skills/lint.md', 'skills/review.md']);
+    expect(skills).toEqual(['skills/agents--skills--lint.md', 'skills/omc--skills--deploy--SKILL.md', 'skills/omc--skills--review.md']);
 
     const dest = tempDir('omc-bundle-skills-');
     expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
     expect(existsSync(join(dest, '.omc', 'skills', 'deploy', 'SKILL.md'))).toBe(true);
     expect(existsSync(join(dest, '.agents', 'skills', 'lint.md'))).toBe(true);
-    expect(existsSync(join(dest, '.omc', 'skills', 'deploy--SKILL.md'))).toBe(false);
+    expect(existsSync(join(dest, '.omc', 'skills', 'deploy', 'SKILL.md'))).toBe(true);
+  });
+
+  it('keeps two skills with one relative path apart, and prunes only the one the source dropped', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.omc', 'skills', 'deploy', 'SKILL.md'), '# deploy from omc\n');
+    writeText(join(src, '.agents', 'skills', 'deploy', 'SKILL.md'), '# deploy from agents\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-same-path-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    expect(readFileSync(join(dest, '.omc', 'skills', 'deploy', 'SKILL.md'), 'utf8')).toBe('# deploy from omc\n');
+    expect(readFileSync(join(dest, '.agents', 'skills', 'deploy', 'SKILL.md'), 'utf8')).toBe('# deploy from agents\n');
+
+    rmSync(join(src, '.agents', 'skills', 'deploy', 'SKILL.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 1');
+    expect(existsSync(join(dest, '.agents', 'skills', 'deploy', 'SKILL.md'))).toBe(false);
+    expect(readFileSync(join(dest, '.omc', 'skills', 'deploy', 'SKILL.md'), 'utf8')).toBe('# deploy from omc\n');
   });
 
   it.skipIf(process.platform === 'win32')('reports a symbolic link named like a skill as skipped and leaves it out of the bundle', async () => {

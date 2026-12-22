@@ -5,7 +5,7 @@
  * masked form. `--prune` removes what an earlier import of the same bundle created and the bundle no longer has; an element changed
  * locally since that import is spared.
  */
-import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { SCHEMA_VERSION } from '../../hooks/project-memory/constants.js';
@@ -268,6 +268,9 @@ function importFileElements(projectRoot: string, elements: BundleElement[], dryR
     if (!dryRun) {
       mkdirSync(dirname(target), { recursive: true });
       atomicWriteFileSync(target, element.body);
+      // The file takes the bundle's time for the element, so a later sync compares it as the version it is, not as the time of this import.
+      const updated = new Date(element.updated);
+      if (!Number.isNaN(updated.getTime())) utimesSync(target, updated, updated);
     }
   }
   return outcome;

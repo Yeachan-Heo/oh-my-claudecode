@@ -4,12 +4,12 @@
  *
  * For each element and each device folder the sync compares three versions, each a digest of the element's masked body and meta:
  * `seen`, the version that folder held at the last pull from it; `live`, the local version now; and `incoming`, the version in the folder.
- * An incoming version equal to `live` or to `seen` changes nothing. A `live` equal to `seen` takes the incoming version. In any other
+ * An incoming version equal to `live` or to `seen` changes nothing. A `live` equal to `seen` takes the incoming version, unless that version is older than `live`, which then stays. In any other
  * case both sides changed: the strictly newer `updated` time wins, and a tie takes the incoming version. The losing text is written to
  * `state/memory-sync/conflicts/`, and so is the local text that a masked version replaces, so no text a device wrote is lost.
  * A skill is matched by its location, not by its id: two skill files can share one folder name.
  * Deletions are not propagated. A damaged bundle (a critical lint issue or an unreadable one) is rejected; a skill whose location goes
- * through a symbolic link is skipped with a warning; the other devices still import.
+ * through a symbolic link is skipped with a warning and its text goes once to the conflicts; the other devices still import.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -27,7 +27,7 @@ import {
   versionOf,
   writeBundleDir,
 } from './bundle.js';
-import { buildMemoryBundle, collectElements, maskElement } from './collect.js';
+import { buildMemoryBundle, collectElements, maskElement, skillPathOf } from './collect.js';
 import { importMemoryBundle, unreadableReason } from './import.js';
 import { lintBundle } from './lint.js';
 
@@ -142,6 +142,16 @@ function conflictElementsOf(incoming: Map<string, string>): Array<{ path: string
   return found;
 }
 
+/** Whether the import can write a skill on this device: its location does not go through a symbolic link. */
+function skillWritable(projectRoot: string, element: BundleElement): boolean {
+  try {
+    skillPathOf(projectRoot, element.meta.location);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The local text of an element as a conflict copy: unmasked, and named for the device whose bundle it was compared with. */
 function localCopy(raw: BundleElement, device: string, now: Date, stamp: string): { name: string; text: string } {
   return {
@@ -162,7 +172,14 @@ async function planConflicts(projectRoot: string, incoming: Map<string, string>,
   const seenFrom = state.devices[device] ?? {};
   for (const { path, key, element } of conflictElementsOf(incoming)) {
     const raw = local.get(key);
-    if (!raw) continue; // new here: the import creates it
+    if (!raw) {
+      // A skill the import cannot write here is not in the local set either, so its text would be lost: it is kept once as a conflict copy.
+      // The version this folder held at the last pull stops a second copy on the next sync.
+      if (element.kind === 'skill' && !skillWritable(projectRoot, element) && versionOf(element) !== seenFrom[key]) {
+        plan.copies.push({ name: copyName(stamp, device, 'incoming', key), text: incoming.get(path) ?? '' });
+      }
+      continue; // new here: the import creates it
+    }
     const live = maskElement(raw);
     const liveVersion = versionOf(live);
     const incomingVersion = versionOf(element);
@@ -173,7 +190,14 @@ async function planConflicts(projectRoot: string, incoming: Map<string, string>,
       continue;
     }
     if (liveVersion === seen) {
-      // Only this folder changed: take its version. The local text that the masking changes is kept first.
+      // Only this folder changed. An older version does not replace the newer local one: the local text stays and the folder's text is kept
+      // once as a conflict copy. An unreadable time counts as older, as in the rule below.
+      if (!(Date.parse(element.updated) >= Date.parse(live.updated))) {
+        plan.dropped.add(path);
+        plan.copies.push({ name: copyName(stamp, device, 'incoming', key), text: incoming.get(path) ?? '' });
+        continue;
+      }
+      // Otherwise take its version. The local text that the masking changes is kept first.
       if (versionOf(raw) !== liveVersion) plan.copies.push(localCopy(raw, device, now, stamp));
       continue;
     }

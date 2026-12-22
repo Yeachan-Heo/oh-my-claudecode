@@ -1,13 +1,13 @@
 /**
  * Sub-step f: synchronisation of the memory bundles of several devices through a shared folder.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memorySyncCommand } from '../../../cli/commands/memory-bundle.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
-import { readAllPages, writePage } from '../../../hooks/wiki/storage.js';
+import { deletePage, readAllPages, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot, getWorktreeNotepadPath } from '../../../lib/worktree-paths.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
@@ -421,7 +421,60 @@ describe('omc memory sync', () => {
     }
   });
 
-  it.skipIf(process.platform === 'win32')('skips a skill whose folder is a symbolic link on this device, keeps its local copy once, and imports the rest', async () => {
+  it('does not let an older folder version replace the newer local page it was synced with, after a deletion on another device', async () => {
+    const orphan = tempDir('omc-sync-orphan-f-');
+    const a = tempDir('omc-sync-orphan-a-');
+    const e = tempDir('omc-sync-orphan-e-');
+    setDeviceId(orphan, 'a-device');
+    setDeviceId(a, 'b-device');
+    setDeviceId(e, 'c-device');
+    const sync = async (project: string): Promise<void> => {
+      expect(await memorySyncCommand({ project, dir: shared })).toBe(0);
+    };
+
+    // The orphaned folder holds the old text W. A takes it, edits it to X and pushes X. E takes X, so A and E both hold X.
+    writePage(orphan, page('p.md', 'edit W\n', '2026-12-01T10:00:00.000Z'));
+    await sync(orphan);
+    await sync(a);
+    writePage(a, page('p.md', 'edit X\n', '2026-12-02T10:00:00.000Z'));
+    await sync(a);
+    await sync(e);
+    await sync(a);
+    expect(await pageText(e, 'p.md')).toBe('edit X\n');
+
+    // E deletes the page. The next sync brings W back from the orphaned folder, and E pushes W.
+    expect(deletePage(e, 'p.md')).toBeTruthy();
+    await sync(e);
+    expect(await pageText(e, 'p.md')).toBe('edit W\n');
+
+    // A takes E's W, which is older than its own X: X stays, and W is kept as a conflict copy.
+    await sync(a);
+    expect(await pageText(a, 'p.md')).toBe('edit X\n');
+    expect(conflictTexts(a)).toContain('edit W');
+  });
+
+  it('gives an imported skill and the notepad the time of the bundle, not the time of the import', async () => {
+    const a = tempDir('omc-sync-mtime-a-');
+    const b = tempDir('omc-sync-mtime-b-');
+    setDeviceId(a, 'a-device');
+    setDeviceId(b, 'b-device');
+    const updated = new Date('2026-12-01T10:00:00.000Z');
+    const skill = join(a, '.omc', 'skills', 'deploy', 'SKILL.md');
+    writeText(skill, '# deploy v1\n');
+    utimesSync(skill, updated, updated);
+    writeText(getWorktreeNotepadPath(a), 'notes v1\n');
+    utimesSync(getWorktreeNotepadPath(a), updated, updated);
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+
+    const imported = join(b, '.omc', 'skills', 'deploy', 'SKILL.md');
+    expect(readFileSync(imported, 'utf8')).toBe('# deploy v1\n');
+    expect(statSync(imported).mtime.toISOString()).toBe(updated.toISOString());
+    expect(readFileSync(getWorktreeNotepadPath(b), 'utf8')).toBe('notes v1\n');
+    expect(statSync(getWorktreeNotepadPath(b)).mtime.toISOString()).toBe(updated.toISOString());
+  });
+
+  it.skipIf(process.platform === 'win32')('skips a skill whose folder is a symbolic link on this device, keeps the incoming text once as a conflict copy, and imports the rest', async () => {
     const a = tempDir('omc-sync-link-a-');
     const b = tempDir('omc-sync-link-b-');
     const outside = tempDir('omc-sync-link-outside-');
@@ -443,6 +496,6 @@ describe('omc memory sync', () => {
     expect(errored.join('\n')).toContain('goes through a symbolic link');
     expect(readFileSync(bSkill, 'utf8')).toBe('review B\n');
     expect(readdirSync(join(getOmcRoot(b), 'state', 'memory-sync', 'conflicts'))).toHaveLength(1);
-    expect(conflictTexts(b)).toContain('review B');
+    expect(conflictTexts(b)).toContain('review A');
   });
 });
