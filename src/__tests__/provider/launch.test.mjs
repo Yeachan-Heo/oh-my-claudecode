@@ -272,15 +272,28 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.stderr).toContain('account gateway');
   });
 
-  it('(N3c) a translated fallback profile of the account pool needs the gateway too: without it exit 3 and starter not called; with it the start goes on', async () => {
+  it('(N3c) a translated fallback profile of the account pool without a running gateway: a warning names it, the main session starts without it (exit 0, starter called)', async () => {
     const f = fixture({ accountPool: { enabled: true, fallbackProfile: 'backup' } });
     const doc = JSON.parse(readFileSync(f.file, 'utf8'));
     doc.profiles.backup = { ...doc.profiles.acme, accountPool: { enabled: true }, models: TRANSLATED_MODELS, stateDir: join(f.dir, 'state-backup') };
     writeFileSync(f.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
-    const refused = await f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' });
-    expect(refused.status).toBe(3);
+    const started = await f.run(bg(f, 'prompt'));
+    expect(started.status, started.stderr).toBe(0);
+    expect(started.called).toBe(true);
+    expect(started.stderr).toContain('fallback profile "backup"');
+    expect(started.stderr).toContain('account gateway');
+  });
+
+  it('(N3d) a translated fallback profile through a running gateway needs the probe switch: without it exit 2 and starter not called; with it the start goes on', async () => {
+    const f = fixture({ accountPool: { enabled: true, fallbackProfile: 'backup' } });
+    const doc = JSON.parse(readFileSync(f.file, 'utf8'));
+    doc.profiles.backup = { ...doc.profiles.acme, accountPool: { enabled: true }, models: TRANSLATED_MODELS, stateDir: join(f.dir, 'state-backup') };
+    writeFileSync(f.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const refused = await withGateway(f, () => f.run(bg(f, 'prompt')));
+    expect(refused.status).toBe(2);
     expect(refused.called).toBe(false);
-    expect(refused.stderr).toContain('account gateway');
+    expect(refused.stderr).toContain('wireApi');
+    expect(refused.stderr).toContain('OMC_PROVIDER_TRANSLATED_MAIN');
     const started = await withGateway(f, () => f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' }));
     expect(started.status, started.stderr).toBe(0);
     expect(started.called).toBe(true);
@@ -621,6 +634,39 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.called).toBe(true);
     expect(r.stderr).toContain('fallback profile "zapas"');
     expect(r.stderr).toContain('wireApi');
+  });
+
+  // The account pool of the fixture falls back to a profile without baseUrl: its load fails, the main profile itself is sound.
+  const brokenFallback = (f) => {
+    const doc = { defaultProfile: 'acme', profiles: { acme: { ...f.profile, accountPool: { enabled: true, fallbackProfile: 'zapas' } }, zapas: { ...f.profile, baseUrl: undefined, accountPool: { enabled: true }, stateDir: join(f.dir, 'state-zapas') } } };
+    writeFileSync(f.file, `${json(doc, null, 2)}\n`, { mode: 0o600 });
+  };
+
+  it('a broken fallback profile without a running gateway: a warning names it with its role, the session starts without it (exit 0, starter called)', async () => {
+    const f = fixture();
+    brokenFallback(f);
+    const r = await f.run(bg(f, 'p'));
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    expect(r.stderr).toContain('fallback profile "zapas" (fallback of "acme") is unusable');
+    expect(r.stderr).toContain('the session starts without it');
+  });
+
+  it('a broken fallback profile through a running gateway stops the start: exit 2, starter not called', async () => {
+    const f = fixture();
+    brokenFallback(f);
+    const r = await withGateway(f, () => f.run(bg(f, 'p')));
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toContain('is unusable');
+  });
+
+  it('a --bg start whose starter exits non-zero leaves no key copy: the session did not start', async () => {
+    const f = fixture();
+    const r = await f.run(bg(f, 'p'), { FAKE_EXIT: '3' });
+    expect(r.status).toBe(3);
+    expect(r.called).toBe(true);
+    expect(existsSync(r.argv[r.argv.indexOf('--settings') + 1])).toBe(false);
   });
 
   it('a translated main profile without a running gateway: exit 3, claude not called', async () => {

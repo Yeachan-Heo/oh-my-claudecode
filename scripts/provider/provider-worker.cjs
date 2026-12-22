@@ -254,13 +254,19 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     // without a running gateway the start ends before any key is read.
     const gateway = subscriptionNeedsGateway(profile);
     // The account pool's fallback profile takes over the worker when the main one runs out (provider-proxy.mjs toFallback). Only the main
-    // profile decides whether the start needs the gateway; a broken or translated fallback is reported on stderr with its role and the start goes on.
+    // profile decides whether the start needs the gateway. A broken fallback stops the start while the gateway runs (it can switch to the
+    // fallback); without a gateway it is reported on stderr with its role and the start goes on. A translated fallback is reported the same way.
     let fallback = null;
     if (profile.accountPool?.fallbackProfile) {
       const fallbackName = profile.accountPool.fallbackProfile;
       try { fallback = loadProfile(env, { name: fallbackName, file: profile.file }).profile; } catch (e) {
         if (!(e instanceof ProfileError)) throw e;
-        console.error(`provider-worker: fallback profile "${fallbackName}" (fallback of "${profile.name}") is unusable: ${e.message}; the worker starts without it`);
+        const text = `fallback profile "${fallbackName}" (fallback of "${profile.name}") is unusable: ${e.message}`;
+        if (endpoint.viaProxy) {
+          record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason: mask(text) });
+          fail(2, `${text}; worker start aborted`);
+        }
+        console.error(`provider-worker: ${mask(`${text}; the worker starts without it`)}`);
       }
     }
     if (fallback && !endpoint.viaProxy && translatesModels(fallback)) console.error(`provider-worker: fallback profile "${fallback.name}" (fallback of "${profile.name}") translates its models (wireApi): it is used only through the account gateway, which is not running; the worker starts without it`);
