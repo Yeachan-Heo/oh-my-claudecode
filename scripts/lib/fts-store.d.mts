@@ -45,6 +45,8 @@ export interface SearchOptions {
   since?: number | null;
   /** `rank` (fused rank, default) or `recent` (newest source first). */
   sort?: 'rank' | 'recent';
+  /** Keep only sources with one of these sha prefixes (null keeps all; an empty list keeps none). */
+  shas?: string[] | null;
 }
 
 export interface SearchHit {

@@ -9,9 +9,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
+import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
+import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 
 const SWITCHES = ['OMC_STATE_DIR', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS', 'OMC_OUTPUT_INDEX'] as const;
-const SANDBOX = { OMC_ENABLE_TOOLS: 'sandbox', OMC_OUTPUT_INDEX: '1' };
+// The sandbox group alone: its replies name output_fetch and output_search, which it registers without OMC_OUTPUT_INDEX.
+const SANDBOX = { OMC_ENABLE_TOOLS: 'sandbox' };
 const REPLY_MAX_BYTES = 3000;
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 
@@ -62,6 +65,19 @@ describe('sandbox tools: registration', () => {
     expect(tool.annotations?.destructiveHint).toBe(true);
   });
 
+  it('register the output tools once with the sandbox group alone, and OMC_DISABLE_TOOLS=output hides them', () => {
+    const names = buildAllTools(SANDBOX).map((tool) => tool.name);
+    expect(names.filter((name) => name === 'output_search')).toHaveLength(1);
+    expect(names.filter((name) => name === 'output_fetch')).toHaveLength(1);
+    const both = buildAllTools({ ...SANDBOX, OMC_OUTPUT_INDEX: '1' }).map((tool) => tool.name);
+    expect(both.filter((name) => name === 'output_search')).toHaveLength(1);
+    expect(buildAllTools({ OMC_ENABLE_TOOLS: 'sqlite' }).map((tool) => tool.name)).not.toContain('output_search');
+    const enabled = getEnabledTools('output', buildAllTools(SANDBOX)).map((tool) => tool.name);
+    expect(enabled).not.toContain('output_search');
+    expect(enabled).not.toContain('output_fetch');
+    expect(enabled).toContain('sandbox_run');
+  });
+
   it('are hidden by OMC_DISABLE_TOOLS=sandbox and only by it', () => {
     const tools = buildAllTools(SANDBOX);
     const disabled = getEnabledTools('sandbox', tools).map((tool) => tool.name);
@@ -90,17 +106,56 @@ describe('sandbox_run: a child process with a 30 s limit', () => {
     expect(replyText(reply)).toContain('exit 3');
   });
 
-  it('keeps the best chunks for intent of a large output, with its sha, within 3 000 bytes', async () => {
-    const reply = await call('sandbox_run', {
-      language: 'python',
-      code: "print('x'*100000+'NEEDLE')",
-      intent: 'NEEDLE',
-    });
+  it('finds a line in the middle of a large output, beyond its head and tail, with intent, within 3 000 bytes', async () => {
+    // About 32 KB of lines: the NEEDLE line is at about 16 KB, far from the 1 200-byte head and tail.
+    const code = 'for i in range(400):\n    print("filler", i, "x" * 60)\n    if i == 200:\n        print("NEEDLE in the middle")';
+    const reply = await call('sandbox_run', { language: 'python', code, intent: 'NEEDLE' });
     const text = replyText(reply);
     expect(reply.isError).toBeUndefined();
-    expect(text).toContain('NEEDLE');
+    expect(text).toContain('NEEDLE in the middle');
     expect(text).toMatch(SHA_IN_TEXT);
     expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+  });
+
+  it('centres the excerpt on the words that bring the most different terms, not on "in" inside "info"', async () => {
+    // One line of about 4 KB: "in" is a whole word only at the end, "info" holds it as a substring at the start.
+    const code = "print('info ' + 'z' * 2000 + ' connection error ' + 'z' * 2000 + ' in the pool')";
+    const reply = await call('sandbox_run', { language: 'python', code, intent: 'connection error in pool' });
+    const text = replyText(reply);
+    expect(text).toMatch(SHA_IN_TEXT);
+    expect(text).toContain('connection error');
+    expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+  });
+
+  it('keeps one copy of a repeated output: the same sha, and one hit in output_search', async () => {
+    const code = "print('dupmark ' + 'q' * 3500)";
+    const first = SHA_IN_TEXT.exec(replyText(await call('sandbox_run', { language: 'python', code })))?.[1];
+    const second = SHA_IN_TEXT.exec(replyText(await call('sandbox_run', { language: 'python', code })))?.[1];
+    expect(first).toBeDefined();
+    expect(second).toBe(first);
+    const hits = replyText(await call('output_search', { query: 'dupmark', source: 'run:' }));
+    expect(hits.match(new RegExp(`sha=${first}`, 'g'))).toHaveLength(1);
+  });
+
+  it('finds this run for intent when older runs fill the index with better matches', async () => {
+    const store = openStore('output', { stateRoot: getOmcRoot(validateWorkingDirectory()), retentionDays: 7 });
+    try {
+      // More older runs than the search reads as candidates, each matching `error` far more often than this run does.
+      for (let i = 0; i < 60; i += 1) {
+        add(store, { sourceKey: `run:older-${i}`, kind: 'run:bash', tool: 'sandbox_batch', text: `older run ${i}\n${'error '.repeat(300)}` });
+      }
+    } finally {
+      closeStore(store);
+    }
+    const code = 'for i in range(300):\n    print("line", i, "." * 40)\n    if i == 150:\n        print("error: the current run failed at line 150")';
+    const reply = await call('sandbox_run', { language: 'python', code, intent: 'error' });
+    expect(replyText(reply)).toContain('the current run failed at line 150');
+  });
+
+  it('lets the commands after one that reads stdin run in a bash program', async () => {
+    const reply = await call('sandbox_run', { language: 'bash', code: 'cat >/dev/null\necho done' });
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toBe('done');
   });
 
   it('gives the original of a large output back with output_fetch {sha}', async () => {
@@ -177,6 +232,11 @@ describe('sandbox_batch: commands in order, their outputs in the index, hits for
     expect(text).toMatch(/sha=[0-9a-f]{12} [\s\S]*gamma/);
   });
 
+  it('marks an output cut at 4 MB in its status line', async () => {
+    const reply = await call('sandbox_batch', { commands: ['head -c 4500000 /dev/zero | tr "\\0" x'] });
+    expect(replyText(reply)).toMatch(/\[1\] exit 0 cut at 4 MB sha=[0-9a-f]{12}/);
+  }, 60_000);
+
   it('says no hit for a query that no output of the batch contains', async () => {
     const reply = await call('sandbox_batch', { commands: ['echo alpha'], queries: ['zzqnomatchword'] });
     expect(replyText(reply)).toContain('query "zzqnomatchword": no hit');
@@ -235,6 +295,20 @@ describe('store_add: files, directories and URLs as doc: sources', () => {
     const image = await call('store_add', { url: 'https://example.com/image.png', label: 'web' });
     expect(image.isError).toBe(true);
     expect(replyText(image)).toContain('is not text');
+  });
+
+  it('refuses a redirect to the metadata range before a second request, and a reply over 2 MB without a content-length', async () => {
+    const redirect = vi.fn(async () => new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/' } }));
+    vi.stubGlobal('fetch', redirect);
+    const reply = await call('store_add', { url: 'https://example.com/redirect', label: 'hop' });
+    expect(reply.isError).toBe(true);
+    expect(replyText(reply)).toContain('blocked');
+    expect(redirect).toHaveBeenCalledTimes(1);
+
+    vi.stubGlobal('fetch', async () => new Response('x'.repeat(2 * 1024 * 1024 + 1), { headers: { 'content-type': 'text/plain' } }));
+    const big = await call('store_add', { url: 'https://example.com/big', label: 'big' });
+    expect(big.isError).toBe(true);
+    expect(replyText(big)).toContain('over 2097152 bytes');
   });
 
   it('refuses both path and url, a label with a space, and a path outside the project', async () => {

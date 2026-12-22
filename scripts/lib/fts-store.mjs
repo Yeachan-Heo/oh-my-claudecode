@@ -440,15 +440,20 @@ function ftsQuery(query) {
  * or `'recent'` (newest source first, then rank). Each hit has `sha`, `kind`, `session`, `agent`, `tool`,
  * `created` (ms), `ord` (chunk index in its source) and `text`.
  */
-export function search(store, query, { limit = DEFAULT_SEARCH_LIMIT, source = null, kind = null, since = null, sort = 'rank' } = {}) {
+export function search(store, query, { limit = DEFAULT_SEARCH_LIMIT, source = null, kind = null, since = null, sort = 'rank', shas = null } = {}) {
   if (typeof query !== 'string') throw new TypeError('search needs a query string');
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_LIMIT) throw new TypeError(`limit must be 1..${MAX_SEARCH_LIMIT}`);
   if (source !== null && !SOURCE_PREFIXES.has(source)) throw new TypeError('source must be tool:, run: or doc:');
   if (kind !== null && (typeof kind !== 'string' || kind === '')) throw new TypeError('kind must be a non-empty string or null');
   if (since !== null && !Number.isFinite(since)) throw new TypeError('since must be a timestamp in milliseconds or null');
   if (sort !== 'rank' && sort !== 'recent') throw new TypeError("sort must be 'rank' or 'recent'");
+  if (shas !== null && (!Array.isArray(shas) || shas.some((sha) => typeof sha !== 'string' || !SHA_PATTERN.test(sha)))) {
+    throw new TypeError('shas must be an array of 12-character sha prefixes or null');
+  }
   const match = ftsQuery(query);
-  if (!store || match === null) return [];
+  if (!store || match === null || shas?.length === 0) return [];
+  // The sha list is part of the SQL, so the candidates are the chunks of these sources only.
+  const shaClause = shas === null ? '' : `AND sources.sha IN (${shas.map(() => '?').join(', ')})`;
   return run(store, [], (db) => {
     const merged = new Map();
     for (const table of ['chunks_porter', 'chunks_trigram']) {
@@ -458,8 +463,9 @@ export function search(store, query, { limit = DEFAULT_SEARCH_LIMIT, source = nu
          FROM ${table} JOIN sources ON sources.id = CAST(${table}.source_id AS INTEGER)
          WHERE ${table} MATCH ? AND (? IS NULL OR substr(sources.kind, 1, length(?)) = ?)
            AND (? IS NULL OR sources.kind = ?) AND (? IS NULL OR sources.created >= ?)
+           ${shaClause}
          ORDER BY bm25(${table}) LIMIT ?`,
-      ).all(match, source, source, source, kind, kind, since, since, CANDIDATES_PER_TABLE);
+      ).all(match, source, source, source, kind, kind, since, since, ...(shas ?? []), CANDIDATES_PER_TABLE);
       rows.forEach((row, index) => {
         const key = `${row.sourceId}:${row.ord}`;
         const entry = merged.get(key) ?? { row, score: 0 };
