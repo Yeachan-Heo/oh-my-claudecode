@@ -118,6 +118,45 @@ describe('detectBrowser on macOS', () => {
   });
 });
 
+describe('detectBrowser on Windows', () => {
+  it('finds chrome.exe on PATH, splitting PATH with semicolons', () => {
+    const fsRoot = sandbox();
+    const tools = join(fsRoot, 'tools');
+    const exe = touch(join(tools, 'chrome.exe'));
+    const env = { PATH: `${join(fsRoot, 'empty')};${tools}` };
+    expect(detectBrowser({ fsRoot, env, platform: 'win32', home: join(fsRoot, 'home') })).toEqual({ name: 'Chrome', path: exe });
+  });
+
+  it('finds chrome.exe in Program Files', () => {
+    const fsRoot = sandbox();
+    const exe = touch(join(fsRoot, win32.join('C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe')));
+    const env = { ProgramFiles: 'C:\\Program Files' };
+    expect(detectBrowser({ fsRoot, env, platform: 'win32', home: join(fsRoot, 'home') })).toEqual({ name: 'Chrome', path: exe });
+  });
+
+  it('finds Chromium under LOCALAPPDATA', () => {
+    const fsRoot = sandbox();
+    const exe = touch(join(fsRoot, win32.join('C:\\Local', 'Chromium', 'Application', 'chrome.exe')));
+    const env = { LOCALAPPDATA: 'C:\\Local' };
+    expect(detectBrowser({ fsRoot, env, platform: 'win32', home: join(fsRoot, 'home') })).toEqual({ name: 'Chromium', path: exe });
+  });
+});
+
+describe('detectBrowser on macOS, system folders and PATH', () => {
+  it('finds an app bundle in /Applications', () => {
+    const fsRoot = sandbox();
+    const binary = touch(join(fsRoot, 'Applications', 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'));
+    expect(detectBrowser({ fsRoot, env: {}, platform: 'darwin', home: join(fsRoot, 'home') })).toEqual({ name: 'Chrome', path: binary });
+  });
+
+  it('finds a browser command on PATH', () => {
+    const fsRoot = sandbox();
+    const bin = join(fsRoot, 'bin');
+    const exe = touch(join(bin, 'google-chrome'));
+    expect(detectBrowser({ fsRoot, env: { PATH: bin }, platform: 'darwin', home: join(fsRoot, 'home') })).toEqual({ name: 'Chrome', path: exe });
+  });
+});
+
 describe('personal browser profile guard', () => {
   // The guard resolves symlinks, so each case builds its own home with the directories it needs.
   function homeWith(...dirs: string[]): string {

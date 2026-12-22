@@ -8,7 +8,7 @@
  */
 import { accessSync, constants, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join, resolve, win32 } from 'node:path';
+import { join, posix, resolve, win32 } from 'node:path';
 
 // Order of the search. The error message lists these names in this order.
 const BROWSERS = ['Chrome', 'Brave', 'Edge', 'Chromium', 'Chrome Canary'];
@@ -23,9 +23,10 @@ export function isExecutableFile(path) {
   }
 }
 
-/** Find an executable on PATH; returns its full path or null. */
-export function findOnPath(name, env = process.env) {
-  for (const dir of (env.PATH ?? '').split(delimiter)) {
+/** Find an executable on PATH; returns its full path or null. PATH is split with the separator of `platform`. */
+export function findOnPath(name, env = process.env, platform = process.platform) {
+  const separator = platform === 'win32' ? ';' : ':';
+  for (const dir of (env.PATH ?? '').split(separator)) {
     if (!dir) continue;
     const candidate = join(dir, name);
     if (isExecutableFile(candidate)) return candidate;
@@ -82,6 +83,15 @@ const WINDOWS = {
   'Chrome Canary': { roots: ['LOCALAPPDATA'], rel: ['Google', 'Chrome SxS', 'Application', 'chrome.exe'] },
 };
 
+// Executable names looked up on PATH on Windows. Chrome Canary has none: its executable is chrome.exe as well.
+const WINDOWS_NAMES = {
+  Chrome: ['chrome.exe'],
+  Brave: ['brave.exe'],
+  Edge: ['msedge.exe'],
+  Chromium: ['chromium.exe'],
+  'Chrome Canary': [],
+};
+
 // Executables inside a Playwright browser folder, per platform.
 const PLAYWRIGHT_BINARIES = {
   linux: ['chrome-linux/chrome'],
@@ -104,7 +114,7 @@ function candidatesFor(browser, { platform, fsRoot, home, env }) {
   if (platform === 'darwin') {
     const parts = DARWIN_APPS[browser];
     return {
-      names: [],
+      names: LINUX[browser].names,
       paths: [join(fsRoot, '/Applications', ...parts), join(home, 'Applications', ...parts)],
     };
   }
@@ -112,9 +122,10 @@ function candidatesFor(browser, { platform, fsRoot, home, env }) {
     const spec = WINDOWS[browser];
     const paths = [];
     for (const variable of spec.roots) {
-      if (env[variable]) paths.push(win32.join(env[variable], ...spec.rel));
+      // posix.join keeps the Windows separators of the value, so fsRoot can prefix a Windows path in tests.
+      if (env[variable]) paths.push(posix.join(fsRoot, win32.join(env[variable], ...spec.rel)));
     }
-    return { names: [], paths };
+    return { names: WINDOWS_NAMES[browser], paths };
   }
   return { names: [], paths: [] };
 }
@@ -161,7 +172,7 @@ export function detectBrowser({
   for (const browser of BROWSERS) {
     const { names, paths } = candidatesFor(browser, context);
     for (const name of names) {
-      const found = findOnPath(name, env);
+      const found = findOnPath(name, env, platform);
       if (found) return { name: browser, path: found };
     }
     for (const path of paths) {
