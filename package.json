@@ -147,10 +147,8 @@
   "optionalDependencies": {
     "baileys": "7.0.0-rc14",
     "mailauth": "^8.2.1",
+    "maxmind": "^5.1.1",
     "zca-js": "2.2.0"
-  },
-  "optionalDependencies": {
-    "maxmind": "^5.1.1"
   },
   "engines": {
     "node": "20.x || 22.x || 23.x || 24.x || 25.x || 26.x"
