@@ -21,6 +21,10 @@ const HISTORY_MAX_PAGES = 50;
 const DAY_MS = 24 * 60 * 60_000;
 
 export const SLACK_POLL_MS = 60_000;
+/** Refusals that stop a channel for the run: it is not asked again, and it does not hold back the live run. */
+const STOPPED_REASONS: ReadonlySet<SlackFailure> = new Set<SlackFailure>([
+  'channel_private', 'channel_external', 'archived', 'channel_not_found', 'not_in_channel',
+]);
 
 export type SlackFailure =
   | 'scope_refused'
@@ -337,7 +341,7 @@ export interface SlackSourceOptions {
 
 /**
  * Polls the channels until `stop()`. A channel that turned private, shared with another organisation, archived or was
- * deleted is stopped and not asked again. A rate limit waits for the time Slack gives. Other failures are logged and the
+ * deleted or no longer has the app in it is stopped for the run and not asked again: it does not hold back the live run. A rate limit waits for the time Slack gives. Other failures are logged and the
  * next turn tries again.
  *
  * Two progress records: `read` (this run, moved as events are delivered) keeps a message from being delivered twice
@@ -365,6 +369,8 @@ export class SlackSource implements ChatSource {
     let channels = [...this.options.channels];
     let historyRead = false;
     while (!this.stopped && channels.length > 0) {
+      // A pass is clean when every channel still polled was read without an error.
+      let clean = true;
       for (const channel of [...channels]) {
         if (this.stopped) return;
         try {
@@ -382,25 +388,26 @@ export class SlackSource implements ChatSource {
         } catch (error) {
           if (!(error instanceof SlackError)) {
             // A network error, a timeout or a body that is not JSON: the next turn tries again.
+            clean = false;
             this.options.log(`Reading #${channel.name} failed: ${error instanceof Error ? error.message : String(error)}.`);
           } else if (error.reason === 'rate_limited') {
+            clean = false;
             const seconds = Number(error.detail.retry_after_s) || this.options.pollMs / 1000;
             this.options.log(`Slack limited the reads; waiting ${seconds}s.`);
             await this.sleep(seconds * 1000);
-          } else if (
-            error.reason === 'channel_private' || error.reason === 'channel_external' || error.reason === 'archived' || error.reason === 'channel_not_found'
-          ) {
-            this.options.log(`Stopped #${channel.name}: ${error.reason}.`);
+          } else if (STOPPED_REASONS.has(error.reason)) {
+            this.options.log(error.reason === 'not_in_channel'
+              ? `Stopped #${channel.name}: the app is not in it. Invite the app and restart the source to read it.`
+              : `Stopped #${channel.name}: ${error.reason}.`);
             channels = channels.filter(candidate => candidate.id !== channel.id);
-          } else if (error.reason === 'not_in_channel') {
-            this.options.log(`Not reading #${channel.name}: invite the app to the channel.`);
           } else {
+            clean = false;
             this.options.log(`Reading #${channel.name} failed: ${error.reason}.`);
           }
         }
       }
-      // The first pass has read every channel's history: what comes after is live.
-      if (!historyRead) {
+      // A pass that read every channel without an error has read the history: what comes after is live. A stop does not count.
+      if (clean && !this.stopped && !historyRead) {
         historyRead = true;
         onCaughtUp?.();
       }

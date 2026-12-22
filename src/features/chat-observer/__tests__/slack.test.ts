@@ -487,6 +487,65 @@ describe('Slack threads', () => {
     expect(logs.some(message => message.includes('fetch failed'))).toBe(true);
   });
 
+  it('calls onCaughtUp only after a whole pass read every channel, so a rate-limited backfill is read before the live run', async () => {
+    const trace: string[] = [];
+    let history = 0;
+    let source: SlackSource | undefined;
+    const { fetch } = slackApi({
+      'conversations.info': { body: publicChannel('C1', 'general') },
+      'conversations.history': () => {
+        history += 1;
+        if (history === 1) return { status: 429, body: {}, retryAfter: '0' };
+        if (history === 2) return { body: { ok: true, messages: [{ ts: '1734516100.000100', user: 'U1', text: 'Read late' }] } };
+        void source?.stop();
+        return { body: { ok: true, messages: [] } };
+      },
+    });
+    source = new SlackSource({
+      token: BOT_TOKEN, channels: [{ id: 'C1', name: 'general' }], windowStart: 1_734_510_000_000, pollMs: 1, progress: {}, saveProgress: () => undefined, fetch, log: () => undefined,
+    });
+    await source.start(event => trace.push(event.text), () => trace.push('caught-up'));
+    expect(trace).toEqual(['Read late', 'caught-up']);
+  });
+
+  it('does not call onCaughtUp when the source is stopped while it reads the last channel', async () => {
+    const trace: string[] = [];
+    let source: SlackSource | undefined;
+    const { fetch } = slackApi({
+      'conversations.info': { body: publicChannel('C1', 'general') },
+      'conversations.history': () => {
+        void source?.stop();
+        return { body: { ok: true, messages: [] } };
+      },
+    });
+    source = new SlackSource({
+      token: BOT_TOKEN, channels: [{ id: 'C1', name: 'general' }], windowStart: 1_734_510_000_000, pollMs: 1, progress: {}, saveProgress: () => undefined, fetch, log: () => undefined,
+    });
+    await source.start(() => undefined, () => trace.push('caught-up'));
+    expect(trace).toEqual([]);
+  });
+
+  it('stops a channel the app is not in for the run, so it does not hold back the live run', async () => {
+    const trace: string[] = [];
+    let source: SlackSource | undefined;
+    let general = 0;
+    const { fetch } = slackApi({
+      'conversations.info': (url) => ({ body: publicChannel(url.searchParams.get('channel') ?? '', url.searchParams.get('channel') === 'C1' ? 'general' : 'random') }),
+      'conversations.history': (url) => {
+        if (url.searchParams.get('channel') === 'C1') return { body: { ok: false, error: 'not_in_channel' } };
+        general += 1;
+        if (general === 2) void source?.stop();
+        return { body: { ok: true, messages: [] } };
+      },
+    });
+    source = new SlackSource({
+      token: BOT_TOKEN, channels: [{ id: 'C1', name: 'general' }, { id: 'C2', name: 'random' }], windowStart: 1_734_510_000_000, pollMs: 1, progress: {}, saveProgress: () => undefined, fetch, log: () => undefined,
+    });
+    await source.start(() => undefined, () => trace.push('caught-up'));
+    expect(trace).toEqual(['caught-up']);
+    expect(general).toBe(2);
+  });
+
   it('waits for the time Slack asks for before it asks again', async () => {
     const times: number[] = [];
     let source: SlackSource | undefined;
