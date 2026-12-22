@@ -13,7 +13,6 @@ import { listTranscripts, readTranscript } from '../../../scripts/lib/transcript
 import {
   CODEX_INJECTED_PREFIXES,
   MAXIMUM_PROMPT_CHARACTERS,
-  OWNER_ENTRYPOINTS,
   agentWrittenPrompts,
   isOwnerTyped,
   localMinute,
@@ -42,7 +41,6 @@ export function parseOptions(argv) {
       start: { type: 'string' },
       end: { type: 'string' },
       since: { type: 'string' },
-      entrypoints: { type: 'string' },
     },
   });
   if (!values.out) throw new Error('--out DIR is required');
@@ -53,10 +51,7 @@ export function parseOptions(argv) {
     if (day !== undefined && !DAY_PATTERN.test(day)) throw new Error('--start and --end take a day, YYYY-MM-DD');
   }
   if (values.since !== undefined && !SINCE_PATTERN.test(values.since)) throw new Error('--since takes a local minute, YYYY-MM-DD HH:MM');
-  const entrypoints = values.entrypoints === undefined
-    ? OWNER_ENTRYPOINTS
-    : values.entrypoints.split(',').map((item) => item.trim()).filter(Boolean);
-  return { out: resolve(values.out), days, start: values.start, end: values.end, since: values.since, entrypoints };
+  return { out: resolve(values.out), days, start: values.start, end: values.end, since: values.since };
 }
 
 // Local midnight of a YYYY-MM-DD day, moved by `addDays`, in epoch milliseconds. The window ends at the midnight after --end, so --end is inside it.
@@ -127,7 +122,7 @@ function readCodexSession(file) {
 
 // One Claude Code transcript: the owner-typed user entries, and the text of its assistant records (text blocks and tool inputs) joined per
 // record, so a fingerprint that spans blocks of one record is found.
-async function readClaudeTranscript(file, entrypoints) {
+async function readClaudeTranscript(file) {
   const { entries } = await readTranscript(file, { dedupeUserPrompts: true, withInput: true });
   const prompts = [];
   const records = new Map();
@@ -135,7 +130,7 @@ async function readClaudeTranscript(file, entrypoints) {
   for (const entry of entries) {
     const epoch = Date.parse(entry.ts ?? '');
     if (!Number.isFinite(epoch)) continue;
-    if (entry.kind === 'user' && isOwnerTyped(entry, entrypoints)) {
+    if (entry.kind === 'user' && isOwnerTyped(entry)) {
       const text = stripMemoryTags(ownerTextOf(entry.text ?? '') ?? '');
       if (text) prompts.push({ epoch, tool: 'claude', project, session: entry.sessionId ?? basename(file, '.jsonl'), text });
     } else if (entry.role === 'assistant' && (entry.kind === 'text' || entry.kind === 'tool_use')) {
@@ -160,7 +155,7 @@ export async function collectPrompts(options, window) {
   for (const item of files) {
     const part = item.source === 'codex'
       ? readCodexSession(item.file)
-      : await readClaudeTranscript(item.file, options.entrypoints);
+      : await readClaudeTranscript(item.file);
     for (const prompt of part.prompts) {
       // A forked or branched session copies its earlier turns, with the same timestamps, into a transcript of its own: one copy counts.
       const key = `${prompt.tool}\u0000${prompt.epoch}\u0000${prompt.text}`;

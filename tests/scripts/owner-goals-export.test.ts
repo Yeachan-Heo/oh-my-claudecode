@@ -383,11 +383,13 @@ describe('owner-goals export: owner prompts', () => {
     expect(exclude).not.toMatch(/^\/docs\/$/m);
   });
 
-  it('refuses --start without --end and an unknown --since format', () => {
+  it('refuses --start without --end, an unknown --since format and an option the export does not have', () => {
     const start = runExport(['--start', '2026-12-01'], { allowFailure: true });
     expect(start.status).toBe(1);
     const since = runExport(['--since', 'yesterday'], { allowFailure: true });
     expect(since.status).toBe(1);
+    const entrypoints = runExport(['--entrypoints', 'cli'], { allowFailure: true });
+    expect(entrypoints.status).toBe(1);
     expect(existsSync(join(out, 'owner-prompts.md'))).toBe(false);
   });
 });
