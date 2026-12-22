@@ -62,6 +62,37 @@ describe('task_list registration', () => {
   });
 });
 
+// The gate of a task is in the schema and checked only with OMC_GRAPH_WAITS=1, which the server reads when it starts.
+describe('task_list gate field follows the switch of gate nodes', () => {
+  const SAVED_WAITS = process.env.OMC_GRAPH_WAITS;
+  const gated = [{ content: 'Wait', status: 'pending', gate: { type: 'timer', until: '2026-12-18T10:00:00.000Z' } }];
+  async function loadTool(waits: string | undefined) {
+    if (waits === undefined) delete process.env.OMC_GRAPH_WAITS;
+    else process.env.OMC_GRAPH_WAITS = waits;
+    vi.resetModules();
+    return (await import('../tools/task-list-tools.js')).taskListTool;
+  }
+  afterEach(() => {
+    if (SAVED_WAITS === undefined) delete process.env.OMC_GRAPH_WAITS;
+    else process.env.OMC_GRAPH_WAITS = SAVED_WAITS;
+  });
+
+  it('is not in the schema and does not refuse a list that carries one without the switch', async () => {
+    const tool = await loadTool(undefined);
+    expect(tool.schema.items.parse(gated)?.[0]).not.toHaveProperty('gate');
+    expect((await tool.handler({ items: gated })).isError).not.toBe(true);
+  });
+
+  it('is in the schema, and a gate that is not valid is refused with the gate named in the error', async () => {
+    const tool = await loadTool('1');
+    expect(tool.schema.items.parse(gated)?.[0]).toHaveProperty('gate');
+    const bad = await tool.handler({ items: [{ content: 'Run', status: 'pending', gate: { type: 'gh_run', id: 'abc' } }] });
+    expect(bad.isError).toBe(true);
+    expect(bad.content[0].text).toContain('gate');
+    expect((await tool.handler({ items: gated })).isError).not.toBe(true);
+  });
+});
+
 // The in-process server (createOmcSession, omcToolsServer, getOmcToolNames) has its own tool aggregate next to the standalone registry.
 describe('task_list in the in-process MCP server', () => {
   const SAVED_DISABLE = process.env.OMC_DISABLE_TOOLS;

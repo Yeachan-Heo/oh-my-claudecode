@@ -119,6 +119,34 @@ describe("gate prompter poll", () => {
   });
 });
 
+describe("gate prompter diagnosis", () => {
+  it("reports a diagnosis once per change, not on every poll", () => {
+    const runsRoot = makeRunsRoot("run-gate-files");
+    let reply: { status: number | null; stdout: string; stderr: string } = { status: 1, stdout: "", stderr: "boom" };
+    const lines: string[] = [];
+    const prompter = createGatePrompter({
+      runsRoot,
+      runId: "run-gate-files",
+      ghRunner: () => reply,
+      reporter: (line) => void lines.push(line),
+    });
+    prompter.open(request(), START);
+    expect(prompter.poll(request(), START + MIN)).toBeNull();
+    expect(prompter.poll(request(), START + 2 * MIN)).toBeNull();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("gh call failed");
+
+    reply = { status: null, stdout: "", stderr: "" };
+    expect(prompter.poll(request(), START + 3 * MIN)).toBeNull();
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain("gh unavailable");
+
+    reply = { status: 0, stdout: JSON.stringify({ state: "OPEN" }), stderr: "" };
+    expect(prompter.poll(request(), START + 4 * MIN)).toBeNull();
+    expect(lines).toHaveLength(2);
+  });
+});
+
 describe("gate decision file", () => {
   it("a satisfied decision written by gate check is seen by poll even while gh says open", () => {
     const runsRoot = makeRunsRoot("run-gate-files");

@@ -203,9 +203,9 @@ async function defaultAction() {
     return;
   }
 
-  // `refine` is registered only with OMC_REFINE=1, and then the command parser takes it before this action. Here it is an unknown command, not a prompt for Claude.
-  if (args[0] === 'refine') {
-    console.error("error: unknown command 'refine'");
+  // `refine` and `gate` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
+  if (args[0] === 'refine' || args[0] === 'gate') {
+    console.error(`error: unknown command '${args[0]}'`);
     process.exit(1);
   }
 
