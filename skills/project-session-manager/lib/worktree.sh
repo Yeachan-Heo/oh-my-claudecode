@@ -177,6 +177,54 @@ psm_create_feature_worktree() {
     return 0
 }
 
+# Write the output of a command to a file inside a worktree. The worktree comes
+# from a pull request, so its .psm directory or the target file may be a symlink
+# pointing outside the repo, or a directory may sit where the file goes.
+#
+# Usage: psm_write_worktree_file <worktree_path> <relative_path> <command> [args...]
+#
+# Returns 3 (after printing error|...) when a symlink or file sits where the
+# directory must be, or a directory sits where the file must be; nothing is
+# written then. Returns 1 when the command or the write fails. Otherwise the
+# output goes to a temp file in the target directory and is moved over the
+# target. A symlink at the target is replaced, never written through.
+psm_write_worktree_file() {
+    local worktree_path="$1"
+    local rel_path="$2"
+    shift 2
+
+    local dir="$worktree_path"
+    if [[ "$rel_path" == */* ]]; then
+        dir="${worktree_path}/${rel_path%/*}"
+        if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+            echo "error|Refusing to write ${rel_path}: ${rel_path%/*} is a symlink or file in the worktree" >&2
+            return 3
+        fi
+        mkdir -p -- "$dir" || return 1
+    fi
+
+    local target="${worktree_path}/${rel_path}"
+    if [[ -d "$target" && ! -L "$target" ]]; then
+        echo "error|Refusing to write ${rel_path}: a directory is in its place" >&2
+        return 3
+    fi
+
+    local tmp rc=0
+    tmp=$(mktemp "${dir}/.${rel_path##*/}.XXXXXX") || return 1
+    "$@" > "$tmp" || rc=$?
+    if [[ $rc -eq 0 && -L "$target" ]]; then
+        rm -f -- "$target" || rc=$?
+    fi
+    if [[ $rc -eq 0 ]]; then
+        mv -f -- "$tmp" "$target" || rc=$?
+    fi
+    if [[ $rc -ne 0 ]]; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    return 0
+}
+
 # Remove a worktree
 # Usage: psm_remove_worktree <local_repo> <worktree_path>
 psm_remove_worktree() {

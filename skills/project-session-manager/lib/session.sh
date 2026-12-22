@@ -140,21 +140,21 @@ psm_session_count() {
     jq -r '.sessions | length' "$PSM_SESSIONS"
 }
 
-# Write session metadata file in worktree
+# Write session metadata file in worktree (no write through a symlink; see psm_write_worktree_file)
 # Usage: psm_write_session_metadata <worktree_path> <session_json>
 psm_write_session_metadata() {
     local worktree_path="$1"
     local session_json="$2"
 
-    echo "$session_json" > "${worktree_path}/.psm-session.json"
+    psm_write_worktree_file "$worktree_path" ".psm-session.json" echo "$session_json"
 }
 
-# Read session metadata from worktree
+# Read session metadata from worktree; a symlink is treated as absent
 psm_read_session_metadata() {
     local worktree_path="$1"
     local meta_file="${worktree_path}/.psm-session.json"
 
-    if [[ -f "$meta_file" ]]; then
+    if [[ -f "$meta_file" && ! -L "$meta_file" ]]; then
         cat "$meta_file"
     fi
 }

@@ -222,7 +222,7 @@ Parse `{{ARGUMENTS}}` to determine:
 
 5. **Create session metadata**:
    ```bash
-   cat > "$worktree_path/.psm-session.json" << EOF
+   psm_write_worktree_file "$worktree_path" .psm-session.json cat << EOF
    {
      "id": "$project_alias:pr-$pr_number",
      "type": "review",
@@ -477,7 +477,7 @@ Parse `{{ARGUMENTS}}` to determine:
 
 2. **Read session metadata**:
    ```bash
-   cat .psm-session.json 2>/dev/null
+   [[ ! -L .psm-session.json ]] && cat .psm-session.json 2>/dev/null
    ```
 
 3. **Show status**:

@@ -267,9 +267,9 @@ cmd_review() {
 
     # Render PR review context file into the worktree so Claude starts with full task context
     local context_rel=".psm/review.md"
-    local context_file="${worktree_path}/${context_rel}"
-    mkdir -p "$(dirname "$context_file")"
-    if ! psm_render_template "$SCRIPT_DIR/templates/pr-review.md" \
+    local context_rc=0
+    psm_write_worktree_file "$worktree_path" "$context_rel" \
+            psm_render_template "$SCRIPT_DIR/templates/pr-review.md" \
             "PR_NUMBER=${pr_number}" \
             "PR_TITLE=${pr_title}" \
             "PR_AUTHOR=${pr_author}" \
@@ -278,7 +278,11 @@ cmd_review() {
             "BASE_BRANCH=${base_branch}" \
             "PR_BODY=${pr_body}" \
             "CHANGED_FILES=${changed_files}" \
-            > "$context_file"; then
+            || context_rc=$?
+    if [[ $context_rc -eq 3 ]]; then
+        psm_remove_worktree "$local_path" "$worktree_path" >/dev/null || log_error "Could not remove $worktree_path; delete it by hand"
+        return 1
+    elif [[ $context_rc -ne 0 ]]; then
         log_warn "Failed to render review template; Claude will start without task context"
         context_rel=""
     fi
@@ -448,16 +452,20 @@ cmd_fix() {
 
     # Render issue fix context file into the worktree so Claude starts with full task context
     local fix_context_rel=".psm/fix.md"
-    local fix_context_file="${worktree_path}/${fix_context_rel}"
-    mkdir -p "$(dirname "$fix_context_file")"
-    if ! psm_render_template "$SCRIPT_DIR/templates/issue-fix.md" \
+    local context_rc=0
+    psm_write_worktree_file "$worktree_path" "$fix_context_rel" \
+            psm_render_template "$SCRIPT_DIR/templates/issue-fix.md" \
             "ISSUE_NUMBER=${issue_number}" \
             "ISSUE_TITLE=${issue_title}" \
             "ISSUE_URL=${issue_url}" \
             "ISSUE_LABELS=${issue_labels}" \
             "ISSUE_BODY=${issue_body}" \
             "BRANCH_NAME=${branch_name}" \
-            > "$fix_context_file"; then
+            || context_rc=$?
+    if [[ $context_rc -eq 3 ]]; then
+        psm_remove_worktree "$local_path" "$worktree_path" >/dev/null || log_error "Could not remove $worktree_path; delete it by hand"
+        return 1
+    elif [[ $context_rc -ne 0 ]]; then
         log_warn "Failed to render issue fix template; Claude will start without task context"
         fix_context_rel=""
     fi
@@ -727,7 +735,7 @@ cmd_status() {
 
     if [[ "$cwd" == "$worktree_root"* ]]; then
         local meta_file="${cwd}/.psm-session.json"
-        if [[ -f "$meta_file" ]]; then
+        if [[ -f "$meta_file" && ! -L "$meta_file" ]]; then
             cat "$meta_file" | jq .
             return 0
         fi
