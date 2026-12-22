@@ -14,6 +14,7 @@ import { ttsTool } from '../tts/tool.js';
 import { generateMusicTool } from '../media/music.js';
 import { musicGenerateTool, videoGenerateTool } from '../media/tool.js';
 import { listJobs } from '../../../scripts/lib/media-jobs.mjs';
+import { LETTA_WAV_MAX_CHARS } from '../tts/providers/letta.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { lettaVideoAdapter } from '../../../scripts/lib/media-letta.mjs';
 import { providerChain, readMediaConfig, saveDownload } from '../../../scripts/lib/media-providers.mjs';
@@ -236,6 +237,14 @@ describe('letta speech provider of tts', () => {
     expect(existsSync(join(projectRoot, 'a.mp3'))).toBe(false);
   });
 
+  it('skips Letta for a wav text longer than the wav limit, before any request', async () => {
+    const result = await run(ttsTool, { text: 'x'.repeat(LETTA_WAV_MAX_CHARS + 1), output_path: 'long.wav', voice_id: VOICE });
+
+    expect(result.isError).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(existsSync(join(projectRoot, 'long.wav'))).toBe(false);
+  });
+
   it('refuses word timings when output_path is itself the .json file, which would overwrite the audio', async () => {
     fetchMock.mockResolvedValueOnce(timedReply());
     const result = await run(ttsTool, { text: 'Hello', output_path: 'a.json', voice_id: VOICE, with_timestamps: true });
@@ -413,6 +422,28 @@ describe('letta video provider of video_generate', () => {
       lettaVideoAdapter.start({ kind: 'video', prompt: 'a fox', config, env: { OMC_VIDEO_PROVIDER: 'letta', LETTA_BASE_URL: BASE } }),
     ).rejects.toThrow(/Authenticate with Letta Cloud/);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reads a 429 or a 502 during the poll as running, so the attempt deadline alone ends the wait', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('{"message":"slow"}', { status: 429 }));
+    fetchMock.mockResolvedValueOnce(new Response('{"message":"boom"}', { status: 502 }));
+    fetchMock.mockResolvedValueOnce(jsonReply({ status: 'completed' }));
+
+    const handle = { base: BASE, id: 'vid1' };
+    expect(await lettaVideoAdapter.poll(handle, { env: env() })).toEqual({ state: 'running' });
+    expect(await lettaVideoAdapter.poll(handle, { env: env() })).toEqual({ state: 'running' });
+    expect(await lettaVideoAdapter.poll(handle, { env: env() })).toEqual({ state: 'done' });
+  });
+
+  it('marks a failure after the POST was sent as paid, so the worker ends the job and does not start another provider', async () => {
+    fetchMock.mockResolvedValueOnce(jsonReply(models));
+    fetchMock.mockResolvedValueOnce(new Response('{"message":"boom"}', { status: 500 }));
+
+    const error = await lettaVideoAdapter
+      .start({ kind: 'video', prompt: 'a fox', params: { duration: 6 }, config, env: env() })
+      .catch((caught) => caught);
+
+    expect(error).toMatchObject({ status: 500, paid: true, retryable: false });
   });
 
   it('is chosen only by OMC_VIDEO_PROVIDER=letta and never for music', () => {
