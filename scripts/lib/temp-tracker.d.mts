@@ -30,6 +30,17 @@ export declare function classifyTempFile(
 
 export declare function tempPathsOfToolCall(toolName: string, toolInput: unknown, toolResponse: unknown): string[];
 
+export declare function trackToolCallTempFiles(options: {
+  stateDir: string;
+  sessionId: string;
+  toolName: string;
+  toolInput: unknown;
+  toolResponse: unknown;
+  scratchpadDir?: string;
+  projectDir?: string;
+  now?: Date;
+}): void;
+
 export declare function readTempTracked(file: string): TempTrackedFile;
 
 export declare function writeTempTracked(file: string, data: { endedAt?: string | null; entries: TempEntry[] }): void;

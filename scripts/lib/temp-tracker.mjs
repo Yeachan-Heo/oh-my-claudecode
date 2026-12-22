@@ -83,7 +83,7 @@ export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, 
     if (scratchpadDir && isInside(realpathOr(scratchpadDir), path)) return null;
     if (projectDir && isInside(realpathOr(projectDir), path)) return null;
     if (inGitTree(root, path)) return null;
-    return { category, path, inode: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
+    return { category, path, ...identityOf(stat) };
   } catch {
     return null;
   }
@@ -112,6 +112,55 @@ export function tempPathsOfToolCall(toolName, toolInput, toolResponse) {
     return first ? [first] : [];
   }
   return [];
+}
+
+// A row's identity of its file: device, inode, birth time (undefined when the filesystem reports none; Node then gives 0), size and mtime.
+function identityOf(stat) {
+  return { dev: stat.dev, inode: stat.ino, birthtimeMs: stat.birthtimeMs > 0 ? stat.birthtimeMs : undefined, size: stat.size, mtimeMs: stat.mtimeMs };
+}
+
+// Whether the file with this identity is the file a row tracks: the same inode, and the same device and birth time when the row keeps them.
+function sameFile(entry, identity) {
+  return entry.inode === identity.inode && (entry.dev === undefined || entry.dev === identity.dev) && (entry.birthtimeMs === undefined || entry.birthtimeMs === identity.birthtimeMs);
+}
+
+// Refreshes the rows of files a tool call rewrote, where the file is still the one the row tracks. An Edit or a Write update names its path, so
+// the rows of that path are refreshed. A Bash call names no path, so it refreshes the rows that keep a birth time: a row without one keeps size and
+// mtime as its identity, and a file that Bash rewrote is then dropped at the sweep. A replaced file (another inode, device or birth time) is never refreshed.
+function refreshTempFiles(stateDir, path) {
+  for (const file of listSessionFiles(stateDir)) {
+    const data = readTempTracked(file);
+    let changed = false;
+    for (const entry of data.entries) {
+      if (path === undefined ? entry.birthtimeMs === undefined : entry.path !== path) continue;
+      let stat;
+      try {
+        stat = lstatSync(entry.path);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile()) continue;
+      const identity = identityOf(stat);
+      if (!sameFile(entry, identity) || (entry.size === identity.size && entry.mtimeMs === identity.mtimeMs)) continue;
+      Object.assign(entry, identity);
+      changed = true;
+    }
+    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: data.entries });
+  }
+}
+
+/**
+ * Records what one PostToolUse call did to temp files: a file it created is tracked (tempPathsOfToolCall), and the rows of a file it rewrote
+ * are refreshed (an Edit or a Write update of a tracked path; any Bash call, see refreshTempFiles). Untracked paths are never added here.
+ */
+export function trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse, scratchpadDir, projectDir, now }) {
+  for (const filePath of tempPathsOfToolCall(toolName, toolInput, toolResponse)) {
+    trackTempFile({ stateDir, sessionId, filePath, scratchpadDir, projectDir, now });
+  }
+  if (toolName === 'Bash') refreshTempFiles(stateDir, undefined);
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  const rewritten = toolName === 'Edit' || (toolName === 'Write' && toolResponse?.type === 'update');
+  if (rewritten && typeof input.file_path === 'string') refreshTempFiles(stateDir, realpathOr(input.file_path));
 }
 
 function sessionFile(stateDir, sessionId) {
@@ -172,21 +221,13 @@ export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchp
   const data = readTempTracked(file);
   const tracked = data.entries.find((entry) => entry.path === hit.path);
   if (tracked) {
-    if (tracked.inode === hit.inode && tracked.size === hit.size && tracked.mtimeMs === hit.mtimeMs) return false;
+    if (sameFile(tracked, hit) && tracked.size === hit.size && tracked.mtimeMs === hit.mtimeMs) return false;
     // The path was created again, so the row takes the identity of the file now on disk.
-    Object.assign(tracked, { inode: hit.inode, size: hit.size, mtimeMs: hit.mtimeMs, trackedAt: now.toISOString() });
+    Object.assign(tracked, hit, { trackedAt: now.toISOString() });
     writeTempTracked(file, { endedAt: null, entries: data.entries });
     return true;
   }
-  data.entries.push({
-    path: hit.path,
-    inode: hit.inode,
-    size: hit.size,
-    mtimeMs: hit.mtimeMs,
-    category: hit.category,
-    trackedAt: now.toISOString(),
-    sessionId,
-  });
+  data.entries.push({ ...hit, trackedAt: now.toISOString(), sessionId });
   // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
   writeTempTracked(file, { endedAt: null, entries: data.entries });
   return true;
@@ -247,7 +288,10 @@ function dropReason(entry) {
     return 'missing';
   }
   if (!stat.isFile()) return 'not a regular file';
-  if (stat.ino !== entry.inode) return 'inode changed';
+  const current = identityOf(stat);
+  if (current.inode !== entry.inode) return 'inode changed';
+  if (entry.dev !== undefined && current.dev !== entry.dev) return 'device changed';
+  if (entry.birthtimeMs !== undefined && current.birthtimeMs !== entry.birthtimeMs) return 'birth time changed';
   // An inode number is reused on many filesystems, so a replaced file is recognised by its content metadata too.
   if (stat.size !== entry.size) return 'size changed';
   if (entry.mtimeMs !== undefined && stat.mtimeMs !== entry.mtimeMs) return 'mtime changed';

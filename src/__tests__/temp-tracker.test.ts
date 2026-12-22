@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   existsSync,
@@ -112,6 +112,102 @@ describe('classifyTempFile', () => {
     expect(classifyTempFile(makeFile('test_g.py', join(root, 'repo', 'src')), { tmpRoot: root })).toBeNull();
     // Control: a sibling directory without a .git entry is tracked.
     expect(classifyTempFile(makeFile('test_h.py', join(root, 'nogit', 'src')), { tmpRoot: root })?.category).toBe('test');
+  });
+});
+
+describe('tracked files rewritten by tool calls (real PostToolUse hook)', () => {
+  const POST_SCRIPT = join(process.cwd(), 'scripts', 'post-tool-verifier.mjs');
+  const SID = 'sHook';
+  let project: string;
+  let hookStateDir: string;
+  let work: string;
+
+  beforeEach(() => {
+    project = join(root, 'proj');
+    initProject(project);
+    hookStateDir = join(project, '.omc', 'state');
+    work = join(root, 'work');
+    mkdirSync(work, { recursive: true });
+    mkdirSync(join(root, 'home'), { recursive: true });
+  });
+
+  // One PostToolUse call of the hook, with tracking switched on.
+  function hook(toolName: string, toolInput: Record<string, unknown>, toolResponse: unknown): void {
+    spawnSync(process.execPath, [POST_SCRIPT], {
+      input: JSON.stringify({
+        hook_event_name: 'PostToolUse',
+        session_id: SID,
+        cwd: project,
+        tool_name: toolName,
+        tool_input: toolInput,
+        tool_response: toolResponse,
+      }),
+      cwd: project,
+      env: { ...process.env, HOME: join(root, 'home'), OMC_TEMP_CLEANUP: 'track' },
+      encoding: 'utf8',
+    });
+  }
+
+  function hookEntries(): TempEntry[] {
+    const file = join(hookStateDir, 'sessions', SID, 'temp-tracked.json');
+    return existsSync(file) ? readTempTracked(file).entries : [];
+  }
+
+  function endSession(): void {
+    sweepTempCleanup({ stateDir: hookStateDir, endingSessionId: SID });
+  }
+
+  it('deletes a file that Write created and then Write (update) and Edit rewrote', () => {
+    const file = join(work, 'test_write.py');
+    writeFileSync(file, 'x');
+    hook('Write', { file_path: file }, { type: 'create' });
+    expect(hookEntries().map((entry) => entry.path)).toEqual([realpathSync(file)]);
+
+    writeFileSync(file, 'second version, longer');
+    hook('Write', { file_path: file }, { type: 'update' });
+    writeFileSync(file, 'third version, longer still');
+    hook('Edit', { file_path: file }, {});
+
+    endSession();
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it('tracks a mktemp file and keeps it through a Bash redirection into it', () => {
+    const file = join(work, 'test_run.abcd');
+    writeFileSync(file, '');
+    hook('Bash', { command: 'mktemp /tmp/test_run.XXXX' }, { stdout: `${file}\n` });
+    expect(hookEntries()).toHaveLength(1);
+
+    writeFileSync(file, 'written by a redirection');
+    hook('Bash', { command: `echo x > ${file}` }, { stdout: '' });
+
+    // Without a birth time the size and mtime are the identity, so the rewritten file is kept (dropped from tracking), as the docs say.
+    const hasBirthTime = lstatSync(file).birthtimeMs > 0;
+    endSession();
+    expect(existsSync(file)).toBe(!hasBirthTime);
+  });
+
+  it('drops a file that another file replaced at its path, and keeps the replacement', () => {
+    const file = join(work, 'test_swap.py');
+    writeFileSync(file, 'x');
+    hook('Write', { file_path: file }, { type: 'create' });
+
+    rmSync(file);
+    writeFileSync(file, 'a foreign file of another size');
+    hook('Edit', { file_path: file }, {});
+    hook('Bash', { command: 'true' }, { stdout: '' });
+
+    endSession();
+    expect(readFileSync(file, 'utf8')).toBe('a foreign file of another size');
+    expect(hookEntries()).toHaveLength(0);
+  });
+
+  it('does not add an untracked path on Edit or on a Write update', () => {
+    const file = join(work, 'test_untracked.py');
+    writeFileSync(file, 'x');
+    hook('Edit', { file_path: file }, {});
+    hook('Write', { file_path: file }, { type: 'update' });
+    expect(hookEntries()).toHaveLength(0);
   });
 });
 
