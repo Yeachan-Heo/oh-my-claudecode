@@ -1,11 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmuxExec } from '../../cli/tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { findSessionForPane, panePid, respawnPane, startClaudeSession, verifySessionLink } from '../session-link.js';
+import { defaultTmuxSocket, findSessionForPane, panePid, respawnPane, startClaudeSession, verifySessionLink } from '../session-link.js';
 import { fakeClock, makeRepo, TEST_TMUX_SOCKET, writeMarker } from './helpers.js';
 
 vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
@@ -96,6 +97,85 @@ describe('SessionStart marker carries the tmux pane', () => {
     const marker = JSON.parse(readFileSync(markerPath, 'utf-8')) as Record<string, unknown>;
     expect(marker).not.toHaveProperty('tmux_pane');
     expect(marker).not.toHaveProperty('tmux_socket');
+  });
+});
+
+describe('session link: stale markers and socket spelling', () => {
+  let repo: string;
+  let omcRoot: string;
+
+  beforeEach(() => {
+    repo = makeRepo('session-link-stale');
+    omcRoot = getOmcRoot(repo);
+    tmuxExecMock.mockReset().mockImplementation((args: string[]) => (args.includes('display-message') ? '4242\n' : ''));
+  });
+
+  afterEach(() => {
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  const programStarted = Date.parse('2026-06-01T10:00:00.000Z');
+
+  it('refuses a pane whose only marker was written before the program in it started', () => {
+    writeMarker(omcRoot, 'sess-ended', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET, started_at: '2026-01-01T10:00:00.000Z' });
+    const found = findSessionForPane(omcRoot, '%7', TEST_TMUX_SOCKET, { programStartedAt: () => programStarted });
+    expect(found.ok).toBe(false);
+    if (!found.ok) expect(found.reason).toContain('no session start marker names pane %7');
+  });
+
+  it('links the marker of the session that runs now and ignores the stale one', () => {
+    writeMarker(omcRoot, 'sess-ended', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET, started_at: '2026-01-01T10:00:00.000Z' });
+    writeMarker(omcRoot, 'sess-now', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET, started_at: '2026-06-01T10:00:05.000Z' });
+    const found = findSessionForPane(omcRoot, '%7', TEST_TMUX_SOCKET, { programStartedAt: () => programStarted });
+    expect(found).toMatchObject({ ok: true, link: { sessionId: 'sess-now', panePid: '4242' } });
+  });
+
+  it('keeps the refusal when two sessions are newer than the program, and when the program start is unknown', () => {
+    writeMarker(omcRoot, 'sess-a', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET, started_at: '2026-06-01T10:00:05.000Z' });
+    writeMarker(omcRoot, 'sess-b', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET, started_at: '2026-06-01T10:00:06.000Z' });
+    const known = findSessionForPane(omcRoot, '%7', TEST_TMUX_SOCKET, { programStartedAt: () => programStarted });
+    expect(known.ok).toBe(false);
+    if (!known.ok) expect(known.reason).toContain('several sessions name pane %7');
+
+    writeMarker(omcRoot, 'sess-stale', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET, started_at: '2026-01-01T10:00:00.000Z' });
+    const unknown = findSessionForPane(omcRoot, '%7', TEST_TMUX_SOCKET, { programStartedAt: () => null });
+    expect(unknown.ok).toBe(false);
+    if (!unknown.ok) expect(unknown.reason).toContain('several sessions name pane %7');
+  });
+
+  it('matches a marker whose socket reaches the same tmux server through a symlink', () => {
+    const base = mkdtempSync(join(tmpdir(), 'omc-socket-'));
+    try {
+      mkdirSync(join(base, 'real', 'tmux-1000'), { recursive: true });
+      writeFileSync(join(base, 'real', 'tmux-1000', 'default'), '');
+      symlinkSync(join(base, 'real'), join(base, 'link'));
+      const socket = join(base, 'real', 'tmux-1000', 'default');
+      writeMarker(omcRoot, 'sess-link', { tmux_pane: '%7', tmux_socket: join(base, 'link', 'tmux-1000', 'default') });
+      const found = findSessionForPane(omcRoot, '%7', socket, { programStartedAt: () => null });
+      expect(found).toMatchObject({ ok: true, link: { sessionId: 'sess-link', tmuxSocket: socket } });
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('builds the default socket from TMUX_TMPDIR through symlinks, and never throws', () => {
+    const previous = process.env.TMUX_TMPDIR;
+    const base = mkdtempSync(join(tmpdir(), 'omc-tmpdir-'));
+    const uid = process.getuid?.() ?? 0;
+    try {
+      mkdirSync(join(base, 'real', `tmux-${uid}`), { recursive: true });
+      writeFileSync(join(base, 'real', `tmux-${uid}`, 'default'), '');
+      symlinkSync(join(base, 'real'), join(base, 'link'));
+      process.env.TMUX_TMPDIR = join(base, 'link');
+      expect(defaultTmuxSocket()).toBe(realpathSync(join(base, 'real', `tmux-${uid}`, 'default')));
+      process.env.TMUX_TMPDIR = join(base, 'missing');
+      expect(() => defaultTmuxSocket()).not.toThrow();
+      expect(defaultTmuxSocket()).toBe(join(base, 'missing', `tmux-${uid}`, 'default'));
+    } finally {
+      if (previous === undefined) delete process.env.TMUX_TMPDIR;
+      else process.env.TMUX_TMPDIR = previous;
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });
 

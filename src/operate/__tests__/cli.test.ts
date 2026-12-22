@@ -9,6 +9,7 @@ import { capturePaneContent, isPaneAlive, paneLiveness, providerRunningInPane, s
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { createOperateState, listOperateStates, readOperateState, saveOperateState, type OperateState } from '../state.js';
 import { ASSISTANT_TEXT_LINE, TEST_TMUX_SOCKET, makeRepo, writeMarker, writeTranscript } from './helpers.js';
+import { callerTmuxSocket } from '../session-link.js';
 
 vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../features/rate-limit-wait/tmux-detector.js')>()),
@@ -243,6 +244,42 @@ describe('omc operate start and status', () => {
     expect(vi.mocked(sendToPaneOutcome)).not.toHaveBeenCalled();
   });
 
+  it('a restart of a pane whose marker is gone takes the session of the last run that drove that pane', async () => {
+    const socket = callerTmuxSocket();
+    const previous = createOperateState(
+      {
+        goal: 'Finish the first goal',
+        paneId: '%7',
+        panePid: '4242',
+        tmuxSocket: socket,
+        sessionId: 'sess-old',
+        transcriptPath: null,
+        maxIterations: 10,
+        maxRepairsPerClass: 3,
+        maxRepairs: 8,
+        noFinalize: true,
+        restart: false,
+      },
+      'b2c3d4e5',
+    );
+    previous.status = 'pane_dead';
+    saveOperateState(omcRoot, previous);
+    vi.mocked(spawn).mockImplementation(() => fakeChild(4325) as unknown as ChildProcess);
+    const code = await operateStart({
+      cwd: repo,
+      goal: 'Restart with the new goal',
+      pane: '%7',
+      maxIterations: 10,
+      noFinalize: true,
+      restart: true,
+      detach: true,
+      out: () => undefined,
+    });
+    expect(code).toBe(0);
+    const saved = listOperateStates(omcRoot).find((state) => state.goal === 'Restart with the new goal');
+    expect(saved).toMatchObject({ paneId: '%7', sessionId: 'sess-old', tmuxSocket: socket });
+  });
+
   it('a pane without a start marker saves a blocked run with no pane and no session, and exits 1', async () => {
     const lines: string[] = [];
     const code = await operateStart({
@@ -286,8 +323,8 @@ describe('omc operate start and status', () => {
     );
   });
 
-  it('links a pane through its marker to the tmux socket the marker names, and keeps --no-finalize', async () => {
-    writeMarker(omcRoot, 'sess-path-a', { tmux_pane: '%7', tmux_socket: '/tmp/tmux-1000/work' });
+  it('links a pane through its marker on the caller tmux server, and keeps --no-finalize', async () => {
+    writeMarker(omcRoot, 'sess-path-a', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET });
     vi.mocked(spawn).mockImplementation(() => fakeChild(4323) as unknown as ChildProcess);
     const code = await operateStart({
       cwd: repo,
@@ -305,14 +342,34 @@ describe('omc operate start and status', () => {
       status: 'running',
       paneId: '%7',
       panePid: '4242',
-      tmuxSocket: '/tmp/tmux-1000/work',
+      tmuxSocket: TEST_TMUX_SOCKET,
       sessionId: 'sess-path-a',
       noFinalize: true,
     });
     expect(vi.mocked(tmuxExec)).toHaveBeenCalledWith(
-      ['-S', '/tmp/tmux-1000/work', 'display-message', '-t', '%7', '-p', '#{pane_pid}'],
+      ['-S', TEST_TMUX_SOCKET, 'display-message', '-t', '%7', '-p', '#{pane_pid}'],
       expect.anything(),
     );
+  });
+
+  it('refuses a pane number whose marker names another tmux server, since that pane is not the caller\'s', async () => {
+    writeMarker(omcRoot, 'sess-other-server', { tmux_pane: '%7', tmux_socket: '/tmp/tmux-1000/work' });
+    vi.mocked(spawn).mockImplementation(() => fakeChild(4326) as unknown as ChildProcess);
+    const code = await operateStart({
+      cwd: repo,
+      goal: 'Ship the foreign server',
+      pane: '%7',
+      maxIterations: 10,
+      noFinalize: true,
+      restart: false,
+      detach: true,
+      out: () => undefined,
+    });
+    expect(code).toBe(1);
+    expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+    const saved = listOperateStates(omcRoot).find((state) => state.goal === 'Ship the foreign server');
+    expect(saved).toMatchObject({ status: 'blocked', sessionId: '' });
+    expect(saved?.reason).toContain(`no session start marker names pane %7 on tmux server ${TEST_TMUX_SOCKET}`);
   });
 
   it('detach marks the run blocked when the child exits at startup', async () => {

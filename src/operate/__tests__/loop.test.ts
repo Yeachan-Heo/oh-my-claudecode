@@ -10,6 +10,7 @@ import {
   capturePaneContent,
   isPaneAlive,
   paneLiveness,
+  paneProviderIdentity,
   providerRunningInPane,
   sendResumeSequence,
   sendToPaneOutcome,
@@ -38,6 +39,7 @@ vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal
   sendResumeSequence: vi.fn(() => true),
   providerRunningInPane: vi.fn(() => true),
   paneLiveness: vi.fn(() => 'dead'),
+  paneProviderIdentity: vi.fn(() => null),
 }));
 
 vi.mock('../../features/rate-limit-wait/daemon.js', async (importOriginal) => ({
@@ -664,12 +666,12 @@ describe('limit, resume, restart and lock regressions', () => {
     expect(sentTexts()).toEqual([REPAIR_PROMPTS.pane_dead]);
   });
 
-  it('a second start with --restart on a dead pane restarts it instead of typing the start prompt into it', async () => {
+  it('a second start with --restart on a dead pane restarts it and types the new goal, since no goal reached the pane', async () => {
     writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
     vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
     scriptPanes([{ content: IDLE_SCREEN }]);
     const done = await run(newState({ maxIterations: 2, restart: true, promptSent: false }));
-    expect(sentTexts()).toEqual([REPAIR_PROMPTS.pane_dead]);
+    expect(sentTexts()).toEqual([startPrompt(done.goal)]);
     expect(done.promptSent).toBe(true);
   });
 
@@ -751,5 +753,40 @@ describe('repair prompts and keyword detection', () => {
     const output: { hookSpecificOutput?: { additionalContext?: string } } = raw ? JSON.parse(raw) : {};
     expect(output.hookSpecificOutput?.additionalContext ?? '').toMatch(/<[a-z-]+-mode>|MAGIC KEYWORD/);
     rmSync(cwd, { recursive: true, force: true });
+  });
+});
+
+describe('program identity of the pane, and the restart of a dead pane', () => {
+  beforeEach(() => {
+    vi.mocked(paneProviderIdentity).mockReset().mockImplementation(() => null);
+    vi.mocked(providerRunningInPane).mockReset().mockReturnValue(true);
+  });
+
+  it('records the program of the pane only once claude runs in it: a shell in the pane records nothing', async () => {
+    vi.mocked(providerRunningInPane).mockReturnValue(false);
+    vi.mocked(paneProviderIdentity).mockReturnValue('900:shell');
+    const state = newState({ maxIterations: 1, promptSent: false });
+    const done = await run(state);
+    expect(done.status).toBe('blocked');
+    expect(done.reason).toContain('the pane shows its shell');
+    expect(readOperateState(ctx.omcRoot, state.id)?.paneIdentity).toBeNull();
+    expect(sentTexts()).toEqual([]);
+  });
+
+  it('a resume forgets the program recorded for the pane, so the next send records the one that runs now', () => {
+    const state = newState({ maxIterations: 1 });
+    state.paneIdentity = '555:Mon Jan 1 00:00:00 2026';
+    saveOperateState(ctx.omcRoot, state);
+    resumeOperateState(ctx.omcRoot, state);
+    expect(readOperateState(ctx.omcRoot, state.id)?.paneIdentity).toBeNull();
+  });
+
+  it('refuses a send when the program holding the pane changed between two sends', async () => {
+    vi.mocked(paneProviderIdentity).mockReturnValueOnce('100:Mon Jan 1 00:00:00 2026').mockReturnValue('200:Tue Jan 2 00:00:00 2026');
+    scriptPanes([{ content: RATE_LIMIT_SCREEN }]);
+    const done = await run(newState({ maxIterations: 3 }));
+    expect(done.status).toBe('blocked');
+    expect(done.reason).toContain('another program holds pane %7 now');
+    expect(vi.mocked(sendResumeSequence)).toHaveBeenCalledTimes(1);
   });
 });

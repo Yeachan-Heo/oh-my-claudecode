@@ -9,7 +9,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmuxExec } from '../cli/tmux-utils.js';
 import { currentBootId } from './state.js';
@@ -48,9 +48,23 @@ function socketOf(value: unknown): string | null {
   return typeof value === 'string' && value.startsWith('/') && !/[\u0000-\u001f\u007f]/.test(value) ? value : null;
 }
 
-/** The socket of the default tmux server of this user (tmux's default location when TMUX_TMPDIR is unset). */
+/** A socket path with its symlinks resolved, so one tmux server has one spelling. The path itself when it cannot be resolved. */
+function resolvedSocket(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/** Whether two socket paths name the same tmux server: the same file once symlinks are resolved. */
+function sameSocket(a: string, b: string): boolean {
+  return a === b || resolvedSocket(a) === resolvedSocket(b);
+}
+
+/** The socket of the default tmux server of this user: tmux takes its directory from TMUX_TMPDIR, else from /tmp. */
 export function defaultTmuxSocket(): string {
-  return join('/tmp', `tmux-${process.getuid?.() ?? 0}`, 'default');
+  return resolvedSocket(join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${process.getuid?.() ?? 0}`, 'default'));
 }
 
 /** The tmux server of the calling process: the socket named in $TMUX, or the default server outside tmux. */
@@ -105,7 +119,7 @@ function markersForPane(
 ): StartMarker[] {
   const boot = currentBootId();
   return readStartMarkers(omcRoot)
-    .filter((marker) => marker.paneId === paneId && marker.tmuxSocket === socket)
+    .filter((marker) => marker.paneId === paneId && marker.tmuxSocket !== null && sameSocket(marker.tmuxSocket, socket))
     .filter((marker) => options.sessionId === undefined || marker.sessionId === options.sessionId)
     .filter((marker) => marker.bootId === null || boot === null || marker.bootId === boot)
     .filter((marker) => {
@@ -139,13 +153,59 @@ export function panePid(paneId: string, socket?: string | null): string | null {
   }
 }
 
+const LSTART_PATTERN = /^[A-Za-z]{3} ([A-Za-z]{3}) +(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/**
+ * When the program that holds the pane's terminal started (ms since epoch, to the second), or null when it cannot be told.
+ * The program is the foreground process group of the pane's terminal. A start marker written before that start was left by
+ * an earlier program in the same pane.
+ */
+export function paneProgramStartedAt(paneId: string, socket: string): number | null {
+  const pid = panePid(paneId, socket);
+  if (pid === null) return null;
+  try {
+    const foreground = execFileSync('ps', ['-o', 'tpgid=', '-p', pid], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim();
+    if (!PANE_PID_PATTERN.test(foreground) || Number(foreground) <= 0) return null;
+    // ps prints the start in the caller's timezone and locale; fixed ones make every process read the same text.
+    const lstart = execFileSync('ps', ['-o', 'lstart=', '-p', foreground], {
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+      env: { ...process.env, TZ: 'UTC', LC_ALL: 'C', LANG: 'C' },
+    }).trim();
+    const match = LSTART_PATTERN.exec(lstart);
+    const month = match === null ? -1 : MONTHS.indexOf(match[1] ?? '');
+    if (match === null || month < 0) return null;
+    return Date.UTC(Number(match[6]), month, Number(match[2]), Number(match[3]), Number(match[4]), Number(match[5]));
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The session whose start marker names the pane on the server `socket` (path A), with the pane pid read now. The
  * caller passes the socket of its own tmux server: a pane id alone does not name a pane, and when more than one session
  * names the pane the link is refused.
  */
-export function findSessionForPane(omcRoot: string, paneId: string, socket: string): LinkResult {
-  const markers = markersForPane(omcRoot, paneId, socket);
+export function findSessionForPane(
+  omcRoot: string,
+  paneId: string,
+  socket: string,
+  options: { programStartedAt?: () => number | null } = {},
+): LinkResult {
+  let markers = markersForPane(omcRoot, paneId, socket);
+  // A marker written before the program that holds the pane started was left by an earlier session: it is not linked.
+  // Without a known start time nothing is dropped, so two markers still refuse.
+  if (markers.length > 0) {
+    const startedAt = (options.programStartedAt ?? (() => paneProgramStartedAt(paneId, socket)))();
+    if (startedAt !== null) {
+      markers = markers.filter((marker) => {
+        const started = Date.parse(marker.startedAt);
+        return Number.isFinite(started) && started >= startedAt;
+      });
+    }
+  }
   const sessions = sessionsOf(markers);
   if (sessions.length === 0) return { ok: false, reason: `no session start marker names pane ${paneId} on tmux server ${socket}` };
   if (sessions.length > 1) return { ok: false, reason: ambiguousReason(paneId, socket, sessions) };

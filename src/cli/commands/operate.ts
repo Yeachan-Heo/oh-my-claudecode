@@ -5,7 +5,7 @@ import { readProjectFinalizeSection } from "../../../scripts/lib/finalize-config
 import { analyzePaneContent, capturePaneContent, isPaneAlive } from "../../features/rate-limit-wait/tmux-detector.js";
 import { getOmcRoot } from "../../lib/worktree-paths.js";
 import { runOperate, type FinalizeConfig } from "../../operate/loop.js";
-import { callerTmuxSocket, findSessionForPane, sessionMarkerForPane, startClaudeSession } from "../../operate/session-link.js";
+import { callerTmuxSocket, findSessionForPane, sessionMarkerForPane, startClaudeSession, type LinkResult } from "../../operate/session-link.js";
 import {
   createOperateState,
   listOperateStates,
@@ -97,6 +97,21 @@ function earlyExit(child: ChildProcess, windowMs: number): Promise<{ code: numbe
   });
 }
 
+/**
+ * The link of the most recent run that drove pane `paneId` on the tmux server `socket`. A restart of a pane whose marker is
+ * gone takes its session from that run.
+ */
+function previousRunLink(omcRoot: string, paneId: string, socket: string): LinkResult {
+  const previous = listOperateStates(omcRoot).find((state) => state.paneId === paneId && state.tmuxSocket === socket && state.sessionId !== "");
+  if (previous === undefined) {
+    return { ok: false, reason: `no session start marker names pane ${paneId} on tmux server ${socket}, and no earlier run drove that pane` };
+  }
+  return {
+    ok: true,
+    link: { paneId, panePid: previous.panePid, tmuxSocket: socket, sessionId: previous.sessionId, transcriptPath: previous.transcriptPath },
+  };
+}
+
 export interface OperateStartOptions {
   cwd: string;
   goal: string;
@@ -139,9 +154,16 @@ export async function operateStart(options: OperateStartOptions): Promise<number
     noFinalize: options.noFinalize,
     restart: options.restart,
   };
-  const linked = options.pane !== undefined
-    ? findSessionForPane(omcRoot, options.pane, callerTmuxSocket())
-    : await startClaudeSession({ cwd: options.cwd, omcRoot });
+  let linked: LinkResult;
+  if (options.pane !== undefined) {
+    const socket = callerTmuxSocket();
+    linked = findSessionForPane(omcRoot, options.pane, socket);
+    // SessionEnd removes the marker of a claude that exited normally. A restart of that pane takes its session from the
+    // last run that drove the pane on this tmux server.
+    if (!linked.ok && options.restart) linked = previousRunLink(omcRoot, options.pane, socket);
+  } else {
+    linked = await startClaudeSession({ cwd: options.cwd, omcRoot });
+  }
 
   if (!linked.ok) {
     const state = createOperateState({
