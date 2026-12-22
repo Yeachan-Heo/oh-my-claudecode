@@ -1,7 +1,7 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { A2A_PATH, signRequest } from '../request-sig.js';
+import { A2A_PATH, signedHeaders } from '../request-sig.js';
 import { ensureChannelKeys } from '../channel.js';
 import { createIdentity, readIdentity, writeTrust, type PeerStatus } from '../trust.js';
 
@@ -29,25 +29,53 @@ export function trust(
   });
 }
 
-/** A JSON-RPC request signed by `callerDir`'s identity, posted to the server at `url`. */
+export interface RpcAnswer {
+  status: number;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  json: any;
+  rawBody: string;
+  requestSignature: string;
+  replySignature?: string;
+}
+
+/**
+ * A JSON-RPC request signed by `callerDir`'s identity, addressed to `recipient` (the server's public key, base64), posted to the
+ * server at `url`. `now` is the time the signature names.
+ */
 export async function rpc(
   url: string,
   callerDir: string,
   method: string,
   params: unknown,
-): Promise<{ status: number; json: { result?: any; error?: { code: number; message: string } } }> {
+  recipient: string,
+  now: number = Date.now(),
+): Promise<RpcAnswer> {
   const identity = readIdentity(callerDir);
   if (!identity) throw new Error('no identity in the caller dir');
   const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+  const headers = signedHeaders(identity, A2A_PATH, body, recipient, now);
   const response = await fetch(`${url}${A2A_PATH}`, {
     method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-a2a-peer': identity.name,
-      'x-a2a-sig': signRequest(identity.privateKey, A2A_PATH, body),
-    },
+    headers: { 'content-type': 'application/json', ...headers },
     body,
   });
-  const json = (await response.json()) as { result?: any; error?: { code: number; message: string } };
-  return { status: response.status, json };
+  const rawBody = await response.text();
+  return {
+    status: response.status,
+    json: JSON.parse(rawBody),
+    rawBody,
+    requestSignature: headers['x-a2a-sig'],
+    replySignature: response.headers.get('x-a2a-reply-sig') ?? undefined,
+  };
+}
+
+/** Asks GetTask until the task is no longer submitted or working, and returns that answer. */
+export async function settle(url: string, callerDir: string, taskId: string, recipient: string): Promise<RpcAnswer> {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    const answer = await rpc(url, callerDir, 'GetTask', { id: taskId }, recipient);
+    const state = answer.json.result?.status?.state;
+    if (state !== 'submitted' && state !== 'working') return answer;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`task ${taskId} did not settle`);
 }

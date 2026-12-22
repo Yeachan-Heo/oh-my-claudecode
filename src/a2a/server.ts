@@ -60,7 +60,6 @@ const NO_IDENTITY = 'no identity in this state dir: run omc a2a id first';
 const ERR_PARSE = -32700;
 const ERR_METHOD = -32601;
 const ERR_PARAMS = -32602;
-const ERR_INTERNAL = -32603;
 const ERR_TASK = -32001;
 
 function rpcError(id: unknown, code: number, message: string): A2aHttpReply {

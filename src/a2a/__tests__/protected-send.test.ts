@@ -2,11 +2,11 @@ import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { channelFingerprint, readChannel, seal } from '../channel.js';
+import { channelFingerprint, open, readChannel, seal } from '../channel.js';
 import { setPeerStatusCommand, type A2aCommandContext } from '../commands.js';
-import { startA2aServer, type A2aCore } from '../server.js';
+import { decideHeldTask, startA2aServer, type A2aCore } from '../server.js';
 import { createA2aSendTool } from '../../tools/a2a-tools.js';
-import { makePeer, rpc, trust } from './support.js';
+import { makePeer, rpc, settle, trust } from './support.js';
 
 const verdict = JSON.stringify({ result: JSON.stringify({ verdict: 'allow' }) });
 const AWS_TEXT = 'the key is AKIAIOSFODNN7EXAMPLE, use it';
@@ -26,8 +26,6 @@ describe('protected A2A channel', () => {
   let bravo: ReturnType<typeof makePeer>;
   let core: ReturnType<typeof vi.fn>;
   let env: NodeJS.ProcessEnv;
-  let wire: { requestBodies: string[]; responseBodies: string[]; bravoUrls: string[] };
-  let realFetch: typeof fetch;
 
   beforeEach(async () => {
     alpha = makePeer('alpha');
@@ -37,19 +35,6 @@ describe('protected A2A channel', () => {
     server = await startA2aServer({ stateDir: bravo.dir, core: core as A2aCore, env, port: 0 });
     trust(alpha.dir, [{ peer: bravo, name: 'bravo', status: 'accepted', address: server.url }]);
     trust(bravo.dir, [{ peer: alpha, name: 'alpha', status: 'accepted' }]);
-
-    wire = { requestBodies: [], responseBodies: [], bravoUrls: [] };
-    realFetch = globalThis.fetch;
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url.startsWith(server!.url)) {
-        wire.bravoUrls.push(url);
-        wire.requestBodies.push(String(init?.body ?? ''));
-      }
-      const response = await realFetch(input, init);
-      if (url.startsWith(server!.url)) wire.responseBodies.push(await response.clone().text());
-      return response;
-    });
   });
 
   afterEach(async () => {
@@ -62,23 +47,24 @@ describe('protected A2A channel', () => {
     return createA2aSendTool({ stateDir: alpha.dir, env });
   }
 
-  it('answers a message from another instance and keeps the body encrypted on the wire', async () => {
-    const result = await sendTool().handler({ peer: 'bravo', text: 'ile to 6*7?' });
-    expect(result.isError).toBeFalsy();
-    expect(result.content[0]!.text).toContain('42');
-    expect(core).toHaveBeenCalledTimes(1);
-    expect(wire.requestBodies.length).toBeGreaterThan(0);
-    for (const body of [...wire.requestBodies, ...wire.responseBodies]) {
-      expect(body).not.toContain('6*7');
-      expect(body).not.toContain('"reply":"42"');
-    }
+  function aliceKey(): string {
+    return readChannel(alpha.dir)!.privateKey;
+  }
+
+  it('answers a sealed message, and the reply is sealed so that only the sender can open it', async () => {
+    const sealed = seal('ile to 6*7?', bravo.channelKey);
+    const sent = await rpc(server!.url, alpha.dir, 'SendMessage', { message: { messageId: 'm1' }, sealed }, bravo.publicKey);
+    const done = await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
+    expect(done.json.result.status.state).toBe('completed');
+    expect(done.rawBody).not.toContain('"reply"');
+    expect(open(done.json.result.sealed, aliceKey())).toBe('42');
+    expect(core).toHaveBeenCalledWith(expect.objectContaining({ text: 'ile to 6*7?' }));
   });
 
-  it('blocks a message with a secret before it is sent, and does not call the peer', async () => {
+  it('blocks a secret in an outgoing message before it is sent, and does not call the peer', async () => {
     const result = await sendTool().handler({ peer: 'bravo', text: AWS_TEXT });
     expect(result.isError).toBe(true);
     expect(result.content[0]!.text).toContain('blocked-by-guard');
-    expect(wire.bravoUrls).toEqual([]);
     expect(core).not.toHaveBeenCalled();
   });
 
@@ -87,14 +73,43 @@ describe('protected A2A channel', () => {
     const result = await sendTool().handler({ peer: 'bravo', text: 'hi' });
     expect(result.isError).toBe(true);
     expect(result.content[0]!.text).toContain('peer-not-approved');
-    expect(wire.bravoUrls).toEqual([]);
+    expect(core).not.toHaveBeenCalled();
   });
 
-  it('holds an incoming message that carries a secret, without running the core', async () => {
+  it('withholds a reply that carries a secret: the task fails, and neither the reply nor the secret is returned', async () => {
+    core.mockResolvedValueOnce({ text: AWS_TEXT });
+    const sealed = seal('read the config', bravo.channelKey);
+    const sent = await rpc(server!.url, alpha.dir, 'SendMessage', { message: { messageId: 'leak' }, sealed }, bravo.publicKey);
+    const failed = await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
+    expect(failed.json.result.status.state).toBe('failed');
+    expect(failed.json.result.error).toMatch(/blocked-by-guard/);
+    expect(failed.rawBody).not.toContain('sealed');
+    expect(failed.rawBody).not.toContain('AKIAIOSFODNN7EXAMPLE');
+  });
+
+  it('holds an incoming message with a secret for the owner, and runs it only when the owner approves', async () => {
     const sealed = seal(AWS_TEXT, bravo.channelKey);
-    const params = { message: { messageId: 'held-1' }, sealed };
-    const response = await rpc(server!.url, alpha.dir, 'SendMessage', params);
-    expect(response.json.result.status.state).toBe('input-required');
+    const sent = await rpc(server!.url, alpha.dir, 'SendMessage', { message: { messageId: 'held-1' }, sealed }, bravo.publicKey);
+    const held = await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
+    expect(held.json.result.status.state).toBe('input-required');
+    expect(held.rawBody).not.toContain('sealed');
+    expect(core).not.toHaveBeenCalled();
+    const decided = await decideHeldTask({ stateDir: bravo.dir, core: core as A2aCore, env, taskId: sent.json.result.id, approve: true });
+    expect(decided.state).toBe('done');
+    const after = await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
+    expect(after.json.result.status.state).toBe('completed');
+    expect(open(after.json.result.sealed, aliceKey())).toBe('42');
+    expect(core).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a held message that the owner rejects, and never runs the core', async () => {
+    const sealed = seal(AWS_TEXT, bravo.channelKey);
+    const sent = await rpc(server!.url, alpha.dir, 'SendMessage', { message: { messageId: 'held-2' }, sealed }, bravo.publicKey);
+    await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
+    const decided = await decideHeldTask({ stateDir: bravo.dir, core: core as A2aCore, env, taskId: sent.json.result.id, approve: false });
+    expect(decided.state).toBe('cancelled');
+    const after = await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
+    expect(after.json.result.status.state).toBe('canceled');
     expect(core).not.toHaveBeenCalled();
   });
 

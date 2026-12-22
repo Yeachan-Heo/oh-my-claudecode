@@ -1,10 +1,16 @@
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sendKnock } from '../client.js';
+import { claudeCore, sessionIdFor } from '../core.js';
+import { A2A_PATH, signedHeaders, verifyReply } from '../request-sig.js';
 import { startA2aServer, type A2aCore } from '../server.js';
-import { readTrust } from '../trust.js';
-import { makePeer, rpc, trust } from './support.js';
+import { readIdentity, readTrust } from '../trust.js';
+import { makePeer, rpc, settle, trust } from './support.js';
 
 const ON = { OMC_A2A: '1' };
+const text = (value: string) => ({ kind: 'text', text: value });
 
 describe('A2A server contract', () => {
   let server: { url: string; close(): Promise<void> } | undefined;
@@ -30,54 +36,184 @@ describe('A2A server contract', () => {
     server = undefined;
   });
 
-  it('runs the core once for a repeated messageId and returns the same task', async () => {
-    const params = { message: { messageId: 'm1', parts: [{ kind: 'text', text: 'ile to 6*7?' }] } };
-    const first = await rpc(server!.url, alpha.dir, 'SendMessage', params);
-    const again = await rpc(server!.url, alpha.dir, 'SendMessage', params);
-    expect(first.json.result.id).toBe(again.json.result.id);
-    expect(first.json.result.status.state).toBe('completed');
-    expect(first.json.result.reply).toBe('42');
+  it('accepts a message at once as working, completes it, and returns the same task for a repeated messageId', async () => {
+    const params = { message: { messageId: 'm1', parts: [text('ile to 6*7?')] } };
+    const first = await rpc(server!.url, alpha.dir, 'SendMessage', params, bravo.publicKey);
+    expect(first.json.result.status.state).toBe('working');
+    const done = await settle(server!.url, alpha.dir, first.json.result.id, bravo.publicKey);
+    expect(done.json.result.status.state).toBe('completed');
+    expect(done.json.result.reply).toBe('42');
+    const again = await rpc(server!.url, alpha.dir, 'SendMessage', params, bravo.publicKey);
+    expect(again.json.result.id).toBe(first.json.result.id);
     expect(core).toHaveBeenCalledTimes(1);
   });
 
   it('serves the legacy method name the same way', async () => {
-    const params = { message: { messageId: 'legacy', parts: [{ kind: 'text', text: 'ile to 6*7?' }] } };
-    const legacy = await rpc(server!.url, alpha.dir, 'message/send', params);
-    expect(legacy.json.result.status.state).toBe('completed');
+    const legacy = await rpc(
+      server!.url,
+      alpha.dir,
+      'message/send',
+      { message: { messageId: 'legacy', parts: [text('ile to 6*7?')] } },
+      bravo.publicKey,
+    );
+    const done = await settle(server!.url, alpha.dir, legacy.json.result.id, bravo.publicKey);
+    expect(done.json.result.status.state).toBe('completed');
+  });
+
+  it('hands the core the context, and resumes that context on the next turn', async () => {
+    const first = await rpc(
+      server!.url,
+      alpha.dir,
+      'SendMessage',
+      { message: { messageId: 't1', contextId: 'ctx-2', parts: [text('one')] } },
+      bravo.publicKey,
+    );
+    await settle(server!.url, alpha.dir, first.json.result.id, bravo.publicKey);
+    const second = await rpc(
+      server!.url,
+      alpha.dir,
+      'SendMessage',
+      { message: { messageId: 't2', contextId: 'ctx-2', parts: [text('two')] } },
+      bravo.publicKey,
+    );
+    await settle(server!.url, alpha.dir, second.json.result.id, bravo.publicKey);
+    expect(core.mock.calls[0]![0]).toMatchObject({ text: 'one', contextId: 'ctx-2', peer: 'alpha', resume: false });
+    expect(core.mock.calls[1]![0]).toMatchObject({ text: 'two', contextId: 'ctx-2', resume: true });
   });
 
   it('refuses a contextId that another peer created', async () => {
-    const mine = { message: { messageId: 'c1', contextId: 'ctx-1', parts: [{ kind: 'text', text: 'hi' }] } };
-    await rpc(server!.url, alpha.dir, 'SendMessage', mine);
-    const theirs = { message: { messageId: 'c2', contextId: 'ctx-1', parts: [{ kind: 'text', text: 'hi' }] } };
-    const refused = await rpc(server!.url, charlie.dir, 'SendMessage', theirs);
+    const mine = { message: { messageId: 'c1', contextId: 'ctx-1', parts: [text('hi')] } };
+    const sent = await rpc(server!.url, alpha.dir, 'SendMessage', mine, bravo.publicKey);
+    await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
+    const theirs = { message: { messageId: 'c2', contextId: 'ctx-1', parts: [text('hi')] } };
+    const refused = await rpc(server!.url, charlie.dir, 'SendMessage', theirs, bravo.publicKey);
     expect(refused.json.error?.message).toMatch(/contextId/);
     expect(core).toHaveBeenCalledTimes(1);
   });
 
   it('answers a peer that is not accepted with 403 and runs nothing', async () => {
     const stranger = makePeer('delta');
-    const params = { message: { messageId: 'x', parts: [{ kind: 'text', text: 'hi' }] } };
-    const refused = await rpc(server!.url, stranger.dir, 'SendMessage', params);
+    const params = { message: { messageId: 'x', parts: [text('hi')] } };
+    const refused = await rpc(server!.url, stranger.dir, 'SendMessage', params, bravo.publicKey);
     expect(refused.status).toBe(403);
     expect(core).not.toHaveBeenCalled();
   });
 
-  it('reports input-required when the core asks for an owner decision', async () => {
+  it('keeps a task the core left for the owner until its sender cancels it', async () => {
     core.mockResolvedValueOnce({ text: 'approve?', inputRequired: true });
-    const params = { message: { messageId: 'ask', parts: [{ kind: 'text', text: 'run it' }] } };
-    const sent = await rpc(server!.url, alpha.dir, 'SendMessage', params);
-    expect(sent.json.result.status.state).toBe('input-required');
-    const fetched = await rpc(server!.url, alpha.dir, 'GetTask', { id: sent.json.result.id });
-    expect(fetched.json.result.status.state).toBe('input-required');
-    expect(fetched.json.result.id).toBe(sent.json.result.id);
+    const sent = await rpc(
+      server!.url,
+      alpha.dir,
+      'SendMessage',
+      { message: { messageId: 'ask', parts: [text('run it')] } },
+      bravo.publicKey,
+    );
+    const asked = await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
+    expect(asked.json.result.status.state).toBe('input-required');
+    expect(asked.json.result.id).toBe(sent.json.result.id);
+    const canceled = await rpc(server!.url, alpha.dir, 'CancelTask', { id: sent.json.result.id }, bravo.publicKey);
+    expect(canceled.json.result.status.state).toBe('canceled');
   });
 
   it('refuses to cancel a task that is done', async () => {
-    const params = { message: { messageId: 'done', parts: [{ kind: 'text', text: 'hi' }] } };
-    const done = await rpc(server!.url, alpha.dir, 'SendMessage', params);
-    const refused = await rpc(server!.url, alpha.dir, 'CancelTask', { id: done.json.result.id });
+    const params = { message: { messageId: 'done', parts: [text('hi')] } };
+    const sent = await rpc(server!.url, alpha.dir, 'SendMessage', params, bravo.publicKey);
+    await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
+    const refused = await rpc(server!.url, alpha.dir, 'CancelTask', { id: sent.json.result.id }, bravo.publicKey);
     expect(refused.json.error?.message).toMatch(/not cancelable/);
+  });
+
+  it('lets only the peer that sent a task read or cancel it', async () => {
+    core.mockResolvedValueOnce({ text: 'approve?', inputRequired: true });
+    const sent = await rpc(
+      server!.url,
+      alpha.dir,
+      'SendMessage',
+      { message: { messageId: 'owned', parts: [text('run it')] } },
+      bravo.publicKey,
+    );
+    const id = sent.json.result.id;
+    await settle(server!.url, alpha.dir, id, bravo.publicKey);
+    const peeked = await rpc(server!.url, charlie.dir, 'GetTask', { id }, bravo.publicKey);
+    expect(peeked.json.error?.message).toBe('no such task');
+    const cancelled = await rpc(server!.url, charlie.dir, 'CancelTask', { id }, bravo.publicKey);
+    expect(cancelled.json.error?.message).toBe('no such task');
+    const still = await rpc(server!.url, alpha.dir, 'GetTask', { id }, bravo.publicKey);
+    expect(still.json.result.status.state).toBe('input-required');
+  });
+
+  it('refuses a request signed with another key than the accepted peer\'s', async () => {
+    const body = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'SendMessage',
+      params: { message: { messageId: 'forged', parts: [text('hi')] } },
+    });
+    const headers = signedHeaders(readIdentity(charlie.dir)!, A2A_PATH, body, bravo.publicKey);
+    const response = await fetch(`${server!.url}${A2A_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers, 'x-a2a-peer': 'alpha' },
+      body,
+    });
+    expect(response.status).toBe(403);
+    expect(core).not.toHaveBeenCalled();
+  });
+
+  it('refuses a signature that was made for another body', async () => {
+    const signedBody = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'SendMessage',
+      params: { message: { messageId: 'swap-a', parts: [text('hi')] } },
+    });
+    const sentBody = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'SendMessage',
+      params: { message: { messageId: 'swap-b', parts: [text('hi')] } },
+    });
+    const headers = signedHeaders(readIdentity(alpha.dir)!, A2A_PATH, signedBody, bravo.publicKey);
+    const response = await fetch(`${server!.url}${A2A_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: sentBody,
+    });
+    expect(response.status).toBe(403);
+    expect(core).not.toHaveBeenCalled();
+  });
+
+  it('refuses a request signed for another addressee, so it cannot be replayed to a second instance', async () => {
+    const params = { message: { messageId: 'to-charlie', parts: [text('hi')] } };
+    const refused = await rpc(server!.url, alpha.dir, 'SendMessage', params, charlie.publicKey);
+    expect(refused.status).toBe(403);
+    expect(core).not.toHaveBeenCalled();
+  });
+
+  it('refuses a request whose time is outside the signature window', async () => {
+    const params = { message: { messageId: 'old', parts: [text('hi')] } };
+    const stale = await rpc(server!.url, alpha.dir, 'SendMessage', params, bravo.publicKey, Date.now() - 10 * 60_000);
+    expect(stale.status).toBe(403);
+    expect(core).not.toHaveBeenCalled();
+  });
+
+  it('signs each reply with the server key, bound to the request it answers', async () => {
+    const params = { message: { messageId: 'signed', parts: [text('ile to 6*7?')] } };
+    const sent = await rpc(server!.url, alpha.dir, 'SendMessage', params, bravo.publicKey);
+    expect(sent.replySignature).toBeDefined();
+    expect(verifyReply(bravo.publicKey, sent.requestSignature, sent.rawBody, sent.replySignature!)).toBe(true);
+    expect(verifyReply(bravo.publicKey, 'another-request', sent.rawBody, sent.replySignature!)).toBe(false);
+  });
+
+  it('marks a task that was running when the server stopped as failed', async () => {
+    core.mockImplementationOnce(() => new Promise<never>(() => undefined));
+    const params = { message: { messageId: 'stuck', parts: [text('long run')] } };
+    const sent = await rpc(server!.url, alpha.dir, 'SendMessage', params, bravo.publicKey);
+    expect(sent.json.result.status.state).toBe('working');
+    await server!.close();
+    server = await startA2aServer({ stateDir: bravo.dir, core: core as A2aCore, env: ON, port: 0 });
+    const after = await rpc(server!.url, alpha.dir, 'GetTask', { id: sent.json.result.id }, bravo.publicKey);
+    expect(after.json.result.status.state).toBe('failed');
+    expect(after.json.result.error).toMatch(/stopped/);
   });
 
   it('keeps a knock from an unknown instance as one pending peer until it is accepted', async () => {
@@ -87,8 +223,14 @@ describe('A2A server contract', () => {
     expect(await sendKnock({ stateDir: stranger.dir, address, env: ON })).toBe('pending');
     const kept = readTrust(bravo.dir).peers.filter((peer) => peer.name === 'delta');
     expect(kept.map((peer) => peer.status)).toEqual(['pending']);
-    const refused = await rpc(server!.url, stranger.dir, 'SendMessage', { message: { messageId: 'p', parts: [] } });
+    const refused = await rpc(server!.url, stranger.dir, 'SendMessage', { message: { messageId: 'p', parts: [] } }, bravo.publicKey);
     expect(refused.status).toBe(403);
+  });
+
+  it('refuses a knock whose name is held by another key', async () => {
+    const impostor = makePeer('alpha');
+    await expect(sendKnock({ stateDir: impostor.dir, address: server!.url, env: ON })).rejects.toThrow(/belongs to another/);
+    expect(readTrust(bravo.dir).peers.filter((peer) => peer.name === 'alpha')).toHaveLength(1);
   });
 
   it('refuses to start while OMC_A2A is off', async () => {
@@ -99,5 +241,29 @@ describe('A2A server contract', () => {
     await expect(
       startA2aServer({ stateDir: bravo.dir, core: core as A2aCore, env: ON, port: 0, host: '0.0.0.0' }),
     ).rejects.toThrow(/loopback/);
+  });
+});
+
+describe('claudeCore run', () => {
+  it('runs claude isolated with the message on stdin, and resumes the context session on a later turn', async () => {
+    const bin = mkdtempSync(join(tmpdir(), 'a2a-core-bin-'));
+    writeFileSync(
+      join(bin, 'claude'),
+      `#!/bin/sh\ncat > "${bin}/stdin.txt"\nprintf '%s\\n' "$@" > "${bin}/argv.txt"\nprintf '%s' '{"result":"ok","is_error":false,"permission_denials":[]}'\n`,
+    );
+    chmodSync(join(bin, 'claude'), 0o755);
+    const ask = claudeCore({ PATH: `${bin}:${process.env.PATH ?? ''}` });
+    const answer = await ask({ text: 'ile to 6*7?', contextId: 'ctx-9', peer: 'alpha', resume: false });
+    expect(answer).toEqual({ text: 'ok', inputRequired: false });
+    expect(readFileSync(join(bin, 'stdin.txt'), 'utf8')).toBe('ile to 6*7?');
+    const first = readFileSync(join(bin, 'argv.txt'), 'utf8').split('\n');
+    expect(first).toEqual(
+      expect.arrayContaining(['--session-id', sessionIdFor('alpha', 'ctx-9'), '--setting-sources', '--strict-mcp-config', '--disable-slash-commands']),
+    );
+    expect(first).not.toContain('--resume');
+    await ask({ text: 'and 7*6?', contextId: 'ctx-9', peer: 'alpha', resume: true });
+    const second = readFileSync(join(bin, 'argv.txt'), 'utf8').split('\n');
+    expect(second).toEqual(expect.arrayContaining(['--resume', sessionIdFor('alpha', 'ctx-9')]));
+    expect(second).not.toContain('--session-id');
   });
 });
