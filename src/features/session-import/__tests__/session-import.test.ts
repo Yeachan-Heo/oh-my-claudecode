@@ -590,6 +590,59 @@ describe('session import: Claude', () => {
     expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
 
+  it('keeps the earlier history when a damaged line sits in the middle of the parent chain', () => {
+    const text = [
+      transcriptLine({ type: 'user', sessionId: 'cc-corrupt', uuid: 'h1', parentUuid: null, message: { role: 'user', content: 'first question' } }),
+      transcriptLine({ type: 'assistant', sessionId: 'cc-corrupt', uuid: 'h2', parentUuid: 'h1', message: { role: 'assistant', content: [{ type: 'text', text: 'first answer' }] } }),
+      '{"type":"user","sessionId":"cc-corrupt","uuid":"h3",',
+      transcriptLine({ type: 'user', sessionId: 'cc-corrupt', uuid: 'h4', parentUuid: 'h3', message: { role: 'user', content: 'second question' } }),
+      transcriptLine({ type: 'assistant', sessionId: 'cc-corrupt', uuid: 'h5', parentUuid: 'h4', message: { role: 'assistant', content: [{ type: 'text', text: 'second answer' }] } }),
+    ].join('\n') + '\n';
+
+    const parsed = parseClaudeCodeTranscript(text);
+
+    expect(parsed.quarantined).toBe(1);
+    expect(parsed.conversation.messages.map((message) => message.text)).toEqual([
+      'first question',
+      'first answer',
+      'second question',
+      'second answer',
+    ]);
+  });
+
+  it('follows each compaction boundary through logicalParentUuid to the turns before it', () => {
+    const compactBoundary = (uuid: string, logicalParentUuid: string) => ({
+      type: 'system',
+      subtype: 'compact_boundary',
+      sessionId: 'cc-compact',
+      uuid,
+      parentUuid: null,
+      logicalParentUuid,
+      content: 'Conversation compacted',
+    });
+    const text = [
+      transcriptLine({ type: 'user', sessionId: 'cc-compact', uuid: 'k1', parentUuid: null, message: { role: 'user', content: 'before first compaction' } }),
+      transcriptLine({ type: 'assistant', sessionId: 'cc-compact', uuid: 'k2', parentUuid: 'k1', message: { role: 'assistant', content: [{ type: 'text', text: 'answer before first' }] } }),
+      transcriptLine(compactBoundary('k3', 'k2')),
+      transcriptLine({ type: 'user', sessionId: 'cc-compact', uuid: 'k4', parentUuid: 'k3', message: { role: 'user', content: 'after first compaction' } }),
+      transcriptLine({ type: 'assistant', sessionId: 'cc-compact', uuid: 'k5', parentUuid: 'k4', message: { role: 'assistant', content: [{ type: 'text', text: 'answer after first' }] } }),
+      transcriptLine(compactBoundary('k6', 'k5')),
+      transcriptLine({ type: 'user', sessionId: 'cc-compact', uuid: 'k7', parentUuid: 'k6', message: { role: 'user', content: 'after second compaction' } }),
+      transcriptLine({ type: 'assistant', sessionId: 'cc-compact', uuid: 'k8', parentUuid: 'k7', message: { role: 'assistant', content: [{ type: 'text', text: 'answer after second' }] } }),
+    ].join('\n') + '\n';
+
+    const messages = parseClaudeCodeTranscript(text).conversation.messages.map((message) => message.text);
+
+    expect(messages).toEqual([
+      'before first compaction',
+      'answer before first',
+      'after first compaction',
+      'answer after first',
+      'after second compaction',
+      'answer after second',
+    ]);
+  });
+
   it('imports only the active parent chain after a fork or rewind', () => {
     const source = join(root, 'fork.jsonl');
     writeFileSync(
@@ -999,7 +1052,7 @@ describe('session import: limits and errors', () => {
     const kept = document.split('z').length - 1;
     expect(kept).toBeLessThanOrEqual(16000);
     expect(kept).toBeGreaterThan(15000);
-    expect(document).toContain('message cut at 16000 characters');
+    expect(document).toContain('message cut: its middle is elided');
   });
 
   it('reports a message cut at 16000 characters as truncated, in the result and in provenance', () => {
@@ -1018,6 +1071,120 @@ describe('session import: limits and errors', () => {
     writeFileSync(source, codexEvents(['z'.repeat(16000)]));
 
     expect(importSessionFile(source, { importsDir }).truncated).toBe(false);
+  });
+
+  it('imports a conversation longer than the document limit through importSessionFile, keeping its head and its tail', () => {
+    const source = join(root, 'long-document.jsonl');
+    const turns = Array.from({ length: 16 }, (_, index) =>
+      mirror(index % 2 === 0 ? 'user_message' : 'agent_message', `turn-${index} ${'lorem ipsum '.repeat(1000)}`),
+    );
+    writeFileSync(source, rolloutLines([SESSION_META, ...turns]));
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 16, truncated: true });
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).toContain('were elided to bound context');
+    expect(document).toContain('turn-0 ');
+    expect(document).toContain('turn-15 ');
+    expect(document).not.toContain('turn-3 ');
+  });
+
+  it('keeps the start and the end of an assistant message longer than 16000 characters', () => {
+    const source = join(root, 'long-turn.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'question'),
+        mirror('agent_message', `START-marker ${'lorem ipsum '.repeat(1800)} END-marker`),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.truncated).toBe(true);
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).toContain('START-marker');
+    expect(document).toContain('END-marker');
+    expect(document).toContain('message cut: its middle is elided');
+  });
+
+  it('keeps a secret out of the title and the working directory in all three formats', () => {
+    const codex = join(root, 'secret-codex.jsonl');
+    writeFileSync(
+      codex,
+      rolloutLines([
+        { type: 'session_meta', payload: { id: 'secret-codex', cwd: `/work/${KEY}`, title: `Debug ${KEY}` } },
+        mirror('user_message', 'hello'),
+      ]),
+    );
+    const claude = join(root, 'secret-claude.jsonl');
+    writeFileSync(
+      claude,
+      rolloutLines([
+        { type: 'summary', summary: `Fix ${KEY}` },
+        { type: 'user', sessionId: 'secret-claude', cwd: `/work/${KEY}`, message: { role: 'user', content: 'hello' } },
+      ]),
+    );
+    const exported = join(root, 'secret-export.json');
+    writeFileSync(
+      exported,
+      JSON.stringify({ uuid: 'secret-export', name: `Export ${KEY}`, chat_messages: [{ sender: 'human', text: 'hello' }] }),
+    );
+
+    for (const source of [codex, claude, exported]) {
+      const result = importSessionFile(source, { importsDir });
+      expect(readFileSync(result.documentPath, 'utf8')).not.toContain(KEY);
+      expect(readFileSync(result.provenancePath, 'utf8')).not.toContain(KEY);
+    }
+  });
+
+  it('refuses an import with no message and writes nothing', () => {
+    const source = join(root, 'no-messages.jsonl');
+    writeFileSync(source, rolloutLines([SESSION_META]));
+
+    let caught: unknown;
+    try {
+      importSessionFile(source, { importsDir });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toMatchObject({ code: 'no_messages' });
+    expect(existsSync(importsDir)).toBe(false);
+  });
+
+  it('keeps the newest tool evidence when a turn has more calls than the evidence limit', () => {
+    const source = join(root, 'many-calls.jsonl');
+    const calls = Array.from({ length: 150 }, (_, index) => ({
+      type: 'response_item',
+      payload: { type: 'function_call', name: `step-${index}`, arguments: JSON.stringify({ command: `echo ${index}` }) },
+    }));
+    writeFileSync(source, rolloutLines([SESSION_META, mirror('user_message', 'run the steps'), ...calls, mirror('agent_message', 'all done')]));
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).toContain('$ step-149 ');
+    expect(document).not.toContain('$ step-0 ');
+  });
+
+  it('keeps the text of a tool result that Codex writes as a list of blocks', () => {
+    const source = join(root, 'block-output.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'list the files'),
+        { type: 'response_item', payload: { type: 'function_call_output', call_id: 'c1', output: [{ type: 'output_text', text: 'block-output-canary listing' }] } },
+        mirror('agent_message', 'the listing is above'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(readFileSync(result.documentPath, 'utf8')).toContain('block-output-canary listing');
   });
 
   it('keeps a head of 20000 characters, a note, and a tail of 100000 characters of a body above 120000 characters', () => {

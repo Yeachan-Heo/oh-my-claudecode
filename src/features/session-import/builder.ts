@@ -41,10 +41,15 @@ export class ConversationBuilder {
     return result.value;
   }
 
+  /** Keeps the newest evidence: past a limit the oldest line is dropped, so the last calls before the reply stay. */
   addEvidence(line: string): void {
-    if (line.length === 0 || this.#evidence.length >= MAX_EVIDENCE_LINES || this.#evidenceBytes + line.length > MAX_EVIDENCE_BYTES) return;
-    this.#evidence.push(line);
-    this.#evidenceBytes += line.length;
+    if (line.length === 0) return;
+    const bounded = line.length > MAX_EVIDENCE_LINE_CHARS ? `${line.slice(0, MAX_EVIDENCE_LINE_CHARS - 1)}…` : line;
+    this.#evidence.push(bounded);
+    this.#evidenceBytes += bounded.length;
+    while (this.#evidence.length > MAX_EVIDENCE_LINES || this.#evidenceBytes > MAX_EVIDENCE_BYTES) {
+      this.#evidenceBytes -= this.#evidence.shift()!.length;
+    }
   }
 
   /** Attach the open evidence to the assistant turn that produced it. With no assistant turn open it is dropped. */
