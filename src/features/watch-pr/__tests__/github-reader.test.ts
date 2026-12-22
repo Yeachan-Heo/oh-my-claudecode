@@ -499,11 +499,16 @@ describe('live GitHub watch reader', () => {
         'writeFileSync(process.argv[2], String(child.pid));',
         'setInterval(() => {}, 1000);',
       ].join('\n'));
-      const result = await createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 100 })([wrapper, pidFile]);
+      const started = Date.now();
+      const result = await createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 500 })([wrapper, pidFile]);
+      const elapsed = Date.now() - started;
       expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+      // The leader closes on SIGTERM; settlement must still wait out the grace
+      // period for the forced tree kill instead of resolving on that early close.
+      expect(elapsed).toBeGreaterThanOrEqual(400);
       descendantPid = Number(readFileSync(pidFile, 'utf8'));
       expect(descendantPid).toBeGreaterThan(0);
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await new Promise((resolve) => setTimeout(resolve, 100));
       let alive = true;
       try { process.kill(descendantPid, 0); } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false;
