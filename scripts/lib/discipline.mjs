@@ -18,7 +18,12 @@ const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const VERIFY_TOOLS = new Set(['vitest', 'jest', 'tsc', 'eslint', 'ruff', 'mypy', 'pytest', 'phpunit', 'rspec']);
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 // Flags that make a runner print or list instead of checking: `eslint --version` verifies nothing.
-const NO_CHECK_FLAGS = new Set(['--version', '-v', '-V', '--help', '-h', '--listTests', '--list', '--collect-only', '--watch']);
+const NO_CHECK_FLAGS = new Set(['--version', '--help', '-h', '--listTests', '--list', '--collect-only', '--watch']);
+// `-v` and `-V` print the version for these runners only. Elsewhere they are verbose flags of a check: `pytest -v`, `go test -v`.
+const VERSION_FLAGS = new Set(['-v', '-V']);
+const VERSION_RUNNERS = new Set(['eslint', 'tsc', 'jest', 'vitest']);
+// A package manager runs a script by name: `npm run lint`, `pnpm lint`, `yarn test:unit`. Only these named checks count.
+const CHECK_SCRIPT = /^(test(:[\w.-]+)?|lint|typecheck)$/;
 // Edits of these files are not counted: docs and the state of the workflow are not what a check verifies.
 const NON_CODE_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.rst', '.adoc']);
 
@@ -74,9 +79,16 @@ export function isVerifyCommand(command) {
   if (words.some((word) => NO_CHECK_FLAGS.has(word))) return false;
   const [first, second, third] = words;
   if (first === undefined) return false;
+  const runner = first === 'npx' || first === 'bunx' ? second : first;
+  if (VERSION_RUNNERS.has(runner) && words.length === (runner === first ? 2 : 3) && VERSION_FLAGS.has(words[words.length - 1])) return false;
   if ((first === 'npx' || first === 'bunx') && VERIFY_TOOLS.has(second)) return true;
   if (VERIFY_TOOLS.has(first)) return true;
-  if (PACKAGE_MANAGERS.has(first) && second === 'test') return true;
+  if (PACKAGE_MANAGERS.has(first)) {
+    if (second === 'run' || second === 'run-script') return CHECK_SCRIPT.test(third ?? '');
+    if (second === 'exec') return VERIFY_TOOLS.has(third);
+    // npm has one shortcut, `npm test`; pnpm, yarn and bun also run a script named by their first argument.
+    return first === 'npm' ? second === 'test' : CHECK_SCRIPT.test(second ?? '');
+  }
   if ((first === 'go' || first === 'cargo' || first === 'make') && second === 'test') return true;
   return (first === 'python' || first === 'python3') && second === '-m' && third === 'pytest';
 }
@@ -103,10 +115,11 @@ function isCodeEdit(filePath) {
 }
 
 /** Counts one successful edit of code (`lastEditSeq`) or one passing check (`lastVerifySeq`). Sequence numbers only grow. */
-export function recordDisciplineEvent(path, { toolName, command, filePath, failed = false }) {
+export function recordDisciplineEvent(path, { toolName, command, filePath, failed = false, background = false }) {
   if (failed) return;
   const isEdit = EDIT_TOOLS.has(toolName);
-  if (isEdit ? !isCodeEdit(filePath) : !(toolName === 'Bash' && isVerifyCommand(command))) return;
+  // A check started with run_in_background is still running when PostToolUse arrives: it has not passed yet.
+  if (isEdit ? !isCodeEdit(filePath) : !(toolName === 'Bash' && !background && isVerifyCommand(command))) return;
   const field = isEdit ? 'lastEditSeq' : 'lastVerifySeq';
   update(path, (state) => {
     const seq = (Number.isInteger(state.seq) ? state.seq : 0) + 1;

@@ -120,6 +120,16 @@ describe('isVerifyCommand', () => {
     'ruff check .',
     'make test',
     'FOO=1 npx vitest run',
+    'npm run test',
+    'npm run lint',
+    'npm run typecheck',
+    'npm run test:run',
+    'pnpm lint',
+    'pnpm exec tsc',
+    'yarn typecheck',
+    'bun run test',
+    'pytest -v',
+    'go test -v ./...',
   ])('counts %s as a verification', (command) => {
     expect(isVerifyCommand(command)).toBe(true);
   });
@@ -136,6 +146,11 @@ describe('isVerifyCommand', () => {
     'jest --listTests',
     'pytest --collect-only',
     'npx vitest --watch',
+    'eslint -v',
+    'npx tsc -V',
+    'npm -v',
+    'npm run build',
+    'pnpm run dev',
   ])('does not count %j', (command) => {
     expect(isVerifyCommand(command)).toBe(false);
   });
@@ -235,10 +250,52 @@ describe('Stop gate after PostToolUse counters', () => {
     expect(gate).toBeNull();
   });
 
+  it('does not block a stop once the switch is off, even when the edit was recorded while it was on', () => {
+    POST_EDIT(ON);
+    const omcRoot = omcRootOfState();
+    const gate = () => evaluateEndGates({ directory: ws, omcRoot, sessionId: SID, data: { last_assistant_message: 'Fixed the bug.' } });
+    process.env.OMC_DISCIPLINE = '0';
+    expect(gate()).toBeNull();
+    delete process.env.OMC_DISCIPLINE;
+    mkdirSync(join(dir, '.omc'), { recursive: true });
+    writeFileSync(join(dir, '.omc', 'discipline.json'), `${JSON.stringify({ enabled: false })}\n`);
+    expect(gate()).toBeNull();
+  });
+
   it('keeps the counters in the session state, not in the directive', () => {
     POST_EDIT(ON);
     expect(readState().lastEditSeq).toBe(1);
     expect(readState().lastVerifySeq).toBeUndefined();
+  });
+});
+
+describe('checks that have not passed yet', () => {
+  it('does not count a test run started in the background, nor a run that exits non-zero', () => {
+    process.env.OMC_DISCIPLINE = '1';
+    POST_EDIT(ON);
+    runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'npm test', run_in_background: true },
+      tool_response: 'Command running in background',
+    }, ON);
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+
+    runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'npm test' },
+      tool_response: 'Error: Exit code 1',
+    }, ON);
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+  });
+});
+
+describe('Stop hook (persistent-mode.mjs) with discipline mode', () => {
+  it('blocks a completion claim after an unverified edit', () => {
+    POST_EDIT(ON);
+    const lines = runHook('persistent-mode.mjs', { hook_event_name: 'Stop', last_assistant_message: 'Fixed the bug.' }, ON).trim().split('\n').filter(Boolean);
+    expect(JSON.parse(lines[lines.length - 1])).toMatchObject({ decision: 'block', reason: expect.stringContaining('Files were edited') });
   });
 });
 
