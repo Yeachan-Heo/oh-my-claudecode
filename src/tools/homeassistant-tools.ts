@@ -24,7 +24,7 @@ const BLOCKED_DOMAINS = new Set([
   'homeassistant',
 ]);
 /** Keys that name a target. A target goes in the entity_id argument, where it is checked, and not in data. */
-const TARGET_KEYS = ['entity_id', 'device_id', 'area_id'];
+const TARGET_KEYS = ['entity_id', 'device_id', 'area_id', 'floor_id', 'label_id'];
 const ENTITY_ID = /^[a-z_]+\.[a-z0-9_]+$/;
 const NAME = /^[a-z_0-9]+$/;
 const NOT_CONFIGURED = 'Home Assistant is not configured: set HASS_TOKEN (a long-lived access token) and HASS_URL.';
@@ -105,7 +105,9 @@ async function handleListEntities(args: unknown): Promise<Reply> {
         const name = typeof state.attributes?.friendly_name === 'string' ? state.attributes.friendly_name : '';
         return name.toLowerCase().includes(wanted);
       })
-      .map((state) => `${state.entity_id}: ${state.state}`);
+      // "entity -> state", not "entity: state": redactTokens reads "name: value" as an assignment, so an entity id that
+      // holds KEY or PASS (binary_sensor.front_door_keypad) would mask the state after it.
+      .map((state) => `${state.entity_id} -> ${state.state}`);
     return lines.length > 0 ? lines.join('\n') : 'No entities match.';
   });
 }

@@ -555,14 +555,18 @@ Variables read by the server process:
 | `omc msgraph subscribe --resource <resource> --url <public https URL>` | n/a | Creates a subscription to 70 hours. The URL gets change notifications and lifecycle notifications. |
 | `omc msgraph maintain` | n/a | Renews every subscription of the app that expires within 24 hours, to 70 hours. OMC does not schedule it: run it from cron or a timer, or the subscription expires after three days. It exits 1 when a renewal fails. |
 | `OMC_TEAMS_DELIVERY_MODE`, `OMC_TEAMS_WEBHOOK_URL` | unset | Teams as the one fixed destination of `message_channel`: `incoming_webhook` (an https URL). There is no Graph mode: Graph lets an application token post to a chat only in a migration import. |
-| `HASS_URL`, `HASS_TOKEN` | unset | Home Assistant: the `homeassistant` channel source (`OMC_CHANNEL_SOURCES`), the tool group (`OMC_HOMEASSISTANT=1` or `OMC_ENABLE_TOOLS=homeassistant`) and the `message_channel` channel, which needs one of these switches. |
+| `HASS_URL`, `HASS_TOKEN` | unset | Home Assistant: the `homeassistant` channel source (`OMC_CHANNEL_SOURCES`), the tool group (`OMC_HOMEASSISTANT=1` or `OMC_ENABLE_TOOLS=homeassistant`) and the `message_channel` channel, which needs one of these switches. The source needs a global WebSocket: Node 22 or newer, or Node 20.10+ started with `--experimental-websocket`. |
+| `OMC_HA_WATCH_DOMAINS`, `OMC_HA_WATCH_ENTITIES` | empty | The state changes that the `homeassistant` source sends, by domain (`climate`) and by entity id (`light.hall`). With no watch filter (these two and `OMC_HA_WATCH_ALL` all empty or off) the source sends nothing. |
+| `OMC_HA_WATCH_ALL` | off | `1` sends the state changes of every entity. |
+| `OMC_HA_IGNORE_ENTITIES` | empty | Entity ids that are never sent, even with `OMC_HA_WATCH_ALL=1`. |
+| `OMC_HA_COOLDOWN_SECONDS` | 30 | One change per entity per window: a change inside the window is dropped, not sent later. A change of attributes alone is not a change of state, so it is skipped and does not use the window. |
 | `OMC_EMAIL_ADDRESS`           | empty   | Required with `OMC_EMAIL=1`: the agent's own mailbox address. Mail from it is never sent to the session. |
 | `OMC_EMAIL_POLL_SECONDS`      | 15      | Poll interval of the mailbox, in whole seconds (at least 1). |
 | `OMC_EMAIL_AUTHSERV_ID`       | empty   | Authserv-id of the mail provider whose `Authentication-Results` header the source trusts. Without it every mail is dropped. The check passes for `dmarc=pass`, or for `spf` or `dkim` passing for the From domain. |
 | `OMC_EMAIL_TRUST_FROM`        | off     | `1` skips the sender authentication check. Use it only when nothing but the owner can write to the mailbox. |
 | `OMC_EMAIL_SKIP_ATTACHMENTS`  | off     | `1` does not save attachments to `.omc/email/<id>/`. |
 
-Only the inbox source ships in this release. The inbox is delivered directly from its queue and does not pass the sender gate, which applies to events a source sends through its context. The durable and singleton options are a framework for later sources: no source here uses them, so `channel_ack`, the lease and redelivery run only with sources registered in tests. A durable source must also be a singleton; registering one without it fails.
+The inbox source is built in. `homeassistant`, `msgraph` and `email` start only when `OMC_CHANNEL_SOURCES` names them; `email` also needs `OMC_EMAIL=1`. The inbox is delivered directly from its queue and does not pass the sender gate, which applies to events a source sends through its context. `homeassistant` is a trusted singleton, so its events carry no sender and pass the gate. `msgraph` is a trusted durable singleton and `email` is a durable singleton: `channel_ack`, the lease and redelivery apply to them. A durable source must also be a singleton; registering one without it fails.
 
 The server does not read `OMC_CHANNEL`. The entry that `omc channel print-config` and `omc watch comments --print-mcp-config` write sets it, but the server starts only the sources that `OMC_CHANNEL_SOURCES` names. The `omc channel` and `omc watch` commands check `OMC_CHANNEL` before they run.
 
