@@ -172,12 +172,14 @@ describe.skipIf(IS_WINDOWS)('githubIdentity profile', () => {
     }
   });
 
-  it('refuses an apiBaseUrl that is plain http on a host that is not loopback', async () => {
+  it('refuses an apiBaseUrl that is not https, loopback included, and accepts https', async () => {
     const { loadGithubProfile } = await import('../profile.js');
     const app = { profileId: 'app', kind: 'app-installation', appId: 1, installationId: 2, permissions: { contents: 'read' } };
     writeConfig({ githubIdentity: { ...app, apiBaseUrl: 'http://ghe.corp/api/v3' } });
     expect(() => loadGithubProfile(claudeDir)).toThrow(/apiBaseUrl must be https/);
     writeConfig({ githubIdentity: { ...app, apiBaseUrl: 'http://127.0.0.1:8080/api/v3' } });
+    expect(() => loadGithubProfile(claudeDir)).toThrow(/apiBaseUrl must be https/);
+    writeConfig({ githubIdentity: { ...app, apiBaseUrl: 'https://ghe.corp/api/v3' } });
     expect(loadGithubProfile(claudeDir)?.kind).toBe('app-installation');
   });
 

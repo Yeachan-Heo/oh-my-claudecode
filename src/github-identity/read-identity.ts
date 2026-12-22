@@ -38,10 +38,6 @@ export function readIdentity(repo: string, cwd: string = process.cwd()): ReadIde
     const env = identityProcessEnv(identityEnv(profile));
     return { auth: () => resolveAuth(repo, cwd, env), env: async () => env };
   }
-  if (profile.apiBaseUrl !== undefined && new URL(profile.apiBaseUrl).protocol === 'http:') {
-    // gh does not read over http, so a read through a plain-http API host would not be verified.
-    throw new Error('githubIdentity: apiBaseUrl is http, and gh reads only over https; a loopback http address is for publishing only');
-  }
   return {
     // The base URL is part of the key: the same installation id on two hosts is two different views.
     auth: async () => ({ key: `app:${profile.appId}:${profile.installationId}${profile.apiBaseUrl ? `:${profile.apiBaseUrl}` : ''}` }),

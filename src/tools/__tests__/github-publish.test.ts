@@ -243,7 +243,7 @@ describe.skipIf(IS_WINDOWS)('github_publish and github_identity_status', () => {
 
   it('refuses to publish as a GitHub App installation, which reads only', async () => {
     writeConfig({
-      githubIdentity: { profileId: 'app', kind: 'app-installation', appId: 123, installationId: 77, permissions: { contents: 'read' }, apiBaseUrl: apiUrl },
+      githubIdentity: { profileId: 'app', kind: 'app-installation', appId: 123, installationId: 77, permissions: { contents: 'read' }, apiBaseUrl: 'https://ghe.corp/api/v3' },
     });
     const result = await tool('github_publish').handler({ action: 'create_comment', issueNumber: 7, body: 'ok' });
     expect(result.isError).toBe(true);
@@ -325,7 +325,7 @@ describe.skipIf(IS_WINDOWS)('github_publish and github_identity_status', () => {
     });
     const result = await tool('github_view').handler({ kind: 'issue', number: 1, repo: 'acme/widgets' });
     expect(result.isError).toBe(true);
-    expect(textOf(result)).toContain('gh reads only over https');
+    expect(textOf(result)).toContain('apiBaseUrl must be https');
     expect(apiRequests).toEqual([]);
     expect(calls().filter((call) => call.args[0] === 'issue')).toEqual([]);
   });

@@ -16,7 +16,6 @@ const BOT_TOKEN_NAME = 'OMC_GITHUB_BOT_TOKEN';
 /** gh reads these in its own precedence; a profile replaces them, so the caller's login cannot leak into its runs. */
 const TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const;
 const PROFILE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 const profileId = z
   .string()
@@ -26,10 +25,7 @@ const permissions = z.record(z.enum(['read', 'write']));
 const apiBaseUrl = z
   .string()
   .url()
-  .refine((value) => {
-    const url = new URL(value);
-    return url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname));
-  }, 'apiBaseUrl must be https, or http on a loopback address');
+  .refine((value) => new URL(value).protocol === 'https:', 'apiBaseUrl must be https');
 
 const profileSchema = z.discriminatedUnion('kind', [
   z.object({ profileId, kind: z.literal('pat'), gitAuthor: gitAuthor.optional() }).strict(),

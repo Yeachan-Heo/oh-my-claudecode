@@ -89,9 +89,9 @@ describe('readIdentity', () => {
     expect((await readIdentity('acme/widgets').env()).GH_HOST).toBe('ghe.corp:8443');
   });
 
-  it('refuses an http apiBaseUrl on the read path, loopback included, before it mints a token', () => {
+  it('refuses an http apiBaseUrl, loopback included, before it mints a token', () => {
     writeConfig({ ...APP, apiBaseUrl: 'http://127.0.0.1:8080/api/v3' });
-    expect(() => readIdentity('acme/widgets')).toThrow(/gh reads only over https/);
+    expect(() => readIdentity('acme/widgets')).toThrow(/apiBaseUrl must be https/);
     expect(vi.mocked(mintInstallationToken)).not.toHaveBeenCalled();
   });
 
