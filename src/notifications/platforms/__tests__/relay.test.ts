@@ -9,7 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
-import { RELAY_PLATFORM_ID, runRelayInbound, sendRelay } from "../relay.js";
+import { DISPATCH_TIMEOUT_MS } from "../../dispatcher.js";
+import { RELAY_CAPABILITIES_TIMEOUT_MS, RELAY_PLATFORM_ID, RELAY_SEND_TIMEOUT_MS, runRelayInbound, sendRelay } from "../relay.js";
 
 const SECRET = "relay-secret-0123456789";
 const BASE = "https://relay.example.test";
@@ -104,6 +105,12 @@ describe("relay URL and send", () => {
     });
     const buttons = bodies[1].buttons as Array<{ text: string; data: string }>;
     expect(buttons.map((button) => button.data)).toEqual(["approve", "deny"]);
+  });
+});
+
+describe("relay request budget", () => {
+  it("keeps a capabilities lookup and a send together inside the dispatcher's overall limit", () => {
+    expect(RELAY_CAPABILITIES_TIMEOUT_MS + RELAY_SEND_TIMEOUT_MS).toBeLessThanOrEqual(DISPATCH_TIMEOUT_MS);
   });
 });
 

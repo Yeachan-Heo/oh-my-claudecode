@@ -21,7 +21,12 @@ import { writeSecureJson } from "./secure-json.js";
 export const RELAY_PLATFORM_ID = "relay";
 /** Long-poll window of one inbound request, in seconds. */
 const INBOUND_WAIT_SECONDS = 25;
-const SEND_TIMEOUT_MS = 30_000;
+/**
+ * Request budgets, in ms. The dispatcher gives one platform send 10 s and a whole dispatch 15 s; a relay send is the
+ * capabilities lookup plus the send, so the two budgets together stay inside the dispatcher's 15 s.
+ */
+export const RELAY_CAPABILITIES_TIMEOUT_MS = 5_000;
+export const RELAY_SEND_TIMEOUT_MS = 10_000;
 const INBOUND_TIMEOUT_MS = (INBOUND_WAIT_SECONDS + 10) * 1000;
 /** Reconnect pauses after a failed request, in milliseconds; the last value repeats. */
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
@@ -79,7 +84,7 @@ export async function relayCapabilities(config: RelayAdapterConfig, secret: stri
   try {
     const response = await fetchImpl(`${baseUrl(config)}/relay/capabilities`, {
       headers: authorization(secret),
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+      signal: AbortSignal.timeout(RELAY_CAPABILITIES_TIMEOUT_MS),
     });
     if (!response.ok) return [];
     const body = (await response.json()) as { supported_ops?: unknown };
@@ -118,7 +123,7 @@ export async function sendRelay(payload: NotificationPayload, options: RelaySend
       method: "POST",
       headers: { "Content-Type": "application/json", ...authorization(secret) },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+      signal: AbortSignal.timeout(RELAY_SEND_TIMEOUT_MS),
     });
     const data = (await response.json().catch(() => ({}))) as { success?: unknown; message_id?: unknown; error?: unknown };
     if (response.ok && data.success !== false) {
