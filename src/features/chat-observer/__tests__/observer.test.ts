@@ -1,16 +1,16 @@
 import { fileURLToPath } from 'node:url';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ChatObserver, replayEvents } from '../observer.js';
-import { extractNotes } from '../extract.js';
+import { ChatObserver, replayEvents, runSource } from '../observer.js';
+import { claudeChildPath, extractNotes } from '../extract.js';
 import { wikiHandler } from '../ingest.js';
 import { ChatRegistry, slugify } from '../projects.js';
 import { DEFAULT_WINDOW_OPTIONS, WindowCollector, type ChatWindow } from '../windows.js';
 import { readReplayFile } from '../sources/replay.js';
 import { readAllPages } from '../../../hooks/wiki/storage.js';
-import type { ChatEvent } from '../types.js';
+import type { ChatEvent, ChatSource } from '../types.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/two-chats.jsonl', import.meta.url));
 const T0 = Date.parse('2026-12-18T10:00:00Z');
@@ -200,5 +200,90 @@ describe('project names', () => {
     expect(slugify('Weekend crew 🎉')).toBe('weekend-crew');
     expect(slugify('Łódź team')).toBe('odz-team');
     expect(slugify('🎉🎉')).toBe('chat');
+  });
+});
+
+describe('history read of a source', () => {
+  it('hands over every window, past the live queue limit, and reports each one once written', async () => {
+    const handled: ChatWindow[] = [];
+    const stored: string[] = [];
+    const observer = observerWith(async window => {
+      handled.push(window);
+    });
+    const source: ChatSource = {
+      id: 'slack',
+      start: async onEvent => {
+        for (let i = 0; i < 25; i += 1) onEvent(event({ id: `m${i}`, ts: T0 + i, chatId: `chat-${i}`, chatName: `Chat ${i}` }));
+      },
+      stop: async () => {},
+    };
+    await runSource(source, observer, { replay: true, onStored: window => stored.push(window.chatId) });
+    expect(handled).toHaveLength(25);
+    expect(stored).toHaveLength(25);
+  });
+
+  it('tries a window again when its write failed, and reports it only once written', async () => {
+    const logs: string[] = [];
+    const stored: string[] = [];
+    let attempts = 0;
+    const observer = observerWith(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('the model call exited with code 1');
+    }, message => logs.push(message));
+    const source: ChatSource = {
+      id: 'imessage',
+      start: async onEvent => {
+        onEvent(event({ id: 'm1', ts: T0 }));
+      },
+      stop: async () => {},
+    };
+    await runSource(source, observer, { replay: true, onStored: window => stored.push(window.chatId) });
+    expect(attempts).toBe(2);
+    expect(stored).toEqual(['chat-a']);
+    expect(logs.some(message => message.includes('exited with code 1'))).toBe(true);
+  });
+});
+
+describe('model call failures and masking', () => {
+  it('throws with the reason when the model call failed, instead of taking the window for NONE', async () => {
+    const run = async () => ({ code: 1, signal: null, stdout: '', stderr: 'Not logged in', timedOut: false, error: null });
+    await expect(extractNotes(windowOf([event({ id: 'm1', ts: T0 })]), {}, run)).rejects.toThrow('exited with code 1: Not logged in');
+  });
+
+  it('throws when the call timed out, and when the answer reports an error', async () => {
+    const timedOut = async () => ({ code: null, signal: 'SIGTERM', stdout: '', stderr: '', timedOut: true, error: null });
+    const failed = async () => ({ code: 0, signal: null, stdout: JSON.stringify({ result: 'Not logged in', is_error: true }), stderr: '', timedOut: false, error: null });
+    const window = windowOf([event({ id: 'm1', ts: T0 })]);
+    await expect(extractNotes(window, {}, timedOut)).rejects.toThrow('timed out');
+    await expect(extractNotes(window, {}, failed)).rejects.toThrow('reported an error');
+  });
+
+  it('masks password assignments and provider keys in the prompt, with no switch', async () => {
+    const prompts: string[] = [];
+    const run = async (options: { prompt: string }) => {
+      prompts.push(options.prompt);
+      return { code: 0, signal: null, stdout: JSON.stringify({ result: 'NONE' }), stderr: '', timedOut: false, error: null };
+    };
+    const window = windowOf([event({ id: 'm1', ts: T0, text: 'DB_PASSWORD=hunter2hunter2 and sk-proj-abcdefghijklmnopqrstu' })]);
+    await extractNotes(window, {}, run);
+    expect(prompts[0]).not.toContain('hunter2hunter2');
+    expect(prompts[0]).not.toContain('abcdefghijklmnopqrstu');
+  });
+});
+
+describe('claude child script', () => {
+  it('is found from the source tree, from dist and from the CJS bundle in bridge/', () => {
+    const pkg = mkdtempSync(join(root, 'pkg-'));
+    const script = join(pkg, 'scripts', 'provider', 'lib', 'claude-child.cjs');
+    mkdirSync(join(pkg, 'scripts', 'provider', 'lib'), { recursive: true });
+    mkdirSync(join(pkg, 'bridge'), { recursive: true });
+    writeFileSync(script, '');
+    expect(claudeChildPath(join(pkg, 'bridge'))).toBe(script);
+    expect(claudeChildPath(join(pkg, 'src', 'features', 'chat-observer'))).toBe(script);
+    expect(claudeChildPath(join(pkg, 'dist', 'features', 'chat-observer'))).toBe(script);
+  });
+
+  it('exists in this source tree at the default location', () => {
+    expect(existsSync(claudeChildPath())).toBe(true);
   });
 });
