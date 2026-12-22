@@ -16,12 +16,17 @@ export const MAX_BUNDLE_BYTES = 512 * 1024 * 1024;
 export const MAX_MANIFEST_BYTES = 64 * 1024;
 export const MAX_SCENARIO_BYTES = 1024 * 1024;
 export const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
+/** Ceiling for the per-run limit: the manifest and the run config both refuse more. */
+export const MAX_TIMEOUT_SEC = 3600;
+/** Added to twice the per-run limit: the round deadline also covers boot, the bundle transfer and the two checkouts. */
+export const ROUND_MARGIN_SEC = 300;
 /** A channel transfer that makes no progress for this long is closed on both sides. */
 export const CHANNEL_IDLE_MS = 60_000;
 /** Vsock ports the guest connects to on the host (CID 2). The guest image must use the same numbers. */
 export const INPUT_PORT = 5000;
 export const OUTPUT_PORT = 5001;
-export const VM_KINDS = ['firecracker', 'vfkit'] as const;
+/** Firecracker only. vfkit was removed: its argv had no root device and no initrd, so the image could not boot. */
+export const VM_KINDS = ['firecracker'] as const;
 export type VmKind = (typeof VM_KINDS)[number];
 
 export interface InputManifest {
@@ -34,9 +39,11 @@ export interface InputManifest {
   bundleSha256: string;
   bundleBytes: number;
   entropyHex: string;
+  /** Per-run limit in seconds; the guest enforces it on head and on base separately. */
+  timeoutSec: number;
 }
 
-const MANIFEST_KEYS = ['baseOid', 'bundleBytes', 'bundleSha256', 'entropyHex', 'headOid', 'pr', 'repository', 'runId', 'schemaVersion'];
+const MANIFEST_KEYS = ['baseOid', 'bundleBytes', 'bundleSha256', 'entropyHex', 'headOid', 'pr', 'repository', 'runId', 'schemaVersion', 'timeoutSec'];
 const SHA40 = /^[0-9a-f]{40}$/;
 const SHA64 = /^[0-9a-f]{64}$/;
 const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -68,6 +75,8 @@ export function parseManifest(value: unknown): InputManifest {
   if (fields.schemaVersion !== INPUT_SCHEMA) throw new Error(`manifest schemaVersion must be ${INPUT_SCHEMA}`);
   const bundleBytes = positiveSafeInt(fields.bundleBytes, 'bundleBytes');
   if (bundleBytes > MAX_BUNDLE_BYTES) throw new Error(`manifest bundleBytes exceeds the ${MAX_BUNDLE_BYTES}-byte guest limit`);
+  const timeoutSec = positiveSafeInt(fields.timeoutSec, 'timeoutSec');
+  if (timeoutSec > MAX_TIMEOUT_SEC) throw new Error(`manifest timeoutSec exceeds the ${MAX_TIMEOUT_SEC}-second limit`);
   return {
     schemaVersion: INPUT_SCHEMA,
     runId: matchField(fields.runId, 'manifest runId', RUN_ID),
@@ -78,6 +87,7 @@ export function parseManifest(value: unknown): InputManifest {
     bundleSha256: matchField(fields.bundleSha256, 'manifest bundleSha256', SHA64),
     bundleBytes,
     entropyHex: matchField(fields.entropyHex, 'manifest entropyHex', SHA64),
+    timeoutSec,
   };
 }
 
@@ -95,6 +105,11 @@ export function newEntropyHex(): string {
   return randomBytes(32).toString('hex');
 }
 
+/** The deadline of a whole round: head and base can each run to their limit, and boot and transfer take the margin. */
+export function roundDeadlineMs(timeoutSec: number): number {
+  return (2 * timeoutSec + ROUND_MARGIN_SEC) * 1000;
+}
+
 export interface VmConfig {
   vmm: VmKind;
   /** VMM executable; absolute path. Without it the runner looks the VMM name up on the host PATH. */
@@ -104,6 +119,7 @@ export interface VmConfig {
   vcpus: number;
   memMiB: number;
   guestCid: number;
+  /** Per-run limit in seconds, for head and for base alike. The round deadline is roundDeadlineMs(timeoutSec). */
   timeoutSec: number;
   maxBundleBytes: number;
   /** Fixed entropy for the manifest; a round without it draws 32 random bytes. */
@@ -156,7 +172,7 @@ export function parseVmConfig(text: string): VmConfig {
     vcpus: intField(fields, 'vcpus', 2, 1, 64),
     memMiB: intField(fields, 'memMiB', 1024, 128, 65536),
     guestCid: intField(fields, 'guestCid', 3, 3, 4294967295),
-    timeoutSec: intField(fields, 'timeoutSec', 600, 1, 3600),
+    timeoutSec: intField(fields, 'timeoutSec', 600, 1, MAX_TIMEOUT_SEC),
     maxBundleBytes: intField(fields, 'maxBundleBytes', MAX_BUNDLE_BYTES, 1, MAX_BUNDLE_BYTES),
     entropyHex: fields.entropyHex as string | undefined,
     manifestSha256: fields.manifestSha256 as string | undefined,
@@ -172,30 +188,17 @@ export interface VmLayout {
 
 export interface VmmInvocation {
   args: string[];
-  /** Firecracker only: the config file body the runner writes before launch. */
-  configText?: string;
+  /** The Firecracker config file body the runner writes before launch. */
+  configText: string;
 }
 
-/** The VMM command line and, for Firecracker, its config file. No network interface and no shared directory is declared. */
+/** The Firecracker command line and its config file. No network interface and no shared directory is declared. */
 export function buildVmmInvocation(config: VmConfig, layout: VmLayout): VmmInvocation {
-  if (config.vmm === 'firecracker') {
-    const body = {
-      'boot-source': { kernel_image_path: config.kernel, boot_args: 'console=ttyS0 reboot=k panic=1 pci=off' },
-      drives: [{ drive_id: 'rootfs', path_on_host: config.rootfs, is_root_device: true, is_read_only: true }],
-      'machine-config': { vcpu_count: config.vcpus, mem_size_mib: config.memMiB },
-      vsock: { guest_cid: config.guestCid, uds_path: layout.socketBase },
-    };
-    return { args: ['--no-api', '--config-file', layout.configPath], configText: `${JSON.stringify(body, null, 2)}\n` };
-  }
-  // vfkit: not run on Apple hardware in this repository; the argv shape is what the tests pin.
-  return {
-    args: [
-      '--cpus', String(config.vcpus),
-      '--memory', String(config.memMiB),
-      '--bootloader', `linux,kernel=${config.kernel},cmdline=console=hvc0 reboot=k panic=1`,
-      '--device', `virtio-blk,path=${config.rootfs}`,
-      '--device', `virtio-vsock,port=${INPUT_PORT},socketURL=${layout.socketBase}_${INPUT_PORT}`,
-      '--device', `virtio-vsock,port=${OUTPUT_PORT},socketURL=${layout.socketBase}_${OUTPUT_PORT}`,
-    ],
+  const body = {
+    'boot-source': { kernel_image_path: config.kernel, boot_args: 'console=ttyS0 reboot=k panic=1 pci=off' },
+    drives: [{ drive_id: 'rootfs', path_on_host: config.rootfs, is_root_device: true, is_read_only: true }],
+    'machine-config': { vcpu_count: config.vcpus, mem_size_mib: config.memMiB },
+    vsock: { guest_cid: config.guestCid, uds_path: layout.socketBase },
   };
+  return { args: ['--no-api', '--config-file', layout.configPath], configText: `${JSON.stringify(body, null, 2)}\n` };
 }

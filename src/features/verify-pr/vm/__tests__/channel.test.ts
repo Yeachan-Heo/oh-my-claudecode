@@ -137,6 +137,7 @@ describe.skipIf(!HAS_PYTHON)('verify-pr VM guest input fetch (python3)', () => {
     bundleSha256: sha256(bundle),
     bundleBytes: bundle.length,
     entropyHex: 'c'.repeat(64),
+    timeoutSec: 600,
   }));
 
   /** A scripted host: `write` runs for every connection and decides what the guest reads. */
@@ -275,6 +276,7 @@ describe.skipIf(!HAS_PYTHON)('verify-pr VM guest input fetch (python3)', () => {
       bundleSha256: staged.sha256,
       bundleBytes: staged.bytes,
       entropyHex: 'c'.repeat(64),
+      timeoutSec: 600,
     }));
     const socketPath = join(root, 'host.sock');
     const server = await serveInputs(socketPath, { manifest: Buffer.from(hostManifest), scenario, bundlePath, bundleBytes: staged.bytes });

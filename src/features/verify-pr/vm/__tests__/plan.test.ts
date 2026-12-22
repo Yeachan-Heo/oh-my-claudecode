@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { createHash } from 'node:crypto';
-import { buildVmmInvocation, manifestSha256, manifestText, parseManifest, parseVmConfig, type InputManifest } from '../plan.js';
+import { buildVmmInvocation, manifestSha256, manifestText, parseManifest, parseVmConfig, roundDeadlineMs, ROUND_MARGIN_SEC, type InputManifest } from '../plan.js';
 
 const manifest = (): InputManifest => ({
   schemaVersion: 'verify-pr-input-v1',
@@ -12,6 +12,7 @@ const manifest = (): InputManifest => ({
   bundleSha256: 'c'.repeat(64),
   bundleBytes: 1024,
   entropyHex: 'd'.repeat(64),
+  timeoutSec: 600,
 });
 
 const config = (extra: Record<string, unknown> = {}) => JSON.stringify({
@@ -38,6 +39,11 @@ describe('verify-pr-input-v1 manifest', () => {
 
   it('refuses a boolean where the PR number must be an integer', () => {
     expect(() => parseManifest({ ...manifest(), pr: true })).toThrow(/pr/);
+  });
+
+  it('refuses a missing per-run timeout and one above the guest limit', () => {
+    expect(() => parseManifest({ ...manifest(), timeoutSec: undefined })).toThrow(/timeoutSec/);
+    expect(() => parseManifest({ ...manifest(), timeoutSec: 3601 })).toThrow(/timeoutSec/);
   });
 
   it('hashes the canonical text: sorted keys, no spaces', () => {
@@ -67,8 +73,22 @@ describe('verify-pr VM run config', () => {
     expect(() => parseVmConfig(config({ maxBundleBytes: 600 * 1024 * 1024 }))).toThrow(/maxBundleBytes/);
   });
 
+  it('refuses a per-run timeout above the guest limit', () => {
+    expect(() => parseVmConfig(config({ timeoutSec: 3601 }))).toThrow(/timeoutSec/);
+  });
+
   it('refuses a relative kernel path', () => {
     expect(() => parseVmConfig(config({ kernel: 'vmlinux' }))).toThrow(/kernel/);
+  });
+
+  it('refuses vfkit, whose argv gave no root device and so could not boot the image', () => {
+    expect(() => parseVmConfig(config({ vmm: 'vfkit' }))).toThrow(/vmm must be one of firecracker/);
+  });
+});
+
+describe('verify-pr VM round deadline', () => {
+  it('is two per-run limits plus the margin, so head and base can each run to their limit', () => {
+    expect(roundDeadlineMs(600)).toBe((2 * 600 + ROUND_MARGIN_SEC) * 1000);
   });
 });
 
@@ -77,18 +97,9 @@ describe('verify-pr VMM invocation', () => {
     const parsed = parseVmConfig(config({ vcpus: 2, memMiB: 512 }));
     const invocation = buildVmmInvocation(parsed, { socketBase: '/tmp/omc-vm-x/vsock', configPath: '/tmp/omc-vm-x/vm.json' });
     expect(invocation.args).toEqual(['--no-api', '--config-file', '/tmp/omc-vm-x/vm.json']);
-    const body = JSON.parse(invocation.configText ?? '{}') as Record<string, unknown>;
+    const body = JSON.parse(invocation.configText) as Record<string, unknown>;
     expect(body.vsock).toEqual({ guest_cid: 3, uds_path: '/tmp/omc-vm-x/vsock' });
     expect(body).not.toHaveProperty('network-interfaces');
     expect(body).not.toHaveProperty('shared_directories');
-  });
-
-  it('vfkit gets a block device and two vsock ports, with no network or shared directory device', () => {
-    const parsed = parseVmConfig(config({ vmm: 'vfkit' }));
-    const invocation = buildVmmInvocation(parsed, { socketBase: '/tmp/omc-vm-x/vsock', configPath: '/tmp/omc-vm-x/vm.json' });
-    expect(invocation.configText).toBeUndefined();
-    const devices = invocation.args.filter((_, index) => invocation.args[index - 1] === '--device');
-    expect(devices.map((device) => device.split(',')[0])).toEqual(['virtio-blk', 'virtio-vsock', 'virtio-vsock']);
-    expect(invocation.args.join(' ')).not.toMatch(/virtio-net|virtio-fs/);
   });
 });
