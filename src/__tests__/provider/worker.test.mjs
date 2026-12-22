@@ -985,6 +985,28 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     } finally { holder.kill('SIGKILL'); }
   });
 
+  it('(21a) a provider worker of a profile with the account pool on takes no account: after a refused start (the slot limit reached, a bad limit value) no account is leased, so every account stays free', () => {
+    const keyFile = join(tmp.dir, 'provider-pool-free.key');
+    writeFileSync(keyFile, PLACEHOLDER_KEY, { mode: 0o600 });
+    const f = fixture({ apiKey: undefined, accountPool: { enabled: true }, accounts: [{ id: 'main', label: 'main', type: 'api-key', key: { file: keyFile } }], limits: { maxSessions: 1, slotWaitMs: 0 } });
+    const slots = join(f.state, 'slots');
+    const leases = () => (existsSync(join(f.state, 'accounts', 'state.json')) ? JSON.parse(readFileSync(join(f.state, 'accounts', 'state.json'), 'utf8')).leases : {});
+    mkdirSync(slots, { recursive: true, mode: 0o700 });
+    const holder = spawn('sleep', ['30'], { stdio: 'ignore' });
+    try {
+      writeFileSync(join(slots, 'slot-foreign.json'), json({ pid: holder.pid, ts: Date.now() }));
+      const full = f.run({ ...TEAM });
+      expect(full.status, full.stderr).toBe(3);
+      expect(f.rows().at(-1).result).toBe('aborted-no-slot');
+      expect(leases()).toEqual({});
+      unlinkSync(join(slots, 'slot-foreign.json'));
+      const bad = f.run({ ...TEAM, OMC_PROVIDER_MAX_SESSIONS: 'abc' });
+      expect(bad.status, bad.stderr).toBe(2);
+      expect(f.rows().at(-1).result).toBe('aborted-bad-config');
+      expect(leases()).toEqual({});
+    } finally { holder.kill('SIGKILL'); }
+  });
+
   it('(22-slot) a provider worker holds a slot during the session and releases it at the end', async () => {
     const f = fixture();
     const slots = join(f.state, 'slots');
