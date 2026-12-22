@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { appendSavingsRows, savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
 import { ftsStoreUnavailableReason } from '../../scripts/lib/fts-store.mjs';
 import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
-import { COMPRESS_MAX_INPUT_BYTES, compressToolOutput, indexOriginal, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
+import { COMPRESS_MAX_INPUT_BYTES, compressToolOutput, indexOriginal, originalPath, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
 import { REDACT_BUDGET_MS, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { parseDisabledGroups } from '../mcp/disable-tools.js';
@@ -87,7 +87,8 @@ function compressText(label: string, raw: string): Reply {
     return reply('ctx_compress: not compressed: the text is larger than 2 MiB, the most the compression core takes. No content returned.');
   }
 
-  const result = compressToolOutput({ toolName: 'ctx_compress', text: original });
+  // The store option lets a JSON cut write the original (as the hook does). Any other cut is stored below.
+  const result = compressToolOutput({ toolName: 'ctx_compress', text: original, store: { stateRoot, session, dryRun: false } });
   if (!result) {
     return reply('ctx_compress: not compressed: the cut saves less than 20% and 1 KiB, or the text is under 4 KiB. No content returned.');
   }
@@ -96,7 +97,8 @@ function compressText(label: string, raw: string): Reply {
   if (sha === null) {
     return reply(`ctx_compress: the output index is unavailable (${ftsStoreUnavailableReason() ?? 'write failed'}); output_fetch cannot read the original`, true);
   }
-  storeOriginal(stateRoot, session, original);
+  // A JSON cut that keeps records has written the original already; a whitespace-only JSON cut and every other cut store it here, once.
+  if (!existsSync(originalPath(stateRoot, session, original))) storeOriginal(stateRoot, session, original);
 
   const originalBytes = Buffer.byteLength(original, 'utf8');
   const compressedBytes = Buffer.byteLength(result.text, 'utf8');

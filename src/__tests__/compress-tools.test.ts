@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
+import { originalPath } from '../../scripts/lib/tool-output-compress.mjs';
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
 import { ctxCompressTool, ctxStatsTool } from '../tools/compress-tools.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
@@ -179,6 +180,28 @@ describe('ctx_compress: a project file', () => {
     } finally {
       writer.kill();
     }
+  });
+});
+
+describe('ctx_compress cuts a JSON document', () => {
+  // 4000 records on one line: a minified array, which only a cut of its records can shrink.
+  const minifiedRecords = () =>
+    JSON.stringify(Array.from({ length: 4000 }, (_, i) => ({ id: i, name: `item-${i}`, status: i % 3 === 0 ? 'done' : 'open', amount: i * 7 })));
+
+  it('cuts a minified array, names its original by the hash, and output_fetch reads the original back', async () => {
+    const original = minifiedRecords();
+    const text = replyText(await compress({ content: original }));
+
+    expect(text).toContain('transforms=json');
+    const sizes = /original_tokens=(\d+) compressed_tokens=(\d+)/.exec(text);
+    expect(Number(sizes?.[2])).toBeLessThan(Number(sizes?.[1]));
+    const hash = hashOf(text);
+
+    expect(readFileSync(originalPath(getOmcRoot(sandbox.root), SESSION, original), 'utf8')).toBe(original);
+    const head = replyText(await fetchOutput({ sha: hash }));
+    const rest = head.slice(head.indexOf('\n') + 1);
+    expect(rest.length).toBeGreaterThan(2000);
+    expect(original.startsWith(rest)).toBe(true);
   });
 });
 
