@@ -178,15 +178,15 @@ function tsQuestionSets(point: JudgmentPointName): unknown[] {
   return JUDGMENT_POINTS[point].questions.map((set) => (typeof set === 'function' ? set() : set));
 }
 
-const STATUSES = ['experimental', 'opt-in-evidenced', 'retired'];
+const STATUSES = ['experimental', 'retired'];
 
 // Triggers that TypeScript detects and acts on but that neither path asks Jev about:
 // the script path has no detector and no action for them (codex stays in the list as it was before).
 const SKILL_TRIGGER_NOT_ASKED = ['gemini', 'cursor', 'antigravity'];
 
 describe('registry shape', () => {
-  it('declares the 12 judgment points with a status of the three allowed values', () => {
-    expect(JEV_POINT_NAMES).toHaveLength(12);
+  it('declares the 11 judgment points with a status of the two allowed values', () => {
+    expect(JEV_POINT_NAMES).toHaveLength(11);
     for (const name of JEV_POINT_NAMES) {
       expect(STATUSES, name).toContain(JEV_POINTS[name].status);
       expect(JEV_POINTS[name].calibrationModel.length, name).toBeGreaterThan(0);

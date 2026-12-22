@@ -437,7 +437,7 @@ describe("jev advisory points: opt-in actions", () => {
           directory: cwd,
           last_assistant_message: "The issue was caused by a race condition. I fixed it by adding proper locking.",
         },
-        { ...env, OMC_JEV: "all:active", OMC_JEV_LEARNER_HINT: "1" },
+        { ...env, OMC_JEV: "all:active" },
         cwd,
       );
       expect(result.exitCode, result.stderr).toBe(0);

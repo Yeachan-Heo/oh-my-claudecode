@@ -17,7 +17,7 @@ these existing event/twin sites:
   or `opus` tier.
 - `loop-continuation` (Noul only) and `learner-extraction`:
   `scripts/persistent-mode.mjs` (`Stop`); learner detection uses the event's
-  `last_assistant_message`.
+  `last_assistant_message`. The `learner-extraction` point was later removed from the code; this record is kept as history.
 - `context-pruning`: `scripts/post-tool-verifier.mjs` (`PostToolUse`), where the
   existing context-usage threshold and tool-result candidate are available;
   `PreCompact` only preserves state and has no pruning candidate/twin.

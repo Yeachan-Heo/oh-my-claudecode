@@ -493,7 +493,7 @@ describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every 
       env: { ...process.env, TYPESAFE_API_KEY: 'test-key', OMC_JEV: '', OMC_JEV_PROFILE: profile, OMC_JEV_QUIET: '' },
       encoding: 'utf8',
     });
-    expect(run.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toEqual(['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']);
+    expect(run.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toEqual(['[jev] OMC_JEV_PROFILE is not a known profile (all-shadow): ignored']);
     expect(run.stdout + run.stderr).not.toContain('test-key');
   });
 });

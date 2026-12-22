@@ -21,7 +21,7 @@
  * share one literal between their variants; paths with extra sets
  * (loop-continuation) carry their own.
  *
- * Statuses (`experimental | opt-in-evidenced | retired`) and the calibration
+ * Statuses (`experimental | retired`) and the calibration
  * model version are recorded per point; the calibration model is "not
  * recorded" everywhere until a measurement pins it (measurements so far ran on
  * the `jev-latest` alias without logging the served version).
