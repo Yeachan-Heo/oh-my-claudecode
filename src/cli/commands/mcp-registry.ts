@@ -13,6 +13,7 @@ import chalk from 'chalk';
 import {
   buildSmitheryStdioConfig,
   getSmitheryServer,
+  safeMetadataValue,
   searchSmitheryRegistry,
   toConfigName,
   type SmitheryRequiredInput,
@@ -51,14 +52,19 @@ function readSmitheryApiKey(): string | undefined {
   return process.env.OMC_SMITHERY_API_KEY?.trim() || undefined;
 }
 
+/** Registry text for the terminal: control characters are cleaned as in the registry client. Raw values stay for matching and JSON. */
+function shown(value: string): string {
+  return safeMetadataValue(value) ?? '';
+}
+
 function formatResult(result: SmitherySearchResult): string[] {
   const lines = [
-    `${chalk.bold(result.name)}  uses=${result.useCount}  connection=${result.display.connectionType}${result.display.verified ? '  verified' : ''}`,
+    `${chalk.bold(shown(result.name))}  uses=${result.useCount}  connection=${result.display.connectionType}${result.display.verified ? '  verified' : ''}`,
     `  ${result.display.description}`,
   ];
   for (const input of result.requiredInputs) {
     const flags = [input.required ? 'required' : 'optional', input.sensitive ? 'sensitive' : null].filter(Boolean);
-    lines.push(`  input: ${input.key} (${flags.join(', ')})`);
+    lines.push(`  input: ${shown(input.key)} (${flags.join(', ')})`);
   }
   for (const warning of result.warnings) {
     lines.push(chalk.yellow(`  warning: ${warning}`));
@@ -74,11 +80,11 @@ export async function runMcpSearch(keyword: string, options: McpSearchOptions): 
       limit: options.limit,
       apiKey: readSmitheryApiKey(),
       onDetailError: (identity, message) => {
-        console.error(chalk.yellow(`Skipped ${identity}: ${message}`));
+        console.error(chalk.yellow(`Skipped ${shown(identity)}: ${shown(message)}`));
       },
     });
   } catch (error) {
-    console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+    console.error(chalk.red(`Error: ${shown(error instanceof Error ? error.message : String(error))}`));
     return 1;
   }
 
@@ -220,12 +226,12 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
     // A user-scope add writes over an entry with the same name; the user is told before any write.
     const replaces = scope === 'user' && getUnifiedMcpRegistryEntry(name) !== undefined;
 
-    console.log(`Server: ${server.name} (${server.display.displayName})`);
+    console.log(`Server: ${shown(server.name)} (${server.display.displayName})`);
     console.log(`Scope: ${scope}`);
     console.log(`Config: ${JSON.stringify(describeConfig(config, values, sensitiveKeys))}`);
     for (const input of server.requiredInputs) {
       const flags = [input.required ? 'required' : 'optional', input.sensitive ? 'sensitive' : null].filter(Boolean);
-      console.log(`Input ${input.key}: ${flags.join(', ')}`);
+      console.log(`Input ${shown(input.key)}: ${flags.join(', ')}`);
     }
     for (const warning of server.warnings) {
       console.log(chalk.yellow(`Warning: ${warning}`));
@@ -255,7 +261,7 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
     return 0;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(chalk.red(`Error: ${message}`));
+    console.error(chalk.red(`Error: ${shown(message)}`));
     return 1;
   }
 }
