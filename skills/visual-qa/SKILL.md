@@ -30,14 +30,16 @@ Use this skill to review a visible change before calling it done. The result is 
 1. Scope: list the pages, states, widths, themes, and terminal sizes in scope. Use 390, 1440, and 1920 px widths with light and dark themes only when the acceptance criteria or a fidelity task require them.
 2. Before editing, capture the "before" set. Name each file by surface, state, size, and theme. An edit invalidates the captures of the surfaces it touches.
 3. After the change, capture the "after" set from the same build.
-4. Run the deterministic checks on each pair. First locate the script; a compact install does not substitute `${CLAUDE_SKILL_DIR}`, so the loop also tries the plugin roots:
+4. Run the deterministic checks on each pair. First locate the script; a compact install does not substitute `${CLAUDE_SKILL_DIR}`, so the loop also tries the plugin roots. The loop and the commands share one bash block, because a shell variable does not survive into the next call:
 
    ```bash
    for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/visual-qa" "${OMC_PLUGIN_ROOT:-}/skills/visual-qa"; do [ -f "$H/scripts/visual-qa.mjs" ] && break; H=; done; [ -n "$H" ] || exit 1
+   node "$H/scripts/visual-qa.mjs" image-diff <a.png> <b.png> --json
+   node "$H/scripts/visual-qa.mjs" tui-check <terminal.txt> [--cols N] --json
    ```
 
-   - `node "$H/scripts/visual-qa.mjs" image-diff <a.png> <b.png> --json`. Parity holds only at `diffPixels: 0`. The ratio and hotspots point the review; they do not prove parity.
-   - `node "$H/scripts/visual-qa.mjs" tui-check <terminal.txt> [--cols N] --json` for text panes.
+   - `image-diff`: parity holds only at `diffPixels: 0`. The ratio and hotspots point the review; they do not prove parity.
+   - `tui-check`: for text panes only.
    Their findings guide the review. They are not verdicts.
 5. Run two oracles in parallel. Each is a read-only `critic` subagent given the same capture paths and the checklist:
    - Oracle A: `references/pass-a.md` (items G to J, the design system, and behaviour).

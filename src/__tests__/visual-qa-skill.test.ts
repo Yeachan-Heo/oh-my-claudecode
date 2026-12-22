@@ -102,4 +102,12 @@ describe('visual-qa pointers', () => {
     expect(skill).toContain('node "$H/scripts/visual-qa.mjs" tui-check');
     expect(skill).not.toContain('{skill_dir}');
   });
+
+  it('runs the loop that sets $H in the same bash block as the commands that use it', () => {
+    const blocks = skill.split('```bash').slice(1).map((part) => part.split('```')[0]);
+    const block = blocks.find((code) => code.includes('for H in'));
+    expect(block).toBeDefined();
+    expect(block).toContain('node "$H/scripts/visual-qa.mjs" image-diff');
+    expect(block).toContain('node "$H/scripts/visual-qa.mjs" tui-check');
+  });
 });
