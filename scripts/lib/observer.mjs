@@ -21,6 +21,7 @@ import {
   dropSessionEvents,
   eventSessions,
   eventsDbPath,
+  failureRetryAt,
   failuresUsed,
   insertObservation,
   insertSummary,
@@ -38,6 +39,7 @@ import {
   pendingCount,
   pendingEvents,
   pendingSessions,
+  PROCESSED_RETENTION_MS,
   pruneProcessedEvents,
   summaryRows,
 } from './observation-store.mjs';
@@ -45,8 +47,15 @@ import {
 const { runClaudeChild } = providerLib('claude-child.cjs');
 
 export const OBSERVER_MODEL = 'haiku';
-// A failed model call is not charged to the call budget; a session stops retrying after this many failed calls in a row.
-export const MAX_FAILED_CALLS = 3;
+// A failed model call is not charged to the call budget. After a failure the session waits FAILED_CALL_PAUSE_MS; each further
+// failure in a row doubles the wait, up to FAILED_CALL_MAX_PAUSE_MS. Its events stay queued until they are as old as PROCESSED_RETENTION_MS.
+const FAILED_CALL_PAUSE_MS = 5 * 60 * 1000;
+const FAILED_CALL_MAX_PAUSE_MS = 60 * 60 * 1000;
+
+/** The pause after the given number of failed calls in a row (1 or more). */
+function failurePauseMs(failures) {
+  return Math.min(FAILED_CALL_PAUSE_MS * 2 ** (failures - 1), FAILED_CALL_MAX_PAUSE_MS);
+}
 // A session with no event for this long is closed, as an ended one is: its partial batch is processed and its budget ends.
 export const IDLE_CLOSE_MS = 30 * 60 * 1000;
 const TITLE_CHARS = 200;
@@ -209,8 +218,8 @@ export async function runObserver({
         const batch = pendingEvents(db, session, BATCH_EVENTS);
         if (batch.length === 0) break;
         if (batch.length < BATCH_EVENTS && !closed) break;
-        if (callsUsed(db, session) >= maxCalls || failuresUsed(db, session) >= MAX_FAILED_CALLS) {
-          // The budget of a closed session ends with its events, and the drop is logged. A live session keeps its events for a later run.
+        if (callsUsed(db, session) >= maxCalls) {
+          // The budget of successful calls is spent: a closed session's events are dropped and the drop is logged. A live session keeps its events for a later run.
           if (closed) {
             logLine(dir, { event: 'budget_dropped', session, events: pendingCount(db, session) });
             dropPendingEvents(db, session);
@@ -220,6 +229,14 @@ export async function runObserver({
           }
           break;
         }
+        // Events of a session whose calls keep failing are removed by age only, the same age as processed events.
+        if (failuresUsed(db, session) > 0 && batch[0].ts < now - PROCESSED_RETENTION_MS) {
+          logLine(dir, { event: 'aged_out', session, events: pendingCount(db, session) });
+          dropPendingEvents(db, session);
+          clearFailures(db, session);
+          break;
+        }
+        if (failureRetryAt(db, session) > now) break;
         if (!renewLease(dir, owner)) {
           logLine(dir, { event: 'lease_lost', session });
           break sessions;
@@ -227,8 +244,9 @@ export async function runObserver({
         report.calls += 1;
         const text = modelText(await runModel({ prompt: buildObserverPrompt(batch), env }));
         if (text === null) {
-          addFailure(db, session);
-          logLine(dir, { event: 'model_failed', session, failures: failuresUsed(db, session) });
+          const retryAt = now + failurePauseMs(failuresUsed(db, session) + 1);
+          addFailure(db, session, retryAt);
+          logLine(dir, { event: 'model_failed', session, failures: failuresUsed(db, session), retryAt: new Date(retryAt).toISOString() });
           break;
         }
         addCall(db, session);

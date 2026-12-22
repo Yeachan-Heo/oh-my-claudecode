@@ -221,14 +221,20 @@ export function failuresUsed(db, session) {
   return Number(metaValue(db, `failures:${session}`) ?? 0);
 }
 
-/** Counts one failed observer call for a session. */
-export function addFailure(db, session) {
+/** The time (ms) before which the observer makes no new call for a session after a failed one, or 0. */
+export function failureRetryAt(db, session) {
+  return Number(metaValue(db, `retry:${session}`) ?? 0);
+}
+
+/** Counts one failed observer call for a session and sets the time before which it makes no new call. */
+export function addFailure(db, session, retryAt) {
   setMetaValue(db, `failures:${session}`, String(failuresUsed(db, session) + 1));
+  setMetaValue(db, `retry:${session}`, String(retryAt));
 }
 
 /** Clears the failed calls of a session: after an answered call, or when its events are dropped. */
 export function clearFailures(db, session) {
-  db.prepare('DELETE FROM meta WHERE key = ?').run(`failures:${session}`);
+  db.prepare('DELETE FROM meta WHERE key IN (?, ?)').run(`failures:${session}`, `retry:${session}`);
 }
 
 /** Records that a session has ended (the SessionEnd hook). The observer then processes its partial batch. */

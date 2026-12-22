@@ -57,7 +57,8 @@ export function summaryRows(db: EventsDb, limit?: number): SummaryRow[];
 export function failuresUsed(db: EventsDb, session: string): number;
 
 /** Counts one failed observer call for a session. */
-export function addFailure(db: EventsDb, session: string): void;
+export function addFailure(db: EventsDb, session: string, retryAt: number): void;
+export function failureRetryAt(db: EventsDb, session: string): number;
 
 /** Clears the failed calls of a session: after an answered call, or when its events are dropped. */
 export function clearFailures(db: EventsDb, session: string): void;

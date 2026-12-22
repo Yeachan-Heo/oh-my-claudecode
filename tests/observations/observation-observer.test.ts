@@ -318,16 +318,25 @@ describe('observer run', () => {
     }
   });
 
-  it('retries a failing live session at most three times, then holds its full batch', async () => {
+  it('pauses a session after each failed call, doubling the pause up to an hour, and keeps its events', async () => {
     const now = Date.now();
+    const MINUTE = 60 * 1000;
     seed('s1', 20, now);
     const runModel = vi.fn(async () => ({ code: 1, stdout: '', stderr: 'boom', error: null, timedOut: false }));
+    const runAt = (minutes: number) => runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff, now: now + minutes * MINUTE });
 
-    for (let run = 0; run < 4; run += 1) {
-      await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff, now });
-    }
-
+    await runAt(0); // first failure: the pause is 5 minutes
+    await runAt(4);
+    expect(runModel).toHaveBeenCalledTimes(1);
+    await runAt(5); // second failure: the pause is 10 minutes, so the next call is due at minute 15
+    await runAt(14);
+    expect(runModel).toHaveBeenCalledTimes(2);
+    await runAt(15); // third failure: the pause is 20 minutes, due at minute 35
+    await runAt(34);
     expect(runModel).toHaveBeenCalledTimes(3);
+    await runAt(35); // fourth failure: the pause is 40 minutes, due at minute 75
+    expect(runModel).toHaveBeenCalledTimes(4);
+
     const db = openEvents(omcRoot, { create: false })!;
     try {
       expect(pendingEvents(db, 's1', 50)).toHaveLength(20);
@@ -337,22 +346,32 @@ describe('observer run', () => {
     }
   });
 
-  it('drops the events of a closed session once its failed calls reach the limit, and logs the drop', async () => {
-    seed('s1', 2);
+  it('keeps the events of a closed session through failed calls, and removes them once they are seven days old', async () => {
+    const now = Date.now();
+    seed('s1', 2, now - 2 * 60 * 60 * 1000);
     const runModel = vi.fn(async () => ({ code: 1, stdout: '', stderr: 'boom', error: null, timedOut: false }));
+    const runAt = (ms: number) => runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff, now: now + ms });
 
-    for (let run = 0; run < 4; run += 1) {
-      await runObserver({ omcRoot, directory: root, env: ON, runModel, isOff: noOff });
+    await runAt(0);
+    await runAt(5 * 60 * 1000);
+    expect(runModel).toHaveBeenCalledTimes(2);
+    const kept = openEvents(omcRoot, { create: false })!;
+    try {
+      expect(pendingEvents(kept, 's1', 50)).toHaveLength(2);
+    } finally {
+      closeEvents(kept);
     }
 
-    expect(runModel).toHaveBeenCalledTimes(3);
+    await runAt(8 * DAY);
+    expect(runModel).toHaveBeenCalledTimes(2);
     const db = openEvents(omcRoot, { create: false })!;
     try {
       expect(pendingEvents(db, 's1', 50)).toHaveLength(0);
+      expect(callsUsed(db, 's1')).toBe(0);
     } finally {
       closeEvents(db);
     }
-    expect(readFileSync(join(omcRoot, 'state', 'observations', 'observer.log'), 'utf8')).toContain('budget_dropped');
+    expect(readFileSync(join(omcRoot, 'state', 'observations', 'observer.log'), 'utf8')).toContain('aged_out');
   });
 
   it('masks a key and a private block in the model answer before they are stored and indexed', async () => {
