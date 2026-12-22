@@ -291,9 +291,9 @@ import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PR
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
 import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TTL_S, STEP_LABEL_MAX_PER_SESSION, STEP_LABEL_MAX_WAITING, STEP_LABEL_MIN_GAP_MS, STEP_LABEL_MODEL, STEP_LABEL_ROW_PREFIX, cacheWarmDue, cacheWarmIntervalMs, cacheWarmMiss, cacheWriteFiveMinutes, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, requestBodyOf, requestCompressFile, stepBatchOf, stepLabelOf, stepLabelPrompt, toolResultsOf } from '../scripts/lib/omc-compaction-extras.mjs';
 import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
-import { memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText } from '../scripts/lib/omc-compaction-extras.mjs';
 import { STEP_SUMMARY_FIELD_CHARS, STEP_SUMMARY_MODEL, summarizeCells } from '../scripts/lib/jev-step-summary.mjs';
 import { compressedMarker, cutToolOutput } from '../scripts/lib/tool-output-cut.mjs';
+import { shakeModeOf, shakeSelection } from '../scripts/lib/jev-shake.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -4681,7 +4681,7 @@ function stepLabelRow($, e, next) {
 // The settled state of the step labels, for the tests of the switch (the requests run in the background, so a turn does not wait for them).
 export const stepLabelsForTests = { settled: () => Promise.allSettled([...session.stepLabelRuns]) };
 
-// session.start: keeps the directory the session starts in; the first one is kept. With OMC_CUT_COMMAND=1 it also registers /cut with the host.
+// session.start: keeps the directory the session starts in; the first one is kept. With OMC_CUT_COMMAND=1 it also registers /cut with the host, and OMC_SHAKE=1 registers /omc-shake.
 async function sessionStart($, e, next) {
   session.startCwd ??= e?.cwd;
   // A new session starts a new cycle of the facts before a compaction.
@@ -4691,6 +4691,9 @@ async function sessionStart($, e, next) {
   } catch { /* no command API: /cut stays out */ }
   // A new session starts a new cycle of the facts before a compaction.
   session.memoryFlushed = false;
+  try {
+    if ((await $.env.get('OMC_SHAKE')) === '1') $.command.register({ name: 'omc-shake', argumentHint: '[elide|images|thinking]' });
+  } catch { /* no command API: /omc-shake stays out */ }
   return next(e);
 }
 
@@ -4806,6 +4809,62 @@ async function cutCompaction($, e, plan) {
       messages_after: matches ? out.messages.length : messages.length, chars_removed: matches ? plan.groups.reduce((sum, g) => sum + g.chars, 0) : 0,
     });
   }
+  return out;
+}
+
+// /omc-shake (OMC_SHAKE=1): the plan of the next compaction the user asks with /compact. It asks nothing of Jev and runs no model; the answer says so.
+const SHAKE_USAGE = 'usage: /omc-shake [elide|images|thinking]';
+async function shakeCommand($, e) {
+  const reply = (text) => ({ text, isTextDisplayOnly: true });
+  const mode = shakeModeOf(e?.args);
+  if (mode === undefined) return reply(SHAKE_USAGE);
+  session.manualPlan = { kind: 'shake', mode };
+  return reply('run /compact now');
+}
+
+// The compaction of an /omc-shake plan (trigger manual, main loop). elide traces the text results before the tail that have a file, the oldest first, until the
+// characters are at most the target share (OMC_JEV_COMPACT_TARGET); images traces the non-text results; thinking traces none. A traced result keeps its full text
+// in the archive file its trace names. The rows before the open loop are rebuilt as build does, which also drops their thinking. Nothing is asked of Jev and no
+// model runs. A conversation the plan cannot serve (no API form, no state directory, private paths, rows build would not keep whole) goes to the host's
+// compaction, as /compact alone would.
+async function shakeCompaction($, e, cfg, plan, passThrough) {
+  const messages = Array.isArray(e.messages) ? e.messages : [];
+  let sessionId;
+  try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
+  if (!sessionId || !cfg.archiveDir || cfg.privatePaths.length || messages.length <= (cfg.tailByLoop ? 2 : KEEP_LAST + 1)) return passThrough();
+  const apiRead = await withDeadline($, Promise.resolve().then(() => $.session.messages({ as: 'api' })), HOST_MS);
+  const api = apiFormOf(apiRead.value);
+  if (!api) return passThrough();
+  const group = groupsOf(messages, api);
+  const keepFrom = openLoopStart(messages, group);
+  if (!keptCallsIn(messages, keepFrom, api)) return passThrough();
+  const delivered = queuedOf(messages, api);
+  const queued = delivered ? delivered.rows : new Map();
+  if (serverBlocks(messages, api, keepFrom).inTail || tailRedacted(messages, api, keepFrom) || splitsTail(messages, queued, keepFrom, group)) return passThrough();
+  const before = messages.reduce((s, m) => s + messageChars(m), 0);
+  const candidates = findCandidates(messages, cfg.privatePaths, false, { tailFrom: cfg.tailByLoop ? messages.length : undefined, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest })
+    .filter((c) => c.useIdx < keepFrom && !c.secret && !c.proseSecret && !c.taskOutput);
+  for (const c of candidates) {
+    const path = c.textOnly ? archivePlannedPath(cfg, sessionId, c) : undefined;
+    if (path) { c.archivePath = path; archiveCosts(c); }
+  }
+  const chosen = shakeSelection(candidates, plan.mode, before, cfg.target);
+  for (const c of chosen) c.keep = 'trace';
+  const files = chosen.filter((c) => c.textOnly);
+  if (files.length) {
+    const arch = await archiveResults($, cfg, sessionId, files, { leftMs: TOTAL_MS, marker: true });
+    for (const c of files) if (!arch.byId.get(c.id)?.path) { c.keep = 'full'; c.archivePath = undefined; archiveCosts(c); }
+  }
+  const traced = candidates.filter((c) => c.keep === 'trace');
+  if (plan.mode !== 'thinking' && traced.length === 0) return { skip: 'omc-shake: nothing to shake' };
+  const built = build(messages, traced, keepFrom, group, {}, queued);
+  if (!pairingOk(messages, built)) return passThrough();
+  const out = { messages: built };
+  armGrowthGate(e, out);
+  await writeRecord($, cfg, {
+    ts: isoNow(), point: POINT, event: 'shake', session_id: sessionId, agent_id: null, trigger: e.trigger, mode: plan.mode, result: 'shaken',
+    traced: traced.length, messages_before: messages.length, messages_after: built.length, chars_before: before, chars_after: built.reduce((s, m) => s + messageChars(m), 0),
+  });
   return out;
 }
 
@@ -9005,6 +9064,12 @@ async function compact($, e, next) {
   };
   let cfg;
   try { cfg = await readConfig($); } catch { return passThrough(); }
+  // A /omc-shake plan (OMC_SHAKE=1) is taken by the next compaction the user asks with /compact (trigger manual, main loop), once, with the point off or on.
+  if (session.manualPlan && e.trigger === 'manual' && e.agentId === undefined) {
+    const plan = session.manualPlan;
+    session.manualPlan = undefined;
+    return shakeCompaction($, e, cfg, plan, passThrough);
+  }
   if (cfg.mode === 'off') return passThrough();
   // An active point replaces the summary, so a summary computed ahead of time would be wasted; while
   // the breaker is open the summary will run, so the host may compute it ahead.
@@ -9461,6 +9526,7 @@ export function register(on) {
   try { on('command.run', { command: 'cut' }, cutCommand); } catch { /* no command.run: /cut stays out */ }
   // The row of a step label (OMC_STEP_LABELS): the host raises this for every placed row, and the hook answers only the labels it placed.
   try { on('ui.render', { component: 'Placed' }, stepLabelRow); } catch { /* no ui.render */ }
+  try { on('command.run', { command: 'omc-shake' }, shakeCommand); } catch { /* no command.run: /omc-shake stays out */ }
   // Only the five watched tools reach the watch, through the matcher; a host without tool.call only loses the regret records.
   try { on('tool.call', { tool: REGRET_TOOLS }, regretWatch); } catch { /* no tool.call */ }
   // The requests of the engine reach the request compression; without the switch it passes them on, and a host without http.fetch only loses it.
