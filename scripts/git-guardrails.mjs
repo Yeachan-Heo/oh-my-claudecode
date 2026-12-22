@@ -976,7 +976,9 @@ function namesWholeTree(pathspec) {
     else segments.push(segment);
   }
   if (segments.length === 0) return true;
-  if (segments.length === 1) return ONE_SEGMENT_EVERY_PATH.test(segments[0]);
+  // Tested as one string: a slash inside brackets (`[!/]*`) is not a separator, so the split above cut that word in two. Joining the normalized
+  // segments back gives the whole pattern as git reads it, `./[!/]*` included.
+  if (ONE_SEGMENT_EVERY_PATH.test(segments.join('/'))) return true;
   return glob && segments[0] === '**' && segments.every((segment) => segment === '**' || segment === '*');
 }
 

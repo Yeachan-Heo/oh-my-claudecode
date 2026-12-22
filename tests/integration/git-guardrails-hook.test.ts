@@ -279,6 +279,7 @@ describe('git-guardrails hook', () => {
     ["git checkout -- '?*'", 'git checkout . (working-tree discard)'],
     ["git checkout -- '*?'", 'git checkout . (working-tree discard)'],
     ["git checkout -- '[!/]*'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- './[!/]*'", 'git checkout . (working-tree discard)'],
     ["git checkout -- ':(glob)**/*'", 'git checkout . (working-tree discard)'],
     ["git restore -- ':(glob)**/*'", 'git restore . (working-tree discard)'],
     ["git restore '?*'", 'git restore . (working-tree discard)'],
