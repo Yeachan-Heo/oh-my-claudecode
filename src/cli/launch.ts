@@ -1720,8 +1720,6 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.CLAUDE_CONFIG_DIR = launchConfigDir;
   }
 
-  // Read the raw flag before normalization maps --madmax/--yolo away.
-  const madmaxRequested = hasMadmaxFlag(argsAfterWebhook);
   // --model-profile selects the profile for this launch; its main model fills --model
   const { modelProfile, missingName, remainingArgs: argsAfterProfile } = extractModelProfileFlag(argsAfterWebhook);
   if (missingName) {
