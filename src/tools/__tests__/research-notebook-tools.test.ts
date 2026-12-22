@@ -181,6 +181,16 @@ describe('research_exec', () => {
     expect(textOf(result)).toContain('42');
   });
 
+  it('returns the output of a subprocess that writes to the file descriptors', async () => {
+    await start('run-1');
+    const result = await exec("import os\nprint('before')\nos.system('echo from-shell')\nprint('after')");
+    expect(result.isError).toBeUndefined();
+    const text = textOf(result);
+    expect(text).toContain('from-shell');
+    expect(text.indexOf('before')).toBeLessThan(text.indexOf('from-shell'));
+    expect(text.indexOf('from-shell')).toBeLessThan(text.indexOf('after'));
+  });
+
   it('keeps a variable between two calls', async () => {
     await start('run-1');
     await exec('value = 41');

@@ -12,36 +12,68 @@ import io
 import json
 import os
 import sys
+import tempfile
 import traceback
+
+# Per stream of one cell. A longer output keeps its head and its tail, with the number of bytes cut between them.
+CAPTURE_MAX_BYTES = 1024 * 1024
+
+
+def read_capture(capture):
+    size = capture.seek(0, os.SEEK_END)
+    if size <= CAPTURE_MAX_BYTES:
+        capture.seek(0)
+        return capture.read().decode("utf-8", "replace")
+    half = CAPTURE_MAX_BYTES // 2
+    capture.seek(0)
+    head = capture.read(half).decode("utf-8", "replace")
+    capture.seek(size - half)
+    tail = capture.read(half).decode("utf-8", "replace")
+    return f"{head}\n[truncated {size - 2 * half} bytes]\n{tail}"
 
 
 def run_code(request_id, code, namespace):
-    out = io.StringIO()
-    err = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            exec(compile(code, "<research_exec>", "exec"), namespace)
-    except BaseException as exc:  # SystemExit and KeyboardInterrupt too: the namespace must survive them
-        tb = exc.__traceback__
-        if tb is not None and tb.tb_next is not None:
-            tb = tb.tb_next  # skip the frame of run_code, keep the frames of the user code
-        return {
-            "id": request_id,
-            "success": False,
-            "stdout": out.getvalue(),
-            "stderr": err.getvalue(),
-            "error": {
-                "name": type(exc).__name__,
-                "message": str(exc),
-                "traceback": "".join(traceback.format_exception(type(exc), exc, tb)),
-            },
-        }
+    # Writes to file descriptors 1 and 2, also those of subprocesses, go to two capture files for the time of the cell.
+    with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+        saved_out = os.dup(1)
+        saved_err = os.dup(2)
+        os.dup2(out_file.fileno(), 1)
+        os.dup2(err_file.fileno(), 2)
+        # Unbuffered at the descriptor level, so the text of the code and of its subprocesses keeps its order.
+        out_stream = io.TextIOWrapper(io.FileIO(1, "w", closefd=False), encoding="utf-8", errors="replace",
+                                      write_through=True)
+        err_stream = io.TextIOWrapper(io.FileIO(2, "w", closefd=False), encoding="utf-8", errors="replace",
+                                      write_through=True)
+        error = None
+        try:
+            with contextlib.redirect_stdout(out_stream), contextlib.redirect_stderr(err_stream):
+                exec(compile(code, "<research_exec>", "exec"), namespace)
+        except BaseException as exc:  # SystemExit and KeyboardInterrupt too: the namespace must survive them
+            error = exc
+        finally:
+            out_stream.flush()
+            err_stream.flush()
+            os.dup2(saved_out, 1)
+            os.dup2(saved_err, 2)
+            os.close(saved_out)
+            os.close(saved_err)
+        stdout = read_capture(out_file)
+        stderr = read_capture(err_file)
+    if error is None:
+        return {"id": request_id, "success": True, "stdout": stdout, "stderr": stderr, "error": None}
+    tb = error.__traceback__
+    if tb is not None and tb.tb_next is not None:
+        tb = tb.tb_next  # skip the frame of run_code, keep the frames of the user code
     return {
         "id": request_id,
-        "success": True,
-        "stdout": out.getvalue(),
-        "stderr": err.getvalue(),
-        "error": None,
+        "success": False,
+        "stdout": stdout,
+        "stderr": stderr,
+        "error": {
+            "name": type(error).__name__,
+            "message": str(error),
+            "traceback": "".join(traceback.format_exception(type(error), error, tb)),
+        },
     }
 
 
