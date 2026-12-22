@@ -8,7 +8,7 @@ import type { OpenClawRoutingSnapshot, SessionEndActionName, SessionEndActionSta
 import { getProcessStartIdentitySync, terminateOwnedProcessTree } from '../../platform/process-utils.js';
 import { markSessionEndActionRunner, readSessionEndJob } from './cleanup-manifest.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { chatAdapterEnvironment } from '../../notifications/platforms/registry.js';
+import { chatAdapterEnvironment, chatAdapterSwitches } from '../../notifications/platforms/registry.js';
 
 const RUNNER_ARG = '--omc-session-end-action-runner';
 export interface ActionRunContext { directory: string; sessionId: string; job: SessionEndJobV1; actionName: SessionEndActionName; action: SessionEndActionState; ownerNonce: string; runnerNonce: string; deadlineAt: number; }
@@ -48,8 +48,9 @@ export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv 
     ? Object.entries(process.env).filter(([key]) => key.startsWith('ANTHROPIC_'))
     : [];
   const exact = Object.fromEntries([...keys.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]]]), ...authPassthrough]);
-  // Only the notification action delivers to chat adapters, so only it gets their switches and settings, as the worker passes them.
-  const adapters = context.actionName === 'notification' ? chatAdapterEnvironment() : {};
+  // The notification action delivers to chat adapters, so it gets their switches and settings, as the worker passes them. The callback action
+  // only gets the switches: it decides which platforms notify() already covers from the same configuration, so it must see the same switches.
+  const adapters = context.actionName === 'notification' ? chatAdapterEnvironment() : context.actionName === 'callback' ? chatAdapterSwitches() : {};
   if (context.actionName !== 'openclaw') return { ...exact, ...adapters };
   const enabled = context.action.payload.openClawEnabled === true ? { OMC_OPENCLAW: '1' } : {};
   return { ...exact, ...enabled, ...openClawRoutingEnvironment(context.action.payload) };

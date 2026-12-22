@@ -63,6 +63,16 @@ export function chatAdapterEnvironment(): NodeJS.ProcessEnv {
   );
 }
 
+/** Only the OMC_<ID> switches. They decide which chat adapters are configured, so the callback action reads the same decision as the notification action without the adapters' settings. */
+export function chatAdapterSwitches(): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    platformAdapters().flatMap((adapter) => {
+      const name = platformSwitchName(adapter.id);
+      return process.env[name] === undefined ? [] : [[name, process.env[name]] as const];
+    }),
+  );
+}
+
 /** An adapter is active when its switch is set to 1. */
 export function isAdapterActivated(id: string, env: NodeJS.ProcessEnv = process.env): boolean {
   return platformAdapter(id) !== undefined && env[platformSwitchName(id)] === "1";

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -24,7 +24,23 @@ import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
 
 const directories: string[] = [];
 
-function context(directory: string, actionName: 'foreground-cleanup' | 'notification' | 'openclaw' = 'foreground-cleanup') {
+/** The platforms a session-end notification reaches under one action's environment: the configuration and gate that the callback and notification actions both read (session-end/index.ts). */
+async function platformsDecidedBy(env: NodeJS.ProcessEnv): Promise<string[]> {
+  const saved = { ...process.env };
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  Object.assign(process.env, env);
+  try {
+    vi.resetModules();
+    const { buildConfigFromEnv, getEnabledPlatforms, getNotificationConfig } = await import('../../../notifications/config.js');
+    const config = getNotificationConfig();
+    return config && buildConfigFromEnv() !== null ? getEnabledPlatforms(config, 'session-end') : [];
+  } finally {
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, saved);
+  }
+}
+
+function context(directory: string, actionName: 'foreground-cleanup' | 'callback' | 'notification' | 'openclaw' = 'foreground-cleanup') {
   return {
     directory,
     sessionId: 'fast-exit',
@@ -110,6 +126,27 @@ describe('SessionEnd action runner', () => {
       pid: 12348, expectedStartIdentity: 'sync-identity', force: true,
     }));
     expect(child.unref).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { layout: 'legacy telegram block with the telegram and ntfy switches', legacy: true, env: { OMC_TELEGRAM: '1', OMC_NTFY: '1', OMC_NTFY_TOPIC: 'omc-test-topic' }, sent: ['telegram', 'ntfy'] },
+    { layout: 'legacy telegram block without a chat adapter', legacy: true, env: { OMC_TELEGRAM: '1' }, sent: [] as string[] },
+    { layout: 'ntfy switch alone', legacy: false, env: { OMC_NTFY: '1', OMC_NTFY_TOPIC: 'omc-test-topic' }, sent: ['ntfy'] },
+  ])('sends a session-end notification once per platform: $layout', async ({ legacy, env, sent }) => {
+    const configDir = mkdtempSync(join(tmpdir(), 'omc-action-config-'));
+    directories.push(configDir);
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify(legacy ? { stopHookCallbacks: { telegram: { enabled: true, botToken: '123:legacy', chatId: '42' } } } : {}));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-env-'));
+    directories.push(directory);
+    const callbackEnv = runnerEnvironment(context(directory, 'callback'));
+    const notificationEnv = runnerEnvironment(context(directory, 'notification'));
+
+    // notify() sends to these platforms; the legacy callback skips exactly the ones it covers, so it must decide from the same platforms.
+    const notified = await platformsDecidedBy(notificationEnv);
+    expect(notified).toEqual(sent);
+    expect(await platformsDecidedBy(callbackEnv)).toEqual(notified);
   });
 
   it('passes model-provider auth and gh auth context to spawn-next without forwarding ambient AFK settings', async () => {
