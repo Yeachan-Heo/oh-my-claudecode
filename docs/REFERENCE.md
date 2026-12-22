@@ -156,6 +156,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_MCP_PAYLOAD_FILTER` | _(unset)_ | Set to `1` to filter the payloads of one MCP server run as `omc mcp-filter -- <server command>`, against the terms in `mcp-payload-filter.json` (or the file named by `--config`). Both the switch and a non-empty term list are needed; otherwise the traffic is forwarded unchanged. Protocol keys (for example `tools`, `inputSchema`, `jsonrpc`) are never rewritten; a term inside an MCP word is reported on stderr at start. A line that no term changes is forwarded byte for byte; in a line that a term changes, numbers beyond 2^53 may lose digits. |
 | `OMC_RTK_CHECK` | _(unset)_ | Set to `1` to run `omc rtk-check <command...> [--json]`, a dry run of RTK's rewrite of a command (`rtk rewrite`) that never runs the command. Exit 0 on a verdict, 1 when RTK fails or is not installed, 2 when the switch is off. `rtk rewrite` may record a tee-read entry in RTK's own state. |
 | `OMC_DISABLE_MULTIREPO`    | _(unset)_            | Set to `1` to disable workspace-marker resolution and fall back to git-root + cwd resolution order. `OMC_STATE_DIR` is still honoured. See [Rollback / disable multi-repo](#rollback--disable-multi-repo-omc_disable_multirepo) below.                                       |
+| `OMC_STATE_TMP_ROOTS_SENSITIVE` | _(unset)_ | Set to `1` to treat subdirectories of `/tmp` and `/private/tmp` as sensitive locations for non-git state, as `/var` and `/usr` already are. Unset, only the exact paths `/tmp` and `/private/tmp` are refused; the directory named by `TMPDIR` is refused either way. The difference shows only when `TMPDIR` is not `/tmp` (always on macOS). |
 | `OMC_JEV_LOCAL_BACKEND` | _(unset)_ | Base URL of the OpenAI-compatible engine for the local Jev server (`node scripts/jev-local-server.mjs --port <N>`). Required to start it. See [Local engine on loopback](JEV.md#local-engine-on-loopback). |
 | `OMC_JEV_LOCAL_MODEL` | `gemma3:1b` | Model the local Jev server asks the engine for. |
 | `DISABLE_OMC`              | _(unset)_            | Set to `1` or `true` to disable all OMC hooks |
@@ -846,6 +847,24 @@ omc integration-branch sync --execute  # move the local integration branch
 - `--refresh-remotes` fetches only the configured remote-tracking refs; the command never pushes or changes source branches
 - Output is JSON; exit codes: `0` success, `1` a sync that did not finish (for example a merge conflict), `2` invalid state
 - Requires Git 2.36 or later
+
+### `omc sandbox`
+
+Snapshot the working tree and fork it into isolated branches. Off unless `OMC_SANDBOX=1` is set.
+
+```bash
+OMC_SANDBOX=1 omc sandbox snapshot
+OMC_SANDBOX=1 omc sandbox fork <snapshot-id>
+OMC_SANDBOX=1 omc sandbox list
+OMC_SANDBOX=1 omc sandbox destroy <branch-id>
+OMC_SANDBOX=1 omc sandbox release <snapshot-id>
+```
+
+- `snapshot` is an OMC checkpoint of the working tree (tracked files, and untracked files that git does not ignore). Untracked files that git ignores are left out of it. The sandbox's own files under `.omc/` are left out of it. `fork` adds a detached worktree under `.omc/sandboxes/` with those files; it changes no tracked file of the parent
+- A branch holds its snapshot; `destroy` releases only that hold, so a snapshot another branch still uses stays. `destroy` of a branch that is not there prints that nothing was destroyed and exits 0. A branch recorded outside `.omc/sandboxes/` is refused with `unsafe_branch_location`
+- `release` drops the parent's hold on a snapshot. The snapshot and its `refs/omc/sandboxes/<registry key>/` ref are removed once no branch holds it. A snapshot the parent does not hold prints that nothing was released and exits 0. Until it is released, a snapshot stays under `refs/omc/sandboxes/<registry key>/`, which `omc checkpoint list` and rollback do not show
+- Filesystem only: no process state, no network fence. The state is in `.omc/state/sandbox/`, one registry file per repository: sub-repositories that share a workspace `.omc/` each see only their own snapshots and branches
+- `fork` of an unknown snapshot id fails with `snapshot_not_found` and exit code 1
 
 ### `omc lookout`
 
