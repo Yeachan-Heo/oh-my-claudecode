@@ -32,6 +32,8 @@ export function projectRootOf(cwd) {
   if (common === null) return null;
   const commonDir = resolve(dir, common);
   if (basename(commonDir) === '.git') return realpathSync(dirname(commonDir));
+  // Outside a submodule the common directory is the repository itself (a bare one shared by its worktrees), so its worktrees share a store.
+  if (gitIn(dir, ['rev-parse', '--show-superproject-working-tree']) === '') return realpathSync(commonDir);
   const top = gitIn(dir, ['rev-parse', '--show-toplevel']);
   return top === null ? null : realpathSync(top);
 }

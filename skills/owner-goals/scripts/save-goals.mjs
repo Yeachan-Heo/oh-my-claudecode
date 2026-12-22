@@ -5,7 +5,7 @@
 // quote is refused too, and nothing is written. Rules are suggested in rules-suggested.md and never stored elsewhere by this script.
 // With no arguments it prints the project root, and writes nothing.
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, copyFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -207,7 +207,7 @@ export function main(argv, root = process.cwd()) {
   };
 }
 
-const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href;
 if (isMain) {
   try {
     if (process.argv.length === 2) process.stdout.write(`${rootOf()}\n`);

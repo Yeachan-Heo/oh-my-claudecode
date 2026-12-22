@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,46 @@ import { storeDir as storeDirOf } from '../../skills/owner-goals/scripts/lib/sto
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const SAVE = join(REPO, 'skills', 'owner-goals', 'scripts', 'save-goals.mjs');
+
+describe('entry points reached through a symbolic link', () => {
+  it('runs the scripts from a linked plugin folder', () => {
+    const base = mkdtempSync(join(tmpdir(), 'owner-link-'));
+    try {
+      const repo = join(base, 'repo');
+      mkdirSync(repo);
+      execFileSync('git', ['init', '-q', repo]);
+      const link = join(base, 'plugin');
+      symlinkSync(join(REPO, 'skills', 'owner-goals', 'scripts'), link, 'dir');
+
+      expect(execFileSync('node', [join(link, 'save-goals.mjs')], { cwd: repo, encoding: 'utf-8' })).toBe(`${realpathSync(repo)}\n`);
+      const ledger = spawnSync('node', [join(link, 'request-ledger.mjs')], { cwd: repo, encoding: 'utf-8' });
+      expect(ledger.stderr).toContain('commands: grouping-input');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('shares one store between the worktrees of a bare repository', () => {
+    const base = mkdtempSync(join(tmpdir(), 'owner-bare-'));
+    try {
+      const repo = join(base, 'repo');
+      mkdirSync(repo);
+      execFileSync('git', ['init', '-q', repo]);
+      execFileSync('git', ['-C', repo, '-c', 'user.name=owner-goals', '-c', 'user.email=owner-goals@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'Start']);
+      const bare = join(base, 'bare.git');
+      execFileSync('git', ['clone', '-q', '--bare', repo, bare]);
+      const first = join(base, 'first');
+      const second = join(base, 'second');
+      execFileSync('git', ['-C', bare, 'worktree', 'add', '-q', '--detach', first]);
+      execFileSync('git', ['-C', bare, 'worktree', 'add', '-q', '--detach', second]);
+
+      expect(storeDirOf(second)).toBe(storeDirOf(first));
+      expect(storeDirOf(first)).toBe(join(realpathSync(bare), '.omc', 'owner-goals'));
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
 
 let root: string;
 let project: string;
