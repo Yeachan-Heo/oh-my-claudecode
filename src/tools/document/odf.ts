@@ -7,9 +7,9 @@ import type { OpenArchive } from '../archive-reader.js';
 import { partLoader, requirePart } from './package.js';
 import {
   addSheet,
+  addTable,
   addText,
   MAX_DOCUMENT_UNITS,
-  markdownTable,
   newDocument,
   tooManyUnits,
   type Document,
@@ -31,8 +31,9 @@ const ROW_GROUPS: ReadonlySet<string> = new Set(['table-row-group', 'table-heade
 export async function readOdf(archive: OpenArchive, kind: OdfKind): Promise<Document> {
   const load = partLoader(archive);
   const content = await requirePart(load, 'content.xml', kind);
-  const container = descendants(content, BODY_ELEMENT[kind])[0];
-  if (!container) throw new Error(`Not an ${kind} file: content.xml has no ${BODY_ELEMENT[kind]} body`);
+  const body = descendants(content, 'body')[0];
+  const container = body && elements(body, BODY_ELEMENT[kind])[0];
+  if (!container) throw new Error(`Not an ${kind} file: content.xml has no office:body ${BODY_ELEMENT[kind]}`);
   const out = newDocument();
   if (kind === 'odt') readOdtBlocks(container, out);
   else if (kind === 'ods') readOdsSheets(container, out);
@@ -50,8 +51,7 @@ function readOdtBlocks(container: XmlElement, out: Document): void {
       const text = visibleText(child).trim();
       if (text !== '') addText(out, `${'#'.repeat(level)} ${text}`);
     } else if (child.name === 'table') {
-      const rows = tableRows(child);
-      if (rows.length > 0) addText(out, markdownTable(rows));
+      addTable(out, tableRows(child));
     } else if (child.name === 'tracked-changes') {
       // The text of a tracked deletion is kept here, not in the document body: it is left out.
       continue;
@@ -87,12 +87,14 @@ function readOdpSlides(container: XmlElement, out: Document): void {
  */
 function tableRows(table: XmlElement): string[][] {
   const rows: string[][] = [];
+  let width = 0;
   for (const row of rowElements(table)) {
     const cells = rowCells(row);
     if (cells.length === 0) continue;
     const count = repeatCount(row, 'table:number-rows-repeated');
     if (rows.length + count > MAX_DOCUMENT_UNITS) throw tooManyUnits();
-    if ((rows.length + count) * cells.length > MAX_TABLE_CELLS) {
+    width = Math.max(width, cells.length);
+    if ((rows.length + count) * width > MAX_TABLE_CELLS) {
       throw new Error(`A table has more than ${MAX_TABLE_CELLS} cells. Extract a part of it with a dedicated tool.`);
     }
     for (let index = 0; index < count; index++) rows.push(cells);
@@ -100,7 +102,7 @@ function tableRows(table: XmlElement): string[][] {
   return rows;
 }
 
-/** Most cells of one table. A row repeated many times costs its cells on every repeat, so rows alone do not bound the work. */
+/** The most cells of one table, counted as its rows times its widest row: every row is written padded to that width. */
 const MAX_TABLE_CELLS = 1_000_000;
 
 /** The table-row elements of a table, in order. Row groups and header rows are entered. */
@@ -144,7 +146,7 @@ function paragraphsOf(el: XmlElement, skip: ReadonlySet<string>): string[] {
 
 function collectParagraphs(el: XmlElement, skip: ReadonlySet<string>, found: string[]): void {
   for (const child of elements(el)) {
-    if (skip.has(child.name)) continue;
+    if (skip.has(child.name) || child.name === 'annotation') continue;
     if (child.name === 'p' || child.name === 'h') {
       const text = visibleText(child).trim();
       if (text !== '') found.push(text);
@@ -165,11 +167,26 @@ function visibleText(el: XmlElement): string {
       text += child.replace(/\s+/g, ' ');
       continue;
     }
-    if (child.name === 'ruby-text') continue;
+    if (child.name === 'ruby-text' || child.name === 'annotation') continue;
     if (child.name === 's') text += ' '.repeat(Math.min(Number(child.attrs.get('text:c')) || 1, 1024));
     else if (child.name === 'tab') text += '\t';
     else if (child.name === 'line-break') text += '\n';
+    else if (child.name === 'note') text += noteText(child);
+    else if (child.name === 'text-box') text += boxText(child);
     else text += visibleText(child);
   }
   return text;
+}
+
+/** A footnote or endnote: its reference mark stays in place, and its text follows it in brackets. */
+function noteText(note: XmlElement): string {
+  const citation = elements(note, 'note-citation').map(visibleText).join('');
+  const body = paragraphsOf(note, NO_SKIP).join(' ');
+  return body === '' ? citation : `${citation} [${body}]`;
+}
+
+/** The paragraphs of a frame's text box, each on a line of its own, so that they do not run together. */
+function boxText(box: XmlElement): string {
+  const paragraphs = paragraphsOf(box, NO_SKIP);
+  return paragraphs.length === 0 ? '' : `\n${paragraphs.join('\n')}\n`;
 }

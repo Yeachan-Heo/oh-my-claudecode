@@ -75,18 +75,34 @@ export function renderUnits(doc: Document, from: number, to: number): string {
       continue;
     }
     const sheet = doc.sheets[unit.sheet];
+    const heading = sheet.name === undefined ? '' : `## ${sheet.name}\n\n`;
+    if (unit.cells.length > MAX_TABLE_COLUMNS) {
+      parts.push(`${heading}${wideRow(unit.cells)}`);
+      index++;
+      continue;
+    }
     const body: string[][] = [sheet.header];
     while (index < to) {
       const row = doc.units[index];
-      if (row.kind !== 'row' || row.sheet !== unit.sheet) break;
+      if (row.kind !== 'row' || row.sheet !== unit.sheet || row.cells.length > MAX_TABLE_COLUMNS) break;
       if (!row.header) body.push(row.cells);
       index++;
     }
-    const heading = sheet.name === undefined ? '' : `## ${sheet.name}\n\n`;
     parts.push(`${heading}${markdownTable(body)}`);
   }
   return parts.join('\n\n');
 }
+
+/** A row too wide for a table, as a list of its non-empty cells by their column number. */
+function wideRow(cells: string[]): string {
+  const lines = cells.flatMap((text, index) =>
+    text === '' ? [] : [`- column ${index + 1}: ${escapeLine(text)}`],
+  );
+  return [`(a row of ${cells.length} columns, written as a list of its cells)`, ...lines].join('\n');
+}
+
+/** The most columns of a row in a Markdown table. A wider row is written as a list of its cells, so that a page keeps its table. */
+const MAX_TABLE_COLUMNS = 1024;
 
 /** The most bytes of the header and the divider of a table. A wider header is not written: a note gives its width instead. */
 const MAX_TABLE_HEADER_BYTES = 64 * 1024;
@@ -106,6 +122,10 @@ export function markdownTable(rows: string[][]): string {
   return [headerLine, divider, ...body.map(line)].join('\n');
 }
 
+function escapeLine(text: string): string {
+  return text.replace(/\r\n|\r|\n/g, ' ');
+}
+
 function escapeCell(text: string): string {
-  return text.replace(/\r\n|\r|\n/g, ' ').replace(/\|/g, '\\|');
+  return escapeLine(text).replace(/\|/g, '\\|');
 }
