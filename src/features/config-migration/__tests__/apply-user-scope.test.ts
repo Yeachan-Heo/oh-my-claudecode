@@ -587,6 +587,7 @@ describe('config migration user scope', () => {
     expect(result.removed).toEqual([]);
     expect(result.reverted).toEqual([]);
     expect(result.userBeforeFile).toBe(join(dirname(manifestPath), 'user-before.json'));
+    expect(result.applyUnfinished).toBeUndefined();
     expect(targets()).toEqual(userEdited);
     expect(readJson(manifestPath).servers.map((server: { name: string }) => server.name)).toEqual(['alpha']);
 
@@ -813,6 +814,7 @@ describe('config migration user scope', () => {
     const first = rollbackMigration(id, testRoot);
 
     expect(first.refused).toEqual([{ target: codexPath, reason: 'hard-links' }]);
+    expect(first.applyUnfinished).toBeUndefined();
     expect(targets()).toEqual(applied);
     expect(existsSync(manifestPath)).toBe(true);
 
@@ -823,6 +825,20 @@ describe('config migration user scope', () => {
     expect(retry.removed).toEqual(['gamma']);
     expect(targets()).toEqual(before);
     expect(existsSync(manifestPath)).toBe(false);
+  });
+
+  it('tells the user to remove the second hard link, and not to undo a change, when config.toml has one after apply', () => {
+    const { id } = applyFromCursor();
+    linkSync(codexPath, join(testRoot, 'codex-copy.toml'));
+
+    const { code, text } = rollbackOutput(id);
+
+    expect(code).toBe(1);
+    expect(text).toContain(`refused: ${codexPath} (hard-links); left in place`);
+    expect(text).toContain(`remove the second hard link to the file named above, then run omc migrate --rollback ${id} again`);
+    expect(text).toContain('nothing was written to the four MCP targets');
+    expect(text).not.toContain('undo the change');
+    expect(text).not.toContain('apply did not finish');
   });
 
   it('removes the file a config.toml link points to when apply created it, and keeps the link', () => {
@@ -890,6 +906,9 @@ describe('config migration user scope', () => {
     expect(code).toBe(1);
     expect(text).toContain(`refused: ${codexPath} (not-writable); left in place`);
     expect(text).toContain('nothing was written to the four MCP targets');
+    expect(text).toContain(`make the file named above writable, then run omc migrate --rollback ${id} again`);
+    expect(text).not.toContain('undo the change');
+    expect(text).not.toContain('apply did not finish');
   });
 
   // A process killed between two file writes: the first file was overwritten, and rollback puts its bytes back.
