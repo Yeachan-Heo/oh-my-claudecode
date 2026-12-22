@@ -15,8 +15,15 @@ import {
 } from "../../platforms/inbound.js";
 import { isAdapterActivated, platformSwitchName, registerPlatform } from "../../platforms/registry.js";
 import type { InboundMessage } from "../../inbound-router.js";
-import type { ReplyRoute, NotificationPayload, NotificationConfig } from "../../types.js";
+import type { ReplyRoute, NotificationPayload, NotificationConfig, NotificationResult } from "../../types.js";
 import type { SessionMapping } from "../../session-registry.js";
+import type { ScreenLockReading } from "../../../lib/presence.js";
+
+const screen = vi.hoisted(() => ({ reading: { state: "unlocked" } as ScreenLockReading }));
+vi.mock("../../../lib/presence.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../lib/presence.js")>()),
+  readScreenLock: () => screen.reading,
+}));
 
 const payload: NotificationPayload = {
   event: "session-start",
@@ -89,6 +96,9 @@ describe("dispatch to chat adapters", () => {
 
   afterEach(() => {
     delete process.env.OMC_DISPATCH_FAKE;
+    delete process.env.OMC_DISPATCH_FAKE_HANDOFF_IDLE_SECONDS;
+    delete process.env.OMC_DISPATCH_HANG;
+    screen.reading = { state: "unlocked" };
   });
 
   it("calls send once when the switch is set", async () => {
@@ -111,6 +121,37 @@ describe("dispatch to chat adapters", () => {
   it("does not call send without the switch", async () => {
     await dispatchNotifications(config, "session-start", payload);
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it("holds the adapter while its handoff gate sees the screen unlocked, and sends once locked long enough", async () => {
+    process.env.OMC_DISPATCH_FAKE = "1";
+    process.env.OMC_DISPATCH_FAKE_HANDOFF_IDLE_SECONDS = "60";
+    screen.reading = { state: "unlocked" };
+    await dispatchNotifications(config, "session-start", payload);
+    expect(send).not.toHaveBeenCalled();
+
+    screen.reading = { state: "locked", lockedSinceMs: Date.now() - 120_000 };
+    await dispatchNotifications(config, "session-start", payload);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the settled results when a hanging adapter reaches the dispatch deadline", async () => {
+    registerPlatform({ id: "dispatch-hang", send: () => new Promise<NotificationResult>(() => {}) });
+    process.env.OMC_DISPATCH_FAKE = "1";
+    process.env.OMC_DISPATCH_HANG = "1";
+    vi.useFakeTimers();
+    try {
+      const pending = dispatchNotifications(config, "session-start", payload);
+      await vi.advanceTimersByTimeAsync(15_000);
+      const result = await pending;
+      expect(result.results).toEqual([
+        { platform: "dispatch-fake", success: true },
+        { platform: "dispatch-hang", success: false, error: "Dispatch timeout" },
+      ]);
+      expect(result.anySuccess).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lists the adapter among the enabled platforms only with the switch", () => {
