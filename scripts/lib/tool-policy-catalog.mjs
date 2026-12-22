@@ -18,6 +18,7 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh']);
 const INTERPRETERS = new Set(['python', 'python3', 'perl', 'ruby', 'node']);
 const FETCHERS = new Set(['curl', 'wget', 'fetch']);
+const FETCHED = /\b(?:curl|wget|fetch)\b/;
 const SHELL_COMMAND_OPTION = /^-[a-zA-Z]*c[a-zA-Z]*$/;
 const SQL_CLIENTS = new Set(['psql', 'mysql', 'mariadb', 'sqlite3']);
 const SQL_DESTRUCTIVE = /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b|\bDELETE\s+FROM\b(?![\s\S]*\bWHERE\b)/i;
@@ -71,7 +72,7 @@ function collect(tokens, source, heredoc, pipelines) {
       const value = wordValue(token, source) ?? null;
       // The word after a redirection without a target of its own is the file that redirection names: a target, not an argument.
       if (pendingTarget) targets.push(value);
-      else words.push({ value, dynamic: hasExpansion(token.parts) });
+      else words.push({ value, dynamic: hasExpansion(token.parts), raw: source.slice(token.start, token.end) });
       pendingTarget = false;
     } else if (token.type === 'redir') {
       pendingTarget = token.target === undefined;
@@ -309,12 +310,20 @@ export const POLICIES = [
     BASH,
     'Refuses SQL that drops, truncates or deletes without WHERE, given to psql, mysql, mariadb or sqlite3.',
     ({ bash }) => {
-      for (const c of eachCommand(bash)) {
-        if (!SQL_CLIENTS.has(c.name)) continue;
-        const text = [...c.args.filter((arg) => typeof arg === 'string'), c.heredoc].join('\n');
-        // Each statement is checked alone: a WHERE in another statement does not excuse a DELETE.
-        if (text.split(';').some((statement) => SQL_DESTRUCTIVE.test(statement))) {
-          return deny('SQL that drops, truncates or deletes without WHERE');
+      for (const pipeline of bash?.pipelines ?? []) {
+        for (const [index, command] of pipeline.entries()) {
+          const client = commandOf(command.words);
+          if (!SQL_CLIENTS.has(client.name)) continue;
+          // What echo or printf writes into the same pipeline is the input the client reads, so it is read as SQL too.
+          const piped = pipeline.slice(0, index).flatMap((prev) => {
+            const { name, args } = commandOf(prev.words);
+            return name === 'echo' || name === 'printf' ? args : [];
+          });
+          const text = [...piped, ...client.args, command.heredoc].filter((value) => typeof value === 'string').join('\n');
+          // Each statement is checked alone: a WHERE in another statement does not excuse a DELETE.
+          if (text.split(';').some((statement) => SQL_DESTRUCTIVE.test(statement))) {
+            return deny('SQL that drops, truncates or deletes without WHERE');
+          }
         }
       }
       return ALLOW;
@@ -331,12 +340,15 @@ export const POLICIES = [
       for (const pipeline of bash?.pipelines ?? []) {
         if (pipeline.slice(1).some(isRunner)) return deny(reason);
       }
-      // A shell or an interpreter that takes a substituted or unreadable word (bash -c "$(curl ...)", bash <(curl ...)) in a text that fetches.
+      // A shell or an interpreter whose word runs a download: a substitution in that word that fetches (bash -c "$(curl ...)",
+      // bash <(curl ...)). A word the tokenizer cannot decode counts when the text fetches anywhere, since its content is unknown.
       const fetches = [...eachCommand(bash)].some((command) => FETCHERS.has(command.name));
-      const runsSubstitution = (bash?.pipelines ?? []).some((pipeline) =>
-        pipeline.some((command) => isRunner(command) && command.words.some((word) => word.dynamic === true || word.value === null)),
+      const runsDownload = (bash?.pipelines ?? []).some((pipeline) =>
+        pipeline.some((command) =>
+          isRunner(command) && command.words.some((word) => (word.value === null ? fetches : word.dynamic === true && FETCHED.test(word.raw))),
+        ),
       );
-      return fetches && runsSubstitution ? deny(reason) : ALLOW;
+      return runsDownload ? deny(reason) : ALLOW;
     },
   ),
   policy(

@@ -3145,6 +3145,24 @@ async function declareAgentYield(data, omcRoot) {
   return { prompt: renderPrompt(parsed.prompt, parsed.declaration) };
 }
 
+// An ask from the tool policy catalog or the injection scan is held until the call is about to be allowed. Every refusal that runs
+// after it is emitted as a deny and wins; an allow becomes the ask, and the output's updatedInput is kept.
+let pendingToolAsk = null;
+function withPendingToolAsk(output) {
+  if (pendingToolAsk === null) return output;
+  const specific = output.hookSpecificOutput;
+  if (specific?.permissionDecision === 'deny' || specific?.permissionDecision === 'ask') return output;
+  return {
+    ...output,
+    hookSpecificOutput: {
+      ...specific,
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'ask',
+      permissionDecisionReason: pendingToolAsk,
+    },
+  };
+}
+
 function emitPreToolUseOutput(output, input, space = 0) {
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
@@ -3152,6 +3170,7 @@ function emitPreToolUseOutput(output, input, space = 0) {
   output = withToolPolicyContext(output);
   output = withRewriteNote(output);
   output = withContentRuleContext(output);
+  output = withPendingToolAsk(output);
   // With the text cleaning switch on, every text of the output (a refusal, a model routing notice, the shell check warnings, the
   // reminders) is cleaned and bounded here, at the one place where the hook emits, so that no branch can skip it. updatedInput,
   // the decision and the flags are not touched; a text that the model has to give back in full (wholeTexts) is not cut. With
@@ -3841,19 +3860,19 @@ async function main() {
           careful: sessionGuard?.careful === true,
           stateDir,
         });
-        if (verdict?.decision === 'deny' || verdict?.decision === 'ask') {
+        if (verdict?.decision === 'deny') {
           emitPreToolUseOutput({
             continue: true,
             hookSpecificOutput: {
               hookEventName: 'PreToolUse',
-              permissionDecision: verdict.decision,
-              permissionDecisionReason: verdict.decision === 'deny'
-                ? denialReasonWithCounter('tool-policy', verdict.reason, data, stateDir)
-                : verdict.reason,
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('tool-policy', verdict.reason, data, stateDir),
             },
           }, data);
           return;
         }
+        // An ask waits for the refusals that run after it: the call is asked only when nothing else refuses it.
+        if (verdict?.decision === 'ask') pendingToolAsk ??= verdict.reason;
         if (verdict?.decision === 'instruct') toolPolicyContext = verdict.reason;
       } catch { /* fail-open */ }
     }
@@ -4268,17 +4287,19 @@ async function main() {
           score: verdict.score,
           error: verdict.error,
         });
-        if (verdict.decision !== 'pass') {
+        if (verdict.decision === 'deny') {
           emitPreToolUseOutput({
             continue: true,
             hookSpecificOutput: {
               hookEventName: 'PreToolUse',
-              permissionDecision: verdict.decision,
+              permissionDecision: 'deny',
               permissionDecisionReason: verdict.reason,
             },
           }, data);
           return;
         }
+        // An ask waits for the security patterns and the agent declaration below, which may still refuse the call.
+        if (verdict.decision === 'ask') pendingToolAsk ??= verdict.reason;
       }
     }
 
@@ -4379,6 +4400,7 @@ async function main() {
             hookEventName: 'PreToolUse',
             permissionDecision: 'ask',
             permissionDecisionReason: `[GUARD] ${label}: confirm to run it, or lift the careful mode with the guard skill.`,
+            ...(updatedToolInput ? { updatedInput: updatedToolInput } : {}),
           },
         }, data);
         return;
