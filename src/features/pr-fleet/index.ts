@@ -954,7 +954,8 @@ function finishInterruptedReleases(
 /**
  * Finishes what an interrupted run left half-done on a PR: a rearm whose intent is on disk, and an escalation whose label
  * or comment never completed. Each PR runs under its own lock. A PR that fails or whose lock is busy is reported like a
- * failed candidate. Every PR listed here is held, so this run never releases it; the next sweep retries it.
+ * failed candidate. A busy PR waits RECOVERY_PR_LOCK_TIMEOUT_MS at most, like an interrupted release.
+ * Every PR listed here is held, so this run never releases it; the next sweep retries it.
  */
 function finishPendingStops(ctx: FleetContext, repo: string, outcomes: SweepOutcome[]): Set<number> {
   const requested = repo.toLowerCase();
@@ -963,6 +964,7 @@ function finishPendingStops(ctx: FleetContext, repo: string, outcomes: SweepOutc
       && (entry.rearmPending === true || (entry.needsHumanAt !== null && entry.escalationApplied === false)),
   );
   const held = new Set<number>();
+  const lockTimeoutMs = Math.min(ctx.prLockTimeoutMs ?? PR_LOCK_TIMEOUT_MS, RECOVERY_PR_LOCK_TIMEOUT_MS);
   for (const entry of pending) {
     held.add(entry.pr);
     try {
@@ -973,7 +975,7 @@ function finishPendingStops(ctx: FleetContext, repo: string, outcomes: SweepOutc
         if (current?.rearmPending === true) finishRearmIntent(ctx, key, current);
         const next = readFleetState(ctx.stateDir).prs[key];
         if (next && next.needsHumanAt !== null && next.escalationApplied === false) applyEscalation(ctx, key, next, true);
-      });
+      }, lockTimeoutMs);
     } catch (error) {
       if (!(error instanceof FleetError)) throw error;
       outcomes.push({ pr: entry.pr, action: 'skipped', reason: error.message.split('\n')[0] });

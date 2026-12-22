@@ -2001,6 +2001,28 @@ describe('PR fleet recovery of interrupted effects', () => {
     expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
   });
 
+  it('stops waiting for a busy PR during a pending rearm after a short limit', () => {
+    let at = T0;
+    const fake = fakeGh(() => at);
+    stop(fake.runner, 12, T0);
+    at = T0 + 60_000;
+    interruptedRearm(fake, at, isRemoveNeeds);
+    const held = acquireFileLockSync(effectsLockPath(stateDir, KEY));
+    expect(held).not.toBeNull();
+    const started = Date.now();
+    try {
+      // No prLockTimeoutMs override: the pending rearm must give up on its own short limit, not on the 180 s PR lock wait.
+      const outcomes = sweepFleetPrs(ctxAt(withListing(fake), T0 + 4 * DAY), PR_REPO);
+      expect(outcomes).toEqual([
+        { pr: 12, action: 'skipped', reason: 'another omc fleet process is changing github.com/o/r#12; retry' },
+      ]);
+    } finally {
+      releaseFileLockSync(held!);
+    }
+    expect(Date.now() - started).toBeLessThan(60_000);
+    expect(registry()).toMatchObject({ rearmPending: true, needsHumanAt: iso(T0) });
+  });
+
   it('finishes an escalation that failed before its label, without releasing the PR in that sweep', () => {
     let at = T0;
     const fake = fakeGh(() => at);
