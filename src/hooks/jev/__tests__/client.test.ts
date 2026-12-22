@@ -49,10 +49,10 @@ describe('question serialization (#4091)', () => {
 
   it('leaves choice and noul criteria as the named map', async () => {
     const questions: JevQuestions = {
-      intent: { type: 'noul', criteria: { true: 'yes', false: 'no' } },
+      route: { type: 'noul', criteria: { true: 'yes', false: 'no' } },
     };
     const { fetchFn, calls } = captureFetch(() =>
-      okResponse({ answers: { intent: { type: 'noul', noul: true } } }),
+      okResponse({ answers: { route: { type: 'noul', noul: true } } }),
     );
     await queryJev({}, questions, {
       endpoint: 'https://stub.example',
@@ -61,8 +61,8 @@ describe('question serialization (#4091)', () => {
       fetchFn,
     });
     const body = JSON.parse(calls[0].init?.body as string);
-    expect(body.questions.intent.criteria).toEqual({ true: 'yes', false: 'no' });
-    expect(body.questions.intent.type).toBe('noul');
+    expect(body.questions.route.criteria).toEqual({ true: 'yes', false: 'no' });
+    expect(body.questions.route.type).toBe('noul');
   });
 });
 

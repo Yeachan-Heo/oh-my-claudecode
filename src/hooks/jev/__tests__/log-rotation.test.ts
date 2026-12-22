@@ -59,7 +59,7 @@ const okFetch = (async () => ({
 })) as unknown as typeof fetch;
 
 function filler(bytes: number): string {
-  const line = JSON.stringify({ ts: '2026-11-01T00:00:00.000Z', point: 'intent', mode: 'shadow', pad: 'x'.repeat(40) }) + '\n';
+  const line = JSON.stringify({ ts: '2026-11-01T00:00:00.000Z', point: 'model-routing', mode: 'shadow', pad: 'x'.repeat(40) }) + '\n';
   return line.repeat(Math.ceil(bytes / line.length));
 }
 
