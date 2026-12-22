@@ -28,7 +28,7 @@ import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
-import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
+import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, withheldToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
@@ -1449,8 +1449,9 @@ const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
  * Composes what the hook returns beside its analysis, in a fixed order. (1) The text of the content rules (OMC_CONTENT_RULES) is
  * added to the message; the rules read the original result, which the caller passes in `contentRules` already matched. (2) With
  * OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of the result. (3) The replacement of the
- * tool result is present only when masking changed something. Each part is skipped on its own failure, with a notice and a log
- * row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller
+ * tool result is present only when masking changed something. A failure of the masking of the result replaces the result with the
+ * notice, and a failure of the masking of the message replaces the message with it: no text is returned unmasked. Each failure gets
+ * a log row. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller
  * writes. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs
  * once the text is part of the message.
  */
@@ -1480,14 +1481,18 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   } catch {
     notices.push(REDACT_FAILED_NOTICE);
     composed.rows.push({ tool_name: toolName, reason: 'error' });
+    // A tool in NO_REPLACE keeps its result (the host rejects a replacement of it); every other result is replaced by the notice.
+    if (!NO_REPLACE.has(toolName)) composed.updatedToolOutput = withheldToolResponse(toolName, rawResponse, REDACT_FAILED_NOTICE);
   }
 
+  let maskedMessage = '';
   try {
-    composed.message = maskHighConfidenceSecrets(text);
+    maskedMessage = maskHighConfidenceSecrets(text);
   } catch {
+    // The message is the notice alone: its text is not returned unmasked.
     if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
   }
-  composed.message = combineMessages(composed.message, ...notices);
+  composed.message = combineMessages(maskedMessage, ...notices);
   return composed;
 }
 

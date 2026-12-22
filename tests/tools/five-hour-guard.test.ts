@@ -970,8 +970,12 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     writeFileSync(f.state, JSON.stringify({ paused: true, since: now() - 21000, resume_at: now() + 2 }), 'utf8');
     const g = spawnPyCode(RESUME_AFTER_START_DRIVER, [f.state, '2', GUARD, ...guardArgs(f)]);
     try {
-      await waitFor(() => /WARNING \(pause-beyond-timeout\): the pause now lasts .* longer than the 21600 s minimum timeout of the hook entry/.test(readText(f.log)), 20000, 'timeout warning');
-      const log = readText(f.log);
+      await waitFor(() => /reset slipped/.test(readText(f.log)), 20000, 'slip line');
+      // the warning is logged after the slip line: wait for it, then read the log it is in
+      const log = await waitFor(() => {
+        const text = readText(f.log);
+        return /WARNING \(pause-beyond-timeout\): the pause now lasts .* longer than the 21600 s minimum timeout of the hook entry/.test(text) ? text : undefined;
+      }, 20000, 'pause-beyond-timeout warning');
       expect(log).toMatch(/reset slipped: 5h still 97\.0 %, new resume time/);
       expect(log).toMatch(/WARNING \(pause-beyond-timeout\): the pause now lasts .* longer than the 21600 s minimum timeout of the hook entry/);
       expect(existsSync(f.pause), 'the pause goes on').toBe(true);

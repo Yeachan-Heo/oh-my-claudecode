@@ -33,6 +33,15 @@ const redirectedToolResultMessage = [
 ].join('\n');
 
 describe('oversize tool-result redirect stop guard (issue #2988)', () => {
+  it('classifies redirected tool-result pointers with absolute or nested paths', () => {
+    expect(isOversizeToolResultRedirectStop({
+      message: 'Tool result was too large and has been redirected.\nFull output saved to /Users/alice/.claude/projects/repo/sess-1/tool-results/toolu_01ABC.txt',
+    })).toBe(true);
+    expect(isOversizeToolResultRedirectStop({
+      message: 'Response exceeded the tool result size limit; output written to ~/.claude/projects/app/tool-results/bash-out.txt',
+    })).toBe(true);
+  });
+
   it('classifies redirected tool-result file pointers from stop context text', () => {
     expect(isOversizeToolResultRedirectStop({
       message: redirectedToolResultMessage,
