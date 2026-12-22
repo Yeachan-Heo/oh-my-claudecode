@@ -497,6 +497,7 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     '**VERDICT**: REJECT',
     '## VERDICT: REJECT',
     '- VERDICT: REJECT',
+    '- VERDICT: REJECT because the claim is unsupported',
     '**Verdict**: REJECT',
   ])('keeps a veto whose verdict line reads %s', async (form) => {
     const { summary } = await runWith(councilEnv({ COUNCIL_STUB_VETO_FORM: form }), {

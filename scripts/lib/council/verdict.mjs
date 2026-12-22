@@ -2,7 +2,6 @@
 // It is the last line that starts with VERDICT:, after an optional heading, list, quote or emphasis mark. Emphasis
 // around the word and the colon is ignored too, so **VERDICT**: REJECT, ## VERDICT: REJECT and - VERDICT: REJECT all count.
 // Returns '' when no such line exists. The prompts ask for the verdict at the end, so the last line decides.
-// A list item counts only when the verdict word ends its line: "- VERDICT: APPROVE once X is fixed." is a remark.
 const VERDICT_LINE = /^([ \t*_`>#-]*)VERDICT[ \t*_`]*:[ \t*_`]*([A-Za-z]+)(.*)$/gim;
 
 // True for a line in any form verdictWordOf reads, a list remark included, so a veto reason never quotes one.
@@ -13,7 +12,10 @@ export function isVerdictLine(line) {
 export function verdictWordOf(text) {
   let word = '';
   for (const [, prefix, found, rest] of text.matchAll(VERDICT_LINE)) {
-    if (prefix.includes('-') && rest.replace(/[ \t*_`.]/g, '') !== '') continue;
+    // A list item with words after its verdict word is a remark. It is skipped once an earlier line gave a verdict, so
+    // "VERDICT: REJECT" followed by "- VERDICT: APPROVE once X is fixed." stays REJECT. With no earlier verdict, the list
+    // item is the verdict like any other line, so "- VERDICT: REJECT because ..." alone still gives the veto.
+    if (prefix.includes('-') && word !== '' && rest.replace(/[ \t*_`.]/g, '') !== '') continue;
     word = found.toUpperCase();
   }
   return word;
