@@ -69,10 +69,10 @@ describe("scripts/notify-probe.mjs", () => {
   });
 
   it("reports success for an issued token without printing it", () => {
-    const result = probe("teams", { ...TEAMS, FAKE_STATUS: "200", FAKE_BODY: '{"access_token":"t-1","expires_in":3599}' });
+    const result = probe("teams", { ...TEAMS, FAKE_STATUS: "200", FAKE_BODY: '{"access_token":"issued-token-value","expires_in":3599}' });
     expect(result.status).toBe(0);
     expect(result.output).toContain("teams: ok, token issued for tenant-1, expires in 3599 s");
-    expect(result.output).not.toContain("t-1");
+    expect(result.output).not.toContain("issued-token-value");
   });
 
   it("prints the error name only when the request itself fails", () => {
