@@ -35,7 +35,7 @@ function declaresTest(text: string, title: string): boolean {
  */
 function probeUnowned(statement: string): { line: number; check: () => void } {
   const original = readFileSync(join(REPO_ROOT, ARTIFACTS), 'utf-8');
-  const text = `${original}\nfunction unownedProbe(goal: UltragoalItem, plan: UltragoalPlan): void {\n  ${statement}\n}\n`;
+  const text = `${original}\nfunction unownedProbe(goal: UltragoalItem, plan: UltragoalPlan, patch: Partial<UltragoalItem>): void {\n  ${statement}\n}\n`;
   const line = text.slice(0, text.indexOf(statement)).split('\n').length;
   const writers = findUltragoalStatusWriters({
     cwd: REPO_ROOT,
@@ -66,6 +66,8 @@ describe('verify tree drift guard', () => {
     ['Object.assign', "Object.assign(goal, { status: 'failed' });"],
     ['a destructuring assignment', "({ status: goal.status } = { status: 'failed' });"],
     ['a receiver typed by Array.find', "const found = plan.goals.find((g) => g === goal); if (found) found.status = 'failed';"],
+    ['a shorthand status in a typed literal', "const status = 'failed' as const; const next: UltragoalItem = { ...goal, status };"],
+    ['a spread of a Partial patch', 'const next = { ...goal, ...patch };'],
   ])('finds an unowned write made by %s', (_shape, statement) => {
     const probe = probeUnowned(statement);
     expect(probe.check).toThrow(`unowned status writer at ${ARTIFACTS}:${probe.line}`);

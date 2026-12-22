@@ -6,7 +6,8 @@ import ts from 'typescript';
  * Finds every write to the status of an UltragoalItem in the production sources, with the TypeScript
  * type checker: assignments `x.status = ...` and `x['status'] = ...` where x is an UltragoalItem,
  * destructuring assignments `({ status: x.status } = ...)`, `Object.assign(x, ...)` with a source that
- * has a status, and object literals that set `status` and are typed UltragoalItem or spread one.
+ * has a status, object literals that set `status` (by name or by shorthand) and are typed UltragoalItem
+ * or spread one, and spreads of a patch whose `status` is optional (a Partial of UltragoalItem).
  * Used by the drift guard; it is not part of the CLI.
  */
 
@@ -95,9 +96,24 @@ function isObjectAssign(node: ts.Expression): boolean {
     && node.name.text === 'assign';
 }
 
-function statusProperty(literal: ts.ObjectLiteralExpression): ts.PropertyAssignment | undefined {
-  return literal.properties.find((property): property is ts.PropertyAssignment =>
-    ts.isPropertyAssignment(property) && propertyNameText(property.name) === 'status');
+/** The `status: value` or the `status` shorthand of an object literal. */
+function statusProperty(literal: ts.ObjectLiteralExpression): ts.PropertyAssignment | ts.ShorthandPropertyAssignment | undefined {
+  return literal.properties.find((property): property is ts.PropertyAssignment | ts.ShorthandPropertyAssignment =>
+    (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))
+    && propertyNameText(property.name) === 'status');
+}
+
+function isUltragoalItemDeclaration(declaration: ts.Declaration): boolean {
+  return toPosix(declaration.getSourceFile().fileName).endsWith(TARGET_DECLARATION)
+    && ts.isInterfaceDeclaration(declaration.parent) && declaration.parent.name.text === TARGET_TYPE;
+}
+
+/** A spread that may set the status: its `status` is optional and declared by UltragoalItem, as in a Partial of it. */
+function isStatusPatch(checker: ts.TypeChecker, expression: ts.Expression): boolean {
+  const status = checker.getTypeAtLocation(expression).getProperty('status');
+  return status !== undefined
+    && (status.flags & ts.SymbolFlags.Optional) !== 0
+    && (status.declarations ?? []).some(isUltragoalItemDeclaration);
 }
 
 export function findUltragoalStatusWriters(options: FindStatusWritersOptions): StatusWriter[] {
@@ -152,6 +168,9 @@ export function findUltragoalStatusWriters(options: FindStatusWritersOptions): S
           const spreadsItem = node.properties.some((property) =>
             ts.isSpreadAssignment(property) && isUltragoalItem(checker, checker.getTypeAtLocation(property.expression)));
           if (isUltragoalItem(checker, contextual) || spreadsItem) record(status.name);
+        }
+        for (const property of node.properties) {
+          if (ts.isSpreadAssignment(property) && isStatusPatch(checker, property.expression)) record(property);
         }
       }
       ts.forEachChild(node, visit);
