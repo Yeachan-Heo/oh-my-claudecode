@@ -14,17 +14,14 @@ import { basename, join, dirname, resolve } from 'path';
 import { homedir, tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
-import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
-import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
-import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, withheldToolResponse } from './lib/tool-output-redact.mjs';
@@ -46,25 +43,6 @@ const HOOK_DISABLED =
 const DEFAULT_AGENT_OUTPUT_ANALYSIS_LIMIT = 12_000;
 const DEFAULT_AGENT_OUTPUT_SUMMARY_LIMIT = 360;
 const DEFAULT_PREEMPTIVE_COOLDOWN_MS = 60_000;
-
-const CONTEXT_PRUNING_QUESTIONS = JEV_POINTS['context-pruning'].variants.script.questionSets[0];
-
-const STALENESS_LABELS = Object.keys(CONTEXT_PRUNING_QUESTIONS.staleness.criteria);
-
-/**
- * Staleness label from a Jev answer. Only a score answer counts; another
- * answer type yields no label, even when it carries a `choice`. A score answer
- * carries only `score` (0 = fresh ... 3 = stale), so it is rounded to the
- * nearest label; a score outside 0..3 or a non-number yields no label. A
- * string `choice` that names one of the labels (case-insensitively) wins.
- */
-function stalenessLabelOf(answer) {
-  if (answer?.type !== 'score') return undefined;
-  const choice = choiceOf(answer);
-  if (choice !== undefined && STALENESS_LABELS.includes(choice)) return choice;
-  const score = scoreOf(answer, 0, STALENESS_LABELS.length - 1);
-  return score === undefined ? undefined : STALENESS_LABELS[Math.round(score)];
-}
 
 function readPositiveIntegerEnv(name, fallback) {
   const raw = process.env[name];
@@ -608,79 +586,20 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
 
   const warningThreshold = getPreemptiveWarningThreshold();
   const criticalThreshold = getPreemptiveCriticalThreshold();
-  // OMC_JEV_CRITICAL_THRESHOLD_ONLY=1: critical is reserved for the critical threshold, and the hook does not wait for Jev at or above it.
-  // Off by default, which keeps the action as the severity.
-  const criticalThresholdOnly = process.env.OMC_JEV_CRITICAL_THRESHOLD_ONLY === '1';
 
   if (percentUsed === null || percentUsed < warningThreshold) {
     return '';
   }
 
-  let action = percentUsed >= criticalThreshold ? 'compact' : 'warn';
-  const rawResponse = data.tool_response || data.toolOutput || '';
-  const toolResponse = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
-  const firstLine = toolResponse.split(/\r?\n/, 1)[0] || '';
-  
-  const jevResult = recordJevShadow({
-    point: 'context-pruning',
-    state: {
-      action,
-      context_percent: percentUsed,
-      candidateCount: 1,
-      candidates: [{
-        tool: String(toolName || '').toLowerCase(),
-        tokens: Math.ceil(toolResponse.length / 4),
-        excerpt: firstLine,
-      }],
-    },
-    questions: CONTEXT_PRUNING_QUESTIONS,
-    heuristic: action,
-    permissionMode: data.permission_mode,
-    // With OMC_JEV_CRITICAL_THRESHOLD_ONLY=1, at or above the critical threshold Jev cannot change the action, so the hook does not wait for it;
-    // the call still runs in shadow mode and logs the comparison.
-    waitForAnswer: !criticalThresholdOnly || percentUsed < criticalThreshold,
-  });
-  
-  // In active mode, use Jev's action instead of heuristic, but only below the
-  // critical threshold: at or above it the hook always asks for /compact.
-  // OMC_JEV_APPLIED_LOG: the action Jev changed, written with the message it led to.
-  let appliedPruning;
-  if (jevResult && jevResult.mode === 'active' && jevResult.answer && percentUsed < criticalThreshold) {
-    const label = stalenessLabelOf(jevResult.answer);
-    const heuristicAction = action;
-    // Map staleness to action: fresh/recent -> none, aging -> warn, stale -> compact
-    if (label === 'fresh' || label === 'recent') {
-      action = 'none';
-    } else if (label === 'aging') {
-      action = 'warn';
-    } else if (label === 'stale') {
-      action = 'compact';
-    }
-    // Otherwise keep the heuristic action
-    if (action !== heuristicAction) {
-      appliedPruning = { action: { from: heuristicAction, to: action }, staleness: label };
-    }
-  }
-
-  // Build message based on the computed action
-  if (action === 'none') {
-    if (appliedPruning) recordJevApplied('context-pruning', { ...appliedPruning, message: 'none' });
-    return '';
-  }
-
+  const severity = percentUsed >= criticalThreshold ? 'critical' : 'warning';
   const now = Date.now();
   const sessionId = data.session_id || data.sessionId || 'unknown';
-  // With OMC_JEV_CRITICAL_THRESHOLD_ONLY=1 a Jev "stale" answer below the critical threshold stays a warning.
-  const isCritical = criticalThresholdOnly ? percentUsed >= criticalThreshold : action === 'compact';
-  const severity = isCritical ? 'critical' : 'warning';
 
   if (shouldSuppressPreemptiveWarning(directory, sessionId, severity, now)) {
-    if (appliedPruning) recordJevApplied('context-pruning', { ...appliedPruning, message: 'suppressed' });
     return '';
   }
 
   writePreemptiveCooldownState(directory, sessionId, severity, now);
-  if (appliedPruning) recordJevApplied('context-pruning', { ...appliedPruning, message: severity });
   return buildPreemptiveContextMessage(percentUsed, severity);
 }
 
@@ -1375,7 +1294,6 @@ async function main() {
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
     if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, data);
     contextText = await loadContextText();
-    await setJevHookContext(data);
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1): record known Bash/PowerShell error classes. Never affects the hook.
     if (process.env.OMC_SHELL_CHECKS === '1' && (data?.tool_name === 'Bash' || data?.tool_name === 'PowerShell')) {
@@ -1397,7 +1315,6 @@ async function main() {
     const toolOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
-    setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
 
