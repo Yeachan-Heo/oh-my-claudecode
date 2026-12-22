@@ -509,6 +509,23 @@ describe('references config edits (omc references add and rm)', () => {
     });
   });
 
+  it('finds and writes the project file at the repository root when started in a subfolder', () => {
+    execFileSync('git', ['init', '-q'], { cwd: project, env: GIT_ENV });
+    mkdirSync(join(project, 'sub', 'deep'), { recursive: true });
+    writeProject({ docs: { path: '../d', description: 'api docs' } });
+    const sub = join(project, 'sub', 'deep');
+    expect(loadReferences(sub)).toEqual([expect.objectContaining({ alias: 'docs', location: join(project, 'd') })]);
+    expect(referenceContextBlock(sub)).toContain(`@docs: ${join(project, 'd')}`);
+    expect(referenceMentionNotes('@docs/a.ts', sub)).toContain(`@docs = ${join(project, 'd')}`);
+
+    addReference(join(project, 'sub'), 'project', 'sdk', referenceSpecFromTarget('../d'));
+    expect(JSON.parse(readFileSync(join(project, '.omc', 'references.json'), 'utf8')).references).toEqual({
+      docs: { path: '../d', description: 'api docs' },
+      sdk: { path: '../d' },
+    });
+    expect(existsSync(join(project, 'sub', '.omc'))).toBe(false);
+  });
+
   it('adds a repository reference only to the user file', () => {
     expect(() => addReference(project, 'project', 'sdk', referenceSpecFromTarget('anomalyco/opencode-sdk-js', { branch: 'main' }))).toThrow(/--user/);
     addReference(project, 'user', 'sdk', referenceSpecFromTarget('anomalyco/opencode-sdk-js', { branch: 'main' }));

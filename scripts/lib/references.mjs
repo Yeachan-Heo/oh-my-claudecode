@@ -1,7 +1,7 @@
 // Project references: aliases (`@alias`) that point at a local folder or a Git repository. They feed the session
 // context, the @alias mention in a prompt and the read permission inside a clone. The config shape and the alias
 // rules follow the opencode references docs (MIT); the code is written for this repository.
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -96,12 +96,32 @@ function readReferences(file) {
   }
 }
 
+function gitOutput(cwd, args) {
+  try {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000 }).trim();
+  } catch {
+    return '';
+  }
+}
+
+// The folder that holds the project `.omc`: the superproject of a submodule, else the git toplevel, else the directory
+// itself. It is the synchronous form of the git branch of getWorktreeRoot (src/lib/worktree-paths.ts), which the hook
+// scripts cannot call without the built dist. A `.omc-workspace` marker is not honored here.
+export function referenceProjectRoot(cwd) {
+  const start = resolve(cwd);
+  const top = gitOutput(start, ['rev-parse', '--show-toplevel']);
+  if (!top) return start;
+  return gitOutput(top, ['rev-parse', '--show-superproject-working-tree']) || top;
+}
+
 // Project `.omc/references.json` first, then the user's references.json; a project alias hides the same user alias.
+// The project file is found from the project root, so a session started in a subfolder reads the same file.
 // A path is relative to the file that names it. A repository is read from the user file only: the project file comes
 // with the checked-out repository, and a repository names a host that receives the user's credentials.
 export function loadReferences(cwd) {
+  const root = referenceProjectRoot(cwd);
   const sources = [
-    [join(cwd, '.omc', 'references.json'), join(cwd, '.omc'), false],
+    [join(root, '.omc', 'references.json'), join(root, '.omc'), false],
     [join(getOmcConfigDir(), 'references.json'), getOmcConfigDir(), true],
   ];
   const seen = new Set();
@@ -255,9 +275,9 @@ export function referenceSpecFromTarget(target, options = {}) {
   return { repository: target, ...(options.branch ? { branch: options.branch } : {}), ...meta };
 }
 
-// The file a command edits: the project's .omc/references.json, or the user's references.json.
+// The file a command edits: the project's .omc/references.json (at the project root), or the user's references.json.
 export function referenceConfigFile(cwd, scope) {
-  return scope === 'user' ? join(getOmcConfigDir(), 'references.json') : join(cwd, '.omc', 'references.json');
+  return scope === 'user' ? join(getOmcConfigDir(), 'references.json') : join(referenceProjectRoot(cwd), '.omc', 'references.json');
 }
 
 // Reads a config file for editing. A file that is not a JSON object is an error, never overwritten.
@@ -287,8 +307,9 @@ export function addReference(cwd, scope, alias, spec) {
     if (scope !== 'user') throw new Error('a repository reference goes to the user file: add it with --user');
   }
   if (typeof spec.branch === 'string' && spec.branch.startsWith('-')) throw new Error(`refused branch: ${spec.branch}`);
+  const projectOmc = join(referenceProjectRoot(cwd), '.omc');
   const stored = typeof spec.path === 'string' && !isAbsolute(spec.path) && !spec.path.startsWith('~')
-    ? { ...spec, path: scope === 'user' ? resolve(cwd, spec.path) : relative(join(cwd, '.omc'), resolve(cwd, spec.path)) }
+    ? { ...spec, path: scope === 'user' ? resolve(cwd, spec.path) : relative(projectOmc, resolve(cwd, spec.path)) }
     : spec;
   const file = referenceConfigFile(cwd, scope);
   const data = readConfigForEdit(file);
