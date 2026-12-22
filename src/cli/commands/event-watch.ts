@@ -97,15 +97,34 @@ function watchOptions(options: EventWatchOptions): WatchOptions | string {
   };
 }
 
+/** Local checks run with a timeout, so a hung process cannot block the command. */
+const LOCAL_CHECK_TIMEOUT_MS = 10_000;
+
 function isGitRepository(path: string): boolean {
-  return spawnSync('git', ['-C', path, 'rev-parse', '--git-dir'], { stdio: 'ignore' }).status === 0;
+  return spawnSync('git', ['-C', path, 'rev-parse', '--git-dir'], {
+    stdio: 'ignore',
+    windowsHide: true,
+    timeout: LOCAL_CHECK_TIMEOUT_MS,
+  }).status === 0;
 }
 
-/** gh must be installed and logged in; `gh auth status` exits 0 only then. */
+/**
+ * gh must be installed and have a login token. `gh auth token` reads the token locally, so a network outage
+ * does not fail the check. Only a missing gh or a missing token is fatal; a timeout is left to the first poll.
+ */
 function checkGh(): string | undefined {
-  const result = spawnSync('gh', ['auth', 'status'], { stdio: 'ignore' });
-  if (result.error !== undefined) return 'gh is not installed or not on PATH (--gh needs the gh CLI)';
-  return result.status === 0 ? undefined : 'gh is not logged in: run gh auth login (--gh needs it)';
+  const result = spawnSync('gh', ['auth', 'token'], {
+    stdio: 'ignore',
+    windowsHide: true,
+    timeout: LOCAL_CHECK_TIMEOUT_MS,
+  });
+  if (result.error !== undefined) {
+    return (result.error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? 'gh is not installed or not on PATH (--gh needs the gh CLI)'
+      : undefined;
+  }
+  if (result.status === null || result.status === 0) return undefined;
+  return 'gh is not logged in: run gh auth login (--gh needs it)';
 }
 
 /** What stops a run before any process is detached. */

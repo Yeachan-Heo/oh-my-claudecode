@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eventWatchDaemonFile } from '../../features/event-watch/paths.js';
@@ -135,6 +135,24 @@ describe('omc event-watch command', () => {
     const checkGh = (): string => 'gh is not logged in: run gh auth login (--gh needs it)';
     expect(await runEventWatch('start', baseOptions({ gh: 'owner/app' }), { spawn: spawnFn, checkGh })).toBe(1);
     expect(spawnFn).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.platform === 'win32')('passes the gh check on a login token alone, so an unreachable GitHub does not stop the start', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    // Only `gh auth token` succeeds: it reads the token locally. `gh auth status` would also need the network.
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\n[ "$*" = "auth token" ]\n', { mode: 0o755 });
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}${delimiter}${path ?? ''}`;
+    try {
+      const spawnFn = vi.fn((_argv: string[]) => process.pid);
+      expect(await runEventWatch('start', baseOptions({ gh: 'owner/app' }), { spawn: spawnFn })).toBe(0);
+      expect(spawnFn).toHaveBeenCalledTimes(1);
+    } finally {
+      process.env.PATH = path;
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
   });
 
   it('hands the detached child exactly the options it was started with', async () => {
