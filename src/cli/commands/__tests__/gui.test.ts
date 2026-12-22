@@ -83,6 +83,32 @@ describe('omc gui install', () => {
     expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('qwen-cua-driver'));
   });
 
+  it('exits 1 and names the unreadable config instead of claiming the sync succeeded', () => {
+    vi.stubEnv('OMC_COMPUTER', '1');
+    writeFileSync(claudeConfigPath, 'not json');
+
+    expect(runGuiInstall()).toBe(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(claudeConfigPath));
+    expect(logSpy).not.toHaveBeenCalledWith(expect.stringContaining('synced Claude and Codex'));
+    expect(readFileSync(claudeConfigPath, 'utf8')).toBe('not json');
+  });
+
+  it('exits 1 and names the manual Codex table that keeps the driver out of Codex, the registry and Claude are still written', () => {
+    vi.stubEnv('OMC_COMPUTER', '1');
+    const codexConfigPath = join(root, '.codex', 'config.toml');
+    // The manual table equals the driver entry, so it is not a conflict: the sync keeps it and writes no Codex entry.
+    const manualTable = codexDriverBlock('standard');
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    writeFileSync(codexConfigPath, manualTable);
+
+    expect(runGuiInstall()).toBe(1);
+    expect(readJson(registryPath)).toEqual({ 'qwen-cua-driver': DRIVER_ENTRY });
+    expect(readJson(claudeConfigPath)).toEqual({ mcpServers: { 'qwen-cua-driver': DRIVER_ENTRY } });
+    expect(readFileSync(codexConfigPath, 'utf8')).toBe(manualTable);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(`${codexConfigPath}: manual [mcp_servers.qwen-cua-driver] table kept, no entry written`));
+    expect(logSpy).not.toHaveBeenCalledWith(expect.stringContaining('synced Claude and Codex'));
+  });
+
   it('leaves one entry when run twice', () => {
     vi.stubEnv('OMC_COMPUTER', '1');
 

@@ -43,6 +43,16 @@ export function runGuiInstall(): number {
       return 1;
     }
     const sync = addUnifiedMcpRegistryEntry(DRIVER_SERVER_NAME, driverEntry());
+    if (sync.unreadablePaths.length > 0) {
+      console.error(chalk.red(`Error: ${DRIVER_SERVER_NAME} is in the OMC MCP registry (${sync.registryPath}), but these config files are not readable JSON and were left unchanged: ${sync.unreadablePaths.join(', ')}`));
+      return 1;
+    }
+    // A manual Codex table of the same name is kept, so the driver is not synced to Codex: reported as in mcp add.
+    if (sync.codexSkippedNames.includes(DRIVER_SERVER_NAME)) {
+      console.log(`Added ${DRIVER_SERVER_NAME} to the OMC MCP registry (${sync.registryPath}), but NOT synced to:`);
+      console.error(chalk.red(`  ${sync.codexConfigPath}: manual [mcp_servers.${DRIVER_SERVER_NAME}] table kept, no entry written`));
+      return 1;
+    }
     console.log(`Added ${DRIVER_SERVER_NAME} to the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`);
     return 0;
   } catch (error) {
