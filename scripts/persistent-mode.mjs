@@ -505,7 +505,7 @@ async function workflowStopResponse(directory, sessionId, state) {
   if (!stage) return { decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." };
   const prompt = resolveWorkflowStagePrompt(state, stage);
   if (!prompt) return { decision: "block", reason: "[AUTOPILOT WORKFLOW] workflow_stage_dispatch_failed. Run /cancel and re-invoke the workflow." };
-  return { decision: "block", reason: await deliveredStopText(directory, sessionId, workflowStageKey(state), prompt) };
+  return { decision: "block", reason: await deliveredStopText(directory, sessionId, workflowStageKey(state), prompt, WORKFLOW_STAGE_LEAD) };
 }
 
 function commitWorkflowAdvance(path, advance) {
@@ -1271,14 +1271,17 @@ function waitsOnBackgroundWork(data) {
   return nonEmptyWait(data?.background_tasks) || nonEmptyWait(data?.session_crons);
 }
 
+// Opens a workflow stage block that the delta replaces with a reminder: the stage is not done, and its full text is in the file the reminder names.
+const WORKFLOW_STAGE_LEAD = "[AUTOPILOT WORKFLOW] Stage not complete. Continue the stage. Its full instruction is in the file named below; read it if it is not in your context.";
 // Opt-in delta delivery (OMC_CONTEXT_DELTA=1) of the fixed text of a Stop block: the full text or a reminder (lib/context-delivery.mjs).
 // Off, or without a valid session, the text goes out as it is. A failed delivery (an unwritable state root) sends the full text, so the
-// Stop is never broken by the switch.
-async function deliveredStopText(directory, sessionId, key, fixed) {
+// Stop is never broken by the switch. `lead` goes in front of a reminder only; the full text goes out as it is.
+async function deliveredStopText(directory, sessionId, key, fixed, lead = "") {
   if (process.env.OMC_CONTEXT_DELTA !== "1" || !sessionId) return fixed;
   try {
     const { deliverContext } = await import(pathToFileURL(join(__dirname, "lib", "context-delivery.mjs")).href);
-    return deliverContext({ stateRoot: await resolveOmcStateRoot(directory), session: sessionId, key, fixed });
+    const text = deliverContext({ stateRoot: await resolveOmcStateRoot(directory), session: sessionId, key, fixed });
+    return lead && text !== fixed ? `${lead}\n${text}` : text;
   } catch {
     return fixed;
   }
@@ -2228,7 +2231,7 @@ async function main() {
           if (commit.committed) {
             // Workflow advanced; dispatch the newly activated stage's prompt
             if (workflowAdvance.nextStage) {
-              emit({ decision: "block", reason: await deliveredStopText(directory, stateSessionId, workflowStageKey(workflowAdvance.updated), workflowAdvance.nextStagePrompt) });
+              emit({ decision: "block", reason: await deliveredStopText(directory, stateSessionId, workflowStageKey(workflowAdvance.updated), workflowAdvance.nextStagePrompt, WORKFLOW_STAGE_LEAD) });
             } else {
               emit({ decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." });
             }
@@ -2693,7 +2696,7 @@ async function main() {
           const commit = commitWorkflowAdvance(autopilot.path, workflowAdvance);
           if (commit.committed) {
             if (workflowAdvance.nextStage) {
-              emit({ decision: "block", reason: await deliveredStopText(directory, stateSessionId, workflowStageKey(workflowAdvance.updated), workflowAdvance.nextStagePrompt) });
+              emit({ decision: "block", reason: await deliveredStopText(directory, stateSessionId, workflowStageKey(workflowAdvance.updated), workflowAdvance.nextStagePrompt, WORKFLOW_STAGE_LEAD) });
             } else {
               emit({ decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." });
             }

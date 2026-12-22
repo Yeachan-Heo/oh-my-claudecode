@@ -232,7 +232,7 @@ describe('OMC_CONTEXT_DELTA wiring in the Stop and SessionStart hooks', () => {
     const first = workflowStopReason(on, onTranscript, ON);
     expect(first).not.toMatch(/unchanged since the last turn/);
     const second = workflowStopReason(on, onTranscript, ON);
-    expect(second).toMatch(/^\[workflow-stage:11111111-1111-4111-8111-111111111111:ralplan unchanged since the last turn, sha [0-9a-f]{8}; full text: .+\]$/);
+    expect(second).toMatch(/^\[AUTOPILOT WORKFLOW\] Stage not complete\. Continue the stage\. Its full instruction is in the file named below; read it if it is not in your context\.\n\[workflow-stage:11111111-1111-4111-8111-111111111111:ralplan unchanged since the last turn, sha [0-9a-f]{8}; full text: .+\]$/);
 
     const off = 'delta-workflow-off';
     const offTranscript = writeWorkflowState(off);
