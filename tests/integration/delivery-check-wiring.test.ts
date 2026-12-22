@@ -214,6 +214,48 @@ describe('deliveryTargets', () => {
     expect(deliveryTargets(command, '/here').every((target) => target.targetUncertain)).toBe(true);
     expect(deliveryTargets(command, '/here').length).toBeGreaterThan(0);
   });
+
+  it('reads the directory of a push whose refspec holds a substitution', () => {
+    expect(deliveryTargets('git push origin "$(git branch --show-current)"', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+    ]);
+    expect(deliveryTargets('git push origin `git branch --show-current`', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+    ]);
+  });
+
+  it('reads the directory of a merge whose body or environment holds a substitution', () => {
+    expect(deliveryTargets('gh pr merge 7 --squash --body "$(cat <<\'EOF\'\nthe body\nEOF\n)"', '/here')).toEqual([
+      { stage: 'merge', dir: '/here', targetUncertain: false },
+    ]);
+    expect(deliveryTargets('GH_TOKEN=$(gh auth token) gh pr merge 7', '/here')).toEqual([
+      { stage: 'merge', dir: '/here', targetUncertain: false },
+    ]);
+    expect(deliveryTargets('GH_TOKEN=`gh auth token` gh pr merge 7', '/here')).toEqual([
+      { stage: 'merge', dir: '/here', targetUncertain: false },
+    ]);
+  });
+
+  it('keeps a cd inside a substitution from moving the directory of the push after it', () => {
+    expect(deliveryTargets('git push origin "$(cd sub && git status)"', '/here')).toEqual([
+      { stage: 'push', dir: '/here', targetUncertain: false },
+    ]);
+  });
+
+  it('still refuses a push that a substitution holds, as an uncertain target', () => {
+    expect(deliveryTargets('git push origin "$(git push x)"', '/here').some((target) => target.targetUncertain)).toBe(true);
+  });
+
+  it.each([
+    ['a brace group in a pipeline', '{ echo start; cd sub; make; } | tee log; git push origin main'],
+    ['a case branch', 'case $E in prod) cd ../inne;; esac; git push origin main'],
+    ['an if branch', 'if true; then cd sub; fi; git push origin main'],
+    ['a loop', 'for d in a; do cd sub; done; git push origin main'],
+    ['a nested if', 'if a; then if b; then cd x; fi; cd y; fi; git push origin main'],
+    ['a cd after a pipe that ends its line', 'echo x |\n cd sub\n git push origin main'],
+  ])('marks the push after %s as uncertain', (_name, command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: true }]);
+  });
 });
 
 describe('delivery check hook targets', () => {

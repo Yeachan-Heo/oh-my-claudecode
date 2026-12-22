@@ -1141,16 +1141,19 @@ function topLevelSegments(command, cwd) {
   // The items of this level: { type: 'command', words, piped }, and { type: 'open' } and { type: 'close' } around a subshell.
   const items = [];
   let words = null;
+  let opaque = null;
   let target = false;
   let pipeBefore = false;
-  // Ends the command being read at an operator (or at the end of the text). A command after a pipe, or before one, is piped.
+  // Ends the command being read at an operator (or at the end of the text). A command after a pipe, or before one, is piped. A newline after a pipe
+  // does not end the pipeline: bash reads the command after it as the next stage of the pipeline.
   const endCommand = (op) => {
     const pipe = PIPE_OPERATORS.has(op);
     if (words) {
-      items.push({ type: 'command', words, piped: pipeBefore || pipe });
+      items.push({ type: 'command', words, opaque, piped: pipeBefore || pipe });
       words = null;
+      opaque = null;
       pipeBefore = pipe;
-    } else if (op !== '(') {
+    } else if (op !== '(' && !(op === '\n' && pipeBefore)) {
       pipeBefore = pipe;
     }
   };
@@ -1160,7 +1163,10 @@ function topLevelSegments(command, cwd) {
       // {name}>file has no command word: the redirection that follows it starts at the end of the word (see parsedSubcommands).
       const next = parsed.tokens[index + 1];
       const descriptor = next?.type === 'redir' && next.start === token.end && isDescriptorName(token);
-      if (!target && !descriptor) (words ??= []).push(decodedWordValue(token, command));
+      if (!target && !descriptor) {
+        (words ??= []).push(decodedWordValue(token, command));
+        (opaque ??= []).push(hasSubstitution(token));
+      }
       target = false;
     } else if (token.type === 'redir') {
       // A here-document delimiter is kept by the lexer in token.target, not as a word of its own (see parsedSubcommands).
@@ -1177,13 +1183,16 @@ function topLevelSegments(command, cwd) {
   const segments = [];
   const saved = [];
   let location = { dir: cwd, uncertain: false };
+  // The compound commands (brace groups, conditionals, case, loops) open at this point. A cd inside one may not run, or runs in a subshell of a pipeline.
+  let compound = 0;
   for (const item of items) {
     if (item.type === 'open') saved.push(location);
     else if (item.type === 'close') {
       if (saved.length > 0) location = saved.pop();
     } else {
-      segments.push({ words: item.words, before: location });
-      location = moveDeliveryLocation(location, item.words, item.piped);
+      segments.push({ words: item.words, opaque: item.opaque, before: location });
+      location = moveDeliveryLocation(location, item.words, item.piped || compound > 0);
+      compound = nextCompoundDepth(compound, item.words);
     }
   }
   return segments;
@@ -1206,11 +1215,36 @@ function moveDeliveryLocation(location, tokens, piped) {
   return { dir, uncertain: location.uncertain };
 }
 
-// The same words of two simple commands, without their redirections: the splitter keeps a redirection as words (2>&1), the parser does not.
-function sameWords(a, b) {
-  const left = withoutRedirections(a);
+// The words of a segment of topLevelSegments and the words of a simple command of shellCommands, the splitter's words without their redirections (2>&1
+// is a word there, not in the parser). A word with a substitution is its source text in the segment and the text without the substitution in the splitter,
+// so the two differ there: such a word matches any word, and the order of the segments (the cursor in deliveryTargets) still places the command.
+function sameWords(segment, b) {
   const right = withoutRedirections(b);
-  return left.length === right.length && left.every((word, i) => word === right[i]);
+  return segment.words.length === right.length && segment.words.every((word, i) => segment.opaque[i] || word === right[i]);
+}
+
+// True when a word holds a substitution or an arithmetic expansion, which shellCommands reads as a word of its own without the text.
+function hasSubstitution(word) {
+  let found = false;
+  walkParts(word.parts, (part) => {
+    if (part.kind === 'cmdsub' || part.kind === 'backtick' || part.kind === 'arith') found = true;
+  });
+  return found;
+}
+
+// The compound commands that open with their first word and close with their own: a brace group, a conditional, a case and the loops. The words that
+// continue a compound command (then, do, else, ! and time) stand before its head word.
+const COMPOUND_OPENERS = new Set(['{', 'if', 'case', 'while', 'until', 'for', 'select']);
+const COMPOUND_CLOSERS = new Set(['}', 'fi', 'esac', 'done']);
+const COMPOUND_CONTINUATIONS = new Set(['!', 'then', 'do', 'else', 'elif', 'time']);
+
+// The number of open compound commands after a command with these words.
+function nextCompoundDepth(depth, words) {
+  let at = 0;
+  while (at < words.length && COMPOUND_CONTINUATIONS.has(words[at])) at += 1;
+  if (COMPOUND_OPENERS.has(words[at])) return depth + 1;
+  if (COMPOUND_CLOSERS.has(words[at])) return Math.max(0, depth - 1);
+  return depth;
 }
 
 // A command under a wrapper that changes the directory before it runs (env -C DIR, env --chdir=DIR): the directory of its push or merge is not read.
@@ -1260,7 +1294,7 @@ export function deliveryTargets(command, cwd) {
       const isPush = destructiveLabel(tokens) === LABELS.push;
       if (!isPush && !isGhPrMerge(tokens)) continue;
       const stage = isPush ? 'push' : 'merge';
-      const at = index < topLevel && segments !== null ? segments.findIndex((segment, i) => i >= cursor && sameWords(segment.words, tokens)) : -1;
+      const at = index < topLevel && segments !== null ? segments.findIndex((segment, i) => i >= cursor && sameWords(segment, tokens)) : -1;
       if (at === -1) {
         found.push({ stage, dir: cwd, targetUncertain: true });
         continue;
