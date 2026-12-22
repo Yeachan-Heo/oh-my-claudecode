@@ -4,9 +4,6 @@
  * From domain. The Authentication-Results header of the pinned authserv-id gives asserted. Anything else is unverified.
  * Reply-To, the display name and a header written by the sender never count.
  */
-import { createRequire } from 'node:module';
-import { join } from 'node:path';
-import { runningModuleDir } from '../mcp/channel-config.js';
 import { addressOf, authenticationResult, headerValue, parseMessage, type EmailHeader } from '../mcp/sources/email-message.js';
 
 export type TrustLevel = 'unverified' | 'asserted' | 'verified';
@@ -17,6 +14,16 @@ const RANK: Record<TrustLevel, number> = { unverified: 0, asserted: 1, verified:
 const SINGLE_HEADERS = ['date', 'subject', 'to', 'content-type', 'content-transfer-encoding'] as const;
 /** How far a Date may lie ahead of this machine's clock before the mail is refused. */
 const FUTURE_SKEW_MS = 5 * 60_000;
+
+/** The part of the optional mailauth package that admission uses. */
+export type Mailauth = Pick<typeof import('mailauth'), 'authenticate'>;
+/** Loads the optional package. A missing package rejects with the code ERR_MODULE_NOT_FOUND. */
+export type MailauthLoader = () => Promise<Mailauth>;
+/**
+ * The import that admission uses. The startup check of the trigger uses the same import, so both find the package the same
+ * way, from a source tree or from the bundled bridge.
+ */
+export const loadMailauth: MailauthLoader = () => import('mailauth');
 
 export interface AdmitConfig {
   /** Addresses (`szef@firma.pl`) and whole domains (`@firma.pl`). An empty list disables the account. */
@@ -29,6 +36,8 @@ export interface AdmitConfig {
   authservId?: string;
   /** Address token to the one sender it admits. The token sits in the To address as `local+token@domain`. */
   tokens?: Readonly<Record<string, string>>;
+  /** Loads mailauth for the DMARC check. Absent: loadMailauth. */
+  mailauth?: MailauthLoader;
 }
 
 export type AdmitRejection =
@@ -90,7 +99,7 @@ function gateOf(headers: readonly EmailHeader[], sender: string, cfg: AdmitConfi
 }
 
 async function levelOf(raw: string, headers: readonly EmailHeader[], sender: string, cfg: AdmitConfig): Promise<TrustLevel> {
-  const dmarc = await dmarcResult(raw);
+  const dmarc = await dmarcResult(raw, cfg.mailauth ?? loadMailauth);
   if (dmarc === 'pass') return 'verified';
   if (dmarc === 'missing' && (cfg.min ?? 'verified') === 'verified') {
     throw new Error('mailauth is not installed: min verified needs the optional mailauth package');
@@ -99,38 +108,50 @@ async function levelOf(raw: string, headers: readonly EmailHeader[], sender: str
   return 'unverified';
 }
 
-/** A DNS failure while checking DMARC. It is not a refusal: the run throws and the mail is tried again. */
+/** A DNS failure while checking DMARC or a DKIM key. It is not a refusal: the run throws and the mail is tried again. */
 export class DmarcTemporaryError extends Error {
   constructor() {
-    super('DMARC check hit a temporary DNS error; the mail will be tried again');
+    super('DMARC or DKIM check hit a temporary DNS error; the mail will be tried again');
     this.name = 'DmarcTemporaryError';
   }
 }
 
-/** True when the optional mailauth package is installed. It is found without loading it. */
-export function mailauthInstalled(): boolean {
+/**
+ * True when the loader gives the package. A missing package is false, found by its code; any other failure is thrown, so a
+ * broken install is not mistaken for an absent one.
+ */
+export async function mailauthInstalled(load: MailauthLoader = loadMailauth): Promise<boolean> {
   try {
-    createRequire(join(runningModuleDir(), 'admit.js')).resolve('mailauth');
+    await load();
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND';
+    if ((error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') return false;
+    throw error;
   }
 }
 
 /**
  * DMARC through mailauth, loaded on first use: it is an optional dependency. `missing` when the package is not installed,
- * so a minimum below `verified` still admits from the pinned Authentication-Results header.
+ * so a minimum below `verified` still admits from the pinned Authentication-Results header. A temporary DNS error in DMARC
+ * or in a DKIM key check throws, because it says nothing about the sender.
  */
-async function dmarcResult(raw: string): Promise<'pass' | 'fail' | 'missing'> {
-  let mailauth: typeof import('mailauth');
+async function dmarcResult(raw: string, load: MailauthLoader): Promise<'pass' | 'fail' | 'missing'> {
+  let mailauth: Mailauth;
   try {
-    mailauth = await import('mailauth');
+    mailauth = await load();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') return 'missing';
     throw error;
   }
   const result = await mailauth.authenticate(raw, { disableArc: true, disableBimi: true });
-  if (result.dmarc === false) return 'fail';
-  if (result.dmarc.status.result === 'temperror') throw new DmarcTemporaryError();
-  return result.dmarc.status.result === 'pass' ? 'pass' : 'fail';
+  if (result.dmarc !== false && result.dmarc.status.result === 'pass') return 'pass';
+  const dmarcTemporary = result.dmarc !== false && result.dmarc.status.result === 'temperror';
+  if (dmarcTemporary || dkimStatuses(result).includes('temperror')) throw new DmarcTemporaryError();
+  return 'fail';
+}
+
+/** The result words of the DKIM checks of one mailauth run. Read defensively: only `temperror` matters here. */
+function dkimStatuses(result: object): string[] {
+  const dkim = (result as { dkim?: { results?: Array<{ status?: { result?: string } }> } }).dkim;
+  return (dkim?.results ?? []).map((check) => check.status?.result ?? '');
 }

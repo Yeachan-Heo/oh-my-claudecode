@@ -1,8 +1,13 @@
-import { authenticate, type AuthenticateResult } from 'mailauth';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { admitMail, DmarcTemporaryError, type AdmitConfig } from '../admit.js';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { admitMail, DmarcTemporaryError, mailauthInstalled, type AdmitConfig, type Mailauth, type MailauthLoader } from '../admit.js';
 
-vi.mock('mailauth', () => ({ authenticate: vi.fn() }));
+// mailauth is replaced by a loader that the test passes in. Nothing is mocked at module level, so a missing package is
+// simulated by a loader that rejects the way the import of an absent package does.
+const authenticate = vi.fn();
+const fakeMailauth: MailauthLoader = async () => ({ authenticate: authenticate as unknown as Mailauth['authenticate'] });
+const missingMailauth: MailauthLoader = async () => {
+  throw Object.assign(new Error("Cannot find package 'mailauth'"), { code: 'ERR_MODULE_NOT_FOUND' });
+};
 
 const NOW = Date.parse('2026-12-18T10:00:00Z');
 
@@ -13,52 +18,51 @@ function mail(headers: string[], body = 'Please make a backup.'): string {
 const fresh = (minutesAgo = 5) => `Date: ${new Date(NOW - minutesAgo * 60_000).toUTCString()}`;
 
 function mailauthSays(result: 'pass' | 'none'): void {
-  vi.mocked(authenticate).mockResolvedValue({
+  authenticate.mockResolvedValue({
     dmarc: result === 'pass' ? { status: { result: 'pass' } } : false,
-  } as unknown as AuthenticateResult);
+  });
 }
 
 const config = (overrides: Partial<AdmitConfig> = {}): AdmitConfig => ({
   allowedSenders: ['szef@firma.pl'],
   maxAgeMinutes: 60,
+  mailauth: fakeMailauth,
   ...overrides,
 });
 
 beforeEach(() => {
-  vi.mocked(authenticate).mockReset();
+  authenticate.mockReset();
   mailauthSays('none');
 });
 
 describe('admitMail without the optional mailauth package', () => {
-  async function loadWithoutMailauth(): Promise<typeof import('../admit.js')> {
-    vi.resetModules();
-    vi.doMock('mailauth', () => {
-      throw Object.assign(new Error("Cannot find package 'mailauth'"), { code: 'ERR_MODULE_NOT_FOUND' });
-    });
-    return import('../admit.js');
-  }
-
-  afterEach(() => {
-    vi.doUnmock('mailauth');
-    vi.resetModules();
-  });
-
   it('admits from the pinned header at min asserted, without a DMARC check', async () => {
-    const { admitMail: admitWithout } = await loadWithoutMailauth();
     const raw = mail(['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass', fresh()]);
-    await expect(admitWithout(raw, config({ authservId: 'mx.example', min: 'asserted' }), NOW)).resolves.toEqual({
+    await expect(
+      admitMail(raw, config({ authservId: 'mx.example', min: 'asserted', mailauth: missingMailauth }), NOW),
+    ).resolves.toEqual({
       admitted: true,
       sender: 'szef@firma.pl',
       level: 'asserted',
       gate: 'list',
     });
+    expect(authenticate).not.toHaveBeenCalled();
   });
 
   it('throws a configuration error at min verified instead of refusing the mail', async () => {
-    const { admitMail: admitWithout } = await loadWithoutMailauth();
-    await expect(admitWithout(mail(['From: szef@firma.pl', fresh()]), config(), NOW)).rejects.toThrow(
-      /mailauth is not installed/,
-    );
+    await expect(
+      admitMail(mail(['From: szef@firma.pl', fresh()]), config({ mailauth: missingMailauth }), NOW),
+    ).rejects.toThrow(/mailauth is not installed/);
+  });
+
+  it('reports a missing package as absent by its code, and throws any other load error', async () => {
+    await expect(mailauthInstalled(missingMailauth)).resolves.toBe(false);
+    await expect(mailauthInstalled(fakeMailauth)).resolves.toBe(true);
+    await expect(
+      mailauthInstalled(async () => {
+        throw new Error('broken install');
+      }),
+    ).rejects.toThrow('broken install');
   });
 });
 
@@ -72,7 +76,7 @@ describe('admitMail', () => {
       level: 'verified',
       gate: 'list',
     });
-    expect(vi.mocked(authenticate)).toHaveBeenCalledTimes(1);
+    expect(authenticate).toHaveBeenCalledTimes(1);
   });
 
   it('gives asserted for a dmarc pass from the pinned server only, and refuses it at min verified', async () => {
@@ -208,9 +212,17 @@ describe('admitMail', () => {
   });
 
   it('throws a temporary error on a DMARC DNS failure instead of refusing the mail', async () => {
-    vi.mocked(authenticate).mockResolvedValue({
-      dmarc: { status: { result: 'temperror' } },
-    } as unknown as AuthenticateResult);
+    authenticate.mockResolvedValue({ dmarc: { status: { result: 'temperror' } } });
+    await expect(admitMail(mail(['From: szef@firma.pl', fresh()]), config(), NOW)).rejects.toBeInstanceOf(
+      DmarcTemporaryError,
+    );
+  });
+
+  it('throws a temporary error when a DKIM key check hits a DNS failure, even when DMARC gives no answer', async () => {
+    authenticate.mockResolvedValue({
+      dmarc: { status: { result: 'none' } },
+      dkim: { results: [{ status: { result: 'temperror' } }] },
+    });
     await expect(admitMail(mail(['From: szef@firma.pl', fresh()]), config(), NOW)).rejects.toBeInstanceOf(
       DmarcTemporaryError,
     );
