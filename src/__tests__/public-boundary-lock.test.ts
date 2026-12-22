@@ -6,7 +6,7 @@
 
 import { createHash } from 'crypto';
 import { execFileSync, spawnSync } from 'child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -15,7 +15,11 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { acceptPublicBoundaryRulesCommand, publicCheckCommand } from '../cli/commands/public-check.js';
-import { publicBoundaryLockDenial, publicBoundarySnapshotPath } from '../../scripts/lib/public-boundary.mjs';
+import {
+  publicBoundaryLockDenial,
+  publicBoundarySnapshotPath,
+  snapshotPublicBoundaryRules,
+} from '../../scripts/lib/public-boundary.mjs';
 
 const PRE_TOOL_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const SESSION_START_SCRIPT = join(process.cwd(), 'scripts', 'session-start.mjs');
@@ -448,5 +452,40 @@ describe('public boundary lock: omc public-check and the rules acceptance', () =
     }
     expect(sha256(snapshot as string)).toBe(before);
     expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toContain('rules-changed');
+  });
+});
+
+describe('public boundary lock: a linked worktree of the repository', () => {
+  it('finds from the worktree the snapshot that SessionStart wrote in the primary checkout', async () => {
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_LOCK', '1');
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_CONFIG', rulesPath);
+    writeRules({ orgMarkers: ['Projekt-Tajny'] });
+    const primary = join(tmp, 'repo-primary');
+    mkdirSync(primary, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: primary });
+    writeFileSync(join(primary, 'notes.md'), 'clean\n');
+    execFileSync('git', ['add', 'notes.md'], { cwd: primary });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'base'], { cwd: primary });
+    const linked = join(tmp, 'repo-linked');
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'linked-session', linked], { cwd: primary });
+
+    await snapshotPublicBoundaryRules({ directory: primary, sessionId: SESSION_ID, configPath: join(configDir, '.omc-config.json') });
+    const fromPrimary = await publicBoundarySnapshotPath(primary, SESSION_ID);
+    const fromLinked = await publicBoundarySnapshotPath(linked, SESSION_ID);
+    expect(fromLinked).toBe(fromPrimary);
+    expect(existsSync(fromLinked as string)).toBe(true);
+    expect(
+      publicBoundaryLockDenial({
+        toolName: 'Bash',
+        toolInput: { command: 'gh pr comment 5 --body hello' },
+        data: {},
+        cwd: linked,
+        configPath: join(configDir, '.omc-config.json'),
+        env: { OMC_PUBLIC_BOUNDARY_LOCK: '1', OMC_PUBLIC_BOUNDARY_CONFIG: rulesPath },
+        snapshotPath: fromLinked,
+      }),
+    ).toBeNull();
   });
 });

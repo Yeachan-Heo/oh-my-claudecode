@@ -17,7 +17,7 @@ import { createHash } from 'crypto';
 import { Buffer } from 'buffer';
 import { closeSync, existsSync, readdirSync, readFileSync, readSync, realpathSync } from 'fs';
 import { homedir } from 'os';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
@@ -521,11 +521,29 @@ export function rulesFingerprint({ configPath, env = process.env }) {
   };
 }
 
+// The primary checkout of the repository of a directory. Every linked worktree of one repository maps to the same one, so a session
+// that runs in a worktree reads the snapshot its SessionStart wrote; resolveOmcStateRoot alone gives each worktree its own root.
+// Outside git, or for a submodule, it is the directory itself.
+function primaryCheckout(directory) {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: directory,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: BOUNDED_GIT_TIMEOUT_MS,
+    }).trim();
+    if (basename(commonDir) === '.git') return dirname(commonDir);
+  } catch {}
+  return directory;
+}
+
 /** The snapshot file of the session, or null when there is no session id. */
 export async function publicBoundarySnapshotPath(directory, sessionId) {
   if (!sessionId) return null;
   const paths = await resolveSessionStatePathsForHook(directory, PUBLIC_BOUNDARY_RULES_STATE, sessionId, {
     fileName: PUBLIC_BOUNDARY_RULES_FILE,
+    omcRoot: await resolveOmcStateRoot(primaryCheckout(directory)),
   });
   return paths.sessionScopedPath ?? null;
 }
@@ -564,7 +582,7 @@ export async function snapshotPublicBoundaryRules({ directory, sessionId, config
  * sessions go on after a deliberate change. Returns the number of snapshots written.
  */
 export async function acceptPublicBoundaryRules({ directory, configPath, env = process.env }) {
-  const sessionsDir = join(await resolveOmcStateRoot(directory), 'state', 'sessions');
+  const sessionsDir = join(await resolveOmcStateRoot(primaryCheckout(directory)), 'state', 'sessions');
   if (!existsSync(sessionsDir)) return 0;
   const fingerprint = rulesFingerprint({ configPath, env });
   let written = 0;
