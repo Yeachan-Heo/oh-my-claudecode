@@ -65,12 +65,12 @@ function writeTranscript(name: string, turns: Turn[], folder = 'app'): string {
   return file;
 }
 
-function runExport(args: string[], options: { allowFailure?: boolean } = {}): { status: number; stdout: string; stderr: string } {
+function runExport(args: string[], options: { allowFailure?: boolean; env?: Record<string, string> } = {}): { status: number; stdout: string; stderr: string } {
   try {
     const stdout = execFileSync(process.execPath, [EXPORT, '--out', out, ...args], {
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: claudeDir },
+      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: claudeDir, CODEX_HOME: '', ...options.env },
     });
     return { status: 0, stdout, stderr: '' };
   } catch (err) {
@@ -211,6 +211,24 @@ describe('owner-goals export: owner prompts', () => {
     const oneDay = JSON.parse(runExport(['--start', dayOf(6), '--end', dayOf(6)]).stdout) as Record<string, unknown>;
     expect(oneDay).toMatchObject({ owner_prompts: 1 });
     expect(readFileSync(join(out, 'owner-prompts.md'), 'utf-8')).toContain('stale prompts');
+  });
+
+  it('reads the Codex sessions under CODEX_HOME when it is set', () => {
+    const codexHome = join(root, 'codex-home');
+    const rollout = join(codexHome, 'sessions', '2026', '12', '10', 'rollout-4.jsonl');
+    mkdirSync(dirname(rollout), { recursive: true });
+    writeFileSync(rollout, [
+      JSON.stringify({ timestamp: at(200), type: 'session_meta', payload: { id: 'c-4', cwd: '/work/proj', source: 'cli', originator: 'codex_tui' } }),
+      JSON.stringify({
+        timestamp: at(30),
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Move the cache folder under the Codex home.' }] },
+      }),
+    ].join('\n') + '\n');
+
+    runExport(['--days', '31'], { env: { CODEX_HOME: codexHome } });
+
+    expect(readFileSync(join(out, 'owner-prompts.md'), 'utf-8')).toContain('Move the cache folder under the Codex home.');
   });
 
   it('reads Codex interactive sessions and skips non-interactive ones', () => {

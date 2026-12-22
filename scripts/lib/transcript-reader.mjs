@@ -185,7 +185,8 @@ async function codexFiles(codexDir) {
 
 /**
  * Transcripts modified inside the window, oldest first. The window starts `days` back, or at `since` when given; it ends at `until`
- * when given (by file modification time). `claudeDir` defaults to the Claude config directory, `codexDir` to ~/.codex/sessions; pass
+ * when given (by file modification time). `claudeDir` defaults to the Claude config directory, `codexDir` to the sessions under CODEX_HOME,
+ * or ~/.codex when it is unset; pass
  * null to leave a source out. Transcripts are not opened here: a caller reads the ones it needs.
  */
 export async function listTranscripts({
@@ -193,7 +194,7 @@ export async function listTranscripts({
   since,
   until,
   claudeDir = getClaudeConfigDir(),
-  codexDir = join(homedir(), '.codex', 'sessions'),
+  codexDir = join(process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'), 'sessions'),
   includeSubagents = false,
   now = Date.now(),
 } = {}) {
