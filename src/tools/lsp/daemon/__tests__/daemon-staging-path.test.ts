@@ -598,7 +598,9 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     try {
       const closing = first.close();
       const starting = startLspDaemonServer({ socketPath, pidPath: pidB, tools: [hoverTool()] });
-      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      await new Promise<void>((resolve) => setTimeout(resolve, 100));
+      // The replacement start waits for the in-process shutdown instead of claiming its pid file while cleanup is pending.
+      expect(fs.existsSync(pidB)).toBe(false);
       releaseHold();
       await holding;
       const [second] = await Promise.all([starting, closing]);

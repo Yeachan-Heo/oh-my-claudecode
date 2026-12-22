@@ -12,6 +12,7 @@
  */
 
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { Command, CommanderError, Option } from 'commander';
 import chalk from 'chalk';
 import { join } from 'path';
@@ -52,12 +53,31 @@ import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
+import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { kmCommand } from './commands/km.js';
+import { docsExportCommand } from './commands/docs-export.js';
+import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
+import {
+  jevOnnxDownloadCommand,
+  jevOnnxInstallRuntimeCommand,
+  jevOnnxModelsCommand,
+  jevOnnxProbeCommand,
+  jevOnnxServeCommand,
+  jevOnnxVerifyCommand,
+} from './commands/jev-onnx.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import {
+  backupCompareCommand,
+  backupExportCommand,
+  backupReceiptCommand,
+  backupRestoreCommand,
+  backupVerifyCommand,
+} from './commands/backup.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -65,6 +85,7 @@ import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
+import { skillCuratorCommand } from './commands/skill-curator.js';
 import { moaCommand, MOA_HELP } from './commands/moa.js';
 import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import {
@@ -150,6 +171,7 @@ function warnDeprecatedCommand(name: string, replacement?: string): void {
 }
 
 const program = new Command();
+installCrashHandlers('cli');
 
 // Win32 platform warning - OMC requires tmux which is not available on native Windows
 warnIfWin32();
@@ -232,6 +254,23 @@ program
   .addHelpText('after', `\n${ASK_USAGE}`)
   .action(async (args: string[]) => {
     await askCommand(args || []);
+  });
+
+// Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
+const docsCmd = program
+  .command('docs')
+  .description('Document tools');
+
+docsCmd
+  .command('export <file>')
+  .description('Export a Markdown file to PPTX, DOCX, PDF or Markdown with a local pandoc')
+  .requiredOption('--to <format>', 'Output format: pptx, docx, pdf or md')
+  .option('--out <path>', 'Output file; its extension must match --to (default: next to the input)')
+  .option('--reference-doc <file>', 'Reference document for the pptx or docx styles')
+  .option('--force', 'Replace an existing output file')
+  .addHelpText('after', `\nRequires pandoc on PATH. PDF also needs typst (preferred) or xelatex.\nExamples:\n  $ omc docs export notes.md --to pptx\n  $ omc docs export notes.md --to pdf --out out/notes.pdf --force`)
+  .action((file: string, options: { to: string; out?: string; referenceDoc?: string; force?: boolean }) => {
+    process.exit(docsExportCommand(file, options));
   });
 
 
@@ -1252,6 +1291,20 @@ sessionCmd
   });
 
 /**
+ * Skill curator command - status, curation, locks, archive and restore of learned skills
+ */
+program
+  .command('skill-curator')
+  .description('Inspect and curate learned skills (see omc skill-curator help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'skill-curator subcommand arguments')
+  .action((args: string[]) => {
+    process.exitCode = skillCuratorCommand(args ?? []);
+  });
+
+/**
  * Quality gates command - show normalized gate configuration and skill resolution.
  */
 const qualityGatesCmd = program
@@ -1429,6 +1482,132 @@ Examples:
     process.exit(exitCode);
   });
 
+// Copy of the OMC state and configuration: export, verify, restore, compare (no switch).
+const backupCmd = program
+  .command('backup')
+  .description('Export, verify, restore and compare a copy of the OMC state and configuration');
+
+backupCmd
+  .command('export')
+  .description('Write an archive of the OMC state and configuration (secrets masked by default)')
+  .requiredOption('--out <file>', 'Archive file to create (an existing file is not overwritten)')
+  .option('--include-logs', 'Include the logs directory')
+  .option('--include-secrets', 'Keep notification tokens, webhook URLs and API keys unmasked')
+  .addHelpText('after', `
+Examples:
+  $ omc backup export --out ~/omc-backup.ndjson
+  $ omc backup export --out ~/omc-backup.ndjson --include-logs`)
+  .action(async (options) => {
+    process.exit(await backupExportCommand({
+      out: options.out,
+      includeLogs: options.includeLogs,
+      includeSecrets: options.includeSecrets,
+    }));
+  });
+
+backupCmd
+  .command('verify <file>')
+  .description('Check an archive: its chain, its seal and every record hash (exit 1 on any failure)')
+  .option('--expected-sha256 <hex>', 'Also require this archive_sha256')
+  .action(async (file, options) => {
+    process.exit(await backupVerifyCommand(file, { expectedSha256: options.expectedSha256 }));
+  });
+
+backupCmd
+  .command('restore <file>')
+  .description('Restore an archive into a new empty directory (a dry run unless --execute is given)')
+  .requiredOption('--destination <dir>', 'Directory to restore into: absent or empty, never the active state root')
+  .option('--execute', 'Write the files; without it only the plan is printed')
+  .action(async (file, options) => {
+    process.exit(await backupRestoreCommand(file, { destination: options.destination, execute: options.execute }));
+  });
+
+backupCmd
+  .command('receipt <dir>')
+  .description('Print whether a restore into a directory is verified, incomplete or absent (exit 0 only when verified)')
+  .action(async (dir) => {
+    process.exit(await backupReceiptCommand(dir));
+  });
+
+backupCmd
+  .command('compare <a> <b>')
+  .description('Compare two archives or restored directories by SHA-256 and print added, removed and changed paths as JSON')
+  .action(async (a, b) => {
+    process.exit(await backupCompareCommand(a, b));
+  });
+
+// Local decision server for the Jev judgment points: models and their files (nothing is fetched except by download).
+const jevOnnxCmd = program
+  .command('jev-onnx')
+  .description('Local ONNX decision models for the Jev judgment points');
+
+jevOnnxCmd
+  .command('models')
+  .description('List the ONNX models, their sources and whether each is present')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx models                         List the models and their state`)
+  .action(() => {
+    process.exit(jevOnnxModelsCommand());
+  });
+
+jevOnnxCmd
+  .command('download <model>')
+  .description('Download a model from its pinned revision, or create a local export with --source')
+  .option('--source <checkpoint>', 'Official GLiClass Instruct checkpoint directory (local export models only)')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx download gliclass-edge-v3.0    Download the default model
+  $ omc jev-onnx download gliclass-instruct-edge-v1.0 --source ./checkpoint`)
+  .action(async (model: string, options: { source?: string }) => {
+    process.exit(await jevOnnxDownloadCommand(model, { source: options.source }));
+  });
+
+jevOnnxCmd
+  .command('verify <model>')
+  .description('Check the size and SHA-256 of every file of a model against its pins')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx verify gliclass-edge-v3.0      Verify the default model`)
+  .action(async (model: string) => {
+    process.exit(await jevOnnxVerifyCommand(model));
+  });
+
+jevOnnxCmd
+  .command('probe <model>')
+  .description('Measure a model on examples (JSONL: text, labels, expected): accuracy and top-probability spread')
+  .requiredOption('--examples <file>', 'JSONL file of examples')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx probe gliclass-edge-v3.0 --examples ./examples.jsonl`)
+  .action(async (model: string, options: { examples: string }) => {
+    process.exit(await jevOnnxProbeCommand(model, { examples: options.examples }));
+  });
+
+jevOnnxCmd
+  .command('install-runtime')
+  .description('Install the ONNX runtime packages (onnxruntime-node, tokenizers) into the OMC models directory')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx install-runtime                Install the pinned runtime packages`)
+  .action(() => {
+    process.exit(jevOnnxInstallRuntimeCommand());
+  });
+
+jevOnnxCmd
+  .command('serve')
+  .description('Serve the Jev API on a loopback address (needs OMC_JEV_ONNX=1)')
+  .option('--host <address>', 'Loopback address to listen on (127.0.0.1 or ::1)', '127.0.0.1')
+  .option('--port <port>', 'Port to listen on', '8768')
+  .option('--model <id>', 'Model to serve; repeat for several (the first is the default)', (value: string, previous: string[]) => [...previous, value], [] as string[])
+  .addHelpText('after', `
+Examples:
+  $ OMC_JEV_ONNX=1 omc jev-onnx serve           Serve the default model on 127.0.0.1:8768
+  $ OMC_JEV_ONNX=1 omc jev-onnx serve --port 9000 --model gliclass-base-v3.0`)
+  .action(async (options: { host: string; port: string; model: string[] }) => {
+    process.exit(await jevOnnxServeCommand({ host: options.host, port: Number(options.port), models: options.model }));
+  });
+
 const planCmd = program
   .command('plan')
   .description('Plan attestation: record the approved text of a plan file');
@@ -1439,6 +1618,77 @@ planCmd
   .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
   .action((file: string, options: { checkboxOnly?: boolean }) => {
     planAttestCommand(file, options);
+  });
+
+// Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
+const kmCmd = program
+  .command('km')
+  .description('Knowledge Work context mode of this project: dev, knowledge or auto');
+
+kmCmd
+  .command('on')
+  .description('Use the knowledge context for this project')
+  .addHelpText('after', `
+Examples:
+  $ omc km on                                   Store the knowledge mode`)
+  .action(() => {
+    process.exit(kmCommand('on'));
+  });
+
+kmCmd
+  .command('off')
+  .description('Use the dev context for this project')
+  .addHelpText('after', `
+Examples:
+  $ omc km off                                  Store the dev mode`)
+  .action(() => {
+    process.exit(kmCommand('off'));
+  });
+
+kmCmd
+  .command('auto')
+  .description('Decide the context from each prompt and the project files')
+  .addHelpText('after', `
+Examples:
+  $ omc km auto                                 Store the auto mode`)
+  .action(() => {
+    process.exit(kmCommand('auto'));
+  });
+
+kmCmd
+  .command('status')
+  .description('Show the stored mode and whether OMC_KNOWLEDGE_MODE is on')
+  .addHelpText('after', `
+Examples:
+  $ omc km status                               Show the mode and the switch`)
+  .action(() => {
+    process.exit(kmCommand('status'));
+  });
+
+// Switches that wait for a decision (features/whats-new): list them, or record the answer.
+const whatsNewCmd = program
+  .command('whats-new')
+  .description('List switches that wait for your decision, or record on|off|later for one')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc whats-new                         List the switches that wait for a decision
+  $ omc whats-new --json                  Output the list as JSON
+  $ omc whats-new record OMC_JEV on       Write the switch to settings.json and stop asking`)
+  .action(async (_options, command) => {
+    const result = whatsNewList({ json: command.optsWithGlobals().json ?? false });
+    (result.exitCode === 0 ? console.log : console.error)(result.output);
+    process.exit(result.exitCode);
+  });
+
+whatsNewCmd
+  .command('record <id> <decision>')
+  .description('Record your answer for one switch: on (writes it to settings.json), off, or later')
+  .option('--force', 'With on: overwrite the value the switch already has in settings.json')
+  .action(async (id: string, decision: string, options: { force?: boolean }) => {
+    const result = whatsNewRecord({ id, decision, force: options.force === true });
+    (result.exitCode === 0 ? console.log : console.error)(result.output);
+    process.exit(result.exitCode);
   });
 
 // Named Claude Code sessions driven from the shell (omc term run, init, info).
@@ -1702,6 +1952,34 @@ program
  * Deep-interview generates PRD, ralph loop executes tasks,
  * auto-hardening phase, terminates after clean waves.
  */
+const crashCmd = program
+  .command('crash')
+  .description('Crash journal of hooks, the MCP server and the CLI (written with OMC_CRASH_LOG=1)');
+
+crashCmd
+  .command('list')
+  .description('Group recorded crashes by signature')
+  .option('--json', 'Output as JSON')
+  .action((options) => {
+    crashListCommand({ json: Boolean(options.json) });
+  });
+
+crashCmd
+  .command('report <signature>')
+  .description('Show the sanitized text of one crash; with --confirm, file a GitHub issue')
+  .option('--confirm <hash>', 'First 12 characters of the sha256 that the preview prints')
+  .action((signature: string, options) => {
+    process.exitCode = printCrashReport(crashReportCommand(signature, { confirm: options.confirm as string | undefined }));
+  });
+
+crashCmd
+  .command('show <signature>')
+  .description('Show every recorded row of one signature')
+  .option('--json', 'Output as JSON')
+  .action((signature: string, options) => {
+    process.exitCode = crashShowCommand(signature, { json: Boolean(options.json) });
+  });
+
 program
   .command('ralphthon')
   .description('Autonomous hackathon lifecycle: interview -> execute -> harden -> done')
