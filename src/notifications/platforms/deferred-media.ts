@@ -16,9 +16,9 @@ import { AttachmentTooLargeError, messageText, renderInboundParts, type InboundF
 export interface DeferredFile {
   name: string;
   mime?: string;
-  /** The https address of the file. */
+  /** Where the file is: an https address, or the media id for a platform that fetches by id (WhatsApp Cloud). */
   url: string;
-  /** True when the download carries the platform's bot token: only for the platform's own service host. */
+  /** True when the download carries the platform's token. Teams sends it only to files on its service host. */
   bot: boolean;
 }
 
