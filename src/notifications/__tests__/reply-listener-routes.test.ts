@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync } from "fs";
+import { hostname } from "os";
 import type { EventEmitter } from "events";
 import { parseReplyRoutes } from "../inbound-router.js";
 import {
@@ -197,5 +198,71 @@ describe("pane titles for routed sessions", () => {
     await settle();
 
     expect(tmuxExec).not.toHaveBeenCalledWith(expect.arrayContaining(["select-pane"]), expect.anything());
+  });
+
+  it("names a pane whose title is the host name, writes # as ## and cuts the title at 40 characters", async () => {
+    const routes = parseReplyRoutes([
+      { platform: "telegram", chat: "126", target: { pane: "%10" }, allowFrom: ["42"], activation: "always" },
+    ]);
+    vi.mocked(tmuxExec).mockImplementation((args: string[]) => (args[0] === "display-message" ? hostname() : ""));
+    telegram.updates.push(update(6, 511, "Check #(id) and then run the whole test suite now", 42, 126));
+    const state = daemonState();
+
+    await pollTelegram({ ...daemonConfig(), routes }, state, rateLimiter);
+    await deliverRoutedMessages({ ...daemonConfig(), routes }, state, rateLimiter);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(tmuxExec).toHaveBeenCalledWith(
+      ["select-pane", "-t", "%10", "-T", "Check ##(id) and then run the whole test"],
+      expect.anything(),
+    );
+  });
+});
+
+describe("delivery of routed messages", () => {
+  it("takes a rate-limit token only for an injection, not for a message kept as context", async () => {
+    const routes = parseReplyRoutes([
+      {
+        platform: "telegram",
+        chat: "127",
+        target: { pane: "%11" },
+        allowFrom: ["42"],
+        activation: "mention",
+        mentionPatterns: ["@omc_bot"],
+      },
+    ]);
+    const config = { ...daemonConfig(), routes };
+    const canProceed = vi.fn(() => true);
+    const limiter = { canProceed } as unknown as Parameters<typeof pollTelegram>[2];
+    const state = daemonState();
+
+    telegram.updates.push(update(7, 512, "just chatting", 42, 127));
+    await pollTelegram(config, state, limiter);
+    await deliverRoutedMessages(config, state, limiter);
+    expect(canProceed).not.toHaveBeenCalled();
+    expect(sendToPane).not.toHaveBeenCalled();
+
+    telegram.updates.push(update(8, 513, "@omc_bot status", 42, 127));
+    await pollTelegram(config, state, limiter);
+    await deliverRoutedMessages(config, state, limiter);
+    expect(canProceed).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not route a message sent before the daemon started, and advances the cursor past it", async () => {
+    const routes = parseReplyRoutes([
+      { platform: "telegram", chat: "128", target: { pane: "%12" }, allowFrom: ["42"], activation: "always" },
+    ]);
+    const config = { ...daemonConfig(), routes };
+    const old = update(9, 514, "old run", 42, 128);
+    (old.message as { date?: number }).date = 1000;
+    telegram.updates.push(old);
+    const state = { ...daemonState(), startedAt: new Date().toISOString() };
+
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sendToPane).not.toHaveBeenCalled();
+    expect(state.telegramLastUpdateId).toBe(9);
   });
 });

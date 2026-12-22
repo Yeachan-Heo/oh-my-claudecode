@@ -584,13 +584,36 @@ function chatRouting(): { batcher: InboundBatcher; activation: ChatActivation } 
  * Hand a message that is not a reply to a registered notification to the route that covers it. Returns false when
  * the switch is off or no route covers the message: the reply path then handles the message as before.
  */
-function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig): boolean {
+function routeInbound(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  cutoff: number | null,
+): boolean {
+  // A message sent before the cut is consumed without a route, so the caller advances its cursor past it.
+  if (cutoff !== null && message.sentAt !== undefined && message.sentAt < cutoff) return true;
   if (process.env.OMC_REPLY_ROUTES !== "1" || !config.routes || config.routes.length === 0) return false;
   if (message.text === "") return false;
   const match = resolveRoute(message, config.routes, (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
   if (!match) return false;
   chatRouting().batcher.push(message, match);
   return true;
+}
+
+const DISCORD_EPOCH_MS = 1420070400000;
+
+/** Time a Discord snowflake was created, in epoch milliseconds: its top bits count ms since the Discord epoch. */
+function discordSentAt(id: string): number {
+  return Math.floor(Number(id) / 2 ** 22) + DISCORD_EPOCH_MS;
+}
+
+/**
+ * The time before which messages are not routed, or null when they all may be. With an empty cursor the first poll
+ * after a start reads the backlog the platform still holds, and the dedup record lives in memory only: a restart would
+ * inject those messages again. A carried cursor already starts after the backlog, so it needs no cut.
+ */
+function routeCutoff(cursorEmpty: boolean, state: ReplyListenerState): number | null {
+  if (!cursorEmpty || state.startedAt === null) return null;
+  return Date.parse(state.startedAt);
 }
 
 const ROUTE_PLATFORM_LABEL: Record<InboundMessage["platform"], string> = {
@@ -611,18 +634,19 @@ export async function deliverRoutedMessages(
   if (!routing) return;
   for (const batch of routing.batcher.flush()) {
     const { route, paneId } = batch.match;
-    // The limit is checked before consider(): consider() takes the batch out of the activation state, so a message dropped
-    // here could not be seen again.
-    if (!rateLimiter.canProceed()) {
-      log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
-      state.errors++;
-      continue;
-    }
-    for (const text of routing.activation.consider(batch.match, batch.messages)) {
-      const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform], {
-        ...config,
-        maxMessageLength: route.maxInjectChars,
-      });
+    const label = ROUTE_PLATFORM_LABEL[route.platform];
+    const injectionConfig = { ...config, maxMessageLength: route.maxInjectChars };
+    // consider() decides first, so a batch that injects nothing takes no token; each injection takes one token below.
+    const texts = routing.activation.consider(batch.match, batch.messages, (text) =>
+      sanitizeReplyText(text, label, injectionConfig),
+    );
+    for (const text of texts) {
+      if (!rateLimiter.canProceed()) {
+        log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
+        state.errors++;
+        break;
+      }
+      const success = await injectReply(paneId, text, label, injectionConfig);
       if (success) {
         state.messagesInjected++;
         setImmediate(() => nameSessionPane(paneId, batch.text));
@@ -665,6 +689,11 @@ function startXPolling(x: XReplyConfig): void {
   setInterval(() => void poll(), x.pollIntervalMs);
 }
 
+/** tmux expands `#` formats in the arguments of select-pane -T (`#(cmd)` runs a shell command); `##` is a literal `#`. */
+function tmuxFormatLiteral(value: string): string {
+  return value.replace(/#/g, "##");
+}
+
 /** Panes whose title was set by a routed request: only the first request of a pane names it. */
 const namedPanes = new Set<string>();
 
@@ -684,7 +713,7 @@ function nameSessionPane(paneId: string, requestText: string): void {
     const sentence = requestText.split(/[.!?\n]/)[0].trim();
     const title = Array.from(sentence).slice(0, 40).join("").trim();
     if (title === "") return;
-    tmuxExec(["select-pane", "-t", paneId, "-T", title], { stripTmux: true, timeout: 2000 });
+    tmuxExec(["select-pane", "-t", paneId, "-T", tmuxFormatLiteral(title)], { stripTmux: true, timeout: 2000 });
   } catch {
     // The title is cosmetic: a pane that cannot be renamed keeps its name.
   }
@@ -701,6 +730,7 @@ function telegramInbound(msg: any): InboundMessage {
     messageId: String(msg.message_id),
     text: msg.text ?? "",
     replyToBot: msg.reply_to_message?.from?.is_bot === true,
+    sentAt: msg.date === undefined ? undefined : msg.date * 1000,
   };
 }
 
@@ -1113,6 +1143,7 @@ async function pollDiscord(
       author: { id: string; username?: string };
       content: string;
       message_reference?: { message_id: string };
+      referenced_message?: { author: { bot?: boolean } } | null;
     }>;
 
     if (!Array.isArray(messages) || messages.length === 0) return;
@@ -1120,6 +1151,7 @@ async function pollDiscord(
     // Process messages in chronological order (oldest first; Discord returns newest first)
     const sorted = [...messages].reverse();
 
+    const cutoff = routeCutoff(state.discordLastMessageId === null, state);
     for (const msg of sorted) {
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.message_reference?.message_id
@@ -1135,8 +1167,12 @@ async function pollDiscord(
             sender: msg.author.username ?? msg.author.id,
             messageId: msg.id,
             text: msg.content,
+            // Discord has no bot-user id in this config: a reply to any bot message counts, as on Telegram.
+            replyToBot: msg.referenced_message?.author.bot === true,
+            sentAt: discordSentAt(msg.id),
           },
           config,
+          cutoff,
         )
       ) {
         state.discordLastMessageId = msg.id;
@@ -1344,6 +1380,7 @@ export async function pollTelegram(
       req.end();
     });
 
+    const cutoff = routeCutoff(state.telegramLastUpdateId === null, state);
     for (const update of updates) {
       const msg = update.message;
       if (!msg) {
@@ -1357,7 +1394,7 @@ export async function pollTelegram(
       const repliedTo = msg.reply_to_message?.message_id
         ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
         : null;
-      if (!repliedTo && routeInbound(telegramInbound(msg), config)) {
+      if (!repliedTo && routeInbound(telegramInbound(msg), config, cutoff)) {
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
@@ -1873,6 +1910,7 @@ async function pollLoop(): Promise<void> {
                   text: event.text,
                 },
                 config,
+                null,
               )
             ) {
               return;
