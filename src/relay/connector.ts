@@ -149,7 +149,8 @@ export async function createRelayConnector(options: RelayConnectorOptions): Prom
   const uploadDir = join(stateDir, UPLOAD_DIR);
   const buffer = createInboundBuffer(join(stateDir, BUFFER_FILE));
   const sent = new Map<string, NotificationResult>();
-  let enrollToken = options.enrollToken;
+  // A blank token is no token: enrollment stays closed rather than matching an empty presented token.
+  let enrollToken = options.enrollToken?.trim() ? options.enrollToken : undefined;
   let secret = readRelaySecret(secretFile);
 
   const authorized = (req: IncomingMessage): boolean => {

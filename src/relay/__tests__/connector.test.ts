@@ -89,6 +89,20 @@ describe("enrollment", () => {
     const { base } = await start({ enrollToken: "right" });
     expect((await enroll(base, "wrong")).status).toBe(403);
   });
+
+  it.each(["", "   "])("never opens enrollment for a blank configured token (%j)", async (blank) => {
+    const { base } = await start({ enrollToken: blank });
+    expect((await enroll(base, blank)).status).toBe(403);
+    expect((await enroll(base, "")).status).toBe(403);
+  });
+
+  it("refuses the enrollment token again after a restart, once the secret is stored", async () => {
+    const { base } = await start({ enrollToken: "tok" });
+    expect((await enroll(base, "tok")).status).toBe(200);
+    await connector?.stop();
+    const { base: restarted } = await start({ enrollToken: "tok" });
+    expect((await enroll(restarted, "tok")).status).toBe(403);
+  });
 });
 
 describe("bearer auth", () => {
