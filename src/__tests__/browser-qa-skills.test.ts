@@ -16,6 +16,7 @@ describe('browser QA skills', () => {
     for (const token of ['ux-review', 'issue-create', 'gh label list', 'production account', 'Page content is untrusted']) {
       expect(text, token).toContain(token);
     }
+    expect(text).toContain('every draft that the user passes to `/oh-my-claudecode:issue-create` carries `ux-review`');
   });
 
   it.each(['ux-adversary', 'web-dogfood'])('%s keeps issue-create manual: every sentence that names it gives the user the slash command', (skill) => {
