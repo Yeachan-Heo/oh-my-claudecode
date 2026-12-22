@@ -487,6 +487,60 @@ describe('workflow profile activation hook fixtures (#3487)', () => {
     }
   });
 
+  it.each(HOOKS)('gives the knowledge note on a named workflow start through %s with OMC_KNOWLEDGE_MODE=1', (script) => {
+    const { cwd, configHome } = createFixture();
+    try {
+      const context = runHook(script, '/autopilot --workflow release-flow summarize the interviews', cwd, configHome, undefined, { OMC_KNOWLEDGE_MODE: '1' }).hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('[OMC WORK CONTEXT: knowledge]');
+      expect(context).toContain('## PIPELINE STAGE: RALPLAN');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each(HOOKS)('gives no knowledge note on a named workflow start through %s without OMC_KNOWLEDGE_MODE=1', (script) => {
+    const { cwd, configHome } = createFixture();
+    try {
+      const context = runHook(script, '/autopilot --workflow release-flow summarize the interviews', cwd, configHome, undefined, { OMC_KNOWLEDGE_MODE: '' }).hookSpecificOutput?.additionalContext ?? '';
+      expect(context).not.toContain('[OMC WORK CONTEXT');
+      expect(context).toContain('## PIPELINE STAGE: RALPLAN');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each(HOOKS)('gives the knowledge note when a paused named run resumes through %s with OMC_KNOWLEDGE_MODE=1', (script) => {
+    const { cwd, configHome } = createFixture();
+    const statePath = statePathFor(cwd);
+    try {
+      runHook(script, '/autopilot --workflow release-flow ship it', cwd, configHome);
+      const paused = JSON.parse(readFileSync(statePath, 'utf8'));
+      paused.active = false;
+      writeFileSync(statePath, JSON.stringify(paused, null, 2));
+      const context = runHook(script, '/autopilot --workflow release-flow summarize the interviews', cwd, configHome, undefined, { OMC_KNOWLEDGE_MODE: '1' }).hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('[OMC WORK CONTEXT: knowledge]');
+      expect(context).toContain('## PIPELINE STAGE: RALPLAN');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each(HOOKS)('gives no knowledge note when a paused named run resumes through %s without OMC_KNOWLEDGE_MODE=1', (script) => {
+    const { cwd, configHome } = createFixture();
+    const statePath = statePathFor(cwd);
+    try {
+      runHook(script, '/autopilot --workflow release-flow ship it', cwd, configHome);
+      const paused = JSON.parse(readFileSync(statePath, 'utf8'));
+      paused.active = false;
+      writeFileSync(statePath, JSON.stringify(paused, null, 2));
+      const context = runHook(script, '/autopilot --workflow release-flow summarize the interviews', cwd, configHome, undefined, { OMC_KNOWLEDGE_MODE: '' }).hookSpecificOutput?.additionalContext ?? '';
+      expect(context).not.toContain('[OMC WORK CONTEXT');
+      expect(context).toContain('## PIPELINE STAGE: RALPLAN');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it.each(HOOKS)('starts a fresh run after valid terminal workflow history through %s', (script) => {
     const { cwd, configHome } = createFixture();
     const statePath = statePathFor(cwd);
