@@ -581,7 +581,10 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
       input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'mcp-health', cwd: project, source: 'startup' }),
       encoding: 'utf-8',
       // An explicit environment: nothing is inherited, so no ENABLE_TOOL_SEARCH or OMC_MCP_HEALTH leaks in.
+      // NODE_ENV=test keeps session-start from starting the detached tool-failure stabilization helper, which
+      // writes project/.omc/state for 30 seconds after the test ends. The MCP refresh does not depend on NODE_ENV.
       env: {
+        NODE_ENV: 'test',
         HOME: root,
         XDG_STATE_HOME: join(root, 'state'),
         CLAUDE_CONFIG_DIR: claudeDir,
