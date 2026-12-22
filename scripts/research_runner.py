@@ -63,8 +63,12 @@ def run_code(request_id, code, namespace):
         except BaseException as exc:  # SystemExit and KeyboardInterrupt too: the namespace must survive them
             error = exc
         finally:
-            out_stream.flush()
-            err_stream.flush()
+            # The code may have closed a stream it wrapped (a TextIOWrapper over sys.stdout.buffer that was dropped closes
+            # that buffer), so a flush can fail. The descriptors are restored in any case.
+            with contextlib.suppress(OSError, ValueError):
+                out_stream.flush()
+            with contextlib.suppress(OSError, ValueError):
+                err_stream.flush()
             os.dup2(saved_out, 1)
             os.dup2(saved_err, 2)
             os.close(saved_out)

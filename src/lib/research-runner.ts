@@ -119,7 +119,7 @@ function failRunner(runner: Runner, error: Error): void {
 
 /**
  * Kills the interpreter and every process it started. The interpreter is spawned detached, so it leads its own process
- * group, which is signalled on Unix. On Windows taskkill /T takes the tree. Callers use this before the exit event, so
+ * group, which is signalled on Unix (spawned detached there). On Windows taskkill /T takes the tree. Callers use this before the exit event, so
  * the pid is still the interpreter's own and cannot have been reused.
  */
 function killRunnerTree(child: ChildProcessWithoutNullStreams): void {
@@ -196,8 +196,9 @@ function startRunner(projectRoot: string): Runner {
     cwd: projectRoot,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-    // Own process group, so killRunnerTree also ends the processes that the code starts.
-    detached: true,
+    // On Unix the interpreter leads its own process group, so killRunnerTree also ends the processes that the code starts.
+    // On Windows detached would give it a console of its own, and windowsHide would not apply; taskkill /T ends the tree.
+    detached: process.platform !== 'win32',
   });
   const runner: Runner = { child, nextId: 1, pending: new Map(), stderrTail: '', lineBytes: 0, stopReason: null };
   child.stderr.setEncoding('utf-8');

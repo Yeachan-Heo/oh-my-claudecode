@@ -107,6 +107,21 @@ describe('executeInResearchRunner: the processes the code starts', () => {
   });
 });
 
+describe('executeInResearchRunner: the request pipe is broken', () => {
+  it('stops the interpreter when its stdin is closed, and the process is gone when the call rejects', async () => {
+    // The interpreter closes its stdin and keeps running. The request is larger than the pipe buffer, so writing it fails
+    // with EPIPE, the child.stdin error path. The call must be rejected with that error only after the pid has gone.
+    const root = projectWithInterpreter(['exec 0<&-', 'exec sleep 30']);
+    const error = await executeInResearchRunner('run-broken-pipe', root, '#'.repeat(8 * 1024 * 1024), 30_000).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect((error as NodeJS.ErrnoException).code).toBe('EPIPE');
+    expect(isRunning(pidOf(root))).toBe(false);
+  });
+});
+
 describe('executeInResearchRunner: the time limit', () => {
   it('rejects with the timeout only after the interpreter has exited', async () => {
     const root = projectWithInterpreter(['exec sleep 30']);

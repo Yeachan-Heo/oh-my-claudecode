@@ -232,6 +232,16 @@ describe('research_exec', () => {
     expect(textOf(await exec('print(1 + 1)'))).toContain('2');
   });
 
+  it('keeps the interpreter when a cell wraps sys.stdout.buffer and the wrapper is dropped', async () => {
+    await start('run-1');
+    await exec('kept = 41');
+    // The wrapper is the only reference to the buffer of the cell's stream. Dropping it at the end of the cell closes that
+    // buffer, so the flush of the cell fails. The runner must answer and keep its namespace.
+    const wrapped = await exec("import io, sys\nsys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')\nprint('x')");
+    expect(wrapped.isError).toBeUndefined();
+    expect(textOf(await exec('print(kept + 1)'))).toContain('42');
+  });
+
   it('keeps the interpreter when one print is over the reply limit', async () => {
     await start('run-1');
     await exec('value = 5');
