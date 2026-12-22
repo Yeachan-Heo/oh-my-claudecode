@@ -12,7 +12,8 @@ const processUtils = vi.hoisted(() => ({
 }));
 const manifest = vi.hoisted(() => ({ markSessionEndActionRunner: vi.fn(() => ({})) }));
 
-vi.mock('child_process', () => childProcess);
+// Partial mock: the notification chain (notifications/tmux.ts -> team/*) calls promisify(execFile) at import time, so the real exports stay.
+vi.mock('child_process', async () => ({ ...(await vi.importActual<typeof import('child_process')>('child_process')), ...childProcess }));
 
 // notify() sends Telegram through https.request (dispatcher.ts); every request is recorded with its host and body.
 const httpsWrites = vi.hoisted(() => [] as Array<{ host: string; body: string }>);
@@ -221,6 +222,29 @@ describe('SessionEnd action runner', () => {
     expect(fetchCalls.filter((call) => call.url.startsWith('https://ntfy.sh/'))).toHaveLength(sent.includes('ntfy') ? 1 : 0);
     // The callback action never gets the ntfy topic: only the notification action delivers to ntfy.
     expect(callbackEnv.OMC_NTFY_TOPIC).toBeUndefined();
+  });
+
+  it('tags the migrated legacy Telegram message on session-end only, not on session-idle', async () => {
+    const configDir = mkdtempSync(join(tmpdir(), 'omc-action-config-tags-'));
+    directories.push(configDir);
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({ stopHookCallbacks: { telegram: { enabled: true, botToken: '123:legacy', chatId: '42', tagList: ['@alice', 'bob'] } } }));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    vi.stubEnv('OMC_TELEGRAM', '1');
+    const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-tags-'));
+    directories.push(directory);
+    httpsWrites.length = 0;
+    const notificationEnv = runnerEnvironment(context(directory, 'notification'));
+    const timestamp = new Date().toISOString();
+    // Both events reach the migrated config through notify(); only session-end carries the legacy tags (config.ts migrates them for every event).
+    await withEnv(notificationEnv, async () => {
+      const { notify } = await import('../../../notifications/index.js');
+      await notify('session-idle', { sessionId: 'fast-exit', projectPath: directory, timestamp });
+      await notify('session-end', { sessionId: 'fast-exit', projectPath: directory, durationMs: 1_000, timestamp });
+    });
+    const texts = httpsWrites.filter((write) => write.host === 'api.telegram.org').map((write) => JSON.parse(write.body).text as string);
+    expect(texts).toHaveLength(2);
+    expect(texts[0].startsWith('@alice @bob\n')).toBe(false);
+    expect(texts[1].startsWith('@alice @bob\n')).toBe(true);
   });
 
   it('passes model-provider auth and gh auth context to spawn-next without forwarding ambient AFK settings', async () => {
