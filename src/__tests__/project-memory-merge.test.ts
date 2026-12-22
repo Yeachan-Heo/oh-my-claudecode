@@ -326,6 +326,32 @@ describe('mergeProjectMemory', () => {
     expect(directive.rejected).toEqual(['Use spaces']);
   });
 
+  it('merges directives with ids by id, so a stale copy written after a confirm does not restore the old text', () => {
+    const onDisk = baseMemory({
+      userDirectives: [
+        { id: 'dir-tabs', timestamp: 100, directive: 'Use spaces', context: '', source: 'explicit', priority: 'normal' },
+      ],
+    });
+
+    const merged = mergeProjectMemory(onDisk, {
+      userDirectives: [
+        {
+          id: 'dir-tabs',
+          timestamp: 100,
+          directive: 'Use tabs',
+          context: '',
+          source: 'explicit',
+          priority: 'normal',
+          provisional: { id: 'prv-00000002', text: 'Use spaces', evidence: 'we use spaces now', proposedAt: 150 },
+        },
+      ],
+    } as Partial<ProjectMemory>);
+
+    expect(merged.userDirectives).toHaveLength(1);
+    expect(merged.userDirectives[0]).toMatchObject({ id: 'dir-tabs', directive: 'Use spaces' });
+    expect(merged.userDirectives[0].provisional).toBeUndefined();
+  });
+
   // -------------------------------------------------------------------------
   // hotPaths merge
   // -------------------------------------------------------------------------
