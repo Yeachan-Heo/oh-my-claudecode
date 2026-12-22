@@ -1628,7 +1628,8 @@ function generateSlopWarning(data, toolName) {
     .join('\n');
   let warned = shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText);
   let appliedAction = null;
-  const applyAnswer = isSlopWarningApplyEnabled();
+  // The heuristic inspects only SLOP_RISK_TOOL_NAMES, so only their calls wait for and take the active answer.
+  const applyAnswer = isSlopWarningApplyEnabled() && SLOP_RISK_TOOL_NAMES.has(toolName);
   const jevResult = recordSlopWarningShadow(toolName, toolInput, warned, data.permission_mode, applyAnswer);
   if (applyAnswer) {
     // Only an active answer decides; shadow, degraded and missing answers keep the heuristic.
