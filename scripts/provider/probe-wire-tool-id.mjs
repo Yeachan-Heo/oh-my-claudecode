@@ -14,6 +14,9 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hardenWindowsExeSearch } from '../lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const GATEWAY = fileURLToPath(new URL('./provider-proxy.mjs', import.meta.url));
 const PROVIDER_KEY = 'PROBE-KEY-0123456789';

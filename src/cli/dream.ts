@@ -116,6 +116,7 @@ function recentCommitFiles(cwd: string, limit: number): { commits: number; files
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
     });
   } catch {
     return { commits: 0, files };

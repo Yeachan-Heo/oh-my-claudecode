@@ -20,6 +20,9 @@ const dns = require('node:dns');
 const readline = require('node:readline');
 const { pathToFileURL } = require('node:url');
 const { expandHome, loadProfile, profilesFilePath } = require('./lib/profile.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const PROTOCOLS = Object.freeze({
   anthropic_messages: null,
