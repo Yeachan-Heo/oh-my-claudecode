@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { execFileSync } from 'child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
@@ -9,6 +9,21 @@ import { sessionTurnsCommand } from '../cli/commands/session-turns.js';
 import { sessionUsageCommand } from '../cli/commands/session-usage.js';
 import { sessionCompareCommand } from '../cli/commands/session-compare.js';
 import { sessionExportCommand } from '../cli/commands/session-export.js';
+import { readTranscript } from '../../scripts/lib/transcript-reader.mjs';
+
+// A mode change is faked: a test may run as root, where chmod never fails, so fchmod fails on request.
+const fsFault = vi.hoisted(() => ({ fchmod: false }));
+
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return {
+    ...actual,
+    fchmodSync: (...args: Parameters<typeof actual.fchmodSync>) => {
+      if (fsFault.fchmod) throw Object.assign(new Error('EPERM: operation not permitted, fchmod'), { code: 'EPERM' });
+      return actual.fchmodSync(...args);
+    },
+  };
+});
 
 const SESSION = 'session-a';
 const repoRoot = process.cwd();
@@ -607,6 +622,37 @@ describe('omc session export', () => {
     expect(statSync(out).mode & 0o777).toBe(0o600);
   });
 
+  it('a mode that cannot be set leaves an existing --out file untouched and refuses the export', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());
+    const out = join(root, 'shared.md');
+    writeFileSync(out, 'previous\n', 'utf-8');
+    const logger = newLogger();
+
+    fsFault.fchmod = true;
+    try {
+      expect(await sessionExportCommand(SESSION, { workingDirectory: repoRoot, out, force: true }, logger)).toBe(1);
+    } finally {
+      fsFault.fchmod = false;
+    }
+    expect(logger.error.mock.calls[0][0]).toContain('Cannot set mode 0600');
+    expect(readFileSync(out, 'utf-8')).toBe('previous\n');
+  });
+
+  it('a mode that cannot be set removes the new --out file this export created', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());
+    const out = join(root, 'fresh.md');
+    const logger = newLogger();
+
+    fsFault.fchmod = true;
+    try {
+      expect(await sessionExportCommand(SESSION, { workingDirectory: repoRoot, out }, logger)).toBe(1);
+    } finally {
+      fsFault.fchmod = false;
+    }
+    expect(logger.error.mock.calls[0][0]).toContain('Cannot set mode 0600');
+    expect(existsSync(out)).toBe(false);
+  });
+
   it('refuses to overwrite --out without --force and overwrites with it', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());
     const out = join(root, 'export.md');
@@ -789,6 +835,30 @@ describe('system notices are not user turns', () => {
     expect(markdown).not.toContain('task-notification');
     expect(markdown).not.toContain('SYSTEM NOTIFICATION');
     expect(markdown).not.toContain('Request interrupted');
+  });
+});
+
+describe('transcript reader kinds of system rows', () => {
+  const PREFACE = '[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\n\n';
+  const ENVELOPE = '<task-notification>\n<task-id>b3</task-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>';
+
+  it('a notice with its envelope far from the start is a notification, a typed prompt stays a user line, an interruption stays meta', async () => {
+    const file = join(root, 'kinds.jsonl');
+    writeJsonl(file, [
+      // system header and a long preface, no origin: the envelope is past the first 100 characters
+      prompt(SESSION, '2026-03-09T10:00:01.000Z', `${PREFACE}${ENVELOPE}`),
+      // origin marks the notice whatever its text
+      { ...prompt(SESSION, '2026-03-09T10:00:02.000Z', `${PREFACE}${ENVELOPE}`), origin: { kind: 'task-notification', producer: 'session-task' } },
+      // a typed prompt that starts with the interruption marker is the user's text
+      { ...prompt(SESSION, '2026-03-09T10:00:03.000Z', '[Request interrupted by user] why do I see this?'), promptSource: 'typed' },
+      prompt(SESSION, '2026-03-09T10:00:04.000Z', '[Request interrupted by user for tool use]'),
+      // a system header without an envelope is a notice, not a notification
+      { ...prompt(SESSION, '2026-03-09T10:00:05.000Z', PREFACE), promptSource: 'system' },
+    ]);
+
+    const { entries } = await readTranscript(file);
+
+    expect(entries.map((entry) => entry.kind)).toEqual(['notification', 'notification', 'user', 'meta', 'meta']);
   });
 });
 
