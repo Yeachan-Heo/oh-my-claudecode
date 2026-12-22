@@ -51,6 +51,7 @@ const ENV_KEYS = [
   'FAKE_CLAUDE_PID',
   'FAKE_CLAUDE_RELEASE',
   'FAKE_CLAUDE_HOLD',
+  'FAKE_CLAUDE_RESULT_FILE',
 ] as const;
 
 // The last argument of ssh is the target, which is the grant name in these tests. Three targets behave differently:
@@ -102,7 +103,7 @@ if [ -n "$FAKE_CLAUDE_HOLD" ]; then
 fi
 echo '{"type":"system","subtype":"init"}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
-echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'
+if [ -n "$FAKE_CLAUDE_RESULT_FILE" ]; then cat "$FAKE_CLAUDE_RESULT_FILE"; else echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'; fi
 `;
 
 let root: string;
@@ -299,6 +300,27 @@ describe.skipIf(!posix)('remote_task with a fake ssh and a fake claude', () => {
     expect(result.isError).toBeFalsy();
     expect(result.content[0].text).toContain('OK');
     expect(streamEvents()).toEqual(['accepted', 'first_turn', 'completion', 'settled']);
+  });
+
+  it('keeps the whole result of a long reply in the run log, in parts, and reports its length', async () => {
+    // Control characters are escaped on the wire (six bytes each), so the parts are longer on the wire than in memory.
+    const text = `${'\u0001'.repeat(10000)}${'é'.repeat(10000)}${'a'.repeat(10000)}`;
+    const resultFile = join(root, 'result.jsonl');
+    writeFileSync(resultFile, `${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: text })}\n`);
+    process.env.FAKE_CLAUDE_RESULT_FILE = resultFile;
+    const result = await remoteTask.handler({ host: 'b', workspace: ws, task: 'x' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain(`Result length: ${text.length} characters.`);
+    expect(result.content[0].text).toContain('The reply is shortened');
+    const dir = join(repo, '.omc', 'state', 'remote');
+    const [file] = readdirSync(dir);
+    const completions = readFileSync(join(dir, file), 'utf8')
+      .split('\n')
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as { event: string; text?: string })
+      .filter((event) => event.event === 'completion');
+    expect(completions.length).toBeGreaterThan(1);
+    expect(completions.map((event) => event.text ?? '').join('')).toBe(text);
   });
 
   it('refuses a workspace outside the trusted list before claude starts', async () => {

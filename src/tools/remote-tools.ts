@@ -245,8 +245,10 @@ async function remoteTaskHandler(args: unknown): Promise<ToolResult> {
   }
 
   // The run's events. Only the last terminal event and the result are kept; every event goes to the run log. A log
-  // that cannot take the next event, or would pass its size cap, stops the run.
+  // that cannot take the next event, or would pass its size cap, stops the run. The result comes in parts: they are
+  // joined when the last part arrives.
   const seen: { completion?: RemoteEvent; terminal?: RemoteEvent } = {};
+  const parts: string[] = [];
   let logBytes = 0;
   let logError: string | undefined;
   const outcome = await exchange(
@@ -267,7 +269,10 @@ async function remoteTaskHandler(args: unknown): Promise<ToolResult> {
         return true;
       }
       logBytes += bytes;
-      if (event.event === 'completion') seen.completion = event;
+      if (event.event === 'completion') {
+        parts.push(typeof event.text === 'string' ? event.text : '');
+        if (event.parts === parts.length) seen.completion = { ...event, text: parts.join('') };
+      }
       if (event.event === 'error' || event.event === 'settled') {
         seen.terminal = event;
         return true;
@@ -290,12 +295,14 @@ async function remoteTaskHandler(args: unknown): Promise<ToolResult> {
     return toolError(`remote_task failed on "${name}": ${code}.${message}`);
   }
   if (terminal?.event === 'settled' && completion !== undefined) {
-    const body = capToolText(typeof completion.text === 'string' ? completion.text : '', COMPLETION_CAP_BYTES);
+    const full = typeof completion.text === 'string' ? completion.text : '';
+    const body = capToolText(full, COMPLETION_CAP_BYTES);
+    const shortened = body === full ? '' : ' The reply is shortened; the whole text is in the run log.';
     return {
       content: [
         {
           type: 'text',
-          text: `${frameUntrusted(body, { tool: 'remote_task', source: name })}\nFull event stream: ${logPath}`,
+          text: `${frameUntrusted(body, { tool: 'remote_task', source: name })}\nResult length: ${full.length} characters.${shortened}\nFull event stream: ${logPath}`,
         },
       ],
       isError: completion.is_error === true,

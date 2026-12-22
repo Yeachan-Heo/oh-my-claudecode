@@ -123,8 +123,11 @@ function parseRequest(request) {
 
 /** A stream-json line longer than this is dropped, so one runaway line cannot grow the buffer without bound. */
 const CLAUDE_LINE_CAP_CHARS = 16 * 1024 * 1024;
-/** The completion text is cut here: with every character escaped as \u00XX the line stays under the 64 KiB line limit. */
-const COMPLETION_TEXT_CHARS = 8 * 1024;
+/**
+ * The completion text goes out in parts of this many characters. With every character escaped as \u00XX a part line
+ * stays under the 64 KiB line limit; the client joins the parts in order.
+ */
+const COMPLETION_PART_CHARS = 8 * 1024;
 let droppingLine = false;
 
 function handleClaudeLine(line) {
@@ -140,12 +143,18 @@ function handleClaudeLine(line) {
   }
   if (message?.type === 'result') {
     const text = typeof message.result === 'string' ? message.result : '';
-    completion = {
-      text: text.slice(0, COMPLETION_TEXT_CHARS),
-      is_error: message.is_error === true,
-      subtype: message.subtype ?? null,
-    };
-    emit({ event: 'completion', ...completion });
+    completion = { is_error: message.is_error === true, subtype: message.subtype ?? null };
+    // Every part is its own event, so the run log keeps the whole text.
+    const parts = Math.max(1, Math.ceil(text.length / COMPLETION_PART_CHARS));
+    for (let part = 0; part < parts; part += 1) {
+      emit({
+        event: 'completion',
+        part,
+        parts,
+        text: text.slice(part * COMPLETION_PART_CHARS, (part + 1) * COMPLETION_PART_CHARS),
+        ...completion,
+      });
+    }
   }
 }
 
