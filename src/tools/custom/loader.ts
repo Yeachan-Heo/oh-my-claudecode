@@ -12,7 +12,7 @@ import { delimiter, join, resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { z } from 'zod';
 import type { ToolDef } from '../../mcp/tool-registry.js';
-import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 import { getGlobalOmcConfigPath } from '../../utils/paths.js';
 import { commandTool } from './command-tool.js';
 import {
@@ -55,8 +55,16 @@ export function configuredToolDirs(env: CustomToolsEnv = process.env, cwd: strin
  */
 export function customToolDirs(env: CustomToolsEnv = process.env, cwd: string = process.cwd()): string[] {
   const dirs = [getGlobalOmcConfigPath('tools'), ...configuredToolDirs(env, cwd)];
-  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(join(getOmcRoot(resolveToWorktreeRoot(cwd), env), 'tools'));
+  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(join(getOmcRoot(worktreeOf(cwd, env), env), 'tools'));
   return dirs;
+}
+
+/**
+ * The worktree that holds cwd, resolved as the state of this server is (the git top level under OMC_STATE_DIR). A directory outside
+ * git is its own root: resolveToWorktreeRoot falls back to the process root there, which may be another project.
+ */
+function worktreeOf(cwd: string, env: CustomToolsEnv): string {
+  return (env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd)) ?? resolve(cwd);
 }
 
 /** Runs a program without a shell, for a custom tool's module (api.exec). */

@@ -127,6 +127,7 @@ export default () => ({
   });
 
   it('loads the worktree .omc/tools when the working directory is a subdirectory of the worktree', async () => {
+    execFileSync('git', ['init'], { cwd: root });
     writeModule(join(root, '.omc', 'tools'), 'project_tool.mjs', ECHO_UPPER.replace('echo_upper', 'project_tool'));
     const subdirectory = join(root, 'packages', 'app');
     mkdirSync(subdirectory, { recursive: true });
@@ -471,7 +472,8 @@ describe('custom tools: reload', () => {
     writeModule(toolsDir, 'second_tool.mjs', ECHO_UPPER.replace('echo_upper', 'second_tool'));
     const env = { OMC_ENABLE_TOOLS: 'custom' };
     const reload = buildAllTools(env).find((tool) => tool.name === 'custom_tools_reload');
-    expect(reload?.annotations).toMatchObject({ destructiveHint: false });
+    // Module files run as code and command files run their command, so the reload is destructive.
+    expect(reload?.annotations).toMatchObject({ destructiveHint: true });
 
     const result = await reload!.handler({});
     expect(result.isError).toBeFalsy();
