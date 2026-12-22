@@ -9,6 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { assessPullRequestSafety } from '../../scripts/lib/pr-safety-precheck.mjs';
+import { isProtectedPath } from '../../scripts/lib/pr-protected-paths.mjs';
 
 const SRC = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const LIB = resolve(SRC, '..', 'scripts', 'lib', 'pr-safety-precheck.mjs');
@@ -62,6 +63,46 @@ function diffAdding(path: string, added: string[]): string {
     '',
   ].join('\n');
 }
+
+describe('protected paths', () => {
+  it('protects .claude, .github, .claude-plugin, .husky, .omc and commands directories at any depth', () => {
+    for (const path of ['pkg/.claude/commands/x.md', 'pkg/.github/workflows/ci.yml', 'pkg/.claude-plugin/plugin.json', 'commands/evil.md']) {
+      expect(isProtectedPath(path), path).toBe(true);
+    }
+  });
+
+  it('leaves an ordinary file unprotected', () => {
+    expect(isProtectedPath('pkg/docs/readme.md')).toBe(false);
+  });
+
+  it('requires a maintainer for a nested .github change in the precheck', () => {
+    const result = assessPullRequestSafety({ pr: PR, diff: diffAdding('pkg/.github/workflows/ci.yml', ['name: ci']) });
+    expect(result.decision).toBe('manual_required');
+    expect(result.reason_codes).toContain('protected_path:authority_surface');
+  });
+});
+
+describe('pr-safety-precheck script arguments', () => {
+  const SCRIPT = resolve(SRC, '..', 'scripts', 'pr-safety-precheck.mjs');
+
+  it('refuses a pull request argument that starts with a dash, before any gh call, exit 2', () => {
+    const run = spawnSync(process.execPath, [SCRIPT, '-w', '--repo', 'owner/repo'], { encoding: 'utf-8', timeout: 10_000 });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('Not a pull request reference: -w');
+  });
+
+  it('refuses a --repo value that starts with a dash, exit 2', () => {
+    const run = spawnSync(process.execPath, [SCRIPT, '7', '--repo', '-R'], { encoding: 'utf-8', timeout: 10_000 });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('Not a repository: -R');
+  });
+
+  it('splits owner/repo#number and refuses a --repo that names another repository, before any gh call, exit 2', () => {
+    const run = spawnSync(process.execPath, [SCRIPT, 'owner/repo#7', '--repo', 'other/repo'], { encoding: 'utf-8', timeout: 10_000 });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('does not match owner/repo#7');
+  });
+});
 
 describe('assessPullRequestSafety', () => {
   it('requires a maintainer for a change to the authority surface', () => {

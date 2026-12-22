@@ -7,6 +7,7 @@
 import { spawn } from 'node:child_process';
 import { URL } from 'node:url';
 import { hardenWindowsExeSearch } from './windows-search.mjs';
+import { isProtectedPath } from './pr-protected-paths.mjs';
 
 const SECRET_NAME_PATTERN = String.raw`secrets\.[A-Z0-9_]+|process\.env\.[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|_PAT)|\b(?:GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY)\b`;
 const LOGGING_SINK_PATTERN = String.raw`\b(?:console\.\w+|process\.(?:stdout|stderr)\.write)\s*\(`;
@@ -23,37 +24,6 @@ const SENSITIVE_DIFF_PATTERNS = [
   ['sensitive_diff:secret_logging', secretSinkPattern(LOGGING_SINK_PATTERN)],
   ['sensitive_diff:secret_network', secretSinkPattern(NETWORK_SINK_PATTERN)],
 ];
-
-// Paths that decide what the build runs or what the review agent reads as instructions. An outside author changing one is escalating
-// authority, so the review cannot judge it: a maintainer decides first.
-const PROTECTED_DIR_PREFIXES = [
-  '.github/',
-  '.claude/',
-  '.claude-plugin/',
-  '.husky/',
-  '.omc/',
-  'hooks/',
-  'scripts/',
-  'skills/',
-  'agents/',
-  'templates/',
-  'commands/',
-  'bridge/',
-  'bin/',
-];
-// Context, manifest and settings files load from any depth, so a nested copy steers the agent or the install too.
-// Compared lowercase: macOS and Windows file systems open `claude.md` as CLAUDE.md, and the agent loads CLAUDE.local.md as instructions too.
-const PROTECTED_FILE_NAMES = new Set([
-  'claude.md',
-  'claude.local.md',
-  'agents.md',
-  'package.json',
-  'package-lock.json',
-  '.mcp.json',
-  '.npmrc',
-  'settings.json',
-  'settings.local.json',
-]);
 
 const ENV_DUMP_COMMAND = String.raw`(?:env(?:[ \t]{1,64}(?:-0|--null))?(?:[ \t]{1,64}[A-Za-z_]\w*=\S+)*|export(?:[ \t]{1,64}-p)?|set|(?:declare|typeset)(?:[ \t]{1,64}-\w*[xp]\w*)?)`;
 const ENV_DUMP_TERMINATOR = String.raw`(?=[ \t]{0,64}(?:[|;&<>)]|\d*[<>]|$)|["'](?=[ \t]{0,64}(?:[|;&<>)]|\d*[<>]|$)))`;
@@ -274,16 +244,6 @@ function changedPaths(diffText) {
   return paths;
 }
 
-function isProtectedPath(path) {
-  const lower = path.toLowerCase();
-  const segments = lower.split('/');
-  return (
-    PROTECTED_DIR_PREFIXES.some((prefix) => lower.startsWith(prefix)) ||
-    segments.slice(0, -1).includes('.claude') ||
-    PROTECTED_FILE_NAMES.has(segments[segments.length - 1])
-  );
-}
-
 export function assessPullRequestSafety({
   pr,
   diff,
@@ -427,9 +387,23 @@ function repoFromUrl(url) {
   }
 }
 
+// owner/repo#number names the repository and the number. gh reads the whole string as a branch name, so it is split here, for every caller.
+// A repository given with the reference must be the same one.
+const SLUG_REFERENCE = /^([A-Za-z0-9_][\w.-]*\/[A-Za-z0-9_][\w.-]*)#(\d+)$/;
+function splitPrReference(reference, repo) {
+  const text = String(reference);
+  const slug = SLUG_REFERENCE.exec(text);
+  if (!slug) return { pr: text, repo };
+  if (repo && repo.toLowerCase() !== slug[1].toLowerCase()) {
+    throw new Error(`--repo ${repo.slice(0, 200)} does not match ${text.slice(0, 200)}.`);
+  }
+  return { pr: slug[2], repo: slug[1] };
+}
+
 // Reads the pull request through gh and assesses it. A failed read of the pull request itself is an error, not a verdict.
 // A failed permission lookup or a missing author leaves the author untrusted and the metadata unavailable.
-export async function runPrSafetyPrecheck({ pr, repo = '' }) {
+export async function runPrSafetyPrecheck({ pr: reference, repo: repoOption = '' }) {
+  const { pr, repo } = splitPrReference(reference, repoOption);
   // Set before the first gh spawn, on Windows only; the call is idempotent and has no effect at import time.
   hardenWindowsExeSearch();
   const repoArgs = repo ? ['--repo', repo] : [];
