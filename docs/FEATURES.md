@@ -486,7 +486,7 @@ Optional keep-warm between turns, off by default (`OMC_CACHE_WARM=1`). A five-mi
 ### Implementation
 
 - Module: `hooks/jev-compaction.mjs` (`armCacheWarm`, `cacheWarmAsk`); helpers in `scripts/lib/omc-compaction-extras.mjs`
-- Probe: `tools/diagnostics/cache-warm-probe/probe.mjs`, a measuring mod for the owner. It runs in a sandbox `HOME` with a logged-in session, and it has not run yet, so the cache fields of a fork are not verified. If the fork does not read the cache, the keep-warm stays off, and the host's one-hour cache (`promptCacheTtl: "1h"`) is the option to check instead.
+- Probe: `tools/diagnostics/cache-warm-probe/probe.mjs`, a measuring mod for the owner. It runs in a sandbox `HOME` with a logged-in session, and it has not run yet, so the cache fields of a fork are not verified. A miss ends only the pause in progress, and the next turn arms the clock again. So if the fork does not read the cache, unset `OMC_CACHE_WARM` by hand (the module does not switch it off itself); the host's one-hour cache (`promptCacheTtl: "1h"`) is the option to check instead.
 - See [Jev variables](JEV.md) for the environment table
 
 ---
