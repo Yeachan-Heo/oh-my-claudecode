@@ -167,6 +167,7 @@ function startProcessResume(profile) {
     ...withoutGatewayEnv(process.env),
     CLAUDE_CODE_OAUTH_TOKEN: read.key,
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
+    OMC_CLAUDE_CONFIG_DIR: configDirOf(process.env, homedir()),
     OMC_ACCOUNTS_STATE_DIR: statePath(profile, process.env, 'accounts'),
     OMC_ACCOUNTS_PROFILE: profile.name,
   };
@@ -259,6 +260,6 @@ if (resume.account !== null) args.unshift('--resume', resume.session);
 // started leaves no session behind, so its copy goes in every case.
 const removeSessionCopy = () => { if (!source && !background) { try { unlinkSync(copy); } catch { /* already gone */ } } };
 const removeUnstartedCopy = () => { if (!source) { try { unlinkSync(copy); } catch { /* already gone */ } } };
-const env = { ...process.env, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1' };
+const env = { ...process.env, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1', OMC_CLAUDE_CONFIG_DIR: configDirOf(process.env, homedir()) };
 for (const name of CREDENTIAL_VARIABLES) delete env[name];
 runChild(claude, args, env, { unstarted: removeUnstartedCopy, ended: removeSessionCopy });
