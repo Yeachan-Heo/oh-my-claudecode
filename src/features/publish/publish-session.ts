@@ -83,7 +83,12 @@ export async function publishSession(input: PublishSessionInput): Promise<Publis
   // The page is staged under the project's state folder: a strict tool-path rule (OMC_SECURITY=strict) refuses folders outside it.
   const stateDir = join(input.projectRoot, '.omc');
   mkdirSync(stateDir, { recursive: true });
-  const dir = mkdtempSync(join(stateDir, 'publish-'));
+  const staging = mkdtempSync(join(stateDir, 'publish-'));
+  // The page sits in `site/`, and `*` in the staging folder's own .gitignore ignores the whole folder, this file included.
+  // If a signal skips the cleanup, git still ignores what is left, and only `site/` is ever published.
+  writeFileSync(join(staging, '.gitignore'), '*\n');
+  const dir = join(staging, 'site');
+  mkdirSync(dir);
   try {
     for (const [name, content] of Object.entries(renderSessionPage(masked.session))) {
       writeFileSync(join(dir, name), content);
@@ -96,6 +101,7 @@ export async function publishSession(input: PublishSessionInput): Promise<Publis
         lines: [
           `Publish ${input.sessionId}: ${session.messages.length} message(s), ${masked.masks} masked.`,
           `Destination: ${destination}.`,
+          'Not masked: the words after the first one of a value with spaces (`password: correct horse battery` keeps `horse battery`), and the lines after the first one of a quoted value that spans lines.',
           'Anyone with the link can open the page. Re-run with --yes to publish.',
         ],
       };
@@ -109,6 +115,6 @@ export async function publishSession(input: PublishSessionInput): Promise<Publis
   } catch (error) {
     return { exitCode: 1, lines: [`Publish failed: ${error instanceof Error ? error.message : String(error)}`] };
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(staging, { recursive: true, force: true });
   }
 }

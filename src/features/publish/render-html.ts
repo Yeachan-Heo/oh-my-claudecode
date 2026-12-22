@@ -5,6 +5,7 @@
  * the page layout is written for OMC.
  */
 
+import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { redactTokens } from '../../notifications/redact.js';
 
 export interface PublishMessage {
@@ -34,23 +35,30 @@ const STYLE = [
   'p { margin: 0; white-space: pre-wrap; line-height: 1.5; }',
 ].join('\n');
 
+/**
+ * A backslash is escaped as well. The strict scan ends a bare value at the `&` of the next entity, so a backslash in front
+ * of a quote (`API_KEY=\"x\"`) would be read as a value of its own and the final check would refuse the page.
+ */
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+    .replace(/'/g, '&#39;')
+    .replace(/\\/g, '&#92;');
 }
 
 /**
- * Escapes a user text and ends it with a line break, so the closing tag never follows a value on the same line. The
- * strict scan reads a bare value up to a space or a line break: `<p>tokens: ****</p>` would have the value `****</p>`,
- * the scan would change the page, and the final check would refuse an ordinary session.
+ * Escapes a user text for one line and ends it with a zero-width entity, never with a line break. The text is trimmed
+ * first. The strict scan reads a bare value up to a space or a line break, so the closing tag must not follow a value on
+ * the same line: `<p>tokens: ****</p>` would have the value `****</p>`. A line break after `bot` would also let the Bot and
+ * Bearer rules, which match `\s+`, take the closing tag as their value, and the final check would refuse the page.
  */
 function escapedLine(text: string): string {
-  return `${escapeHtml(text)}\n`;
+  return `${escapeHtml(text.trimEnd())}&#8203;`;
 }
+
 
 /**
  * Masks every text the page prints (title, roles, messages) on the raw text, with the strict key-shape rules, before
@@ -61,7 +69,9 @@ function escapedLine(text: string): string {
 export function redactSession(session: PublishSession): { session: PublishSession; masks: number } {
   let masks = 0;
   const mask = (text: string): string => {
-    const masked = redactTokens(text, { keyShapes: true });
+    // The Jev masks run first. Their `***` is then a key-shape value that the second pass turns into `****`, so the
+    // final check of the artifact core finds nothing left to change on the page.
+    const masked = redactTokens(maskSecrets(text, { keepGitHashes: true }), { keyShapes: true });
     if (masked !== text) masks++;
     return masked;
   };
