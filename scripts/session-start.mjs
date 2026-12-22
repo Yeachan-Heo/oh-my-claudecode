@@ -1981,6 +1981,17 @@ async function main() {
 
     // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).
+    // A /clear or /resume hands the teams of this host to the new session: SessionEnd left a marker for the host.
+    if ((data.source === 'clear' || data.source === 'resume') && sessionId) {
+      try {
+        const { rebindSessionOwnedTeamsOnTransition } = await import(
+          pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'session-end', 'index.js')).href
+        );
+        await rebindSessionOwnedTeamsOnTransition(directory, sessionId, data.source);
+      } catch {
+        // dist/ is missing or the hand-over failed: the team keeps its previous owner.
+      }
+    }
     let handoffClaim = null;
     if (data.source === 'clear' && sessionId && process.env.OMC_HANDOFF === '1') {
       try {

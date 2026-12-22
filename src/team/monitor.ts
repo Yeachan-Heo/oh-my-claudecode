@@ -433,13 +433,16 @@ function assertTeamInstanceConfigImmutable(
   }
 }
 
-function assertLeaderSessionIdImmutable(
+// The leader session is immutable except for the rebind that a /clear or /resume authorizes, from the ending session.
+function assertLeaderSessionIdTransition(
   current: Pick<TeamConfig, 'leader_session_id'>,
   proposed: Pick<TeamConfig, 'leader_session_id'>,
+  options: SaveTeamConfigAtRevisionOptions,
 ): void {
   const currentId = current.leader_session_id;
   const proposedId = proposed.leader_session_id;
   if (currentId === undefined && proposedId === undefined) return;
+  if (currentId !== undefined && currentId === options.leaderSessionRebind?.from && proposedId !== undefined && proposedId !== currentId) return;
   if (currentId === undefined || proposedId === undefined || currentId !== proposedId) {
     throw new Error('leader_session_id_immutable');
   }
@@ -617,6 +620,10 @@ export interface SaveTeamConfigAtRevisionOptions {
    * Authorizes clearing a fence. Release is never implied by numeric revision CAS alone.
    */
   release?: FenceReclaimAuthorization;
+  /**
+   * Authorizes the one leader_session_id change a /clear or /resume makes: from the ending session to its successor.
+   */
+  leaderSessionRebind?: { from: string };
 }
 
 const SCALE_UP_PHASES = ['reserved', 'effects', 'committed', 'failed'] as const;
@@ -780,7 +787,7 @@ export async function saveTeamConfigAtRevision(
 
     // Trust boundary: compare ownership/phase against authoritative fences BEFORE rebasing.
     assertTeamInstanceConfigImmutable(current.config, config);
-    assertLeaderSessionIdImmutable(current.config, config);
+    assertLeaderSessionIdTransition(current.config, config, options);
     assertActiveFenceOwnershipTransition(current.config, config, options);
 
     const locked = alignActiveFenceRevisions(config, config.state_revision!);
@@ -792,6 +799,17 @@ export async function saveTeamConfigAtRevision(
     await afterCommit?.();
     return true;
   });
+}
+
+/**
+ * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
+ * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
+ */
+export async function rebindTeamLeaderSession(teamName: string, cwd: string, fromSessionId: string, toSessionId: string): Promise<boolean> {
+  const current = await readRevisionedTeamConfig(teamName, cwd);
+  if (!current || current.config.leader_session_id !== fromSessionId) return false;
+  const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
+  return saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, { leaderSessionRebind: { from: fromSessionId } });
 }
 
 export async function readTeamManifest(teamName: string, cwd: string): Promise<TeamManifestV2 | null> {

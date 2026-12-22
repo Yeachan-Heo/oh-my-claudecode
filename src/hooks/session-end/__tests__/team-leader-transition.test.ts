@@ -1,0 +1,184 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+
+vi.mock('../callbacks.js', () => ({
+  triggerStopCallbacks: vi.fn(async () => undefined),
+}));
+
+vi.mock('../../../notifications/index.js', () => ({
+  notify: vi.fn(async () => undefined),
+}));
+
+vi.mock('../../../tools/python-repl/bridge-manager.js', () => ({
+  cleanupBridgeSessions: vi.fn(async () => ({
+    requestedSessions: 0,
+    foundSessions: 0,
+    terminatedSessions: 0,
+    errors: [],
+  })),
+}));
+
+const runtimeMocks = vi.hoisted(() => ({
+  shutdownTeamV2: vi.fn(async () => ({ outcome: 'cleaned' as const })),
+}));
+
+vi.mock('../../../team/runtime-v2.js', async (_importOriginal) => {
+  const actual = await vi.importActual<typeof import('../../../team/runtime-v2.js')>(
+    '../../../team/runtime-v2.js',
+  );
+  return {
+    ...actual,
+    shutdownTeamV2: runtimeMocks.shutdownTeamV2,
+  };
+});
+
+import { absPath, TeamPaths } from '../../../team/state-paths.js';
+import { cleanupSessionOwnedTeams, rebindSessionOwnedTeamsOnTransition, recordTeamLeaderTransition } from '../index.js';
+import { prepareCoreManifest } from '../cleanup-manifest.js';
+import { executeSessionEndAction } from '../worker.js';
+
+const TEAM = 'handover-team';
+const INSTANCE = '11111111-1111-4111-8111-111111111111';
+const OLD_SESSION = '22222222-2222-4222-8222-222222222221';
+const NEW_SESSION = '22222222-2222-4222-8222-222222222222';
+const SUCCESSOR_SESSION = '22222222-2222-4222-8222-222222222223';
+
+let dir: string;
+let previousOwnerPid: string | undefined;
+
+function markerPath(): string {
+  return path.join(dir, '.omc', 'state', 'team-leader-transition', `${process.pid}.json`);
+}
+
+function readConfig(): { leader_session_id?: string; state_revision: number } {
+  return JSON.parse(fs.readFileSync(absPath(dir, TeamPaths.config(TEAM)), 'utf8'));
+}
+
+function writeTeam(leaderSessionId: string): void {
+  const configPath = absPath(dir, TeamPaths.config(TEAM));
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  fs.writeFileSync(configPath, JSON.stringify({
+    name: TEAM,
+    task: 'handover',
+    worker_count: 1,
+    max_workers: 20,
+    workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [] }],
+    agent_type: 'claude',
+    worker_launch_mode: 'interactive',
+    created_at: new Date().toISOString(),
+    tmux_session: `${TEAM}:0`,
+    next_task_id: 1,
+    leader_pane_id: null,
+    hud_pane_id: null,
+    resize_hook_name: null,
+    resize_hook_target: null,
+    state_revision: 1,
+    instance_id: INSTANCE,
+    leader_session_id: leaderSessionId,
+  }));
+  const manifestPath = absPath(dir, TeamPaths.manifest(TEAM));
+  fs.writeFileSync(manifestPath, JSON.stringify({
+    name: TEAM,
+    instance_id: INSTANCE,
+    leader: { worker_id: 'leader', role: 'leader', session_id: leaderSessionId },
+  }));
+}
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-leader-transition-'));
+  previousOwnerPid = process.env.OMC_SESSION_OWNER_PID;
+  process.env.OMC_SESSION_OWNER_PID = String(process.pid);
+  runtimeMocks.shutdownTeamV2.mockClear();
+});
+
+afterEach(() => {
+  fs.rmSync(dir, { recursive: true, force: true });
+  if (previousOwnerPid === undefined) delete process.env.OMC_SESSION_OWNER_PID;
+  else process.env.OMC_SESSION_OWNER_PID = previousOwnerPid;
+});
+
+describe('team leader handover on /clear and /resume', () => {
+  it('clear moves the team to the successor session and consumes the marker', async () => {
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, state_revision: 2 });
+    expect(JSON.parse(fs.readFileSync(absPath(dir, TeamPaths.manifest(TEAM)), 'utf8')).leader.session_id).toBe(NEW_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('resume moves the team the same way', async () => {
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'resume');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([TEAM]);
+    expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+  });
+
+  it('the successor session can close the team that was moved to it', async () => {
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    await rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear');
+
+    await cleanupSessionOwnedTeams(dir, NEW_SESSION, [], 'other');
+
+    expect(runtimeMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, dir, { instanceId: INSTANCE, force: true, timeoutMs: 0 });
+  });
+
+  it('a process that is not the recorded host does not take the team over', async () => {
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    process.env.OMC_SESSION_OWNER_PID = String(process.ppid);
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, SUCCESSOR_SESSION, 'clear')).resolves.toEqual([]);
+    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+  });
+
+  it('a marker whose host start identity differs from the live host does not act', async () => {
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    const marker = JSON.parse(fs.readFileSync(markerPath(), 'utf8')) as Record<string, unknown>;
+    fs.writeFileSync(markerPath(), JSON.stringify({ ...marker, host_started_at: 'linux:1' }));
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('a stale marker does not act', async () => {
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    const marker = JSON.parse(fs.readFileSync(markerPath(), 'utf8')) as Record<string, unknown>;
+    fs.writeFileSync(markerPath(), JSON.stringify({ ...marker, created_at: new Date(Date.now() - 2 * 60 * 60_000).toISOString() }));
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('a consumed marker does not act a second time', async () => {
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    await rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, SUCCESSOR_SESSION, 'clear')).resolves.toEqual([]);
+    expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+  });
+
+  it('team-cleanup with a clear manifest keeps the team', async () => {
+    writeTeam(OLD_SESSION);
+    expect(prepareCoreManifest(dir, OLD_SESSION, { initialTeamNames: [TEAM], reason: 'clear' })).not.toBeNull();
+
+    await executeSessionEndAction(
+      'team-cleanup',
+      { directory: dir, sessionId: OLD_SESSION } as unknown as Parameters<typeof executeSessionEndAction>[1],
+      Date.now() + 5_000,
+    );
+
+    expect(runtimeMocks.shutdownTeamV2).not.toHaveBeenCalled();
+    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+  });
+});
