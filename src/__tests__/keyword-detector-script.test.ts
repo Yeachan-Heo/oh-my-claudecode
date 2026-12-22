@@ -1945,6 +1945,25 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     expect(quoted.ralphState).toBe(true);
   });
 
+  it('does not redirect ralph: to a ralplan that the skill states turn off', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-skill-gate-'));
+    const previous = process.env.OMC_SKILL_STATES;
+    process.env.OMC_SKILL_STATES = '1';
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+      mkdirSync(join(cwd, '.omc'));
+      writeFileSync(join(cwd, '.omc', 'config.json'), JSON.stringify({ skills: { disabled: ['ralplan'] } }));
+      const context = runKeywordDetector('ralph fix this', cwd, 'session-gate-skill-off').hookSpecificOutput?.additionalContext ?? '';
+      expect(context).not.toContain('MAGIC KEYWORD');
+      expect(context).not.toContain('Redirecting');
+      expect(context).toContain('[RALPLAN GATE] Planning is disabled.');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_SKILL_STATES;
+      else process.env.OMC_SKILL_STATES = previous;
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('keeps ralph for a force: prompt even when it is underspecified', () => {
     const { context } = detectInFreshRepo('force: ralph fix this', 'session-ralph-gate-force');
 

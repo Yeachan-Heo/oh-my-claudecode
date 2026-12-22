@@ -168,15 +168,36 @@ export function skillProjectRoot(cwd) {
   return dir;
 }
 
-// Whether the project or the user has a command or a skill of this name: `commands/<name>.md` or `skills/<name>/SKILL.md`.
+// The marker OMC writes into a skill directory it installs (src/installer: markSkillAsOmcManaged, isOmcManagedSkillDir). A copy
+// that carries it is OMC's bundled skill, not the user's own.
+const OMC_MANAGED_SKILL_MARKER = '.omc-managed';
+
+function isUserSkillDir(skillDir) {
+  return existsSync(join(skillDir, 'SKILL.md')) && !existsSync(join(skillDir, OMC_MANAGED_SKILL_MARKER));
+}
+
+// Whether the project or the user has a command or a skill of this name: `commands/<name>.md` or a user-owned `skills/<name>/SKILL.md`.
 function ownSkillOrCommandExists(name, options) {
   const dirs = [join(skillProjectRoot(options.cwd ?? process.cwd()), '.claude'), options.configDir ?? getClaudeConfigDir()];
-  return dirs.some((dir) => existsSync(join(dir, 'commands', `${name}.md`)) || existsSync(join(dir, 'skills', name, 'SKILL.md')));
+  return dirs.some((dir) => existsSync(join(dir, 'commands', `${name}.md`)) || isUserSkillDir(join(dir, 'skills', name)));
 }
 
 export function skillStateConfigPath(scope, options = {}) {
   if (scope === 'project') return join(skillProjectRoot(options.cwd ?? process.cwd()), '.omc', 'config.json');
   return join(options.configDir ?? getClaudeConfigDir(), '.omc-config.json');
+}
+
+// The config files read for a working directory, with their scope: the user file, then the `.omc/config.json` of each directory from
+// `cwd` up to its repository root, nearest first. Reads take the union of all of them. Writes go to skillStateConfigPath('project'), the root file.
+function skillStateReadFiles(options = {}) {
+  const files = [{ scope: 'user', path: skillStateConfigPath('user', options) }];
+  const cwd = resolve(options.cwd ?? process.cwd());
+  const root = skillProjectRoot(cwd);
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    files.push({ scope: 'project', path: join(dir, '.omc', 'config.json') });
+    if (dir === root) break;
+  }
+  return files;
 }
 
 // The parsed config file. A missing file is an empty config; anything else that is not a JSON object throws.
@@ -234,10 +255,10 @@ export function resolveSkillStatesFailOpen(options = {}) {
 
 function collectSkillStateLists(options, onUnreadable) {
   const lists = { disabled: new Set(), enabled: new Set(), defaultDisabled: new Set() };
-  for (const scope of SKILL_STATE_SCOPES) {
+  for (const { path } of skillStateReadFiles(options)) {
     let stored;
     try {
-      stored = readSkillStateLists(skillStateConfigPath(scope, options));
+      stored = readSkillStateLists(path);
     } catch (error) {
       if (!onUnreadable || !(error instanceof SkillStateConfigError)) throw error;
       onUnreadable(error);
@@ -253,8 +274,7 @@ function collectSkillStateLists(options, onUnreadable) {
 export function skillStateSources(name, options = {}) {
   const bare = normalizeName(name);
   const sources = [];
-  for (const scope of SKILL_STATE_SCOPES) {
-    const path = skillStateConfigPath(scope, options);
+  for (const { scope, path } of skillStateReadFiles(options)) {
     let stored;
     try {
       stored = readSkillStateLists(path);

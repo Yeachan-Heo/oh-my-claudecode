@@ -258,12 +258,13 @@ function isUnderspecifiedForRalphGate(text) {
 }
 
 // Only ralph triggers this gate, but no execution mode may survive the redirect.
-function applyRalphRalplanGate(matches, text, disabledKeywords) {
+// ralplanOff: ralplan is disabled by a disabled keyword or by the skill states; the gate then starts nothing.
+function applyRalphRalplanGate(matches, text, ralplanOff) {
   if (!matches.some(m => m.name === 'ralph')) return null;
   if (matches.some(m => m.name === 'cancel' || m.name === 'ralplan')) return null;
   if (!isUnderspecifiedForRalphGate(text)) return null;
   // Without planning, defer editing workflows too rather than executing them directly.
-  if (disabledKeywords.has('ralplan')) {
+  if (ralplanOff) {
     return { matches: [], note: '[RALPLAN GATE] Planning is disabled. Add a concrete file, issue, or symbol to scope the task.' };
   }
   const gated = matches.filter(m => EXECUTION_GATE_KEYWORDS.has(m.name)).map(m => m.name);
@@ -2445,6 +2446,10 @@ async function main() {
       )));
       return;
     }
+    if (workflowInvocation.kind === 'valid' && keywordSkillOff('autopilot', directory)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
     if (workflowInvocation.kind === 'valid') {
       try {
         if (!isWorkflowRuntimeSupported()) throw new Error('named autopilot workflow profiles require Linux with flock');
@@ -2639,7 +2644,8 @@ async function main() {
         const keywordsBefore = resolved.map((match) => match.name);
         if (jevChoice && jevChoice !== 'none') {
           // Override with Jev's chosen skill
-          const matchedKeyword = uniqueMatches.find((m) => m.name === jevChoice);
+          // Only a skill the skill states leave on: resolved has the off ones filtered out, and Jev must not bring them back.
+          const matchedKeyword = uniqueMatches.find((m) => m.name === jevChoice && !keywordSkillOff(m.name, directory));
           resolved = matchedKeyword ? [matchedKeyword] : resolved;
         } else if (jevChoice === 'none') {
           // Jev says no trigger
@@ -2691,7 +2697,7 @@ async function main() {
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
     // suppression below is skipped because the task is planned, not executed.
-    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords);
+    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords.has('ralplan') || keywordSkillOff('ralplan', directory));
     if (ralphGated) {
       resolved = ralphGated.matches;
       taskSizeNotes.push(`${ralphGated.note}\n\n`);

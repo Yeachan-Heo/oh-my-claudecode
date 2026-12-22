@@ -252,6 +252,26 @@ describe('skill states in the PreToolUse Skill gate (OMC_SKILL_STATES=1)', () =>
     expect(runExpansion(cwd, 'tdd', { OMC_SKILL_STATES: '1' })).toBe('');
   });
 
+  it('denies a bare name whose only skill copy is OMC-managed, and a user-owned copy is not denied', () => {
+    writeJson(join(cwd, '.test-home', '.claude', '.omc-config.json'), { skills: { disabled: ['tdd'] } });
+    const copy = join(cwd, '.test-home', '.claude', 'skills', 'tdd');
+    mkdirSync(copy, { recursive: true });
+    writeFileSync(join(copy, 'SKILL.md'), '---\nname: tdd\n---\nbundled text\n');
+    writeFileSync(join(copy, '.omc-managed'), 'omc-managed\n');
+    expect(denialOf(runSkillCall(cwd, 'tdd', { OMC_SKILL_STATES: '1' })).decision).toBe('deny');
+
+    rmSync(join(copy, '.omc-managed'));
+    expect(denialOf(runSkillCall(cwd, 'tdd', { OMC_SKILL_STATES: '1' })).decision).not.toBe('deny');
+  });
+
+  it('reads the .omc/config.json of a subdirectory of the repository, not only the root one', () => {
+    mkdirSync(join(cwd, '.git'));
+    const sub = join(cwd, 'packages', 'a');
+    writeJson(join(sub, '.omc', 'config.json'), { skills: { disabled: ['omc-plan'] } });
+    expect(denialOf(runSkillCall(sub, 'oh-my-claudecode:plan', { OMC_SKILL_STATES: '1' })).decision).toBe('deny');
+    expect(denialOf(runSkillCall(cwd, 'oh-my-claudecode:plan', { OMC_SKILL_STATES: '1' })).decision).not.toBe('deny');
+  });
+
   it('denies a disabled skill under its directory name in the bundled namespace', () => {
     writeJson(join(cwd, '.test-home', '.claude', '.omc-config.json'), { skills: { disabled: ['omc-plan'] } });
     expect(denialOf(runSkillCall(cwd, 'oh-my-claudecode:plan', { OMC_SKILL_STATES: '1' })).decision).toBe('deny');

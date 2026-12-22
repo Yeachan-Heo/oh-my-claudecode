@@ -45,7 +45,7 @@ export const SKILL_STATE_SCOPES: readonly SkillStateScope[];
 export function skillStatesEnabled(env?: Record<string, string | undefined>): boolean;
 export function bundledSkillName(raw: unknown): string | null;
 export function bundledSkillTable(skillsDirs?: readonly string[]): BundledSkillTable;
-export function bundledSkillKey(raw: unknown, skillsDirs?: readonly string[]): string | null;
+export function bundledSkillKey(raw: unknown, options?: SkillStateOptions): string | null;
 export function skillStateConfigPath(scope: SkillStateScope, options?: SkillStateOptions): string;
 export function readSkillStateLists(path: string): Record<SkillStateList, string[]>;
 export function resolveSkillStates(options?: SkillStateOptions): SkillStateLists;

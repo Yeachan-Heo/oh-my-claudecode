@@ -2693,8 +2693,12 @@ function isForceInheritEnabled() {
 // Opt-in skill states (OMC_SKILL_STATES=1, scripts/lib/skill-states.mjs). A skill that is off for this user is left out of
 // the registry and denied at the Skill tool. A config file that cannot be read enforces nothing; the other file still applies.
 let cachedSkillStateLists = null;
-function skillStateListsForHook() {
-  if (!cachedSkillStateLists) cachedSkillStateLists = resolveSkillStatesFailOpen();
+let cachedSkillStateCwd;
+function skillStateListsForHook(cwd) {
+  if (!cachedSkillStateLists || cachedSkillStateCwd !== cwd) {
+    cachedSkillStateLists = resolveSkillStatesFailOpen({ cwd });
+    cachedSkillStateCwd = cwd;
+  }
   return cachedSkillStateLists;
 }
 
@@ -2713,14 +2717,14 @@ function evaluateSkillStateDeny(rawSkillName, directory) {
   if (!skillStatesEnabled()) return null;
   const key = bundledSkillKey(rawSkillName, { skillsDirs: getPluginSkillsDirs(), cwd: directory });
   if (!key) return null;
-  const state = skillStateOf(key, skillStateListsForHook());
+  const state = skillStateOf(key, skillStateListsForHook(directory));
   if (state.state !== 'off') return null;
   return {
     continue: true,
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
       permissionDecision: 'deny',
-      permissionDecisionReason: skillStateDenialReason(key, state.by),
+      permissionDecisionReason: skillStateDenialReason(key, state.by, { cwd: directory }),
     },
   };
 }
