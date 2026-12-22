@@ -370,6 +370,26 @@ describe("snapshots seeded from the real index", () => {
     }
   });
 
+  it.skipIf(process.platform === "win32")("leaves out an excluded path that the ignore rules cover under any inherited pathspec environment", () => {
+    const dir = makeRepo();
+    // makeRepo ignores ignored.txt: the exclusion names a path that `git check-ignore` already covers.
+    writeFileSync(join(dir, "ignored.txt"), "ignored\n");
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    for (const name of ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"]) {
+      const previous = process.env[name];
+      process.env[name] = "1";
+      try {
+        const id = createCheckpoint(dir, `ignored exclusion under ${name}`, { exclude: ["ignored.txt"] });
+        const files = checkpointFiles(dir, id);
+        expect(files).toContain("base.txt");
+        expect(files).not.toContain("ignored.txt");
+      } finally {
+        if (previous === undefined) delete process.env[name];
+        else process.env[name] = previous;
+      }
+    }
+  });
+
   it("keeps a submodule that is not checked out", () => {
     const dir = makeRepo();
     // As after a clone without --recurse-submodules: a gitlink and an empty directory.

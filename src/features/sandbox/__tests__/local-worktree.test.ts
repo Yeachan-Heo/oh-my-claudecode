@@ -220,7 +220,7 @@ describe('local_worktree sandbox provider', () => {
       expect(git(repo, ['worktree', 'list', '--porcelain', '-z'])).not.toContain(nestedBranch.location);
       expect(nestedProvider.release(nestedSnapshot.snapshot_id)).toBe(true);
       expect(provider.release(snapshot.snapshot_id)).toBe(true);
-      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+      expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).toBe('');
     } finally {
       if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = previousStateDir;
@@ -247,7 +247,7 @@ describe('local_worktree sandbox provider', () => {
       expect(nestedProvider.release(nestedSnapshot.snapshot_id)).toBe(true);
       process.chdir(originalCwd);
       expect(provider.release(snapshot.snapshot_id)).toBe(true);
-      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+      expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).toBe('');
     } finally {
       try {
         process.chdir(originalCwd);

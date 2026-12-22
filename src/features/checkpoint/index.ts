@@ -70,13 +70,16 @@ function git(args: readonly string[], options: GitOptions = {}): string {
 }
 
 /**
- * The environment for the calls that take exclusion names. An inherited GIT_LITERAL_PATHSPECS turns the `:(exclude)`
- * magic into plain text, and GIT_ICASE_PATHSPECS matches a name against its case variants, which no magic overrides, so
- * both are dropped here. GIT_GLOB_PATHSPECS and GIT_NOGLOB_PATHSPECS stay: the `:(literal)` magic on each name overrides them.
+ * The environment for every git call that takes a user-supplied path or an exclusion name. Each inherited pathspec
+ * variable changes how git reads those names: GIT_LITERAL_PATHSPECS turns the `:(exclude)` magic into plain text,
+ * GIT_ICASE_PATHSPECS matches case variants that no magic overrides, and GIT_GLOB_PATHSPECS and GIT_NOGLOB_PATHSPECS
+ * make `check-ignore` refuse the path. All four are dropped; the names are passed as they are.
  */
-function exclusionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function pathspecFreeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const scoped = { ...env };
   delete scoped.GIT_LITERAL_PATHSPECS;
+  delete scoped.GIT_GLOB_PATHSPECS;
+  delete scoped.GIT_NOGLOB_PATHSPECS;
   delete scoped.GIT_ICASE_PATHSPECS;
   return scoped;
 }
@@ -150,7 +153,7 @@ function nulRecords(output: Buffer): Buffer[] {
 /** Whether the ignore rules already cover `path`, so staging skips it without an exclude pathspec. */
 function isIgnored(toplevel: string, path: string): boolean {
   try {
-    git(["check-ignore", "--quiet", "--", path], { cwd: toplevel });
+    git(["check-ignore", "--quiet", "--", path], { cwd: toplevel, env: pathspecFreeEnv(process.env) });
     return true;
   } catch {
     return false;
@@ -229,7 +232,7 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
       .map((path) => `:(exclude,literal)${path}`);
     git(["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...(exclusions.length > 0 ? [".", ...exclusions] : [])], {
       cwd: toplevel,
-      env: exclusionEnv(tmpIndexEnv),
+      env: pathspecFreeEnv(tmpIndexEnv),
     });
     if (sparse) restoreSkippedEntries(toplevel, tmpIndexEnv);
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
@@ -238,7 +241,7 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
     if (exclude && exclude.length > 0) {
       const excluded = gitBytes(["ls-files", "-z", "--", ...exclude.map((path) => `:(literal)${path}`)], {
         cwd: toplevel,
-        env: exclusionEnv(tmpIndexEnv),
+        env: pathspecFreeEnv(tmpIndexEnv),
       });
       if (excluded.length > 0) {
         gitBytes(["update-index", "--force-remove", "-z", "--stdin"], { cwd: toplevel, env: tmpIndexEnv, input: excluded });

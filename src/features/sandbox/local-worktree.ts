@@ -79,10 +79,12 @@ function isInside(parent: string, path: string): boolean {
 function git(
   cwd: string,
   args: readonly string[],
-  options: { env?: NodeJS.ProcessEnv; input?: string } = {},
+  options: { env?: NodeJS.ProcessEnv; input?: string; gitDir?: string } = {},
 ): string {
+  // The error names the subcommand the caller asked for, not the `--git-dir` argument that precedes it.
+  const argv = options.gitDir !== undefined ? ['--git-dir', options.gitDir, ...args] : args;
   try {
-    return execFileSync('git', args, {
+    return execFileSync('git', argv, {
       cwd,
       encoding: 'utf8',
       maxBuffer: GIT_MAX_BUFFER_BYTES,
@@ -101,7 +103,7 @@ function git(
  * the command runs from that directory, which outlives the checkout, and names the git directory explicitly.
  */
 function gitInDir(gitDir: string, args: readonly string[]): string {
-  return git(gitDir, ['--git-dir', gitDir, ...args]);
+  return git(gitDir, args, { gitDir });
 }
 
 /** The common git directory of the repository `root` belongs to: shared by every checkout and kept after each is removed. */
