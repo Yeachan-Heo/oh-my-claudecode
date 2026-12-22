@@ -424,6 +424,20 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
+This is an internal library: it converts reply text to speech text. Nothing calls it yet, so no reply is spoken and `OMC_VOICE_REWRITE` has no effect in this release. The speech hook that calls it is added later in the same change set. Everything is off by default.
+
+### Variables
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
+
+### Implementation
+
+- Modules: `src/voice/` (`speech-text.ts`). The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
+
+## Local Voice Conversation
+
 Internal library: the speech engine runner. Nothing calls `speak()` yet, so no reply is spoken and `OMC_VOICE_TTS_CMD` has no effect in this release; the speech hook that calls it is added later in the same change set.
 
 ### Variables

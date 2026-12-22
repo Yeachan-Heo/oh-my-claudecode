@@ -834,6 +834,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RULES_FOLLOW_SYMLINKS",
+      "class": "public"
+    },
+    {
       "name": "OMC_RULES_NATIVE_DEDUPE",
       "class": "public"
     },
@@ -1210,11 +1214,23 @@
       "class": "public"
     },
     {
+      "name": "OMC_ULTRAGOAL_BOUNDARY_REVIEW",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
       "class": "internal"
     },
     {
       "name": "OMC_ULTRAGOAL_MAX_CANDIDATES",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_MAX_STEER_GOALS",
       "class": "internal"
     },
     {
@@ -1226,11 +1242,19 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ULTRAGOAL_STRICT_REVIEWERS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_UPDATE_PLUGIN_CACHE_SYNCED",
       "class": "internal"
     },
     {
       "name": "OMC_UPDATE_RECONCILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_REWRITE",
       "class": "internal"
     },
     {
