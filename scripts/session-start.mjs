@@ -11,6 +11,7 @@ import { fork, spawn } from 'child_process';
 import { performance } from 'node:perf_hooks';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
@@ -18,10 +19,12 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
+import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { escalationStartContext } from './lib/escalation-start.mjs';
 import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { presenceHintLine } from './lib/presence-hint.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
@@ -1947,6 +1950,12 @@ async function main() {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
       refreshUpdateCacheInBackground();
+      // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
+      // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.
+      const noWorkspaceSessionId = data.session_id || data.sessionId || '';
+      if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
+        await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
+      }
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
@@ -1977,6 +1986,11 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
+    // Unchanged-file read placeholder (OMC_READ_DEDUP=1): after these sources the host may have dropped the earlier tool
+    // results, so no file counts as still in the conversation.
+    if (readDedupEnabled() && sessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
+      await clearReadDedupSession(directory, sessionId);
+    }
     startAutoMemoryInBackground(directory, sessionId);
     let messages = [];
     const userMessages = [];
@@ -2147,6 +2161,20 @@ async function main() {
     const updateNotice = await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
 
+    // Crash journal (opt-in, OMC_CRASH_LOG=1). Loaded only with the switch on; a failure here never drops the SessionStart output.
+    if (process.env.OMC_CRASH_LOG === '1') {
+      try {
+        // One line for the user when a signature has no issue, at most once a day.
+        const crashNudge = createRequire(import.meta.url)('./lib/crash-log.cjs').crashNudgeMessage();
+        if (crashNudge) userMessages.push(crashNudge);
+      } catch { /* best-effort */ }
+      try {
+        // Sends the unsent crash signatures to the configured Sentry project, in a detached process (no DSN: nothing starts).
+        const { startCrashRelayInBackground } = await import(pathToFileURL(join(__dirname, 'lib', 'crash-relay.mjs')).href);
+        startCrashRelayInBackground();
+      } catch { /* best-effort */ }
+    }
+
     // Star request (opt-in, default off): one line per install, at the startup of a top-level session with a workspace.
     // The state is read here; a due check runs in a detached child, so this path never waits on GitHub.
     let starReminderLine = null;
@@ -2196,6 +2224,9 @@ async function main() {
     if (shouldEmitModelRoutingOverride(directory)) {
       messages.push(MODEL_ROUTING_OVERRIDE_MESSAGE);
     }
+
+    const presenceLine = await presenceHintLine(join(omcRoot, 'state'), sessionId, true);
+    if (presenceLine) messages.push(presenceLine);
 
     // Check for ralph loop state
     // Session-scoped ONLY when session_id exists — no legacy fallback
@@ -2562,6 +2593,21 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         messages = withAdvisories;
         additionalContext = withAdvisoriesContext;
       }
+    }
+
+    // Project registers (opt-in OMC_PROJECT_REGISTERS=1): the design revisions of this branch and the open-issue counts.
+    // The block is read in a child step with its own budget, so a slow git call or a large designs folder cannot hold up
+    // this hook. It is fitted after the advisories and before the workspace layout block, so it never displaces the restore
+    // or an advisory that fits, and the layout block stays the lowest-priority start block.
+    const registersBlock = process.env.OMC_PROJECT_REGISTERS === '1'
+      ? await settledStep(runAbsorbedStep('registers', { omcRoot, directory }))
+      : null;
+    const registersDelivered = registersBlock
+      ? fitStartBlocks(messages, [registersBlock], resolveSessionStartContextBudget())
+      : [];
+    if (registersDelivered.length > 0) {
+      messages = [...messages, ...registersDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
     // The workspace layout block is the lowest-priority start block: it is kept only whole (full or short form) and only when

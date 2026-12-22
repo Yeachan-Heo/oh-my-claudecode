@@ -40,6 +40,7 @@ import { choiceOf } from './lib/jev-answers.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
+import { presenceHintCheck } from './lib/presence-hint.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -2151,12 +2152,21 @@ async function taskListPromptNotes(data, prompt, options) {
  * Create proper hook output with additionalContext (Claude Code hooks API)
  * The 'message' field is NOT a valid hook output - use hookSpecificOutput.additionalContext
  */
+// Presence hint for this prompt, '' when none is due (set in main before any output).
+let presenceHintForPrompt = '';
+// Records the presence reading; runs only when an output is written (see presenceHintCheck).
+let commitPresenceHintForPrompt = () => {};
+
 function createHookOutput(additionalContext) {
+  commitPresenceHintForPrompt();
+  const context = presenceHintForPrompt
+    ? [additionalContext, presenceHintForPrompt].filter(Boolean).join('\n')
+    : additionalContext;
   return {
     continue: true,
     hookSpecificOutput: {
       hookEventName: 'UserPromptSubmit',
-      additionalContext
+      additionalContext: context
     }
   };
 }
@@ -2379,6 +2389,9 @@ async function main() {
       return;
     }
     if (ownership) attachSystemMessage(ownership.text);
+    const presence = await presenceHintCheck(join(omcRoot, 'state'), sessionId);
+    presenceHintForPrompt = presence.line;
+    commitPresenceHintForPrompt = presence.commit;
     await attachJevDeliveryGuardMessage(data, omcRoot);
     attachTimeEnvelope(data, omcRoot);
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
@@ -2898,7 +2911,7 @@ async function main() {
     if (resolved.length === 0) {
       const notes = [listNotes.text, ...taskSizeNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(notes.length > 0
+      console.log(JSON.stringify(notes.length > 0 || presenceHintForPrompt
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
       commitTaskSizeNotes();
