@@ -4,7 +4,8 @@
   "sample_encoding": "Each sample is a template. Substitute every {NAME} placeholder with the joined parts of tokens[NAME], and {NAME_LOWER} with the lowercased join. Samples are assembled at test time so this fixture carries no literal credential-looking string.",
   "bucket_semantics": "public_safe is accepted by every owner and by the publication policy. private_looking is rejected by every owner and by the publication policy. internal_state_prose is the two-tier set from Refs #5136 direction 2: the four owners validate LoopX's own state and accept it, while the stricter publication policy (ALL_CATEGORIES / find_private_text_match) still rejects it.",
   "contract_signals": {
-    "assignment_punctuation": "A credential label followed by ':' or '=' carries whatever follows it, including when the label is a quoted object key. No value shape and no length applies, because the label already asserts an assignment.",
+    "assignment_punctuation": "A credential label followed by ':' or '=' is a credential when its value is quoted or has a secret shape (a digit or a base64-only character). Prefixed labels (DB_password=, clientSecret:, GITLAB_token=) follow the same value rule. No length applies.",
+    "plain_assignment_value": "A credential word followed by ':' or '=' and then a bare word or nothing (for example secret: env) is code that names a credential, not a credential value. The boundary owners pass it; the publication tier still names the word as credential_word.",
     "shaped_value_token": "A connector (whitespace, comma, semicolon, dash, or a copula such as 'is' or 'set to') followed by a token that contains a digit or one of the base64-only characters + / =.",
     "quoted_value": "The same connector followed by a quoted run. Quoting is its own signal, so a letter-only passphrase written as a quoted value is still a value.",
     "opaque_value_run": "The same connector followed by an unbroken letter-only run of OPAQUE_VALUE_MIN_LENGTH (16) characters or longer.",
@@ -80,6 +81,11 @@
     "ONE_LETTER": [
       "a"
     ],
+    "GITLAB_PAT": ["glpat", "-Ab12Cd34Ef56Gh78Ij90"],
+    "HF_TOKEN_VALUE": ["hf", "_abcdefghijklmnopqrstuvwxyz012345"],
+    "DB_PREFIX": ["DB", "_"],
+    "PREFIXED_VALUE": ["hunter2", "hunter2"],
+    "CLIENT_SECRET_VALUE": ["abc123def456", "ghi789"],
     "OPAQUE_VALUE": [
       "aB3",
       "d9QkLm"
@@ -193,12 +199,6 @@
       "id": "single_quoted_password_key_short_value",
       "template": "{'{PASSWORD_LOWER}': '{ONE_LETTER}'}",
       "shape": "assignment_punctuation"
-    },
-    {
-      "id": "quoted_secret_key_empty_assignment",
-      "template": "{\"{SECRET_LOWER}\": }",
-      "shape": "assignment_punctuation",
-      "note": "The assignment signal belongs to the labeled operator, so even an empty right-hand side remains a rejected credential assignment."
     },
     {
       "id": "bare_basic_credential_value",
@@ -333,27 +333,47 @@
       "shape": "opaque_value_run"
     },
     {
-      "id": "bearer_assignment_colon_bare_word",
-      "template": "{BEARER}: env",
-      "shape": "assignment_punctuation"
-    },
-    {
       "id": "password_assignment_short_value",
       "template": "{PASSWORD_LOWER}=hunter2",
       "shape": "assignment_punctuation",
       "note": "The assignment form carries no value-length floor, so a 6-char value is still rejected after the word arm moved to credential_word."
     },
     {
-      "id": "secret_assignment_colon",
-      "template": "{SECRET_LOWER}: env",
-      "shape": "assignment_punctuation",
-      "note": "Newly rejected by the assignment arm the old rule spelled only with an equals sign."
-    },
-    {
       "id": "token_assignment_colon",
       "template": "{TOKEN_LOWER}: abc123",
       "shape": "assignment_punctuation",
       "note": "Newly rejected: the old text-owner rule knew the equals spelling of this label but not the colon one."
+    },
+    {
+      "id": "prefixed_password_assignment",
+      "template": "{DB_PREFIX}{PASSWORD}={PREFIXED_VALUE}",
+      "shape": "assignment_punctuation",
+      "note": "A prefixed credential key (DB_password) is still a credential label: the prefix does not end the key."
+    },
+    {
+      "id": "prefixed_secret_single_quoted_key",
+      "template": "{'client_{SECRET}': '{CLIENT_SECRET_VALUE}'}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "prefixed_secret_camel_colon",
+      "template": "clientSecret: '{CLIENT_SECRET_VALUE}'",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "prefixed_token_assignment_gitlab",
+      "template": "GITLAB_{TOKEN}={GITLAB_PAT}",
+      "shape": "assignment_punctuation"
+    },
+    {
+      "id": "provider_gitlab_pat_unlabeled",
+      "template": "carry {GITLAB_PAT} forward",
+      "shape": "unlabeled_secret_shape"
+    },
+    {
+      "id": "provider_hf_token_unlabeled",
+      "template": "carry {HF_TOKEN_VALUE} forward",
+      "shape": "unlabeled_secret_shape"
     },
     {
       "id": "local_home_path",
@@ -374,6 +394,23 @@
     }
   ],
   "internal_state_prose": [
+    {
+      "id": "secret_assignment_colon",
+      "template": "{SECRET_LOWER}: env",
+      "shape": "plain_assignment_value",
+      "note": "Plain code: a bare word after the label is not a credential value. The publication tier still names the word."
+    },
+    {
+      "id": "bearer_assignment_colon_bare_word",
+      "template": "{BEARER}: env",
+      "shape": "plain_assignment_value"
+    },
+    {
+      "id": "quoted_secret_key_empty_assignment",
+      "template": "{\"{SECRET_LOWER}\": }",
+      "shape": "plain_assignment_value",
+      "note": "An empty right-hand side carries no value: a labeled key with no value is code, not a credential."
+    },
     {
       "id": "quoted_password_word_in_prose",
       "template": "the \"{PASSWORD_LOWER}\" field stays unset",

@@ -59,7 +59,12 @@ function render(template: string): string {
 
 // The reason each contract signal may be answered with (the reason names the arm that owns the signal).
 const SIGNAL_REASONS: Record<string, string[]> = {
-  assignment_punctuation: ['credential-word assignment shape', 'authorization header/assignment shape'],
+  assignment_punctuation: [
+    'credential-word assignment shape',
+    'authorization header/assignment shape',
+    'credential-like value shape',
+  ],
+  plain_assignment_value: ['bearer auth scheme word', 'password word', 'secret word'],
   shaped_value_token: ['credential label carrying a shaped value'],
   quoted_value: ['credential label carrying a quoted value'],
   opaque_value_run: ['credential label carrying a shaped value'],
@@ -182,6 +187,12 @@ describe('classifyPrivateText', () => {
     expect(classifyPrivateText(text, PUBLIC_BOUNDARY_CATEGORIES)).toEqual([]);
     const hits = classifyPrivateText(text, PUBLIC_BOUNDARY_CATEGORIES, { orgMarkers: ['ACME-\\d+'] });
     expect(hits.map((m) => m.category)).toEqual(['org_marker']);
+  });
+
+  it('reports no boundary category for plain code that names a credential key', () => {
+    for (const code of ['  token: string;', 'const token = getToken();', 'password: process.env.DB_PASSWORD,']) {
+      expect(classifyPrivateText(code, PUBLIC_BOUNDARY_CATEGORIES), code).toEqual([]);
+    }
   });
 
   it('reports a PEM private key block as credential', () => {
