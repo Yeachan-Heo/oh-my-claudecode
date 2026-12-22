@@ -289,7 +289,7 @@ import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
-import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TTL_S, STEP_LABEL_MAX_PER_SESSION, STEP_LABEL_MAX_WAITING, STEP_LABEL_MIN_GAP_MS, STEP_LABEL_MODEL, STEP_LABEL_ROW_PREFIX, cacheWarmDue, cacheWarmIntervalMs, cacheWarmMiss, cacheWriteFiveMinutes, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, requestBodyOf, requestCompressFile, requestCompressToolsOf, stepBatchOf, stepLabelOf, stepLabelPrompt, toolResultsOf } from '../scripts/lib/omc-compaction-extras.mjs';
+import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TICK_MS, CACHE_WARM_TTL_S, STEP_LABEL_MAX_PER_SESSION, STEP_LABEL_MAX_WAITING, STEP_LABEL_MIN_GAP_MS, STEP_LABEL_MODEL, STEP_LABEL_ROW_PREFIX, cacheWarmAskDue, cacheWarmDue, cacheWarmMiss, cacheWriteFiveMinutes, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, requestBodyOf, requestCompressFile, requestCompressToolsOf, stepBatchOf, stepLabelOf, stepLabelPrompt, toolResultsOf } from '../scripts/lib/omc-compaction-extras.mjs';
 import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
 import { STEP_SUMMARY_FIELD_CHARS, STEP_SUMMARY_MODEL, summarizeCells } from '../scripts/lib/jev-step-summary.mjs';
 import { compressedMarker, cutToolOutput, inCutBounds } from '../scripts/lib/tool-output-cut.mjs';
@@ -923,8 +923,8 @@ function freshState() {
     stepSummaries: new Map(), stepSummaryTried: new Set(), stepSummaryRun: undefined,
     // The labels of the tool steps (OMC_STEP_LABELS): the requests running, the time of the last one, the labels asked for, and the text of each row.
     stepLabelRuns: new Set(), stepLabelAt: -Infinity, stepLabelCount: 0, stepLabelText: new Map(),
-    // The keep-warm of the prompt cache (cacheWarm): the usage of the last request of the main loop, and the pause in progress ({ count, turnEnd, timer }).
-    lastMainUsage: undefined, warm: undefined, cacheWarmNoUsageLogged: false,
+    // The keep-warm of the prompt cache (cacheWarm): the usage and the start of the last request of the main loop, and the pause in progress ({ count, turnEnd, lastAsk, timer }).
+    lastMainUsage: undefined, lastMainStart: undefined, warm: undefined, cacheWarmNoUsageLogged: false,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
@@ -4632,7 +4632,7 @@ async function* firstRequest($, e, next) {
   // The tool calls of the step before are read before this request adds its own rows; the model answers in the background.
   if (e.agentId === undefined && e.index > 0) await stepLabelStart($);
   // A request of the main loop begins a turn: the keep-warm pause in progress ends with it, and the turn's end arms the next one.
-  if (e.agentId === undefined) stopCacheWarm();
+  if (e.agentId === undefined) { session.lastMainStart = Date.now(); stopCacheWarm(); }
   const result = yield* next(e);
   try {
     if (e.agentId === undefined) session.lastMainUsage = result?.usage;
@@ -9201,7 +9201,8 @@ async function stepSummaryPass($, cfg) {
 }
 
 // The keep-warm of the prompt cache (OMC_CACHE_WARM=1; the helpers are in scripts/lib/omc-compaction-extras.mjs). After a turn of the main loop whose last
-// request wrote the five-minute cache, a clock asks a fork of the session for one short answer every 90 % of the TTL, so the next turn reads the cache
+// request wrote the five-minute cache, a clock ticks every 10 s and asks a fork of the session for one short answer 90 % of the TTL after the start of the
+// last request of the main loop or after the last ask, at most OMC_CACHE_WARM_MAX times (one by default), so the next turn reads the cache
 // instead of writing it again. A pause ends at its cap, 30 minutes after the turn, at a miss, and at the next request of the main loop or a compaction;
 // the next turn arms a new one. The answers are not part of the history. Nothing here throws into a turn (ownThreshold catches it).
 function stopCacheWarm() {
@@ -9221,17 +9222,23 @@ function armCacheWarm($, cfg) {
     })();
   }
   if (!cacheWriteFiveMinutes(session.lastMainUsage)) return;
-  const warm = { count: 0, turnEnd: Date.now(), timer: undefined };
+  const warm = { count: 0, turnEnd: Date.now(), lastAsk: undefined, timer: undefined };
   session.warm = warm;
-  warm.timer = $.clock.every(cacheWarmIntervalMs(cfg.cacheWarmTtl), () => { void cacheWarmAsk($, cfg, warm); });
+  warm.timer = $.clock.every(CACHE_WARM_TICK_MS, () => { void cacheWarmAsk($, cfg, warm); });
 }
 
 // One ask of a pause: the window and the cap are checked first, and a miss ends the pause. Never rejects.
 async function cacheWarmAsk($, cfg, warm) {
   try {
     if (session.warm !== warm) return;
-    if (!cacheWarmDue(warm, Date.now(), cfg.cacheWarmMax)) { stopCacheWarm(); return; }
+    const now = Date.now();
+    if (!cacheWarmDue(warm, now, cfg.cacheWarmMax)) { stopCacheWarm(); return; }
+    // Nothing is asked before 90 % of the TTL after the start of the last request of the main loop, or after the last ask.
+    if (!cacheWarmAskDue({ mainStart: session.lastMainStart, lastAsk: warm.lastAsk }, now, cfg.cacheWarmTtl)) return;
     warm.count++;
+    warm.lastAsk = now;
+    // At the cap the clock ends with this ask: the pause asks no more, and the answer is not waited for.
+    if (warm.count >= cfg.cacheWarmMax) stopCacheWarm();
     const got = await withDeadline($, Promise.resolve().then(() => $.model.fork({ prompt: CACHE_WARM_PROMPT })), CACHE_WARM_MS);
     // A request of the main loop or a compaction ended the pause meanwhile: its answer is not read.
     if (session.warm !== warm) return;

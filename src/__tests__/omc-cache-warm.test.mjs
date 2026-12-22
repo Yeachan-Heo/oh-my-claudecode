@@ -1,7 +1,8 @@
 /* global setInterval, clearInterval */
 /**
  * Keep-warm of the prompt cache between turns (OMC_CACHE_WARM=1). After a turn of the main loop whose last request wrote the five-minute cache,
- * a clock asks a fork of the session for one short answer every 90 % of the TTL. It stops at the cap, 30 minutes after the turn, at a miss, and
+ * a clock ticks every 10 s and asks a fork of the session for one short answer 90 % of the TTL after the start of the last request of the main loop
+ * (or after the last ask), at most OMC_CACHE_WARM_MAX times (one by default). It stops at the cap, 30 minutes after the turn, at a miss, and
  * at the next request of the main loop; the next turn arms it again. The answer never reaches the history. Off unless the switch is 1.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -52,12 +53,30 @@ describe('OMC_CACHE_WARM=1 keeps the prompt cache warm after a turn of the main 
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(T0); });
   afterEach(() => { vi.useRealTimers(); });
 
-  it('asks a fork every 270 s and at most 6 times within 30 minutes of silence, with the warm prompt', async () => {
+  it('asks once by default, 270 s after the start of the last request, with the warm prompt', async () => {
     const host = hostWith({ OMC_CACHE_WARM: '1' });
+    await turn(hooksWith(), host, WROTE_5M);
+    await vi.advanceTimersByTimeAsync(30 * MIN);
+    expect(host.forkAt).toEqual(sec(270));
+    expect(host.calls.fork).toEqual([{ prompt: PROMPT }]);
+  });
+
+  it('with OMC_CACHE_WARM_MAX=6 asks every 270 s and at most 6 times within 30 minutes of silence', async () => {
+    const host = hostWith({ OMC_CACHE_WARM: '1', OMC_CACHE_WARM_MAX: '6' });
     await turn(hooksWith(), host, WROTE_5M);
     await vi.advanceTimersByTimeAsync(30 * MIN);
     expect(host.forkAt).toEqual(sec(270, 540, 810, 1080, 1350, 1620));
     expect(host.calls.fork).toEqual(Array(6).fill({ prompt: PROMPT }));
+  });
+
+  it('a request that runs 200 s asks once, 270 s after its start, before its TTL ends', async () => {
+    const host = hostWith({ OMC_CACHE_WARM: '1' });
+    const handlers = hooksWith();
+    const slow = { [Symbol.asyncIterator]: () => ({ next: async () => { await vi.advanceTimersByTimeAsync(200 * 1000); return { done: true, value: { usage: WROTE_5M } }; } }) };
+    for await (const event of handlers['turn.step'](host.$, {}, () => slow)) throw new Error(`unexpected step event ${event}`);
+    await handlers['turn.complete'](host.$, { isAborted: false }, async () => 'ok');
+    await vi.advanceTimersByTimeAsync(30 * MIN);
+    expect(host.forkAt).toEqual(sec(270));
   });
 
   it('stops at OMC_CACHE_WARM_MAX asks', async () => {
@@ -68,14 +87,14 @@ describe('OMC_CACHE_WARM=1 keeps the prompt cache warm after a turn of the main 
   });
 
   it('asks at 90 % of OMC_CACHE_WARM_TTL_S and stops 30 minutes after the turn', async () => {
-    const host = hostWith({ OMC_CACHE_WARM: '1', OMC_CACHE_WARM_TTL_S: '600' });
+    const host = hostWith({ OMC_CACHE_WARM: '1', OMC_CACHE_WARM_TTL_S: '600', OMC_CACHE_WARM_MAX: '6' });
     await turn(hooksWith(), host, WROTE_5M);
     await vi.advanceTimersByTimeAsync(60 * MIN);
     expect(host.forkAt).toEqual(sec(540, 1080, 1620));
   });
 
   it('a turn of the user restarts the window: a second turn gives six more asks', async () => {
-    const host = hostWith({ OMC_CACHE_WARM: '1' });
+    const host = hostWith({ OMC_CACHE_WARM: '1', OMC_CACHE_WARM_MAX: '6' });
     const handlers = hooksWith();
     await turn(handlers, host, WROTE_5M);
     await vi.advanceTimersByTimeAsync(810 * 1000);
@@ -89,7 +108,7 @@ describe('OMC_CACHE_WARM=1 keeps the prompt cache warm after a turn of the main 
     ['a read below the write', { cache_read_input_tokens: 1000, cache_creation_input_tokens: 5000 }],
     ['no usage at all', undefined],
   ])('stops at the first miss (%s) until the next turn', async (_name, usage) => {
-    const host = hostWith({ OMC_CACHE_WARM: '1' }, () => ({ isAnswered: true, text: 'OK', usage }));
+    const host = hostWith({ OMC_CACHE_WARM: '1', OMC_CACHE_WARM_MAX: '6' }, () => ({ isAnswered: true, text: 'OK', usage }));
     await turn(hooksWith(), host, WROTE_5M);
     await vi.advanceTimersByTimeAsync(30 * MIN);
     expect(host.forkAt).toEqual(sec(270));
@@ -126,7 +145,7 @@ describe('OMC_CACHE_WARM=1 keeps the prompt cache warm after a turn of the main 
     await turn(hooksWith(), host, WROTE_5M);
     const before = host.$.session.messages.mock.calls.length;
     await vi.advanceTimersByTimeAsync(30 * MIN);
-    expect(host.forkAt).toHaveLength(6);
+    expect(host.forkAt).toHaveLength(1);
     expect(host.$.session.messages.mock.calls.length).toBe(before);
   });
 

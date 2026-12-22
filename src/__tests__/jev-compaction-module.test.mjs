@@ -3124,7 +3124,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_STEP_LABELS', '1', (c) => c.stepLabels, true, false],
     ['OMC_CACHE_WARM', '1', (c) => c.cacheWarm, true, false],
     ['OMC_CACHE_WARM_TTL_S', '600', (c) => c.cacheWarmTtl, 600, 300],
-    ['OMC_CACHE_WARM_MAX', '3', (c) => c.cacheWarmMax, 3, 6],
+    ['OMC_CACHE_WARM_MAX', '3', (c) => c.cacheWarmMax, 3, 1],
     ['OMC_REQUEST_COMPRESS', '1', (c) => c.requestCompress, true, false],
     ['OMC_JEV_COMPACT_PASTE_MIN_CHARS', '1234', (c) => c.pasteMinChars, 1234, 2000],
     ['OMC_JEV_COMPACT_PASTE_MAX_CHARS', '99999', (c) => c.pasteMaxChars, 99999, 30000],

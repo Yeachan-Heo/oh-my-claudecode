@@ -104,12 +104,14 @@ export function stepLabelOf(answer) {
 // The keep-warm of the prompt cache (OMC_CACHE_WARM=1): the idea comes from opencode (MIT), services/site/src/docs/content/br/warming.mdx.
 export const CACHE_WARM_PROMPT = 'Reply OK. No tools.';
 export const CACHE_WARM_TTL_S = 300;
-export const CACHE_WARM_MAX = 6;
+export const CACHE_WARM_MAX = 1;
+// The clock of the keep-warm looks at the pause this often; cacheWarmAskDue decides whether an ask goes out.
+export const CACHE_WARM_TICK_MS = 10000;
 export const CACHE_WARM_WINDOW_MS = 30 * 60000;
 // The bound on one keep-warm request: the length of a model answer.
 export const CACHE_WARM_MS = 60000;
 
-/** The interval between two keep-warm asks: 90 % of the TTL, in milliseconds. */
+/** The gap of a keep-warm ask: 90 % of the TTL, in milliseconds. */
 export function cacheWarmIntervalMs(ttlS) {
   return Math.round(ttlS * 900);
 }
@@ -129,6 +131,12 @@ export function cacheWarmMiss(usage) {
 /** Whether another ask may go out in this pause: fewer than `max` asks so far, and within CACHE_WARM_WINDOW_MS of the turn that began it. */
 export function cacheWarmDue({ count, turnEnd }, now, max) {
   return count < max && now - turnEnd <= CACHE_WARM_WINDOW_MS;
+}
+
+/** Whether a keep-warm ask is due: the gap of cacheWarmIntervalMs after the later of the start of the last request of the main loop and the last ask. */
+export function cacheWarmAskDue({ mainStart, lastAsk }, now, ttlS) {
+  const from = Math.max(mainStart ?? -Infinity, lastAsk ?? -Infinity);
+  return Number.isFinite(from) && now - from >= cacheWarmIntervalMs(ttlS);
 }
 
 /** The body of an engine request as an object, or null when the text is not JSON or has no messages array. */
