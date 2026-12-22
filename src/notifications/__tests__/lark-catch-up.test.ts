@@ -160,7 +160,7 @@ describe("Lark inbox catch-up", () => {
     expect(listItems(stateDir, "project").map((item) => item.messageId)).toEqual(["om_owner"]);
   });
 
-  it("writes no route cursor when no message of the page has a usable create time", async () => {
+  it("reports a null cursor when no message of the page has a usable create time", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
