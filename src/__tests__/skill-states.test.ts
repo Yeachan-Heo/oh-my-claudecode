@@ -152,6 +152,21 @@ describe('skill states resolver (scripts/lib/skill-states.mjs)', () => {
     expect(skillStateOf('tdd', lists)).toEqual({ state: 'off', by: 'disabled' });
   });
 
+  it('reads the project file at the repository root when the working directory is a subdirectory of it', () => {
+    mkdirSync(join(project, '.git'));
+    writeJson(join(project, '.omc', 'config.json'), { skills: { disabled: ['tdd'] } });
+    const lists = resolveSkillStates({ configDir, cwd: join(project, 'src') });
+
+    expect(skillStateOf('tdd', lists)).toEqual({ state: 'off', by: 'disabled' });
+  });
+
+  it('reads a config file that starts with a UTF-8 byte order mark', () => {
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, '.omc-config.json'), '\uFEFF{"skills":{"disabled":["tdd"]}}');
+
+    expect(skillStateOf('tdd', resolve())).toEqual({ state: 'off', by: 'disabled' });
+  });
+
   it('keeps every skill on when no list is configured', () => {
     expect(skillStateOf('deep-interview', resolve())).toEqual({ state: 'on', by: null });
   });
@@ -477,6 +492,16 @@ describe('omc skills command (src/cli/commands/skill-states.ts)', () => {
 
     expect(readUserSkills().defaultDisabled).toEqual(['ralph']);
     expect(readUserSkills().enabled).toEqual([]);
+  });
+
+  it('writes the project file at the repository root when the working directory is a subdirectory of it', async () => {
+    mkdirSync(join(project, '.git'));
+    mkdirSync(join(project, 'src'), { recursive: true });
+    await skillStatesCommand(['disable', 'tdd', '--scope', 'project'], { cwd: join(project, 'src') });
+
+    const written = JSON.parse(readFileSync(join(project, '.omc', 'config.json'), 'utf-8')) as { skills: Record<string, string[]> };
+    expect(written.skills.disabled).toEqual(['tdd']);
+    expect(existsSync(join(project, 'src', '.omc'))).toBe(false);
   });
 
   it('writes the project file under the working directory with --scope project', async () => {

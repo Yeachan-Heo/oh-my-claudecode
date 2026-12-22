@@ -175,7 +175,7 @@ function ownSkillOrCommandExists(name, options) {
 }
 
 export function skillStateConfigPath(scope, options = {}) {
-  if (scope === 'project') return join(options.cwd ?? process.cwd(), '.omc', 'config.json');
+  if (scope === 'project') return join(skillProjectRoot(options.cwd ?? process.cwd()), '.omc', 'config.json');
   return join(options.configDir ?? getClaudeConfigDir(), '.omc-config.json');
 }
 
@@ -190,7 +190,7 @@ function readConfigFile(path) {
   }
   let config;
   try {
-    config = JSON.parse(text);
+    config = JSON.parse(stripLeadingUtf8Bom(text));
   } catch {
     throw new SkillStateConfigError(`${path} is not valid JSON`);
   }
