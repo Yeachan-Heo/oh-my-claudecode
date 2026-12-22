@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -58,6 +58,9 @@ describe('pr-watch hooks, through run.cjs', () => {
     const home = join(base, 'home');
     root = join(home, 'state', 'pr-watch');
     mkdirSync(proj, { recursive: true });
+    // A real workspace anchor: SessionStart takes its no-workspace path (validateCwd in session-start.mjs) for a directory
+    // without a .git or .omc-workspace marker, and that path never peeks the watch events.
+    execFileSync('git', ['init', '-q', proj]);
     mkdirSync(home, { recursive: true });
     env = {
       PATH: process.env.PATH,
