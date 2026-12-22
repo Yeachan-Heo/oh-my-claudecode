@@ -16,22 +16,29 @@ import { mkdirSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { classifyDelegateTool, DELEGATE_CONFIG_RELATIVE_PATH, readDelegateConfig } from './delegate-config.mjs';
 import { appendRegularFile } from './regular-file.mjs';
+import { walkKernelPath, WRITE_TOOLS } from './kernel-path.mjs';
 import { resolveJevLogMaxBytes, rotateJevLog } from '../jev-resolve.mjs';
 
 const LEVEL_1_SEND_REASON = '[DELEGATE] level 1 allows read and draft only';
 const JOURNALED_CLASSES = new Set(['send', 'draft', 'admin', 'hardBlock']);
-const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-const DELEGATE_FILE_SUFFIX = sep + DELEGATE_CONFIG_RELATIVE_PATH;
-const DELEGATE_FILE_REASON = '[DELEGATE] the delegate file .omc/delegate.jsonc is changed outside the session only';
+const SHELL_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
+const DELEGATE_FILE_NAME = 'delegate.jsonc';
+const DELEGATE_FILE_SUFFIX = (sep + DELEGATE_CONFIG_RELATIVE_PATH).toLowerCase();
+const DELEGATE_FILE_REASON = '[DELEGATE] the delegate file .omc/delegate.jsonc is changed outside the session only. A shell command that names it is refused too, even to read it: read the file with the Read tool.';
 
-// A write tool aimed at the delegate file, or a Bash command that names it: the file is changed outside the session only.
+// A write tool aimed at the delegate file, or a shell tool (Bash, Monitor, PowerShell) whose command names it, in any case: the file
+// is changed outside the session only. A write target is compared where the kernel reaches it (links followed, and the file need not
+// exist yet); when the walk fails, the path as written is compared. The shell match is by name only: a command that reaches the file
+// another way is not caught, and the permission rules are the boundary there.
 function namesDelegateFile(toolName, data, cwd) {
   const input = data?.tool_input ?? data?.toolInput ?? {};
   if (WRITE_TOOLS.has(toolName)) {
     const target = input.file_path ?? input.notebook_path;
-    return typeof target === 'string' && resolve(cwd, target).endsWith(DELEGATE_FILE_SUFFIX);
+    if (typeof target !== 'string') return false;
+    const path = resolve(cwd, target);
+    return (walkKernelPath(path, cwd) ?? path).toLowerCase().endsWith(DELEGATE_FILE_SUFFIX);
   }
-  if (toolName === 'Bash') return typeof input.command === 'string' && input.command.includes('delegate.jsonc');
+  if (SHELL_TOOLS.has(toolName)) return typeof input.command === 'string' && input.command.toLowerCase().includes(DELEGATE_FILE_NAME);
   return false;
 }
 

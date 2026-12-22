@@ -4,7 +4,7 @@
  * scripts/lib/delegate-guard.mjs; the hook test runs scripts/pre-tool-enforcer.mjs as Claude Code does.
  */
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import process from 'node:process';
@@ -203,6 +203,16 @@ describe('delegate guard in the PreToolUse hook (sub-step 2)', () => {
     expect(auditRows(project)).toBeNull();
   });
 
+  it('denies a Monitor command that names the delegate file through the hook output', async () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+    const command = "echo '{\"level\":3}' > .omc/delegate.jsonc";
+    const output = await runHook(project, { tool_name: 'Monitor', tool_input: { command } });
+    expect(output.hookSpecificOutput).toMatchObject({
+      permissionDecision: 'deny',
+      permissionDecisionReason: expect.stringContaining('changed outside the session only'),
+    });
+  });
+
   it('finds the delegate file from a subdirectory of its git working tree', async () => {
     const project = makeProject({ level: 1, tools: TOOLS });
     execFileSync('git', ['init', '-q'], { cwd: project.cwd });
@@ -244,6 +254,30 @@ describe('delegate file lookup and self-protection', () => {
     }
     const command = "echo '{\"level\":3}' > .omc/delegate.jsonc";
     expect(delegateGuardDenial('Bash', { tool_input: { command } }, options(project))).toContain('changed outside the session only');
+    expect(delegateGuardDenial('Bash', { tool_input: { command: 'cat .omc/delegate.jsonc' } }, options(project))).toContain('Read tool');
+  });
+
+  it('refuses a PowerShell command that names the delegate file', () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+    const command = "Set-Content -Path .omc/delegate.jsonc -Value '{\"level\":3}'";
+    expect(delegateGuardDenial('PowerShell', { tool_input: { command } }, options(project))).toContain('changed outside the session only');
+  });
+
+  it('refuses a write through a link that reaches the delegate directory, before the file exists', () => {
+    const project = makeProject(undefined);
+    symlinkSync(join(project.cwd, '.omc'), join(project.cwd, 'cfg'), 'dir');
+    expect(delegateGuardDenial('Write', { tool_input: { file_path: join('cfg', 'delegate.jsonc') } }, options(project))).toContain('changed outside the session only');
+  });
+
+  it('refuses a write to the delegate file whatever the case of its name, and a shell command that names it in any case', () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+    expect(delegateGuardDenial('Write', { tool_input: { file_path: join(project.cwd, '.omc', 'DELEGATE.JSONC') } }, options(project))).toContain('changed outside the session only');
+    expect(delegateGuardDenial('Bash', { tool_input: { command: 'echo x > .omc/DELEGATE.JSONC' } }, options(project))).toContain('changed outside the session only');
+  });
+
+  it('lets a plain Bash command through', () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+    expect(delegateGuardDenial('Bash', { tool_input: { command: 'git status' } }, options(project))).toBeNull();
   });
 
   it('leaves writes to other files alone', () => {

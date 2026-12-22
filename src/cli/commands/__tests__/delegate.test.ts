@@ -169,6 +169,17 @@ describe('omc delegate check (sub-step 4)', () => {
     expect(JSON.parse(logged.join('\n')).missing).toEqual(['sandbox', 'guard']);
   });
 
+  it('reads the standing orders, the settings and the policy from the directory of the delegate file, not from the directory it runs in', () => {
+    mkdirSync(join(root, '.git'));
+    writeConfig({ ...LEVEL3, hardBlocks: ['mcp__gmail__export*'] });
+    enableSandboxAndGuard();
+    writeFileSync(join(root, '.omc', 'standing-orders.md'), '# orders\n');
+    const sub = join(root, 'src', 'deep');
+    mkdirSync(sub, { recursive: true });
+    expect(delegateCheckCommand({ cwd: sub, evidence: evidence() })).toBe(0);
+    expect(JSON.parse(logged.join('\n'))).toMatchObject({ ok: true, missing: [] });
+  });
+
   it('prints the permission rules of the file as it stands', () => {
     writeConfig({ level: 2, tools: { read: ['mcp__gmail__search*'], send: ['mcp__gmail__send*'] }, hardBlocks: ['mcp__gmail__export*'] });
     expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(0);
