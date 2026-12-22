@@ -143,10 +143,9 @@ describe('background model: endpoint backend', () => {
     }
   });
 
-  it('the first call names every remote profile of the pool, a fallback that is not reached included', async () => {
+  it('the first call records every remote profile of the pool in the state directory, a fallback that is not reached included', async () => {
     const b = box();
     const srv = await server();
-    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {
       const file = join(b.root, 'endpoints.jsonc');
       writeFileSync(file, JSON.stringify({
@@ -158,9 +157,10 @@ describe('background model: endpoint backend', () => {
         },
       }));
       await completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold });
-      expect(write.mock.calls.map(([text]) => String(text)).join('')).toContain('endpoint profile "remote"');
+      const first = JSON.parse(readFileSync(join(b.root, 'state', 'endpoint-first-use.json'), 'utf8'));
+      expect(first.remote).toMatchObject({ baseUrl: 'https://example.test/v1', purpose: 'test' });
+      expect(first.main).toBeUndefined();
     } finally {
-      write.mockRestore();
       await srv.close();
     }
   });
