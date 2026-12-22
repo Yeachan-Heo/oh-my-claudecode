@@ -160,9 +160,9 @@ function startProcessResume(profile) {
   const entry = accountsOf(profile).find((item) => item.id === resume.account);
   const read = obtainKey(keySourcesOf(entry.key), process.env);
   if (!read.key) fail(3, mask(read.error));
-  resumeOn(profile, process.env, resume.account, resume.session);
   const claude = settingsLib.resolveClaudeBinary(profile, process.env, __filename);
   if (!claude) fail(127, 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or profile.claudeBinary)');
+  resumeOn(profile, process.env, resume.account, resume.session);
   const env = {
     ...withoutGatewayEnv(process.env),
     CLAUDE_CODE_OAUTH_TOKEN: read.key,

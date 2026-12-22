@@ -109,6 +109,13 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.called).toBe(false);
   });
 
+  it('(U5) process transport with no usable claude binary: exit 127 and the account state is not written (the session is not pinned for a start that never ran)', () => {
+    const f = fixture({ transport: 'process' });
+    const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt'], { OMC_PROVIDER_CLAUDE_BIN: join(f.dir, 'missing-claude') });
+    expect(r.status).toBe(127);
+    expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+  });
+
   it('(1) a profile with the pool switched off: exit 2, claude not called, no settings copy', () => {
     const f = fixture({ pool: false });
     const r = f.run(['--bg', '--settings', f.original, 'prompt']);
