@@ -65,11 +65,12 @@ describe('compressToolOutput: log results', () => {
     }
   });
 
-  it('returns null for the same log cut to 3 KB', () => {
-    const cut = readFixture('pytest-log.txt').split('\n').slice(0, 50).join('\n') + '\n';
+  it('returns null below 4 KiB, although the saving would be over 1 KiB and 20%', () => {
+    // 150 lines of 20 B (3 149 B): 100 would be omitted, about 2 KB, so only the 4 KiB floor refuses the text.
+    const text = fixedLines(150, 20);
 
-    expect(bytes(cut)).toBeLessThan(4096);
-    expect(compressToolOutput({ toolName: 'Bash', text: cut })).toBeNull();
+    expect(bytes(text)).toBeLessThan(4096);
+    expect(compressToolOutput({ toolName: 'Bash', text })).toBeNull();
   });
 
   it('returns null when the saving is under 1 KiB, at about 22% of the input', () => {
@@ -267,17 +268,31 @@ describe('compressToolOutput: diff results', () => {
   });
 });
 
+describe('compressToolOutput: a banner line is not a diff', () => {
+  it('cuts a log that follows a --- banner as a log, with its head and tail', () => {
+    const lines = Array.from({ length: 200 }, (_, i) => `step ${String(i).padStart(3, '0')} ${'.'.repeat(60)}`);
+    const result = compressToolOutput({ toolName: 'Bash', text: ['--- build log ---', ...lines].join('\n') + '\n' });
+
+    expect(result).not.toBeNull();
+    expect(result!.kind).toBe('log');
+    expect(result!.text.startsWith(`--- build log ---\n${lines[0]}\n`)).toBe(true);
+    expect(result!.text).toContain(lines[199]);
+  });
+});
+
 describe('compressToolOutput: refusals', () => {
   it.each(['Read', 'Edit', 'Write', 'NotebookEdit'])('never compresses a %s result', (toolName) => {
     expect(compressToolOutput({ toolName, text: readFixture('pytest-log.txt') })).toBeNull();
   });
 
   it('does not compress its own output again', () => {
-    const result = compressToolOutput({ toolName: 'Bash', text: readFixture('pytest-log.txt') });
-    const marked = result!.text + compressedMarker({ originalBytes: 57057, compressedBytes: bytes(result!.text), kind: 'log', path: '/state/x/y.txt' });
+    // 200 lines of 65 B: over 4 KiB and far above the 20% floor, so only the marker can refuse the text.
+    const plain = fixedLines(200);
+    const marked = plain + '\n' + compressedMarker({ originalBytes: bytes(plain), compressedBytes: 1000, kind: 'log', path: '/state/x/y.txt' });
 
+    expect(compressToolOutput({ toolName: 'Bash', text: plain })).not.toBeNull();
     expect(isCompressedOutput(marked)).toBe(true);
-    expect(isCompressedOutput(readFixture('pytest-log.txt'))).toBe(false);
+    expect(isCompressedOutput(plain)).toBe(false);
     expect(compressToolOutput({ toolName: 'Bash', text: marked })).toBeNull();
   });
 

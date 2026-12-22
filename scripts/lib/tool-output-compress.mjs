@@ -45,6 +45,11 @@ const PATH_LIKE = /[\\/]|\.[A-Za-z][A-Za-z0-9]*$|^[A-Za-z_][\w.-]*$/;
 const COMMIT_LINE = /^commit [0-9a-f]{7,40}\b/;
 const DIFF_HEADER = /^(diff --git |index |--- |\+\+\+ |@@ )/;
 const DIFF_CHANGE = /^[+-]/;
+// A diff starts with `diff --git `, with a hunk `@@ -<n>`, or with a `--- ` line followed by `+++ `. A banner such as
+// `--- build log ---` before a log does not start a diff.
+const DIFF_START = /^(diff --git |@@ -\d)/;
+const startsDiff = (lines, i) =>
+  DIFF_START.test(lines[i]) || (lines[i].startsWith('--- ') && (lines[i + 1] ?? '').startsWith('+++ '));
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
@@ -167,7 +172,7 @@ function detectKind(lines) {
   if (nonEmpty.length === 0) return 'log';
   const first = nonEmpty[0];
   const diffLines = nonEmpty.filter((line) => DIFF_HEADER.test(line) || DIFF_CHANGE.test(line)).length;
-  if (DIFF_HEADER.test(first) || COMMIT_LINE.test(first) || diffLines * 2 > nonEmpty.length) return 'diff';
+  if (startsDiff(lines, lines.indexOf(first)) || COMMIT_LINE.test(first) || diffLines * 2 > nonEmpty.length) return 'diff';
   const hits = nonEmpty.filter((line) => hitPath(line) !== null).length;
   return hits * 5 >= nonEmpty.length * 4 ? 'search' : 'log';
 }
@@ -199,7 +204,7 @@ function cutSearch(lines) {
     const file = hitPath(line);
     if (file === null) {
       if (ERROR_LINE.test(line) || SUMMARY_LINE.test(line)) kept.push(line);
-      else otherOmitted++;
+      else if (line !== '') otherOmitted++;
       continue;
     }
     if (!hitsByFile.has(file)) {
