@@ -15,7 +15,8 @@
  * interstitials that look like success.
  */
 
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -50,7 +51,10 @@ const FEED_TYPES = ['application/rss+xml', 'application/atom+xml'];
 const TEXT_MAX_CHARS = 100_000;
 // Wayback rewrites a link inside a copy to /web/<timestamp>/<original url>.
 const WAYBACK_LINK_PATH = /^\/web\/\d{14}[a-z_]*\/(https?:\/\/.*)$/i;
-const PRIVATE_HOST = /^(localhost|.*\.localhost|0\.0\.0\.0|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|\[::1\]|\[f[cd][0-9a-f]{2}:.*\]|\[fe80:.*\])$/i;
+const PRIVATE_HOST = /^(localhost|.*\.localhost|0\.0\.0\.0|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|\[::1\]|\[f[cd][0-9a-f]{2}:.*\]|\[fe80:.*\])$/i;
+// Names that resolve only inside a network: multicast DNS, a private DNS zone, or a home or corporate suffix.
+const INTERNAL_SUFFIX = /\.(local|internal|lan|corp|home|home\.arpa|intranet|localdomain)$/i;
+const JINA_TITLE_LINE = /^\s*Title:([^\n]*)/;
 const decoder = new TextDecoder();
 
 function isHttpUrl(value) {
@@ -76,17 +80,22 @@ export function refusalReason(url, { allowPrivate = false } = {}) {
   }
   if (parsed.username !== '' || parsed.password !== '') return 'refused: the URL carries credentials';
   if (parsed.search !== '') return 'refused: the URL has a query string, which may carry a token or a signature';
-  if (PRIVATE_HOST.test(parsed.hostname)) return 'refused: the host is private or local';
-  if (!parsed.hostname.includes('.')) return 'refused: the host has no dot, so it is an intranet name';
+  if (parsed.hash !== '') return 'refused: the URL has a fragment, which may carry a token';
+  // A trailing dot names the same host (`localhost.` is `localhost`), so the host is read without it.
+  const host = parsed.hostname.replace(/\.$/, '');
+  if (PRIVATE_HOST.test(host) || INTERNAL_SUFFIX.test(host)) return 'refused: the host is private or local';
+  if (!host.includes('.')) return 'refused: the host has no dot, so it is an intranet name';
   return null;
 }
 
-async function get(fetchImpl, url, headers = {}) {
+/** One GET. Its timeout is the route timeout, capped at the time left in the budget (ctx.deadline). */
+async function get(ctx, url, headers = {}) {
+  const left = ctx.deadline - ctx.now();
   try {
-    const res = await fetchImpl(url, {
+    const res = await ctx.fetch(url, {
       headers: { 'user-agent': USER_AGENT, ...headers },
       redirect: 'follow',
-      signal: AbortSignal.timeout(ROUTE_TIMEOUT_MS),
+      signal: AbortSignal.timeout(Math.max(1, Math.min(ROUTE_TIMEOUT_MS, left))),
     });
     return { status: res.status, bytes: new Uint8Array(await res.arrayBuffer()), source: res.url || url };
   } catch {
@@ -94,15 +103,24 @@ async function get(fetchImpl, url, headers = {}) {
   }
 }
 
-function pageTitle(text) {
-  const match = TITLE_RE.exec(text.slice(0, TITLE_SCAN_CHARS));
+/** True when the time budget is spent; the caller then starts no further request. */
+function outOfBudget(ctx) {
+  if (ctx.now() <= ctx.deadline) return false;
+  if (ctx.tried.at(-1) !== 'budget:exhausted') ctx.tried.push('budget:exhausted');
+  return true;
+}
+
+/** The page title: from <title> in HTML, from the leading `Title:` line in the markdown that Jina returns. */
+function pageTitle(text, route) {
+  const head = text.slice(0, TITLE_SCAN_CHARS);
+  const match = route === 'jina' ? JINA_TITLE_LINE.exec(head) : TITLE_RE.exec(head);
   return match ? match[1].replace(/\s+/g, ' ').trim().toLowerCase() : '';
 }
 
 /** Return a rejection reason for a body, or null when it looks like real content. */
 export function validateBody(bytes, route, targetUrl) {
   const text = decoder.decode(bytes);
-  const title = pageTitle(text);
+  const title = pageTitle(text, route);
   const small = bytes.length < SMALL_BODY_BYTES;
   if (RATE_LIMIT_RE.test(title) || (small && RATE_LIMIT_RE.test(text))) return 'rate_limited';
   if (bytes.length < MIN_BODY_BYTES[route]) return `body_too_small:${bytes.length}<${MIN_BODY_BYTES[route]}`;
@@ -139,7 +157,7 @@ function closestSnapshot(bytes) {
 async function tryWayback(url, ctx) {
   let snapshotUrl = null;
   let timestamp = null;
-  const discovery = await get(ctx.fetch, `https://archive.org/wayback/available?url=${encodeURIComponent(url)}`);
+  const discovery = await get(ctx, `https://archive.org/wayback/available?url=${encodeURIComponent(url)}`);
   if (discovery.status === 200) {
     const closest = closestSnapshot(discovery.bytes);
     if (closest?.available && closest.url) {
@@ -149,7 +167,8 @@ async function tryWayback(url, ctx) {
   }
   // The discovery API rate-limits far more than snapshot serving; /web/2/ redirects to the newest snapshot.
   snapshotUrl ??= `https://web.archive.org/web/2/${url}`;
-  const copy = await get(ctx.fetch, snapshotUrl);
+  if (outOfBudget(ctx)) return null;
+  const copy = await get(ctx, snapshotUrl);
   const reason = rejection(copy, 'wayback', url);
   if (reason) {
     ctx.tried.push(`wayback:${reason}`);
@@ -161,7 +180,8 @@ async function tryWayback(url, ctx) {
 
 async function tryArchiveToday(url, ctx) {
   for (const host of ARCHIVE_TODAY_HOSTS) {
-    const copy = await get(ctx.fetch, `https://${host}/newest/${url}`);
+    if (outOfBudget(ctx)) return null;
+    const copy = await get(ctx, `https://${host}/newest/${url}`);
     const reason = rejection(copy, 'archive_today', url);
     if (reason) {
       ctx.tried.push(`${host}:${reason}`);
@@ -176,7 +196,7 @@ async function tryArchiveToday(url, ctx) {
 async function tryJina(url, ctx) {
   const key = ctx.env.JINA_API_KEY;
   if (!key) return null;
-  const copy = await get(ctx.fetch, `https://r.jina.ai/${url}`, { Authorization: `Bearer ${key}` });
+  const copy = await get(ctx, `https://r.jina.ai/${url}`, { Authorization: `Bearer ${key}` });
   const reason = rejection(copy, 'jina', url);
   if (reason) {
     ctx.tried.push(`jina:${reason}`);
@@ -194,14 +214,10 @@ const ROUTES = [tryWayback, tryArchiveToday, tryJina];
 export async function recoverPage(url, { fetch = globalThis.fetch, env = process.env, now = Date.now } = {}) {
   if (!isHttpUrl(url)) throw new TypeError('recoverPage: URL must start with http:// or https://');
   const tried = [];
-  const ctx = { fetch, env, tried };
-  const deadline = now() + BUDGET_MS;
+  const ctx = { fetch, env, tried, now, deadline: now() + BUDGET_MS };
   let hit = null;
   for (const route of ROUTES) {
-    if (now() > deadline) {
-      tried.push('budget:exhausted');
-      break;
-    }
+    if (outOfBudget(ctx)) break;
     hit = await route(url, ctx);
     if (hit) break;
   }
@@ -296,7 +312,17 @@ async function main(argv) {
   return result.code;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+// import.meta.url is the real path of this file, so argv[1] is compared through realpath: a symlinked directory on the
+// script path is still the entry. A process with no script path (node -e importing this file) is not the entry.
+function isCliEntry() {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+if (isCliEntry()) {
   main(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code;

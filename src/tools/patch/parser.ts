@@ -139,6 +139,8 @@ function parseHunks(lines: string[], start: number): { hunks: PatchHunk[]; next:
     const text = lines[i];
     const lineNo = i + 1;
     if (text === '') {
+      // The whole run of blank lines is read once: it ends at a boundary (not context), is skipped after End of File, or is
+      // context of the current hunk. Scanning it again for every blank line would make a long run quadratic.
       let j = i;
       while (j < lines.length && lines[j] === '') j++;
       if (j >= lines.length || isBoundary(lines[j])) {
@@ -146,9 +148,17 @@ function parseHunks(lines: string[], start: number): { hunks: PatchHunk[]; next:
         break;
       }
       if (hunk !== null && hunk.eof) {
-        i++;
+        i = j;
         continue;
       }
+      for (; i < j; i++) {
+        if (hunk === null) {
+          hunk = newHunk(i + 1, undefined);
+          hunks.push(hunk);
+        }
+        addHunkLine(hunk, '', i + 1);
+      }
+      continue;
     }
     if (text.startsWith('@@')) {
       hunk = newHunk(lineNo, text.slice(2).trim() || undefined);

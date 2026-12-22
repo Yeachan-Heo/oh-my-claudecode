@@ -10,404 +10,54 @@
  * OMC state root.
  */
 
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { atomicWriteJsonSync, ensureDirSync } from '../../lib/atomic-write.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import {
+  GIT_FETCH_TIMEOUT_MS,
+  IntegrationBranchError,
+  git,
+  type GitRun,
+  isAncestor,
+  repositoryRoot,
+  resolveCommit,
+  resolveOptionalCommit,
+  resolveTree,
+  runGit,
+} from './git.js';
+import {
+  assertIgnoredPlan,
+  integrationUpstream,
+  isSymbolicRef,
+  planPathFor,
+  readPlan,
+  resolveRemoteRefMapping,
+  resolvedState,
+  writePlan,
+} from './plan.js';
+import type {
+  CandidateSource,
+  IntegrationPlan,
+  ResolvedRef,
+  ResolvedState,
+  SyncReceipt,
+} from './plan.js';
 
-export const PLAN_SCHEMA_VERSION = 'omc_integration_branch_plan_v0';
-const PLAN_FILE_NAME = 'integration-branch.json';
+export { IntegrationBranchError } from './git.js';
+export { configureIntegrationBranch, PLAN_SCHEMA_VERSION } from './plan.js';
+export type {
+  CandidateSource,
+  ConfigureOptions,
+  ConfigurePayload,
+  IntegrationPlan,
+  ResolvedRef,
+  ResolvedState,
+  SyncReceipt,
+} from './plan.js';
+
 const STATUS_SCHEMA_VERSION = 'omc_integration_branch_status_v0';
 const SYNC_SCHEMA_VERSION = 'omc_integration_branch_sync_v0';
-const ZERO_SHA = '0'.repeat(40);
-const GIT_TIMEOUT_MS = 60_000;
-const GIT_FETCH_TIMEOUT_MS = 300_000;
-const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
-
-export class IntegrationBranchError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'IntegrationBranchError';
-  }
-}
-
-export type CandidateSource = 'built' | 'incremental' | 'remote_reconciled' | 'supplied';
-
-export interface ResolvedRef {
-  ref: string;
-  sha: string;
-}
-
-export interface SyncReceipt {
-  base_sha: string;
-  integration_sha: string;
-  candidate_tree_sha: string;
-  candidate_source: CandidateSource;
-  /**
-   * Whether the integration head holds commits that a rebuild from the base, the upstream and the sources would not
-   * reproduce: those of a supplied candidate, and of a sync that started from such a head. Only a head without them is
-   * rebuilt freely. A receipt without the field counts as true.
-   */
-  carries_supplied: boolean;
-  sources: ResolvedRef[];
-}
-
-export interface IntegrationPlan {
-  schema_version: string;
-  base_ref: string;
-  integration_branch: string;
-  source_refs: string[];
-  last_sync: SyncReceipt | null;
-}
-
-export interface ResolvedState {
-  base: ResolvedRef;
-  integration: {
-    branch: string;
-    sha: string | null;
-    /** The configured upstream of the integration branch, when it has one. */
-    upstream: { remote: string; ref: string; sha: string | null } | null;
-  };
-  sources: ResolvedRef[];
-}
-
-export interface ConfigureOptions {
-  repoPath: string;
-  baseRef: string;
-  integrationBranch: string;
-  sourceRefs: readonly string[];
-  replace?: boolean;
-}
-
-export interface ConfigurePayload {
-  ok: true;
-  schema_version: string;
-  status: 'configured';
-  changed: boolean;
-  plan_file: string;
-  plan: IntegrationPlan;
-  resolved: ResolvedState;
-  write_boundary: string;
-}
-
-interface GitRun {
-  status: number;
-  stdout: string;
-  stderr: string;
-}
-
-/** Run git and return its exit status and output. Throws only when git cannot run or does not finish in time. */
-function runGit(cwd: string, args: readonly string[], timeoutMs = GIT_TIMEOUT_MS): GitRun {
-  const result = spawnSync('git', [...args], {
-    cwd,
-    encoding: 'utf8',
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-    maxBuffer: GIT_MAX_BUFFER_BYTES,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: timeoutMs,
-    windowsHide: true,
-  });
-  if (result.error) {
-    throw new IntegrationBranchError(`git ${args[0]} did not complete: ${result.error.message}`);
-  }
-  return { status: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
-}
-
-/** Run git and return trimmed stdout; a non-zero exit becomes an error with git's own message. */
-function git(cwd: string, args: readonly string[], timeoutMs?: number): string {
-  const run = runGit(cwd, args, timeoutMs);
-  if (run.status !== 0) {
-    throw new IntegrationBranchError(run.stderr.trim() || run.stdout.trim() || `git ${args[0]} failed`);
-  }
-  return run.stdout.trim();
-}
-
-function repositoryRoot(repoPath: string): string {
-  const run = runGit(resolve(repoPath), ['rev-parse', '--show-toplevel']);
-  if (run.status !== 0) {
-    throw new IntegrationBranchError(`not inside a git repository: ${repoPath}`);
-  }
-  return realpathSync(run.stdout.trim());
-}
-
-function planPathFor(repo: string): string {
-  return join(getOmcRoot(repo), PLAN_FILE_NAME);
-}
-
-/** Whether `path` lies inside `root`, both resolved lexically. */
-function isInside(root: string, path: string): boolean {
-  const relativePath = relative(resolve(root), resolve(path));
-  return relativePath !== '' && !isAbsolute(relativePath) && relativePath !== '..' && !relativePath.startsWith(`..${sep}`);
-}
-
-/**
- * The plan must be untracked, git-ignored state, so it can never be committed. A plan outside the repository cannot be
- * committed either, so it needs no ignore rule; it is accepted only under OMC_STATE_DIR, the state root the user chose.
- * A plan under another root, such as a workspace marker above the repositories, would be shared by several repositories.
- */
-function assertIgnoredPlan(repo: string, planPath: string): void {
-  if (!isInside(repo, planPath)) {
-    const stateDir = process.env.OMC_STATE_DIR;
-    if (stateDir && isInside(stateDir, planPath)) return;
-    throw new IntegrationBranchError(
-      'integration branch plan must live inside the repository, or under OMC_STATE_DIR (set it to a directory of its own)',
-    );
-  }
-  const relativePath = relative(repo, planPath);
-  const posixPath = relativePath.split(sep).join('/');
-  if (runGit(repo, ['ls-files', '--error-unmatch', '--', posixPath]).status === 0) {
-    throw new IntegrationBranchError('integration branch plan must be local ignored state, not a tracked file');
-  }
-  if (runGit(repo, ['check-ignore', '--quiet', '--', posixPath]).status !== 0) {
-    throw new IntegrationBranchError('integration branch plan must be ignored by the repository before use');
-  }
-}
-
-function validateBranchName(repo: string, name: string): string {
-  const normalized = name.trim();
-  if (normalized === '') {
-    throw new IntegrationBranchError('integration branch must not be empty');
-  }
-  if (runGit(repo, ['check-ref-format', '--branch', normalized]).status !== 0) {
-    throw new IntegrationBranchError(`invalid integration branch name: ${normalized}`);
-  }
-  return normalized;
-}
-
-function resolveCommit(repo: string, ref: string): string {
-  const run = runGit(repo, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
-  if (run.status !== 0) {
-    throw new IntegrationBranchError(`ref \`${ref}\` does not resolve to a commit`);
-  }
-  return run.stdout.trim();
-}
-
-function resolveOptionalCommit(repo: string, ref: string): string | null {
-  const run = runGit(repo, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
-  return run.status === 0 ? run.stdout.trim() : null;
-}
-
-function resolveTree(repo: string, commitSha: string): string {
-  return git(repo, ['rev-parse', '--verify', `${commitSha}^{tree}`]);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function stringField(record: Record<string, unknown>, key: string): string {
-  const value = record[key];
-  if (typeof value !== 'string') {
-    throw new IntegrationBranchError(`integration branch plan field \`${key}\` must be a string`);
-  }
-  return value;
-}
-
-function normalizeSourceRefs(values: unknown[]): string[] {
-  const refs = values
-    .map((ref) => {
-      if (typeof ref !== 'string') {
-        throw new IntegrationBranchError('integration branch plan requires string list `source_refs`');
-      }
-      return ref.trim();
-    })
-    .filter((ref) => ref !== '');
-  if (refs.length === 0) {
-    throw new IntegrationBranchError('at least one source branch is required');
-  }
-  if (new Set(refs).size !== refs.length) {
-    throw new IntegrationBranchError('source branches must be unique and ordered');
-  }
-  return refs;
-}
-
-function parseResolvedRefs(value: unknown): ResolvedRef[] {
-  if (!Array.isArray(value)) {
-    throw new IntegrationBranchError('`last_sync.sources` must be a list');
-  }
-  return value.map((item) => {
-    if (!isRecord(item)) {
-      throw new IntegrationBranchError('`last_sync.sources` entries must be objects');
-    }
-    return { ref: stringField(item, 'ref'), sha: stringField(item, 'sha') };
-  });
-}
-
-const CANDIDATE_SOURCES: readonly CandidateSource[] = ['built', 'incremental', 'remote_reconciled', 'supplied'];
-
-function parseReceipt(value: unknown): SyncReceipt | null {
-  if (value === undefined || value === null) {
-    return null;
-  }
-  if (!isRecord(value)) {
-    throw new IntegrationBranchError('`last_sync` must be an object or null');
-  }
-  const candidateSource = stringField(value, 'candidate_source');
-  const source = CANDIDATE_SOURCES.find((known) => known === candidateSource);
-  if (source === undefined) {
-    throw new IntegrationBranchError(`\`last_sync.candidate_source\` is not known: ${candidateSource}`);
-  }
-  return {
-    base_sha: stringField(value, 'base_sha'),
-    integration_sha: stringField(value, 'integration_sha'),
-    candidate_tree_sha: stringField(value, 'candidate_tree_sha'),
-    candidate_source: source,
-    carries_supplied: typeof value.carries_supplied === 'boolean' ? value.carries_supplied : true,
-    sources: parseResolvedRefs(value.sources),
-  };
-}
-
-function validatePlan(repo: string, raw: Record<string, unknown>): IntegrationPlan {
-  if (raw.schema_version !== PLAN_SCHEMA_VERSION) {
-    throw new IntegrationBranchError(`integration branch plan must use \`${PLAN_SCHEMA_VERSION}\``);
-  }
-  const baseRef = typeof raw.base_ref === 'string' ? raw.base_ref.trim() : '';
-  if (baseRef === '') {
-    throw new IntegrationBranchError('integration branch plan requires `base_ref`');
-  }
-  const integrationBranch = validateBranchName(repo, typeof raw.integration_branch === 'string' ? raw.integration_branch : '');
-  const sourceValue: unknown = raw.source_refs;
-  if (!Array.isArray(sourceValue)) {
-    throw new IntegrationBranchError('integration branch plan requires string list `source_refs`');
-  }
-  const sourceRefs = normalizeSourceRefs(sourceValue);
-  const integrationRef = `refs/heads/${integrationBranch}`;
-  if (baseRef === integrationBranch || baseRef === integrationRef) {
-    throw new IntegrationBranchError('integration branch must not also be the configured base ref');
-  }
-  if (sourceRefs.includes(integrationBranch) || sourceRefs.includes(integrationRef)) {
-    throw new IntegrationBranchError('integration branch must not also be a source branch');
-  }
-  return {
-    schema_version: PLAN_SCHEMA_VERSION,
-    base_ref: baseRef,
-    integration_branch: integrationBranch,
-    source_refs: sourceRefs,
-    last_sync: parseReceipt(raw.last_sync),
-  };
-}
-
-function readPlan(repo: string, planPath: string): IntegrationPlan {
-  if (!existsSync(planPath)) {
-    throw new IntegrationBranchError(
-      `integration branch plan not found: ${planPath}; run \`omc integration-branch configure\` first`,
-    );
-  }
-  let raw: unknown;
-  try {
-    raw = JSON.parse(readFileSync(planPath, 'utf8'));
-  } catch (error) {
-    throw new IntegrationBranchError(
-      `integration branch plan is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-  if (!isRecord(raw)) {
-    throw new IntegrationBranchError('integration branch plan must be a JSON object');
-  }
-  return validatePlan(repo, raw);
-}
-
-function writePlan(planPath: string, plan: IntegrationPlan): void {
-  ensureDirSync(dirname(planPath));
-  atomicWriteJsonSync(planPath, plan);
-}
-
-/** The configured upstream of the integration branch, or null when it has none (or is local-only). */
-function integrationUpstream(
-  repo: string,
-  branch: string,
-): { remote: string; trackingRef: string; refspec: string } | null {
-  const remote = runGit(repo, ['config', '--get', `branch.${branch}.remote`]);
-  const merge = runGit(repo, ['config', '--get', `branch.${branch}.merge`]);
-  const remoteName = remote.stdout.trim();
-  const sourceRef = merge.stdout.trim();
-  if (
-    remote.status !== 0 ||
-    merge.status !== 0 ||
-    remoteName === '' ||
-    remoteName === '.' ||
-    !sourceRef.startsWith('refs/heads/')
-  ) {
-    return null;
-  }
-  const remoteBranch = sourceRef.slice('refs/heads/'.length);
-  const trackingRef = `refs/remotes/${remoteName}/${remoteBranch}`;
-  return { remote: remoteName, trackingRef, refspec: `+${sourceRef}:${trackingRef}` };
-}
-
-function resolvedState(repo: string, plan: IntegrationPlan): ResolvedState {
-  const upstream = integrationUpstream(repo, plan.integration_branch);
-  return {
-    base: { ref: plan.base_ref, sha: resolveCommit(repo, plan.base_ref) },
-    integration: {
-      branch: plan.integration_branch,
-      sha: resolveOptionalCommit(repo, `refs/heads/${plan.integration_branch}`),
-      upstream:
-        upstream === null
-          ? null
-          : {
-              remote: upstream.remote,
-              ref: upstream.trackingRef,
-              sha: resolveOptionalCommit(repo, upstream.trackingRef),
-            },
-    },
-    sources: plan.source_refs.map((ref) => ({ ref, sha: resolveCommit(repo, ref) })),
-  };
-}
-
-/**
- * Write the ordered integration-branch plan under the OMC state root.
- *
- * A plan with other values is refused unless `replace` is set; replacing it
- * resets the sync receipt. Nothing outside the ignored plan file is written.
- */
-export function configureIntegrationBranch(options: ConfigureOptions): ConfigurePayload {
-  const repo = repositoryRoot(options.repoPath);
-  const planPath = planPathFor(repo);
-  assertIgnoredPlan(repo, planPath);
-  const requested = validatePlan(repo, {
-    schema_version: PLAN_SCHEMA_VERSION,
-    base_ref: options.baseRef,
-    integration_branch: options.integrationBranch,
-    source_refs: [...options.sourceRefs],
-    last_sync: null,
-  });
-  const resolved = resolvedState(repo, requested);
-
-  let plan = requested;
-  const existing = existsSync(planPath) ? readPlan(repo, planPath) : null;
-  if (existing !== null) {
-    const sameDefinition =
-      existing.base_ref === requested.base_ref &&
-      existing.integration_branch === requested.integration_branch &&
-      isDeepStrictEqual(existing.source_refs, requested.source_refs);
-    if (sameDefinition) {
-      plan = existing;
-    } else if (!options.replace) {
-      throw new IntegrationBranchError(
-        'integration branch plan already exists with different values; pass `--replace` to reset its sync receipt',
-      );
-    }
-  }
-
-  const changed = !isDeepStrictEqual(existing, plan);
-  if (changed) {
-    writePlan(planPath, plan);
-  }
-  return {
-    ok: true,
-    schema_version: PLAN_SCHEMA_VERSION,
-    status: 'configured',
-    changed,
-    plan_file: planPath,
-    plan,
-    resolved,
-    write_boundary: 'local ignored plan only; no branch, source ref, remote, or PR write',
-  };
-}
 
 export interface DriftReason {
   kind: string;
@@ -437,21 +87,12 @@ export interface StatusOptions {
   refreshRemotes?: boolean;
 }
 
-function isAncestor(repo: string, ancestor: string, descendant: string): boolean {
-  return runGit(repo, ['merge-base', '--is-ancestor', ancestor, descendant]).status === 0;
-}
-
 /**
  * The fetch refspecs for `--refresh-remotes`, grouped by remote: the remote-tracking
  * refs behind the base and the sources, plus the integration upstream. Nothing else
  * is fetched.
  */
 function configuredRefspecs(repo: string, plan: IntegrationPlan): Map<string, string[]> {
-  const knownRemotes = git(repo, ['remote'])
-    .split('\n')
-    .map((name) => name.trim())
-    .filter((name) => name !== '')
-    .sort((a, b) => b.length - a.length);
   const refspecsByRemote = new Map<string, string[]>();
   const addRefspec = (remote: string, refspec: string): void => {
     const refspecs = refspecsByRemote.get(remote) ?? [];
@@ -462,18 +103,8 @@ function configuredRefspecs(repo: string, plan: IntegrationPlan): Map<string, st
   };
 
   for (const ref of [plan.base_ref, ...plan.source_refs]) {
-    const symbolic = git(repo, ['rev-parse', '--symbolic-full-name', ref]);
-    if (!symbolic.startsWith('refs/remotes/')) {
-      continue;
-    }
-    const link = runGit(repo, ['symbolic-ref', '--quiet', symbolic]);
-    const target = link.status === 0 && link.stdout.trim() !== '' ? link.stdout.trim() : symbolic;
-    const remote = knownRemotes.find((name) => target.startsWith(`refs/remotes/${name}/`));
-    if (remote === undefined) {
-      continue;
-    }
-    const branch = target.slice(`refs/remotes/${remote}/`.length);
-    addRefspec(remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`);
+    const mapping = resolveRemoteRefMapping(repo, ref);
+    if (mapping !== null) addRefspec(mapping.remote, mapping.refspec);
   }
 
   const upstream = integrationUpstream(repo, plan.integration_branch);
@@ -776,8 +407,8 @@ function droppedIntegrationHead(
  */
 function startCarriesSupplied(plan: CandidatePlan, receipt: SyncReceipt | null, localSha: string | null): boolean {
   if (plan.source === 'built') return false;
-  // A local head that no sync produced holds commits of the user's own.
-  const previous = receipt === null ? true : receipt.carries_supplied;
+  // A local head that the receipt did not produce holds commits of the user's own, so it counts as carrying them.
+  const previous = receipt === null || receipt.integration_sha !== localSha || receipt.carries_supplied;
   if (plan.source === 'incremental') return previous;
   return plan.start === localSha ? previous : false;
 }
@@ -872,25 +503,48 @@ function confirmCheckoutOwnership(repo: string, checkout: string, ref: string): 
 }
 
 /**
- * Move the integration branch to the candidate. An unchecked-out branch is moved with a
- * compare-and-swap update-ref. A branch checked out in a clean worktree that Git confirms
- * as its own is reset to the candidate; a dirty or foreign checkout is refused.
+ * Move the integration branch to the candidate. Both the unchecked-out and the checked-out branch move with a
+ * compare-and-swap update-ref against the expected old head, so a concurrent commit made while the candidate or
+ * checks were running is never dropped. A branch checked out in a clean worktree that Git confirms as its own also
+ * has its index and working tree moved to the candidate; a dirty or foreign checkout is refused.
  */
 function updateIntegrationBranch(repo: string, branch: string, expectedOldSha: string | null, candidateSha: string): void {
   const ref = `refs/heads/${branch}`;
+  if (isSymbolicRef(repo, ref)) {
+    throw new IntegrationBranchError(`integration branch \`${branch}\` must not be a symbolic ref`);
+  }
   if (resolveOptionalCommit(repo, ref) !== expectedOldSha) {
     throw new IntegrationBranchError('integration branch changed while the candidate was being built; rerun sync');
   }
   const checkout = listWorktrees(repo).find((entry) => entry.branch === ref);
-  if (checkout === undefined) {
-    git(repo, ['update-ref', ref, candidateSha, expectedOldSha ?? ZERO_SHA]);
-    return;
+  if (checkout !== undefined) {
+    confirmCheckoutOwnership(repo, checkout.path, ref);
+    if (git(checkout.path, ['status', '--porcelain', '--untracked-files=all']) !== '') {
+      throw new IntegrationBranchError(`integration branch worktree is dirty: ${checkout.path}`);
+    }
   }
-  confirmCheckoutOwnership(repo, checkout.path, ref);
-  if (git(checkout.path, ['status', '--porcelain', '--untracked-files=all']) !== '') {
-    throw new IntegrationBranchError(`integration branch worktree is dirty: ${checkout.path}`);
+  const zero = '0'.repeat(candidateSha.length);
+  const updateRef = runGit(repo, ['update-ref', '--no-deref', ref, candidateSha, expectedOldSha ?? zero]);
+  if (updateRef.status !== 0) {
+    throw new IntegrationBranchError('integration branch changed while the candidate was being built; rerun sync');
   }
-  git(checkout.path, ['reset', '--hard', candidateSha]);
+  if (checkout === undefined) return;
+  try {
+    confirmCheckoutOwnership(repo, checkout.path, ref);
+    git(checkout.path, expectedOldSha === null
+      ? ['read-tree', '--reset', '-u', candidateSha]
+      : ['read-tree', '-m', '-u', expectedOldSha, candidateSha]);
+    confirmCheckoutOwnership(repo, checkout.path, ref);
+  } catch (error) {
+    if (resolveOptionalCommit(repo, ref) === candidateSha) {
+      if (expectedOldSha === null) {
+        runGit(repo, ['update-ref', '--no-deref', '-d', ref, candidateSha]);
+      } else {
+        runGit(repo, ['update-ref', '--no-deref', ref, expectedOldSha, candidateSha]);
+      }
+    }
+    throw error;
+  }
 }
 
 /**

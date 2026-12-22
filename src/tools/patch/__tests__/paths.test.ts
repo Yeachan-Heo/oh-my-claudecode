@@ -74,7 +74,22 @@ describe('resolvePatchTarget', () => {
   });
 
   it('refuses an existing symlink inside the project that points outside it', () => {
-    expect(() => resolvePatchTarget('escape.txt', true)).toThrow();
+    expect(() => resolvePatchTarget('escape.txt', true)).toThrow('outside the project root');
+  });
+
+  it('refuses an existing symlink inside the project that points into .git, with the .git reason', () => {
+    writeFileSync(join(sandbox.root, '.git', 'config'), '[core]\n');
+    symlinkSync(join(sandbox.root, '.git', 'config'), join(sandbox.root, 'gitlink'));
+    expect(() => resolvePatchTarget('gitlink', true)).toThrow('inside .git');
+  });
+
+  it('names the patch path when a symlink inside the project dangles', () => {
+    symlinkSync(join(sandbox.root, 'missing.txt'), join(sandbox.root, 'dangling.txt'));
+    expect(() => resolvePatchTarget('dangling.txt', false)).toThrow(/Cannot resolve dangling\.txt/);
+  });
+
+  it('refuses a new file below an existing regular file, at plan time', () => {
+    expect(() => resolvePatchTarget('inside.txt/sub/new.txt', false)).toThrow(/below a file/);
   });
 
   it('refuses a new file under a symlinked directory that points outside the project', () => {

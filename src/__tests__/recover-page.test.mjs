@@ -1,8 +1,10 @@
 /* global process, Response, TextEncoder */
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { discoverFeeds, recoverPage, refusalReason, renderJson, validateBody } from '../../scripts/recover-page.mjs';
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'recover-page.mjs');
@@ -157,6 +159,27 @@ describe('recoverPage', () => {
   it('rejects a URL that is not http or https', async () => {
     await expect(recoverPage('ftp://ex.com/a', { fetch: fakeWeb(() => null).fetch })).rejects.toThrow(TypeError);
   });
+
+  it('starts no archive.today request once the hosts before it have used up the time budget', async () => {
+    // Each archive.today host never answers: the request is charged 31 s of the injected clock before it fails.
+    const clock = { t: 0 };
+    const requested = [];
+    const fetch = async (url) => {
+      const text = String(url);
+      requested.push(text);
+      if (/^https:\/\/archive\.(ph|md|li|is)\//.test(text)) {
+        clock.t += 31_000;
+        throw new TypeError('fetch failed');
+      }
+      return new Response('', { status: 404 });
+    };
+
+    const result = await recoverPage(ARTICLE_URL, { fetch, env: {}, now: () => clock.t });
+
+    expect(result.ok).toBe(false);
+    expect(result.tried).toContain('budget:exhausted');
+    expect(requested.some((url) => url.startsWith('https://archive.is/'))).toBe(false);
+  });
 });
 
 describe('discoverFeeds', () => {
@@ -183,6 +206,19 @@ describe('discoverFeeds', () => {
 
 describe('validateBody and recoverPage failure reasons', () => {
   const bytes = (text) => new TextEncoder().encode(text);
+
+  it('reads the title of a Jina markdown page from its leading Title line, and rejects an interstitial there', () => {
+    const markdown = `Title: Just a moment...\n\nURL Source: https://ex.com/a\n\n${'x'.repeat(1024)}`;
+    expect(validateBody(bytes(markdown), 'jina', ARTICLE_URL)).toBe('interstitial:just a moment');
+  });
+
+  it('applies the rate-limit title check to a Jina markdown page too', async () => {
+    const markdown = `Title: Too Many Requests\n\nURL Source: https://ex.com/a\n\n${'x'.repeat(1024)}`;
+    const web = fakeWeb((url) => (url.startsWith('https://r.jina.ai/') ? { body: markdown } : null));
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { JINA_API_KEY: 'key-1' }, now: () => 0 });
+    expect(result.ok).toBe(false);
+    expect(result.tried).toContain('jina:rate_limited');
+  });
 
   it('rejects a full-size archive.today page whose title is a Cloudflare interstitial', () => {
     expect(validateBody(bytes(page(4096, 'Just a moment...')), 'archive_today', ARTICLE_URL)).toBe(
@@ -240,6 +276,21 @@ describe('renderJson', () => {
 });
 
 describe('refusalReason', () => {
+  it('refuses a private or local name that has a dot, a trailing dot, or a reserved suffix, and CGNAT addresses', () => {
+    expect(refusalReason('http://localhost./a')).toMatch(/private/);
+    expect(refusalReason('https://printer.local/a')).toMatch(/private/);
+    expect(refusalReason('https://wiki.internal/team/page')).toMatch(/private/);
+    expect(refusalReason('https://nas.lan/a')).toMatch(/private/);
+    expect(refusalReason('https://gitlab.corp/a')).toMatch(/private/);
+    expect(refusalReason('https://x.home.arpa/a')).toMatch(/private/);
+    expect(refusalReason('https://box.localdomain/a')).toMatch(/private/);
+    expect(refusalReason('http://100.64.1.1/a')).toMatch(/private/);
+  });
+
+  it('refuses a URL with a fragment, which may carry a token, as it refuses a query string', () => {
+    expect(refusalReason('https://app.example.com/cb#access_token=abc')).toMatch(/fragment/);
+  });
+
   it('refuses a URL with credentials, a private or local host, a host without a dot, or a query string', () => {
     expect(refusalReason('https://user:pw@ex.com/a')).toMatch(/credentials/);
     expect(refusalReason('http://localhost:3000/a')).toMatch(/private/);
@@ -255,6 +306,14 @@ describe('refusalReason', () => {
   });
 });
 
+describe('blocked-page-recovery skill', () => {
+  it('quotes the script path in its command, so a plugin path with a space still runs', () => {
+    const skill = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills', 'blocked-page-recovery', 'SKILL.md'), 'utf8');
+    expect(skill).toContain('node "${CLAUDE_PLUGIN_ROOT}/scripts/recover-page.mjs"');
+    expect(skill).not.toMatch(/node \$\{CLAUDE_PLUGIN_ROOT\}/);
+  });
+});
+
 describe('recover-page CLI refusal', () => {
   it('exits 2 and names the refusal for a URL with a query string, before any request', () => {
     const run = spawnSync(process.execPath, [SCRIPT, 'https://ex.com/a?token=secret'], { encoding: 'utf-8', timeout: 20_000 });
@@ -264,6 +323,35 @@ describe('recover-page CLI refusal', () => {
 });
 
 describe('recover-page CLI', () => {
+  it('the installer hook templates do not read OMC_PAGE_RECOVERY, as the docs say (plugin hooks only)', () => {
+    const templates = join(dirname(SCRIPT), '..', 'templates');
+    const hits = readdirSync(templates, { recursive: true })
+      .map(String)
+      .filter((name) => statSync(join(templates, name)).isFile())
+      .filter((name) => readFileSync(join(templates, name), 'utf8').includes('OMC_PAGE_RECOVERY'));
+    expect(hits).toEqual([]);
+  });
+
+  it('runs as the entry when the script path goes through a symlinked directory', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'recover-page-link-'));
+    try {
+      const link = join(dir, 'linked');
+      symlinkSync(dirname(SCRIPT), link);
+      const run = spawnSync(process.execPath, [join(link, 'recover-page.mjs'), 'https://ex.com/a?token=x'], { encoding: 'utf-8', timeout: 20_000 });
+      // main ran, so the refusal is printed and exit is 2; before the fix the script exited 0 with no output.
+      expect(run.status, run.stderr).toBe(2);
+      expect(run.stderr).toMatch(/refused.*query/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('imported with no script path (node -e), the module loads and runs nothing', () => {
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', `import ${JSON.stringify(pathToFileURL(SCRIPT).href)};`], { encoding: 'utf-8', timeout: 20_000 });
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
   it('exits 2 for a URL that is not http or https, without any request', () => {
     const run = spawnSync(process.execPath, [SCRIPT, 'ftp://ex.com/a'], { encoding: 'utf-8' });
 

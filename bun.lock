@@ -20,7 +20,6 @@
         "safe-regex": "^2.1.1",
         "tsx": "^4.19.2",
         "vscode-languageserver-protocol": "^3.17.5",
-        "ws": "^8.23.3",
         "yaml": "^2.9.1",
         "zod": "^3.23.8",
       },
@@ -40,6 +39,7 @@
         "typescript": "^5.7.2",
         "typescript-eslint": "^8.53.0",
         "vitest": "^4.1.11",
+        "ws": "^8.23.3",
       },
       "optionalDependencies": {
         "maxmind": "^5.1.1",

@@ -23,7 +23,7 @@ Use this when a page will not fetch: 403 or 429, a Cloudflare "Just a moment..."
 Run steps 1 to 3 in one shot:
 
 ```bash
-node ${CLAUDE_PLUGIN_ROOT}/scripts/recover-page.mjs "<url>" --json
+node "${CLAUDE_PLUGIN_ROOT}/scripts/recover-page.mjs" "<url>" --json
 ```
 
 The script tries each route in order, rejects bad bodies (see "Fake successes"), and prints the first genuine copy with its provenance. Exit code 0 means recovered, 3 means no route worked; the JSON then lists `tried` and `next`. The JSON also lists `feeds`, the candidate RSS, Atom and sitemap addresses for step 4.
@@ -32,7 +32,7 @@ The script tries each route in order, rejects bad bodies (see "Fake successes"),
 
 The page address is sent to archive.org and archive.today, and to Jina when `JINA_API_KEY` is set. Ask the user before you run the script, and do not run it without their agreement.
 
-The script refuses, with exit 2 and no request, a URL that carries credentials, a query string (tokens and signatures live there), a private or local host, or a host without a dot. Do not work around a refusal with `--allow-private` unless the user agrees that this URL may go to those services.
+The script refuses, with exit 2 and no request, a URL that carries credentials, a query string or a fragment (tokens and signatures live there), a private or local host (including names such as `printer.local`, `wiki.internal` or `nas.lan`, and the 100.64.0.0/10 range), or a host without a dot. Do not work around a refusal with `--allow-private` unless the user agrees that this URL may go to those services.
 
 The body it prints is cut at 100000 characters; the `--json` output carries `truncated` and the feeds before the body.
 

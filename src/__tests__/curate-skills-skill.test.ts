@@ -34,6 +34,12 @@ describe('curate-skills skill content', () => {
     expect(procedure).toContain('do not conclude that nothing is stale');
   });
 
+  it('tells a merge to update a learner-owned copy at the compatibility path', () => {
+    expect(procedure).toContain('skills/<name>/SKILL.md');
+    expect(procedure).toContain('copy fallback');
+    expect(procedure).toContain('write the merged content there too');
+  });
+
   it('never deletes a file', () => {
     expect(text).not.toMatch(/\b(rm|unlink|rmdir)\s+(-|\/|\.|~|\w)/);
     expect(text).not.toMatch(/\bgit rm\b/);

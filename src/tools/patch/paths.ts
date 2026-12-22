@@ -5,7 +5,7 @@
  * boundary for patches.
  */
 
-import { lstatSync, realpathSync, type Stats } from 'fs';
+import { lstatSync, realpathSync, statSync, type Stats } from 'fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { resolveToolFile } from '../tool-output.js';
@@ -24,17 +24,28 @@ export function resolvePatchTarget(file: string, mustExist: boolean): PatchTarge
   checkInside(file, root, lexical);
   const lexicalStats = lstatOrNull(lexical);
   if (lexicalStats !== null) {
-    const real = resolveToolFile(lexical, { insideProject: true });
+    const real = resolveExisting(lexical, file);
     checkInside(file, root, real);
     return lexicalStats.isSymbolicLink() ? { path: real, exists: true, symlink: true } : { path: real, exists: true };
   }
   if (mustExist) throw new PatchError(`No such file: ${file}`);
   let ancestor = dirname(lexical);
   while (lstatOrNull(ancestor) === null) ancestor = dirname(ancestor);
-  const realAncestor = resolveToolFile(ancestor, { insideProject: true });
+  const realAncestor = resolveExisting(ancestor, file);
+  // The nearest existing path must be a directory: below a regular file no new file can be created.
+  if (!statSync(realAncestor).isDirectory()) throw new PatchError(`Path is below a file, not a directory: ${file}`);
   const real = join(realAncestor, relative(ancestor, lexical));
   checkInside(file, root, real);
   return { path: real, exists: false };
+}
+
+/** The real path of an existing path inside the project. A dangling link or a link loop names the patch path it came from. */
+function resolveExisting(path: string, file: string): string {
+  try {
+    return resolveToolFile(path, { insideProject: true });
+  } catch (error) {
+    throw new PatchError(`Cannot resolve ${file}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /** Refuses an absolute path outside the root, the root itself, and any path inside a `.git` directory. */
@@ -45,7 +56,7 @@ function checkInside(file: string, root: string, abs: string): void {
     throw new PatchError(`Path is outside the project root: ${file}`);
   }
   if (rel.split(sep).some((part) => part.toLowerCase() === '.git')) {
-    throw new PatchError(`Path is inside .git, which a patch does not edit: ${file}`);
+    throw new PatchError(`Path is inside .git, which the patch and text tools do not edit: ${file}`);
   }
 }
 

@@ -11,7 +11,7 @@ import { accessSync, constants, readFileSync, existsSync, statSync } from 'node:
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { loadBrowserPackage } from './browser-packages.mjs';
+import { stripJsoncComments } from './agent-model-config.mjs';
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
 export const PLAYWRIGHT_MCP_VERSION = '0.0.88';
@@ -25,10 +25,15 @@ const CHROME_NAMES = ['google-chrome', 'chromium', 'chromium-browser'];
 // Windows installs chrome.exe, which is not on PATH by default; it is also searched in the Program Files directories.
 const WINDOWS_CHROME_NAMES = [...CHROME_NAMES, 'chrome'];
 const WINDOWS_INSTALL_DIRS = ['ProgramFiles', 'ProgramFiles(x86)'];
+// macOS installs Chrome and Chromium as application bundles, which are never on PATH.
+const MAC_CHROME_APPS = [
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+];
 // A query key that names a secret: token, key, secret, password, auth, signature, credential, in any casing and with any
 // prefix or suffix (apiKey, api_key, access_token, X-Amz-Signature).
 const SECRET_QUERY = /([?&][^=&#\s]*(?:token|key|secret|pass(?:word)?|auth|sig(?:nature)?|credential)[^=&#\s]*=)[^&#\s]*/gi;
-const USERINFO = /\/\/([^/@\s]+)@/g;
+const USERINFO = /(\/\/)([^/?#\s]*@)/g;
 
 const USER_CONFIG = 'claude-omc/config.jsonc';
 
@@ -63,6 +68,10 @@ function normalizeProfile(name, raw, source) {
   if (source === 'project' && dialogPolicy === 'auto_accept') {
     throw new Error(`browser.profiles.${name}.dialogPolicy "auto_accept" is allowed only in the user config (${USER_CONFIG}), not in the project file`);
   }
+  // An attached browser is the user's own: the guard answers the dialogs of every tab in it, so no tab's prompt is accepted blind.
+  if (mode === 'attach' && dialogPolicy === 'auto_accept') {
+    throw new Error(`browser.profiles.${name}.dialogPolicy "auto_accept" is not allowed for mode "attach": the guard answers every tab of the attached browser`);
+  }
   const allowedOrigins = raw.allowedOrigins ?? [];
   const originsValid = Array.isArray(allowedOrigins)
     && allowedOrigins.every((origin) => typeof origin === 'string' && origin.length > 0 && !/[;\s]/.test(origin));
@@ -81,16 +90,18 @@ function normalizeProfile(name, raw, source) {
 
 /**
  * Parse the text of a config file into a Map of the profiles it declares. `source` is `user` or `project`, see
- * The jsonc-parser package is loaded only when the text mentions `browser`, so an OMC config without browser settings needs
- * none.
+ * normalizeProfile. The text is read with stripJsoncComments from agent-model-config.mjs (comments and trailing commas), so
+ * the launcher needs no npm package to read a profile. A config that does not mention browser is not read at all.
  */
 export async function loadBrowserProfiles(text, source = 'user') {
   const profiles = new Map();
   if (!/\bbrowser\b/.test(text)) return profiles;
-  const { parse: parseJsonc } = await loadBrowserPackage('jsonc-parser');
-  const errors = [];
-  const config = parseJsonc(text, errors, { allowTrailingComma: true });
-  if (errors.length > 0) throw new Error(`browser config is not valid JSONC (error code ${errors[0].error})`);
+  let config;
+  try {
+    config = JSON.parse(stripJsoncComments(text));
+  } catch (error) {
+    throw new Error(`browser config is not valid JSONC: ${error.message}`);
+  }
   for (const [name, raw] of Object.entries(config?.browser?.profiles ?? {})) {
     profiles.set(name, normalizeProfile(name, raw, source));
   }
@@ -202,22 +213,28 @@ export function findOnPath(name, env = process.env) {
 }
 
 /**
- * CHROME_PATH wins. Otherwise the first Chrome name found on PATH; on Windows also the Chrome install under a Program Files
- * directory. Returns null when none exists.
+ * CHROME_PATH wins, and a CHROME_PATH that is not an executable file gives null. Otherwise the first Chrome name found on
+ * PATH; on macOS the Chrome and Chromium applications; on Windows also the Chrome install under a Program Files directory.
+ * Returns null when none exists. `isExecutable` is injectable for tests.
  */
-export function resolveExecutable({ env = process.env, platform = process.platform } = {}) {
-  if (env.CHROME_PATH) return isExecutableFile(env.CHROME_PATH) ? env.CHROME_PATH : null;
+export function resolveExecutable({ env = process.env, platform = process.platform, isExecutable = isExecutableFile } = {}) {
+  if (env.CHROME_PATH) return isExecutable(env.CHROME_PATH) ? env.CHROME_PATH : null;
   const windows = platform === 'win32';
   const suffix = windows ? '.exe' : '';
   for (const name of windows ? WINDOWS_CHROME_NAMES : CHROME_NAMES) {
     const found = findOnPath(`${name}${suffix}`, env);
     if (found) return found;
   }
+  if (platform === 'darwin') {
+    for (const app of MAC_CHROME_APPS) {
+      if (isExecutable(app)) return app;
+    }
+  }
   if (windows) {
     for (const key of WINDOWS_INSTALL_DIRS) {
       if (!env[key]) continue;
       const installed = join(env[key], 'Google', 'Chrome', 'Application', 'chrome.exe');
-      if (isExecutableFile(installed)) return installed;
+      if (isExecutable(installed)) return installed;
     }
   }
   return null;
@@ -225,7 +242,7 @@ export function resolveExecutable({ env = process.env, platform = process.platfo
 
 /** Mask secrets in a URL or message before it reaches output: query values of token-like keys, and userinfo. */
 export function redactUrl(text) {
-  return String(text).replace(SECRET_QUERY, '$1***').replace(USERINFO, '//***@');
+  return String(text).replace(SECRET_QUERY, '$1***').replace(USERINFO, '$1***@');
 }
 
 /**
@@ -238,6 +255,11 @@ export function parseCdpUrl(raw) {
     url = new URL(raw);
   } catch {
     throw new Error(`cdpUrl is not a valid URL: ${redactUrl(raw)}`);
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new Error(
+      `cdpUrl with userinfo is not supported: the CDP WebSocket connections cannot send Basic authentication (${redactUrl(raw)})`,
+    );
   }
   if (url.protocol === 'http:' || url.protocol === 'https:') return { kind: 'http', url: url.href };
   if (url.protocol === 'ws:' || url.protocol === 'wss:') {

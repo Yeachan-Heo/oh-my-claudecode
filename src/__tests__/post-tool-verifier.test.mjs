@@ -1730,6 +1730,19 @@ describe('Agent is handled like Task', () => {
   });
 });
 
+describe('Bash tool name is matched without regard to letter case (review finding, issue #20)', () => {
+  it.each(['Bash', 'bash'])('%s failure with a non-zero exit reports the failure reminder', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { command: 'git status' },
+      tool_response: 'Error: Exit code 1\nfatal: not a git repository',
+      session_id: `bash-case-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Command failed. Please investigate the error and fix before continuing.');
+  });
+});
+
 describe('blocked WebFetch page recovery hint (OMC_PAGE_RECOVERY)', () => {
   it('adds the recovery hint for a 403 WebFetch result with the switch on', () => {
     const out = runPostToolVerifier(
