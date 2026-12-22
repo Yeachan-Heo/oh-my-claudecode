@@ -51,6 +51,8 @@ export const allCustomTools: GenericToolDefinition[] = [
   ...(process.env.OMC_REPO_MAP === '1' ? [repoMapTool as unknown as GenericToolDefinition] : []),
   // Opt-in, as the agent-result tool above: the agent_yield tool is part of this aggregate only when OMC_AGENT_YIELD=1 is set when the module loads.
   ...(process.env.OMC_AGENT_YIELD === '1' ? [agentYieldTool as unknown as GenericToolDefinition] : []),
+  // The report_metric tool joins the aggregate only when OMC_REPORT_METRIC=1 is set when the module loads, as the agent-result tool does.
+  ...(process.env.OMC_REPORT_METRIC === '1' ? [reportMetricTool as unknown as GenericToolDefinition] : []),
   // Opt-in: the output tools are part of this aggregate only when OMC_OUTPUT_INDEX=1 is set when the module loads.
   ...(process.env.OMC_OUTPUT_INDEX === '1' ? outputTools as unknown as GenericToolDefinition[] : []),
   // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named.

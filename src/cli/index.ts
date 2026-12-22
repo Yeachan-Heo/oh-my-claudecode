@@ -72,6 +72,7 @@ import {
   jevOnnxServeCommand,
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
+import { presenceCommand } from './commands/presence.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { verifyPrCommand } from './commands/verify-pr.js';
 import { compressSimulateCommand, compressStatsCommand } from './commands/compress.js';
@@ -87,6 +88,8 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
+import { captureTerminalCommand } from './commands/capture-terminal.js';
+import { sessionImportCommand } from './commands/session-import.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { instructionsCommand } from './commands/instructions.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
@@ -2293,13 +2296,24 @@ planCmd
     planAttestCommand(file, options);
   });
 
+program
+  .command('presence')
+  .description('Show the user presence (active, away or unknown) and the source it was read from')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc presence                                 Show the presence of this machine
+  $ omc presence --json                         Output the presence as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await presenceCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
 // Authority-surface precheck of a pull request, read through gh (exit 3: a maintainer decides before review).
 program
   .command('pr-precheck <pr>')
   .description('Assess a pull request for changes to the authority surface before it is reviewed (reads through gh)')
   .option('--repo <owner/repo>', 'Repository of the pull request (default: the one in its URL)')
-  .option('--json', 'Output as JSON')
-  .addHelpText('after', `
 Exit codes: 0 allow_triage, 3 manual_required, 2 the precheck could not run.
 
 Examples:
@@ -2322,13 +2336,10 @@ compressCmd
   .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
   .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
   .option('--by <field>', 'group the totals by tool, kind, rule or agent')
-  .option('--json', 'Output as JSON')
-  .addHelpText('after', `
 Examples:
   $ omc compress stats                          Savings of the last 7 days
   $ omc compress stats --since today --by tool  Today's savings per tool
   $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
-  .action((options) => {
     process.exit(compressStatsCommand(options));
   });
 
@@ -2336,8 +2347,6 @@ compressCmd
   .command('simulate <file>')
   .description('Show what the generic cut would save on a file (writes nothing; command filters are not simulated)')
   .option('--tool <name>', 'tool whose result the file is (default Bash)')
-  .option('--json', 'Output as JSON')
-  .addHelpText('after', `
 Examples:
   $ omc compress simulate build.log             Kind and sizes of the generic cut of a Bash result
   $ omc compress simulate page.html --tool WebFetch --json
@@ -2682,6 +2691,20 @@ program
   .action(async (subcommand: string | undefined, args: string[] | undefined) => {
     const { sessionCoordinatorCommand } = await import('./commands/session-coordinator.js');
     process.exitCode = await sessionCoordinatorCommand(subcommand, args ?? []);
+  });
+
+/**
+ * Browser hub for the session coordinator - serves a page for sessions, questions and permissions (docs/COORDINATOR.md)
+ */
+program
+  .command('hub [subcommand] [args...]')
+  .description('Browser hub: serve (needs OMC_HUB=1)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
+    const { hubCommand } = await import('./commands/hub.js');
+    process.exitCode = await hubCommand(subcommand, args ?? []);
   });
 
 /**
