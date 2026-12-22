@@ -410,7 +410,8 @@ export function restoreWorktreeRootAgents(
 
 /** Read worktree metadata, including legacy metadata for cleanup compatibility. */
 function readMetadataResult(repoRoot: string, teamName: string): WorktreeMetadataReadResult {
-  const paths = [getMetadataPath(repoRoot, teamName), getLegacyMetadataPath(repoRoot, teamName)];
+  // Legacy first, so the canonical file's entry wins for a worker present in both.
+  const paths = [getLegacyMetadataPath(repoRoot, teamName), getMetadataPath(repoRoot, teamName)];
   const byWorker = new Map<string, WorktreeInfo>();
   const issues: WorktreeMetadataReadIssue[] = [];
   for (const metaPath of paths) {
@@ -515,6 +516,23 @@ function recordMetadata(repoRoot: string, teamName: string, info: WorktreeInfo):
 function forgetMetadataUnlocked(repoRoot: string, teamName: string, workerName: string): void {
   const existing = readMetadata(repoRoot, teamName).filter(entry => entry.workerName !== workerName);
   writeMetadata(repoRoot, teamName, existing);
+  forgetLegacyMetadataUnlocked(repoRoot, teamName, workerName);
+}
+
+/** Drop the worker from the legacy file as well, or its legacy entry would come back on the next read. */
+function forgetLegacyMetadataUnlocked(repoRoot: string, teamName: string, workerName: string): void {
+  const legacyPath = getLegacyMetadataPath(repoRoot, teamName);
+  if (!existsSync(legacyPath)) return;
+  validateResolvedPath(legacyPath, join(getOmcRoot(repoRoot), 'state', 'team-bridge'));
+  let legacy: unknown;
+  try {
+    legacy = JSON.parse(readFileSync(legacyPath, 'utf-8'));
+  } catch {
+    return; // An unreadable legacy file yields no entries, so nothing can come back from it.
+  }
+  if (!Array.isArray(legacy)) return;
+  const remaining = (legacy as WorktreeInfo[]).filter(entry => entry.workerName !== workerName);
+  if (remaining.length !== legacy.length) atomicWriteJson(legacyPath, remaining);
 }
 function assertCompatibleExistingWorktree(
   repoRoot: string,
