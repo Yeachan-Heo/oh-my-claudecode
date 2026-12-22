@@ -1376,7 +1376,7 @@ const LIST_JSON_FIELDS = new Set(['items', 'todos']);
 // one of them (such as "progress" in "in_progress") is left alone.
 function maskListText(value, literals) {
   if (literals.length === 0) return value;
-  if (Array.isArray(value)) return value.map(item => maskListText(item, literals));
+  if (Array.isArray(value)) return value.map(item => (typeof item === 'string' ? maskStoredSecretsIn(item, literals) : maskListText(item, literals)));
   if (value !== null && typeof value === 'object') {
     const textFields = new Set(['content', 'subject', 'description', 'note', 'phase', 'append', 'done', 'drop', 'start']);
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, textFields.has(key) ? maskStoredSecretsIn(item, literals) : LIST_JSON_FIELDS.has(key) && typeof item === 'string' ? maskListJsonText(item, literals) : maskListText(item, literals)]));
@@ -1385,7 +1385,8 @@ function maskListText(value, literals) {
 }
 
 // The items or todos of a call sent as a JSON string: the string is parsed, its text fields are masked and it is written back as JSON.
-// A string that does not parse to an object or an array is masked whole.
+// A string that holds a JSON string is unwrapped again, so a list encoded twice is masked the same way; each unwrap shortens the text, so this ends.
+// A string that parses to anything but an array is not a list: it is masked whole, as text.
 function maskListJsonText(text, literals) {
   let parsed;
   try {
@@ -1393,7 +1394,8 @@ function maskListJsonText(text, literals) {
   } catch {
     return maskStoredSecretsIn(text, literals);
   }
-  if (parsed === null || typeof parsed !== 'object') return maskStoredSecretsIn(text, literals);
+  if (typeof parsed === 'string') return JSON.stringify(maskListJsonText(parsed, literals));
+  if (!Array.isArray(parsed)) return maskStoredSecretsIn(text, literals);
   return JSON.stringify(maskListText(parsed, literals));
 }
 

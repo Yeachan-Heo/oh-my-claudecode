@@ -177,6 +177,39 @@ describe('PostToolUse with secrets stored', () => {
     expect(stored).not.toContain('json-list-secret');
   });
 
+  it('masks a stored value in an items JSON string that is not a list, as text', () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'OBJECT_LIST_KEY', kind: 'env', value: 'object-list-secret', allowedHosts: [] });
+    const logDir = join(home, 'task-list');
+    const items = JSON.stringify({ a: 'deploy object-list-secret' });
+    const out = postHook({ ok: true }, true, { tool_name: 'mcp__t__task_list', tool_input: { items } }, { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: logDir });
+    expect(JSON.stringify(out)).not.toContain('object-list-secret');
+    const stored = filesUnder(logDir).map((file) => readFileSync(file, 'utf8')).join('\n');
+    expect(stored).toContain('deploy [REDACTED]');
+    expect(stored).not.toContain('object-list-secret');
+  });
+
+  it('masks a stored value in the text elements of an items JSON array', () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'ARRAY_LIST_KEY', kind: 'env', value: 'array-list-secret', allowedHosts: [] });
+    const logDir = join(home, 'task-list');
+    const items = JSON.stringify(['deploy array-list-secret']);
+    const out = postHook({ ok: true }, true, { tool_name: 'mcp__t__task_list', tool_input: { items } }, { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: logDir });
+    expect(JSON.stringify(out)).not.toContain('array-list-secret');
+    const stored = filesUnder(logDir).map((file) => readFileSync(file, 'utf8')).join('\n');
+    expect(stored).toContain('deploy [REDACTED]');
+    expect(stored).not.toContain('array-list-secret');
+  });
+
+  it('masks a stored value with a quote in an items JSON string that holds the list encoded twice', () => {
+    store.setSecret(join(home, 'omc', 'secrets'), { name: 'DOUBLE_LIST_KEY', kind: 'env', value: 'pa"ss-value', allowedHosts: [] });
+    const logDir = join(home, 'task-list');
+    const items = JSON.stringify(JSON.stringify([{ content: 'deploy pa"ss-value', status: 'pending' }]));
+    const out = postHook({ ok: true }, true, { tool_name: 'mcp__t__task_list', tool_input: { items } }, { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: logDir });
+    expect(JSON.stringify(out)).not.toContain('ss-value');
+    const stored = filesUnder(logDir).map((file) => readFileSync(file, 'utf8')).join('\n');
+    expect(stored).toContain('deploy [REDACTED]');
+    expect(stored).not.toContain('ss-value');
+  });
+
   it('masks a stored value in the reply of the task list tool, which the model reads in place of its output', () => {
     const out = postHook({ ok: true }, true, { tool_name: 'mcp__t__task_list', tool_input: { items: [{ content: `deploy with ${VALUE}`, status: 'pending' }] } }, { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: join(home, 'task-list') });
     expect(JSON.stringify(out)).toContain('[REDACTED]');
