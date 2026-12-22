@@ -249,7 +249,8 @@ export async function runPlatformSources(options: PlatformSourcesOptions): Promi
           fetchImpl: options.fetchImpl,
         });
         for (const record of result.records) buffer.append(record);
-        if (result.lastId !== (cursors.discord ?? "0")) updateCursor(cursorFile, "discord", result.lastId);
+        // An empty channel answers "0", which is a position too: it is saved, so the first reply after it is read.
+        if (result.lastId !== cursors.discord) updateCursor(cursorFile, "discord", result.lastId);
         await sleepFor(IDLE_MS, signal);
       }),
     );

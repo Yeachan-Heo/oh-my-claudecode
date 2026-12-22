@@ -26,6 +26,11 @@ import { readRelaySecret, writeRelaySecret } from "./secret-file.js";
 import { runPlatformSources, type WebSocketLike } from "./sources.js";
 
 const SECRET_FILE = "connector-secret.json";
+
+/** The connector's stored secret file under its state directory. */
+export function connectorSecretFile(stateDir: string): string {
+  return join(stateDir, SECRET_FILE);
+}
 const BUFFER_FILE = "inbound.jsonl";
 const SOURCE_CURSOR_FILE = "source-cursors.json";
 const MAX_JSON_BYTES = 64 * 1024;
@@ -140,7 +145,7 @@ export async function createRelayConnector(options: RelayConnectorOptions): Prom
   const senders = options.senders ?? defaultConnectorSenders;
   const { platforms, stateDir } = options;
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const secretFile = join(stateDir, SECRET_FILE);
+  const secretFile = connectorSecretFile(stateDir);
   const buffer = createInboundBuffer(join(stateDir, BUFFER_FILE));
   const sent = new Map<string, NotificationResult>();
   // A blank token is no token: enrollment stays closed rather than matching an empty presented token.
@@ -155,8 +160,12 @@ export async function createRelayConnector(options: RelayConnectorOptions): Prom
 
   const supportedOps = (): string[] => (platforms.telegram?.enabled ? ["send", "buttons"] : ["send"]);
 
-  /** A target is the connector's own chat or empty: a reply sent to any other chat would never be read back, so it is refused. */
-  const ownChat = (platform: string, chat: string, target: string): void => {
+  /**
+   * A send goes to the connector's own chat, or to the empty target that means it. A reply sent to any other chat would
+   * never be read back, and without a configured chat no reply can be read back at all: both are refused before any send.
+   */
+  const ownChat = (platform: string, chat: string | undefined, target: string): void => {
+    if (!chat) throw new HttpError(400, `${platform} channel is not set on this connector; a send needs its own chat`);
     if (target !== "" && target !== chat) {
       throw new HttpError(400, `target ${target} is not the ${platform} chat of this connector; replies there would not be read`);
     }

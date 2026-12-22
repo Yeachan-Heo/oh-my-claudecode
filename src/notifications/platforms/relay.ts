@@ -22,11 +22,11 @@ export const RELAY_PLATFORM_ID = "relay";
 /** Long-poll window of one inbound request, in seconds. */
 const INBOUND_WAIT_SECONDS = 25;
 /**
- * Request budgets, in ms. The dispatcher gives one platform send 10 s and a whole dispatch 15 s; a relay send is the
- * capabilities lookup plus the send, so the two budgets together stay inside the dispatcher's 15 s.
+ * Request budgets, in ms. A relay send is the capabilities lookup plus the send: 11 s in all, which leaves 4 s of the
+ * dispatcher's 15 s overall limit for scheduling and for the other platforms' sends.
  */
-export const RELAY_CAPABILITIES_TIMEOUT_MS = 5_000;
-export const RELAY_SEND_TIMEOUT_MS = 10_000;
+export const RELAY_CAPABILITIES_TIMEOUT_MS = 3_000;
+export const RELAY_SEND_TIMEOUT_MS = 8_000;
 const INBOUND_TIMEOUT_MS = (INBOUND_WAIT_SECONDS + 10) * 1000;
 /** Reconnect pauses after a failed request, in milliseconds; the last value repeats. */
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
@@ -133,7 +133,11 @@ export async function sendRelay(payload: NotificationPayload, options: RelaySend
         messageId: typeof data.message_id === "string" ? data.message_id : undefined,
       };
     }
-    return queueOrFail(options, idempotencyKey, url, body, `relay send failed: HTTP ${response.status}`);
+    const detail = typeof data.error === "string" && data.error !== "" ? `: ${data.error}` : "";
+    const error = `relay send failed: HTTP ${response.status}${detail}`;
+    // A 400 is the connector refusing this send (a target outside its chat, a missing key): sending it again gets the same answer.
+    if (response.status === 400) return { platform: RELAY_PLATFORM_ID, success: false, error };
+    return queueOrFail(options, idempotencyKey, url, body, error);
   } catch (error) {
     return queueOrFail(options, idempotencyKey, url, body, `relay send failed: ${String(error)}`);
   }
@@ -185,13 +189,14 @@ function readCursor(file: string): RelayCursor {
 }
 
 /** The inbound message as the adapter hands it on: the platform is the adapter, the reply target is kept. */
-export function relayInboundMessage(record: RelayInboundRecord): InboundMessage {
+export function relayInboundMessage(record: RelayInboundRecord, buffer: string): InboundMessage {
   return {
     platform: RELAY_PLATFORM_ID,
     chat: String(record.chat),
     senderId: String(record.sender_id),
     sender: String(record.sender),
-    messageId: String(record.seq),
+    // Sequence numbers restart with each buffer, so the id names the buffer too: the deduper keeps ids for 20 minutes.
+    messageId: `${buffer}:${record.seq}`,
     replyTo: record.reply_to_message_id ? String(record.reply_to_message_id) : undefined,
     text: String(record.text),
   };
@@ -239,7 +244,7 @@ export async function runRelayInbound(options: RelayInboundOptions): Promise<voi
     if (cursor.buffer === undefined) writeSecureJson(cursorFile, { after: cursor.after, buffer: page.buffer });
     for (const record of page.messages) {
       if (signal.aborted) return;
-      onMessage(relayInboundMessage(record));
+      onMessage(relayInboundMessage(record, page.buffer));
       writeSecureJson(cursorFile, { after: record.seq, buffer: page.buffer });
     }
   }

@@ -9,9 +9,9 @@ import { integerOption } from "../utils/integer-option.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import { drainOutbox, outboxStatus } from "../../notifications/outbox.js";
 import { createRelayServer, RELAY_DEFAULT_PORT } from "../../relay/server.js";
-import { createRelayConnector, type ConnectorPlatforms } from "../../relay/connector.js";
+import { connectorSecretFile, createRelayConnector, type ConnectorPlatforms } from "../../relay/connector.js";
 import { enrollRelay } from "../../relay/enroll.js";
-import { relaySecretFile } from "../../relay/secret-file.js";
+import { readRelaySecret, relaySecretFile } from "../../relay/secret-file.js";
 
 export interface RelayServeOptions {
   host?: string;
@@ -127,8 +127,10 @@ export async function connectorServeCommand(options: ConnectorServeOptions, env:
     console.error(`relay connector serve: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
   }
+  const stateDir = options.stateDir ?? getGlobalOmcStatePath("relay-connector");
+  // The one-time token is needed only until the connector holds its secret; a restart after enrollment does not carry it.
   let enrollToken: string | undefined;
-  if (options.enrollTokenEnv) {
+  if (options.enrollTokenEnv && readRelaySecret(connectorSecretFile(stateDir)) === undefined) {
     enrollToken = env[options.enrollTokenEnv];
     if (enrollToken === undefined || enrollToken.trim() === "") {
       console.error(`relay connector serve: ${options.enrollTokenEnv} is unset or blank; put the one-time enrollment token in it`);
@@ -137,7 +139,7 @@ export async function connectorServeCommand(options: ConnectorServeOptions, env:
   }
   const connector = await createRelayConnector({
     platforms,
-    stateDir: options.stateDir ?? getGlobalOmcStatePath("relay-connector"),
+    stateDir,
     enrollToken,
   });
   const host = options.host ?? "127.0.0.1";

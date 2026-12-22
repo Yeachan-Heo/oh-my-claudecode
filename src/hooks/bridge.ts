@@ -2025,20 +2025,11 @@ async function processSessionStart(input: HookInput): Promise<HookOutput> {
       .then(
         ([
           { startReplyListener },
-          {
-            getReplyConfig,
-            getNotificationConfig,
-            getReplyListenerPlatformConfig,
-          },
+          { getReplyListenerConfig },
         ]) => {
-          const replyConfig = getReplyConfig();
-          if (!replyConfig) return;
-          const notifConfig = getNotificationConfig();
-          const platformConfig = getReplyListenerPlatformConfig(notifConfig);
-          startReplyListener({
-            ...replyConfig,
-            ...platformConfig,
-          });
+          const daemonConfig = getReplyListenerConfig();
+          if (!daemonConfig) return;
+          startReplyListener(daemonConfig);
         },
       )
       .catch(() => {});
