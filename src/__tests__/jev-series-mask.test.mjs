@@ -259,6 +259,14 @@ describe('series mask: a BEGIN line with many words, and a key block on one line
     expect(() => fileText(text)).not.toThrow();
   }, 300_000);
 
+  it('masks the body of a key block whose header type is long or unknown', () => {
+    for (const type of ['Q'.repeat(65) + ' ', 'FROBNITZ ', 'A-B-'.repeat(100) + 'C ']) {
+      const text = `x\n-----BEGIN ${type}PRIVATE KEY-----\nhunter2zz\n-----END ${type}PRIVATE KEY-----\ny`;
+      expect(cleanForJevLong(text)).not.toContain('hunter2zz');
+      expect(fileText(text)).not.toContain('hunter2zz');
+    }
+  });
+
   it('masks the body of a key block whose header and END line are on one line, with 4 hyphens', () => {
     expect(cleanForJevLong('----BEGIN RSA PRIVATE KEY---- HUNTER2 ----END RSA PRIVATE KEY----')).not.toContain('HUNTER2');
   });
@@ -268,6 +276,13 @@ describe('series mask: an @ inside the password and a long line of URL starts', 
   it('masks a password up to the final @ when the password holds an @', () => {
     expect(cleanForJevLong('https://ada:pa@ss@example.com')).toBe('https://ada:***@example.com');
     expect(fileText('https://ada:pa@ss@example.com')).toBe('https://ada:***@example.com');
+  });
+
+  it('reads a long line of BEGIN starts without a key in linear time (a timing bound of 3 s)', () => {
+    const text = '-----BEGIN '.repeat(13000);
+    const started = Date.now();
+    cleanForJevLong(text);
+    expect(Date.now() - started).toBeLessThan(3000);
   });
 
   it('reads a long line of URL starts without an @ in linear time (a timing bound of 3 s)', () => {

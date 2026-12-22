@@ -113,6 +113,8 @@ describe.each([
       'KEY without =': (n) => repeat('KEY', n),
       'A_KEY_ without =': (n) => repeat('A_KEY_', n),
       'api_key without =': (n) => repeat('api_key', n),
+      'BEGIN lines of hyphen-joined words, no key': (n) => repeat('-----BEGIN A-B-C ', n),
+      'BEGIN lines that each start a type, no key': (n) => repeat('-----BEGIN ', n),
       'token without =': (n) => repeat('token', n),
       'secret without =': (n) => repeat('secret', n),
       'pass without =': (n) => repeat('pass', n),
@@ -326,6 +328,16 @@ describe.each([
   it('does not overflow the stack on a BEGIN line with 5 million words', () => {
     expect(() => mask('-----BEGIN ' + 'A '.repeat(5_000_000))).not.toThrow();
   }, 300_000);
+
+  it('masks a key block whose header type is long or unknown, with no limit on the length of the type', () => {
+    const types = ['Q'.repeat(65) + ' ', 'FROBNITZ ', 'ECDSA-SHA2-NISTP256 ', 'A-B-'.repeat(100) + 'C ', 'Z'.repeat(5000) + ' '];
+    for (const type of types) {
+      for (const hyphens of ['-----', '----']) {
+        const text = `${hyphens}BEGIN ${type}PRIVATE KEY${hyphens}\nhunter2zz\n${hyphens}END ${type}PRIVATE KEY${hyphens}`;
+        expect({ length: type.length, left: mask(text).includes('hunter2zz') }).toEqual({ length: type.length, left: false });
+      }
+    }
+  });
 
   it('masks PEM, PGP and SSH2 private key blocks, with 4 or 5 hyphens, and leaves other BEGIN lines', () => {
     const body = 'bGluZTEyMzQ1Njc4OTBhYmNkZWZnaGlqa2xtbm9w\nbGluZTEyMzQ1Njc4OTBhYmNkZWZnaGlqa2xtbm9w';
@@ -1357,6 +1369,14 @@ describe('URL password in jev-mask.mjs and shell-checks.mjs: an empty user, a sl
   ])('masks the password in %s in both copies', (text, asked) => {
     expect(maskSecrets(text)).toBe(asked);
     expect(shellChecksMaskSecrets(text)).toBe(asked);
+  });
+
+  it('pins what the URL password rule makes of a JSON line with an address after the URL: the password runs to the last @ of the run', () => {
+    // Pinned, not wished for: the password runs from the colon of `localhost:` to the @ of the address after it, so the text between
+    // them (`3000/x","email":"a`) is masked with the password. Narrowing that reading must change this expectation on purpose.
+    const text = '{"url":"http://localhost:3000/x","email":"a@b.c"}';
+    expect(maskSecrets(text)).toBe('{"url":"http://localhost:***@b.c"}');
+    expect(shellChecksMaskSecrets(text)).toBe('{"url":"http://localhost:***@b.c"}');
   });
 
   it('masks a password of 10 million characters with no slash, in both copies', () => {
