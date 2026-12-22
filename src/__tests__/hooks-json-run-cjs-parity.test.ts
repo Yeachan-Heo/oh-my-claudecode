@@ -206,6 +206,7 @@ function normalize(text: string, base: string): string {
   return text
     .split(base).join('<SB>')
     .replace(/\d{4}-\d\d-\d\dT\d\d[:-]\d\d[:-]\d\d(?:[.-]\d+)?Z?/g, '<TS>')
+    .replace(/\d{4}-\d\d-\d\d \d\d:\d\d/g, '<TS>') // notepad entries carry the minute, and it can turn between the two runs
     .replace(/\b1[78]\d{8,11}\b/g, '<EPOCH>')
     .replace(/"(pid|t|durationMs|duration_ms|elapsedMs|ms|lastAccessed|uptime)":\s*[\d.]+/g, '"$1":<N>')
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, id => (id === SESSION_ID ? id : '<UUID>'));
