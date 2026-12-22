@@ -49,6 +49,12 @@ describe('parseMcpList', () => {
     ]);
   });
 
+  it('reads a claude.ai connector whose name holds spaces', () => {
+    expect(parseMcpList('claude.ai Google Drive: https://drivemcp.googleapis.com/mcp/v1 - ✔ Connected')).toEqual([
+      { name: 'claude.ai Google Drive', status: 'connected' },
+    ]);
+  });
+
   it('skips the header line and blank lines', () => {
     expect(parseMcpList('Checking MCP server health...\n\n')).toEqual([]);
   });

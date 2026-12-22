@@ -33,8 +33,9 @@ const STATUS_PHRASES = [
   ['disabled', /Disabled for this project/],
   ['blocked', /Blocked by enterprise managed policy/],
 ];
-// A row starts with the server name, which ends at the first colon followed by whitespace (plugin names hold colons too).
-const ROW = /^(\S+?):\s+(.*)$/;
+// A row starts with the server name, which ends at the first colon followed by whitespace. Names hold colons (plugin names)
+// and spaces (claude.ai connectors such as "claude.ai Google Drive").
+const ROW = /^(.+?):\s+(.*)$/;
 // The progress line that `claude mcp list` prints before its rows.
 const LIST_HEADER = /^Checking MCP server health\b/;
 // The line that `claude mcp list` prints instead of rows when no server is configured (its exit status is 0).
