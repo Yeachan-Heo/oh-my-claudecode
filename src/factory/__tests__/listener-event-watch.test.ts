@@ -123,7 +123,7 @@ describe('factory listener with OMC_EVENT_WATCH=1', () => {
       repository: { full_name: 'x/other' },
       pull_request: { number: 7, state: 'closed', merged: true, title: 'Other repo' },
     });
-    expect(await post(port, body, sign(body))).toBe(204);
+    expect(await post(port, body, sign(body))).toBe(403);
     expect(calls).toEqual([]);
   });
 
