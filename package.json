@@ -145,9 +145,7 @@
     "vitest": "^4.1.11"
   },
   "optionalDependencies": {
-    "mailauth": "^8.2.1"
-  },
-  "optionalDependencies": {
+    "mailauth": "^8.2.1",
     "maxmind": "^5.1.1"
   },
   "engines": {
