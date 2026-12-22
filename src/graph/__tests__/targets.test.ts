@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -60,7 +61,7 @@ function fakeScript(): string {
   return `#!/bin/sh
 { basename "$0"; printf '%s\\n' "$@"; echo '---'; } >> "${CALL_LOG}"
 printf '%s\\n' "$KUBECONFIG" >> "${KUBECONFIG_LOG}"
-printf '%s=%s\\n' GRAPH_TEST_SECRET "$GRAPH_TEST_SECRET" CONTAINER_HOST "$CONTAINER_HOST" >> "${ENV_LOG}"
+printf '%s=%s\n' GRAPH_TEST_SECRET "$GRAPH_TEST_SECRET" CONTAINER_HOST "$CONTAINER_HOST" CONTAINER_CONNECTION "$CONTAINER_CONNECTION" SSH_AUTH_SOCK "$SSH_AUTH_SOCK" HTTPS_PROXY "$HTTPS_PROXY" >> "${ENV_LOG}"
 case " $* " in
   *" run "*)
     cat > "${STDIN_FILE}"
@@ -220,6 +221,9 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
     rmSync(FAIL_FLAG, { force: true });
     delete process.env.GRAPH_TEST_SECRET;
     delete process.env.CONTAINER_HOST;
+    delete process.env.CONTAINER_CONNECTION;
+    delete process.env.SSH_AUTH_SOCK;
+    delete process.env.HTTPS_PROXY;
     delete process.env.KUBECONFIG;
   });
 
@@ -336,7 +340,10 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
 
     it("keeps the state of a start below the repo root out of the dirty check, but not a stray untracked file", () => {
       const fx = fixture();
-      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      // The registry of a start below the root is the one at the repo root, where `target add` writes it.
+      const registry = join(fx.repo, ".omc", "graph-targets.json");
+      mkdirSync(join(fx.repo, ".omc"));
+      addGraphTarget(registry, "box", { kind: "docker", image: "img:1" });
       const runsRoot = join(fx.repo, "sub", ".omc", "graph-runs");
       mkdirSync(join(runsRoot, "old-run", "workspace"), { recursive: true });
       writeFileSync(join(runsRoot, "old-run", "workspace", "a.txt"), "old\n");
@@ -347,7 +354,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
           runsRoot,
           runId,
           repoDir: join(fx.repo, "sub"),
-          registryPath: fx.registry,
+          registryPath: registry,
         });
 
       expect(startIn(RUN)!.subdir).toBe("sub");
@@ -389,6 +396,24 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       const second = prepareFor(fx, RUN, "box")!;
 
       expect(readFileSync(join(second.workspace, "node-output.txt"), "utf8")).toBe("written by a node\n");
+    });
+
+    it("leaves no partial workspace when an extraction fails, and the next start extracts again", () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const first = prepareFor(fx, RUN, "box")!;
+      rmSync(first.workspace, { recursive: true, force: true });
+      // Cut the archive inside the data of hello.txt: tar fails after it has started writing that file.
+      const bytes = readFileSync(first.archive);
+      writeFileSync(first.archive, bytes.subarray(0, bytes.indexOf("committed") + "committed".length));
+
+      expect(() => prepareFor(fx, RUN, "box")).toThrow(/cannot extract the revision/);
+      expect(existsSync(first.workspace)).toBe(false);
+      expect(readdirSync(join(fx.runsRoot, RUN)).filter((name) => name.startsWith(".workspace-"))).toEqual([]);
+
+      rmSync(first.archive);
+      const again = prepareFor(fx, RUN, "box")!;
+      expect(readFileSync(join(again.workspace, "hello.txt"), "utf8")).toBe("committed\n");
     });
 
     it("still refuses an edited tracked file under a runs root inside the repo", () => {
@@ -516,6 +541,27 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       expect(gone.output_summary).not.toContain("may still be running");
     });
 
+    it("reports a pod whose removal failed in the node result too, since its delete is refused", async () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "pod", {
+        kind: "kubernetes",
+        image: "img:1",
+        namespace: "team",
+        context: "ctx-a",
+      });
+      const resolved = prepareFor(fx, RUN, "pod")!;
+      writeFileSync(HANG_FLAG, "");
+      writeFileSync(FAIL_FLAG, "Error from server: API server unavailable\n");
+
+      const failed = await executeCommand(resolved, commandDescriptor(RUN, "sleep 5", 100));
+
+      const run = callsOf("kubectl").find((argv) => argv.includes("run"))!;
+      const pod = run[run.indexOf("run") + 1]!;
+      expect(failed.outcome).toBe("failed");
+      expect(failed.output_summary).toContain(`removing ${pod} failed`);
+      expect(failed.output_summary).toContain("API server unavailable");
+    });
+
     it("forwards GRAPH_* variables by name only, so their values never appear in argv", async () => {
       process.env.GRAPH_TEST_SECRET = "sekret123";
       process.env.CONTAINER_HOST = "ssh://client-only";
@@ -532,6 +578,26 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       expect(readFileSync(ENV_LOG, "utf8")).toContain("GRAPH_TEST_SECRET=sekret123");
       expect(readFileSync(ENV_LOG, "utf8")).toContain("CONTAINER_HOST=ssh://client-only");
       expect(run.join(" ")).not.toContain("CONTAINER_HOST");
+    });
+
+    it("gives the container client its connection settings, and the container none of them", async () => {
+      process.env.CONTAINER_CONNECTION = "remote-machine";
+      process.env.SSH_AUTH_SOCK = "/tmp/agent.sock";
+      process.env.HTTPS_PROXY = "http://proxy.example:3128";
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "podman", image: "img:1" });
+      const resolved = prepareFor(fx, RUN, "box")!;
+
+      await executeCommand(resolved, commandDescriptor(RUN, "echo hi"));
+
+      const clientEnv = readFileSync(ENV_LOG, "utf8");
+      expect(clientEnv).toContain("CONTAINER_CONNECTION=remote-machine");
+      expect(clientEnv).toContain("SSH_AUTH_SOCK=/tmp/agent.sock");
+      expect(clientEnv).toContain("HTTPS_PROXY=http://proxy.example:3128");
+      const run = callsOf("podman").find((argv) => argv[0] === "run")!;
+      expect(run.join(" ")).not.toContain("remote-machine");
+      expect(run.join(" ")).not.toContain("/tmp/agent.sock");
+      expect(run.join(" ")).not.toContain("proxy.example");
     });
 
     it("runs a kubernetes command through kubectl run with the revision archive on stdin", async () => {
