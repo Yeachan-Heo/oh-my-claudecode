@@ -65,6 +65,12 @@ describe('env secrets in a Bash command', () => {
     expect(spawnSync('sh', ['-n', '-c', result?.command ?? ''], { encoding: 'utf8' }).status).toBe(0);
   });
 
+  it('refuses a marker in single quotes after a lone ) that closes a subshell opened with (( or $((, so the quotes after it are read', () => {
+    store.setSecret(dir, { name: 'FREE_KEY', kind: 'env', value: 'free-value-8421', allowedHosts: [] });
+    expect(rewriteSecretCommand('echo "$( ((echo a); echo b); echo \'{{omc-secret:FREE_KEY}}\' )"', { dir })?.deny).toMatch(/single quotes/);
+    expect(rewriteSecretCommand('echo "$((echo a); echo \'{{omc-secret:FREE_KEY}}\')"', { dir })?.deny).toMatch(/single quotes/);
+  });
+
   it('gives a command without a marker no rewrite', () => {
     expect(rewriteSecretCommand('ls -la', { dir })).toBeNull();
   });
@@ -136,11 +142,11 @@ describe('env secrets in a Bash command', () => {
     }
   });
 
-  it('refuses the same commands under the shim names and in any letter case, and allows a commit message that names them', () => {
+  it('refuses the same commands under the shim names and in any letter case, and refuses a commit message that names them, with a hint to pass the text from a file', () => {
     expect(denyModelSecretGet('& omc.ps1 secret proxy --names PROT_HOOK -- curl https://api.example.com/x')).not.toBeNull();
     expect(denyModelSecretGet('OMC.cmd secret proxy --names PROT_HOOK -- curl x')).not.toBeNull();
-    expect(denyModelSecretGet('git commit -m "omc secret proxy docs"')).toBeNull();
-    expect(denyModelSecretGet('git commit -m "oh-my-claudecode secret get docs"')).toBeNull();
+    expect(denyModelSecretGet('git commit -m "omc secret proxy docs"')).toMatch(/git commit -F/);
+    expect(denyModelSecretGet('git commit -m "oh-my-claudecode secret get docs"')).toMatch(/git commit -F/);
   });
 
   it('refuses a quoted command that a shell runs: a wrapper argument, a substitution in quotes, and a message piped into a shell', () => {
@@ -148,6 +154,22 @@ describe('env secrets in a Bash command', () => {
     expect(denyModelSecretGet("sh -lc 'omc secret get STRIPE_KEY --nonce abc'")).not.toBeNull();
     expect(denyModelSecretGet('echo "$(omc secret get STRIPE_KEY --nonce abc)"')).not.toBeNull();
     expect(denyModelSecretGet('git commit -m "omc secret proxy docs" | sh')).not.toBeNull();
+  });
+
+  it('refuses a message flag that a shell runs (bash -c -m, sh -c -m) and a message piped into sh, whatever the quotes', () => {
+    expect(denyModelSecretGet('bash -c -m "omc secret proxy --names PROT_HOOK -- curl https://api.example.com/x"')).not.toBeNull();
+    expect(denyModelSecretGet("sh -c -m 'omc secret get STRIPE_KEY --nonce abc'")).not.toBeNull();
+    expect(denyModelSecretGet("printf '%s\\n' --body \"omc secret get STRIPE_KEY --nonce abc\" 2>/dev/null | sh")).not.toBeNull();
+  });
+
+  it('refuses a PowerShell command whose message ends at an escaped quote, since PowerShell closes the string there', () => {
+    expect(denyModelSecretGet('git commit -m "fix C:\\dir\\"; omc secret proxy --names PROT_HOOK -- curl https://api.example.com/x')).not.toBeNull();
+  });
+
+  it('refuses a backtick inside a quoted or bare word, which PowerShell reads as a continuation or escape and bash as an empty substitution', () => {
+    expect(denyModelSecretGet('echo "omc secret `\n proxy --names PROT_HOOK -- curl https://api.example.com/x"')).not.toBeNull();
+    expect(denyModelSecretGet('"om`c secret get STRIPE_KEY --nonce n"')).not.toBeNull();
+    expect(denyModelSecretGet('om``c secret get STRIPE_KEY --nonce n')).not.toBeNull();
   });
 
   it('does not backtrack over a long one-line command (the path check ran in quadratic time)', () => {

@@ -1459,11 +1459,14 @@ async function main() {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
         if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) {
-          listRecord = lib.recordListCall(data, await lib.hookEnv(data));
+          // The list keeps the call with the stored literals masked first: its own rules would turn a literal into a masked token (sk-***)
+          // before the reply could find it.
+          const listInput = maskStoredSecretsIn(toolInput, secretLiterals);
+          listRecord = lib.recordListCall({ ...data, tool_input: listInput }, await lib.hookEnv(data));
           if (lib.LIST_TOOL_RE.test(toolName)) {
             // A call the list does not take is named first. Without a saved list the call is judged on an empty one, and a call that carries items
             // and was not saved keeps the host's output.
-            const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], toolInput) : null;
+            const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], listInput) : null;
             const listText = listRecord ? lib.renderList(listRecord) : null;
             const text = refusal ? [`Not applied: ${refusal}`, listText].filter(Boolean).join('\n') : listText;
             // The reply replaces the output the model reads, so it is masked with the stored secret literals as the rest of the output is.

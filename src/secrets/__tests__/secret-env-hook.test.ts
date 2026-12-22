@@ -127,7 +127,8 @@ describe('PreToolUse with env secrets', () => {
       expect(hookSpecific(out).permissionDecision, command).toBe('deny');
     }
     const commit = hookFor('git commit -m "omc secret proxy docs"', true);
-    expect(hookSpecific(commit.out).permissionDecision).not.toBe('deny');
+    expect(hookSpecific(commit.out).permissionDecision).toBe('deny');
+    expect(JSON.stringify(commit.out)).toContain('git commit -F');
   });
 
   it('leaves the command alone while the secrets group is off', () => {
