@@ -33,6 +33,24 @@ describe('maskEntry (preview)', () => {
   });
 });
 
+describe('maskEntry (preview): other schemes and flag forms', () => {
+  it('strips the userinfo of a connection string in any scheme, not only http', () => {
+    const masked = maskEntry({ command: 'npx', args: ['server-postgres', 'postgresql://user:pw-secret@host/db'] });
+    expect(masked.args).toEqual(['server-postgres', 'postgresql://host/db']);
+  });
+
+  it('masks the url of a --flag=url form, the secret value of --env=KEY=value, and a --key or --pat value', () => {
+    const masked = maskEntry({
+      command: 'x',
+      args: ['--db-url=postgres://u:pw-secret@h/db', '--env=API_KEY=sekret-value', '--key', 'key-value', '--pat', 'pat-value', '--path', '/work'],
+    });
+    expect(JSON.stringify(masked.args)).not.toMatch(/pw-secret|sekret-value|key-value|pat-value/);
+    expect(masked.args).toContain('--env=API_KEY=***');
+    expect(masked.args).toContain('--path');
+    expect(masked.args).toContain('/work');
+  });
+});
+
 describe('parseCodexMcpRegistryEntries', () => {
   it('reads an args array that spans lines, with a trailing comma, as the whole array', () => {
     const parsed = parseCodexMcpRegistryEntries([

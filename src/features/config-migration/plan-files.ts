@@ -29,7 +29,9 @@ function headingOf(body: string): string | undefined {
  * A missing name comes from the file name; a missing description comes from the
  * first heading, or the name when there is none.
  */
-export function withFrontmatter(text: string, name: string): string {
+export function withFrontmatter(source: string, name: string): string {
+  // A byte order mark (common on Windows) would hide the frontmatter from the match below, so a second one would be added.
+  const text = source.replace(/^\uFEFF/, '');
   const match = FRONTMATTER.exec(text);
   const body = match ? text.slice(match[0].length) : text;
   const description = headingOf(body) ?? name;

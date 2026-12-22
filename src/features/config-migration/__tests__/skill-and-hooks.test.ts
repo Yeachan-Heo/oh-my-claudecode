@@ -22,6 +22,37 @@ describe('migrate-config skill registration', () => {
   });
 });
 
+describe('config migration: frontmatter with a byte order mark', () => {
+  let testRoot: string;
+  let originalEnv: NodeJS.ProcessEnv;
+
+  beforeEach(() => {
+    originalEnv = { ...process.env };
+    testRoot = mkdtempSync(join(tmpdir(), 'omc-migrate-bom-'));
+    mkdirSync(join(testRoot, '.codex', 'prompts'), { recursive: true });
+    process.env.CODEX_HOME = join(testRoot, '.codex');
+    process.env.CLAUDE_CONFIG_DIR = join(testRoot, '.claude');
+    process.env.CLAUDE_MCP_CONFIG_PATH = join(testRoot, '.claude.json');
+    process.env.OMC_HOME = join(testRoot, '.omc');
+    process.env.OMC_MCP_REGISTRY_PATH = join(testRoot, 'registry', 'mcp-registry.json');
+  });
+
+  afterEach(() => {
+    process.env = originalEnv;
+    rmSync(testRoot, { recursive: true, force: true });
+  });
+
+  it('keeps the original frontmatter once and adds only the missing name, when the file starts with a BOM', () => {
+    writeFileSync(join(testRoot, '.codex', 'prompts', 'deploy.md'), '\uFEFF---\ndescription: Deploy\ndisable-model-invocation: true\n---\n\n# Deploy\n');
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
+    const item = plan.items.find(entry => entry.kind === 'command' && entry.name === 'deploy');
+    const text = Buffer.from(item?.writes?.[0].content ?? '').toString('utf-8');
+
+    expect(text).toBe('---\ndescription: Deploy\ndisable-model-invocation: true\nname: deploy\n---\n\n# Deploy\n');
+  });
+});
+
 describe('config migration: Codex hooks', () => {
   let testRoot: string;
   let codexDir: string;
