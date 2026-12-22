@@ -45,6 +45,8 @@ interface DateShape {
   time: boolean;
   /** An elapsed time such as [h]:mm:ss, which is not wrapped at 24 hours. */
   elapsed: boolean;
+  /** A value under one day is a time, and the date shows its time only when the value has a fraction (VALUE_DECIDED_IDS). */
+  byValue: boolean;
 }
 
 /** The number formats of a workbook: the date shape of each cell style (its index in cellXfs), and the date system. */
@@ -56,6 +58,12 @@ interface NumberFormats {
 const NO_NAMES: ReadonlySet<string> = new Set<string>();
 const PHONETIC_RUNS: ReadonlySet<string> = new Set(['rPh']);
 const FIELDS: ReadonlySet<string> = new Set(['fld']);
+/**
+ * The CJK ids that are a date in one locale and a time in another (ECMA-376 18.8.30). They are read by value: a value under
+ * one day is a time, a larger value is a date, and the date shows a time only when the value has a fraction.
+ */
+const VALUE_DECIDED_IDS: ReadonlySet<number> = new Set([34, 35, 55, 56]);
+const VALUE_DECIDED_SHAPE: DateShape = { date: true, time: true, elapsed: false, byValue: true };
 
 /**
  * The text of one package, built section by section. A section is kept only while the limit holds: the first one that
@@ -245,7 +253,8 @@ async function readXlsx(load: PartLoader, out: Output): Promise<void> {
   const workbook = await requirePart(load, workbookPart, 'xlsx');
   const relations = await relationshipsOf(load, workbookPart);
   const sharedRoot = await load('xl/sharedStrings.xml');
-  const strings = sharedRoot ? descendants(sharedRoot, 'si').map((si) => sharedStringText(si)) : [];
+  // Each shared string is cleaned once, here: one string is the text of many cells.
+  const strings = sharedRoot ? descendants(sharedRoot, 'si').map((si) => withoutControls(sharedStringText(si))) : [];
   const formats = await numberFormatsOf(load, workbook);
   for (const sheet of descendants(workbook, 'sheet')) {
     if (out.done) return;
@@ -267,24 +276,24 @@ async function readXlsx(load: PartLoader, out: Output): Promise<void> {
  */
 function sheetRows(sheet: XmlElement, strings: string[], formats: NumberFormats, table: TableRows): boolean {
   for (const row of descendants(sheet, 'row')) {
-    const placed = new Map<number, { text: string; bytes: number }>();
+    const placed = new Map<number, string>();
     let rowWidth = 0;
     let rowBytes = 0;
     for (const cell of elements(row, 'c')) {
       const ref = cell.attrs.get('r');
       const column = ref === undefined ? rowWidth : columnIndex(ref);
-      const text = withoutControls(cellText(cell, strings, formats));
-      const bytes = Buffer.byteLength(escapeCell(text));
-      rowBytes += bytes - (placed.get(column)?.bytes ?? 0);
-      placed.set(column, { text, bytes });
+      const text = cellText(cell, strings, formats);
+      // Every cell counts, also one that repeats a column: a long text shared by many cells stops the read at its first cell.
+      rowBytes += Buffer.byteLength(escapeCell(text));
+      placed.set(column, text);
       rowWidth = Math.max(rowWidth, column + 1);
       // One shared string can be the text of many cells, so the read stops at the first value that cannot fit.
       if (text !== '' && !table.fits(rowBytes, rowWidth)) return false;
     }
-    if (![...placed.values()].some((cell) => cell.text !== '')) continue;
+    if (![...placed.values()].some((text) => text !== '')) continue;
     if (!table.fits(rowBytes, rowWidth)) return false;
     table.take(
-      Array.from({ length: rowWidth }, (_, index) => placed.get(index)?.text ?? ''),
+      Array.from({ length: rowWidth }, (_, index) => placed.get(index) ?? ''),
       rowBytes,
     );
   }
@@ -311,14 +320,16 @@ function cellText(cell: XmlElement, strings: string[], formats: NumberFormats): 
   const type = cell.attrs.get('t');
   if (type === 'inlineStr') {
     const inline = elements(cell, 'is')[0];
-    return inline ? sharedStringText(inline) : '';
+    return inline ? withoutControls(sharedStringText(inline)) : '';
   }
   const value = elements(cell, 'v')[0];
   const text = value ? plainText(value) : '';
+  // A shared string is already without control characters: readXlsx cleans each one once.
   if (type === 's') return strings[Number(text)] ?? '';
-  if (type !== undefined && type !== 'n') return text;
+  if (type !== undefined && type !== 'n') return withoutControls(text);
   const style = cell.attrs.get('s');
-  return dateText(text, style === undefined ? undefined : formats.shapes[Number(style)], formats.date1904);
+  const shape = style === undefined ? undefined : formats.shapes[Number(style)];
+  return withoutControls(dateText(text, shape, formats.date1904));
 }
 
 /** The text of a shared or inline string: its text runs. A phonetic run is not part of the string. */
@@ -332,7 +343,7 @@ async function numberFormatsOf(load: PartLoader, workbook: XmlElement): Promise<
   // Only the formats of the style sheet count: a number format of dxfs (conditional formatting) does not change a cell.
   const custom = new Map<number, string>();
   for (const list of styles ? elements(styles, 'numFmts') : []) {
-    for (const format of elements(list, 'numFmt')) {
+    for (const format of descendants(list, 'numFmt')) {
       const code = format.attrs.get('formatCode') ?? '';
       custom.set(Number(format.attrs.get('numFmtId')), code.length > MAX_FORMAT_CODE_CHARS ? '' : code);
     }
@@ -343,8 +354,12 @@ async function numberFormatsOf(load: PartLoader, workbook: XmlElement): Promise<
   const shapes = xfs.map((xf) => {
     const id = Number(xf.attrs.get('numFmtId') ?? 0);
     if (!shapeById.has(id)) {
-      const code = custom.get(id) ?? builtinFormat(id);
-      shapeById.set(id, code === undefined ? undefined : dateShape(code));
+      if (VALUE_DECIDED_IDS.has(id) && !custom.has(id)) {
+        shapeById.set(id, VALUE_DECIDED_SHAPE);
+      } else {
+        const code = custom.get(id) ?? builtinFormat(id);
+        shapeById.set(id, code === undefined ? undefined : dateShape(code));
+      }
     }
     return shapeById.get(id);
   });
@@ -353,8 +368,8 @@ async function numberFormatsOf(load: PartLoader, workbook: XmlElement): Promise<
 }
 
 /**
- * The built-in number formats that show a date or a time, by id, where the code is known. The CJK ids 32 to 35 and 55 and 56
- * are times (ECMA-376 18.8.30), so they get a time shape and not a date.
+ * The built-in number formats that show a date or a time, by id, where the code is known. Ids 32 and 33 are times in every
+ * locale. The CJK ids 34, 35, 55 and 56 are not here: they are read by value (VALUE_DECIDED_IDS).
  */
 const BUILTIN_TIMES: ReadonlyMap<number, string> = new Map([
   [14, 'm/d/yyyy'],
@@ -368,16 +383,15 @@ const BUILTIN_TIMES: ReadonlyMap<number, string> = new Map([
   [22, 'm/d/yyyy h:mm'],
   [32, 'h:mm'],
   [33, 'h:mm:ss'],
-  [34, 'h:mm'],
-  [35, 'h:mm:ss'],
   [45, 'mm:ss'],
   [46, '[h]:mm:ss'],
   [47, 'mmss.0'],
-  [55, 'h:mm'],
-  [56, 'h:mm:ss'],
 ]);
 
-/** The format code of a built-in number format id, when it shows a date or a time. The other CJK ids (27 to 36, 50 to 58) are dates. */
+/**
+ * The format code of a built-in number format id, when it shows a date or a time. The CJK ids 27 to 36 and 50 to 58 are
+ * dates, except those of VALUE_DECIDED_IDS.
+ */
 function builtinFormat(id: number): string | undefined {
   const time = BUILTIN_TIMES.get(id);
   if (time !== undefined) return time;
@@ -396,7 +410,7 @@ function dateShape(code: string): DateShape | undefined {
     .replace(/\[[^\]]*\]/g, (bracket) => (/^\[[hms]+\]$/i.test(bracket) ? bracket : ''));
   const time = /[hs]/i.test(body);
   const date = /[yd]/i.test(body) || (!time && /m/i.test(body));
-  return date || time ? { date, time, elapsed } : undefined;
+  return date || time ? { date, time, elapsed, byValue: false } : undefined;
 }
 
 /**
@@ -417,6 +431,7 @@ function dateText(text: string, shape: DateShape | undefined, date1904: boolean)
     seconds = 0;
   }
   const time = clock(Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60);
+  if (shape.byValue && days === 0) return time;
   if (!shape.date) return time;
   // The 1900 system counts a day 1900-02-29 that did not exist: serial 60 is that day, which JS Date cannot name.
   let iso = '1900-02-29';
@@ -426,7 +441,8 @@ function dateText(text: string, shape: DateShape | undefined, date1904: boolean)
     if (!(year >= 1 && year <= 9999)) return text;
     iso = day.toISOString().slice(0, 10);
   }
-  return shape.time ? `${iso} ${time}` : iso;
+  const withTime = shape.time && (!shape.byValue || seconds > 0);
+  return withTime ? `${iso} ${time}` : iso;
 }
 
 /** The UTC milliseconds at the start of a serial day. */
@@ -689,7 +705,7 @@ function textOf(el: XmlElement, textName: string, skip: ReadonlySet<string> = NO
     if (child.name === textName) text += plainText(child);
     else if (child.name === 'tab') text += '\t';
     else if (child.name === 'br' || child.name === 'cr') text += '\n';
-    } else if (child.name === 'AlternateContent') text += alternateText(child, textName, skip);
+    else if (child.name === 'AlternateContent') text += alternateText(child, textName, skip);
     else if (child.name !== 'pPr' && !skip.has(child.name)) text += textOf(child, textName, skip);
   }
   return text;

@@ -586,6 +586,39 @@ describe('document_read on dates and control characters', () => {
     expect(result.text).not.toContain('1899');
   });
 
+  it('reads a CJK built-in id 34, 35, 55 or 56 by its value: a date, a time, or both', async () => {
+    const styles = `${XML_HEAD}<styleSheet ${SS_NS}><cellXfs count="4"><xf numFmtId="34"/><xf numFmtId="35"/><xf numFmtId="55"/><xf numFmtId="56"/></cellXfs></styleSheet>`;
+    const row =
+      '<row r="1"><c r="A1" s="0"><v>45658</v></c><c r="B1" s="1"><v>0.5</v></c>' +
+      '<c r="C1" s="2"><v>45658.5</v></c><c r="D1" s="3"><v>0.5</v></c></row>';
+    const path = writeFile('cjk-value.xlsx', buildZip(oneSheetEntries(row, [{ name: 'xl/styles.xml', data: styles }])));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| 2025-01-01 | 12:00:00 | 2025-01-01 12:00:00 | 12:00:00 |');
+  });
+
+  it('removes the control characters of a shared string once, in every cell that shares it', async () => {
+    const shared = `${XML_HEAD}<sst ${SS_NS}><si><t>a&#1;b&#27;c</t></si></sst>`;
+    const row = '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>0</v></c><c r="C1" t="s"><v>0</v></c></row>';
+    const path = writeFile('shared-controls.xlsx', buildZip(oneSheetEntries(row, [{ name: 'xl/sharedStrings.xml', data: shared }])));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| abc | abc | abc |');
+  });
+
+  it('reads a number format that sits in an mc:AlternateContent of the style sheet', async () => {
+    const styles =
+      `${XML_HEAD}<styleSheet ${SS_NS}><numFmts count="1"><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">` +
+      '<mc:Choice Requires="x16r2"><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/></mc:Choice>' +
+      '<mc:Fallback><numFmt numFmtId="164" formatCode="#,##0"/></mc:Fallback></mc:AlternateContent></numFmts>' +
+      '<cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="164"/></cellXfs></styleSheet>';
+    const row = '<row r="1"><c r="A1" s="1"><v>45658</v></c></row>';
+    const path = writeFile('alt-numfmt.xlsx', buildZip(oneSheetEntries(row, [{ name: 'xl/styles.xml', data: styles }])));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| 2025-01-01 |');
+  });
+
   it('reads the number formats of the style sheet, not those of its conditional formats', async () => {
     const styles =
       `${XML_HEAD}<styleSheet ${SS_NS}><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.00"/></numFmts>` +
