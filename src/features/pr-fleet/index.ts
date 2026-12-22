@@ -12,10 +12,10 @@
  * counts that decide escalation).
  */
 
-import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { mkdirSync, readFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { z } from 'zod';
 import { lockPathFor, acquireFileLockSync, releaseFileLockSync, withFileLockSync } from '../../lib/file-lock.js';
 import { type GhRunner } from '../../factory/map-ingest.js';
@@ -34,6 +34,9 @@ const DAY_MS = 24 * 3600_000;
 const STATE_LOCK_TIMEOUT_MS = 10_000;
 /** A PR lock spans several gh calls (each capped at 60 s by the runner), so it waits longer than a registry write. */
 const PR_LOCK_TIMEOUT_MS = 180_000;
+// Dead owners are reaped as soon as no tracked gh child is alive; an incomplete payload or an in-flight child marker
+// keeps the 30 s grace of a normal stale lock, so a paused publisher is not preempted.
+const EFFECTS_INCOMPLETE_GRACE_MS = 30_000;
 
 export const FLEET_VERDICTS = ['progress', 'waiting', 'ready', 'blocked', 'failed'] as const;
 export type FleetVerdict = (typeof FLEET_VERDICTS)[number];
@@ -156,14 +159,27 @@ function statePath(stateDir: string): string {
 
 export function readFleetState(stateDir: string): FleetState {
   const path = statePath(stateDir);
-  if (!existsSync(path)) return { version: 1, prs: {} };
+  let text: string;
   try {
-    const raw = JSON.parse(readFileSync(path, 'utf8')) as { prs?: unknown } | null;
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    // Only a missing registry is an empty one; any other read failure must not reset the round counts.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, prs: {} };
+    throw new FleetError(`cannot read ${path} (fix or remove it; a reset would lose the round counts): ${(error as Error).message}`);
+  }
+  try {
+    const raw = JSON.parse(text) as { prs?: unknown } | null;
     // An array satisfies typeof "object" and z.record, and entries attached to it would be dropped by JSON.
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw) || Array.isArray(raw.prs)) {
       throw new Error('unexpected shape');
     }
-    return fleetStateSchema.parse(raw);
+    const state = fleetStateSchema.parse(raw);
+    for (const [key, entry] of Object.entries(state.prs)) {
+      // A registry key must name the entry it holds: a mismatch would apply one PR's counters or stop to another PR.
+      const expected = prKey(entry.repo, entry.pr);
+      if (key !== expected) throw new Error(`key ${key} does not match its entry ${expected}`);
+    }
+    return state;
   } catch (error) {
     throw new FleetError(`cannot read ${path} (fix or remove it; a reset would lose the round counts): ${(error as Error).message}`);
   }
@@ -196,15 +212,67 @@ function iso(ms: number): string {
  * release each make several GitHub calls, and an older generation must not undo a newer one between them. The PR lock
  * is held across those calls; the registry lock (shorter, also taken here) still only covers the file.
  */
+/** Per-PR lock that serializes every GitHub effect of one PR across processes. */
+function effectsLockPath(stateDir: string, key: string): string {
+  const digest = createHash('sha256').update(key).digest('hex').slice(0, 24);
+  return join(stateDir, 'pr-fleet-locks', `${digest}.lock`);
+}
+
+/** PID file for the gh subprocess currently running an effect; a surviving child keeps the lock from being reaped. */
+function effectsChildPidPath(stateDir: string, key: string): string {
+  return `${effectsLockPath(stateDir, key)}.child`;
+}
+
+function effectsLockOptions(stateDir: string, key: string, timeoutMs = 0) {
+  return {
+    timeoutMs,
+    staleLockMs: 0,
+    incompleteGraceMs: EFFECTS_INCOMPLETE_GRACE_MS,
+    relatedPidFiles: [effectsChildPidPath(stateDir, key)],
+  };
+}
+
+/** Tell defaultGhRunner to publish its child PID to this PR's effects pid file while a gh effect runs. */
+function withEffectTracking<T>(stateDir: string, key: string, fn: () => T): T {
+  const pidFile = effectsChildPidPath(stateDir, key);
+  const previous = process.env.OMC_FLEET_GH_PID_FILE;
+  process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+    else process.env.OMC_FLEET_GH_PID_FILE = previous;
+  }
+}
+
+function clearEffectChildPidFile(stateDir: string, key: string): void {
+  const pidFile = effectsChildPidPath(stateDir, key);
+  try {
+    const parsed = JSON.parse(readFileSync(pidFile, 'utf-8')) as { cleanupPending?: unknown } | null;
+    // Fail closed: preserve pending, unmarked, or corrupt markers as ownership fences.
+    if (!parsed || typeof parsed !== 'object' || parsed.cleanupPending !== false) return;
+  } catch {
+    return;
+  }
+  rmSync(pidFile, { force: true });
+}
+
 function withPrLock<T>(ctx: FleetContext, repo: string, pr: number, action: () => T): T {
   mkdirSync(ctx.stateDir, { recursive: true });
-  const lockPath = lockPathFor(join(ctx.stateDir, `pr-fleet-${encodeURIComponent(prKey(repo, pr))}.json`));
-  const handle = acquireFileLockSync(lockPath, { timeoutMs: ctx.prLockTimeoutMs ?? PR_LOCK_TIMEOUT_MS });
-  if (!handle) throw new FleetLockBusyError(`another omc fleet process is changing ${prKey(repo, pr)}; retry`);
+  const key = prKey(repo, pr);
+  const handle = acquireFileLockSync(
+    effectsLockPath(ctx.stateDir, key),
+    effectsLockOptions(ctx.stateDir, key, ctx.prLockTimeoutMs ?? PR_LOCK_TIMEOUT_MS),
+  );
+  if (!handle) throw new FleetLockBusyError(`another omc fleet process is changing ${key}; retry`);
   try {
-    return action();
+    return withEffectTracking(ctx.stateDir, key, action);
   } finally {
-    releaseFileLockSync(handle);
+    try {
+      clearEffectChildPidFile(ctx.stateDir, key);
+    } finally {
+      releaseFileLockSync(handle);
+    }
   }
 }
 
@@ -302,8 +370,21 @@ export interface RoundInput {
  * The round is persisted before escalation, and the escalation before its GitHub
  * calls, so a failed call leaves a stop that the next record still reports.
  */
-export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEntry {
+const RoundInputSchema: z.ZodType<RoundInput> = z.object({
+  repo: z.string().min(1),
+  pr: z.number().int().positive(),
+  round: z.number().int().nonnegative(),
+  verdict: z.enum(FLEET_VERDICTS),
+});
+
+export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): FleetEntry {
   assertFleetEnabled(ctx);
+  const parsed = RoundInputSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    const details = parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ');
+    throw new FleetError(`invalid fleet round input: ${details}`);
+  }
+  const input = parsed.data;
   return withPrLock(ctx, input.repo, input.pr, () => recordLockedRound(ctx, input));
 }
 
@@ -803,13 +884,23 @@ function adoptRemoteEscalation(ctx: FleetContext, key: string, repo: string, pr:
   });
 }
 
+/**
+ * True when a label removal failed only because the label is already gone. Lines from GH_DEBUG=api (prefixed with `*`)
+ * are ignored, so an unrelated 404 in a diagnostic cannot mask a real failure.
+ */
+function isLabelAbsentFailure(stderr: string): boolean {
+  const meaningful = stderr.split(/\r?\n/).filter((line) => !/^\s*\*/.test(line)).join('\n');
+  return /(?:^|\n)\s*HTTP 404:\s*Not Found\b/i.test(meaningful)
+    || /\blabel\b[^\n]*(?:\bnot found\b|does not exist)/i.test(meaningful);
+}
+
 /** The GitHub side of a rearm: restore omc:takeover, then drop omc:needs-human. */
 function applyRearmLabels(ctx: FleetContext, repo: string, pr: number): void {
   // The takeover comes back first: if the removal fails, the PR keeps both labels and still reads as escalated,
   // instead of losing its only label and dropping out of list and sweep.
   editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
   const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
-  if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
+  if (removed.status !== 0 && !isLabelAbsentFailure(removed.stderr)) {
     throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
   }
 }
@@ -845,7 +936,7 @@ function storeRearmed(ctx: FleetContext, key: string, base: FleetEntry, now: num
 
 /**
  * Clears an escalation after a person has looked at the PR: removes
- * omc:needs-human (a 404 is fine, the label is already gone), restores
+ * omc:needs-human (a missing label is fine, it is already gone), restores
  * omc:takeover and starts the round counts again. The marker comments written
  * before the rearm no longer count, so the next escalation comments again.
  */

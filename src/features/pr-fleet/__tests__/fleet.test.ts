@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { createHash } from 'crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { GhRunner } from '../../../factory/map-ingest.js';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
+import { getProcessStartIdentitySync } from '../../../platform/index.js';
 import {
   FLEET_NEEDS_HUMAN_LABEL,
   FLEET_TAKEOVER_LABEL,
@@ -103,6 +105,12 @@ function fakeGh(clock: () => number = Date.now): {
 }
 
 const SETTINGS = { maxRounds: 8, autoReleaseDays: 3 };
+
+/** Mirrors the per-PR effects lock path of the fleet module, so tests can hold or inspect the same lock. */
+function effectsLockPath(stateDir: string, key: string): string {
+  const digest = createHash('sha256').update(key).digest('hex').slice(0, 24);
+  return join(stateDir, 'pr-fleet-locks', `${digest}.lock`);
+}
 
 describe('PR fleet record', () => {
   let root: string;
@@ -326,7 +334,8 @@ describe('PR fleet record', () => {
     let held: ReturnType<typeof acquireFileLockSync> = null;
     const runner: GhRunner = (args) => {
       const result = fake.runner(args);
-      if (!held && args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+      // Hold the registry lock once the comment is posted, so the stop's completion write fails after the comment exists.
+      if (!held && args[0] === 'pr' && args[1] === 'comment') {
         held = acquireFileLockSync(lockPathFor(join(stateDir, 'pr-fleet.json')));
       }
       return result;
@@ -336,11 +345,13 @@ describe('PR fleet record', () => {
     } finally {
       if (held) releaseFileLockSync(held);
     }
+    expect(fake.comments.get(12)).toHaveLength(1);
     // The comment exists with this generation's marker, but its server timestamp is well behind the local stop time.
     fake.comments.set(12, (fake.comments.get(12) ?? []).map((comment) => ({ ...comment, createdAt: new Date(Date.now() - 5000).toISOString() })));
 
     record(fake.runner, 9, 'progress');
     expect(fake.comments.get(12)).toHaveLength(1);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ needsHumanAt: expect.any(String), escalationApplied: true });
   });
 
   it('retries a stop whose label add failed even when an older marker comment exists', () => {
@@ -606,7 +617,7 @@ describe('PR fleet rearm', () => {
   it('refuses a rearm while another process changes the same PR', () => {
     const fake = fakeGh();
     recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
-    const held = acquireFileLockSync(lockPathFor(join(stateDir, `pr-fleet-${encodeURIComponent('o/r#12')}.json`)));
+    const held = acquireFileLockSync(effectsLockPath(stateDir, 'o/r#12'));
     expect(held).not.toBeNull();
     try {
       const ctx = { ...ctxWith(fake.runner), prLockTimeoutMs: 50 };
@@ -1149,7 +1160,7 @@ describe('PR fleet sweep', () => {
       [81, new Set([FLEET_NEEDS_HUMAN_LABEL])],
       [83, new Set([FLEET_NEEDS_HUMAN_LABEL])],
     ]);
-    const held = acquireFileLockSync(lockPathFor(join(stateDir, `pr-fleet-${encodeURIComponent('o/r#81')}.json`)));
+    const held = acquireFileLockSync(effectsLockPath(stateDir, 'o/r#81'));
     expect(held).not.toBeNull();
     try {
       const ctx: FleetContext = { stateDir, gh: sweepRunner(new Map(), live, []), settings: SETTINGS, now: NOW, enabled: true, prLockTimeoutMs: 20 };
@@ -1179,7 +1190,7 @@ describe('PR fleet sweep', () => {
     writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
     const live = new Map([[82, new Set([FLEET_NEEDS_HUMAN_LABEL])]]);
     const log: string[][] = [];
-    const lockPath = lockPathFor(join(stateDir, `pr-fleet-${encodeURIComponent('o/r#82')}.json`));
+    const lockPath = effectsLockPath(stateDir, 'o/r#82');
     const held = acquireFileLockSync(lockPath);
     expect(held).not.toBeNull();
     // Another sweep finishes the release and clears the intent while this sweep waits for the PR lock.
@@ -1407,5 +1418,170 @@ describe('PR fleet settings and switch', () => {
     expect(readFleetSettings({ OMC_FLEET_MAX_ROUNDS: '5', OMC_FLEET_AUTO_RELEASE_DAYS: '0.5' })).toEqual({ maxRounds: 5, autoReleaseDays: 0.5 });
     expect(() => readFleetSettings({ OMC_FLEET_MAX_ROUNDS: '2.5' })).toThrow(/OMC_FLEET_MAX_ROUNDS/);
     expect(() => readFleetSettings({ OMC_FLEET_AUTO_RELEASE_DAYS: 'soon' })).toThrow(/OMC_FLEET_AUTO_RELEASE_DAYS/);
+  });
+});
+
+describe('PR fleet registry integrity and effects lock', () => {
+  let root: string;
+  let stateDir: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'pr-fleet-integrity-'));
+    stateDir = join(root, 'state');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function ctxWith(gh: GhRunner, now = Date.now()): FleetContext {
+    return { stateDir, gh, settings: SETTINGS, now, enabled: true };
+  }
+
+  function record(gh: GhRunner, round: number, verdict: 'progress' | 'waiting' = 'progress') {
+    return recordFleetRound(ctxWith(gh), { repo: 'o/r', pr: 12, round, verdict });
+  }
+
+  /** Writes the registry exactly as given, so a test controls every field; returns the file content. */
+  function writeRegistry(prs: Record<string, unknown>): string {
+    mkdirSync(stateDir, { recursive: true });
+    const raw = JSON.stringify({ version: 1, prs });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), raw);
+    return raw;
+  }
+
+  function validEntry(pr: number) {
+    return {
+      repo: 'o/r', pr, rounds: 1, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
+      takeover: true, armedAt: new Date().toISOString(), needsHumanAt: null, releasedAt: null,
+    };
+  }
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('fails closed when the existing registry cannot be inspected', () => {
+    writeRegistry({});
+    chmodSync(stateDir, 0o000);
+    try {
+      expect(() => readFleetState(stateDir)).toThrow(/cannot read/);
+    } finally {
+      chmodSync(stateDir, 0o755);
+    }
+  });
+
+  it('refuses a registry entry that is missing required fields', () => {
+    const fake = fakeGh();
+    const raw = writeRegistry({ 'o/r#12': { repo: 'o/r', pr: 12 } });
+
+    expect(() => readFleetState(stateDir)).toThrow(FleetError);
+    expect(() => record(fake.runner, 1)).toThrow(/cannot read/);
+    expect(fake.calls).toEqual([]);
+    expect(readFileSync(join(stateDir, 'pr-fleet.json'), 'utf8')).toBe(raw);
+  });
+
+  it('refuses a registry key that disagrees with its entry identity', () => {
+    const fake = fakeGh();
+    const raw = writeRegistry({ 'o/r#12': validEntry(13) });
+
+    expect(() => readFleetState(stateDir)).toThrow(FleetError);
+    expect(() => record(fake.runner, 1)).toThrow(/cannot read/);
+    expect(fake.calls).toEqual([]);
+    expect(readFileSync(join(stateDir, 'pr-fleet.json'), 'utf8')).toBe(raw);
+  });
+
+  it('refuses invalid round inputs before gh calls or state writes', () => {
+    const fake = fakeGh();
+    expect(() => recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: -1, verdict: 'progress' })).toThrow(/invalid fleet round input/);
+    expect(() => recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: Number.NaN, verdict: 'progress' })).toThrow(/invalid fleet round input/);
+    expect(fake.calls).toEqual([]);
+    expect(existsSync(join(stateDir, 'pr-fleet.json'))).toBe(false);
+  });
+
+  it('does not reclaim an effects lock while its tracked gh child is alive', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round);
+    const lockPath = effectsLockPath(stateDir, 'o/r#12');
+    const childPidFile = `${lockPath}.child`;
+    mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
+    writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, timestamp: 0 }));
+    writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: getProcessStartIdentitySync(process.pid) }));
+    const callsBefore = fake.calls.length;
+
+    // The orphaned gh child still holds the lock, so the stop is not recorded and no label or comment is written.
+    expect(() => recordFleetRound({ ...ctxWith(fake.runner), prLockTimeoutMs: 20 }, { repo: 'o/r', pr: 12, round: 8, verdict: 'progress' })).toThrow(/another omc fleet process/);
+    expect(fake.calls.slice(callsBefore)).toEqual([]);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 7, needsHumanAt: null });
+
+    writeFileSync(childPidFile, JSON.stringify({ pid: 2147483647, start: 'dead' }));
+    record(fake.runner, 8, 'waiting');
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ needsHumanAt: expect.any(String), escalationApplied: true });
+  });
+
+  it('does not reap a freshly created incomplete effects lock payload', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round);
+    const lockPath = effectsLockPath(stateDir, 'o/r#12');
+    mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
+    writeFileSync(lockPath, '');
+
+    expect(() => recordFleetRound({ ...ctxWith(fake.runner), prLockTimeoutMs: 20 }, { repo: 'o/r', pr: 12, round: 8, verdict: 'progress' })).toThrow(/another omc fleet process/);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL) ?? false).toBe(false);
+
+    rmSync(lockPath);
+    record(fake.runner, 8, 'waiting');
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ needsHumanAt: expect.any(String), escalationApplied: true });
+  });
+
+  it('resumes a pending escalation after the previous owner died holding the effects lock', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round);
+    const lockPath = effectsLockPath(stateDir, 'o/r#12');
+    mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
+    writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, timestamp: 0 }));
+    const state = readFleetState(stateDir);
+    state.prs['o/r#12'] = {
+      ...state.prs['o/r#12'],
+      rounds: 8,
+      lastRound: 8,
+      needsHumanAt: new Date().toISOString(),
+      escalationApplied: false,
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+
+    record(fake.runner, 9, 'waiting');
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ escalationApplied: true });
+  });
+
+  it('does not mistake GH_DEBUG diagnostics containing 404 for a missing label', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 8; round++) record(fake.runner, round);
+    const failing: GhRunner = (args) =>
+      args.includes('--remove-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)
+        ? {
+            status: 1,
+            stdout: '',
+            stderr: [
+              '* Request at 2026-12-21T04:00:00Z',
+              '* Request body: {"variables":{"pr_number":404}}',
+              'HTTP 500: Internal Server Error',
+            ].join('\n'),
+          }
+        : fake.runner(args);
+
+    expect(() => rearmFleetPr(ctxWith(failing), 'o/r', 12)).toThrow(/gh pr edit failed/);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
+  it('treats an HTTP 404 on the label removal as an already removed label', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 8; round++) record(fake.runner, round);
+    const missing: GhRunner = (args) =>
+      args.includes('--remove-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)
+        ? { status: 1, stdout: '', stderr: 'HTTP 404: Not Found (https://api.github.com/repos/o/r/issues/12)' }
+        : fake.runner(args);
+
+    expect(rearmFleetPr(ctxWith(missing), 'o/r', 12)).toMatchObject({ takeover: true, needsHumanAt: null });
   });
 });
