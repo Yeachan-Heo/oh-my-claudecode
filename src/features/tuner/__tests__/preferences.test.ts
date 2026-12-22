@@ -3,7 +3,7 @@ import { SCHEMA_VERSION } from '../../../hooks/project-memory/constants.js';
 import { formatContextSummary } from '../../../hooks/project-memory/formatter.js';
 import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import type { ProjectMemory, UserDirective } from '../../../hooks/project-memory/types.js';
-import { confirmCorrection, rejectCorrection, reviewCorrections, tunePreferences } from '../preferences.js';
+import { confirmCorrection, parseCorrection, rejectCorrection, reviewCorrections, tunePreferences } from '../preferences.js';
 import { setTunerMode } from '../state.js';
 import { HOUR, readCalls, sandbox, setAnswer, writeSubagentTranscript, writeTranscript, type Sandbox } from './helpers.js';
 
@@ -115,6 +115,28 @@ describe('preference tuner', () => {
     expect((await directives())[0].provisional?.text).toBe('Use spaces');
   });
 
+  it('reads the JSON object of an answer that has words or a code fence around it', () => {
+    expect(parseCorrection('Here is the answer:\n```json\n{"correction": "Use spaces", "evidence": "we use spaces now"}\n```\nHope it helps.'))
+      .toEqual({ correction: 'Use spaces', evidence: 'we use spaces now' });
+    expect(parseCorrection('no object here')).toBeNull();
+  });
+
+  it('a quote that no later message holds makes the answer unreadable: the check time stays and the next run asks again', async () => {
+    await setUpCorrection('we use spaces now');
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'something the user did not write' }));
+
+    const first = await tunePreferences({ directory: box.project, now: NOW });
+    expect(first.lines.join('\n')).toContain('checked again on the next run');
+    expect((await directives())[0].checkedAt).toBeUndefined();
+
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+    await tunePreferences({ directory: box.project, now: NOW + HOUR });
+
+    expect(readCalls(box)).toHaveLength(2);
+    expect(readCalls(box)[1].prompt).toContain('we use spaces now');
+    expect((await directives())[0].provisional?.text).toBe('Use spaces');
+  });
+
   it('proposes a provisional correction with its quote; the start context shows it when the tuner is on', async () => {
     await setUpCorrection('we use spaces now');
 
@@ -187,21 +209,23 @@ describe('preference tuner', () => {
     expect((await directives())[0].provisional).toBeUndefined();
   });
 
-  it('a correction older than the newest 30 user messages is checked in the first run', async () => {
+  it('a message beyond the first 30 is sent in a second batch of the same run', async () => {
     setTunerMode(box.project, 'on');
     await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
     const messages = Array.from({ length: 31 }, (_, index) => ({
       role: 'user' as const,
-      text: index === 0 ? 'we use spaces now' : `Please fix lint error ${index}.`,
+      text: index === 30 ? 'we use spaces now' : `Please fix lint error ${index}.`,
       ts: new Date(NOW - HOUR + index * 1000).toISOString(),
     }));
     writeTranscript(box, 'sess-later', messages);
-    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+    setAnswer(box, JSON.stringify({ correction: '', evidence: '' }));
 
     await tunePreferences({ directory: box.project, now: NOW });
 
-    expect(readCalls(box)[0].prompt).toContain('we use spaces now');
-    expect((await directives())[0].provisional?.text).toBe('Use spaces');
+    const calls = readCalls(box);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].prompt).not.toContain('we use spaces now');
+    expect(calls[1].prompt).toContain('we use spaces now');
   });
 
   it('a directive checked longest ago goes first, so the daily limit reaches the other directive the next day', async () => {
@@ -264,16 +288,17 @@ describe('preference tuner', () => {
     expect(readCalls(box)).toHaveLength(1);
   });
 
-  it('cuts a long later message in the prompt, and still checks the evidence against the whole message', async () => {
+  it('keeps the end of a long later message in the prompt, and checks the evidence against the whole message', async () => {
     setTunerMode(box.project, 'on');
     await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
-    const long = `we use spaces now ${'x'.repeat(6000)}`;
+    const long = `${'x'.repeat(6000)} we use spaces now`;
     writeTranscript(box, 'sess-later', [{ role: 'user', text: long, ts: new Date(NOW - HOUR).toISOString() }]);
     setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
 
     await tunePreferences({ directory: box.project, now: NOW });
 
     expect(readCalls(box)[0].prompt.length).toBeLessThan(4000);
+    expect(readCalls(box)[0].prompt).toContain('we use spaces now');
     expect((await directives())[0].provisional?.text).toBe('Use spaces');
   });
 
@@ -329,28 +354,32 @@ describe('preference tuner', () => {
     expect((await directives())[0].provisional).toBeUndefined();
   });
 
-  it('a directive the model cannot read three runs in a row is checked after the others, so a daily limit of one still reaches them', async () => {
-    process.env.OMC_TUNER_DAILY_CALLS = '1';
+  it('a batch the model cannot read three runs in a row is passed over and reported; the newer message is checked next', async () => {
     setTunerMode(box.project, 'on');
-    await memoryWithDirectives([
-      { id: 'dir-tabs', timestamp: NOW - 2 * HOUR, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' },
-      { id: 'dir-commas', timestamp: NOW - 2 * HOUR, directive: 'Use commas', context: '', source: 'explicit', priority: 'normal' },
-    ]);
+    await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
     writeTranscript(box, 'sess-later', [
       { role: 'user', text: 'Please fix the lint errors.', ts: new Date(NOW - HOUR).toISOString() },
       { role: 'user', text: 'we use semicolons now', ts: new Date(NOW - HOUR / 2).toISOString() },
     ]);
     setAnswer(box, 'I think the user means semicolons.');
-    // Each run is a day after the last, so the daily limit of one call does not stop the run. "Use tabs" is first each time.
-    for (const hours of [0, 25, 50]) await tunePreferences({ directory: box.project, now: NOW + hours * HOUR });
+    const lines: string[] = [];
+    for (const hours of [0, 25, 50]) lines.push(...(await tunePreferences({ directory: box.project, now: NOW + hours * HOUR })).lines);
 
-    setAnswer(box, JSON.stringify({ correction: 'Use semicolons', evidence: 'we use semicolons now' }));
+    expect(lines.join('\n')).toContain('3 unreadable answers in a row; the messages up to');
+    expect((await directives())[0].checkedAt).toBe(NOW - HOUR / 2);
+
+    writeTranscript(box, 'sess-later', [
+      { role: 'user', text: 'Please fix the lint errors.', ts: new Date(NOW - HOUR).toISOString() },
+      { role: 'user', text: 'we use semicolons now', ts: new Date(NOW - HOUR / 2).toISOString() },
+      { role: 'user', text: 'we use semicolons from now on', ts: new Date(NOW - HOUR / 4).toISOString() },
+    ]);
+    setAnswer(box, JSON.stringify({ correction: 'Use semicolons', evidence: 'we use semicolons from now on' }));
     await tunePreferences({ directory: box.project, now: NOW + 75 * HOUR });
 
     const calls = readCalls(box);
     expect(calls).toHaveLength(4);
-    expect(calls[0].prompt).toContain('Use tabs');
-    expect(calls[3].prompt).toContain('Use commas');
-    expect((await directives()).find((directive) => directive.id === 'dir-commas')?.provisional?.text).toBe('Use semicolons');
+    expect(calls[3].prompt).toContain('we use semicolons from now on');
+    expect(calls[3].prompt).not.toContain('Please fix the lint errors.');
+    expect((await directives())[0].provisional?.text).toBe('Use semicolons');
   });
 });

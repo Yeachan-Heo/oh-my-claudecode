@@ -20,13 +20,15 @@ const MAX_STATEMENTS = 30;
 const MAX_CORRECTION_CHARS = 300;
 // A quote shorter than this is too little to show that the user said the correction.
 const MIN_EVIDENCE_CHARS = 12;
-// After this many unreadable answers in a row the directive is checked after the other directives, so a daily limit does not
-// keep the others waiting.
+// An unreadable answer for a batch is retried in the next run; after this many in a row the batch is passed over and reported.
 const UNREADABLE_LIMIT = 3;
-const isBehindOthers = (directive: UserDirective): boolean => (directive.unreadableRuns ?? 0) >= UNREADABLE_LIMIT;
-// A message in a prompt is cut after this many characters. The evidence is still checked against the whole message.
-const MAX_PROMPT_MESSAGE_CHARS = 2000;
-const promptText = (text: string): string => (text.length > MAX_PROMPT_MESSAGE_CHARS ? `${text.slice(0, MAX_PROMPT_MESSAGE_CHARS)}\n[cut]` : text);
+// A directive whose answer was unreadable waits behind the others until that answer is read or its batch is passed over.
+const isBehindOthers = (directive: UserDirective): boolean => (directive.unreadableRuns ?? 0) > 0;
+// A message in a prompt keeps its first and last PROMPT_EDGE_CHARS characters. The evidence is still checked against the whole message.
+const PROMPT_EDGE_CHARS = 1000;
+const promptText = (text: string): string => (text.length > 2 * PROMPT_EDGE_CHARS
+  ? `${text.slice(0, PROMPT_EDGE_CHARS)}\n[${text.length - 2 * PROMPT_EDGE_CHARS} characters cut]\n${text.slice(-PROMPT_EDGE_CHARS)}`
+  : text);
 export const REVIEW_PAGE = 10;
 
 export interface PreferenceTuneReport {
@@ -35,7 +37,7 @@ export interface PreferenceTuneReport {
 }
 
 // The user messages of the project written after `sinceMs`, the oldest MAX_STATEMENTS of them, oldest first.
-// The newer ones wait for a later run, so no message is skipped for good.
+// The newer ones wait for the next batch, so no message is skipped for good.
 // A transcript last written before `sinceMs` holds no newer message, so it is not read.
 function userStatementsAfter(files: TranscriptFile[], sinceMs: number): TranscriptMessage[] {
   return files
@@ -58,11 +60,14 @@ function preferencePrompt(directive: string, rejected: string[], statements: Tra
 }
 
 // The correction and the evidence of the model answer, or null when the answer is not the expected JSON object.
+// The object runs from the first "{" to the last "}", so a sentence or a code fence around it does not make the answer unreadable.
 export function parseCorrection(text: string): { correction: string; evidence: string } | null {
-  const json = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start < 0 || end < start) return null;
   let value: unknown;
   try {
-    value = JSON.parse(json);
+    value = JSON.parse(text.slice(start, end + 1));
   } catch {
     return null;
   }
@@ -79,7 +84,8 @@ function provisionalIdOf(directive: UserDirective, text: string, now: number): s
 }
 
 /**
- * Proposes corrections for the active directives that have a later correcting message. One call per directive.
+ * Proposes corrections for the active directives that have a later correcting message. One call per batch of MAX_STATEMENTS
+ * messages: the batches of a directive follow each other within the run, within the daily limit.
  */
 export async function tunePreferences({ directory, now = Date.now() }: { directory: string; now?: number }): Promise<PreferenceTuneReport> {
   const projectRoot = resolveProjectMemoryRoot(directory);
@@ -97,43 +103,65 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
   const due = activeDirectives(memory.userDirectives, now)
     .filter((directive) => !directive.provisional)
     .sort((a, b) => Number(isBehindOthers(a)) - Number(isBehindOthers(b)) || (a.checkedAt ?? 0) - (b.checkedAt ?? 0));
-  for (const directive of due) {
-    const statements = userStatementsAfter(files, directive.checkedAt ?? directive.timestamp);
-    if (statements.length === 0) continue;
+  // The check time of each directive as this run moves it forward. A round takes the next batch of every directive still waiting,
+  // so a long backlog does not starve the others. A directive leaves the run when it has no newer message, gets a proposal, or
+  // its answer is unreadable.
+  const cursors = new Map<string, number>(due.map((directive): [string, number] => [directiveId(directive), directive.checkedAt ?? directive.timestamp]));
+  let waiting = due;
+  while (waiting.length > 0) {
+    const next: UserDirective[] = [];
+    for (const directive of waiting) {
+      const key = directiveId(directive);
+      const statements = userStatementsAfter(files, cursors.get(key) ?? 0);
+      if (statements.length === 0) continue;
 
-    const call = await askTunerModel({
-      directory: projectRoot,
-      tuner: 'preferences',
-      role: PREFERENCE_ROLE,
-      prompt: preferencePrompt(directive.directive, directive.rejected ?? [], statements),
-      now,
-    });
-    if (!call.ok) {
-      if (call.reason === 'failed' || call.reason === 'quota') report.calls += 1;
-      report.lines.push(`${directive.directive}: ${describeRefusal(call.reason)}`);
-      if (call.reason !== 'failed') break;
-      continue;
-    }
-    report.calls += 1;
-    const proposal = parseCorrection(call.text);
-    if (!proposal) {
-      // The messages stay unchecked, so the next run asks about them again. The count of such answers moves the directive back.
-      await updateDirective(projectRoot, directiveId(directive), (target) => {
-        target.unreadableRuns = (target.unreadableRuns ?? 0) + 1;
+      const call = await askTunerModel({
+        directory: projectRoot,
+        tuner: 'preferences',
+        role: PREFERENCE_ROLE,
+        prompt: preferencePrompt(directive.directive, directive.rejected ?? [], statements),
+        now,
       });
-      report.lines.push(`${directive.directive}: the answer is not the expected JSON object; the messages are checked again on the next run`);
-      continue;
+      if (!call.ok) {
+        if (call.reason === 'failed' || call.reason === 'quota') report.calls += 1;
+        report.lines.push(`${directive.directive}: ${describeRefusal(call.reason)}`);
+        if (call.reason !== 'failed') return report;
+        continue;
+      }
+      report.calls += 1;
+      // The check time is the newest message of the batch: a message that was not sent waits for the next batch.
+      const batchEnd = Math.max(...statements.map((message) => message.ts));
+      const proposal = parseCorrection(call.text);
+      const judged = proposal ? judgeAnswer(directive, statements, proposal, now) : null;
+      if (!judged || judged.unreadable) {
+        // The batch stays unchecked and the next run asks again. After UNREADABLE_LIMIT unreadable answers in a row it is passed over.
+        let passedOver = false;
+        await updateDirective(projectRoot, key, (target) => {
+          target.unreadableRuns = (target.unreadableRuns ?? 0) + 1;
+          passedOver = target.unreadableRuns >= UNREADABLE_LIMIT;
+          if (passedOver) {
+            target.checkedAt = batchEnd;
+            delete target.unreadableRuns;
+          }
+        });
+        report.lines.push(passedOver
+          ? `${directive.directive}: ${UNREADABLE_LIMIT} unreadable answers in a row; the messages up to ${new Date(batchEnd).toISOString()} are passed over`
+          : `${directive.directive}: ${judged?.line ?? 'the answer is not the expected JSON object'}; the messages are checked again on the next run`);
+        continue;
+      }
+      // The check time and the proposal are saved in one write, so a run that stops in between loses neither.
+      await updateDirective(projectRoot, key, (target) => {
+        target.checkedAt = batchEnd;
+        delete target.unreadableRuns;
+        if (judged.provisional && !target.provisional) target.provisional = judged.provisional;
+      });
+      report.lines.push(judged.line);
+      // A proposal waits for review, so the directive is not checked again in this run.
+      if (judged.provisional) continue;
+      cursors.set(key, batchEnd);
+      next.push(directive);
     }
-    const judged = judgeAnswer(directive, statements, proposal, now);
-    // The check time is the newest message sent: a message that was not sent waits for the next run.
-    // The check time and the proposal are saved in one write, so a run that stops in between loses neither.
-    const checkedAt = Math.max(...statements.map((message) => message.ts));
-    await updateDirective(projectRoot, directiveId(directive), (target) => {
-      target.checkedAt = checkedAt;
-      delete target.unreadableRuns;
-      if (judged.provisional && !target.provisional) target.provisional = judged.provisional;
-    });
-    report.lines.push(judged.line);
+    waiting = next;
   }
   return report;
 }
@@ -144,7 +172,7 @@ function judgeAnswer(
   statements: TranscriptMessage[],
   proposal: { correction: string; evidence: string },
   now: number,
-): { line: string; provisional?: DirectiveProvisional } {
+): { line: string; provisional?: DirectiveProvisional; unreadable?: boolean } {
   const prefix = `${directive.directive}:`;
   if (!proposal.correction) return { line: `${prefix} no correction` };
   if (proposal.correction.length > MAX_CORRECTION_CHARS || proposal.correction === directive.directive.trim()) {
@@ -155,7 +183,8 @@ function judgeAnswer(
   }
   const evidence = proposal.evidence;
   if (evidence.length < MIN_EVIDENCE_CHARS || !statements.some((message) => message.text.includes(evidence))) {
-    return { line: `${prefix} correction refused (evidence is not a later message of ${MIN_EVIDENCE_CHARS} characters or more)` };
+    // A quote that is not in a later message makes the answer unreadable: the batch is checked again, the check time does not move.
+    return { line: `${prefix} correction refused (evidence is not a later message of ${MIN_EVIDENCE_CHARS} characters or more)`, unreadable: true };
   }
   const provisional: DirectiveProvisional = {
     id: provisionalIdOf(directive, proposal.correction, now),
