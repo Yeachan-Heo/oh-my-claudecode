@@ -2,8 +2,8 @@
 
 ## Search
 
-- `gh issue list --search "<first six distinct title words>" --state all --limit 50`. Pull requests are listed with `gh pr list --state open --limit 50`, only when a candidate exists.
-- Up to three `#N` references in the draft that are missing from the search are read with `gh issue view N`. Their text is kept in the github view memory, the same one `github_view` uses.
+- `gh issue list --search "<query>" --state all --limit 50` for up to six queries: the first six distinct title words, the first three, each error code of the draft, and the file name of each frame. Also `gh issue list --state all --limit 50` without a search. Pull requests are listed with `gh pr list --state open --limit 50`, only when a candidate exists.
+- Up to three `#N` references in the draft that are missing from the search are read with `gh issue view N`. Their JSON is read with `gh issue view N --json` and is not kept in the github view memory, which holds the text of `gh issue view`.
 
 ## Score per issue
 
