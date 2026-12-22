@@ -255,8 +255,6 @@ describe('auto check: lint after an edit', () => {
   });
 
   it('a preset supplies the command for its language, with the file path after the preset arguments', () => {
-
-  it('a preset supplies the command for its language, with the file path after the preset arguments', () => {
     const sb = sandbox({ preset: 'ruff' });
     const fakeRuff = join(sb.bin, 'ruff');
     writeFileSync(fakeRuff, '#!/bin/sh\necho "ruff-ran $*" >&2\nexit 1\n');
