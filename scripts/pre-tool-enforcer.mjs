@@ -3046,8 +3046,9 @@ function denialReasonWithCounter(guard, reason, data, stateDir) {
   }
 }
 
-// Code pointers (OMC_CODE_POINTERS_AGENTS=1): an allowed Agent or Task call runs with the block at the end of its prompt, through
-// updatedInput with permissionDecision allow, as the hook did before. A refusal or an ask is left as it is.
+// Code pointers (OMC_CODE_POINTERS_AGENTS=1): an Agent or Task call runs with the block at the end of its prompt, through
+// updatedInput alone. The permission decision stays as the guards left it: the block never allows a call. A refusal or an ask
+// is left as it is.
 function withCodePointers(output, input) {
   if (!codePointerBlock) return output;
   const hook = output.hookSpecificOutput;
@@ -3058,8 +3059,6 @@ function withCodePointers(output, input) {
     ...output,
     hookSpecificOutput: {
       ...(hook ?? { hookEventName: 'PreToolUse' }),
-      permissionDecision: 'allow',
-      permissionDecisionReason: 'Index pointers added to the subagent prompt.',
       updatedInput: { ...base, prompt: `${base.prompt}\n\n${codePointerBlock}` },
     },
   };
@@ -4269,7 +4268,8 @@ async function main() {
     if (toolName === 'Task' || toolName === 'Agent') {
       const toolInput = data.toolInput || data.tool_input || null;
       const pointerPrompt = (updatedToolInput || toolInput)?.prompt;
-      codePointerBlock = await agentPointerBlock(directory, typeof pointerPrompt === 'string' ? pointerPrompt : '');
+      // Not in auto mode, where an input changed without a decision may be rejected (as for the Bash rewrite below).
+      codePointerBlock = data.permission_mode === 'auto' ? '' : await agentPointerBlock(directory, typeof pointerPrompt === 'string' ? pointerPrompt : '');
       // Reflect any injected per-agent model (issue #3242) in the advisory label.
       message = await generateAgentSpawnMessage(updatedToolInput || toolInput, stateDir, directory, todoStatus, sessionId);
       delegationHint = toolInput && typeof toolInput === 'object' ? await delegationHintFor(toolName, toolInput, data, directory, sessionId) : ''; // coordinator hint (point delegation), context only
