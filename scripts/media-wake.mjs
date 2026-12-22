@@ -38,11 +38,15 @@ function readStdin() {
   });
 }
 
-/** The job_id of the tool response: a JSON text, an MCP content list whose text is JSON, or an object. */
+/**
+ * The job_id of the tool response: a JSON text, an MCP content list whose text is JSON, or an object. The host passes an MCP
+ * result as a bare list of content blocks; an object with a content list is accepted as well.
+ */
 function jobIdOf(response) {
   let value = typeof response === 'string' ? parseJson(response) : response;
-  if (value && Array.isArray(value.content)) {
-    const text = value.content.find((part) => part?.type === 'text')?.text;
+  const blocks = Array.isArray(value) ? value : Array.isArray(value?.content) ? value.content : null;
+  if (blocks) {
+    const text = blocks.find((part) => part?.type === 'text')?.text;
     value = typeof text === 'string' ? parseJson(text) : undefined;
   }
   return typeof value?.job_id === 'string' ? value.job_id : null;
