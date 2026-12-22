@@ -185,7 +185,7 @@ export function commandProblems(commands) {
  * `state` is read once per evaluation, so the checks of several commands share the same git calls.
  */
 export function isReceiptValid(receipt, state) {
-  if (!receipt || receipt.timedOut || receipt.exitCode !== 0) return false;
+  if (!receipt || receipt.changed || receipt.timedOut || receipt.exitCode !== 0) return false;
   return state.head !== null && receipt.head === state.head && state.clean;
 }
 
@@ -200,7 +200,9 @@ function killGroup(child) {
 
 /**
  * Runs one finalize command with `bash -lc` in its own process group (on Windows, the shell alone). On the time limit the
- * group is killed and the receipt records `timedOut`. The receipt is written in both cases and returned.
+ * group is killed and the receipt records `timedOut`. A command that moved HEAD or made the clean working tree dirty records
+ * `changed` ('head' or 'tree'): its receipt is never valid, because it names a commit the command did not leave behind.
+ * The receipt is written in both cases and returned.
  */
 export function runCheck(command, { cwd, omcRoot }) {
   const problem = entryProblem(command, 0);
@@ -214,12 +216,15 @@ export function runCheck(command, { cwd, omcRoot }) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      const after = repoState(cwd, omcRoot);
+      const changed = after.head !== state.head ? 'head' : state.clean && !after.clean ? 'tree' : null;
       const receipt = {
         name: command.name,
         lane: command.lane ?? null,
         head: state.head,
         exitCode,
         timedOut,
+        changed,
         at: new Date().toISOString(),
       };
       writeReceipt(state.dir, receipt);

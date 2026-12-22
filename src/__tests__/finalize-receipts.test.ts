@@ -97,6 +97,26 @@ describe('finalize receipts', () => {
     expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot))).toBe(false);
   });
 
+  it('a command that leaves an untracked file outside the state directory records a change of the tree, and the receipt is not valid', async () => {
+    const repo = makeRepo('tree-changed');
+    const omcRoot = join(repo, '.omc');
+    const receipt = await runCheck({ name: 'build', run: 'echo output > generated.txt' }, { cwd: repo, omcRoot });
+    expect(receipt).toMatchObject({ exitCode: 0, changed: 'tree' });
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'build'), repoState(repo, omcRoot))).toBe(false);
+  });
+
+  it('a command that commits records a change of HEAD against the commit it started on, and the receipt is not valid', async () => {
+    const repo = makeRepo('head-moved');
+    const omcRoot = join(repo, '.omc');
+    const start = git(repo, ['rev-parse', 'HEAD']).trim();
+    const receipt = await runCheck(
+      { name: 'commit', run: 'git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m moved' },
+      { cwd: repo, omcRoot },
+    );
+    expect(receipt).toMatchObject({ exitCode: 0, changed: 'head', head: start });
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'commit'), repoState(repo, omcRoot))).toBe(false);
+  });
+
   it('receipts are written under the state root they are given, not under the repository', async () => {
     const repo = makeRepo('central');
     const omcRoot = join(TMP, 'central-state', 'project-id');
