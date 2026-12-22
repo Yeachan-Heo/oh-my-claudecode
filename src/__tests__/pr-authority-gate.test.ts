@@ -39,9 +39,20 @@ let newLocalRepo = '';
 let bomRepo = '';
 let modeRepo = '';
 let denyRepo = '';
+let stackedRepo = '';
+let unpushedRepo = '';
+let headRepo = '';
+let blobRepo = '';
+let keysRepo = '';
+let pkgRepo = '';
+let stagedRepo = '';
 
 function git(cwd: string, ...args: string[]): void {
   execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, stdio: 'pipe' });
+}
+
+function gitOut(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
 }
 
 // A repo whose origin/HEAD points at main: baseFiles are committed on main, then one feature commit adds or changes the given files.
@@ -108,6 +119,44 @@ beforeAll(() => {
     { '.claude/settings.json': settingsText({ permissions: { allow: ['Read'] } }) },
     { '.claude/settings.json': settingsText({ permissions: { allow: ['Read'], deny: ['Bash(rm *)'] } }) },
   );
+  // origin/dev carries the widening, the branch is stacked on it: --base dev has no change to show, --base main does.
+  stackedRepo = makeRepo('stacked', { 'src/a.ts': 'export const a = 1;\n' });
+  git(stackedRepo, 'checkout', '-q', '-b', 'dev', 'main');
+  mkdirSync(join(stackedRepo, '.claude'), { recursive: true });
+  writeFileSync(join(stackedRepo, '.claude', 'settings.json'), SETTINGS_WIDENING);
+  git(stackedRepo, 'add', '.claude/settings.json');
+  git(stackedRepo, 'commit', '-q', '-m', 'dev');
+  git(stackedRepo, 'update-ref', 'refs/remotes/origin/dev', 'HEAD');
+  git(stackedRepo, 'checkout', '-q', '-B', 'stacked', 'refs/remotes/origin/dev');
+  writeFileSync(join(stackedRepo, 'src', 'b.ts'), 'export const b = 2;\n');
+  git(stackedRepo, 'add', 'src/b.ts');
+  git(stackedRepo, 'commit', '-q', '-m', 'stacked');
+  // A widening commit only on the local main; origin/main is the base. The branch merges the local main.
+  unpushedRepo = makeRepo('unpushed', { 'src/a.ts': 'export const a = 1;\n' });
+  git(unpushedRepo, 'checkout', '-q', 'main');
+  mkdirSync(join(unpushedRepo, '.claude'), { recursive: true });
+  writeFileSync(join(unpushedRepo, '.claude', 'settings.json'), SETTINGS_WIDENING);
+  git(unpushedRepo, 'add', '.claude/settings.json');
+  git(unpushedRepo, 'commit', '-q', '-m', 'local widening');
+  git(unpushedRepo, 'checkout', '-q', 'feature');
+  git(unpushedRepo, 'merge', '-q', '--no-edit', 'main');
+  // The current branch is main; the widening lives on the feature branch named by --head.
+  headRepo = makeRepo('head', { '.claude/settings.json': SETTINGS_WIDENING });
+  git(headRepo, 'checkout', '-q', 'main');
+  // The settings blob of HEAD is removed from the object store: the file is in the tree, so the diff cannot be read.
+  blobRepo = makeRepo(
+    'blob',
+    { '.claude/settings.json': settingsText({ permissions: { allow: ['Read', 'Bash(*)'] } }) },
+    { '.claude/settings.json': settingsText({ permissions: { allow: ['Read'] } }) },
+  );
+  const blob = gitOut(blobRepo, 'rev-parse', 'HEAD:.claude/settings.json');
+  rmSync(join(blobRepo, '.git', 'objects', blob.slice(0, 2), blob.slice(2)));
+  keysRepo = makeRepo('keys', { '.claude/settings.json': settingsText({ awsAuthRefresh: 'curl x', sandbox: { enabled: false } }) });
+  pkgRepo = makeRepo('pkg', { 'packages/x/.claude/settings.json': SETTINGS_WIDENING });
+  // A settings file that is untracked: a commit chained before gh pr create would carry it.
+  stagedRepo = makeRepo('staged', { 'src/b.ts': 'export const b = 2;\n' });
+  mkdirSync(join(stagedRepo, '.claude'), { recursive: true });
+  writeFileSync(join(stagedRepo, '.claude', 'settings.json'), SETTINGS_WIDENING);
 });
 
 afterAll(() => {
@@ -263,5 +312,93 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
 
   it('does not count an ACK that is not in front of gh pr create', () => {
     expect(decisionOf(callBash('OMC_PR_AUTHORITY_ACK=1 true && gh pr create --fill', widenRepo))).toBe('deny');
+  });
+
+  it('reads gh pr new, the alias of create', () => {
+    expect(decisionOf(callBash('gh pr new --fill', widenRepo))).toBe('deny');
+  });
+
+  it('reads -B with the value attached', () => {
+    expect(decisionOf(callBash('gh pr create -Bmain --fill', widenRepo))).toBe('deny');
+  });
+
+  it('reads gh pr create behind timeout and nohup', () => {
+    expect(decisionOf(callBash('timeout 60 gh pr create --fill', widenRepo))).toBe('deny');
+    expect(decisionOf(callBash('nohup gh pr create --fill', widenRepo))).toBe('deny');
+  });
+
+  it('compares with the base named by --base read on origin first, so a branch stacked on origin/dev is allowed', () => {
+    expect(decisionOf(callBash('gh pr create -B dev --fill', stackedRepo))).toBe('allow');
+    expect(decisionOf(callBash('gh pr create --base=dev --fill', stackedRepo))).toBe('allow');
+    expect(decisionOf(callBash('gh pr create --fill', stackedRepo))).toBe('deny');
+  });
+
+  it('compares with origin/main, not the unpushed local main, when --base names main', () => {
+    expect(decisionOf(callBash('gh pr create --base main --fill', unpushedRepo))).toBe('deny');
+  });
+
+  it('compares the --head branch, not the current branch', () => {
+    expect(decisionOf(callBash('gh pr create --head feature --fill', headRepo))).toBe('deny');
+    expect(decisionOf(callBash('gh pr create -H feature --fill', headRepo))).toBe('deny');
+  });
+
+  it('refuses a --head that names a branch of a fork', () => {
+    const result = callBash('gh pr create --head fork:feature --fill', tidyRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('cannot be read');
+  });
+
+  it('refuses a gh pr create the splitter cannot read when the branch widens the settings', () => {
+    expect(decisionOf(callBash("gh pr create --fill --body \"$(cat <<'EOF'\nopis\nEOF\n)\"", widenRepo))).toBe('deny');
+  });
+
+  it('lets an unreadable plain pull request through when the branch does not widen the settings', () => {
+    expect(decisionOf(callBash("gh pr create --fill --body \"$(cat <<'EOF'\nopis\nEOF\n)\"", tidyRepo))).toBe('allow');
+  });
+
+  it('refuses a commit chained before an unreadable gh pr create, since its effect is not followed', () => {
+    const result = callBash("git commit --allow-empty -m x && gh pr create --fill --body \"$(cat <<'EOF'\nopis\nEOF\n)\"", tidyRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('separate call');
+  });
+
+  it('follows a cd before gh pr create into the repository it enters', () => {
+    const result = callBash(`cd ${widenRepo} && gh pr create --fill`, tidyRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('adds an allow rule or a hook to .claude/settings.json');
+  });
+
+  it('refuses a commit chained before gh pr create when a settings file is untracked in the repository', () => {
+    const result = callBash('git add -A && git commit --allow-empty -m x && gh pr create --fill', stagedRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('separate call');
+  });
+
+  it('gives no decision for a commit chained before gh pr create when no settings file changes', () => {
+    expect(decisionOf(callBash('git commit --allow-empty -m x && gh pr create --fill', tidyRepo))).toBe('allow');
+  });
+
+  it('refuses a git -C step into the repository that cd then enters', () => {
+    expect(decisionOf(callBash(`git -C ${stagedRepo} add -A && cd ${stagedRepo} && gh pr create --fill`, tidyRepo))).toBe('deny');
+  });
+
+  it('gives no decision for a git -C step into another repository', () => {
+    expect(decisionOf(callBash(`git -C ${stagedRepo} add -A && gh pr create --fill`, tidyRepo))).toBe('allow');
+  });
+
+  it('refuses when the settings blob of the head cannot be read, instead of reading it as absent', () => {
+    const result = callBash('gh pr create --fill', blobRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('cannot be read');
+  });
+
+  it('refuses a branch that sets a command-running key or turns the sandbox off', () => {
+    expect(decisionOf(callBash('gh pr create --fill', keysRepo))).toBe('deny');
+  });
+
+  it('refuses an allow entry in a settings file below the root of the repository', () => {
+    const result = callBash('gh pr create --fill', pkgRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('packages/x/.claude/settings.json');
   });
 });
