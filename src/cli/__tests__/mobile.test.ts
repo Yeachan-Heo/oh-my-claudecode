@@ -244,6 +244,29 @@ describe('omc mobile', () => {
       expect(printed()).toContain(`warning: npm cannot resolve ${PINNED_PACKAGE}`);
     });
 
+    it('on win32, runs the npm check through cmd.exe, as the other npm calls in the repo do', () => {
+      vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
+      const { runner, calls } = runnerWith({});
+
+      const code = runMobileDoctor({}, runner, 'win32');
+
+      expect(code).toBe(0);
+      expect(calls).toContain(`C:\\Windows\\System32\\cmd.exe /d /s /c npm view ${PINNED_PACKAGE} version`);
+      expect(calls).not.toContain(`npm view ${PINNED_PACKAGE} version`);
+    });
+
+    it('on win32, warns and exits 1 when cmd.exe cannot resolve the pinned package', () => {
+      vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
+      const { runner } = runnerWith({
+        [`C:\\Windows\\System32\\cmd.exe /d /s /c npm view ${PINNED_PACKAGE} version`]: 1,
+      });
+
+      const code = runMobileDoctor({}, runner, 'win32');
+
+      expect(code).toBe(1);
+      expect(printed()).toContain(`warning: npm cannot resolve ${PINNED_PACKAGE}`);
+    });
+
     it('on macOS, iOS needs xcrun simctl and treats go-ios as optional', () => {
       const { runner } = runnerWith({ 'ios --help': 127 });
 

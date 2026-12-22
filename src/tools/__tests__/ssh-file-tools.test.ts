@@ -8,6 +8,7 @@ import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import {
   chmodSync,
+  chownSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -15,6 +16,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'fs';
@@ -36,6 +38,8 @@ const FIXTURE = join(import.meta.dirname, 'fixtures', 'fake-ssh.sh');
 const FILE_TOOL_NAMES = ['ssh_read', 'ssh_write', 'ssh_edit', 'ssh_search'];
 const posix = process.platform !== 'win32';
 const MIB = 1024 * 1024;
+// A group the test user belongs to besides its own: a file owned by the user can be moved to it, and it is the group an edit must keep.
+const supplementaryGroup = posix ? process.getgroups().find((gid) => gid !== process.getegid()) : undefined;
 
 let base: string;
 let rootDir: string;
@@ -255,6 +259,65 @@ describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
     }
     expect(readdirSync(base).filter((name) => name.startsWith('.omc-ssh-'))).toEqual([]);
     expect(readdirSync(rootDir)).toEqual([]);
+  });
+
+  it('refuses a write or an edit inside a .git directory, in any letter case or through a link, and leaves the repository as it is', async () => {
+    mkdirSync(join(rootDir, '.git'));
+    writeFileSync(join(rootDir, '.git', 'config'), '[core]\n');
+    symlinkSync(join(rootDir, '.git'), join(rootDir, 'alias'));
+    for (const path of ['.git/config', '.GIT/config', 'alias/config', 'nested/../.git/hooks/pre-commit', '.git/new/file.txt']) {
+      const written = await tool('ssh_write').handler({ host: 'prod', path, content: 'x\n' });
+      expect(written.isError, path).toBe(true);
+      expect(written.content[0].text, path).toContain('git_metadata');
+    }
+    const edited = await tool('ssh_edit').handler({ host: 'prod', path: 'alias/config', old_text: '[core]', new_text: '[x]' });
+    expect(edited.isError).toBe(true);
+    expect(edited.content[0].text).toContain('git_metadata');
+    expect(readFileSync(join(rootDir, '.git', 'config'), 'utf8')).toBe('[core]\n');
+    expect(existsSync(join(rootDir, '.git', 'new'))).toBe(false);
+  });
+
+  it('searches a repository whose .git/config sets core.fsmonitor without running that command', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: rootDir });
+    writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+    execFileSync('git', ['add', 'app.txt'], { cwd: rootDir });
+    const marker = join(base, 'fsmonitor-ran');
+    execFileSync('git', ['config', 'core.fsmonitor', `touch '${marker}'`], { cwd: rootDir });
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('app.txt:1: needle here');
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('reports incomplete when the root holds a nested repository, whose files search does not read', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: rootDir });
+    const nested = join(rootDir, 'nested');
+    mkdirSync(nested);
+    execFileSync('git', ['init', '-q'], { cwd: nested });
+    writeFileSync(join(nested, 'inner.txt'), 'needle inside\n');
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).not.toContain('inner.txt');
+    expect(result.content[0].text).toContain('incomplete: true');
+  });
+
+  it('runs the remote program in isolated mode, so a json.py in the login directory is not imported', async () => {
+    writeFileSync(join(rootDir, 'app.txt'), 'x\n');
+    writeFileSync(join(rootDir, 'json.py'), 'raise SystemExit(7)\n');
+    process.chdir(rootDir);
+    const result = await tool('ssh_read').handler({ host: 'prod', path: 'app.txt' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('1: x');
+  });
+
+  it.skipIf(supplementaryGroup === undefined)('keeps the group of the file an edit replaces', async () => {
+    const file = join(rootDir, 'grouped.txt');
+    writeFileSync(file, 'x\n');
+    chownSync(file, -1, supplementaryGroup as number);
+    const edited = await tool('ssh_edit').handler({ host: 'prod', path: 'grouped.txt', old_text: 'x', new_text: 'y' });
+    expect(edited.isError).toBeFalsy();
+    expect(readFileSync(file, 'utf8')).toBe('y\n');
+    expect(statSync(file).gid).toBe(supplementaryGroup);
   });
 
   it('keeps the LF lines of a file that has one CRLF line, and changes only the matched text', async () => {

@@ -52,10 +52,13 @@ async function sendOperation(
 ): Promise<{ reply: RemoteReply } | { error: ToolResult }> {
   const reply = await callRemote(host, REMOTE_COMMAND, { ...request, root: host.root }, TOOL_TIMEOUT_MS);
   if (reply.ok) return { reply };
-  const detail = reply.detail
-    ? `\n${frameUntrusted(capToolText(reply.detail, DETAIL_CAP_BYTES), { tool: 'ssh_file', source: host.name })}`
-    : '';
-  return { error: toolError(`${reply.code ?? 'failed'}: ${reply.message ?? 'the host refused the operation'}${detail}`) };
+  const source = { tool: 'ssh_file', source: host.name };
+  const head = frameUntrusted(
+    capToolText(`${reply.code ?? 'failed'}: ${reply.message ?? 'the host refused the operation'}`, DETAIL_CAP_BYTES),
+    source,
+  );
+  const detail = reply.detail ? `\n${frameUntrusted(capToolText(reply.detail, DETAIL_CAP_BYTES), source)}` : '';
+  return { error: toolError(`${head}${detail}`) };
 }
 
 const sshReadShape = {
