@@ -1,5 +1,6 @@
 import process from 'node:process';
 import { resolveOmcStateRoot } from './state-root.mjs';
+import { loadContextText } from './context-text-loader.mjs';
 
 // The batch collect can wait on the provider after the hook stopped waiting for it. Its child exits at this multiple of its budget,
 // counted from the message, so no collect outlives the hook by more than that. An exit mid-collect skips the release of the task
@@ -23,6 +24,9 @@ process.once('message', async ({ step, options, deadline, budgetMs }) => {
     } else if (step === 'tree') {
       const { buildWorkspaceTree } = await import('./workspace-tree.mjs');
       result = buildWorkspaceTree(options.directory, { deadlineMs: options.deadlineMs, skipPaths: options.skipPaths });
+    } else if (step === 'registers') {
+      const { currentBranch, projectRegistersStartBlock } = await import('./project-registers.mjs');
+      result = projectRegistersStartBlock(options.omcRoot, currentBranch(options.directory), await loadContextText());
     } else if (step === 'batch') {
       // The batch collect reads its own state root from the profile; it needs no state root of the advisory steps.
       const { batchAutocollectLine } = await import('./batch-autocollect.mjs');
