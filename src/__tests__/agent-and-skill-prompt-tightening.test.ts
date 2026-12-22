@@ -53,7 +53,7 @@ function bashBlocks(fragment: string): string[] {
 
 describe('scientist prompt: one read-only rule in five places', () => {
   const RULE =
-    'Python runs only through python_repl or research_exec, never through Bash; neither writes project files, and research_exec output goes to the run notebook in the omc state directory.';
+    'Python runs only through python_repl or research_exec, never through Bash; never write project files from Python, and research_exec output goes to the run notebook in the omc state directory.';
   const text = read('agents/scientist.md');
   const section = (tag: string): string => {
     const start = text.indexOf(`<${tag}>`);
