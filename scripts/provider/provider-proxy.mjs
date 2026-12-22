@@ -402,7 +402,7 @@ function resolveMoaTargets(profile, env) {
       const key = obtainKey({ ...keySourcesOf(accountsOf(other)[0].key), none: keyless }, env);
       if (key.error) throw new OptionError(`moa reference profile "${slot.profile}": ${key.error}`);
       targets.set(slot.profile, {
-        upstream: parseUpstream(other.baseUrl, { noKey: keyless }), key: key.key, keyless, extraHeaders: other.extraHeaders, extraBody: other.extraBody,
+        upstream: parseUpstream(other.baseUrl, { noKey: keyless }), key: key.key, keyless, extraHeaders: other.extraHeaders, extraBody: other.extraBody, models: other.models,
       });
     }
   }
@@ -818,24 +818,38 @@ function wireRoute(models, method, pathOnly, body, ids) {
   };
 }
 
-// Whole body of a provider answer, or null when it is larger than limit or breaks off before its end.
-function collectBody(stream, limit) {
+// Whole body of a provider answer, or null when it is larger than limit, breaks off before its end, or stays silent for idleMs.
+function collectBody(stream, limit, idleMs) {
   return new Promise((done) => {
     const chunks = [];
     let size = 0;
+    let idle = null;
+    const finish = (value) => {
+      clearTimeout(idle);
+      done(value);
+    };
+    const arm = () => {
+      clearTimeout(idle);
+      idle = setTimeout(() => {
+        stream.destroy();
+        finish(null);
+      }, idleMs);
+    };
+    arm();
     stream.on('data', (chunk) => {
+      arm();
       size += chunk.length;
       if (size > limit) {
         stream.destroy();
-        done(null);
+        finish(null);
         return;
       }
       chunks.push(chunk);
     });
-    stream.once('end', () => done(Buffer.concat(chunks)));
-    stream.once('error', () => done(null));
+    stream.once('end', () => finish(Buffer.concat(chunks)));
+    stream.once('error', () => finish(null));
     stream.once('close', () => {
-      if (!stream.complete) done(null);
+      if (!stream.complete) finish(null);
     });
   });
 }
@@ -843,26 +857,46 @@ function collectBody(stream, limit) {
 // Sends a provider error answer in the Anthropic error envelope. The status and retry-after pass through; the text is decoded and redacted.
 function sendTranslatedError(res, upstreamRes, buffer, secrets) {
   const text = decodeBody(buffer ?? Buffer.alloc(0), upstreamRes.headers['content-encoding']) ?? '';
-  const failure = wire.classifyUpstreamError(upstreamRes.statusCode, text);
-  failure.error.message = redactText(failure.error.message, secrets);
+  const failure = wire.classifyUpstreamError(upstreamRes.statusCode, text, (value) => redactText(value, secrets));
   const retryAfter = upstreamRes.headers['retry-after'];
   upstreamRes.destroy();
   sendJson(res, failure.status, { type: 'error', error: failure.error }, retryAfter ? { 'retry-after': retryAfter } : {});
 }
 
 // Streams a translated answer event by event. A ping goes out after a second without output, and a full client
-// socket pauses the provider read until it drains.
-function streamTranslated(res, upstreamRes, translator) {
+// socket pauses the provider read until it drains. The provider may stay silent for idleMs at most (pings do not count);
+// after that the answer ends with an error. The answer also ends as soon as the translator has finished, even while the
+// provider keeps its connection open.
+function streamTranslated(res, upstreamRes, translator, idleMs) {
   return new Promise((done) => {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     let last = Date.now();
     let closed = false;
+    let paused = false;
+    let idle = null;
+    const armIdle = () => {
+      clearTimeout(idle);
+      idle = setTimeout(() => {
+        if (paused) {
+          armIdle();
+          return;
+        }
+        write(translator.fail('upstream stream went silent'));
+        upstreamRes.destroy();
+        close();
+      }, idleMs);
+    };
     const write = (text) => {
       if (!text || closed) return;
       last = Date.now();
       if (!res.write(text)) {
+        paused = true;
         upstreamRes.pause();
-        res.once('drain', () => upstreamRes.resume());
+        res.once('drain', () => {
+          paused = false;
+          upstreamRes.resume();
+          armIdle();
+        });
       }
     };
     const timer = setInterval(() => {
@@ -872,12 +906,21 @@ function streamTranslated(res, upstreamRes, translator) {
       if (closed) return;
       closed = true;
       clearInterval(timer);
+      clearTimeout(idle);
       res.end();
       done();
     };
     const decoder = new StringDecoder('utf8');
     write(translator.start());
-    upstreamRes.on('data', (chunk) => write(translator.push(decoder.write(chunk))));
+    armIdle();
+    upstreamRes.on('data', (chunk) => {
+      armIdle();
+      write(translator.push(decoder.write(chunk)));
+      if (translator.finished) {
+        upstreamRes.destroy();
+        close();
+      }
+    });
     upstreamRes.once('end', () => {
       write(translator.end(decoder.end()));
       close();
@@ -903,7 +946,7 @@ function streamTranslated(res, upstreamRes, translator) {
 async function answerTranslated(res, upstreamRes, route, opts, secrets) {
   const code = upstreamRes.statusCode;
   if (code < 200 || code > 299) {
-    sendTranslatedError(res, upstreamRes, await collectBody(upstreamRes, opts.maxBufferedBodyBytes), secrets);
+    sendTranslatedError(res, upstreamRes, await collectBody(upstreamRes, opts.maxBufferedBodyBytes, opts.responseHeaderTimeoutMs), secrets);
     return;
   }
   // A translated request asks for an unencoded answer. A stream is read as text, so an encoded one is refused.
@@ -913,10 +956,10 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
       sendJson(res, 502, wireErrorBody(502, 'upstream stream is encoded'));
       return;
     }
-    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids }));
+    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, mask: (text) => redactText(text, secrets) }), opts.responseHeaderTimeoutMs);
     return;
   }
-  const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes);
+  const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes, opts.responseHeaderTimeoutMs);
   try {
     if (buffer === null) throw new wire.WireError('upstream answer is too large or broke off', 502);
     const text = decodeBody(buffer, upstreamRes.headers['content-encoding']);
@@ -1203,8 +1246,16 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // One attempt at a reference call. The reason of a failed attempt is the attempt's failure: 'timeout', 'transport' or 'aborted'.
   async function answerOnce(req, body, slot, target, signal) {
-    const ctx = { upstream: target.upstream, opts, path: `${target.upstream.basePath}/v1/messages`, method: 'POST' };
-    const payload = withExtraBody('POST', '/v1/messages', Buffer.from(JSON.stringify(body)), target.extraBody);
+    // A reference profile that translates its models gets the reference call in its own wire format and reads the answer back.
+    let route = null;
+    try {
+      route = wireRoute(target.models, 'POST', '/v1/messages', Buffer.from(JSON.stringify(body)), new wire.ToolIds());
+    } catch (error) {
+      if (!(error instanceof wire.WireError)) throw error;
+      return { model: slot.model, text: null, reason: 'not translatable' };
+    }
+    const ctx = { upstream: target.upstream, opts, path: `${target.upstream.basePath}${route ? route.path : '/v1/messages'}`, method: 'POST' };
+    const payload = withExtraBody('POST', '/v1/messages', route ? route.body : Buffer.from(JSON.stringify(body)), target.extraBody);
     const headers = { ...buildUpstreamHeaders(req.headers, target.upstream.url.host, target.key, payload.length, 'POST'), ...target.extraHeaders };
     const result = await attemptOnce(ctx, headers, payload, signal);
     if (!result.res) return { model: slot.model, text: null, reason: result.failure ?? 'aborted' };
@@ -1218,7 +1269,7 @@ function startServer(opts, auth, clientToken, onReady) {
     let text = '';
     try {
       const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), res.headers['content-encoding'], opts.maxBufferedBodyBytes) ?? '');
-      text = moa.textOf(json.content);
+      text = moa.textOf((route ? wire.toAnthropicResponse(route.wireApi, json, slot.model, route.ids) : json).content);
     } catch { /* an unreadable answer is left out below */ }
     return text === '' ? { model: slot.model, text: null, reason: 'no text answer' } : { model: slot.model, text };
   }
@@ -1227,7 +1278,7 @@ function startServer(opts, auth, clientToken, onReady) {
   async function referenceAdvice(req, parsed, preset, signal) {
     const calls = preset.reference_models.map((slot) => {
       const target = slot.profile ? opts.moaTargets.get(slot.profile)
-        : { upstream: opts.upstream, key: keyOutsidePool(req), keyless: opts.keySources.none, extraHeaders, extraBody };
+        : { upstream: opts.upstream, key: keyOutsidePool(req), keyless: opts.keySources.none, extraHeaders, extraBody, models };
       return askReference(req, moa.referenceBody(parsed, slot, preset), slot, target, signal);
     });
     const outcomes = await Promise.all(calls);
@@ -1718,8 +1769,7 @@ function startServer(opts, auth, clientToken, onReady) {
     }
     if (xlate) {
       // The kept answer is the provider's own; a translated request gets it in the Anthropic error envelope.
-      const failure = wire.classifyUpstreamError(record.status, record.body);
-      failure.error.message = redactText(failure.error.message, secretsOf());
+      const failure = wire.classifyUpstreamError(record.status, record.body, (text) => redactText(text, secretsOf()));
       sendJson(res, failure.status, { type: 'error', error: failure.error }, { 'retry-after': String(seconds) });
       return failure.status;
     }

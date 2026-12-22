@@ -29,7 +29,7 @@ const { randomUUID } = require('node:crypto');
 const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
-const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway, translatesModels } = require('./lib/profile.cjs');
 const { advisorControls, configDirOf, executorEnv, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
@@ -250,9 +250,13 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   let endpoint; let token;
   if (onProvider) {
     try { endpoint = resolveEndpoint(profile, env); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
-    // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
-    if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) {
-      const reason = 'the profile has a subscription account (oauth-token): it starts only through the account gateway; worker start aborted';
+    // A subscription account is never written into a settings copy, and a translated model is answered only through the gateway:
+    // without a running gateway the start ends before any key is read.
+    const gateway = subscriptionNeedsGateway(profile);
+    if (!endpoint.viaProxy && (gateway || translatesModels(profile))) {
+      const reason = gateway
+        ? 'the profile has a subscription account (oauth-token): it starts only through the account gateway; worker start aborted'
+        : 'the profile translates its models (wireApi): it starts only through the account gateway, which is not running; worker start aborted';
       record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason });
       fail(3, reason);
     }

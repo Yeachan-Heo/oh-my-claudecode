@@ -738,6 +738,12 @@ function subscriptionNeedsGateway(profile) {
   return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
 }
 
+// True when a model of the profile is translated (wireApi other than anthropic): its requests reach the provider only through the
+// account gateway, so a start without a running gateway is refused by the caller.
+function translatesModels(profile) {
+  return TIERS.some((tier) => isPlain(profile.models[tier]) && profile.models[tier].wireApi !== undefined && profile.models[tier].wireApi !== 'anthropic');
+}
+
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
 // OMC_PROVIDER_API_KEY_FILE, so a forgotten test variable cannot send a real key to a foreign address.
 function testBaseUrl(env = process.env) {
@@ -790,6 +796,7 @@ module.exports = {
   isKeyless,
   isPrivateNetworkHost,
   subscriptionNeedsGateway,
+  translatesModels,
   profilesFilePath,
   stateDirOf,
   statePath,
