@@ -1,7 +1,7 @@
 /**
  * Sub-step a of the memory bundle: export, offline lint and import of the project memory set.
  */
-import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memoryLintCommand } from '../../../cli/commands/memory-bundle.js';
@@ -379,6 +379,22 @@ describe('omc memory export, lint and import', () => {
     expect(logged.join('\n')).toContain('removed 1');
     expect(existsSync(join(dest, '.agents', 'skills', 'deploy', 'SKILL.md'))).toBe(false);
     expect(readFileSync(join(dest, '.omc', 'skills', 'deploy', 'SKILL.md'), 'utf8')).toBe('# deploy from omc\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('leaves out a skill folder that is a symbolic link, prints it, and imports nothing from outside', async () => {
+    await fixtureProject(src);
+    const outside = tempDir('omc-bundle-skill-root-link-');
+    writeText(join(outside, 'lint.md'), '# lint from outside\n');
+    mkdirSync(join(src, '.agents'), { recursive: true });
+    symlinkSync(outside, join(src, '.agents', 'skills'));
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(errored.join('\n')).toContain('skills: symbolic link');
+    expect([...readBundleDir(bundle).keys()].some((path) => path.startsWith('skills/agents'))).toBe(false);
+
+    const dest = tempDir('omc-bundle-skill-root-link-dest-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    expect(existsSync(join(dest, '.agents', 'skills', 'lint.md'))).toBe(false);
   });
 
   it.skipIf(process.platform === 'win32')('reports a symbolic link named like a skill as skipped and leaves it out of the bundle', async () => {
