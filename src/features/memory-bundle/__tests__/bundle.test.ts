@@ -351,7 +351,8 @@ describe('omc memory export, lint and import', () => {
     writeText(join(src, '.agents', 'skills', 'lint.md'), '# lint\n');
     const bundle = join(target, 'B');
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
-    const skills = [...readBundleDir(bundle).keys()].filter((path) => path.startsWith('skills/')).sort();
+    // The index of the skills folder is not a skill.
+    const skills = [...readBundleDir(bundle).keys()].filter((path) => path.startsWith('skills/') && path !== 'skills/index.md').sort();
     expect(skills).toEqual(['skills/agents--skills--lint.md', 'skills/omc--skills--deploy--SKILL.md', 'skills/omc--skills--review.md']);
 
     const dest = tempDir('omc-bundle-skills-');
