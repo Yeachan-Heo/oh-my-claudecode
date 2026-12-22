@@ -250,14 +250,17 @@ describe('omc tasks events serve', () => {
     let stream: ServerResponse | undefined;
     const write = OutgoingMessage.prototype.write;
     // A reader that takes nothing: the response of the first record above `from` reports full after each record, until the test emits drain.
-    const spy = vi.spyOn(OutgoingMessage.prototype, 'write').mockImplementation(function (this: ServerResponse, ...args: unknown[]) {
-      const sent: boolean = Reflect.apply(write, this, args);
+    const hold = (res: ServerResponse, args: unknown[]): boolean => {
+      const sent: boolean = Reflect.apply(write, res, args);
       const chunk = args[0];
       if (typeof chunk !== 'string' || !chunk.startsWith('id: ')) return sent;
-      if (stream === undefined && Number(chunk.slice(4).split('\n')[0]) > from) stream = this;
-      if (this !== stream) return sent;
+      if (stream === undefined && Number(chunk.slice(4).split('\n')[0]) > from) stream = res;
+      if (res !== stream) return sent;
       writes.push(chunk);
       return false;
+    };
+    const spy = vi.spyOn(OutgoingMessage.prototype, 'write').mockImplementation(function (this: ServerResponse, ...args: unknown[]) {
+      return hold(this, args);
     } as typeof write);
     try {
       const reader = await open(server.port, `/v0/tasks/events:watch?since=${from}`);
