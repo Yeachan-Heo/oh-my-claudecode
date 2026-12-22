@@ -99,13 +99,18 @@ function gateOf(headers: readonly EmailHeader[], sender: string, cfg: AdmitConfi
 }
 
 async function levelOf(raw: string, headers: readonly EmailHeader[], sender: string, cfg: AdmitConfig): Promise<TrustLevel> {
+  const minimum = cfg.min ?? 'verified';
   const dmarc = await dmarcResult(raw, cfg.mailauth ?? loadMailauth);
   if (dmarc === 'pass') return 'verified';
-  if (dmarc === 'missing' && (cfg.min ?? 'verified') === 'verified') {
+  if (dmarc === 'missing' && minimum === 'verified') {
     throw new Error('mailauth is not installed: min verified needs the optional mailauth package');
   }
-  if (cfg.authservId !== undefined && authenticationResult(headers, cfg.authservId, sender).ok) return 'asserted';
-  return 'unverified';
+  const pinned: TrustLevel =
+    cfg.authservId !== undefined && authenticationResult(headers, cfg.authservId, sender).ok ? 'asserted' : 'unverified';
+  // A temporary DNS error says nothing about the sender. It only matters when the pinned level does not already meet the
+  // minimum: then the run waits and the mail is tried again.
+  if (dmarc === 'temperror' && RANK[pinned] < RANK[minimum]) throw new DmarcTemporaryError();
+  return pinned;
 }
 
 /** A DNS failure while checking DMARC or a DKIM key. It is not a refusal: the run throws and the mail is tried again. */
@@ -133,9 +138,9 @@ export async function mailauthInstalled(load: MailauthLoader = loadMailauth): Pr
 /**
  * DMARC through mailauth, loaded on first use: it is an optional dependency. `missing` when the package is not installed,
  * so a minimum below `verified` still admits from the pinned Authentication-Results header. A temporary DNS error in DMARC
- * or in a DKIM key check throws, because it says nothing about the sender.
+ * or in a DKIM key check gives `temperror`, which says nothing about the sender.
  */
-async function dmarcResult(raw: string, load: MailauthLoader): Promise<'pass' | 'fail' | 'missing'> {
+async function dmarcResult(raw: string, load: MailauthLoader): Promise<'pass' | 'fail' | 'missing' | 'temperror'> {
   let mailauth: Mailauth;
   try {
     mailauth = await load();
@@ -146,7 +151,7 @@ async function dmarcResult(raw: string, load: MailauthLoader): Promise<'pass' | 
   const result = await mailauth.authenticate(raw, { disableArc: true, disableBimi: true });
   if (result.dmarc !== false && result.dmarc.status.result === 'pass') return 'pass';
   const dmarcTemporary = result.dmarc !== false && result.dmarc.status.result === 'temperror';
-  if (dmarcTemporary || dkimStatuses(result).includes('temperror')) throw new DmarcTemporaryError();
+  if (dmarcTemporary || dkimStatuses(result).includes('temperror')) return 'temperror';
   return 'fail';
 }
 

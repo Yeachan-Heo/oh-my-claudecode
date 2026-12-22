@@ -1,6 +1,6 @@
 /**
  * The per-account state of the mail trigger, under the state directory:
- * - `<account>.json` is the cursor: the highest UID handled. himalaya does not print UIDVALIDITY, so a renumbered mailbox
+ * - `<account>.json` is the cursor of the account, shared by the normal path of the mailbox source and the trigger: the highest UID handled. himalaya does not print UIDVALIDITY, so a renumbered mailbox
  *   shows as a list whose newest UID is below the cursor. The cursor then moves to the current end without delivering
  *   anything, so an old mailbox is never replayed. An empty list changes nothing.
  * - `handled/<account>.json` holds the keys of the mail already handled, shared by the poll and the push route: the
@@ -64,6 +64,16 @@ export function readCursor(file: string): MailCursor | undefined {
 
 export function writeCursor(file: string, cursor: MailCursor): void {
   writeJsonFile(file, cursor);
+}
+
+/**
+ * The cursor a poll starts from: the account's own cursor, or while that file does not exist yet, the lastId that the
+ * project's old state file kept. The legacy value is read only in that case.
+ */
+export function startCursor(own: MailCursor | undefined, legacy: () => number | undefined): MailCursor | undefined {
+  if (own !== undefined) return own;
+  const lastUid = legacy();
+  return lastUid === undefined ? undefined : { lastUid };
 }
 
 export function readHandled(file: string): string[] {

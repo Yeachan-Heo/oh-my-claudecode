@@ -6,12 +6,13 @@
  * himalaya too, in the thread of that mail.
  */
 import { execFile } from 'node:child_process';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { startIngress } from '../../ingress/http.js';
 import { redactTokens } from '../../notifications/redact.js';
 import { registerSourceReply } from '../../notifications/channel-actions.js';
 import {
+  assertSafeAccount,
   enabledNotifyPlatforms,
   mailStateDir,
   mailWebhookRoute,
@@ -22,6 +23,7 @@ import {
   type SessionMail,
   type TriggerConfig,
 } from '../../mail/trigger.js';
+import { cursorFile, planPoll, readCursor, startCursor, writeCursor } from '../../mail/cursor.js';
 import { type ChannelEvent, type ChannelSourceContext, registerChannelSource } from '../channel-sources.js';
 import {
   authenticationResult,
@@ -125,6 +127,8 @@ export type HimalayaRunner = (args: readonly string[], stdin?: string) => Promis
 export interface MailboxPoll {
   config: EmailConfig;
   omcRoot: string;
+  /** `<claude config dir>/.omc/mail`, where the account cursor lives. */
+  stateDir: string;
   run: HimalayaRunner;
   emit: ChannelSourceContext['emit'];
   log: (line: string) => void;
@@ -133,7 +137,7 @@ export interface MailboxPoll {
 }
 
 interface EmailState {
-  /** Id of the newest envelope already handled. */
+  /** Id of the newest envelope of the project's old state file. Read only while the account cursor does not exist. */
   lastId: number;
 }
 
@@ -151,13 +155,16 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
     await runTriggerPoll(poll.trigger, envelopes, poll.run);
     return;
   }
-  const statePath = join(poll.omcRoot, 'email', 'state.json');
-  const state = readState(statePath);
-  if (state === undefined) {
-    writeState(statePath, { lastId: Math.max(0, ...envelopes.map((envelope) => envelope.id)) });
-    return;
+  assertSafeAccount(poll.config.address);
+  const file = cursorFile(poll.stateDir, poll.config.address);
+  const own = readCursor(file);
+  const stored = startCursor(own, () => legacyLastId(poll.omcRoot));
+  const plan = planPoll(envelopes, stored);
+  if (plan.renumbered) {
+    poll.log(`mailbox UIDs fell below the cursor ${stored?.lastUid ?? 0}: cursor moved to ${plan.base.lastUid}, nothing delivered`);
   }
-  const fresh = envelopes.filter((envelope) => envelope.id > state.lastId).sort((a, b) => a.id - b.id);
+  if (own?.lastUid !== plan.base.lastUid) writeCursor(file, plan.base);
+  const fresh = envelopes.filter((envelope) => plan.fresh.includes(envelope.id)).sort((a, b) => a.id - b.id);
   for (const envelope of fresh) {
     try {
       await handleEnvelope(envelope, poll);
@@ -175,7 +182,7 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
         poll.log(`email ${envelope.id} given up after ${failures} failed reads: ${errorMessage(error)}`);
       }
     }
-    writeState(statePath, { lastId: envelope.id });
+    writeCursor(file, { lastUid: envelope.id });
   }
 }
 
@@ -328,6 +335,7 @@ function startPolling(ctx: ChannelSourceContext, config: EmailConfig, trigger: M
     pollMailbox({
       config,
       omcRoot: ctx.omcRoot,
+      stateDir: mailStateDir(),
       run: runHimalaya,
       emit: ctx.emit,
       log: (line) => console.error(`[omc-channel] ${line}`),
@@ -368,19 +376,15 @@ async function startMailTrigger(ctx: ChannelSourceContext, config: EmailConfig):
     log('OMC_MAIL_TRIGGER=1 but no trigger.json in the mail state directory: the mail trigger stays off');
     return undefined;
   }
-  // The normal path of this source, for the mail the trigger hands over, and the same state file as its shared cursor.
-  const poll: MailboxPoll = { config, omcRoot: ctx.omcRoot, run: runHimalaya, emit: ctx.emit, log };
-  const statePath = join(ctx.omcRoot, 'email', 'state.json');
+  // The normal path of this source, for the mail the trigger hands over. It keeps the same account cursor as the trigger.
+  const poll: MailboxPoll = { config, omcRoot: ctx.omcRoot, stateDir, run: runHimalaya, emit: ctx.emit, log };
   const trigger: MailTrigger = {
     account: config.address,
     stateDir,
     config: triggerConfig,
     session: (mail) => sendToSession(sessionDeps(poll), mail),
     passThrough: (envelope) => handleEnvelope(envelope, poll),
-    sharedCursor: {
-      read: () => readState(statePath)?.lastId,
-      write: (lastId) => writeState(statePath, { lastId }),
-    },
+    legacyCursor: () => legacyLastId(ctx.omcRoot),
     platforms: enabledNotifyPlatforms,
     notify: notifyOwner,
     log,
@@ -418,11 +422,9 @@ function readState(path: string): EmailState | undefined {
   return { lastId: parsed.lastId };
 }
 
-function writeState(path: string, state: EmailState): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const staged = `${path}.tmp`;
-  writeFileSync(staged, `${JSON.stringify(state)}\n`, { mode: 0o600 });
-  renameSync(staged, path);
+/** The lastId of the project's old state file. Only the first poll of an account without its own cursor reads it. */
+function legacyLastId(omcRoot: string): number | undefined {
+  return readState(join(omcRoot, 'email', 'state.json'))?.lastId;
 }
 
 function errorMessage(error: unknown): string {

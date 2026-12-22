@@ -3,7 +3,7 @@
  * either refused (the cursor moves past it, with a log line), handed to the normal path of the source (a mail refused on
  * sender, level or age: that path has its own gates), or delivered: one isolated claude run, or one envelope to the session
  * (inject). The push route takes the same path for mail that a relay posts. The state lives under the claude config dir,
- * in `.omc/mail/`; the cursor is shared with the source's state file.
+ * in `.omc/mail/`; the account's cursor is shared with the normal path of the mailbox source.
  *
  * Work runs in a queue per mailbox, one job at a time, outside the poll and outside the lock that the push route waits on.
  * A job either returns (the mail is handled or refused) or throws (the mail may pass on a later attempt). A thrown job is
@@ -28,7 +28,7 @@ import {
   type MailauthLoader,
   type TrustLevel,
 } from './admit.js';
-import { cursorFile, handledFile, markSeen, planPoll, readCursor, readHandled, writeCursor, writeJsonFile } from './cursor.js';
+import { cursorFile, handledFile, markSeen, planPoll, readCursor, readHandled, startCursor, writeCursor, writeJsonFile } from './cursor.js';
 import { mailEnvelopeText, mailPrompt, runIsolated } from './isolated.js';
 
 type RunHimalaya = (args: readonly string[]) => Promise<string>;
@@ -72,12 +72,6 @@ export interface SessionMail {
   content: (attachments: string | undefined) => string;
 }
 
-/** The UID cursor that the mailbox source keeps in its state file. Both paths move it; the larger value counts. */
-export interface SharedCursor {
-  read: () => number | undefined;
-  write: (lastUid: number) => void;
-}
-
 export interface MailTrigger {
   /** Lowercase address of the mailbox. It names the state files, and it is the own address that is never admitted. */
   account: string;
@@ -88,7 +82,8 @@ export interface MailTrigger {
   session: (mail: SessionMail) => Promise<boolean>;
   /** The normal path of the source for one envelope, for the mail that the trigger hands over. */
   passThrough: (envelope: EmailEnvelope) => Promise<void>;
-  sharedCursor: SharedCursor;
+  /** The lastId of the project's `email/state.json` from before the account cursor. Read only while that cursor does not exist. */
+  legacyCursor: () => number | undefined;
   /** The owner's enabled bot channels. Throws when none is enabled. */
   platforms: () => NotifyPlatform[];
   /** Sends one piece of text to the owner over one channel. Throws when that channel does not deliver. */
@@ -196,6 +191,8 @@ interface MailJob {
   epoch: number;
   /** One attempt. Resolves to the key to record as handled, or undefined. Throws when the mail may pass on a later attempt. */
   run: (state: JobState) => Promise<string | undefined>;
+  /** Runs when the attempts are used up before the mail was admitted: the poll job then hands the mail to the normal path. */
+  giveUp?: () => Promise<void>;
 }
 
 interface MailQueue {
@@ -222,7 +219,7 @@ function enqueue(queue: MailQueue, job: Omit<MailJob, 'epoch'>): void {
 }
 
 /**
- * One poll of the mailbox. The stored cursor is the larger of the trigger's and the shared one, so a mail that the normal
+ * One poll of the mailbox. The stored cursor is the account's cursor, shared with the normal path, so a mail that the normal
  * path already handled is not handled again, and a mail that waited while no session ran is not lost. The cursor moves only
  * on a renumbering; each UID above it is queued. The poll returns before any mail runs, so a claude run never holds the tick
  * or the account lock.
@@ -231,9 +228,9 @@ export async function runTriggerPoll(trigger: MailTrigger, envelopes: readonly E
   assertSafeAccount(trigger.account);
   const queue = queueOf(trigger);
   await withAccountLock(trigger.account, async () => {
-    const own = readCursor(cursorFile(trigger.stateDir, trigger.account))?.lastUid;
-    const shared = trigger.sharedCursor.read();
-    const stored = own === undefined && shared === undefined ? undefined : { lastUid: Math.max(own ?? 0, shared ?? 0) };
+    const file = cursorFile(trigger.stateDir, trigger.account);
+    const own = readCursor(file);
+    const stored = startCursor(own, trigger.legacyCursor);
     const plan = planPoll(envelopes, stored);
     if (plan.renumbered) {
       trigger.log(`mailbox UIDs fell below the cursor ${stored?.lastUid ?? 0}: cursor moved to ${plan.base.lastUid}, nothing delivered`);
@@ -241,21 +238,23 @@ export async function runTriggerPoll(trigger: MailTrigger, envelopes: readonly E
       // The running job (index 0) keeps its place; queued poll jobs have UIDs of the old numbering and are dropped.
       queue.jobs = queue.jobs.filter((job, index) => index === 0 || job.uid === undefined);
     }
-    if (own !== plan.base.lastUid || shared !== plan.base.lastUid) moveCursor(trigger, plan.base.lastUid);
+    if (own?.lastUid !== plan.base.lastUid) writeCursor(file, plan.base);
     for (const uid of plan.fresh) {
       const envelope = envelopes.find((item) => item.id === uid);
       if (envelope !== undefined) {
-        enqueue(queue, { id: `uid:${uid}`, uid, run: (state) => pollMail(trigger, run, envelope, state) });
+        enqueue(queue, {
+          id: `uid:${uid}`,
+          uid,
+          run: (state) => pollMail(trigger, run, envelope, state),
+          giveUp: () => {
+            trigger.log(`mail ${uid} handed to the normal path`);
+            return trigger.passThrough(envelope);
+          },
+        });
       }
     }
   });
   kick(trigger, queue);
-}
-
-/** Moves the trigger's cursor and the source's shared cursor to the same UID. Called under the account lock. */
-function moveCursor(trigger: MailTrigger, lastUid: number): void {
-  writeCursor(cursorFile(trigger.stateDir, trigger.account), { lastUid });
-  trigger.sharedCursor.write(lastUid);
 }
 
 async function pollMail(trigger: MailTrigger, run: RunHimalaya, envelope: EmailEnvelope, state: JobState): Promise<string | undefined> {
@@ -491,7 +490,10 @@ async function drain(trigger: MailTrigger, queue: MailQueue): Promise<void> {
   }
 }
 
-/** Runs one job until it returns or its attempts are used up. A job given up returns undefined and records nothing. */
+/**
+ * Runs one job until it returns or its attempts are used up. A job given up records nothing. A poll job given up before its
+ * mail was admitted goes to the normal path of the source, so the mail is not lost.
+ */
 async function attempt(trigger: MailTrigger, job: MailJob): Promise<string | undefined> {
   const state: JobState = { sent: { telegram: 0, 'discord-bot': 0 } };
   for (let tries = 1; ; tries += 1) {
@@ -500,6 +502,11 @@ async function attempt(trigger: MailTrigger, job: MailJob): Promise<string | und
     } catch (error) {
       if (tries >= MAX_MAIL_ATTEMPTS) {
         trigger.log(`${job.id} given up after ${tries} failed attempts: ${errorMessage(error)}`);
+        if (job.giveUp !== undefined && state.admitted === undefined) {
+          await job.giveUp().catch((handOverError: unknown) => {
+            trigger.log(`${job.id} normal path failed: ${errorMessage(handOverError)}`);
+          });
+        }
         return undefined;
       }
       trigger.log(`${job.id} failed, attempt ${tries} of ${MAX_MAIL_ATTEMPTS}, will retry: ${errorMessage(error)}`);
@@ -517,8 +524,8 @@ async function commit(trigger: MailTrigger, queue: MailQueue, job: MailJob, reco
         writeJsonFile(file, { seen: markSeen(readHandled(file), recorded) });
       }
       if (job.uid !== undefined && job.epoch === queue.epoch) {
-        const current = Math.max(readCursor(cursorFile(trigger.stateDir, trigger.account))?.lastUid ?? 0, trigger.sharedCursor.read() ?? 0);
-        if (job.uid > current) moveCursor(trigger, job.uid);
+        const file = cursorFile(trigger.stateDir, trigger.account);
+        if (job.uid > (readCursor(file)?.lastUid ?? 0)) writeCursor(file, { lastUid: job.uid });
       }
     });
   } catch (error) {
@@ -569,7 +576,7 @@ function parsePush(body: unknown): PushMessage[] {
   });
 }
 
-function assertSafeAccount(account: string): void {
+export function assertSafeAccount(account: string): void {
   if (!SAFE_ACCOUNT.test(account)) throw new Error('the mailbox address cannot name a state file');
 }
 

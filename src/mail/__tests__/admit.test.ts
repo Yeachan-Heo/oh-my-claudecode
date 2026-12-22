@@ -228,6 +228,27 @@ describe('admitMail', () => {
     );
   });
 
+  it('admits a mail whose DKIM key check hits a DNS failure when the pinned header already meets min', async () => {
+    authenticate.mockResolvedValue({
+      dmarc: { status: { result: 'none' } },
+      dkim: { results: [{ status: { result: 'temperror' } }] },
+    });
+    const raw = mail(['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass', fresh()]);
+    await expect(admitMail(raw, config({ authservId: 'mx.example', min: 'asserted' }), NOW)).resolves.toMatchObject({
+      admitted: true,
+      level: 'asserted',
+    });
+  });
+
+  it('still throws a temporary error at min verified when only the pinned header passes', async () => {
+    authenticate.mockResolvedValue({
+      dmarc: { status: { result: 'none' } },
+      dkim: { results: [{ status: { result: 'temperror' } }] },
+    });
+    const raw = mail(['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass', fresh()]);
+    await expect(admitMail(raw, config({ authservId: 'mx.example' }), NOW)).rejects.toBeInstanceOf(DmarcTemporaryError);
+  });
+
   it('does not admit by a token whose address does not match', async () => {
     mailauthSays('pass');
     const raw = mail(['From: klient@x.pl', 'To: agent+zly@example.com', fresh()]);

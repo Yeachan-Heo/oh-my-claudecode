@@ -7,7 +7,7 @@ import { startIngress, type IngressServer } from '../../ingress/http.js';
 import { runHimalaya } from '../../mcp/sources/email.js';
 import { parseEnvelopeList } from '../../mcp/sources/email-message.js';
 import { acceptPush, mailStateDir, mailWebhookRoute, readTriggerConfig, runTriggerPoll, splitReply, type MailTrigger } from '../trigger.js';
-import { cursorFile, handledFile, readCursor, readHandled } from '../cursor.js';
+import { cursorFile, handledFile, readCursor, readHandled, writeCursor } from '../cursor.js';
 
 vi.mock('mailauth', () => ({ authenticate: vi.fn() }));
 
@@ -93,7 +93,7 @@ describe('mail trigger', () => {
   let emitAccepts: boolean;
   let logged: string[];
   let passed: number[];
-  let shared: { value: number | undefined };
+  let legacy: { value: number | undefined };
 
   const writeMessage = (id: number, headers: string[], body: string) =>
     writeFileSync(join(root, `message-${id}.eml`), mail(headers, body));
@@ -122,7 +122,7 @@ describe('mail trigger', () => {
     emitAccepts = true;
     logged = [];
     passed = [];
-    shared = { value: undefined };
+    legacy = { value: undefined };
     trigger = {
       account: ACCOUNT,
       stateDir: mailStateDir(),
@@ -138,12 +138,7 @@ describe('mail trigger', () => {
       passThrough: async (envelope) => {
         passed.push(envelope.id);
       },
-      sharedCursor: {
-        read: () => shared.value,
-        write: (lastUid) => {
-          shared.value = lastUid;
-        },
-      },
+      legacyCursor: () => legacy.value,
       platforms: () => ['telegram'],
       notify: async (text) => {
         notified.push(text);
@@ -169,7 +164,7 @@ describe('mail trigger', () => {
     expect(runsOf(root)).toHaveLength(0);
 
     await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }]);
-    await waitFor(() => runsOf(root).length === 1);
+    await waitFor(() => runsOf(root).length === 1 && readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 3);
     await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }]);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(runsOf(root)).toHaveLength(1);
@@ -260,7 +255,9 @@ describe('mail trigger', () => {
     writeMessage(2, ['From: szef@firma.pl', fresh()], 'Nie działa.');
     writeFileSync(join(root, 'fail-times'), '3');
     await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
-    await waitFor(() => logged.some((line) => line.includes('given up')));
+    await waitFor(
+      () => logged.some((line) => line.includes('given up')) && readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 2,
+    );
     expect(runsOf(root)).toHaveLength(3);
     expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 2 });
   });
@@ -286,7 +283,9 @@ describe('mail trigger', () => {
     await mailboxPoll(root, trigger, [{ id: 1 }]);
     writeMessage(2, ['From: szef@firma.pl', fresh()], 'Czy to przejdzie?');
     await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
-    await waitFor(() => logged.some((line) => line.includes('OMC_CHANNEL_ALLOWED_SENDERS')));
+    await waitFor(
+      () => logged.some((line) => line.includes('OMC_CHANNEL_ALLOWED_SENDERS')) && readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 2,
+    );
     expect(logged.some((line) => line.includes('email:szef@firma.pl'))).toBe(true);
     expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 2 });
     expect(emitted).toHaveLength(1);
@@ -353,14 +352,33 @@ describe('mail trigger', () => {
     expect(splitReply('😀😀😀', 4)).toEqual(['😀😀', '😀']);
   });
 
-  it('takes over the cursor the normal path left: a first poll after the switch starts after the shared UID', async () => {
-    shared.value = 1;
+  it('takes over the cursor the normal path left: a first poll after the switch starts after the project UID', async () => {
+    legacy.value = 1;
     verified();
     writeMessage(2, ['From: szef@firma.pl', fresh()], 'Po przełączeniu.');
     await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
-    await waitFor(() => runsOf(root).length === 1);
+    await waitFor(() => runsOf(root).length === 1 && readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 2);
     expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 2 });
-    expect(shared.value).toBe(2);
+  });
+
+  it("keeps one cursor per account: another project's legacy UID does not move it once the account cursor exists", async () => {
+    verified();
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+    writeMessage(3, ['From: szef@firma.pl', fresh()], 'Trzeci.');
+    const otherProject: MailTrigger = { ...trigger, legacyCursor: () => 5 };
+    await mailboxPoll(root, otherProject, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    await waitFor(() => runsOf(root).length === 1 && readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 3);
+  });
+
+  it("delivers a mail that arrives after a renumbering, though another project's legacy UID is higher", async () => {
+    verified();
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 1 });
+    legacy.value = 9;
+    writeMessage(2, ['From: szef@firma.pl', fresh()], 'Po przenumerowaniu.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+    await waitFor(() => runsOf(root).length === 1 && readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 2);
   });
 
   it('after the trigger is switched off and on again, a mail the normal path handled is not run twice', async () => {
@@ -369,8 +387,8 @@ describe('mail trigger', () => {
     writeMessage(2, ['From: szef@firma.pl', fresh()], 'Raz.');
     await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
     await waitFor(() => runsOf(root).length === 1 && readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 2);
-    // Switched off: the normal path takes mails 3 and 4 and moves the shared cursor past them.
-    shared.value = 4;
+    // Switched off: the normal path takes mails 3 and 4 and moves the account cursor past them.
+    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 4 });
     writeMessage(4, ['From: szef@firma.pl', fresh()], 'Czwarty.');
     await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -387,7 +405,7 @@ describe('mail trigger', () => {
     await mailboxPoll(root, trigger, [{ id: 1 }]);
     writeMessage(2, [from, date], 'Oddane.');
     await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
-    await waitFor(() => passed.length === 1);
+    await waitFor(() => passed.length === 1 && readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 2);
     expect(passed).toEqual([2]);
     expect(logged.some((line) => line.includes(`dropped: ${reason}`))).toBe(true);
     expect(runsOf(root)).toHaveLength(0);
@@ -402,8 +420,35 @@ describe('mail trigger', () => {
     await waitFor(() => passed.length === 1);
     writeMessage(3, ['From: szef@firma.pl', 'Message-ID: <dup@firma.pl>', fresh()], 'Prawdziwa.');
     await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }]);
-    await waitFor(() => runsOf(root).length === 1);
+    await waitFor(() => runsOf(root).length === 1 && readHandled(handledFile(trigger.stateDir, ACCOUNT)).length === 1);
     expect(readHandled(handledFile(trigger.stateDir, ACCOUNT))).toEqual(['mid:<dup@firma.pl>']);
+  });
+
+  it('admits a mail whose DKIM check hits a DNS failure when the pinned header already meets min', async () => {
+    vi.mocked(authenticate).mockResolvedValue({
+      dmarc: { status: { result: 'none' } },
+      dkim: { results: [{ status: { result: 'temperror' } }] },
+    } as unknown as AuthenticateResult);
+    trigger.config = { ...trigger.config, admit: { ...trigger.config.admit, min: 'asserted', authservId: 'mx.example' } };
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    writeMessage(2, ['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass', fresh()], 'Przy błędzie DKIM.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+    await waitFor(() => runsOf(root).length === 1 && readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 2);
+    expect(passed).toEqual([]);
+  });
+
+  it('hands a mail whose DKIM check keeps hitting a DNS failure to the normal path after the last attempt', async () => {
+    vi.mocked(authenticate).mockResolvedValue({
+      dmarc: { status: { result: 'none' } },
+      dkim: { results: [{ status: { result: 'temperror' } }] },
+    } as unknown as AuthenticateResult);
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    writeMessage(2, ['From: szef@firma.pl', fresh()], 'Nie przechodzi.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
+    await waitFor(() => passed.length === 1 && readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 2);
+    expect(passed).toEqual([2]);
+    expect(runsOf(root)).toHaveLength(0);
+    expect(logged.filter((line) => line.includes('will retry'))).toHaveLength(2);
   });
 
   it('retries only the owner platform that failed, and sends the other one its reply once', async () => {

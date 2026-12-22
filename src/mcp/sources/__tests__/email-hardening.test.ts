@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelEvent } from '../../channel-sources.js';
+import { cursorFile } from '../../../mail/cursor.js';
 import { replyMessage } from '../email-message.js';
 import { type EmailConfig, emailSourceEnabled, type HimalayaRunner, pollMailbox } from '../email.js';
 
@@ -22,13 +23,16 @@ function config(overrides: Partial<EmailConfig> = {}): EmailConfig {
   return { address: AGENT, pollMs: 1000, authservId: undefined, trustFrom: false, skipAttachments: true, ...overrides };
 }
 
+/** The state directory of the mail trigger, where the account cursor lives. */
+const stateDir = (): string => join(omcRoot, 'mail');
+
 function setCursor(lastId: number): void {
-  mkdirSync(join(omcRoot, 'email'), { recursive: true });
-  writeFileSync(join(omcRoot, 'email', 'state.json'), JSON.stringify({ lastId }));
+  mkdirSync(stateDir(), { recursive: true });
+  writeFileSync(cursorFile(stateDir(), AGENT), JSON.stringify({ lastUid: lastId }));
 }
 
 function cursor(): number {
-  return (JSON.parse(readFileSync(join(omcRoot, 'email', 'state.json'), 'utf8')) as { lastId: number }).lastId;
+  return (JSON.parse(readFileSync(cursorFile(stateDir(), AGENT), 'utf8')) as { lastUid: number }).lastUid;
 }
 
 function mail(extraHeaders: string): string {
@@ -51,6 +55,7 @@ function poll(cfg: EmailConfig, run: HimalayaRunner, emitted: ChannelEvent[]) {
   return pollMailbox({
     config: cfg,
     omcRoot,
+    stateDir: stateDir(),
     run,
     emit: async (event) => {
       emitted.push(event);
@@ -74,6 +79,38 @@ describe('email sender gate fails closed', () => {
     const emitted: ChannelEvent[] = [];
     await poll(config({ trustFrom: true }), mailboxRunner(11, mail('')), emitted);
     expect(emitted).toHaveLength(1);
+  });
+});
+
+describe('the cursor is one per account', () => {
+  it('does not take the lastId of the project state file while the account cursor exists', async () => {
+    mkdirSync(join(omcRoot, 'email'), { recursive: true });
+    writeFileSync(join(omcRoot, 'email', 'state.json'), JSON.stringify({ lastId: 9 }));
+    setCursor(5);
+    const emitted: ChannelEvent[] = [];
+    await poll(config({ trustFrom: true }), mailboxRunner(6, mail('')), emitted);
+    expect(emitted).toHaveLength(1);
+    expect(cursor()).toBe(6);
+  });
+
+  it('starts from the project state file only while the account cursor does not exist', async () => {
+    mkdirSync(join(omcRoot, 'email'), { recursive: true });
+    writeFileSync(join(omcRoot, 'email', 'state.json'), JSON.stringify({ lastId: 9 }));
+    const emitted: ChannelEvent[] = [];
+    await poll(config({ trustFrom: true }), mailboxRunner(12, mail('')), emitted);
+    expect(emitted).toHaveLength(1);
+    expect(cursor()).toBe(12);
+  });
+
+  it('moves a renumbered cursor down without delivering, and delivers the next mail', async () => {
+    setCursor(9);
+    const emitted: ChannelEvent[] = [];
+    await poll(config({ trustFrom: true }), mailboxRunner(2, mail('')), emitted);
+    expect(emitted).toHaveLength(0);
+    expect(cursor()).toBe(2);
+    await poll(config({ trustFrom: true }), mailboxRunner(3, mail('')), emitted);
+    expect(emitted).toHaveLength(1);
+    expect(cursor()).toBe(3);
   });
 });
 

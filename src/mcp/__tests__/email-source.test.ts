@@ -222,6 +222,7 @@ describe('email source in the omc-channel runtime', () => {
     savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
     process.env.PATH = `${bin}:${savedPath ?? ''}`;
     process.env.FAKE_HIMALAYA_DIR = fake;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
     process.env.OMC_EMAIL_ADDRESS = 'agent@example.org';
     process.env.OMC_EMAIL_AUTHSERV_ID = 'mx.example';
     process.env.OMC_EMAIL_POLL_SECONDS = '1';
@@ -252,11 +253,14 @@ describe('email source in the omc-channel runtime', () => {
     return existsSync(join(fake, 'calls.log')) ? readFileSync(join(fake, 'calls.log'), 'utf8').split('\n').filter(Boolean) : [];
   }
 
-  function readState(): { lastId: number } {
-    return JSON.parse(readFileSync(join(omcRoot, 'email', 'state.json'), 'utf8')) as { lastId: number };
+  /** The account cursor in the mail state directory, shared by the normal path and the trigger. */
+  const accountCursor = () => join(root, 'claude', '.omc', 'mail', 'agent@example.org.json');
+
+  function readCursorFile(): { lastUid: number } {
+    return JSON.parse(readFileSync(accountCursor(), 'utf8')) as { lastUid: number };
   }
 
-  async function startEmail(allowed: string, ready: () => boolean = () => existsSync(join(omcRoot, 'email', 'state.json'))) {
+  async function startEmail(allowed: string, ready: () => boolean = () => existsSync(accountCursor())) {
     const server = createChannelServer();
     const client = new Client({ name: 'email-test', version: '1.0.0' });
     const received: Notification[] = [];
@@ -290,7 +294,7 @@ describe('email source in the omc-channel runtime', () => {
       { id: 5, from: { addr: 'bob@example.com' }, subject: 'x', has_attachment: false },
     ]);
 
-    await waitFor(() => readState().lastId === 5);
+    await waitFor(() => readCursorFile().lastUid === 5);
     await waitFor(() => received.length === 1);
     expect(runtime.dropped()).toBe(1);
     const params = received[0].params as { content: string; meta: Record<string, unknown> };
@@ -374,8 +378,7 @@ describe('email source in the omc-channel runtime', () => {
   });
 
   describe('with the mail trigger', () => {
-    const triggerCursor = () => join(root, 'claude', '.omc', 'mail', 'agent@example.org.json');
-    const triggerReady = () => existsSync(triggerCursor());
+    const triggerReady = () => existsSync(accountCursor());
     const runCount = () => (existsSync(join(root, 'runs')) ? readdirSync(join(root, 'runs')).length : 0);
 
     function enableTrigger(delivery: 'isolated' | 'inject'): void {
@@ -419,8 +422,8 @@ describe('email source in the omc-channel runtime', () => {
       await sleep(1500);
       expect(runCount()).toBe(1);
       expect(received).toHaveLength(0);
-      // The trigger moves the shared cursor that the normal path keeps in state.json.
-      expect(JSON.parse(readFileSync(join(omcRoot, 'email', 'state.json'), 'utf8'))).toEqual({ lastId: 2 });
+      // The trigger and the normal path keep one cursor per account.
+      expect(readCursorFile()).toEqual({ lastUid: 2 });
     });
 
     it('without OMC_MAIL_TRIGGER the same mail goes to the session and no claude run starts', async () => {
@@ -469,7 +472,7 @@ describe('email source in the omc-channel runtime', () => {
         { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
         { id: 2, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
       ]);
-      await waitFor(() => JSON.parse(readFileSync(triggerCursor(), 'utf8')).lastUid === 2);
+      await waitFor(() => readCursorFile().lastUid === 2);
       await sleep(300);
       expect(received).toHaveLength(0);
     });
