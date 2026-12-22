@@ -4,7 +4,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { request } from 'http';
-import { connect as connectTcp, createServer, type Server, type Socket } from 'net';
+import { connect as connectTcp, createServer, Socket, type Server } from 'net';
 import { startEgressProxy, type EgressProxy, type ResolvedAddress } from '../proxy.js';
 
 interface LocalServer {
@@ -269,7 +269,7 @@ describe('egress proxy', () => {
     expect(received).toBe(total);
   }, 30_000);
 
-  it('reads and drops what a client sends after the upstream closed, and closes once the client closes', async () => {
+  it('reads and drops an upload larger than the buffers, then closes once the client closes', async () => {
     const sockets = new Set<Socket>();
     const upstream = createServer((socket) => {
       sockets.add(socket);
@@ -300,9 +300,53 @@ describe('egress proxy', () => {
     });
     expect(replied).toBe('reply'.length);
 
-    // The client sends after the proxy's FIN, as TLS close_notify does, then closes. The proxy must read it and close.
-    const closed = new Promise<void>((done) => socket.once('close', () => done()));
-    socket.end(Buffer.alloc(1024, 'z'));
-    await closed;
+    // The client sends more than the kernel and stream buffers hold after the proxy's FIN. Its write finishes and its
+    // socket closes only once the proxy reads and drops the bytes. Without that read, neither event comes and the test
+    // times out.
+    const uploaded = new Promise<void>((done, fail) => {
+      socket.once('error', fail);
+      socket.once('finish', () => done());
+    });
+    const closed = new Promise<void>((done, fail) => {
+      socket.once('error', fail);
+      socket.once('close', () => done());
+    });
+    socket.end(Buffer.alloc(64 * 1024 * 1024, 'z'));
+    await Promise.all([uploaded, closed]);
+  }, 60_000);
+
+  it('arms the client idle timeout again after the upstream closed, when the client then stays silent', async () => {
+    const sockets = new Set<Socket>();
+    const upstream = createServer((socket) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+      socket.end('reply');
+    });
+    localServers.push({ server: upstream, sockets });
+    await new Promise<void>((done) => upstream.listen(0, '127.0.0.1', () => done()));
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    proxy = await startEgressProxy({
+      port: 0,
+      resolve: async () => [{ address: '127.0.0.1', family: 4 }],
+      isAllowedAddress: () => true,
+      dial: () => dialLoopback(upstreamPort),
+    });
+
+    const { status, socket } = await connectHalfOpen(proxy.port, 'example.test:443');
+    expect(status).toBe(200);
+
+    // Installed once the tunnel is up, so the timer set when the client connected is not counted.
+    const setTimeoutSpy = vi.spyOn(Socket.prototype, 'setTimeout');
+    try {
+      // The client reads the reply to its end and then sends nothing.
+      await new Promise<void>((done) => {
+        socket.once('end', () => done());
+        socket.resume();
+      });
+      expect(setTimeoutSpy).toHaveBeenCalledWith(30_000);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      socket.destroy();
+    }
   });
 });
