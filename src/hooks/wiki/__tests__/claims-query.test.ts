@@ -128,6 +128,30 @@ describe('wiki claim queries (OMC_WIKI_CLAIMS=1)', () => {
     expect(searchClaims(tempDir, 'Bea Nowak', 'find-person').claims.map(hit => hit.matchedClaimId)).toEqual([onPerson]);
   });
 
+  it('a matching confirmation adds its evidence to the evidence of the claim it confirms', () => {
+    const onPerson = add({ text: 'Ana owns the cache.', attribution: 'Ana Kowal' });
+    const confirmEvidence = attachEvidence(tempDir, {
+      kind: 'file',
+      path: 'docs/a.md',
+      lines: { from: 1, to: 2 },
+      quote: 'one',
+      privacyTier: 'internal',
+    }).id;
+    runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: 'query-confirm-evidence',
+      id: onPerson,
+      relation: 'reaffirms',
+      assertionOrigin: 'source',
+      attribution: 'Bea Nowak',
+      evidence: [confirmEvidence],
+    });
+    const own = readClaim(tempDir, onPerson)?.frontmatter.evidence ?? [];
+    const hit = searchClaims(tempDir, 'Bea Nowak', 'find-person').claims[0];
+    expect(hit.matchedClaimId).toBe(onPerson);
+    expect(hit.evidenceSourceIds).toEqual([...own, confirmEvidence]);
+  });
+
   it('find-person filters by attribution on pages tagged person', () => {
     const onPerson = add({ text: 'Ana owns the cache.', attribution: 'Ana Kowal' });
     add({ subject: 'other.md', text: 'Ana owns the project.', attribution: 'Ana Kowal' });

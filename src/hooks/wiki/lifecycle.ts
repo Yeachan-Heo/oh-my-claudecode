@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
-import { listClaims, readClaim, serializeClaim, writeClaimUnsafe } from './claims.js';
+import { type Claim, listClaims, readClaim, writeClaimUnsafe } from './claims.js';
 import {
   appendSnapshotUnsafe,
   historyEnabled,
@@ -67,13 +67,17 @@ export type WikiLifecycleInput =
   | { action: 'merge'; page: string; other: string; expectedRevision?: number; requestId: string; reason: string }
   | { action: 'undo'; target: string; requestId: string; reason: string };
 
+/** The link fields of a claim: its subject, and the from and to of a relation claim. */
+const CLAIM_LINK_FIELDS = ['subject', 'from', 'to'] as const;
+type ClaimLinks = Partial<Record<(typeof CLAIM_LINK_FIELDS)[number], string>>;
+
 /** What one operation did to the files. */
 export type WikiLifecycleEffect =
   | { kind: 'write'; filename: string; revisionBefore: number; revisionAfter: number; sha256After: string }
   | { kind: 'create'; filename: string; sha256After: string }
   | { kind: 'archive'; filename: string; sha256: string; revision?: number }
-  /** filename is the merged page the claim named as its subject before the merge */
-  | { kind: 'claim'; filename: string; claimId: string; subjectBefore: string; sha256After: string };
+  /** filename is the merged page; survivor is the page the links name now; before holds the links the merge moved, with the page each named */
+  | { kind: 'claim'; filename: string; claimId: string; survivor: string; before: ClaimLinks };
 
 export interface WikiLifecycleReceipt {
   requestId: string;
@@ -329,18 +333,20 @@ function merge(
     writeTracked(root, updated, requestId, 'merge', effects);
   }
 
-  // Claims about the archived page name the survivor now: the subject lookup reads the tags of the page the archive removes.
+  // Claims that name the archived page as subject, or as from or to of a relation, name the survivor now: the subject
+  // lookup reads the tags of the page the archive removes. A merge that stopped after these writes and before its
+  // receipt is not undone for them, because a retry no longer finds them.
   for (const claim of listClaims(root)) {
-    if (claim.frontmatter.subject !== other.filename) continue;
-    const moved = { frontmatter: { ...claim.frontmatter, subject: survivor.filename }, text: claim.text };
-    writeClaimUnsafe(root, moved);
-    effects.push({
-      kind: 'claim',
-      filename: other.filename,
-      claimId: claim.frontmatter.id,
-      subjectBefore: other.filename,
-      sha256After: sha256Hex(Buffer.from(serializeClaim(moved), 'utf-8')),
-    });
+    const links = CLAIM_LINK_FIELDS.filter(field => claim.frontmatter[field] === other.filename);
+    if (links.length === 0) continue;
+    const frontmatter = { ...claim.frontmatter };
+    const before: ClaimLinks = {};
+    for (const field of links) {
+      before[field] = other.filename;
+      frontmatter[field] = survivor.filename;
+    }
+    writeClaimUnsafe(root, { frontmatter, text: claim.text });
+    effects.push({ kind: 'claim', filename: other.filename, claimId: claim.frontmatter.id, survivor: survivor.filename, before });
   }
 
   // The archived page keeps its current version in its history, so reads at earlier times still find it.
@@ -357,6 +363,51 @@ function merge(
   });
   renameSync(from, to);
   effects.push({ kind: 'archive', filename: other.filename, sha256: sha256Hex(bytes), revision });
+}
+
+/**
+ * The claims an undo of a merge writes back: each claim the merge moved, and each claim that replaced one of them. A link
+ * that still names the survivor goes back to the page it named; a link that names another page was changed by someone
+ * else, and the undo refuses. The rest of each record stays as it is.
+ */
+function claimsToRestore(root: string, target: WikiLifecycleReceipt, targetId: string): Claim[] {
+  const moved = new Map<string, Extract<WikiLifecycleEffect, { kind: 'claim' }>>();
+  for (const effect of target.effects) {
+    if (effect.kind !== 'claim') continue;
+    const claim = readClaim(root, effect.claimId);
+    if (!claim) throw new Error(`claim ${effect.claimId} is gone; undo refused`);
+    for (const field of CLAIM_LINK_FIELDS) {
+      if (effect.before[field] !== undefined && claim.frontmatter[field] !== effect.survivor) {
+        throw new Error(`${field} of claim ${effect.claimId} changed since ${targetId}; undo refused`);
+      }
+    }
+    moved.set(effect.claimId, effect);
+  }
+  // A claim that replaced a moved one carries its links from it, so it goes back with them.
+  const all = listClaims(root);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const claim of all) {
+      const id = claim.frontmatter.id;
+      if (moved.has(id)) continue;
+      const origin = claim.frontmatter.supersedes?.map(replaced => moved.get(replaced)).find(effect => effect !== undefined);
+      if (origin === undefined) continue;
+      moved.set(id, origin);
+      grew = true;
+    }
+  }
+  const restored: Claim[] = [];
+  for (const [id, effect] of moved) {
+    const claim = readClaim(root, id);
+    if (!claim) continue;
+    const links: ClaimLinks = {};
+    for (const field of CLAIM_LINK_FIELDS) {
+      const before = effect.before[field];
+      if (before !== undefined && claim.frontmatter[field] === effect.survivor) links[field] = before;
+    }
+    if (Object.keys(links).length > 0) restored.push({ frontmatter: { ...claim.frontmatter, ...links }, text: claim.text });
+  }
+  return restored;
 }
 
 /** Revert the effects of an earlier operation. Refuses when a page changed since that operation. */
@@ -380,17 +431,11 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
     }
   }
   const steps: Array<() => void> = [];
+  for (const claim of claimsToRestore(root, target, targetId)) {
+    steps.push(() => writeClaimUnsafe(root, claim));
+  }
   for (const effect of [...target.effects].reverse()) {
-    if (effect.kind === 'claim') {
-      const claim = readClaim(root, effect.claimId);
-      if (!claim || sha256Hex(Buffer.from(serializeClaim(claim), 'utf-8')) !== effect.sha256After) {
-        throw new Error(`claim ${effect.claimId} changed since ${targetId}; undo refused`);
-      }
-      steps.push(() => {
-        writeClaimUnsafe(root, { frontmatter: { ...claim.frontmatter, subject: effect.subjectBefore }, text: claim.text });
-      });
-      continue;
-    }
+    if (effect.kind === 'claim') continue;
     if (effect.kind === 'archive') {
       const archived = join(wikiDir, ARCHIVE_DIR, effect.filename);
       const restored = join(wikiDir, effect.filename);

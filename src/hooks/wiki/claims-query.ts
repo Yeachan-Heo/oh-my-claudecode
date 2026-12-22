@@ -130,7 +130,11 @@ export function searchClaims(root: string, query: string, mode: ClaimSearchMode)
     matchedClaimId: claim.frontmatter.id,
     subject: claim.frontmatter.subject,
     text: claim.text,
-    evidenceSourceIds: [...claim.frontmatter.evidence],
+    // The evidence of the claim and of its confirmations that match the query.
+    evidenceSourceIds: [...new Set([
+      ...claim.frontmatter.evidence,
+      ...(confirmations.get(claim.frontmatter.id) ?? []).filter(matches).flatMap(confirmation => confirmation.frontmatter.evidence),
+    ])],
   }));
   return { mode, claims, subjects: [] };
 }

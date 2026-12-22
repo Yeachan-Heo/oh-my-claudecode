@@ -11,6 +11,7 @@ import os from 'os';
 import {
   claimsEnabled,
   listClaims,
+  listLiveClaims,
   parseClaim,
   readClaim,
   runClaimWrite,
@@ -339,6 +340,46 @@ describe('wiki claims (OMC_WIKI_CLAIMS=1)', () => {
     }));
     expect(readClaim(tempDir, id)?.frontmatter.lifecycle).toBe('active');
     expect(readClaim(tempDir, reaffirmId)?.frontmatter).toMatchObject({ lifecycle: 'active', annotates: id, relation: 'reaffirms' });
+  });
+
+  it('annotate updates on a confirmation stays a confirmation of the same claim, so withdrawing the claim hides it', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput()));
+    const [reaffirmId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id, relation: 'reaffirms', assertionOrigin: 'source', evidence: [evidenceId()],
+    }));
+    expect(() => runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id: reaffirmId, relation: 'updates', text: 'The login limit is 400.', assertionOrigin: 'source', evidence: [evidenceId()],
+    })).toThrow(/reaffirms keeps the statement/);
+    const [updatedId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id: reaffirmId, relation: 'updates', text: 'The login limit is 100 requests per minute.', assertionOrigin: 'source', evidence: [evidenceId()],
+    }));
+    expect(readClaim(tempDir, updatedId)?.frontmatter).toMatchObject({ lifecycle: 'active', annotates: id, relation: 'reaffirms', supersedes: [reaffirmId] });
+
+    runClaimWrite(tempDir, { action: 'withdraw', requestId: rid(), id, expectedRevision: 1, reason: 'no longer true' });
+    expect(listLiveClaims(tempDir).map(claim => claim.frontmatter.id)).toEqual([]);
+  });
+
+  it('annotate updates on a contradiction stays a contradiction of the same claim', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput()));
+    const [contraId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id, relation: 'contradicts', text: 'The login limit is 400.', assertionOrigin: 'agent_inference', evidence: [evidenceId()],
+    }));
+    const [updatedId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id: contraId, relation: 'updates', text: 'The login limit is 300.', assertionOrigin: 'agent_inference', evidence: [evidenceId()],
+    }));
+    expect(readClaim(tempDir, updatedId)?.frontmatter).toMatchObject({ lifecycle: 'active', annotates: id, relation: 'contradicts', supersedes: [contraId] });
+  });
+
+  it('correct gives an updated relation claim a new target page', () => {
+    seedPage('third.md', 'Third');
+    const [id] = claimIds(runClaimWrite(tempDir, addInput({ claimKind: 'relation', to: 'other.md', relationType: 'USES', text: 'Auth uses Other.' })));
+    const [updatedId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id, relation: 'updates', text: 'Auth uses Other for sessions.', assertionOrigin: 'source', evidence: [evidenceId()],
+    }));
+    const [fixedId] = claimIds(runClaimWrite(tempDir, {
+      action: 'correct', requestId: rid(), id: updatedId, text: 'Auth uses Third for sessions.', expectedRevision: 1, reason: 'wrong target', to: 'third.md',
+    }));
+    expect(readClaim(tempDir, fixedId)?.frontmatter).toMatchObject({ lifecycle: 'active', to: 'third.md', annotates: id, relation: 'updates' });
   });
 
   it('a confirmation is not a second hit, and a withdrawn claim does not come back through it', () => {
