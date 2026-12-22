@@ -395,12 +395,19 @@ function resolveMoaTargets(profile, env) {
   return targets;
 }
 
-// The models of the fallback profile, which a request on the fallback route is mapped to. Null without a fallback profile.
-function fallbackModelsOf(profile, env) {
+// The fallback profile of the gateway, read with the environment of the fallback profile (see fallbackEnvOf). A fallback that fails to
+// load for a reason inside that profile is not an error of the gateway: the gateway starts without the fallback route and warns.
+// The name is checked by the load of the main profile, so it always names a defined profile here.
+function fallbackProfileOf(profile, env) {
   try {
-    return loadProfile(env, { name: profile.accountPool.fallbackProfile, file: profile.file, onWarning: () => {} }).profile.models;
+    return { profile: loadProfile(fallbackEnvOf(env), { name: profile.accountPool.fallbackProfile, file: profile.file, onWarning: () => {} }).profile, warning: null };
   } catch (error) {
-    if (error instanceof ProfileError) throw new OptionError(error.message);
+    if (error instanceof ProfileError) {
+      return {
+        profile: null,
+        warning: `the fallback profile ${profile.accountPool.fallbackProfile} is not used: ${error.message}; the gateway starts without the fallback route; fix that profile or remove accountPool.fallbackProfile, then stop and start the gateway when it runs`,
+      };
+    }
     throw error;
   }
 }
@@ -486,8 +493,17 @@ function resolveOptions(parsed, env) {
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
   opts.moaEnabled = env.OMC_MOA === '1';
   opts.moaTargets = resolveMoaTargets(profile, env);
-  if (opts.pool && profile.accountPool.fallbackProfile) checkFallbackStateDir(profile, env);
-  opts.fallbackModels = opts.pool && profile.accountPool.fallbackProfile ? fallbackModelsOf(profile, env) : null;
+  opts.fallbackModels = null;
+  opts.fallbackWarning = null;
+  if (opts.pool && profile.accountPool.fallbackProfile) {
+    const fallback = fallbackProfileOf(profile, env);
+    if (fallback.profile) {
+      checkFallbackStateDir(profile, fallback.profile, env);
+      opts.fallbackModels = fallback.profile.models;
+    } else {
+      opts.fallbackWarning = fallback.warning;
+    }
+  }
   return opts;
 }
 
@@ -841,9 +857,19 @@ function sendTranslatedError(res, upstreamRes, buffer, secrets) {
   sendJson(res, failure.status, { type: 'error', error: failure.error }, retryAfter ? { 'retry-after': retryAfter } : {});
 }
 
+// Redacts the message of each error event of a frame text. The other events (usage, answer text, tool input) go out unchanged.
+function redactFrames(text, secrets) {
+  return text.split('\n\n').map((frame) => {
+    if (!frame.startsWith('event: error\n')) return frame;
+    const json = JSON.parse(frame.slice('event: error\ndata: '.length));
+    json.error.message = redactText(json.error.message, secrets);
+    return `event: error\ndata: ${JSON.stringify(json)}`;
+  }).join('\n\n');
+}
+
 // Streams a translated answer event by event. A ping goes out after a second without output, and a full client
 // socket pauses the provider read until it drains. A provider that sends nothing for silenceMs ends the stream with the translator's
-// error event. Every frame is redacted of the secrets before it is sent.
+// error event. The message of an error event is redacted of the secrets; the other frames are not changed.
 function streamTranslated(res, upstreamRes, translator, silenceMs, secrets) {
   return new Promise((done) => {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
@@ -853,7 +879,7 @@ function streamTranslated(res, upstreamRes, translator, silenceMs, secrets) {
     const write = (text) => {
       if (!text || closed) return;
       last = Date.now();
-      if (!res.write(redactText(text, secrets))) {
+      if (!res.write(redactFrames(text, secrets))) {
         upstreamRes.pause();
         res.once('drain', () => upstreamRes.resume());
       }
@@ -875,7 +901,8 @@ function streamTranslated(res, upstreamRes, translator, silenceMs, secrets) {
     // A failed stream ends with the translator's error event, and the provider stream is dropped.
     const fail = (reason) => {
       if (closed) return;
-      write(translator.fail(reason));
+      translator.fail(reason);
+      write(translator.take());
       upstreamRes.destroy();
       close();
     };
@@ -898,7 +925,8 @@ function streamTranslated(res, upstreamRes, translator, silenceMs, secrets) {
       try {
         frame = translator.end(decoder.end());
       } catch {
-        frame = translator.fail('translation failed');
+        translator.fail('translation failed');
+        frame = translator.take();
       }
       write(frame);
       close();
@@ -2075,16 +2103,8 @@ function fallbackEnvOf(env) {
 }
 
 // Refuses a fallback profile whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
-function checkFallbackStateDir(profile, env) {
-  const fallbackEnv = fallbackEnvOf(env);
-  let fallback;
-  try {
-    fallback = loadProfile(fallbackEnv, { name: profile.accountPool.fallbackProfile, file: profile.file, onWarning: () => {} }).profile;
-  } catch (error) {
-    if (error instanceof ProfileError) throw new OptionError(error.message);
-    throw error;
-  }
-  if (stateDirOf(fallback, fallbackEnv) === stateDirOf(profile, env)) {
+function checkFallbackStateDir(profile, fallback, env) {
+  if (stateDirOf(fallback, fallbackEnvOf(env)) === stateDirOf(profile, env)) {
     throw new OptionError(`the fallback profile ${fallback.name} and the profile ${profile.name} share a state directory; give ${fallback.name} its own stateDir`);
   }
 }
@@ -2112,6 +2132,7 @@ function serve(opts, env) {
     }
   }
   mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+  if (opts.fallbackWarning) process.stderr.write(`provider-proxy: ${redactText(opts.fallbackWarning)}\n`);
   if (opts.profile && opts.profile.router.enabled) {
     try {
       opts.routerModule = routerLib.loadModule(opts.profile.router.module);
@@ -2127,7 +2148,7 @@ function serve(opts, env) {
       return EXIT.MISSING;
     }
     let fallback = null;
-    if (opts.profile.accountPool.fallbackProfile) {
+    if (opts.fallbackModels) {
       try {
         fallback = openFallback(opts, env, token);
       } catch (error) {
@@ -2286,19 +2307,32 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
 // What the server serves: the model id and wireApi of each tier of the profile and of the fallback profile, and the router settings. A
-// running server keeps what it started with, so `start` replaces it when this value differs. The health document carries it as `settings`.
+// running server keeps what it started with; `start` compares it (see alreadyRunning) and replaces it only for another target or wire API. The health document carries it as `settings`.
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
 const tiersOf = (models) => TIER_ORDER.map((tier) => [models?.[tier]?.id ?? null, models?.[tier]?.wireApi ?? 'anthropic']);
-const settingsOf = (opts) => {
+const SETTINGS_PARTS = ['models', 'fallback', 'router'];
+const settingsObjectOf = (opts) => {
   const router = opts.profile ? opts.profile.router : null;
-  return JSON.stringify({
+  return {
     models: opts.profile ? tiersOf(opts.profile.models) : null,
     fallback: opts.fallbackModels ? tiersOf(opts.fallbackModels) : null,
     router: {
       enabled: router?.enabled ?? false, module: router?.module ?? null, virtualModels: router?.virtualModels ?? [], timeoutMs: router?.timeoutMs ?? null,
     },
-  });
+  };
 };
+const settingsOf = (opts) => JSON.stringify(settingsObjectOf(opts));
+// The settings a health document reports, parsed; null when it reports none (a server of an older version).
+const parsedSettingsOf = (health) => {
+  if (typeof health.settings !== 'string') return null;
+  try {
+    return JSON.parse(health.settings);
+  } catch {
+    return null;
+  }
+};
+// The wireApi of each tier of the profile and of the fallback profile.
+const wireApisOf = (settings) => JSON.stringify([settings.models?.map((tier) => tier[1]) ?? null, settings.fallback?.map((tier) => tier[1]) ?? null]);
 
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
 // without a usable key are named by id and left out of the pool.
@@ -2319,21 +2353,29 @@ function checkKeys(opts, env) {
 }
 
 export async function commandStart(opts, env) {
+  if (opts.fallbackWarning) process.stderr.write(`provider-proxy: ${redactText(opts.fallbackWarning)}\n`);
   if (!checkKeys(opts, env)) return EXIT.MISSING;
   const dir = opts.stateDir;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
+  // A running server on another target or with other wire APIs is replaced. One whose router, models or fallback settings differ is
+  // kept with a warning: stopping it would cut the sessions that use it.
+  const replaceServer = async (state, what) => {
+    if (await stopServer(dir, state)) return null;
+    process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what} and could not be stopped; its state files are kept\n`);
+    return EXIT.FAILURE;
+  };
   const alreadyRunning = async (state) => {
-    if (normalizeTarget(state.target) !== opts.upstream.target) {
-      if (await stopServer(dir, state)) return null;
-      process.stderr.write(`provider-proxy: pid=${state.pid} runs another target and could not be stopped; its state files are kept\n`);
-      return EXIT.FAILURE;
-    }
+    if (normalizeTarget(state.target) !== opts.upstream.target) return replaceServer(state, 'another target');
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
     if (health && health.settings !== settingsOf(opts)) {
-      await stopServer(dir, state);
-      return false;
+      const running = parsedSettingsOf(health);
+      const wanted = settingsObjectOf(opts);
+      if (running && wireApisOf(running) !== wireApisOf(wanted)) return replaceServer(state, 'other wire APIs');
+      const differing = running ? SETTINGS_PARTS.filter((part) => JSON.stringify(running[part]) !== JSON.stringify(wanted[part])) : null;
+      const what = differing ? `other ${differing.join(', ')}` : 'settings that it does not report (an older server)';
+      process.stderr.write(`provider-proxy: pid=${state.pid} runs ${what}; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
     }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';

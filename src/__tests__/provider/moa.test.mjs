@@ -734,6 +734,30 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(c.fake.requests[0].json).toEqual(body);
   });
 
+  it('(15) a reference profile with a translated wireApi is refused by start with exit 2 that names it', async () => {
+    counter++;
+    const file = join(tmp.dir, `translated-ref-${counter}.json`);
+    const chat = { id: 'chat-model', wireApi: 'chat-completions' };
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: 'https://llm.acme.example/v1',
+          apiKey: { env: 'OMC_TEST_MOA_KEY' },
+          models: { opus: { id: 'plain' }, sonnet: { id: 'plain' }, haiku: { id: 'plain' } },
+          moa: { presets: { duo: { reference_models: [{ profile: 'other' }], aggregator: { model: 'agg' } } } },
+        },
+        other: { baseUrl: 'https://llm.other.example/v1', apiKey: { env: 'OMC_TEST_MOA_KEY' }, models: { opus: chat, sonnet: chat, haiku: chat } },
+      },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: join(tmp.dir, 'home'), OMC_PROVIDER_PROFILES_FILE: file, OMC_MOA: '1', OMC_TEST_MOA_KEY: 'FAKE-KEY-MOA-0001' };
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120'], { env });
+    expect(started.code, started.err).toBe(2);
+    expect(started.err).toContain('"other"');
+    expect(started.err).toContain('translated wireApi');
+  });
+
   it('(8) without OMC_MOA a claude-moa- model gets 400 naming the switch, no upstream request; the model list is passed through unchanged', async () => {
     const c = await startMoa('m8', { moaSwitch: false });
     const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });

@@ -396,6 +396,31 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     gateways.push(async () => { await run(['stop', '--state-dir', c.stateDir], c.env); });
   });
 
+  it('(a) a fallback profile with broken content: start warns and starts without the fallback route; a fallback name the file does not define is exit 2', async () => {
+    const c = newCase('fallback-broken', { enabled: false });
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'backup' };
+    doc.profiles.backup = {
+      baseUrl: 'https://llm.acme.example/v1',
+      accounts: [{ id: 'gamma', label: 'gamma', type: 'api-key', key: { file: join(c.dir, 'fake.key') } }],
+      models: { ...MODELS, sonnet: { id: 'resp-model', wireApi: 'bogus' } },
+      stateDir: join(c.dir, 'state-backup'),
+      accountPool: { enabled: true },
+    };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const args = ['start', '--profile', 'acme', '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'];
+    const started = await run(args, c.env);
+    expect(started.code, started.err).toBe(0);
+    expect(started.err).toContain('the fallback profile backup is not used');
+    gateways.push(async () => { await run(['stop', '--state-dir', c.stateDir], c.env); });
+
+    doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'nobody' };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const refused = await run(args, c.env);
+    expect(refused.code).toBe(2);
+    expect(refused.err).toContain('accountPool.fallbackProfile');
+  });
+
   it('(a) router.enabled false leaves a virtual model id unchanged; OMC_PROVIDER_ROUTER=1 turns the router on for one run', async () => {
     const fake = await fakeProvider();
     const body = `{"model":"${VIRTUAL}","messages":[{"role":"user","content":"hi"}]}`;

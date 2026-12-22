@@ -456,6 +456,76 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   }, 60000);
 
+  it('chat-completions stream: usage, a 40-character commit id in text and in tool arguments reach the client unchanged', async () => {
+    const sha = sha256('commit').slice(0, 40);
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { id: 'c1', choices: [{ delta: { content: `commit ${sha}` }, finish_reason: null }] });
+      chunk(res, { id: 'c1', choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'Read', arguments: '{"ref":"' } }] }, finish_reason: null }] });
+      chunk(res, { id: 'c1', choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: `${sha}"}` } }] }, finish_reason: null }] });
+      chunk(res, { id: 'c1', choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+      chunk(res, { id: 'c1', choices: [], usage: { prompt_tokens: 4, completion_tokens: 3 } });
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const c = newCase('stream-frames');
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true });
+      expect(reply.status).toBe(200);
+      const events = sseEvents(reply.text);
+      expect(events.find((e) => e.event === 'message_delta').data.usage).toEqual({ input_tokens: 4, output_tokens: 3 });
+      expect(events.filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta').map((e) => e.data.delta.text).join('')).toBe(`commit ${sha}`);
+      const input = events.filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'input_json_delta').map((e) => e.data.delta.partial_json).join('');
+      expect(JSON.parse(input)).toEqual({ ref: sha });
+    } finally {
+      await c.stop();
+    }
+  }, 15000);
+
+  it('a provider that goes silent after its headers ends the stream with an error event naming the silence', async () => {
+    const fake = await fakeProvider((rec, res) => sseHead(res));
+    const c = newCase('silent');
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none',
+      '--idle-timeout', '120', '--response-header-timeout-ms', '1500'];
+    const started = await run(args, c.env);
+    expect(started.code, started.err).toBe(0);
+    c.stop = () => run(['stop', '--state-dir', c.stateDir], c.env);
+    const port = Number(readFileSync(join(c.stateDir, 'proxy.port'), 'utf8'));
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true });
+      expect(reply.status).toBe(200);
+      const errors = sseEvents(reply.text).filter((e) => e.event === 'error');
+      expect(errors).toHaveLength(1);
+      expect(errors[0].data.error.message).toBe('upstream stream is silent');
+    } finally {
+      await c.stop();
+    }
+  }, 20000);
+
+  it('a start with other model ids on the same target and wire API keeps the running server, warns on stderr and exits 0', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('keep', { models: PLAIN });
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const setModels = (models) => writeFileSync(c.file, `${JSON.stringify({ defaultProfile: 'acme', profiles: { acme: { baseUrl: 'https://llm.acme.example/v1', apiKey: { file: c.keyFile }, models } } }, null, 2)}\n`, { mode: 0o600 });
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    try {
+      const first = await run(args, c.env);
+      expect(first.code, first.err).toBe(0);
+      const running = pid();
+      setModels({ opus: { id: 'other-model' }, sonnet: { id: 'other-model' }, haiku: { id: 'other-model' } });
+      const changed = await run(args, c.env);
+      expect(changed.code, changed.err).toBe(0);
+      expect(changed.out).toContain('already running');
+      expect(changed.err).toContain('other models');
+      expect(changed.err).toContain('stop');
+      expect(pid()).toBe(running);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 60000);
+
   it('an unknown wireApi value is refused with the name of the field', async () => {
     const c = newCase('bogus', { models: { ...MODELS, sonnet: { id: 'resp-model', wireApi: 'bogus' } } });
     const result = await run(['start', '--profile', 'acme', '--upstream', 'http://127.0.0.1:9', '--state-dir', c.stateDir, '--port', '0'], c.env);
