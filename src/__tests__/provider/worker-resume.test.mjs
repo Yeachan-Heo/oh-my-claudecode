@@ -28,7 +28,8 @@ const LEAD_GATEWAY = {
 // report FAKE_ERROR through the real hook. A failing run then stays alive (FAKE_ALIVE=1, until killed; it ends by itself after 15 s so
 // that a failing test cannot leave it behind) or exits with code 1. Later runs succeed. FAKE_REPLACE=<n> makes run n replace accounts/failures.jsonl by
 // a larger file (a new inode): one row of this start and five rows of another start, or with FAKE_REPLACE_KEEP=1 the file as it is plus the five rows.
-// Then run n exits 0.
+// Then run n exits 0. FAKE_EMPTY=<n> makes run n truncate accounts/failures.jsonl to nothing in place, waits 3 s (the wrapper reads every 2 s),
+// appends the first row of the file again (the same text) and exits 1.
 const FAKE_CLAUDE = [
   `#!${process.execPath}`,
   "const fs = require('node:fs');",
@@ -41,6 +42,15 @@ const FAKE_CLAUDE = [
   "const sessionId = at('--session-id') || at('--resume');",
   "fs.writeFileSync(home + '/runs/' + n + '.json', JSON.stringify({ argv, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, workerId: process.env.OMC_ACCOUNTS_WORKER_ID ?? null, stateDir: process.env.OMC_ACCOUNTS_STATE_DIR ?? null }));",
   "if (process.env.FAKE_ALIEN === '1') { fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: 'another-start' }) + '\\n'); process.exit(1); }",
+  "const empty = Number(process.env.FAKE_EMPTY || 0);",
+  'if (n === empty) {',
+  "  const file = process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl';",
+  "  const prev = fs.readFileSync(file, 'utf8').split('\\n')[0] + '\\n';",
+  '  fs.truncateSync(file, 0);',
+  '  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);',
+  '  fs.appendFileSync(file, prev);',
+  '  process.exit(1);',
+  '}',
   "const replace = Number(process.env.FAKE_REPLACE || 0);",
   'if (n === replace) {',
   "  const file = process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl';",
@@ -208,6 +218,17 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     expect(r.status, r.stderr).toBe(0);
     expect(f.runs()).toHaveLength(2);
     expect(f.rowsOf('workers.jsonl').filter((row) => row.result === 'resumed_on')).toHaveLength(1);
+  }, 60_000);
+
+  it('a failure file truncated in place, then given its first row again, resumes the session again: the emptied file is read, nothing is skipped', () => {
+    const f = fixture(pool(['a', 'b', 'c']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_EMPTY: '2' });
+    expect(r.status, r.stderr).toBe(0);
+    const runs = f.runs();
+    expect(runs).toHaveLength(3);
+    expect(runs[2].token).toBe(tokenOf('c'));
+    const resumed = f.rowsOf('workers.jsonl').filter((row) => row.result === 'resumed_on');
+    expect(resumed.map((row) => row.account)).toEqual(['b', 'c']);
   }, 60_000);
 
   it('a failure row of another start (another worker id) does not resume this child', () => {

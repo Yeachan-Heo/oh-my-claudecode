@@ -624,14 +624,16 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       toSkip = new Map(handed);
     }
     failureIno = stat.ino;
-    if (size <= failureOffset) return [];
+    if (size <= failureOffset) { // nothing new; an emptied replaced file has been read to its end, so nothing is left to skip
+      if (size === failureOffset) toSkip = null;
+      return [];
+    }
     const data = Buffer.alloc(size - failureOffset);
     const fd = openSync(failuresFile, 'r');
     try { readSync(fd, data, 0, data.length, failureOffset); } finally { closeSync(fd); }
     const end = data.lastIndexOf(0x0a) + 1; // complete lines only
     if (end === 0) return [];
     failureOffset += end;
-    if (toSkip && failureOffset === size) toSkip = null; // the whole replaced file has been read: nothing left to skip
     const lines = data.subarray(0, end).toString('utf8').split('\n');
     const rows = [];
     for (const line of lines) {
@@ -643,6 +645,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       handed.set(line, (handed.get(line) || 0) + 1);
       rows.push(row);
     }
+    if (toSkip && failureOffset === size) toSkip = null; // the whole replaced file has been read: nothing left to skip, the rows after it are new
     return rows;
   };
   readFailureRows(); // the rows written before this start belong to other starts
