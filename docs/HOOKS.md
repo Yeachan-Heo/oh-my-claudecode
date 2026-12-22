@@ -914,7 +914,7 @@ Opt-in variables of the team runtime (`src/team/`). Unset, they leave behavior u
 What a worker container sees:
 
 - Read-write at the same path: the git top level of the worker's directory (or the directory itself outside a repository), the shared git directory, and the team state root `<leader>/.omc/state/team/<team>`. The worker runs in its own directory inside the mount.
-- Environment: the team identity and path variables (`OMC_TEAM_WORKER`, `OMC_TEAM_NAME`, `OMC_TEAM_ROLE`, `OMC_TEAM_STATE_ROOT`, `OMC_TEAM_LEADER_CWD`, `OMC_TEAM_WORKTREE_PATH`, `OMC_TEAM_WORKER_CWD`) are forwarded by name, so the startup trigger, the inbox and `omc team api` use the same paths as on the host.
+- Environment: the team identity, path and launch variables (`OMC_TEAM_WORKER`, `OMC_TEAM_NAME`, `OMC_TEAM_ROLE`, `OMC_TEAM_STATE_ROOT`, `OMC_TEAM_LEADER_CWD`, `OMC_TEAM_WORKTREE_PATH`, `OMC_TEAM_WORKER_CWD`, `OMC_WORKER_LAUNCH_ATTEMPT_ID`) are forwarded by name. The launch also sets `OMC_TEAM_IN_CONTAINER=1`. Inside the container the OMC root is the leader's: the directory three levels above `OMC_TEAM_STATE_ROOT` (`<root>/state/team/<team>`). The startup trigger, the inbox, the launch attempt proof in claims and status, and `omc team api` therefore find the same state as on the host, with no dependence on git, HOME or `OMC_STATE_DIR` inside the container.
 - Terminal: every worker gets `-i`. Interactive providers also get `-t`; prompt-mode providers (`supportsPromptMode`, for example gemini) get `-i` only.
 - Podman runs with `--userns=keep-id`, so rootless Podman maps the mounts to the worker's user.
 - Container name: `omc-team-<team>-<worker>-<8 hex digits of the leader directory hash>`. Two projects with a team of the same name get different containers.

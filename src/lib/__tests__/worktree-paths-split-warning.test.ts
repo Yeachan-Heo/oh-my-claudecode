@@ -16,6 +16,43 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { getOmcRoot, clearWorktreeCache, clearDualDirWarnings, getProjectIdentifier } from '../worktree-paths.js';
 
+describe('getOmcRoot inside a team container', () => {
+  const KEYS = ['OMC_TEAM_IN_CONTAINER', 'OMC_TEAM_STATE_ROOT', 'OMC_STATE_DIR'] as const;
+  let saved: Record<string, string | undefined>;
+  let base: string;
+
+  beforeEach(() => {
+    saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
+    base = mkdtempSync(join(tmpdir(), 'team-container-root-'));
+    delete process.env.OMC_STATE_DIR;
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    clearWorktreeCache();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('takes the leader OMC root from the mounted team state root, with no git or HOME lookup', () => {
+    const omcRoot = join(base, 'omc');
+    process.env.OMC_TEAM_IN_CONTAINER = '1';
+    process.env.OMC_TEAM_STATE_ROOT = join(omcRoot, 'state', 'team', 'demo');
+    expect(getOmcRoot(join(base, 'worktree'))).toBe(omcRoot);
+    expect(getOmcRoot(join(base, 'other', 'dir'))).toBe(omcRoot);
+  });
+
+  it('keeps the normal resolution when the container flag is unset', () => {
+    const omcRoot = join(base, 'omc');
+    delete process.env.OMC_TEAM_IN_CONTAINER;
+    process.env.OMC_TEAM_STATE_ROOT = join(omcRoot, 'state', 'team', 'demo');
+    expect(getOmcRoot(join(base, 'worktree'))).not.toBe(omcRoot);
+  });
+});
+
 function tempRepo(): string {
   const base = mkdtempSync(join(tmpdir(), '3937-repo-'));
   mkdirSync(join(base, '.omc'), { recursive: true });

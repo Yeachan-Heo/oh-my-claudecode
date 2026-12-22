@@ -1006,6 +1006,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_IN_CONTAINER",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAM_KILL_PANE_TREE",
       "class": "public"
     },

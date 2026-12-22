@@ -25,7 +25,9 @@ const NAME_PART = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
  * name directories that the container mounts at the same path (the team state root, the leader and worktree
  * directories), so the startup trigger, the inbox and `omc team api` resolve the same paths inside it.
  */
+// The launch attempt id is the startup proof: claim and status must carry it from inside the container too.
 const WORKER_ENV_NAMES = [
+  'OMC_WORKER_LAUNCH_ATTEMPT_ID',
   'OMC_TEAM_WORKER',
   'OMC_TEAM_NAME',
   'OMC_TEAM_ROLE',
@@ -180,6 +182,8 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
     '--security-opt', 'no-new-privileges',
     '--tmpfs', '/tmp',
     '-e', 'HOME=/tmp/home',
+    // Set by the launch, not forwarded: the OMC root inside the container is read from OMC_TEAM_STATE_ROOT.
+    '-e', 'OMC_TEAM_IN_CONTAINER=1',
     '-v', `${options.workspace}:${options.workspace}:rw`,
     '-v', `${options.stateRoot}:${options.stateRoot}:rw`,
     '-w', options.workdir ?? options.workspace,

@@ -321,6 +321,21 @@ export function isSensitiveStateLocation(dir: string): boolean {
   });
 }
 
+/**
+ * The OMC root of a team container worker: the leader's, which is the directory three levels above the mounted
+ * team state root `<omc root>/state/team/<team>`. The container may mask `.git` and has no host HOME, so this
+ * makes no git or home lookup. Null unless the container launch set OMC_TEAM_IN_CONTAINER=1.
+ */
+function containerTeamOmcRoot(env: NodeJS.ProcessEnv): string | null {
+  if (env.OMC_TEAM_IN_CONTAINER !== '1') return null;
+  const stateRoot = env.OMC_TEAM_STATE_ROOT?.trim();
+  if (!stateRoot || !isAbsolute(stateRoot)) return null;
+  const teamRoot = resolve(stateRoot);
+  const stateDir = dirname(dirname(teamRoot));
+  if (basename(dirname(teamRoot)) !== 'team' || basename(stateDir) !== 'state') return null;
+  return dirname(stateDir);
+}
+
 function resolveNonGitFallbackRoot(): string {
   const home = resolve(homedir());
   if (isFilesystemRoot(home)) {
@@ -1263,6 +1278,8 @@ export function getOmcRoot(
   env: NodeJS.ProcessEnv = process.env,
   warn: (message: string) => void = console.warn,
 ): string {
+  const containerRoot = containerTeamOmcRoot(env);
+  if (containerRoot) return containerRoot;
   const customDir = env.OMC_STATE_DIR;
   if (customDir) {
     // Centralized state lives at $OMC_STATE_DIR/{projectId} — outside the

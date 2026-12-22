@@ -20,6 +20,7 @@ import {
   removeWorkerContainer,
 } from '../model-contract.js';
 import { teamStateRoot } from '../state-paths.js';
+import { rollbackStartedNativeWorktreeStartup } from '../runtime-v2.js';
 
 // Fake `docker` on PATH. It is not placed under the system temp dir, which the CLI path check refuses.
 const ROOT = mkdtempSync(join(process.cwd(), '.container-launch-test-'));
@@ -165,6 +166,32 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(argv).not.toContain('/w/t1/.git:/w/t1/.git:rw');
     });
 
+    it('rollback removes every started container before it reports the start error', async () => {
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const first = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      const second = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, workerName: 'worker-2' }, [], env);
+      process.env.FAKE_RM_FAIL = '1';
+      process.env.OMC_STATE_DIR = join(ROOT, 'state');
+      const startError = new Error('start_failed');
+      await expect(rollbackStartedNativeWorktreeStartup({
+        teamName: 't1',
+        cwd: '/w/t1',
+        cause: startError,
+        sessionName: 'omc-team-t1',
+        workerPaneIds: [],
+        sessionMode: 'split-pane',
+        startedContainers: [
+          { workerName: 'worker-1', descriptor: first },
+          { workerName: 'worker-2', descriptor: second },
+        ],
+        instance: {} as never,
+      })).rejects.toBe(startError);
+      expect(dockerCalls().filter((call) => call[0] === 'rm')).toEqual([
+        ['rm', '-f', containerNameFor('t1', 'worker-1', '/w/t1')],
+        ['rm', '-f', containerNameFor('t1', 'worker-2', '/w/t1')],
+      ]);
+    });
+
     it('builds the removal argv from the deterministic name', () => {
       expect(buildContainerRemoveArgv(containerNameFor('t1', 'worker-2', '/w/t1'))).toEqual([
         'rm', '-f', containerNameFor('t1', 'worker-2', '/w/t1'),
@@ -217,10 +244,11 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       };
       const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
       const runArgs = descriptor.args.slice(0, descriptor.args.indexOf('img:1'));
-      for (const name of ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_TEAM_ROLE', 'OMC_TEAM_STATE_ROOT', 'ANTHROPIC_API_KEY']) {
+      for (const name of ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_TEAM_ROLE', 'OMC_TEAM_STATE_ROOT', 'OMC_WORKER_LAUNCH_ATTEMPT_ID', 'ANTHROPIC_API_KEY']) {
         expect(runArgs.filter((arg, index) => arg === name && runArgs[index - 1] === '-e'), name).toHaveLength(1);
       }
       expect(descriptor.args.some((arg) => arg.includes('OMC_TEAM_STATE_ROOT='))).toBe(false);
+      expect(runArgs.filter((arg, index) => arg === 'OMC_TEAM_IN_CONTAINER=1' && runArgs[index - 1] === '-e')).toHaveLength(1);
     });
 
     it('writes the git directory read-write at the same path so workers can commit', () => {
