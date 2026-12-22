@@ -76,6 +76,27 @@ describe('one reader of the finalize section', () => {
   });
 });
 
+describe('omc finalize check lanes and init with a package.json that does not parse', () => {
+  it('refuses an empty lane list and a lane that is not a validation lane', () => {
+    const dir = makeProject('check-lanes', {});
+    const lines: string[] = [];
+    expect(finalizeCheck({ cwd: dir, lanes: [], out: (line) => lines.push(line) })).toBe(1);
+    expect(finalizeCheck({ cwd: dir, lanes: ['units'], out: (line) => lines.push(line) })).toBe(1);
+    expect(lines).toEqual([
+      'omc finalize check: --lanes needs at least one lane name.',
+      'omc finalize check: unknown lane units; use unit, types-lint, qa, code-review, architect-review.',
+    ]);
+  });
+
+  it('fails init with the file name instead of a stack trace', () => {
+    const dir = makeProject('init-bad-package', {});
+    writeFileSync(join(dir, 'package.json'), '{ "scripts": ');
+    const lines: string[] = [];
+    expect(finalizeInit({ cwd: dir, out: (line) => lines.push(line) })).toBe(1);
+    expect(lines[0]).toContain('package.json cannot be read');
+  });
+});
+
 describe('omc finalize init', () => {
   it('prints the proposal and writes nothing without --yes', () => {
     const dir = makeProject('init-dry', { test: 'vitest', build: 'tsc' });
@@ -122,7 +143,7 @@ describe('omc finalize run', () => {
     expect(lines[0]).toContain('build: failed');
     expect(lines[0]).toContain('working tree');
     const state = repoState(dir, getOmcRoot(dir));
-    expect(isReceiptValid(readReceipt(state.dir, 'build'), repoState(dir, getOmcRoot(dir)))).toBe(false);
+    expect(isReceiptValid(readReceipt(state.dir, 'build'), repoState(dir, getOmcRoot(dir)), { run: 'echo output > generated.txt' })).toBe(false);
     expect(readReceipt(state.dir, 'lint')).toBeNull();
   });
 
@@ -146,7 +167,7 @@ describe('omc finalize run', () => {
     expect(lines[0]).toContain('commit: failed');
     expect(lines[0]).toContain('HEAD');
     const state = repoState(dir, getOmcRoot(dir));
-    expect(isReceiptValid(readReceipt(state.dir, 'commit'), repoState(dir, getOmcRoot(dir)))).toBe(false);
+    expect(isReceiptValid(readReceipt(state.dir, 'commit'), repoState(dir, getOmcRoot(dir)), { run: 'git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m moved' })).toBe(false);
   });
 
   it('refuses to run on a dirty working tree and writes no receipt', async () => {

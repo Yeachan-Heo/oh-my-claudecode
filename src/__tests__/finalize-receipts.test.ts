@@ -4,9 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { commandProblems, isReceiptValid, pathspecOf, readReceipt, readReview, recordReview, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
+import { commandProblems, FINALIZE_LANES, isReceiptValid, pathspecOf, readReceipt, readReview, recordReview, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { proposeFinalizeCommands, readProjectFinalizeSection, stripJsonc, writeFinalizeSection } from '../../scripts/lib/finalize-config.mjs';
+import { VALIDATION_LANES } from '../ultragoal/validation-policy.js';
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'test',
@@ -50,6 +51,85 @@ function commit(dir: string, file: string): void {
   git(dir, ['commit', '-q', '-m', `add ${file}`]);
 }
 
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Waits until the condition holds, polling for up to five seconds.
+async function until(condition: () => boolean): Promise<void> {
+  for (let i = 0; i < 100 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+}
+
+describe('finalize receipts: limits, lanes, run text, signals and the config', () => {
+  it('a time limit above 2147483 seconds is refused, and 2147483 is accepted', () => {
+    expect(commandProblems([{ name: 'unit', run: 'true', timeoutSec: 2147484 }])).toEqual([
+      { name: 'unit', reason: expect.stringContaining('timeoutSec') },
+    ]);
+    expect(commandProblems([{ name: 'unit', run: 'true', timeoutSec: 2147483 }])).toEqual([]);
+  });
+
+  it('a lane that is not a validation lane is refused', () => {
+    expect(commandProblems([{ name: 'unit', run: 'true', lane: 'units' }])).toEqual([
+      { name: 'unit', reason: expect.stringContaining('lane') },
+    ]);
+  });
+
+  it('the finalize lanes are the validation lanes', () => {
+    expect([...FINALIZE_LANES]).toEqual([...VALIDATION_LANES]);
+  });
+
+  it('a receipt is not valid for a command whose run text changed', async () => {
+    const repo = makeRepo('run-changed');
+    const omcRoot = join(repo, '.omc');
+    const receipt = await runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot });
+    expect(receipt.exitCode).toBe(0);
+    const state = repoState(repo, omcRoot);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), state, { run: 'true' })).toBe(true);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), state, { run: 'npm test' })).toBe(false);
+  });
+
+  it('SIGTERM during a run kills the command and its child, and the run rejects with no receipt', async () => {
+    const repo = makeRepo('signal');
+    const omcRoot = join(repo, '.omc');
+    const pidFile = join(TMP, 'signal-child.pid');
+    const pending = runCheck({ name: 'long', run: `sleep 60 & echo $! > ${pidFile}; wait` }, { cwd: repo, omcRoot });
+    await until(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '');
+    process.emit('SIGTERM');
+    await expect(pending).rejects.toThrow(/interrupted by SIGTERM/);
+    const childPid = Number(readFileSync(pidFile, 'utf8'));
+    await until(() => !processAlive(childPid));
+    expect(processAlive(childPid)).toBe(false);
+    expect(readReceipt(repoState(repo, omcRoot).dir, 'long')).toBeNull();
+  });
+
+  it('a config with a byte order mark is read like one without it', () => {
+    const repo = makeRepo('bom');
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'omc.jsonc'), `\uFEFF${JSON.stringify({ finalize: { commands: [{ name: 'unit', run: 'true', lane: 'unit' }] } })}`);
+    expect(readProjectFinalizeSection(repo).commands).toEqual([{ name: 'unit', run: 'true', lane: 'unit' }]);
+  });
+
+  it('a config with an unknown lane is refused, and its message carries no control characters', () => {
+    const repo = makeRepo('bad-config');
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'omc.jsonc'), JSON.stringify({ finalize: { commands: [{ name: 'unit', run: 'true', lane: 'units' }], '\u001b]0;x\u0007': 1 } }));
+    let message = '';
+    try {
+      readProjectFinalizeSection(repo);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain('lane');
+    expect(message).toContain('unknown key');
+    expect(message).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+  });
+});
+
 describe('finalize receipts', () => {
   it('a command that exits 0 writes a receipt that is valid for the current HEAD', async () => {
     const repo = makeRepo('ok');
@@ -58,7 +138,7 @@ describe('finalize receipts', () => {
     expect(receipt.exitCode).toBe(0);
     expect(receipt.timedOut).toBe(false);
     expect(receiptOf(repo, omcRoot, 'unit')).toMatchObject({ name: 'unit', exitCode: 0 });
-    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot))).toBe(true);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot), { run: 'true' })).toBe(true);
   });
 
   it('a receipt stops being valid after a new commit', async () => {
@@ -66,18 +146,24 @@ describe('finalize receipts', () => {
     const omcRoot = join(repo, '.omc');
     await runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot });
     commit(repo, 'next.txt');
-    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot))).toBe(false);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot), { run: 'true' })).toBe(false);
   });
 
-  it('a command over its time limit is killed with its child and recorded as timed out', async () => {
+  it('a command over its time limit kills its child process and is recorded as timed out', async () => {
     const repo = makeRepo('timeout');
     const omcRoot = join(repo, '.omc');
+    const pidFile = join(TMP, 'timeout-child.pid');
+    const run = `sleep 60 & echo $! > ${pidFile}; wait`;
     const started = Date.now();
-    const receipt = await runCheck({ name: 'slow', run: 'sleep 60', timeoutSec: 1 }, { cwd: repo, omcRoot });
+    const receipt = await runCheck({ name: 'slow', run, timeoutSec: 1 }, { cwd: repo, omcRoot });
     expect(Date.now() - started).toBeLessThan(20000);
     expect(receipt.timedOut).toBe(true);
     expect(receipt.exitCode).toBeNull();
-    expect(isReceiptValid(receiptOf(repo, omcRoot, 'slow'), repoState(repo, omcRoot))).toBe(false);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'slow'), repoState(repo, omcRoot), { run })).toBe(false);
+    const childPid = Number(readFileSync(pidFile, 'utf8'));
+    expect(childPid).toBeGreaterThan(0);
+    await until(() => !processAlive(childPid));
+    expect(processAlive(childPid)).toBe(false);
   });
 
   it('an untracked state directory that is not ignored does not invalidate the receipt', async () => {
@@ -86,7 +172,7 @@ describe('finalize receipts', () => {
     await runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot });
     mkdirSync(join(omcRoot, 'state'), { recursive: true });
     writeFileSync(join(omcRoot, 'state', 'marker.json'), '{}\n');
-    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot))).toBe(true);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot), { run: 'true' })).toBe(true);
   });
 
   it('an uncommitted file outside the state directory invalidates the receipt', async () => {
@@ -94,7 +180,7 @@ describe('finalize receipts', () => {
     const omcRoot = join(repo, '.omc');
     await runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot });
     writeFileSync(join(repo, 'README.md'), 'changed\n');
-    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot))).toBe(false);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot), { run: 'true' })).toBe(false);
   });
 
   it('a command that leaves an untracked file outside the state directory records a change of the tree, and the receipt is not valid', async () => {
@@ -102,7 +188,7 @@ describe('finalize receipts', () => {
     const omcRoot = join(repo, '.omc');
     const receipt = await runCheck({ name: 'build', run: 'echo output > generated.txt' }, { cwd: repo, omcRoot });
     expect(receipt).toMatchObject({ exitCode: 0, changed: 'tree' });
-    expect(isReceiptValid(receiptOf(repo, omcRoot, 'build'), repoState(repo, omcRoot))).toBe(false);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'build'), repoState(repo, omcRoot), { run: 'echo output > generated.txt' })).toBe(false);
   });
 
   it('a command that commits records a change of HEAD against the commit it started on, and the receipt is not valid', async () => {
@@ -114,7 +200,7 @@ describe('finalize receipts', () => {
       { cwd: repo, omcRoot },
     );
     expect(receipt).toMatchObject({ exitCode: 0, changed: 'head', head: start });
-    expect(isReceiptValid(receiptOf(repo, omcRoot, 'commit'), repoState(repo, omcRoot))).toBe(false);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'commit'), repoState(repo, omcRoot), { run: 'git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m moved' })).toBe(false);
   });
 
   it('a receipt that cannot be written rejects with a readable error instead of throwing from the exit of the command', async () => {
@@ -124,7 +210,7 @@ describe('finalize receipts', () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'receipts'), 'a file where the receipts directory belongs\n');
     await expect(runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot })).rejects.toThrow(/could not write the receipt of unit/);
-    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot))).toBe(false);
+    expect(isReceiptValid(receiptOf(repo, omcRoot, 'unit'), repoState(repo, omcRoot), { run: 'true' })).toBe(false);
   });
 
   it('receipts are written under the state root they are given, not under the repository', async () => {
