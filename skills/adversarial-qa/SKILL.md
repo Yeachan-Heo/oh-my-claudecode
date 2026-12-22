@@ -47,7 +47,7 @@ The run ends after a cycle in which the baseline and every row pass with artifac
 
 ## Rules
 
-- A row without an artifact is INCONCLUSIVE, not PASS. A row whose exit code differs from Expected is never PASS, even when the output says success (H8).
+- A row without an artifact is INCONCLUSIVE, not PASS. A row whose exit code differs from Expected is never PASS, even when the output says success (H8). A check that ran zero items is INCONCLUSIVE, not PASS (H8).
 - Rerun a flaky scenario a bounded number of times and report every result. Never accept one lucky green (H7).
 - Never run destructive commands, print or store secrets, dump credentials, write to production, or start unbounded processes.
 - Never wait without a timeout.

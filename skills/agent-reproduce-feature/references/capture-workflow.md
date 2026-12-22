@@ -2,7 +2,7 @@
 
 <!-- Adapted from qwen-code (Apache-2.0), modified; see NOTICE-qwen-code.md. -->
 
-This skill follows the nested-agent pattern described in "解决问题的原始冲动": run the original tool under a harness, capture the real request bodies and tool schemas, implement the substitute, then compare traces.
+This skill follows the nested-agent pattern: run the original tool under a harness, capture the real request bodies and tool schemas, implement the substitute, then compare traces.
 
 ## Local Roles
 
@@ -41,12 +41,15 @@ Use both when a feature has model calls and visible terminal state.
 
 ## State Capture
 
-Run a state snapshot before and after the reference scenario:
+Run a state snapshot before and after the reference scenario. Run the before snapshot, the scenario, and the after snapshot as separate commands: one call that runs the whole block takes both snapshots before the scenario starts, so the diff is empty.
 
 ```sh
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+[ -n "$H" ] || { echo "agent-reproduce-feature scripts not found: set CLAUDE_SKILL_DIR or OMC_PLUGIN_ROOT" >&2; exit 1; }
 "$H/scripts/capture_state.py" \
   snapshot OUT_DIR/state-before --agent codex
+
+# Run the reference scenario here, as a separate command.
 
 "$H/scripts/capture_state.py" \
   snapshot OUT_DIR/state-after --agent codex
@@ -88,6 +91,7 @@ Run a command under capture:
 
 ```sh
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+[ -n "$H" ] || { echo "agent-reproduce-feature scripts not found: set CLAUDE_SKILL_DIR or OMC_PLUGIN_ROOT" >&2; exit 1; }
 "$H/scripts/run_with_mitm.sh" OUT_DIR -- COMMAND ARG...
 ```
 
@@ -125,6 +129,7 @@ Run:
 
 ```sh
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+[ -n "$H" ] || { echo "agent-reproduce-feature scripts not found: set CLAUDE_SKILL_DIR or OMC_PLUGIN_ROOT" >&2; exit 1; }
 "$H/scripts/run_tmux_capture.sh" OUT_DIR COMMAND ARG...
 ```
 
@@ -138,6 +143,7 @@ The script kills the tmux session when it exits, unless `REPRO_TMUX_KEEP_SESSION
 
 ```sh
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+[ -n "$H" ] || { echo "agent-reproduce-feature scripts not found: set CLAUDE_SKILL_DIR or OMC_PLUGIN_ROOT" >&2; exit 1; }
 REPRO_TMUX_KEEP_SESSION=1 "$H/scripts/run_tmux_capture.sh" OUT_DIR COMMAND ARG...
 tmux kill-session -t SESSION_NAME
 ```

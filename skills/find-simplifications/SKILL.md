@@ -40,7 +40,7 @@ Some code is reachable without an import from this repository. That surface is r
 Run these checks in order and stop at the first failure. The candidate dies there.
 
 1. Calibrate: search for a known symbol. Zero hits everywhere means a broken search, not a clean repo.
-2. Name every consumer in `src/`, `skills/**/*.md`, `docs/**/*.md`, `src/workflow/registry.ts`, `.claude-plugin/plugin.json`, `hooks/hooks.json`, `tests/` (integration tests included), `tests/fixtures/omc-env-inventory.json`, and `bridge/`. Give each consumer's kind: production, test, docs, registry, or none. A test counts as a consumer.
+2. Name every consumer in `src/`, `skills/**/*.md`, `docs/**/*.md`, `src/workflow/registry.ts`, `.claude-plugin/plugin.json`, `hooks/hooks.json`, `tests/` (integration tests included), `tests/fixtures/omc-env-inventory.json`, `bridge/`, `scripts/`, `agents/`, `commands/`, `templates/`, `.github/`, and the files named in `package.json` `scripts`. Give each consumer's kind: production, test, docs, registry, or none. A test counts as a consumer.
 3. Own file. If the declaring file still uses the symbol, the fix is at most dropping the `export` keyword. File that only if it matters.
 4. Recency. Run `git log -S '<symbol>' --format='%ad %h %s' --date=short`. A symbol younger than about 90 days is a feature being wired: record `dropped-recency`. An empty result means the age is unknown: record `dropped-recency` too.
 5. Wiring. If the symbol was wired once and the wiring disappeared in an unrelated refactor, that is a regression. Hand it to `debug` and file nothing here.

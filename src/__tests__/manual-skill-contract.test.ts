@@ -45,6 +45,11 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'writer-memory', maxBytes: 700 },
 ];
 
+// Repo-level scripts a skill tells the user to run from the repository root, by skill name.
+const REPO_ROOT_LINKS: Partial<Record<string, string[]>> = {
+  'prompt-craft': ['scripts/tool-prompt-probe.mjs'],
+};
+
 // A relative link starts at the beginning of a token: after whitespace, a
 // backtick, a quote, an opening parenthesis, a closing brace of a variable such
 // as ${CLAUDE_SKILL_DIR}, or a slash after it.
@@ -76,10 +81,12 @@ describe('manual skill contract', () => {
 
     expect(metadata['disable-model-invocation'], `${name} disable-model-invocation`).toBe('true');
 
-    // Links resolve against the skill directory, or against the repository root for
-    // repo-level scripts a skill tells the user to run (for example `scripts/tool-prompt-probe.mjs`).
+    // Links resolve against the skill directory. A repo-level script is accepted only
+    // when REPO_ROOT_LINKS lists it for that skill.
     for (const link of relativeLinks(source)) {
-      const resolved = existsSync(join(skillDir(name), link)) || existsSync(join(REPO_ROOT, link));
+      const resolved =
+        existsSync(join(skillDir(name), link)) ||
+        (REPO_ROOT_LINKS[name]?.includes(link) === true && existsSync(join(REPO_ROOT, link)));
       expect(resolved, `${name} links to missing ${link}`).toBe(true);
     }
 
