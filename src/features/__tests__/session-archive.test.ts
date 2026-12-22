@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -148,6 +148,27 @@ describe('omc session archive, archived, restore', () => {
 
     expect(sessionRestoreCommand(SESSION, {}, logger())).toBe(0);
     expect(readFileSync(sub).equals(subBefore)).toBe(true);
+  });
+
+  it('refuses --move when an archived subagent transcript was shortened, and keeps the longer archive and the file', () => {
+    writeTranscript(SESSION, 25);
+    const subDir = join(projectDir, SESSION, 'subagents');
+    mkdirSync(subDir, { recursive: true });
+    const sub = join(subDir, 'agent-a1.jsonl');
+    const old = new Date(Date.now() - 25 * DAY_MS);
+    writeFileSync(sub, 'sub line one\nsub line two\n');
+    utimesSync(sub, old, old);
+    expect(sessionArchiveCommand([SESSION], {}, logger())).toBe(0);
+
+    writeFileSync(sub, 'sub line one\n');
+    utimesSync(sub, old, old);
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).not.toBe(0);
+
+    expect(readFileSync(sub, 'utf-8')).toBe('sub line one\n');
+    const archived = readdirSync(join(archiveDir, PROJECT, SESSION, 'subagents'));
+    expect(archived).toHaveLength(1);
+    const [archivedName = ''] = archived;
+    expect(gunzipSync(readFileSync(join(archiveDir, PROJECT, SESSION, 'subagents', archivedName))).toString('utf-8')).toBe('sub line one\nsub line two\n');
   });
 
   it('refuses --move while a subagent transcript changed within the last 10 minutes', () => {
