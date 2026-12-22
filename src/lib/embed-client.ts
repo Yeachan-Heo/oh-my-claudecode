@@ -55,8 +55,10 @@ export function readEmbedConfig(env: NodeJS.ProcessEnv = process.env): EmbedConf
   const keyVariable = env.OMC_EMBED_KEY_ENV?.trim();
   let apiKey: string | undefined;
   if (keyVariable) {
-    apiKey = env[keyVariable];
+    apiKey = env[keyVariable]?.trim();
     if (!apiKey) throw new Error('the variable named by OMC_EMBED_KEY_ENV is empty');
+    // The message names the variable but not the key: a key with a control or non-ASCII character cannot be sent in a header.
+    if (/[^\x21-\x7e]/.test(apiKey)) throw new Error('the key in the variable named by OMC_EMBED_KEY_ENV has characters outside printable ASCII');
   }
   return { baseUrl: url.href.replace(/\/+$/, ''), model, apiKey };
 }
