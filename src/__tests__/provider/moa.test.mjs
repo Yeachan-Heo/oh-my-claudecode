@@ -978,6 +978,81 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(other.requests[0].headers.authorization).toBe('Bearer FAKE-KEY-OTHER-9876543210');
   });
 
+  // Models of a profile whose every tier speaks chat-completions: the reference and the aggregator calls are translated.
+  const TRANSLATED = {
+    opus: { id: 'acme-large', wireApi: 'chat-completions' },
+    sonnet: { id: 'acme-large', wireApi: 'chat-completions' },
+    haiku: { id: 'acme-small', wireApi: 'chat-completions' },
+    default: 'sonnet',
+  };
+  const chatAnswer = (json) => ({ status: 200, body: { id: 'chatcmpl-test', choices: [{ message: { role: 'assistant', content: `answer from ${json.model}` }, finish_reason: 'stop' }] } });
+
+  it('(T1) a translated reference on another profile is sent to that profile in chat-completions form, and its answer reaches the aggregator', async () => {
+    counter++;
+    const dir = join(tmp.dir, `xlate-other-${counter}`);
+    const main = await makeFake();
+    const other = await makeFake();
+    other.override = (req, json) => chatAnswer(json);
+    const mainKey = fakeKeyFile(dir);
+    const otherKey = fakeKeyFile(join(dir, 'other'), 'FAKE-KEY-OTHER-9876543210');
+    const model = { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    const file = join(dir, 'providers.jsonc');
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: main.url,
+          apiKey: { file: mainKey },
+          models: model,
+          stateDir: join(dir, 'state'),
+          proxy: { clientToken: 'none' },
+          moa: { presets: { duo: { reference_models: [{ model: 'ref-a' }, { model: 'ref-b', profile: 'other' }], aggregator: { model: 'agg' } } } },
+        },
+        other: { baseUrl: other.url, apiKey: { file: otherKey }, models: TRANSLATED, stateDir: join(dir, 'state-other') },
+      },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_MOA: '1' };
+    const started = await run(['start', '--profile', 'acme', '--profiles-file', file, '--port', '0', '--idle-timeout', '120'], { env });
+    expect(started.code, started.err).toBe(0);
+    const c = { fake: main, stateDir: join(dir, 'state', 'proxy') };
+
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status, res.text).toBe(200);
+    expect(res.json.content[0].text).toBe('answer from agg');
+    expect(other.requests).toHaveLength(1);
+    const ref = other.requests[0];
+    expect(ref.url).toBe('/chat/completions');
+    expect(ref.json.model).toBe('ref-b');
+    expect(ref.json.tools).toBeUndefined();
+    expect(ref.body).toContain('plan X');
+    expect(ref.headers.authorization).toBe('Bearer FAKE-KEY-OTHER-9876543210');
+    const agg = main.requests.find(isAgg);
+    expect(agg.json.messages.at(-1).content.at(-1).text).toContain('answer from ref-b');
+  });
+
+  it('(T2) a translated reference on the profile itself: the reference and the aggregator use chat-completions, and the advice reaches the aggregator', async () => {
+    counter++;
+    const dir = join(tmp.dir, `xlate-own-${counter}`);
+    const main = await makeFake();
+    main.override = (req, json) => chatAnswer(json);
+    const { env } = writeProfile(dir, { baseUrl: main.url, models: TRANSLATED, proxy: { clientToken: 'none' }, moa: { presets: { duo: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' } } } } });
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120'], { env: { ...env, OMC_MOA: '1' } });
+    expect(started.code, started.err).toBe(0);
+    const c = { fake: main, stateDir: join(dir, 'state', 'proxy') };
+
+    const res = await request(c, { body: { model: 'claude-moa-duo', max_tokens: 256, messages: [user('plan X')], stream: false } });
+    expect(res.status, res.text).toBe(200);
+    expect(res.json.content[0].text).toBe('answer from agg');
+    const ref = main.requests.find((r) => r.json.model === 'ref-a');
+    expect(ref.url).toBe('/chat/completions');
+    expect(ref.json.tools).toBeUndefined();
+    expect(ref.body).toContain('plan X');
+    const agg = main.requests.find(isAgg);
+    expect(agg.url).toBe('/chat/completions');
+    expect(agg.body).toContain('answer from ref-a');
+  });
+
   it('(15) two sessions with the same opening text keep their own advice: a tool_result request gets the advice of its own session only', async () => {
     const c = await startMoa('m15');
     c.fake.override = (req, json) => {
