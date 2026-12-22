@@ -47,9 +47,13 @@ vi.mock("child_process", async (importOriginal) => {
 });
 
 import { getProcessStartIdentity } from "../../platform/index.js";
+import { chatDirName } from "../chat-state.js";
+import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
+import { registerPlatform } from "../platforms/registry.js";
 import {
   buildReplyInjectionSteps,
   createMinimalDaemonEnv,
+  handleAdapterMessage,
   processSlackSocketMessage,
   RateLimiter,
   recordDaemonStartIdentity,
@@ -61,6 +65,102 @@ import {
 } from "../reply-listener.js";
 
 const STATE_DIR = join(stateHome, "state");
+
+// The daemon's chat path: a message of a registered chat adapter goes through handleAdapterMessage. A stub `claude` on
+// PATH stands in for the model; the switch, the routes and the admin list are set per test.
+describe("group persona in the daemon", () => {
+  const sent: string[] = [];
+  const bin = join(stateHome, "persona-bin");
+  const argsFile = join(stateHome, "persona-args.txt");
+  const chatDirPath = join(STATE_DIR, "channels", "dummy-chat", chatDirName("room-1"));
+  const savedPath = process.env.PATH;
+  const saved = {
+    persona: process.env.OMC_CHANNEL_GROUP_PERSONA,
+    allowed: process.env.OMC_DUMMY_CHAT_ALLOWED_USERS,
+    routes: process.env.OMC_REPLY_ROUTES,
+  };
+
+  beforeAll(() => {
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "claude"), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\necho "stub answer"\n`, { mode: 0o755 });
+    registerPlatform({
+      id: "dummy-chat",
+      canColdSend: true,
+      send: async () => ({ platform: "dummy-chat", success: true }),
+      sendToChat: async (_chat, text) => {
+        sent.push(text);
+        return { platform: "dummy-chat", success: true };
+      },
+    });
+  });
+
+  beforeEach(() => {
+    sent.length = 0;
+    process.env.PATH = `${bin}:${savedPath}`;
+    process.env.OMC_DUMMY_CHAT_ALLOWED_USERS = "u-ala";
+    delete process.env.OMC_CHANNEL_GROUP_PERSONA;
+    delete process.env.OMC_REPLY_ROUTES;
+    rmSync(join(STATE_DIR, "channels", "dummy-chat"), { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    process.env.PATH = savedPath;
+    for (const [name, key] of [
+      ["OMC_CHANNEL_GROUP_PERSONA", saved.persona],
+      ["OMC_DUMMY_CHAT_ALLOWED_USERS", saved.allowed],
+      ["OMC_REPLY_ROUTES", saved.routes],
+    ] as const) {
+      if (key === undefined) delete process.env[name];
+      else process.env[name] = key;
+    }
+  });
+
+  const chatMessage = (id: string): InboundMessage => ({
+    platform: "dummy-chat",
+    chat: "room-1",
+    senderId: "u-ala",
+    sender: "Ala",
+    messageId: id,
+    text: "hello",
+    group: true,
+  });
+  // Neither path below reads the state or the limiter; the tests set only what the decision needs.
+  const config = (routes: ReturnType<typeof parseReplyRoutes> = []): ReplyListenerDaemonConfig =>
+    ({ routes }) as unknown as ReplyListenerDaemonConfig;
+  const state = {} as unknown as ReplyListenerState;
+  const limiter = { canProceed: () => true } as unknown as RateLimiter;
+
+  it("answers a message that no route covers through the persona when the switch is on", async () => {
+    process.env.OMC_CHANNEL_GROUP_PERSONA = "1";
+
+    await handleAdapterMessage(chatMessage("p1"), config(), state, limiter);
+
+    expect(sent).toEqual(["stub answer"]);
+    const args = readFileSync(argsFile, "utf8").split("\n");
+    expect(args[args.indexOf("[Ala] hello") - 1]).toBe("--");
+  });
+
+  it("leaves the message to the old handling when the switch is off", async () => {
+    const outcome = await handleAdapterMessage(chatMessage("p2"), config(), state, limiter);
+
+    expect(outcome).toBe("dropped");
+    expect(sent).toEqual([]);
+    expect(existsSync(chatDirPath)).toBe(false);
+  });
+
+  it("lets a message_tool route keep the message, and the persona does not answer it", async () => {
+    process.env.OMC_CHANNEL_GROUP_PERSONA = "1";
+    process.env.OMC_REPLY_ROUTES = "1";
+    const [route] = parseReplyRoutes([
+      { platform: "dummy-chat", chat: "room-1", target: { pane: "%1" }, allowFrom: ["u-ala"], activation: "always" },
+    ]);
+
+    await handleAdapterMessage(chatMessage("p3"), config([{ ...route, visibleReplies: "message_tool" }]), state, limiter);
+
+    expect(sent).toEqual([]);
+    expect(existsSync(chatDirPath)).toBe(false);
+  });
+});
 const STATE_FILE = join(STATE_DIR, "reply-listener-state.json");
 const PID_FILE = join(STATE_DIR, "reply-listener.pid");
 

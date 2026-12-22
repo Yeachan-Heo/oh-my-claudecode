@@ -83,6 +83,7 @@ import {
 } from "./platforms/registry.js";
 import { groupPersonaEnabled, handleChatMessage, personaOptionsFor } from "./group-persona.js";
 import { runDueChannelJobs } from "./channel-cron.js";
+import { PROVIDER_AUTH_ENV, takeProviderAuthEnv } from "./headless-runner.js";
 import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
@@ -299,6 +300,13 @@ export interface DaemonResponse {
  */
 export function createMinimalDaemonEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
+  // The group persona runs `claude`, which needs the provider login. The daemon takes these keys at start, so they
+  // reach the persona runs only and no other child of the daemon.
+  if (groupPersonaEnabled()) {
+    for (const key of PROVIDER_AUTH_ENV) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
+    }
+  }
   for (const key of DAEMON_ENV_ALLOWLIST) {
     if (process.env[key] !== undefined) {
       env[key] = process.env[key];
@@ -709,6 +717,9 @@ function recordRoomMessage(route: ReplyRoute, message: InboundMessage): void {
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
 const adapterDeduper = new MessageDeduper();
 
+/** Provider credentials taken from the daemon environment at start, for the persona runs only. */
+let personaProviderEnv: Record<string, string> = {};
+
 /** How often the scheduled chat turns are checked. */
 const SCHEDULE_TICK_MS = 60_000;
 
@@ -717,7 +728,7 @@ async function runScheduledTurns(log: (message: string) => void): Promise<void> 
   for (const adapter of platformAdapters()) {
     const chat = chatAdapter(adapter.id);
     if (!chat || !isAdapterActivated(chat.id)) continue;
-    await runDueChannelJobs(personaOptionsFor(chat, DEFAULT_STATE_DIR), log);
+    await runDueChannelJobs(personaOptionsFor(chat, DEFAULT_STATE_DIR, { env: process.env, providerEnv: personaProviderEnv, log }), log);
   }
 }
 
@@ -725,7 +736,7 @@ async function runScheduledTurns(log: (message: string) => void): Promise<void> 
  * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
  * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
  */
-async function handleAdapterMessage(
+export async function handleAdapterMessage(
   message: InboundMessage,
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
@@ -738,11 +749,14 @@ async function handleAdapterMessage(
     lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
     paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
   });
-  // The group persona answers the messages that are not replies and have no tmux route, for adapters that can
-  // send to a chat. A route of such an adapter gives way to it while OMC_CHANNEL_GROUP_PERSONA=1.
+  // The group persona answers a message that no reply and no route covers, for adapters that can send to a chat.
+  // Routes keep their own handling, message_tool routes included, so the persona never takes their messages.
   const persona = chatAdapter(message.platform);
-  if ((decision.action === "none" || decision.action === "route") && persona && groupPersonaEnabled()) {
-    return handleChatMessage(message, personaOptionsFor(persona, DEFAULT_STATE_DIR));
+  if (decision.action === "none" && persona && groupPersonaEnabled()) {
+    return handleChatMessage(
+      message,
+      personaOptionsFor(persona, DEFAULT_STATE_DIR, { env: process.env, providerEnv: personaProviderEnv, log }),
+    );
   }
   switch (decision.action) {
     case "drop":
@@ -2672,6 +2686,7 @@ export async function recordDaemonStartIdentity(
  */
 async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
+  personaProviderEnv = takeProviderAuthEnv(process.env);
 
   const config = await buildDaemonConfig();
   if (!config) {
