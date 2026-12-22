@@ -49,6 +49,13 @@ describe('omc a2a knock', () => {
     expect(readTrust(alpha.dir).peers).toEqual([]);
   });
 
+  it('ends with exit 1 and the reason when the peer refuses the knock for good', async () => {
+    const clone = makePeer('alpha');
+    expect(await knockCommand(ctx(clone.dir), server!.url)).toBe(1);
+    expect(err.at(-1)).toContain('knock refused');
+    expect(out).toEqual([]);
+  });
+
   it('refuses an address that is not http or https', async () => {
     expect(await knockCommand(ctx(delta.dir), 'file:///etc/passwd')).toBe(1);
     expect(err.at(-1)).toContain('http or https');

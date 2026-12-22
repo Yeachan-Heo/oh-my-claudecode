@@ -75,21 +75,32 @@ describe('knock', () => {
     expect(sends).toBe(2);
   });
 
-  it('keeps knocking when one send fails, so an unreachable peer does not end the wait', async () => {
-    let decided = false;
+  it('ends the wait with the error when a send throws, so a refusal is not knocked again', async () => {
     let sends = 0;
     const done = knockUntilDecided({
       send: async () => {
         sends += 1;
-        if (sends === 1) throw new Error('unreachable');
+        throw new Error('the knock was refused: no');
       },
-      isDecided: () => decided,
+      isDecided: () => false,
       intervalMs: 30_000,
     });
-    await vi.advanceTimersByTimeAsync(30_000);
+    await expect(done).rejects.toThrow('refused');
+    expect(sends).toBe(1);
+  });
+
+  it('gives up with timeout when no decision comes before the deadline', async () => {
+    let sends = 0;
+    const done = knockUntilDecided({
+      send: async () => {
+        sends += 1;
+      },
+      isDecided: () => false,
+      intervalMs: 30_000,
+      timeoutMs: 60_000,
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await done).toBe('timeout');
     expect(sends).toBe(2);
-    decided = true;
-    await vi.advanceTimersByTimeAsync(30_000);
-    await done;
   });
 });

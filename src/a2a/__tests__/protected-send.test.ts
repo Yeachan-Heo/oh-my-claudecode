@@ -1,10 +1,15 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { channelFingerprint, open, readChannel, seal } from '../channel.js';
+import { PeerTextError, sendA2aMessage, type A2aSendOptions } from '../client.js';
 import { setPeerStatusCommand, type A2aCommandContext } from '../commands.js';
+import { REPLY_SIGNATURE_HEADER, signReply } from '../request-sig.js';
 import { decideHeldTask, startA2aServer, type A2aCore } from '../server.js';
+import { readIdentity } from '../trust.js';
 import { createA2aSendTool } from '../../tools/a2a-tools.js';
 import { makePeer, rpc, settle, trust } from './support.js';
 
@@ -18,6 +23,77 @@ function allowingClaude(): string {
   writeFileSync(join(bin, 'claude'), '#!/bin/sh\ncat > /dev/null\ncat "$(dirname "$0")/reply.json"\n');
   chmodSync(join(bin, 'claude'), 0o755);
   return bin;
+}
+
+const block = JSON.stringify({ result: JSON.stringify({ verdict: 'block' }) });
+const TASK_ID = '6f1d2c3b-4a59-4e8f-8c7d-9e0f1a2b3c4d';
+const CONTEXT_ID = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+
+/** A fake `claude` for the guard: the first call allows and every later call blocks, so one text passes the sender and is held by the receiver. */
+function countingClaude(): string {
+  const bin = mkdtempSync(join(tmpdir(), 'a2a-guard-count-'));
+  writeFileSync(join(bin, 'allow.json'), verdict);
+  writeFileSync(join(bin, 'block.json'), block);
+  writeFileSync(
+    join(bin, 'claude'),
+    '#!/bin/sh\ncat > /dev/null\ndir="$(dirname "$0")"\nn=$(cat "$dir/calls" 2>/dev/null || echo 0)\necho $((n + 1)) > "$dir/calls"\nif [ "$n" -eq 0 ]; then cat "$dir/allow.json"; else cat "$dir/block.json"; fi\n',
+  );
+  chmodSync(join(bin, 'claude'), 0o755);
+  return bin;
+}
+
+interface FakeRequest {
+  id: unknown;
+  method: string;
+  params: Record<string, unknown>;
+}
+
+interface FakeAnswer {
+  status?: number;
+  json?: unknown;
+  raw?: string;
+}
+
+interface FakePeer {
+  url: string;
+  requests: FakeRequest[];
+  close(): Promise<void>;
+}
+
+/**
+ * A peer on loopback that answers each request with `answer(request, count)`. Its replies are signed with the key of `identityDir`,
+ * as a real instance signs them, so the client takes them as genuine. What the answer says is up to the test.
+ */
+async function fakePeer(identityDir: string, answer: (request: FakeRequest, count: number) => FakeAnswer): Promise<FakePeer> {
+  const identity = readIdentity(identityDir);
+  if (!identity) throw new Error('no identity in the fake peer dir');
+  const requests: FakeRequest[] = [];
+  const server = createServer((incoming, outgoing) => {
+    let body = '';
+    incoming.on('data', (chunk: Buffer) => {
+      body += chunk.toString('utf8');
+    });
+    incoming.on('end', () => {
+      const request = JSON.parse(body) as FakeRequest;
+      requests.push(request);
+      const reply = answer(request, requests.length);
+      const text = reply.raw ?? JSON.stringify(reply.json);
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      const requestSignature = incoming.headers['x-a2a-sig'];
+      if (typeof requestSignature === 'string') {
+        headers[REPLY_SIGNATURE_HEADER] = signReply(identity.privateKey, requestSignature, text);
+      }
+      outgoing.writeHead(reply.status ?? 200, headers);
+      outgoing.end(text);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    requests,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
 }
 
 describe('protected A2A channel', () => {
@@ -131,6 +207,51 @@ describe('protected A2A channel', () => {
     expect(result.content[0]!.text).not.toContain('Reply from peer');
   });
 
+  it('refuses a contextId that is not a UUID', async () => {
+    const sealed = seal('ile to 6*7?', bravo.channelKey);
+    const refused = await rpc(
+      server!.url,
+      alpha.dir,
+      'SendMessage',
+      { message: { messageId: 'bad-context', contextId: 'ctx-1' }, sealed },
+      bravo.publicKey,
+    );
+    expect(refused.json.error?.message).toBe('contextId must be a UUID');
+    expect(core).not.toHaveBeenCalled();
+  });
+
+  it('a2a_send reports a message that the peer guard holds for its owner, and the core never runs', async () => {
+    const countingEnv: NodeJS.ProcessEnv = { ...env, PATH: `${countingClaude()}:${process.env.PATH ?? ''}` };
+    await server?.close();
+    server = await startA2aServer({ stateDir: bravo.dir, core: core as A2aCore, env: countingEnv, port: 0 });
+    trust(alpha.dir, [{ peer: bravo, name: 'bravo', status: 'accepted', address: server.url }]);
+    const result = await createA2aSendTool({ stateDir: alpha.dir, env: countingEnv }).handler({
+      peer: 'bravo',
+      text: 'ile to 6*7?',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0]!.text).toContain('holds the message for its owner');
+    expect(core).not.toHaveBeenCalled();
+  });
+
+  it("checks the reply of an approved held message even without the guard switch in the owner's shell", async () => {
+    const sealed = seal(AWS_TEXT, bravo.channelKey);
+    const sent = await rpc(server!.url, alpha.dir, 'SendMessage', { message: { messageId: 'held-approve' }, sealed }, bravo.publicKey);
+    await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
+    core.mockResolvedValueOnce({ text: AWS_TEXT });
+    const decided = await decideHeldTask({
+      stateDir: bravo.dir,
+      core: core as A2aCore,
+      env: { OMC_A2A: '1', PATH: process.env.PATH ?? '' },
+      taskId: sent.json.result.id,
+      approve: true,
+    });
+    expect(decided.state).toBe('failed');
+    expect(decided.reply).toBeUndefined();
+    expect(decided.note).toContain('blocked-by-guard');
+    expect(JSON.stringify(decided)).not.toContain('AKIAIOSFODNN7EXAMPLE');
+  });
+
   it('prints the same fingerprint on both sides when a peer is accepted', async () => {
     const lines: string[] = [];
     const ctx: A2aCommandContext = {
@@ -146,5 +267,109 @@ describe('protected A2A channel', () => {
       { publicKey: bravo.publicKey, channelKey: bravo.channelKey },
     );
     expect(lines.join('\n')).toContain(expected);
+  });
+});
+
+describe('client checks of the peer answer', () => {
+  let alpha: ReturnType<typeof makePeer>;
+  let bravo: ReturnType<typeof makePeer>;
+  let fake: FakePeer | undefined;
+  const PLAIN: NodeJS.ProcessEnv = { OMC_A2A: '1' };
+
+  beforeEach(() => {
+    alpha = makePeer('alpha');
+    bravo = makePeer('bravo');
+  });
+
+  afterEach(async () => {
+    await fake?.close();
+    fake = undefined;
+  });
+
+  /** The guard switch on, and a fake `claude` that allows every message. */
+  function guardEnv(): NodeJS.ProcessEnv {
+    return { OMC_A2A: '1', OMC_A2A_GUARD: '1', PATH: `${allowingClaude()}:${process.env.PATH ?? ''}` };
+  }
+
+  /** Starts a fake peer with `answer` and accepts it as bravo's address. */
+  async function serve(answer: (request: FakeRequest, count: number) => FakeAnswer): Promise<FakePeer> {
+    fake = await fakePeer(bravo.dir, answer);
+    trust(alpha.dir, [{ peer: bravo, name: 'bravo', status: 'accepted', address: fake.url }]);
+    return fake;
+  }
+
+  /** The answer of a task in `state` with the test's ids, and extra fields. */
+  function task(state: string, extra: Record<string, unknown> = {}): FakeAnswer {
+    return { json: { jsonrpc: '2.0', id: 1, result: { id: TASK_ID, contextId: CONTEXT_ID, status: { state }, ...extra } } };
+  }
+
+  /** The error a send ends with; the test fails when the send succeeds. */
+  async function errorOf(options: A2aSendOptions): Promise<Error> {
+    try {
+      await sendA2aMessage(options);
+    } catch (error) {
+      return error as Error;
+    }
+    throw new Error('the send was expected to fail');
+  }
+
+  it('refuses a task id that is not a UUID, and does not quote it', async () => {
+    await serve(() => ({
+      json: { jsonrpc: '2.0', id: 1, result: { id: 'not-a-uuid', contextId: CONTEXT_ID, status: { state: 'completed' }, reply: 'ok' } },
+    }));
+    const failure = await errorOf({ stateDir: alpha.dir, peer: 'bravo', text: 'hi', env: PLAIN });
+    expect(failure.message).toContain('task id that is not a UUID');
+    expect(failure.message).not.toContain('not-a-uuid');
+  });
+
+  it('refuses a state that is not an A2A state, and does not quote it', async () => {
+    await serve(() => task('SECRET-STATE-VALUE'));
+    const failure = await errorOf({ stateDir: alpha.dir, peer: 'bravo', text: 'hi', env: PLAIN });
+    expect(failure.message).toContain('task state that is not an A2A state');
+    expect(failure.message).not.toContain('SECRET-STATE-VALUE');
+  });
+
+  it('sends no contextId that is not a UUID, so a secret in it never reaches the peer', async () => {
+    const started = await serve(() => task('completed', { reply: 'ok' }));
+    const failure = await errorOf({
+      stateDir: alpha.dir,
+      peer: 'bravo',
+      text: 'hi',
+      contextId: 'AKIAIOSFODNN7EXAMPLE',
+      env: PLAIN,
+    });
+    expect(failure.message).toBe('contextId must be a UUID');
+    expect(started.requests).toEqual([]);
+  });
+
+  it('repeats a request that failed in transit with the same messageId', async () => {
+    const started = await serve((_request, count) => (count === 1 ? { status: 500, raw: '' } : task('completed', { reply: 'ok' })));
+    const result = await sendA2aMessage({ stateDir: alpha.dir, peer: 'bravo', text: 'hi', env: PLAIN });
+    expect(result.reply).toBe('ok');
+    expect(started.requests).toHaveLength(2);
+    expect(started.requests[1]!.params).toEqual(started.requests[0]!.params);
+  });
+
+  it('screens a refusal of the peer when the guard is on: a secret in it shows only the reason', async () => {
+    await serve(() => ({ json: { jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'refused, key AKIAIOSFODNN7EXAMPLE' } } }));
+    const failure = await errorOf({ stateDir: alpha.dir, peer: 'bravo', text: 'hi', env: guardEnv() });
+    expect(failure).toBeInstanceOf(PeerTextError);
+    expect((failure as PeerTextError).detail).toContain('withheld (a secret was found');
+    expect((failure as PeerTextError).detail).not.toContain('AKIA');
+  });
+
+  it('screens the error of a failed task when the guard is on', async () => {
+    await serve(() => task('failed', { error: 'boom AKIAIOSFODNN7EXAMPLE' }));
+    const result = await sendA2aMessage({ stateDir: alpha.dir, peer: 'bravo', text: 'hi', env: guardEnv() });
+    expect(result.state).toBe('failed');
+    expect(result.error).toMatch(/^withheld \(a secret was found/);
+    expect(result.error).not.toContain('AKIA');
+  });
+
+  it('withholds a sealed reply that carries a secret, when the guard is on', async () => {
+    await serve(() => task('completed', { sealed: seal('AKIAIOSFODNN7EXAMPLE', alpha.channelKey) }));
+    const failure = await errorOf({ stateDir: alpha.dir, peer: 'bravo', text: 'hi', env: guardEnv() });
+    expect(failure.message).toContain('blocked-by-guard');
+    expect(failure.message).not.toContain('AKIA');
   });
 });

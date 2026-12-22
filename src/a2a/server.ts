@@ -20,7 +20,7 @@ import { A2A_SWITCH_MESSAGE, a2aSwitchOn } from './commands.js';
 import { open as openEnvelope, readChannel, seal, type Envelope } from './channel.js';
 import { checkMessage, guardEnabled } from './guard.js';
 import { A2A_PATH, REPLY_SIGNATURE_HEADER, signReply, verifyRequest, type RequestSignature } from './request-sig.js';
-import { ContextOwnershipError, MessageOwnershipError, TaskStore, tasksFileOf, toA2ATaskState, type TaskRecord } from './tasks.js';
+import { ContextOwnershipError, MessageOwnershipError, TaskStore, isUuid, tasksFileOf, toA2ATaskState, type TaskRecord } from './tasks.js';
 import { parseCard, readIdentity, readTrust, writeTrust, type Identity, type PeerCard, type TrustedPeer } from './trust.js';
 
 export interface A2aCoreInput {
@@ -147,6 +147,8 @@ async function answerTask(input: {
   taskId: string;
   peer: string;
   text: string;
+  /** Whether the reply passes the outgoing guard: the guard switch of this run, or always for an owner's approval. */
+  outgoingGuard: boolean;
 }): Promise<void> {
   const { tasks, taskId } = input;
   const task = tasks.get(taskId);
@@ -164,7 +166,7 @@ async function answerTask(input: {
     tasks.update(taskId, { state: 'failed', note: 'the core failed to answer this message' });
     return;
   }
-  if (guardEnabled(input.env)) {
+  if (input.outgoingGuard) {
     const outgoing = await checkMessage(answer.text, input.env);
     if (!outgoing.ok) {
       tasks.update(taskId, { state: 'failed', note: `blocked-by-guard: the reply was withheld (${outgoing.reason})` });
@@ -192,6 +194,7 @@ export async function decideHeldTask(options: {
   const held = tasks.get(options.taskId);
   if (!held || held.state !== 'held' || held.message === undefined) throw new Error(`no held task ${options.taskId}`);
   if (!options.approve) return tasks.update(held.taskId, { state: 'cancelled' });
+  // The guard held this message, so its reply is checked whatever the owner's shell says about OMC_A2A_GUARD.
   await answerTask({
     tasks,
     core: options.core,
@@ -199,6 +202,7 @@ export async function decideHeldTask(options: {
     taskId: held.taskId,
     peer: held.peer,
     text: held.message,
+    outgoingGuard: true,
   });
   const done = tasks.get(held.taskId);
   if (!done) throw new Error(`no task ${held.taskId}`);
@@ -253,7 +257,7 @@ export function createA2aHandler(options: A2aServerOptions): (request: A2aReques
           return;
         }
       }
-      await answerTask({ tasks, core: options.core, env: options.env, taskId, peer: peer.name, text });
+      await answerTask({ tasks, core: options.core, env: options.env, taskId, peer: peer.name, text, outgoingGuard: guard });
     };
     run().catch(() => {
       tasks.update(taskId, { state: 'failed', note: 'the server could not finish this task' });
@@ -265,8 +269,8 @@ export function createA2aHandler(options: A2aServerOptions): (request: A2aReques
     if (typeof message.messageId !== 'string' || message.messageId === '') {
       return rpcError(id, ERR_PARAMS, 'SendMessage needs a messageId');
     }
-    if (message.contextId !== undefined && typeof message.contextId !== 'string') {
-      return rpcError(id, ERR_PARAMS, 'contextId must be a string');
+    if (message.contextId !== undefined && !isUuid(message.contextId)) {
+      return rpcError(id, ERR_PARAMS, 'contextId must be a UUID');
     }
     let opened: { task: TaskRecord; created: boolean };
     try {

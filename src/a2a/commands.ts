@@ -12,7 +12,7 @@ import { dirname } from 'path';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { fetchAgentCard } from './card.js';
 import { channelFingerprint, ensureChannelKeys, knockUntilDecided, readChannel } from './channel.js';
-import { sendKnock } from './client.js';
+import { KnockRefusedError, sendKnock } from './client.js';
 import { guardEnabled } from './guard.js';
 import { runAuthorizationCodeFlow, writeStoredTokens } from './oauth.js';
 import { rpcMethods } from './rpc.js';
@@ -337,7 +337,8 @@ export async function setPeerStatusCommand(ctx: A2aCommandContext, name: string,
 
 /**
  * Knocks at the address of another instance until its owner accepts or revokes this one. Each answer is printed: the first knock
- * goes now, and the next one every 30 seconds while the answer is pending. Exits 0 when accepted, 1 when revoked.
+ * goes now, and the next one every 30 seconds while the answer is pending. Exits 0 when accepted; 1 when revoked, when the peer
+ * refuses the knock (the reason is printed), or when no decision comes within 30 minutes.
  */
 export async function knockCommand(ctx: A2aCommandContext, address: string): Promise<number> {
   const stateDir = peersStateDirOrRefuse(ctx);
@@ -358,18 +359,29 @@ export async function knockCommand(ctx: A2aCommandContext, address: string): Pro
     return 1;
   }
   const answer: { status?: string } = {};
-  await knockUntilDecided({
-    send: async () => {
-      try {
-        answer.status = await sendKnock({ stateDir, address, env: ctx.env });
-      } catch (error) {
-        ctx.err(`knock failed: ${messageOf(error)}`);
-        throw error;
-      }
-      ctx.out(`${address} answered ${answer.status}`);
-    },
-    isDecided: () => answer.status === 'accepted' || answer.status === 'revoked',
-  });
+  let outcome: 'decided' | 'timeout';
+  try {
+    outcome = await knockUntilDecided({
+      send: async () => {
+        try {
+          answer.status = await sendKnock({ stateDir, address, env: ctx.env });
+        } catch (error) {
+          if (error instanceof KnockRefusedError) throw error;
+          ctx.err(`knock failed, trying again: ${messageOf(error)}`);
+          return;
+        }
+        ctx.out(`${address} answered ${answer.status}`);
+      },
+      isDecided: () => answer.status === 'accepted' || answer.status === 'revoked',
+    });
+  } catch (error) {
+    ctx.err(`knock refused: ${messageOf(error)}`);
+    return 1;
+  }
+  if (outcome === 'timeout') {
+    ctx.err('no decision on this knock within 30 minutes');
+    return 1;
+  }
   return answer.status === 'accepted' ? 0 : 1;
 }
 

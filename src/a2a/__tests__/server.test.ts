@@ -65,7 +65,7 @@ describe('A2A server contract', () => {
       server!.url,
       alpha.dir,
       'SendMessage',
-      { message: { messageId: 't1', contextId: 'ctx-2', parts: [text('one')] } },
+      { message: { messageId: 't1', contextId: 'd1b9f2a3-4c5d-4e6f-9a71-b2c3d4e5f607', parts: [text('one')] } },
       bravo.publicKey,
     );
     await settle(server!.url, alpha.dir, first.json.result.id, bravo.publicKey);
@@ -73,19 +73,19 @@ describe('A2A server contract', () => {
       server!.url,
       alpha.dir,
       'SendMessage',
-      { message: { messageId: 't2', contextId: 'ctx-2', parts: [text('two')] } },
+      { message: { messageId: 't2', contextId: 'd1b9f2a3-4c5d-4e6f-9a71-b2c3d4e5f607', parts: [text('two')] } },
       bravo.publicKey,
     );
     await settle(server!.url, alpha.dir, second.json.result.id, bravo.publicKey);
-    expect(core.mock.calls[0]![0]).toMatchObject({ text: 'one', contextId: 'ctx-2', peer: 'alpha', resume: false });
-    expect(core.mock.calls[1]![0]).toMatchObject({ text: 'two', contextId: 'ctx-2', resume: true });
+    expect(core.mock.calls[0]![0]).toMatchObject({ text: 'one', contextId: 'd1b9f2a3-4c5d-4e6f-9a71-b2c3d4e5f607', peer: 'alpha', resume: false });
+    expect(core.mock.calls[1]![0]).toMatchObject({ text: 'two', contextId: 'd1b9f2a3-4c5d-4e6f-9a71-b2c3d4e5f607', resume: true });
   });
 
   it('refuses a contextId that another peer created', async () => {
-    const mine = { message: { messageId: 'c1', contextId: 'ctx-1', parts: [text('hi')] } };
+    const mine = { message: { messageId: 'c1', contextId: 'c0a8e1f2-3b4c-4d5e-8f60-a1b2c3d4e5f6', parts: [text('hi')] } };
     const sent = await rpc(server!.url, alpha.dir, 'SendMessage', mine, bravo.publicKey);
     await settle(server!.url, alpha.dir, sent.json.result.id, bravo.publicKey);
-    const theirs = { message: { messageId: 'c2', contextId: 'ctx-1', parts: [text('hi')] } };
+    const theirs = { message: { messageId: 'c2', contextId: 'c0a8e1f2-3b4c-4d5e-8f60-a1b2c3d4e5f6', parts: [text('hi')] } };
     const refused = await rpc(server!.url, charlie.dir, 'SendMessage', theirs, bravo.publicKey);
     expect(refused.json.error?.message).toMatch(/contextId/);
     expect(core).toHaveBeenCalledTimes(1);
@@ -266,17 +266,17 @@ describe('claudeCore run', () => {
     );
     chmodSync(join(bin, 'claude'), 0o755);
     const ask = claudeCore({ PATH: `${bin}:${process.env.PATH ?? ''}` });
-    const answer = await ask({ text: 'ile to 6*7?', contextId: 'ctx-9', peer: 'alpha', resume: false });
+    const answer = await ask({ text: 'ile to 6*7?', contextId: 'e2c0a3b4-5d6e-4f70-8b82-c3d4e5f60718', peer: 'alpha', resume: false });
     expect(answer).toEqual({ text: 'ok', inputRequired: false });
     expect(readFileSync(join(bin, 'stdin.txt'), 'utf8')).toBe('ile to 6*7?');
     const first = readFileSync(join(bin, 'argv.txt'), 'utf8').split('\n');
     expect(first).toEqual(
-      expect.arrayContaining(['--session-id', sessionIdFor('alpha', 'ctx-9'), '--setting-sources', '--strict-mcp-config', '--disable-slash-commands']),
+      expect.arrayContaining(['--session-id', sessionIdFor('alpha', 'e2c0a3b4-5d6e-4f70-8b82-c3d4e5f60718'), '--setting-sources', '--strict-mcp-config', '--disable-slash-commands']),
     );
     expect(first).not.toContain('--resume');
-    await ask({ text: 'and 7*6?', contextId: 'ctx-9', peer: 'alpha', resume: true });
+    await ask({ text: 'and 7*6?', contextId: 'e2c0a3b4-5d6e-4f70-8b82-c3d4e5f60718', peer: 'alpha', resume: true });
     const second = readFileSync(join(bin, 'argv.txt'), 'utf8').split('\n');
-    expect(second).toEqual(expect.arrayContaining(['--resume', sessionIdFor('alpha', 'ctx-9')]));
+    expect(second).toEqual(expect.arrayContaining(['--resume', sessionIdFor('alpha', 'e2c0a3b4-5d6e-4f70-8b82-c3d4e5f60718')]));
     expect(second).not.toContain('--session-id');
   });
 });

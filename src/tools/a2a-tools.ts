@@ -32,7 +32,7 @@ export function createA2aSendTool(options: { stateDir?: string; env?: NodeJS.Pro
   const schema = {
     peer: z.string().min(1).describe('Name of an accepted peer (see omc a2a peers list)'),
     text: z.string().min(1).describe('The message'),
-    contextId: z.string().optional().describe('Continue the conversation with this contextId from an earlier reply'),
+    contextId: z.string().optional().describe('Continue the conversation with the contextId (a UUID) of an earlier reply'),
   };
   return {
     name: 'a2a_send',
