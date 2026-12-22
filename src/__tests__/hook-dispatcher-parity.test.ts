@@ -60,8 +60,8 @@ const expectedDivergences: Record<string, (script: unknown, dispatcher: unknown)
   'keyword-detector: cancel keyword': quietOutput,
   'keyword-detector: team worker env': quietOutput,
   'keyword-detector: OMC_JEV=off': quietOutput,
-  'keyword-detector: OMC_JEV=task-size:active': quietOutput,
-  'keyword-detector: OMC_JEV=skill-trigger:active': quietOutput,
+  'keyword-detector: OMC_JEV=model-routing:active': quietOutput,
+  'keyword-detector: OMC_JEV=session-routing:active': quietOutput,
   // Since #5506 both paths gate an unscoped ralph prompt; they still word the ralplan activation differently.
   'keyword-detector: ralph keyword': bothGated('ralph'),
   // The script routes an unscoped autopilot prompt directly; the dispatcher requires scoping.
@@ -163,8 +163,8 @@ const UPS_CASES: ParityCase[] = [
   { name: 'cancel keyword', hook: 'keyword-detector', payload: { prompt: 'cancel the current run' } },
   { name: 'team worker env', hook: 'keyword-detector', payload: { prompt: 'ralph: fix the typo in README' }, env: { OMC_TEAM_WORKER: '1' } },
   { name: 'OMC_JEV=off', hook: 'keyword-detector', payload: { prompt: 'fix the typo in README' }, env: { OMC_JEV: 'off' } },
-  { name: 'OMC_JEV=task-size:active', hook: 'keyword-detector', payload: { prompt: 'fix the typo in README' }, env: { OMC_JEV: 'task-size:active' } },
-  { name: 'OMC_JEV=skill-trigger:active', hook: 'keyword-detector', payload: { prompt: 'fix the typo in README' }, env: { OMC_JEV: 'skill-trigger:active' } },
+  { name: 'OMC_JEV=model-routing:active', hook: 'keyword-detector', payload: { prompt: 'fix the typo in README' }, env: { OMC_JEV: 'model-routing:active' } },
+  { name: 'OMC_JEV=session-routing:active', hook: 'keyword-detector', payload: { prompt: 'fix the typo in README' }, env: { OMC_JEV: 'session-routing:active' } },
 ];
 
 function setupCodeSimplifierConfig(enabled: boolean) {
@@ -188,7 +188,7 @@ const OMC_HOME_ENV = { OMC_HOME: '<home>/omc-home' };
 const STOP_CASES: ParityCase[] = [
   { name: 'disabled', hook: 'code-simplifier', payload: {}, env: OMC_HOME_ENV, setup: setupCodeSimplifierConfig(false) },
   { name: 'enabled with a changed file', hook: 'code-simplifier', payload: {}, env: OMC_HOME_ENV, setup: setupCodeSimplifierConfig(true) },
-  { name: 'OMC_JEV=simplifier-trigger:active', hook: 'code-simplifier', payload: {}, env: { ...OMC_HOME_ENV, OMC_JEV: 'simplifier-trigger:active' }, setup: setupCodeSimplifierConfig(true) },
+  { name: 'OMC_JEV=model-routing:active', hook: 'code-simplifier', payload: {}, env: { ...OMC_HOME_ENV, OMC_JEV: 'model-routing:active' }, setup: setupCodeSimplifierConfig(true) },
 ];
 
 describe('hook dispatcher parity: keyword-detector and code-simplifier', () => {
