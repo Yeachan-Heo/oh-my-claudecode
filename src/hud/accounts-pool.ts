@@ -24,7 +24,7 @@ export interface AccountPoolView {
   /** Last change of account of this session; null when there was none. */
   lastChange: AccountChange | null;
   /** Rate limit notice of this session (one hour old at most): the account that hit the limit and the next free one, null when none. */
-  notice: { session: string; account: string; next: string | null } | null;
+  notice: { session: string; account: string; next: string | null; command: string | null } | null;
   /** True when the gateway process recorded in proxy.pid is not running (a session with the gateway marker only). */
   gatewayDown: boolean;
 }
@@ -33,19 +33,38 @@ const nonEmpty = (value: string | undefined): string | null => (value && value.t
 const NOTICE_MAX_AGE_MS = 3_600_000;
 const SESSION_NAME_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 
+// The command of a notice as the HUD shows it: no control characters (an escape sequence in the file must not reach the terminal), at most
+// NOTICE_COMMAND_MAX characters; null when nothing printable is left.
+const NOTICE_COMMAND_MAX = 300;
+function printableCommand(text: string): string | null {
+  const kept = Array.from(text).filter((ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code >= 0x20 && (code < 0x7f || code > 0x9f);
+  });
+  const clean = kept.join('').trim().slice(0, NOTICE_COMMAND_MAX);
+  return clean === '' ? null : clean;
+}
+
 // The notice file of a session (accounts/notices/<session>.json, written by scripts/accounts-notice.mjs), or null when there is none, it is
 // unreadable or it is older than an hour.
 function noticeOf(accountsDir: string, sessionId: string | null, now: number): AccountPoolView['notice'] {
   if (sessionId === null || !SESSION_NAME_RE.test(sessionId)) return null;
-  let raw: { t?: unknown; account?: unknown; next?: unknown };
+  let raw: { t?: unknown; account?: unknown; next?: unknown; command?: unknown } | null;
   try {
     raw = JSON.parse(readFileSync(join(accountsDir, 'notices', `${sessionId}.json`), 'utf8'));
   } catch {
     return null;
   }
+  // A file that holds null or another non-object is no notice (it must not throw out of the view).
+  if (raw === null || typeof raw !== 'object') return null;
   const at = typeof raw.t === 'string' ? Date.parse(raw.t) : NaN;
   if (!Number.isFinite(at) || now - at > NOTICE_MAX_AGE_MS || typeof raw.account !== 'string') return null;
-  return { session: sessionId, account: raw.account, next: typeof raw.next === 'string' ? raw.next : null };
+  return {
+    session: sessionId,
+    account: raw.account,
+    next: typeof raw.next === 'string' ? raw.next : null,
+    command: typeof raw.command === 'string' ? printableCommand(raw.command) : null,
+  };
 }
 
 /** The state directory of an account session, or null outside one. */
@@ -128,8 +147,8 @@ function lastChangeLabel(change: AccountChange): string {
 
 // The notice: the account that hit the limit, then the command that resumes this session on the next free account (ids only).
 function noticeLabel(notice: NonNullable<AccountPoolView['notice']>): string {
-  if (notice.next === null) return `limit on ${notice.account}, no free account`;
-  return `limit on ${notice.account}, continue: provider-accounts-launch --resume-on ${notice.next} --session ${notice.session}`;
+  if (notice.command === null) return `limit on ${notice.account}, no free account`;
+  return `limit on ${notice.account}, continue: ${notice.command}`;
 }
 
 /** One line for the HUD. */

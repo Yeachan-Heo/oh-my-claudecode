@@ -158,10 +158,26 @@ describe('accountPoolView and renderAccountPool', () => {
     writePid(`${process.pid}\n`);
     writeState({ sessions: { s2: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
     writeJournal([]);
-    writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command: 'unused here' });
+    writeNotice('s2', { t: new Date(T0).toISOString(), session_id: 's2', error: 'rate_limit', account: 'a', next: 'b', command: 'provider-accounts-launch --resume-on b --session s2' });
     const view = accountPoolView(accounts, 's2', T0 + 60_000, {});
-    expect(view.notice).toEqual({ session: 's2', account: 'a', next: 'b' });
+    expect(view.notice).toEqual({ session: 's2', account: 'a', next: 'b', command: 'provider-accounts-launch --resume-on b --session s2' });
     expect(renderAccountPool(view)).toBe('pool: a · auto · limit on a, continue: provider-accounts-launch --resume-on b --session s2');
+  });
+
+  it('shows the notice command without control characters and at most 300 characters', () => {
+    writeState({ sessions: { s6: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
+    writeNotice('s6', { t: new Date(T0).toISOString(), session_id: 's6', error: 'rate_limit', account: 'a', next: 'b', command: `\x1b]2;evil\x07cmd ${'x'.repeat(400)}` });
+    const view = accountPoolView(accounts, 's6', T0, {});
+    expect(view.notice?.command).toMatch(/^\]2;evilcmd x+$/);
+    expect(view.notice?.command?.length).toBe(300);
+  });
+
+  it('a notice file that holds null is no notice and the view still renders', () => {
+    writeState({ sessions: { s7: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
+    writeNotice('s7', null);
+    const view = accountPoolView(accounts, 's7', T0, {});
+    expect(view.notice).toBeNull();
+    expect(renderAccountPool(view)).toContain('pool: a');
   });
 
   it('says that no account is free when the notice names no next account', () => {
