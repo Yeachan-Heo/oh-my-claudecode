@@ -22,7 +22,7 @@ function switchedOff() {
 async function main() {
   // Checked before the dist module is loaded: with the switch off, the hook does no work and prints nothing.
   if (switchedOff()) return;
-  const { runSessionArchiveHook } = await import('../dist/features/session-archive/hook.js');
+  const { runSessionArchiveHook } = await import(new URL('../dist/features/session-archive/hook.js', import.meta.url).href);
   const result = runSessionArchiveHook();
   for (const message of result.errors) console.error(`[session-archive] ${message}`);
 }
