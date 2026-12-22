@@ -2,7 +2,7 @@
  * The merge gate decides whether a pull request may be merged. GitHub, git and the verification ledger are
  * stubs: `run` answers from a table keyed by the command line, and the ledger is an array of rows.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -34,6 +34,7 @@ function pullRequest(overrides: Record<string, unknown> = {}) {
     headRefOid: SHA,
     baseRefOid: BASE,
     headRefName: 'feature',
+    baseRefName: 'main',
     state: 'OPEN',
     mergeable: 'MERGEABLE',
     reviewDecision: 'APPROVED',
@@ -61,7 +62,9 @@ function world(overrides: {
     'gh api graphql': ok({
       data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: overrides.threads ?? [] } } } },
     }),
-    'omc delivery check': ok({ verdict: 'accepted' }),
+    'gh api repos/o/r/collaborators/': ok({ permission: 'write' }),
+    'git rev-parse --path-format=absolute --git-common-dir': ok(`${process.cwd()}\n`),
+    [process.execPath]: ok({ verdict: 'accepted' }),
     ...overrides.table,
   });
 }
@@ -111,13 +114,13 @@ describe('merge gate decide', () => {
   });
 
   it('holds when the configured delivery check does not accept the merge stage', () => {
-    const run = world({ table: { 'omc delivery check': { code: 1, stdout: JSON.stringify({ verdict: 'repair', reason: 'fix it' }) } } });
+    const run = world({ table: { [process.execPath]: { code: 1, stdout: JSON.stringify({ verdict: 'repair', reason: 'fix it' }) } } });
     const result = decide({ run, ledger: [VERIFIED], config: { env: { OMC_DELIVERY_CHECK_COMMAND: '/bin/true' } }, args: { pr: '12' } });
     expect(result.reasons).toContain('delivery_check_repair');
   });
 
   it('skips the delivery check when no command is configured', () => {
-    const run = fakeRun({ ...worldTable(), 'omc delivery check': { code: 1, stdout: '{"verdict":"repair"}' } });
+    const run = fakeRun({ ...worldTable(), [process.execPath]: { code: 1, stdout: '{"verdict":"repair"}' } });
     const result = decide({ run, ledger: [VERIFIED], config: { env: {} }, args: { pr: '12' } });
     expect(result.reasons.some((reason: string) => reason.startsWith('delivery_check_'))).toBe(false);
   });
@@ -175,6 +178,29 @@ describe('merge gate decide', () => {
   it('holds a pull request that is not open', () => {
     const run = world({ table: { 'gh pr view': ok(pullRequest({ state: 'CLOSED' })) } });
     expect(decide({ run, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('not_open');
+  });
+
+  it('holds when the newest state review of a writer requests changes, even with an empty reviewDecision', () => {
+    const run = world({
+      reviews: [REVIEWER_APPROVAL, { ...REVIEWER_APPROVAL, state: 'CHANGES_REQUESTED', body: 'fix it' }],
+      table: { 'gh pr view': ok(pullRequest({ reviewDecision: '' })) },
+    });
+    expect(decide({ run, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('changes_requested');
+  });
+
+  it('lets a later approval from the same writer replace an earlier request for changes', () => {
+    const run = world({
+      reviews: [{ ...REVIEWER_APPROVAL, state: 'CHANGES_REQUESTED', body: 'fix it' }, REVIEWER_APPROVAL],
+      table: { 'gh pr view': ok(pullRequest({ reviewDecision: '' })) },
+    });
+    expect(decide({ run, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).not.toContain('changes_requested');
+  });
+
+  it('does not count a member whose permission is read only, and holds when the permission lookup fails', () => {
+    const readOnly = world({ table: { 'gh api repos/o/r/collaborators/': ok({ permission: 'read' }) } });
+    expect(decide({ run: readOnly, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('no_review_on_head');
+    const failed = world({ table: { 'gh api repos/o/r/collaborators/': { code: 1, stdout: '' } } });
+    expect(decide({ run: failed, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('no_review_on_head');
   });
 
   it('holds when a reviewer has requested changes', () => {
@@ -250,15 +276,35 @@ describe('merge gate decide', () => {
 
   it('reads every page of the changed files, not only the first', () => {
     const page = Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${i}.md` }));
-    const run = pagedFiles([page, [{ filename: 'hooks/guard.mjs' }]]);
+    const run = pagedList('repos/o/r/pulls/12/files', [page, [{ filename: 'hooks/guard.mjs' }]]);
     expect(decide({ run, ledger: [VERIFIED], config: { protectedPaths: ['hooks/**'] }, args: { pr: '12' } }).reasons)
       .toContain('protected_surface');
   });
 
   it('holds when the changed files reach the page limit, because the list may be cut', () => {
     const full = Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${i}.md` }));
-    const run = pagedFiles(Array.from({ length: 30 }, () => full));
+    const run = pagedList('repos/o/r/pulls/12/files', Array.from({ length: 30 }, () => full));
     expect(decide({ run, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('files_truncated');
+  });
+
+  it('reads every page of the reviews, so a review on a later page counts', () => {
+    const page = Array.from({ length: 100 }, () => ({ ...REVIEWER_APPROVAL, commit_id: OTHER }));
+    const run = pagedList('repos/o/r/pulls/12/reviews', [page, [REVIEWER_APPROVAL]]);
+    expect(decide({ run, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).not.toContain('no_review_on_head');
+  });
+
+  it('holds when the reviews reach the page limit, because the list may be cut', () => {
+    const full = Array.from({ length: 100 }, () => ({ ...REVIEWER_APPROVAL, commit_id: OTHER }));
+    const run = pagedList('repos/o/r/pulls/12/reviews', Array.from({ length: 30 }, () => full));
+    expect(decide({ run, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('reviews_truncated');
+  });
+
+  it('counts the receipts of this repository (its git common directory) with the pull request rows', () => {
+    const repositoryId = `git-common-dir:${realpathSync(process.cwd())}`;
+    const receipt = { ...VERIFIED, ref: repositoryId };
+    expect(decide({ run: world(), ledger: [receipt], config: {}, args: { pr: '12' } }).reasons).not.toContain('no_verification');
+    const failed = { ...FAILED, ref: repositoryId };
+    expect(decide({ run: world(), ledger: [VERIFIED, failed], config: {}, args: { pr: '12' } }).reasons).toContain('no_verification');
   });
 
   it('passes a verification row only with a verdict on the passing list: a word outside the vocabulary holds', () => {
@@ -332,6 +378,12 @@ describe('merge gate main', () => {
     expect(mergeCalls(calls)[0].args.at(-1)).toBe('--rebase');
   });
 
+  it('prints the sync commands for the base branch of the pull request', async () => {
+    const { run } = recorded(world({ table: { ...mergeTable, 'gh pr view': ok(pullRequest({ baseRefName: 'dev' })) } }));
+    expect(await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, config: {}, ledger: [VERIFIED] })).toBe(0);
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('git switch dev'));
+  });
+
   it('does not run the default-branch sync it prints after a merge', async () => {
     const { run, calls } = recorded(world({ table: mergeTable }));
     await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, config: {}, ledger: [VERIFIED] });
@@ -370,25 +422,25 @@ describe('merge gate main', () => {
     const dir = mkdtempSync(join(tmpdir(), 'merge-gate-config-'));
     mkdirSync(join(dir, '.omc'));
     writeFileSync(join(dir, '.omc', 'merge-gate.json'), JSON.stringify({ mergeMethod: 'fast-forward' }));
-    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(dir);
     try {
-      const { run, calls } = recorded(world({ table: mergeTable }));
+      const { run, calls } = recorded(world({ table: { ...mergeTable, 'git rev-parse --show-toplevel': ok(`${dir}\n`) } }));
       expect(await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, ledger: [VERIFIED] })).toBe(2);
       expect(console.error).toHaveBeenCalledWith(expect.stringContaining('mergeMethod'));
       expect(mergeCalls(calls)).toHaveLength(0);
     } finally {
-      cwd.mockRestore();
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it('reads a valid mergeMethod from .omc/merge-gate.json and merges with it', async () => {
+  it('reads a valid mergeMethod from the repository root .omc/merge-gate.json, started in a subdirectory', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'merge-gate-config-'));
     mkdirSync(join(dir, '.omc'));
     writeFileSync(join(dir, '.omc', 'merge-gate.json'), JSON.stringify({ mergeMethod: 'rebase' }));
-    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    const sub = join(dir, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(sub);
     try {
-      const { run, calls } = recorded(world({ table: mergeTable }));
+      const { run, calls } = recorded(world({ table: { ...mergeTable, 'git rev-parse --show-toplevel': ok(`${dir}\n`) } }));
       expect(await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, ledger: [VERIFIED] })).toBe(0);
       expect(mergeCalls(calls).map((call) => call.args.at(-1))).toEqual(['--rebase']);
     } finally {
@@ -398,13 +450,13 @@ describe('merge gate main', () => {
   });
 });
 
-// A world whose changed-file list is served page by page (100 per page), as the REST list is.
-function pagedFiles(pages: unknown[][]): Run {
+// A world whose list endpoint is served page by page (100 per page), as the REST lists are.
+function pagedList(endpoint: string, pages: unknown[][]): Run {
   const base = world();
   return (file, args) => {
-    const endpoint = args[1] ?? '';
-    if (file === 'gh' && endpoint.startsWith('repos/o/r/pulls/12/files')) {
-      const page = Number(/[?&]page=(\d+)/.exec(endpoint)?.[1] ?? '1');
+    const path = args[1] ?? '';
+    if (file === 'gh' && path.startsWith(endpoint)) {
+      const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? '1');
       return ok(pages[page - 1] ?? []);
     }
     return base(file, args);
@@ -420,5 +472,8 @@ function worldTable(): Record<string, Reply> {
     'gh api repos/o/r/pulls/12/reviews': ok([REVIEWER_APPROVAL]),
     'gh api repos/o/r/pulls/12/files': ok([{ filename: 'docs/notes.md' }]),
     'gh api graphql': ok({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } } }),
+    'gh api repos/o/r/collaborators/': ok({ permission: 'write' }),
+    'git rev-parse --path-format=absolute --git-common-dir': ok(`${process.cwd()}\n`),
+    [process.execPath]: ok({ verdict: 'accepted' }),
   };
 }
