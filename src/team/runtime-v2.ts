@@ -99,6 +99,7 @@ import {
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
   getWorkerEnv as getModelWorkerEnv,
+  withPrFlowEnv,
   isPromptModeAgent,
   getPromptModeArgs,
   resolveDefaultWorkerModel,
@@ -170,6 +171,7 @@ import {
   renderRecoveryContinuationInstruction,
   renderCursorWorkerGuidance,
   renderWorkerExitContract,
+  shellWord,
 } from "./worker-bootstrap.js";
 import { queueInboxInstruction } from "./mcp-comm.js";
 import {
@@ -179,6 +181,7 @@ import {
   installWorktreeRootAgents,
   normalizeTeamWorktreeMode,
   type TeamWorktreeMode,
+  resolveLeaderBranch,
 } from "./git-worktree.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
@@ -203,6 +206,7 @@ import {
   cliWorkerOutputFilePath,
   isCliWorkerOutputFilePath,
   parseCliWorkerVerdict,
+  prFlowPublishBase,
   renderCliWorkerOutputContract,
   shouldInjectContract,
   type CliWorkerOutputPayload,
@@ -217,7 +221,6 @@ import {
   extendLeaderBootstrapPrompt,
   appendToLeaderInbox,
 } from "./leader-inbox.js";
-import { execFileSync } from "node:child_process";
 import { isRuntimeV2Enabled } from "./runtime-flags.js";
 import {
   installCommitCadence,
@@ -738,7 +741,25 @@ export async function reconcileCommittedTeamServices(
     );
     if (!latest) return false;
     const life = latest.config.lifecycle_state ?? "active";
-    return life === "active";
+    if (life !== "active") return false;
+    // A snapshot of an earlier incarnation or service generation must not
+    // drain or start the services of the team that replaced it.
+    if (
+      config.instance_id &&
+      latest.config.instance_id?.toLowerCase() !==
+        config.instance_id.toLowerCase()
+    )
+      return false;
+    const latestDescriptor = latest.config.service_descriptor;
+    if (
+      latestDescriptor &&
+      (latestDescriptor.service_generation !==
+        config.service_descriptor?.service_generation ||
+        latestDescriptor.service_attempt_id !==
+          config.service_descriptor?.service_attempt_id)
+    )
+      return false;
+    return true;
   };
   if (!(await assertLifecycleStillActive())) return "repair_required";
 
@@ -851,6 +872,8 @@ export async function reconcileCommittedTeamServices(
       if (installed) continue;
       if (!(await assertLifecycleStillActive())) return "repair_required";
       const installedCadence = await installCommitCadence(context);
+      // Ownership refused: nothing is installed, so the team cannot be synced.
+      if (installedCadence.method === "none") return "repair_required";
       registerTeamCadence(
         config.name,
         context,
@@ -881,24 +904,6 @@ export async function reconcileCommittedTeamServices(
   }
 }
 
-/**
- * Resolve the leader's current branch via `git branch --show-current` from cwd.
- * Throws if not a git repo or HEAD is detached.
- */
-function resolveLeaderBranch(cwd: string): string {
-  const out = execFileSync("git", ["branch", "--show-current"], {
-    cwd,
-    encoding: "utf-8",
-    stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true,
-  }).trim();
-  if (!out) {
-    throw new Error(
-      "auto-merge requires a non-detached leader branch (git branch --show-current returned empty)",
-    );
-  }
-  return out;
-}
 
 // ---------------------------------------------------------------------------
 // Feature flag
@@ -1481,40 +1486,58 @@ export interface StartTeamV2Config {
  * Build the initial task instruction for v2 workers.
  * Workers use `omc team api` CLI commands for all lifecycle transitions.
  */
-function buildV2TaskInstruction(
+export function buildV2TaskInstruction(
   teamName: string,
   workerName: string,
   task: { subject: string; description: string },
   taskId: string,
   agentType: CliAgentType,
   cliOutputContract?: string,
+  prFlowBaseBranch?: string,
 ): string {
   const claimTaskCommand = formatOmcCliInvocation(
     `team api claim-task --input '${JSON.stringify({ team_name: teamName, task_id: taskId, worker: workerName })}' --json`,
     {},
   );
+  // Under the team PR flow the API refuses completion without a `PR: <url>` line, so the completion command carries one. The newline
+  // is a real one here: JSON.stringify writes it as the \n escape the worker sends, and the API matches the PR line at its start.
+  const prResultLine = prFlowBaseBranch === undefined ? "" : "\nPR: <url>";
   const completeTaskCommand = formatOmcCliInvocation(
-    `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "completed", claim_token: "<claim_token>", result: "Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session" })}' --json`,
+    `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "completed", claim_token: "<claim_token>", result: `Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}` })}' --json`,
   );
   const failTaskCommand = formatOmcCliInvocation(
     `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "failed", claim_token: "<claim_token>" })}' --json`,
   );
   const persistentCursor = agentType === "cursor";
   const cursorReviewer = persistentCursor && Boolean(cliOutputContract);
+  // The publication step exists only under the PR flow, and not for a reviewer: the caller passes no base for a reviewer role (see
+  // prFlowPublishBase). A cursor reviewer gets none either. A task that changed no files skips the step (its own wording says so).
+  const publishLines = prFlowBaseBranch === undefined || cursorReviewer
+    ? []
+    : [
+        `4. Publish the branch as a pull request (team PR flow is on; a task that changed no files skips this step and completes without a PR line):`,
+        `   - Commit: stage the task's files by path, never AGENTS.md or .claude/ (the leader's overlay), then commit.`,
+        `   - Push: \`git push --no-follow-tags --no-recurse-submodules -u origin HEAD\``,
+        `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${shellWord(prFlowBaseBranch)}\`.`,
+        `   - Never run \`gh pr merge\` and never push to the base branch; the leader merges.`,
+        `   - If \`gh\` fails, send its stderr to leader-fixed and transition the task to failed.`,
+      ];
+  const completionStep = publishLines.length > 0 ? 5 : 4;
   const lifecycleInstructions = cursorReviewer
     ? [
         `4. Write the structured verdict from the trusted reviewer contract below when the review is complete.`,
         `5. ${renderWorkerExitContract(agentType, true)}`,
       ]
     : [
-        `4. On completion (use claim_token from step 1):`,
+        ...publishLines,
+        `${completionStep}. On completion (use claim_token from step 1):`,
         `   ${completeTaskCommand}`,
         `   The result field is required for completion evidence. For broad delegated tasks, include either "Subagent skip reason: <why no nested worker was needed/allowed>" or, only when explicitly allowed by the leader, "Subagent spawn evidence: <child task names/thread ids and integrated findings>".`,
-        `5. On failure (use claim_token from step 1):`,
+        `${completionStep + 1}. On failure (use claim_token from step 1):`,
         `   ${failTaskCommand}`,
         persistentCursor
-          ? `6. ${renderWorkerExitContract(agentType, false)}`
-          : `6. ACK/progress replies are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit.`,
+          ? `${completionStep + 2}. ${renderWorkerExitContract(agentType, false)}`
+          : `${completionStep + 2}. ACK/progress replies are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit.`,
       ];
   return [
     `## REQUIRED: Task Lifecycle Commands`,
@@ -1566,6 +1589,8 @@ interface SpawnV2WorkerOptions {
   workerCwd?: string;
   worktreePath?: string;
   autoMerge?: boolean;
+  /** Base branch of the team PR flow; the task instruction then carries the publication step. */
+  prFlowBaseBranch?: string;
   /**
    * Canonical role resolved from the task. When set to a reviewer role AND
    * agentType is a non-Claude provider, the CLI-worker output contract (AC-7)
@@ -1659,7 +1684,7 @@ async function captureWorkerStartupBaseline(
   };
 }
 
-async function hasCurrentWorkerStartupEvidence(
+export async function hasCurrentWorkerStartupEvidence(
   teamName: string,
   workerName: string,
   taskId: string,
@@ -1671,11 +1696,16 @@ async function hasCurrentWorkerStartupEvidence(
     readWorkerStartupTask(teamName, taskId, cwd),
     readWorkerStatus(teamName, workerName, cwd),
   ]);
+  // A terminal transition clears `claim`, so the launch attempt of the claim
+  // that finished the task is read from the task record instead.
+  const claimLaunchAttemptId = task?.status === "in_progress"
+    ? task.claim?.launch_attempt_id
+    : task?.last_claim_launch_attempt_id;
   const currentClaim = Boolean(
     task &&
     task.owner === workerName &&
     ["in_progress", "completed", "failed"].includes(task.status) &&
-    task.claim?.launch_attempt_id === launchAttemptId &&
+    claimLaunchAttemptId === launchAttemptId &&
     workerTaskStartupFingerprint(task) !== baseline.taskFingerprint,
   );
   const currentStatus =
@@ -2270,6 +2300,7 @@ async function spawnV2Worker(
     opts.taskId,
     opts.agentType,
     cliOutputContract,
+    prFlowPublishBase(opts.role, opts.prFlowBaseBranch),
   );
   const startupBaseline = await captureWorkerStartupBaseline(
     opts.teamName,
@@ -3486,7 +3517,7 @@ async function resumeRefusedAdoptedPaneRetirement(
   return cleaned;
 }
 
-async function buildRecoveryPaneContext(
+export async function buildRecoveryPaneContext(
   input: RecoverDeadWorkerOwnerInput,
   sagaInput: RecoverySagaInput,
   worker: WorkerInfo,
@@ -3506,8 +3537,14 @@ async function buildRecoveryPaneContext(
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
+  const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
   const providerEnv = {
-    ...getModelWorkerEnv(input.teamName, sagaInput.workerName, agentType),
+    ...getModelWorkerEnv(
+      input.teamName,
+      sagaInput.workerName,
+      agentType,
+      withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
+    ),
     ...cliHomeEnv(worker.cli_home),
     OMC_TEAM_STATE_ROOT: teamStateRoot(input.cwd, input.teamName),
     OMC_TEAM_LEADER_CWD: input.cwd,
@@ -4573,7 +4610,7 @@ async function isExactDeadOrphanBootstrapCandidate(
   }
 }
 
-function isExactRecoverySidecar(
+export function isExactRecoverySidecar(
   value: unknown,
   task: TeamTask,
   input: RecoverDeadWorkerOwnerInput,
@@ -4635,12 +4672,18 @@ function isExactRecoverySidecar(
       !task.claim
     );
   }
+  // Adoption makes version old+2; a launch-attempt rebind (+1) and a terminal
+  // transition after adoption (+1 each) move it further while the owner stays.
+  if (
+    task.owner !== input.workerName ||
+    (typeof task.version === "number" &&
+      task.version < sidecar.old_task_version + 2)
+  )
+    return false;
+  if (task.status === "in_progress")
+    return !!task.claim && task.claim.owner === input.workerName;
   return (
-    task.status === "in_progress" &&
-    task.version === sidecar.old_task_version + 2 &&
-    task.owner === input.workerName &&
-    !!task.claim &&
-    task.claim.owner === input.workerName
+    (task.status === "completed" || task.status === "failed") && !task.claim
   );
 }
 
@@ -6882,6 +6925,73 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             payload: result.checkpoint.resume_payload,
             claimToken: result.claimToken,
           }));
+        const primaryTaskId = continuations[0]?.taskId;
+        if (
+          primaryTaskId &&
+          pending.agentType === "cursor" &&
+          shouldInjectContract(
+            normalizeDelegationRole(pending.worker.role) as CanonicalTeamRole,
+            pending.agentType,
+          )
+        ) {
+          // persistActive names the output file after the worker's first
+          // assigned task, while the continuation contract names the adopted
+          // task. The verdict collector reads config's file, so realign it.
+          // Config keeps one output file per worker, so only the first adopted
+          // task's verdict is collected; verdicts of further adopted tasks have
+          // no reader (see the PR text).
+          const outputFile = cliWorkerOutputFilePath(
+            teamStateRoot(input.cwd, input.teamName),
+            sagaInput.workerName,
+            {
+              taskId: primaryTaskId,
+              assignmentId: `${sagaInput.recoveryId}-${sagaInput.replacementGeneration}`,
+            },
+          );
+          const aligned = await withWorkerLaunchAttemptFence(
+            pending.startupContext.attempt,
+            async (): Promise<"aligned" | "missing" | "stale"> => {
+              await ensureFence();
+              // A lost revision check means a concurrent writer moved the
+              // revision: re-read and retry before reporting it as stale.
+              for (let round = 0; round < 3; round += 1) {
+                const current = await readRevisionedTeamConfig(
+                  input.teamName,
+                  input.cwd,
+                );
+                if (!current) return "missing";
+                if (
+                  current.config.workers.find(
+                    (candidate) => candidate.name === sagaInput.workerName,
+                  )?.output_file === outputFile
+                )
+                  return "aligned";
+                const next: TeamConfig = {
+                  ...current.config,
+                  workers: current.config.workers.map((candidate) =>
+                    candidate.name === sagaInput.workerName
+                      ? { ...candidate, output_file: outputFile }
+                      : candidate,
+                  ),
+                  state_revision: current.stateRevision + 1,
+                };
+                if (
+                  await saveTeamConfigAtRevision(
+                    next,
+                    current.stateRevision,
+                    input.cwd,
+                  )
+                )
+                  return "aligned";
+              }
+              return "stale";
+            },
+          );
+          if (!aligned.ok || aligned.value === "missing")
+            return { ok: false, error: "worker_activation_failed" };
+          if (aligned.value === "stale")
+            return { ok: false, error: "stale_state_revision" };
+        }
         return { ok: true, continuations };
       },
       repairServices: async () => {
@@ -7911,6 +8021,31 @@ export async function startTeamV2(
     process.env.OMC_TEAM_WORKTREE_MODE ?? pluginCfg.team?.ops?.worktreeMode,
   );
 
+  // Team PR flow (OMC_TEAM_PR_FLOW=1): each worker publishes its own named branch as a pull request
+  // against the leader branch. Auto-merge would merge those branches itself, so the two are exclusive.
+  const prFlow = process.env.OMC_TEAM_PR_FLOW === "1";
+  if (prFlow && config.autoMerge) {
+    throw new Error(
+      "PR flow excludes auto-merge: unset OMC_TEAM_PR_FLOW or drop autoMerge",
+    );
+  }
+  if (prFlow && process.env.OMC_TEAM_RESUME_BRANCH) {
+    // The PR flow guard allows pushes only to omc-team/<team>/<worker>, so a resumed branch could never publish.
+    throw new Error(
+      "OMC_TEAM_RESUME_BRANCH cannot be combined with OMC_TEAM_PR_FLOW=1: the worker could not push its branch",
+    );
+  }
+  if (config.autoMerge && process.env.OMC_TEAM_RESUME_BRANCH) {
+    // The merge orchestrator watches omc-team/<team>/<worker>, so a resumed branch would never be merged.
+    throw new Error(
+      "OMC_TEAM_RESUME_BRANCH cannot be combined with auto-merge: the orchestrator merges omc-team/<team>/<worker>, not the resumed branch",
+    );
+  }
+  const prFlowBaseBranch = prFlow ? resolveLeaderBranch(leaderCwd) : undefined;
+  if (prFlow && worktreeMode !== "named") {
+    worktreeMode = "named";
+  }
+
   // Auto-merge gate (M5 + M3 hardening). Forces worktreeMode='named' so each
   // worker has a real branch the orchestrator can merge from.
   let autoMergeLeaderBranch: string | undefined;
@@ -8202,7 +8337,18 @@ export async function startTeamV2(
       }
 
       try {
+        const resumeBranch = process.env.OMC_TEAM_RESUME_BRANCH;
+        if (resumeBranch && worktreeMode === "disabled") {
+          throw new Error(
+            "OMC_TEAM_RESUME_BRANCH needs a worktree mode other than disabled",
+          );
+        }
         if (worktreeMode !== "disabled") {
+          if (resumeBranch && workerNames.length > 1) {
+            throw new Error(
+              "OMC_TEAM_RESUME_BRANCH names one branch: start a single worker with it",
+            );
+          }
           for (const workerName of workerNames) {
             const worktree = ensureWorkerWorktree(
               sanitized,
@@ -8211,6 +8357,7 @@ export async function startTeamV2(
               {
                 mode: worktreeMode,
                 requireCleanLeader: true,
+                ...(resumeBranch ? { resumeBranch } : {}),
               },
             );
             if (worktree) workerWorktrees.set(workerName, worktree);
@@ -8331,6 +8478,7 @@ export async function startTeamV2(
           shouldInjectContract(prepared.role, prepared.agentType)
             ? { reviewerRole: true }
             : {}),
+          ...(prFlowPublishBase(prepared.role, prFlowBaseBranch) !== undefined ? { prFlowBaseBranch } : {}),
         });
         const worktree = workerWorktrees.get(wName);
         if (worktree) {
@@ -8433,6 +8581,7 @@ export async function startTeamV2(
       external_models_defaults: externalModelsDefaults,
       workspace_mode: workspaceMode,
       worktree_mode: worktreeMode,
+      ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
       lifecycle_state: "starting",
       service_descriptor: config.autoMerge
         ? {
@@ -8501,6 +8650,7 @@ export async function startTeamV2(
       team_state_root: teamConfig.team_state_root,
       workspace_mode: teamConfig.workspace_mode,
       worktree_mode: teamConfig.worktree_mode,
+      ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
       leader_pane_id: leaderPaneId,
       hud_pane_id: null,
       resize_hook_name: null,
@@ -8574,6 +8724,7 @@ export async function startTeamV2(
           workerCwd: workerInfo.working_dir ?? leaderCwd,
           worktreePath: workerInfo.worktree_path,
           autoMerge: Boolean(config.autoMerge),
+          ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
           ...(prepared.role ? { role: prepared.role } : {}),
           ...(prepared.cliHome ? { cliHome: prepared.cliHome } : {}),
           ...(prepared.verdictAssignmentId
