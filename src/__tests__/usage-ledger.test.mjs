@@ -1,5 +1,5 @@
 // Usage ledger (scripts/lib/usage-ledger.mjs): incremental transcript scan, goal attribution, pricing.
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -109,6 +109,29 @@ describe('usage ledger subagents', () => {
     const rows = readUsageRows(root, { key });
     expect(sumRows(rows)).toMatchObject({ input: 45, output: 7, messages: 3 });
     expect(rows.map((row) => row.agent).sort()).toEqual(['agent-a1', 'agent-a2', 'main']);
+  });
+
+  it('writes nothing on a second scan when no transcript changed, with dozens of subagents', () => {
+    const root = tempRoot();
+    const transcript = join(root, 'sess.jsonl');
+    writeFileSync(transcript, `${assistant('m1', '2026-12-18T10:00:00Z', { input_tokens: 5 })}\n`);
+    const subagents = join(root, 'sess', 'subagents');
+    mkdirSync(subagents, { recursive: true });
+    for (let i = 0; i < 40; i += 1) {
+      writeFileSync(join(subagents, `agent-${i}.jsonl`), `${assistant(`s${i}`, '2026-12-18T10:01:00Z', { input_tokens: 1 })}\n`);
+    }
+    const key = sessionKey('sess', transcript);
+    scanSessionUsage({ stateRoot: root, key, transcriptPath: transcript });
+    const ledger = join(root, 'usage', `${key}.jsonl`);
+    const cursor = join(root, 'usage', `${key}.cursor.json`);
+    const before = { ledger: statSync(ledger), cursor: statSync(cursor) };
+    scanSessionUsage({ stateRoot: root, key, transcriptPath: transcript });
+    const after = { ledger: statSync(ledger), cursor: statSync(cursor) };
+    // A cursor save renames a new file over the old one, which changes its inode and mtime; a row append changes the size.
+    expect(after.cursor.ino).toBe(before.cursor.ino);
+    expect(after.cursor.mtimeMs).toBe(before.cursor.mtimeMs);
+    expect(after.ledger.size).toBe(before.ledger.size);
+    expect(sumRows(readUsageRows(root, { key })).messages).toBe(41);
   });
 
   it('returns null and reads no subagent when the main transcript is missing', () => {

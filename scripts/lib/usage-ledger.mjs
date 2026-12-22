@@ -12,9 +12,10 @@
  * can write the same message again with a newer usage snapshot; that adds
  * another row with the same id, and a reader keeps the last one.
  *
- * Reading is incremental. The cursor stores the byte offset reached and the
- * inode of the transcript; a replaced file (new inode) or a shrunk file is read
- * again from zero. No bounded tail window is involved.
+ * Reading is incremental. The cursor stores the byte offset reached, and the
+ * inode, size and mtime of the transcript. A transcript whose cursor still
+ * matches is not read at all; a replaced file (new inode) or a shrunk file is
+ * read again from zero. No bounded tail window is involved.
  *
  * Attribution to an ultragoal goal uses goal windows from the ultragoal ledger:
  * goal_started or goal_resumed opens a window, goal_blocked, goal_completed and
@@ -137,26 +138,40 @@ function readFrom(path, start, size, agent) {
   }
 }
 
+function cursorPathOf(dir, key) {
+  return join(dir, `${key}.cursor.json`);
+}
+
+function saveCursors(dir, key, cursors) {
+  mkdirSync(dir, { recursive: true });
+  const cursorPath = cursorPathOf(dir, key);
+  const tmp = `${cursorPath}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(cursors), 'utf8');
+  renameSync(tmp, cursorPath);
+}
+
 /**
- * Appends the usage of a transcript that was not read yet.
- * @returns {{ appended: number, offset: number } | null} null when the
- *   transcript is missing or unreadable; the caller degrades.
+ * Appends the rows of one transcript that were not read yet and moves its
+ * cursor in `cursors` (agent -> cursor). A transcript whose path, inode, size
+ * and mtime match its cursor is not read. The rows reach the ledger before the
+ * cursors are saved, so an interrupted scan only repeats rows, and the reader
+ * drops repeats by message id.
+ * @returns {{ appended: number, offset: number, changed: boolean } | null} null
+ *   when the transcript is missing or unreadable; the caller degrades.
  */
-export function scanTranscript({ stateRoot, key, transcriptPath, agent = 'main' }) {
-  if (!transcriptPath) return null;
+function scanInto({ dir, key, cursors, transcriptPath, agent }) {
   let info;
   try {
     info = statSync(transcriptPath);
   } catch {
     return null;
   }
-  const dir = usageDir(stateRoot);
-  const cursorPath = join(dir, `${key}.cursor.json`);
-  const cursors = readJsonFile(cursorPath, {});
   const previous = cursors[agent];
-  const reusable = Boolean(previous)
-    && previous.path === transcriptPath
-    && previous.inode === info.ino
+  const sameFile = Boolean(previous) && previous.path === transcriptPath && previous.inode === info.ino;
+  if (sameFile && previous.size === info.size && previous.mtimeMs === info.mtimeMs) {
+    return { appended: 0, offset: previous.offset, changed: false };
+  }
+  const reusable = sameFile
     && Number.isInteger(previous.offset)
     && previous.offset >= 0
     && previous.offset <= info.size;
@@ -166,36 +181,54 @@ export function scanTranscript({ stateRoot, key, transcriptPath, agent = 'main' 
   } catch {
     return null;
   }
-  mkdirSync(dir, { recursive: true });
   if (scanned.rows.length > 0) {
+    mkdirSync(dir, { recursive: true });
     appendFileSync(join(dir, `${key}.jsonl`), scanned.rows.map((row) => `${JSON.stringify(row)}\n`).join(''), 'utf8');
   }
-  cursors[agent] = { path: transcriptPath, inode: info.ino, offset: scanned.offset };
-  const tmp = `${cursorPath}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(cursors), 'utf8');
-  renameSync(tmp, cursorPath);
-  return { appended: scanned.rows.length, offset: scanned.offset };
+  cursors[agent] = { path: transcriptPath, inode: info.ino, size: info.size, mtimeMs: info.mtimeMs, offset: scanned.offset };
+  return { appended: scanned.rows.length, offset: scanned.offset, changed: true };
+}
+
+/**
+ * Appends the usage of one transcript that was not read yet.
+ * @returns {{ appended: number, offset: number } | null} null when the
+ *   transcript is missing or unreadable; the caller degrades.
+ */
+export function scanTranscript({ stateRoot, key, transcriptPath, agent = 'main' }) {
+  if (!transcriptPath) return null;
+  const dir = usageDir(stateRoot);
+  const cursors = readJsonFile(cursorPathOf(dir, key), {});
+  const result = scanInto({ dir, key, cursors, transcriptPath, agent });
+  if (result !== null && result.changed) saveCursors(dir, key, cursors);
+  return result === null ? null : { appended: result.appended, offset: result.offset };
 }
 
 /**
  * Scans the main transcript and the subagent transcripts next to it
  * (<dir>/<session>/subagents/agent-*.jsonl). Each subagent file has its own
  * cursor, keyed by its file name, and its rows carry that name as `agent`.
+ * The cursors are read once and saved once, and only when a file changed.
  * null when the main transcript is missing or unreadable; the caller degrades.
  */
 export function scanSessionUsage({ stateRoot, key, transcriptPath }) {
-  const main = scanTranscript({ stateRoot, key, transcriptPath });
+  if (!transcriptPath) return null;
+  const dir = usageDir(stateRoot);
+  const cursors = readJsonFile(cursorPathOf(dir, key), {});
+  const main = scanInto({ dir, key, cursors, transcriptPath, agent: 'main' });
   if (main === null) return null;
-  const dir = join(dirname(transcriptPath), basename(transcriptPath, '.jsonl'), 'subagents');
-  let names;
+  let changed = main.changed;
+  const subagentDir = join(dirname(transcriptPath), basename(transcriptPath, '.jsonl'), 'subagents');
+  let names = [];
   try {
-    names = readdirSync(dir);
+    names = readdirSync(subagentDir);
   } catch {
-    return main;
+    // A session without subagents has no subagent directory.
   }
   for (const name of names.filter((entry) => /^agent-.+\.jsonl$/.test(entry)).sort()) {
-    scanTranscript({ stateRoot, key, transcriptPath: join(dir, name), agent: name.slice(0, -'.jsonl'.length) });
+    const scanned = scanInto({ dir, key, cursors, transcriptPath: join(subagentDir, name), agent: name.slice(0, -'.jsonl'.length) });
+    if (scanned !== null && scanned.changed) changed = true;
   }
+  if (changed) saveCursors(dir, key, cursors);
   return main;
 }
 
