@@ -66,7 +66,6 @@ function cssCandidates(text) {
   const found = [];
   for (const [, body] of css.matchAll(/:root\s*\{([^{}]*)\}/g)) {
     for (const [, name, raw] of body.matchAll(/--([\w-]+)\s*:\s*([^;]+?)\s*(?:;|$)/g)) {
-      if (raw.includes('var(')) continue; // a reference to another property, not a literal value
       found.push({ segments: segmentsOf(name), value: raw });
     }
   }
@@ -231,6 +230,8 @@ function candidatesFrom(kind, text, file) {
   const found = kind === 'css' ? cssCandidates(text) : kind === 'tokens-json' ? tokenJsonCandidates(text) : tailwindCandidates(text);
   return found
     .filter((candidate) => !candidate.segments.includes('__proto__'))
+    // A reference such as var(--x) or hsl(var(--x)) is not a literal value, whatever the source.
+    .filter((candidate) => !candidate.value.includes('var('))
     .map((candidate) => ({ ...candidate, source: kind === 'css' ? 'css-variable' : kind, confidence, file }));
 }
 

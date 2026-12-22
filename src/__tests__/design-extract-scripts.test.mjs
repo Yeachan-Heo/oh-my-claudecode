@@ -96,6 +96,20 @@ describe('extract-tokens script', () => {
     expect(tokens.space['1'].$value).toBe('4px');
   });
 
+  it('skips var() references in every source, so the literal CSS value wins', () => {
+    const project = fixture('var-refs', {
+      'styles.css': ':root{--color-primary:#3355ee;--color-accent:#aa0000}\n',
+      'tailwind.config.js': "module.exports = { theme: { colors: { primary: 'var(--color-primary)', accent: 'hsl(var(--color-accent))' } } };\n",
+      'theme.json': JSON.stringify({ colors: { primary: 'var(--color-primary)' } }),
+      'tokens.json': JSON.stringify({ color: { primary: { $value: 'var(--color-primary)' }, accent: { $value: 'hsl(var(--color-accent))' } } }),
+    });
+    const { tokens, conflicts } = runExtract(project);
+    expect(tokens.color.primary.$value).toBe('#3355ee');
+    expect(tokens.color.primary.omc).toMatchObject({ source: 'css-variable', file: 'styles.css' });
+    expect(tokens.color.accent.$value).toBe('#aa0000');
+    expect(conflicts).not.toContain('color.primary');
+  });
+
   it('keeps a base token and its variants: the base moves to DEFAULT when variants sit under it', () => {
     const project = fixture('shape-variants', {
       'styles.css': ':root{--primary:#111111;--primary-foreground:#ffffff;--color-brand:#0066ff;--color-brand-hover:#0055dd}\n',
