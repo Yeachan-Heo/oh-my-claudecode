@@ -33,6 +33,8 @@ interface FakeTools {
   out: string;
   log: string;
   chromeLog: string;
+  /** The `ls -l` of the pipe's target file, taken when the pipe-pane command runs. */
+  modeLog: string;
 }
 
 interface FakeToolOptions {
@@ -54,6 +56,7 @@ function installTools(screen: string, stream: string, options: FakeToolOptions =
   const out = join(dir, 'out');
   const log = join(dir, 'tmux.log');
   const chromeLog = join(dir, 'chrome.log');
+  const modeLog = join(dir, 'mode.log');
   const screenFile = join(dir, 'screen.txt');
   const streamFile = join(dir, 'stream.ansi');
   writeFileSync(screenFile, screen);
@@ -69,8 +72,9 @@ function installTools(screen: string, stream: string, options: FakeToolOptions =
       `echo "$*" >> '${log}'`,
       'case "$*" in',
       '  *display-message*) echo "120 40" ;;',
-      '  *"cat >>"*)',
+      '  *"head -c"*)',
       '    for last; do :; done',
+      `    ls -l "$(printf '%s' "$last" | sed -n "s/.*>> '\\([^']*\\)'.*/\\1/p")" >> '${modeLog}'`,
       `    ${copy}`,
       '    ;;',
       `  *capture-pane*) cat '${screenFile}' ;;`,
@@ -92,7 +96,7 @@ function installTools(screen: string, stream: string, options: FakeToolOptions =
   chmodSync(join(bin, 'tmux'), 0o755);
   chmodSync(join(bin, 'chrome'), 0o755);
   process.env.PATH = `${bin}:${process.env.PATH ?? ''}`;
-  return { out, log, chromeLog };
+  return { out, log, chromeLog, modeLog };
 }
 
 function tmuxCalls(log: string): string[] {
@@ -133,6 +137,21 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', ()
     expect(tmuxCalls(log).map(subcommandOf)).toEqual(TMUX_SUBCOMMANDS);
     expect(readdirSync(out).sort()).toEqual(RUN_FILES);
     expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toBe('ready\n');
+  });
+
+  it('writes the pane stream to a private file outside the evidence directory, and removes that file', async () => {
+    const { out, log, modeLog } = installTools('ready\n', 'hi\n');
+
+    expect(await captureTerminalCommand({ run: 'echo hi', dwellMs: 0, browser: false, out })).toBe(0);
+
+    const pipe = tmuxCalls(log).find((call) => subcommandOf(call) === 'pipe-pane' && call.includes(' -o '));
+    const target = /head -c \d+ >> '([^']+)'/.exec(pipe ?? '')?.[1];
+    expect(target).toBeDefined();
+    expect(target?.startsWith(out)).toBe(false);
+    expect(readFileSync(modeLog, 'utf8')).toMatch(/^-rw-------/);
+    expect(existsSync(target ?? '')).toBe(false);
+    expect(readFileSync(join(out, RAW_FILE), 'utf8')).toBe('hi\n');
+    expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({ raw_truncated: false });
   });
 
   it('keeps the command out of metadata.json and writes the source label', async () => {

@@ -22,8 +22,8 @@
  * before masking. A run that cannot render terminal.png exits 1; metadata.json is still written, with `png: false` and
  * `png_error`. Chrome gets a throwaway profile, and `--no-sandbox` only when run as root.
  *
- * Redaction and masking act on the text between escape sequences, never inside one. The pane stream is sanitized after its
- * pipe has closed, on every exit path (also a failed run and a signal).
+ * Redaction and masking act on the text between escape sequences, never inside one. The sanitized pane stream is written
+ * after its pipe has closed, on every exit path (also a failed run and a signal); the raw stream lives in a private file until then.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -49,6 +49,8 @@ const RUN_TARGET = `${RUN_SESSION}:0.0`;
 const RUN_COLS = 120;
 const RUN_ROWS = 40;
 const RAW_FILE = 'terminal-raw.ansi';
+/** Most of the pane stream that `--run` keeps; the stream is cut at this size and metadata.json records the cut. */
+const RAW_LIMIT_BYTES = 32 * 1024 * 1024;
 const WAIT_FOR = /^\{WaitFor:(.+)\}$/s;
 const WAIT_POLL_MS = 50;
 const CHROME_BINARIES = ['chrome', 'chromium', 'google-chrome'];
@@ -323,22 +325,35 @@ async function waitForText(tmux: TmuxRun, text: string, timeoutMs: number): Prom
 }
 
 /**
+ * Writes the pane stream to `terminal-raw.ansi`: sanitized, or as captured when masking is off. Returns true when the stream
+ * reached RAW_LIMIT_BYTES, so the evidence is known to be cut short.
+ */
+function writeRawEvidence(out: string, streamFile: string, sanitize: TextSanitizer | undefined): boolean {
+  const raw = readFileSync(streamFile);
+  atomicWriteFileSync(join(out, RAW_FILE), sanitize ? sanitizeAnsi(raw.toString('utf8'), sanitize).ansi : raw);
+  return raw.length >= RAW_LIMIT_BYTES;
+}
+
+/**
  * Run the command in a private tmux server (its own socket, so the user's tmux is untouched), feed it the inputs,
- * capture the pane and write the pane stream to `terminal-raw.ansi`. The server is killed in every case, also on a signal.
+ * capture the pane and write the sanitized pane stream to `terminal-raw.ansi`. The raw stream is kept in a private directory
+ * outside `out` and removed on every path. The server is killed in every case, also on a signal.
  */
 async function runInPrivatePane(
   out: string,
   settings: RunSettings,
   sanitize: TextSanitizer | undefined,
-): Promise<{ capture: TerminalCapture; serverKilled: boolean }> {
+): Promise<{ capture: TerminalCapture; serverKilled: boolean; rawTruncated: boolean }> {
   mkdirSync(out, { recursive: true });
-  const streamFile = join(out, RAW_FILE);
-  writeFileSync(streamFile, '');
+  const workDir = mkdtempSync(join(tmpdir(), 'omc-capture-run-'));
+  const streamFile = join(workDir, RAW_FILE);
+  const doneFile = join(workDir, 'done');
+  writeFileSync(streamFile, '', { mode: 0o600 });
   const socket = `omc-capture-${process.pid}-${randomBytes(4).toString('hex')}`;
   const tmux: TmuxRun = (args) => tmuxExec(['-L', socket, '-f', '/dev/null', ...args]);
-  const doneFile = join(tmpdir(), `${socket}.done`);
   let piping = false;
   let serverKilled = false;
+  let rawTruncated = false;
   let finished = false;
   /** Closes the pipe and waits until its `cat` has written the last output. False when that did not happen in time. */
   const drainStream = (): boolean => {
@@ -356,22 +371,26 @@ async function runInPrivatePane(
     return true;
   };
   /**
-   * Ends the run, once: the stream is complete before it is sanitized, the server is killed, and the stream is removed when it
-   * cannot be completed, so no unsanitized output is left in the evidence.
+   * Ends the run, once: the stream is complete before it is written, the server is killed, and the private directory is removed
+   * on every path. `terminal-raw.ansi` is not written when the stream cannot be completed, so no partial output is left in the
+   * evidence.
    */
   const finish = (): void => {
     if (finished) return;
     finished = true;
-    const drained = drainStream();
     try {
-      tmux(['kill-server']);
-      serverKilled = true;
-    } catch (error) {
-      console.error(`capture-terminal: kill-server failed: ${errorMessage(error)}`);
+      const drained = drainStream();
+      try {
+        tmux(['kill-server']);
+        serverKilled = true;
+      } catch (error) {
+        console.error(`capture-terminal: kill-server failed: ${errorMessage(error)}`);
+      }
+      if (drained) rawTruncated = writeRawEvidence(out, streamFile, sanitize);
+      else rmSync(join(out, RAW_FILE), { force: true });
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
     }
-    rmSync(doneFile, { force: true });
-    if (!drained) rmSync(streamFile, { force: true });
-    else if (sanitize) atomicWriteFileSync(streamFile, sanitizeAnsi(readFileSync(streamFile, 'utf8'), sanitize).ansi);
   };
   const onSignal = (signal: NodeJS.Signals): void => {
     try {
@@ -388,13 +407,14 @@ async function runInPrivatePane(
     // A placeholder keeps the pane alive until the pipe is set, so the command's first output is not lost.
     tmux(['new-session', '-d', '-s', RUN_SESSION, '-x', String(RUN_COLS), '-y', String(RUN_ROWS), 'sleep 86400']);
     tmux(['set-option', '-g', 'remain-on-exit', 'on']);
-    // The pipe's cat appends the stream; the shell then writes the done file, which tells that cat has written its last output.
+    // The pipe's head appends the stream up to its size limit; the shell then writes the done file, which tells that head has
+    // written its last output.
     tmux([
       'pipe-pane',
       '-o',
       '-t',
       RUN_TARGET,
-      `cat >> ${quoteShellArg(streamFile)}; : > ${quoteShellArg(doneFile)}`,
+      `head -c ${RAW_LIMIT_BYTES} >> ${quoteShellArg(streamFile)}; : > ${quoteShellArg(doneFile)}`,
     ]);
     piping = true;
     tmux(['respawn-pane', '-k', '-t', RUN_TARGET, settings.command]);
@@ -405,7 +425,7 @@ async function runInPrivatePane(
     finish();
     for (const signal of signals) process.off(signal, onSignal);
   }
-  return { capture, serverKilled };
+  return { capture, serverKilled, rawTruncated };
 }
 
 /**
@@ -568,6 +588,7 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
       );
       capture = result.capture;
       extra.server_killed = result.serverKilled;
+      extra.raw_truncated = result.rawTruncated;
       if (options.sourceLabel !== undefined) extra.source_label = options.sourceLabel;
     } else if (fromFile !== undefined) {
       if (pane !== undefined) return usageError('--pane and --from-file cannot be used together');
