@@ -86,8 +86,9 @@ export function runCommand(launch: CommandLaunch, env: NodeJS.ProcessEnv): Promi
     const child = spawn(launch.command, launch.args, {
       env,
       stdio: 'inherit',
-      windowsHide: true,
       ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      // Last, so that no spread can override it.
+      windowsHide: true,
     });
     const forward = (signal: NodeJS.Signals): void => {
       child.kill(signal);
