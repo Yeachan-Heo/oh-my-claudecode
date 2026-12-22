@@ -5,7 +5,7 @@
  * Supports auto-detection and installation hints.
  */
 
-import { spawnSync } from 'child_process';
+import { execFile, spawnSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { dirname, extname, isAbsolute, join, parse, resolve } from 'path';
 
@@ -267,6 +267,15 @@ export function commandExists(command: string): boolean {
   return result.status === 0;
 }
 
+/** Non-blocking variant of commandExists for async callers such as the shared daemon. */
+export function commandExistsAsync(command: string): Promise<boolean> {
+  if (isAbsolute(command)) return Promise.resolve(existsSync(command));
+  const checkCommand = process.platform === 'win32' ? 'where' : 'which';
+  return new Promise((resolve) => {
+    execFile(checkCommand, [command], { windowsHide: true }, (error) => resolve(!error));
+  });
+}
+
 /**
  * Get the LSP server config for a file based on its extension.
  * When workspaceRoot is provided, TypeScript files prefer a project-local
@@ -291,14 +300,15 @@ export function getServerForFile(filePath: string, workspaceRoot?: string): LspS
 /**
  * Get all available servers (installed and not installed)
  */
-export function getAllServers(): Array<LspServerConfig & { installed: boolean }> {
-  return Object.values(LSP_SERVERS).map(config => {
-    const selectedConfig = config === LSP_SERVERS.python ? resolvePythonServer() : config;
-    return {
-      ...selectedConfig,
-      installed: commandExists(selectedConfig.command)
-    };
-  });
+export async function getAllServers(): Promise<Array<LspServerConfig & { installed: boolean }>> {
+  const configs = Object.values(LSP_SERVERS).map(config =>
+    config === LSP_SERVERS.python ? resolvePythonServer() : config
+  );
+  const installed = await Promise.all(configs.map(config => commandExistsAsync(config.command)));
+  return configs.map((selectedConfig, index) => ({
+    ...selectedConfig,
+    installed: installed[index]
+  }));
 }
 
 /**

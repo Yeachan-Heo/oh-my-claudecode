@@ -62,7 +62,7 @@ export async function memoryDirectivesRemoveCommand(
       const memory = await loadProjectMemory(root);
       if (!memory) throw new Error('project memory does not exist');
       memory.userDirectives = removeDirectiveById(memory.userDirectives, id);
-      await saveProjectMemory(root, memory);
+      await saveProjectMemory(root, memory, { throwOnError: true });
     });
   } catch (error) {
     logger.error(`Error removing directive: ${error instanceof Error ? error.message : String(error)}`);
