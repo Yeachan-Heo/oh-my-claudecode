@@ -25,8 +25,6 @@ import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { conflictTools } from './conflict-tools.js';
 import { offloadTools } from './offload-tools.js';
-import { sqliteTools } from './sqlite-tools.js';
-import { createRenderMermaidTool } from './mermaid-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
