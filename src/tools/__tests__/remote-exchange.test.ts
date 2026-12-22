@@ -36,8 +36,16 @@ describe.skipIf(process.platform === 'win32')('remote exchange line limit', () =
     expect(result.badLine).toBeUndefined();
   });
 
-  it('refuses a complete line over the limit', async () => {
-    writeFakeSsh(dir, 'printf \'{"event":"completion","text":"\'\nhead -c 70000 /dev/zero | tr \'\\0\' x\nprintf \'"}\\n\'\n');
+  it('refuses a complete line over the limit that arrives in two writes', async () => {
+    // The first write stays under the limit, so only the complete line, once its end arrives, is over it. The line is
+    // valid JSON: a client that checks only the unterminated tail would accept it.
+    writeFakeSsh(dir, [
+      'printf \'{"event":"completion","text":"\'',
+      'head -c 65000 /dev/zero | tr \'\\0\' x',
+      'sleep 0.2',
+      'printf \'%01000d"}\\n\' 0 | tr 0 x',
+      '',
+    ].join('\n'));
     const result = await exchange(host, { task: 'x' }, 10_000, () => false);
     expect(result.badLine).toMatch(LIMIT_TEXT);
   });
