@@ -156,7 +156,6 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
       const modifier = strict ? offSuffix : suffix.toLowerCase();
       // Strict: only active, shadow and off are modifiers; an entry with any other suffix is ignored.
       if (strict && colon !== -1 && !['active', 'shadow', 'off'].includes(modifier)) continue;
-      if (name === 'intent') continue;
       const isActive = modifier === 'active';
       const isOff = offSuffix === 'off';
       const isShadow = modifier === 'shadow';
@@ -243,7 +242,7 @@ export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = REG
 
 /**
  * Excerpt limit for one point: its own variable, else the point's default
- * (POINT_DEFAULT_EXCERPT_CHARS: model-routing, task-size, skill-trigger, intent, loop-continuation), else OMC_JEV_EXCERPT_CHARS.
+ * (POINT_DEFAULT_EXCERPT_CHARS: model-routing), else OMC_JEV_EXCERPT_CHARS.
  * The global variable does not apply to a point with its own default.
  */
 export function excerptCharsFor(point: string, config: JevConfig): number {
@@ -295,8 +294,7 @@ export function pointState(
   activated: ReadonlySet<string> = ACTIVATED_POINTS,
 ): 'off' | 'shadow' | 'active' {
   if (!isJevEnabled(config)) return 'off';
-  // Retired (#5039): `all` must not switch it on either.
-  if (point === 'intent' || config.offPoints.has(point)) return 'off';
+  if (config.offPoints.has(point)) return 'off';
   const namedOnly = NAMED_ONLY_POINTS.has(point);
   if ((namedOnly || !config.allPoints) && !config.points.has(point)) return 'off';
   if (config.shadowPoints.has(point)) return 'shadow';

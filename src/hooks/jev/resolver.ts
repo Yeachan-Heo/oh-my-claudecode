@@ -99,7 +99,7 @@ export function resetJevResolverState(): void {
 }
 
 export interface ResolveJudgmentArgs<T> {
-  /** Judgment point name, e.g. "intent" or "model-routing". */
+  /** Judgment point name, e.g. "model-routing". */
   point: string;
   /** State the caller wants judged. Strings are bounded before send/log. */
   state: unknown;
@@ -121,7 +121,7 @@ export interface ResolveJudgmentArgs<T> {
    */
   mapHeuristic?: (twinResult: T, questionSet?: number) => unknown;
   /**
-   * Index into the point's question sets (loop-continuation's Score call uses 1).
+   * Index into the point's question sets.
    * Provided to mapHeuristic to allow conditional extraction of the right field.
    */
   questionSet?: number;

@@ -5,17 +5,8 @@
  * (judgment point, heuristic twin, shadow mode, degraded mode).
  */
 
-/** The five judgment points, in delivery order. */
-export type JudgmentPointName =
-  | 'intent'
-  | 'loop-continuation'
-  | 'skill-trigger'
-  | 'model-routing'
-  | 'context-pruning'
-  | 'task-size'
-  | 'ralph-verdict'
-  | 'slop-warning'
-  | 'simplifier-trigger';
+/** The judgment points declared by the TypeScript hooks. */
+export type JudgmentPointName = 'model-routing';
 
 /**
  * TypeSafe question shapes. The API rejects any other casing with HTTP 400,

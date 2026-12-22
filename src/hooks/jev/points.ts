@@ -28,20 +28,6 @@ function tsQuestionSet(point: string, set = 0): JevQuestions {
   return questions as unknown as JevQuestions;
 }
 
-const SKILL_TRIGGER_TS_QUESTIONS: JevQuestions = tsQuestionSet('skill-trigger');
-
-/** Point "intent" (ticket 02): Noul over Intent-intake requests. */
-const INTENT_QUESTIONS: JevQuestions = tsQuestionSet('intent');
-
-/**
- * Point "loop-continuation" (ticket 03): the resolver logs one Jev answer per
- * shadow line, so the point resolves once per question (Noul, Score); both
- * calls share the same twin decision and iteration state.
- */
-const NOUL_QUESTIONS: JevQuestions = tsQuestionSet('loop-continuation');
-
-const SCORE_QUESTIONS: JevQuestions = tsQuestionSet('loop-continuation', 1);
-
 /**
  * Point "model-routing" (ticket 04): tier guidance from CLAUDE.md
  * <model_routing> and docs/DELEGATION-ENFORCER.md - haiku for quick lookups,
@@ -51,37 +37,12 @@ const SCORE_QUESTIONS: JevQuestions = tsQuestionSet('loop-continuation', 1);
  */
 const MODEL_ROUTING_QUESTIONS: JevQuestions = tsQuestionSet('model-routing');
 
-/**
- * Point "context-pruning" (ticket 05): Score question aligned with the hook's
- * staleness view of context - usage below the warning threshold is fresh, at/
- * above warning is aging, at/above critical is a prune candidate.
- */
-const STALENESS_QUESTIONS: JevQuestions = tsQuestionSet('context-pruning');
-
-/** Point "ralph-verdict" (ticket 08): Noul over the completion claim. */
-const VERDICT_QUESTIONS: JevQuestions = tsQuestionSet('ralph-verdict');
-
-/** Point "task-size" (ticket 09): Choice over small/medium/large. */
-const TASK_SIZE_QUESTIONS: JevQuestions = tsQuestionSet('task-size');
-
-/**
- * Advisory points (ticket 12) — off/shadow only. Answers are context-only
- * and never gate behavior.
- */
-
-/** Point "slop-warning" (ticket 12): Noul over one tool input. */
-const SLOP_WARNING_QUESTIONS: JevQuestions = tsQuestionSet('slop-warning');
-
-/** Point "simplifier-trigger" (ticket 12): Noul over one change. */
-const SIMPLIFIER_TRIGGER_QUESTIONS: JevQuestions = tsQuestionSet('simplifier-trigger');
-
 export interface JudgmentPointDefinition {
   /** Resolver key (the `point` argument) - also the registry key. */
   name: string;
   /**
-   * Question sets for this point, in resolver-call order. Most points have
-   * exactly one; loop-continuation resolves once per question (Noul, Score),
-   * so it declares two. Every set is read from the judgment-point registry.
+   * Question sets for this point, in resolver-call order. Every set is read
+   * from the judgment-point registry.
    */
   questions: readonly (JevQuestions | (() => JevQuestions))[];
   /** Gate-type points (true) wait on the Jev verdict; detector-type do not. */
@@ -103,23 +64,7 @@ export function defineJudgmentPoint(definition: {
 
 /** The judgment-point registry: name -> declaration. */
 export const JUDGMENT_POINTS: Readonly<Record<JudgmentPointName, JudgmentPointDefinition>> = {
-  intent: defineJudgmentPoint({ name: 'intent', questions: INTENT_QUESTIONS, blocking: false }),
-  'loop-continuation': defineJudgmentPoint({
-    name: 'loop-continuation',
-    questions: [NOUL_QUESTIONS, SCORE_QUESTIONS],
-    blocking: true,
-  }),
-  'skill-trigger': defineJudgmentPoint({ name: 'skill-trigger', questions: SKILL_TRIGGER_TS_QUESTIONS, blocking: false }),
   'model-routing': defineJudgmentPoint({ name: 'model-routing', questions: MODEL_ROUTING_QUESTIONS, blocking: false }),
-  'context-pruning': defineJudgmentPoint({ name: 'context-pruning', questions: STALENESS_QUESTIONS, blocking: false }),
-  'ralph-verdict': defineJudgmentPoint({ name: 'ralph-verdict', questions: VERDICT_QUESTIONS, blocking: true }),
-  'task-size': defineJudgmentPoint({ name: 'task-size', questions: TASK_SIZE_QUESTIONS, blocking: false }),
-  'slop-warning': defineJudgmentPoint({ name: 'slop-warning', questions: SLOP_WARNING_QUESTIONS, blocking: false }),
-  'simplifier-trigger': defineJudgmentPoint({
-    name: 'simplifier-trigger',
-    questions: SIMPLIFIER_TRIGGER_QUESTIONS,
-    blocking: false,
-  }),
 };
 
 /** Look up a declared judgment point. */
@@ -141,8 +86,7 @@ export interface RecordJudgmentCall<T> {
    * For judgment points with non-primitive twins, this should return the comparable primitive
    * (boolean for noul, string for choice, number for score). */
   mapHeuristic?: (twinResult: T, questionSet?: number) => unknown;
-  /** Index into the point's question sets (loop-continuation's Score call uses 1).
-   * Provided to mapHeuristic to allow conditional extraction of the right field. */
+  /** Index into the point's question sets. Provided to mapHeuristic to allow conditional extraction of the right field. */
   questionSet?: number;
   /** Ids of the hook call for the log line (OMC_JEV_LOG_CONTEXT); see ResolveJudgmentArgs.logContext. */
   logContext?: unknown;
