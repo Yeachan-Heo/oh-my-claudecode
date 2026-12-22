@@ -475,6 +475,19 @@ describe('document_read on xlsx files: sheets with sparse cells', () => {
     expect(result.text).toContain('next_offset:');
   });
 
+  it('keeps the columns of a row whose first, middle or last cell is empty', async () => {
+    const path = writeFile(
+      'gaps.xlsx',
+      buildZip(sheetWorkbook(
+        '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row><row r="2"><c r="B2" t="s"><v>0</v></c></row>',
+        '<si><t>a</t></si><si><t>c</t></si>',
+      )),
+    );
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| a |  | c |\n| --- | --- | --- |\n|  | a |  |');
+  });
+
   it('writes a header wider than 1024 columns as a list, because a value sits far to the right', async () => {
     const path = writeFile(
       'far.xlsx',
@@ -873,6 +886,13 @@ describe('document_read on epub files', () => {
       offset = Number(next[1]);
     }
     expect(seen).toEqual(Array.from({ length: 100 }, (_, n) => String(n)));
+  });
+
+  it('keeps a data table whose cells hold a paragraph as a table, and an empty cell keeps its column', async () => {
+    const chapter = xhtml('<table><tr><th>Dawka</th><th>Lek</th></tr><tr><td><p>200</p></td><td></td></tr><tr><td><p>5</p></td><td><p>Ibuprofen</p></td></tr></table>');
+    const result = await readTool(epubOf('data-cells.epub', chapter));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| Dawka | Lek |\n| --- | --- |\n| 200 |  |\n| 5 | Ibuprofen |');
   });
 
   it('reads the caption of a table before its rows', async () => {

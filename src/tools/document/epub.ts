@@ -111,7 +111,7 @@ function readBlocks(el: XmlElement, out: Document): void {
     }
     addInline(out, inline);
     inline = '';
-    if (child.name === 'table' && !holdsCellBlock(child)) addDataTable(out, child);
+    if (child.name === 'table' && !isLayoutTable(child)) addDataTable(out, child);
     else if (elements(child).some(holdsBlock)) readBlocks(child, out);
     else addBlock(out, child);
   }
@@ -124,14 +124,23 @@ function holdsBlock(el: XmlElement): boolean {
 }
 
 /**
- * Whether a cell of the table holds a block, such as a paragraph. A table of that kind is a layout table: it is read block
- * by block, cell by cell, so that every paragraph has an offset of its own.
+ * Whether a table is a layout table: a cell of it holds more than one block, or a block other than a paragraph (a heading,
+ * a list, a nested table). A layout table is read block by block, so every paragraph has an offset of its own. A cell that
+ * holds text or a single paragraph is a data cell.
  */
-function holdsCellBlock(table: XmlElement): boolean {
-  return [...descendants(table, 'td'), ...descendants(table, 'th')].some((cell) => elements(cell).some(holdsBlock));
+function isLayoutTable(table: XmlElement): boolean {
+  return [...descendants(table, 'td'), ...descendants(table, 'th')].some((cell) => {
+    const blocks = blocksIn(cell);
+    return blocks.length > 1 || blocks.some((block) => block.name !== 'p');
+  });
 }
 
-/** A table whose cells hold text only: its caption is a text unit before its rows, which are row units. */
+/** The block elements under an element, at any depth, in document order. */
+function blocksIn(el: XmlElement): XmlElement[] {
+  return elements(el).flatMap((child) => (BLOCK_NAMES.has(child.name) ? [child, ...blocksIn(child)] : blocksIn(child)));
+}
+
+/** A table: its caption is a text unit before its rows, which are row units. Its cells hold text or one paragraph each. */
 function addDataTable(out: Document, table: XmlElement): void {
   for (const caption of elements(table)) {
     if (caption.name === 'caption') addBlock(out, caption);

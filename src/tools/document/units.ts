@@ -140,10 +140,13 @@ export function markdownTable(rows: string[][]): string {
   return [line(header), divider, ...body.map(line)].join('\n');
 }
 
-/** The bytes of the cells of a row, escaped as they are in a table. */
+/**
+ * The bytes of the cells of a row, escaped as they are in a table. A row read from a sheet is sparse: a column nobody wrote
+ * is a hole of the array, and it counts as an empty cell.
+ */
 function cellsBytes(cells: string[]): number {
   let bytes = 0;
-  for (const cell of cells) bytes += Buffer.byteLength(escapeCell(cell));
+  for (let index = 0; index < cells.length; index++) bytes += Buffer.byteLength(escapeCell(cells[index] ?? ''));
   return bytes;
 }
 
