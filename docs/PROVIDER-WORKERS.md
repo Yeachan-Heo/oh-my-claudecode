@@ -58,7 +58,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `advisor.claudeBinary`, `advisor.commandName`, `advisor.defaultModel`, `advisor.models`, `advisor.timeoutSeconds`, `advisor.roleFile` | path or null, string, string, string[], integer, path or null | null, `provider-advisor`, `opus`, `["opus","sonnet","fable"]`, `600`, null | Advisor consultation (see the advisor chapter). |
 | `advisor.limits.perTask`, `advisor.limits.perGroup`, `advisor.limits.topSlots`, `advisor.limits.queueWaitMs` | integer | `4`, `4`, `2`, `15000` | Consultation limit per task and per group, top-model bucket slots and the wait in its queue. |
 | `rescue.mode`, `rescue.threshold`, `rescue.advisorLimit` | `off`, `shadow`, `active`; integers | `off`, `2`, `2` | Rescue hooks. |
-| `batch.baseUrl`, `batch.wireApi`, `batch.apiKeyEnv` | URL or null, string or null, variable name or null | null, null, null | Batch engine (see the batch chapter). |
+| `batch.baseUrl`, `batch.wireApi`, `batch.apiKeyEnv` | https URL, or http URL for a loopback host, or null; string or null; variable name or null | null, null, null | Batch engine (see the batch chapter). |
 
 Key sources are read only by `provider-key-helper.cjs`, in memory, and are never printed. Error messages name fields, never key values or key file paths.
 
