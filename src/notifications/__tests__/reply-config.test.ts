@@ -120,6 +120,33 @@ describe("reply config", () => {
     expect(getReplyConfig()).toBeNull();
   });
 
+  it("starts the reply side for Teams alone, on the OMC_TEAMS switch", async () => {
+    delete process.env.OMC_WHATSAPP_CLOUD;
+    process.env.OMC_TEAMS = "1";
+    mockConfigFile({ notifications: { enabled: true, reply: { enabled: true } } });
+
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()).not.toBeNull();
+  });
+
+  it("starts the reply side for WhatsApp Cloud alone, on the OMC_WHATSAPP_CLOUD switch", async () => {
+    delete process.env.OMC_TEAMS;
+    process.env.OMC_WHATSAPP_CLOUD = "1";
+    mockConfigFile({ notifications: { enabled: true, reply: { enabled: true } } });
+
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()).not.toBeNull();
+  });
+
+  it("stays off for Teams and WhatsApp Cloud switches that are not exactly 1", async () => {
+    process.env.OMC_TEAMS = "0";
+    process.env.OMC_WHATSAPP_CLOUD = "true";
+    mockConfigFile({ notifications: { enabled: true, reply: { enabled: true } } });
+
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()).toBeNull();
+  });
+
   it("warns when discord-bot is enabled but authorizedDiscordUserIds is empty", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 

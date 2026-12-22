@@ -15,8 +15,8 @@ const SETUP: Record<string, string> = {
     "   from that conversation.",
     "6. Allow senders in OMC_TEAMS_ALLOWED_USERS as <tenant id>:<AAD object id>, for example tenant-guid:user-object-guid.",
     "   A bare AAD object id matches nothing.",
-    "7. The inbound side runs in the reply daemon, which starts only when notifications.reply.enabled is true. A Teams-only",
-    "   setup must set it too.",
+    "7. The inbound side runs in the reply daemon. It starts when notifications.enabled and notifications.reply.enabled are",
+    "   true in .omc-config.json. Besides these two, a Teams-only setup needs only OMC_TEAMS=1.",
     "8. GET /health on the same address answers ok, for checking the tunnel. Check the credentials with:",
     "   node scripts/notify-probe.mjs teams",
   ].join("\n"),
@@ -30,8 +30,9 @@ const SETUP: Record<string, string> = {
     "4. Allow senders by number in OMC_WHATSAPP_CLOUD_ALLOWED_USERS. Without a listed sender nothing is injected.",
     "5. Optional: OMC_WHATSAPP_CLOUD_HOST and OMC_WHATSAPP_CLOUD_PORT (default 127.0.0.1:8652), OMC_WHATSAPP_CLOUD_API_VERSION (default v20.0).",
     "6. Free-form messages reach a customer only inside the 24 hour window after their last message.",
-    "7. The inbound side runs in the reply daemon, which starts only when notifications.reply.enabled is true. Check the",
-    "   credentials with: node scripts/notify-probe.mjs whatsapp-cloud",
+    "7. The inbound side runs in the reply daemon. It starts when notifications.enabled and notifications.reply.enabled are",
+    "   true in .omc-config.json. Besides these two, a WhatsApp Cloud-only setup needs only OMC_WHATSAPP_CLOUD=1. Check the credentials with:",
+    "   node scripts/notify-probe.mjs whatsapp-cloud",
   ].join("\n"),
 };
 
