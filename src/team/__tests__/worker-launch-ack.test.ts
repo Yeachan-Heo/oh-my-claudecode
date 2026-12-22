@@ -2281,6 +2281,38 @@ describe('worker launch acknowledgement', () => {
     expect(existsSync(launchAttempt.currentPath)).toBe(false);
   });
 
+  it.runIf(process.platform !== 'win32')('refuses to execute a provider without a stored attestation when the switch was on at launch', async () => {
+    const launchAttempt = await attempt();
+    const binDir = join(cwd, 'bin');
+    await mkdir(binDir);
+    const binary = join(binDir, 'codex');
+    const marker = join(cwd, 'provider-ran');
+    await writeFile(binary, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 0\n`);
+    chmodSync(binary, 0o755);
+    vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+    const spec = buildWorkerLaunchBootstrapSpec(launchAttempt, [binary], cwd);
+    vi.unstubAllEnvs();
+    expect(spec.binary_attestation_required).toBe(true);
+    const bootstrap = runWorkerLaunchBootstrap(spec);
+    await vi.waitFor(() => expect(existsSync(launchAttempt.ackPath)).toBe(true), { timeout: 2_000, interval: 5 });
+    const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8')) as Record<string, unknown>;
+    await writeFile(launchAttempt.decisionPath, JSON.stringify({
+      ...expected,
+      kind: 'worker_launch_decision',
+      decision: 'accepted',
+      reason: 'fixture_provider_authority',
+      written_at: new Date().toISOString(),
+    }), 'utf8');
+
+    await expect(bootstrap).resolves.toMatchObject({
+      outcome: 'binary_attestation_failed',
+      error: expect.stringContaining('worker_binary_attestation_failed:codex:attestation_missing'),
+    });
+    expect(existsSync(launchAttempt.startedPath)).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+    await expect(readWorkerLaunchBinaryAttestationFailure(launchAttempt)).resolves.toContain('worker_binary_attestation_failed:codex:attestation_missing');
+  });
+
   it.runIf(process.platform !== 'win32')('retries transient refusal receipt write failures before pre-spawn launch retirement', async () => {
     const launchAttempt = await attempt();
     const binDir = join(cwd, 'bin');
