@@ -241,6 +241,11 @@ export function isSessionEnded(db, session) {
   return metaValue(db, `ended:${session}`) !== null;
 }
 
+/** Removes the end of a session: a resumed session is live again, so the observer does not close it early. */
+export function unmarkSessionEnded(db, session) {
+  db.prepare('DELETE FROM meta WHERE key = ?').run(`ended:${session}`);
+}
+
 /** Unprocessed events of a session. */
 export function pendingCount(db, session) {
   return Number(db.prepare('SELECT COUNT(*) AS n FROM events WHERE processed = 0 AND session = ?').get(session).n);

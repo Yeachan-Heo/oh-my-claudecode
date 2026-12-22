@@ -52,3 +52,27 @@ export function observationRows(db: EventsDb, limit?: number): ObservationRow[];
 
 /** Summaries, newest first. */
 export function summaryRows(db: EventsDb, limit?: number): SummaryRow[];
+
+/** Failed observer calls of a session since its last answered call. */
+export function failuresUsed(db: EventsDb, session: string): number;
+
+/** Counts one failed observer call for a session. */
+export function addFailure(db: EventsDb, session: string): void;
+
+/** Clears the failed calls of a session: after an answered call, or when its events are dropped. */
+export function clearFailures(db: EventsDb, session: string): void;
+
+/** Records that a session has ended (the SessionEnd hook). The observer then processes its partial batch. */
+export function markSessionEnded(db: EventsDb, session: string): void;
+
+/** Removes the end of a session: a resumed session is live again. */
+export function unmarkSessionEnded(db: EventsDb, session: string): void;
+
+/** Whether the SessionEnd hook recorded the end of a session. */
+export function isSessionEnded(db: EventsDb, session: string): boolean;
+
+/** Unprocessed events of a session. */
+export function pendingCount(db: EventsDb, session: string): number;
+
+/** Time of the newest event of a session, processed or not, or 0. */
+export function lastEventTime(db: EventsDb, session: string): number;

@@ -1,10 +1,11 @@
 /**
  * Memory bridge (PreToolUse): when a call reads the native memory folder of Claude Code, or calls another server's memory tool,
  * the observation index of the project is added to the context of that call. Calls of OMC's own tools are left out: they already
- * read the same store. Only with OMC_OBSERVATIONS=1. Each session gets the same index once, and again only when it changed.
+ * read the same store. Only with OMC_OBSERVATIONS=1. Each session gets the same index once, and again when it changed or after a
+ * compaction (see clearBridgeContext).
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { observationIndexLines } from './observation-index.mjs';
@@ -98,15 +99,33 @@ export function bridgeContext({ toolName, toolInput, env = process.env, claudeDi
   return `${BRIDGE_FRAME}\n${index}\n</observation-evidence>`;
 }
 
+// The file that keeps the digest of the last block added to a session, in the observation state folder.
+function bridgeRecordPath(omcRoot, sessionId) {
+  return join(dirname(eventsDbPath(omcRoot)), `bridge-${createHash('sha256').update(sessionId).digest('hex').slice(0, 32)}.txt`);
+}
+
 /**
- * Whether the context is new for its session: the same block is added once per session, and again only when it changed. The digest
- * of the last block of each session is kept in the observation state folder. Without a session id nothing is kept and the block
- * is always new.
+ * Forgets the block last added to a session, so its next memory call adds the index again. SessionStart calls it after a compaction,
+ * which drops the added block from the context. Without a session id there is no record.
+ */
+export function clearBridgeContext({ omcRoot, sessionId }) {
+  if (typeof sessionId !== 'string' || sessionId === '') return;
+  try {
+    rmSync(bridgeRecordPath(omcRoot, sessionId), { force: true });
+  } catch {
+    // Without the removal the block stays out until the index changes: the record is only a repeat guard.
+  }
+}
+
+/**
+ * Whether the context is new for its session: the same block is added once per session, and again when it changed or after a
+ * compaction (see clearBridgeContext). The digest of the last block of each session is kept in the observation state folder. Without
+ * a session id nothing is kept and the block is always new.
  */
 export function isNewBridgeContext({ omcRoot, sessionId, context }) {
   if (typeof sessionId !== 'string' || sessionId === '') return true;
   const digest = createHash('sha256').update(context).digest('hex');
-  const record = join(dirname(eventsDbPath(omcRoot)), `bridge-${createHash('sha256').update(sessionId).digest('hex').slice(0, 32)}.txt`);
+  const record = bridgeRecordPath(omcRoot, sessionId);
   try {
     if (readFileSync(record, 'utf8') === digest) return false;
   } catch {
