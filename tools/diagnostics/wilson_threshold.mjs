@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // Threshold rule with a Wilson lower bound, a minimum support and a "no threshold" result.
 //
-// Offline measurement over a TSV file of outcome labels (the output of jev_outcome_labels.mjs, or any
-// file with the same columns). No network, no keys, no reading of live logs: the input is always given
+// Offline measurement over a TSV file of labelled rows (any file with the columns described below). No network, no keys, no reading of live logs: the input is always given
 // with --input. It is a standalone diagnostic run by hand. It does not change OMC behaviour and is not
 // shipped in the npm package (tools/ is not in the "files" list of package.json).
 //

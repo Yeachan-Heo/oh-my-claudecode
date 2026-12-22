@@ -281,8 +281,7 @@ Output files: `--tsv` and `--json` open the given path for writing, so an existi
 
 # Wilson threshold
 
-`wilson_threshold.mjs` applies a threshold rule to a TSV of outcome labels (the output of `jev_outcome_labels.mjs`, or any file
-with the same columns): a Wilson lower bound against a target, a minimum support, and a `no threshold` result that is valid, not an error.
+`wilson_threshold.mjs` applies a threshold rule to a TSV of labelled rows (any file with the columns listed under Input format): a Wilson lower bound against a target, a minimum support, and a `no threshold` result that is valid, not an error.
 It is a standalone diagnostic run by hand. It does not change OMC behaviour and is not shipped in the npm package.
 
 ## Requirements and usage
@@ -394,37 +393,6 @@ an input file that is missing, a directory, unreadable or not valid UTF-8, and t
 - The output holds only these identifiers and numbers. Standard error carries counts: rows read and skipped per reason, requests per
   endpoint, failures per kind, and requests that took more than 2000 ms or timed out. A failure also names the option or the input file
   and the reason. Neither carries the state, an answer, a reply body or a key.
-
-# Jev outcome labels
-
-`jev_outcome_labels.mjs` labels the outcome of each denial of an agent type (`deny` in `agent-type.jsonl`) from the next `agent-type` row of the same session: `executed`, `ignored` or `undetermined`. The label measures behaviour (the agent changed its type after the denial); it is not a verdict on whether the denial was right.
-It is a standalone diagnostic run by hand. It does not change OMC behaviour and is not shipped in the npm package.
-
-## Requirements and usage
-
-- Node 20 or later, built-in modules only.
-- Journal files that cannot be read stop the run with exit 2 and a message that names the path; they are never left out of the counts.
-
-```
-node tools/diagnostics/jev_outcome_labels.mjs --journal <journal dir> [--from <ISO>] [--to <ISO>] [--session <id>] [--tsv <file>] [--json]
-```
-
-| Option | Meaning |
-|---|---|
-| `--journal <dir>` | directory with `agent-type.jsonl` (required) and `applied.jsonl` (optional), plus rotated files named `<name>-YYYYMMDD-HHmmss.jsonl` or `<name>-YYYYMMDD-HHmmss-<pid>.jsonl` (UTC) |
-| `--from`, `--to` | period filter on `ts` |
-| `--session <id>` | the decision timeline of one session (applied and agent-type rows, in `ts` order) instead of the summary |
-| `--tsv <file>` | the labelled rows as TSV, the input of `wilson_threshold.mjs` (columns `result`, `confidence`, `mode`, `point`, `spec_version`, `jev_model`, `session`, `ts`); `confidence`, `spec_version` and `jev_model` are always empty, because the enforcer rows carry none of them; rows with mode `shadow` are not written |
-| `--json` | JSON output |
-
-Exit codes: `0` valid run, `2` argument or input error, including a `--journal` directory or a journal file in it that cannot be read, and a `--journal` directory without a readable `agent-type.jsonl`.
-
-## Label rules
-
-- `undetermined` (denials): no `session_id`, no next row of the same session, or an unreadable `ts`. Outside the denominator of the executed share.
-- Agent-type denials take the label from the next `agent-type` row of the same session (and the same `agent_id`, when the deny row has one): `allow` = executed, `deny` or `would-deny` = ignored, `unparsed` or any other value = undetermined.
-- Rows with `mode` `breaker`, `limit` or `degraded` get no label and are counted separately. `would-deny` rows stay out of the TSV.
-- Sample-size markers: 20 labels (`DEEP`) and 30 labels (`min_support`); below 30 the executed share is reported as `too little data`.
 
 # Tool call repeats
 

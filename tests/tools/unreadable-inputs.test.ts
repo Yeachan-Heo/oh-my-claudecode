@@ -257,10 +257,6 @@ const DIR_ENTRIES: DirEntry[] = [
     tool: 'decision_outcome_join.py', runner: 'python', option: '--journal', args: (dir) => ['--journal', dir, '--transcripts', sharedProjects],
     files: { 'applied.jsonl': APPLIED_ROW, 'applied-20261114-080000.jsonl': APPLIED_ROW, 'shadow.jsonl': '' },
   },
-  {
-    tool: 'jev_outcome_labels.mjs', runner: 'node', option: '--journal', args: (dir) => ['--journal', dir, '--json'],
-    files: { 'applied.jsonl': APPLIED_ROW, 'applied-20261114-080000.jsonl': APPLIED_ROW, 'agent-type.jsonl': '' },
-  },
   { tool: 'empty_results.py', runner: 'python', option: '--teams', args: (dir) => ['--teams', dir], files: {} },
   // `--dir` stops the run when it cannot be read, also when `--file` names a good journal beside it (the default directory may not exist).
   {
