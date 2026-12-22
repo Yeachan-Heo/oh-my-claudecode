@@ -2,12 +2,13 @@ import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InboundMessage } from "../../inbound-router.js";
 import {
   runWhatsAppInbound,
   sendWhatsApp,
   whatsAppInbound,
+  whatsAppReconnectDelay,
   type BaileysModule,
   type BaileysSocket,
 } from "../../platforms/whatsapp.js";
@@ -56,50 +57,62 @@ describe("whatsapp inbound mapping", () => {
   });
 });
 
-interface FakeBaileys {
-  module: BaileysModule;
-  listeners: Map<string, (payload: unknown) => void>;
-  sent: Array<{ jid: string; content: { text: string } }>;
+interface FakeSocket extends BaileysSocket {
+  /** Listeners the adapter attached to this socket, by event. */
+  listeners: Map<string, Array<(payload: unknown) => void>>;
   ended: number;
+  /** Delivers a Baileys event to the listeners currently attached to this socket. */
+  emit(event: string, payload: unknown): void;
 }
 
-function fakeBaileys(): FakeBaileys {
-  const listeners = new Map<string, (payload: unknown) => void>();
+interface FakeBaileys {
+  module: BaileysModule;
+  /** Every socket the adapter opened, in order. */
+  sockets: FakeSocket[];
+  sent: Array<{ jid: string; content: { text: string } }>;
+}
+
+function fakeBaileys(options: { autoOpen?: boolean } = {}): FakeBaileys {
+  const sockets: FakeSocket[] = [];
   const sent: FakeBaileys["sent"] = [];
-  let ended = 0;
-  const socket: BaileysSocket = {
-    ev: {
-      on: (event, listener) => {
-        listeners.set(event, listener);
-        // A connection opens after the listener is attached, as Baileys reports it.
-        if (event === "connection.update") queueMicrotask(() => listener({ connection: "open" }));
-      },
-    },
-    sendMessage: async (jid, content) => {
-      sent.push({ jid, content });
-      return {};
-    },
-    end: () => {
-      ended++;
-    },
-  };
   const module: BaileysModule = {
-    makeWASocket: () => socket,
+    makeWASocket: () => {
+      const listeners = new Map<string, Array<(payload: unknown) => void>>();
+      const socket: FakeSocket = {
+        listeners,
+        ended: 0,
+        ev: {
+          on: (event, listener) => {
+            listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+            // A connection opens after the listener is attached, as Baileys reports it.
+            if (event === "connection.update" && options.autoOpen) queueMicrotask(() => listener({ connection: "open" }));
+          },
+          removeAllListeners: (event) => {
+            listeners.delete(event);
+          },
+        },
+        sendMessage: async (jid, content) => {
+          sent.push({ jid, content });
+          return {};
+        },
+        end: () => {
+          socket.ended++;
+        },
+        emit: (event, payload) => {
+          for (const listener of listeners.get(event) ?? []) listener(payload);
+        },
+      };
+      sockets.push(socket);
+      return socket;
+    },
     useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => undefined }),
     DisconnectReason: { loggedOut: 401 },
   };
-  return {
-    module,
-    listeners,
-    sent,
-    get ended() {
-      return ended;
-    },
-  };
+  return { module, sockets, sent };
 }
 
 describe("whatsapp over Baileys (fake module)", () => {
-  it("delivers messages from allowed senders on a notify upsert and ignores other upsert types", async () => {
+  it("hands every text message from a notify upsert to the listener, unknown senders included, and ignores other upsert types", async () => {
     const fake = fakeBaileys();
     const received: InboundMessage[] = [];
     const controller = new AbortController();
@@ -110,35 +123,66 @@ describe("whatsapp over Baileys (fake module)", () => {
       },
       signal: controller.signal,
       log: noop,
-      senderAllowed: (senderId) => senderId === "15550001@s.whatsapp.net",
       loadModule: async () => fake.module,
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
-    const upsert = fake.listeners.get("messages.upsert");
-    upsert?.({
+    const socket = fake.sockets[0];
+    socket.emit("messages.upsert", {
       type: "append",
       messages: [{ key: { remoteJid: "15550001@s.whatsapp.net", fromMe: false, id: "old" }, message: { conversation: "old" } }],
     });
-    upsert?.({
+    socket.emit("messages.upsert", {
       type: "notify",
       messages: [
         { key: { remoteJid: "15550001@s.whatsapp.net", fromMe: false, id: "n1" }, message: { conversation: "hi" } },
         { key: { remoteJid: "15559999@s.whatsapp.net", fromMe: false, id: "n2" }, message: { conversation: "spam" } },
       ],
     });
-    expect(received.map((message) => message.messageId)).toEqual(["n1"]);
+    expect(received.map((message) => [message.messageId, message.senderId])).toEqual([
+      ["n1", "15550001@s.whatsapp.net"],
+      ["n2", "15559999@s.whatsapp.net"],
+    ]);
     controller.abort();
     await run;
-    expect(fake.ended).toBeGreaterThan(0);
+    expect(socket.ended).toBe(1);
+  });
+
+  it("writes the pairing code as owner-only text, logs its path, removes it when the connection opens and closes the socket on abort", async () => {
+    const authDir = join(dir, "wa-qr");
+    const fake = fakeBaileys();
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir, homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const socket = fake.sockets[0];
+    const file = join(authDir, "qr.txt");
+    socket.emit("connection.update", { qr: "2@pairing-ref" });
+    expect(readFileSync(file, "utf-8")).toBe("2@pairing-ref");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(statSync(authDir).mode & 0o777).toBe(0o700);
+    expect(logs.some((line) => line.includes(file))).toBe(true);
+    expect(logs.some((line) => line.includes("2@pairing-ref"))).toBe(false);
+    socket.emit("connection.update", { connection: "open" });
+    expect(existsSync(file)).toBe(false);
+    controller.abort();
+    await run;
+    expect(socket.ended).toBe(1);
+    expect(socket.listeners.size).toBe(0);
   });
 
   it("sends one text to the home chat and closes the socket", async () => {
-    const fake = fakeBaileys();
+    const fake = fakeBaileys({ autoOpen: true });
     const env = { OMC_WHATSAPP_AUTH_DIR: dir, OMC_WHATSAPP_HOME_CHANNEL: "15550001@s.whatsapp.net" };
     const result = await sendWhatsApp({ event: "session-stop", sessionId: "s", message: "done" } as never, env, async () => fake.module);
     expect(result).toEqual({ platform: "whatsapp", success: true });
     expect(fake.sent).toEqual([{ jid: "15550001@s.whatsapp.net", content: { text: "done" } }]);
-    expect(fake.ended).toBe(1);
+    expect(fake.sockets[0].ended).toBe(1);
   });
 
   it("reports a clear error when the package cannot be loaded", async () => {
@@ -159,6 +203,84 @@ describe("whatsapp over Baileys (fake module)", () => {
       throw new Error("must not load");
     });
     expect(result.error).toContain("OMC_WHATSAPP_HOME_CHANNEL");
+  });
+});
+
+describe("whatsapp reconnect (fake timers)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Lets the promise callbacks queued by the adapter run; the clock does not move. */
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  it("doubles the reconnect pause from one second and caps it at one minute", () => {
+    expect([0, 1, 2, 3].map((failures) => whatsAppReconnectDelay(failures))).toEqual([1000, 2000, 4000, 8000]);
+    expect(whatsAppReconnectDelay(10)).toBe(60_000);
+  });
+
+  it("closes a dropped socket and its listeners, then opens a new one after a pause that doubles", async () => {
+    const fake = fakeBaileys();
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-reconnect"), homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    expect(fake.sockets).toHaveLength(1);
+
+    fake.sockets[0].emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 428 } } } });
+    await settle();
+    expect(fake.sockets[0].ended).toBe(1);
+    expect(fake.sockets[0].listeners.size).toBe(0);
+    await vi.advanceTimersByTimeAsync(999);
+    await settle();
+    expect(fake.sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    expect(logs.some((line) => line.includes("reconnecting in 1 s"))).toBe(true);
+
+    fake.sockets[1].emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 440 } } } });
+    await settle();
+    await vi.advanceTimersByTimeAsync(1999);
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(fake.sockets).toHaveLength(3);
+    expect(logs.some((line) => line.includes("reconnecting in 2 s"))).toBe(true);
+
+    controller.abort();
+    await run;
+    expect(fake.sockets[2].ended).toBe(1);
+  });
+
+  it("does not reconnect after a logout and logs that the session must be paired again", async () => {
+    const fake = fakeBaileys();
+    const logs: string[] = [];
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-logout"), homeChannel: undefined },
+      onMessage: noop,
+      signal: new AbortController().signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    fake.sockets[0].emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 401 } } } });
+    await run;
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    expect(fake.sockets).toHaveLength(1);
+    expect(logs.some((line) => line.includes("logged out") && line.includes("pair again"))).toBe(true);
   });
 });
 
@@ -263,7 +385,6 @@ describe("zalo personal session (fake zca-js)", () => {
       onMessage: noop,
       signal: controller.signal,
       log: (message) => logs.push(message),
-      senderAllowed: () => true,
       loadModule: async () => fake.module,
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -278,7 +399,7 @@ describe("zalo personal session (fake zca-js)", () => {
     expect(fake.stopped).toBe(1);
   });
 
-  it("reuses the stored credentials on a later start without a new QR scan", async () => {
+  it("reuses the stored credentials on a later start without a new QR scan and hands every sender to the listener", async () => {
     const authDir = join(dir, "zalo-reuse");
     const first = fakeZca();
     const env = { OMC_ZALO_PERSONAL_AUTH_DIR: authDir };
@@ -288,7 +409,6 @@ describe("zalo personal session (fake zca-js)", () => {
       onMessage: noop,
       signal: firstController.signal,
       log: noop,
-      senderAllowed: () => true,
       loadModule: async () => first.module,
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -305,7 +425,6 @@ describe("zalo personal session (fake zca-js)", () => {
       },
       signal: controller.signal,
       log: noop,
-      senderAllowed: (senderId) => senderId === "u1",
       loadModule: async () => second.module,
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -313,7 +432,10 @@ describe("zalo personal session (fake zca-js)", () => {
     expect(second.loginCalls).toEqual([{ imei: "imei-1", cookie: [], userAgent: "ua" }]);
     second.messageHandler?.({ isSelf: false, threadId: "t1", data: { msgId: "z9", content: "ok", uidFrom: "u1" } });
     second.messageHandler?.({ isSelf: false, threadId: "t1", data: { msgId: "z10", content: "no", uidFrom: "u2" } });
-    expect(received.map((message) => message.messageId)).toEqual(["z9"]);
+    expect(received.map((message) => [message.messageId, message.senderId])).toEqual([
+      ["z9", "u1"],
+      ["z10", "u2"],
+    ]);
     controller.abort();
     await run;
   });
@@ -328,7 +450,6 @@ describe("zalo personal session (fake zca-js)", () => {
       onMessage: noop,
       signal: controller.signal,
       log: noop,
-      senderAllowed: () => true,
       loadModule: async () => seed.module,
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -366,7 +487,6 @@ describe("zalo personal pairing and listener errors (fake zca-js)", () => {
       onMessage: noop,
       signal: controller.signal,
       log: (message) => logs.push(message),
-      senderAllowed: () => true,
       loadModule: async () => fake.module,
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -390,7 +510,6 @@ describe("zalo personal pairing and listener errors (fake zca-js)", () => {
       onMessage: noop,
       signal: controller.signal,
       log: (message) => logs.push(message),
-      senderAllowed: () => true,
       loadModule: async () => fake.module,
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -411,7 +530,6 @@ describe("zalo personal pairing and listener errors (fake zca-js)", () => {
       onMessage: noop,
       signal: controller.signal,
       log: (message) => logs.push(message),
-      senderAllowed: () => true,
       loadModule: async () => fake.module,
     });
     await new Promise((resolve) => setTimeout(resolve, 20));

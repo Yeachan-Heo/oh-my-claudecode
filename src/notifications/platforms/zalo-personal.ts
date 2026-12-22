@@ -2,7 +2,8 @@
  * Zalo personal-account adapter over zca-js, an unofficial client for the personal Zalo API. It is optional: the package
  * is an optionalDependency and is loaded only when OMC_ZALO_PERSONAL=1. The session credentials are kept under
  * OMC_ZALO_PERSONAL_AUTH_DIR (default: the OMC state directory); the first run pairs with a QR code, written to qr.png
- * in that directory (owner-only) and logged by path. Inbound: user and group messages with text from allowed senders. Outbound: text to OMC_ZALO_PERSONAL_HOME_CHANNEL
+ * in that directory (owner-only) and logged by path. Inbound: user and group messages with text, from any sender; the
+ * listener's sender gate and pairing decide who gets an answer. Outbound: text to OMC_ZALO_PERSONAL_HOME_CHANNEL
  * (a thread id), with the thread type set by OMC_ZALO_PERSONAL_HOME_TYPE ("user" or "group", default "user").
  * zca-js is not an official Zalo API; the account can be restricted for automation, and this is stated in the setup notes.
  */
@@ -146,10 +147,9 @@ export async function runZaloPersonalInbound(options: {
   onMessage: InboundHandler;
   signal: AbortSignal;
   log: (message: string) => void;
-  senderAllowed: (senderId: string) => boolean;
   loadModule?: () => Promise<ZcaModule>;
 }): Promise<void> {
-  const { settings, onMessage, signal, log, senderAllowed } = options;
+  const { settings, onMessage, signal, log } = options;
   const zca = await (options.loadModule ?? loadZca)();
   // A session without stored credentials is paired first: the QR code is requested and the scan is logged.
   const api = existsSync(credentialsFile(settings))
@@ -159,7 +159,7 @@ export async function runZaloPersonalInbound(options: {
   api.listener.on("error", (error) => log(`WARN: Zalo personal listener error: ${String(error)}`));
   api.listener.on("message", (payload) => {
     const message = zaloPersonalInbound(payload as RawZaloMessage);
-    if (message && senderAllowed(message.senderId)) void onMessage(message);
+    if (message) void onMessage(message);
   });
   api.listener.start({ retryOnClose: true });
   signal.addEventListener("abort", () => api.listener.stop(), { once: true });
@@ -194,14 +194,6 @@ export const zaloPersonalAdapter: PlatformAdapter = {
   id: "zalo-personal",
   send: (payload) => sendZaloPersonal(payload),
   async startInbound(onMessage, signal, log) {
-    // Loaded here, not imported: inbound.ts reaches this adapter through the registry, so a static import is a cycle.
-    const { senderAllowed } = await import("./inbound.js");
-    await runZaloPersonalInbound({
-      settings: zaloPersonalSettings(),
-      onMessage,
-      signal,
-      log,
-      senderAllowed: (senderId) => senderAllowed("zalo-personal", senderId),
-    });
+    await runZaloPersonalInbound({ settings: zaloPersonalSettings(), onMessage, signal, log });
   },
 };

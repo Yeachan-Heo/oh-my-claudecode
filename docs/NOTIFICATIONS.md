@@ -51,3 +51,35 @@ buzz-acp
 agent process; without it `omc-acp` exits. Headless bridges answer ACP permission requests themselves, so set
 `BUZZ_ACP_AGENT_OWNER` to restrict who can prompt the agent, and run the bridge under a dedicated operating-system
 account. See `docs/ACP.md` for the agent itself.
+
+## WhatsApp (Baileys)
+
+[Baileys](https://github.com/WhiskeySockets/Baileys) is an unofficial multi-device WhatsApp client. It is an optional
+dependency, off unless `OMC_WHATSAPP=1`. WhatsApp can restrict accounts that automate it; use a dedicated number.
+
+Setup:
+
+```bash
+export OMC_WHATSAPP=1
+export OMC_WHATSAPP_AUTH_DIR="/path/to/auth"           # optional: default is the OMC state directory
+export OMC_WHATSAPP_HOME_CHANNEL="15551234567@s.whatsapp.net"  # a JID or a group JID; needed to send
+```
+
+Behaviour:
+
+- Pairing: when the session has no credentials, Baileys reports a pairing code. OMC writes it as text to `qr.txt` in
+  the auth directory (file mode 0600; the directory is created with 0700 and an existing one keeps its mode) and logs
+  the path, never the code. The file is removed when the connection opens. The code is text, not an image: render it
+  with a QR tool, for example `qrencode -t ANSIUTF8 < qr.txt`, and scan it in WhatsApp under Linked devices.
+  Baileys' terminal QR output is no longer used.
+- Inbound: text messages from any number go to the listener. Its sender gate and pairing decide who gets an answer,
+  as for the other chat adapters.
+- Reconnects: a connection that closes for any reason other than a logout reconnects after a pause that starts at one
+  second and doubles up to one minute. A logout (status 401) is not retried; the log says so. To pair again, delete the
+  session files in the auth directory and restart OMC.
+- Limit of sending: a send opens a second connection on the same auth directory. WhatsApp allows one connection per
+  session. Baileys (7.0.0-rc14 source) maps the resulting stream conflict to status 440, so the listener closes and
+  reconnects after its pause, and that reconnect can replace the send connection if it is still open. Inbound is down
+  during that pause; whether messages sent in that window arrive after reconnect was not checked. Neither was the conflict
+  on a live account. OMC has no IPC between sends and the
+  listener, so sends and inbound share one session without coordination.
