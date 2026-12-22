@@ -261,6 +261,7 @@ describe('worker launch acknowledgement', () => {
       );
       expect(spec.binary_attestation_required === true).toBe(switchOn);
       const invocation = buildWindowsSupervisorInvocation(spec, { SystemRoot: 'C:\\Windows' });
+      if (!invocation.stdinPayload) throw new Error('worker_launch_test_supervisor_payload_missing');
       const payload = JSON.parse(invocation.stdinPayload) as { canonical_json: string; authority_digest: string };
       expect(payload.authority_digest).toBe(spec.authority_digest);
       expect(createHash('sha256').update(payload.canonical_json, 'utf8').digest('hex')).toBe(spec.authority_digest);
