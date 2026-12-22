@@ -67,9 +67,14 @@ describe('secret scan', () => {
     expect(scanSecrets('api_key: sk_live_4f9a2b7c')).toContain('assigned-secret');
   });
 
-  it('passes a secret-named word and a link in prose', () => {
+  it('passes a secret-named word and a link in prose written with a colon', () => {
     expect(scanSecrets('DB_PASSWORD: required')).toEqual([]);
-    expect(scanSecrets('ACCESS_TOKEN=https://example.com/docs/tokens')).toEqual([]);
+    expect(scanSecrets('ACCESS_TOKEN: https://example.com/docs/tokens')).toEqual([]);
+  });
+
+  it('flags a value of letters only assigned with =, which the colon form takes as a word', () => {
+    expect(scanSecrets('DB_PASSWORD=supersecret')).toContain('assigned-secret');
+    expect(scanSecrets('ACCESS_TOKEN=https://example.com/docs/tokens')).toContain('assigned-secret');
   });
 
   it('flags a base64 key with a slash inside, which the entropy rule splits apart', () => {

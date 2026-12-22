@@ -18,8 +18,8 @@ const GUARD_TIMEOUT_MS = 120_000;
 const COMMIT_LINK = /github\.com\/[\w.-]+\/[\w.-]+\/(?:commit|blob|tree)\/[0-9a-f]{40}\b/g;
 const TOKEN_RUN = /[A-Za-z0-9+]{32,}/g;
 const ENTROPY_BITS = 4.0;
-/** A value assigned to a name that ends in KEY, TOKEN, SECRET, PASSWORD or PASSWD, as `NAME=value` or `name: value`. */
-const ASSIGNMENT = /\b[A-Za-z_][A-Za-z0-9_]*?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)\s*[:=]\s*["'`]?([^\s"'`,;]{8,})/gi;
+/** A value of 8 characters or more assigned to a name that ends in KEY, TOKEN, SECRET, PASSWORD or PASSWD: `NAME=value` or `name: value`. */
+const ASSIGNMENT = /\b[A-Za-z_][A-Za-z0-9_]*?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)\s*([:=])\s*["'`]?([^\s"'`,;]{8,})/gi;
 /** A base64 run of 40 characters or more; `+` and `/` are the base64 characters that a plain word or path does not use. */
 const BASE64_RUN = /[A-Za-z0-9+/]{40,}={0,2}/g;
 
@@ -60,13 +60,12 @@ function shannonBits(text: string): number {
 }
 
 /**
- * Whether a secret-named assignment carries a value that is not prose. A value of letters only is taken as a word ("password:
- * required"); a URL is a link. Any other value of 8 characters or more counts.
+ * Whether a secret-named assignment carries a value. With `=` every value counts, `DB_PASSWORD=supersecret` included. With `:` a
+ * value of letters only is a word of prose ("password: required"), and a URL is a link; both pass.
  */
 function hasAssignedSecret(text: string): boolean {
-  for (const match of text.matchAll(ASSIGNMENT)) {
-    const value = match[1] ?? '';
-    if (/^[A-Za-z]+$/.test(value) || /^https?:\/\//i.test(value)) continue;
+  for (const [, separator = '', value = ''] of text.matchAll(ASSIGNMENT)) {
+    if (separator === ':' && (/^[A-Za-z]+$/.test(value) || /^https?:\/\//i.test(value))) continue;
     return true;
   }
   return false;
