@@ -349,7 +349,8 @@ describe('session journal: the hooks', () => {
     const jev = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: join(root, 'jev') };
     scenario('s1', join(project, '.omc'));
     mkdirSync(join(root, 'jev', 'compaction-spool'), { recursive: true });
-    writeFileSync(join(root, 'jev', 'compaction-spool', 's1--1.json'), JSON.stringify({
+    // The hook's file name: <session>--<Date.now()>-<base36>.json (hooks/jev-compaction.mjs); readSpool takes only that shape.
+    writeFileSync(join(root, 'jev', 'compaction-spool', `s1--${Date.now()}-k3m9x2q.json`), JSON.stringify({
       event: 'compact', ts: new Date().toISOString(), result: 'jev', agent_id: null, cascade_dropped: 0,
     }));
     expect(sessionStart('compact', { ...ON, ...jev })).not.toContain(JOURNAL_HEADER);
