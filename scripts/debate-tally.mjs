@@ -40,7 +40,7 @@ function readSeat(seat, index) {
   return {
     seat: seat.seat,
     provider,
-    family: FAMILY_BY_PROVIDER[provider] ?? null,
+    family: Object.hasOwn(FAMILY_BY_PROVIDER, provider) ? FAMILY_BY_PROVIDER[provider] : null,
     verdict: malformed ? 'ABSTAIN' : verdict,
     malformed,
   };

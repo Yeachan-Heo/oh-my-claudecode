@@ -127,6 +127,21 @@ describe('debate-tally verdict script', () => {
     expect(run.json.status).toBe('unverified_panel');
   });
 
+  it.each(['constructor', 'toString', '__proto__'])(
+    'treats the inherited name %s as an unknown provider with no family and reports unverified_panel with exit 4',
+    (provider) => {
+      const run = tally([
+        { seat: 'a', provider: 'claude', verdict: 'APPROVE' },
+        { seat: 'b', provider, verdict: 'REJECT' },
+      ]);
+      expect(run.status).toBe(4);
+      expect(run.json.seats[1]).toMatchObject({ provider, family: null });
+      expect(run.json.unknownVendor).toEqual([provider]);
+      expect(run.json.vendors).toEqual(['anthropic']);
+      expect(run.json.status).toBe('unverified_panel');
+    },
+  );
+
   it('exits 2 with a message and no stdout when the seats file is not a seat list', () => {
     const run = tally({ seat: 'a', provider: 'claude', verdict: 'APPROVE' });
     expect(run.status).toBe(2);
