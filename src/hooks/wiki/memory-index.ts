@@ -11,8 +11,8 @@
  */
 
 import { createHash, randomBytes } from 'crypto';
-import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'fs';
-import { join } from 'path';
+import { existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'fs';
+import { basename, dirname, join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getLegacyOmcDir } from '../../utils/paths.js';
 import { FtsUnavailableError, openFtsDatabase, type FtsDatabase } from '../../lib/fts-store.js';
@@ -745,6 +745,54 @@ function removeIndexFiles(path: string): void {
   for (const file of [path, `${path}-journal`, `${path}-wal`, `${path}-shm`]) rmSync(file, { force: true });
 }
 
+/** Temporary files older than this are removed even when their process may still exist. */
+const STALE_TEMP_MS = 60 * 60_000;
+
+/** Copy an index with SQLite's own VACUUM INTO, which reads a consistent snapshot while another process writes. */
+function copyIndex(from: string, to: string): void {
+  const store = openIndexDatabase(from);
+  try {
+    store.db.prepare('VACUUM INTO ?').run(to);
+  } finally {
+    store.close();
+  }
+}
+
+/** Whether a process with this id exists; EPERM means it exists under another user. */
+function processAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Remove the temporary copies `<index>.<pid>.<hex>.tmp`, with their journal files, that a build left behind:
+ * those of a process that no longer runs, and any older than an hour.
+ */
+function removeStaleTempFiles(dbPath: string): void {
+  const dir = dirname(dbPath);
+  const prefix = `${basename(dbPath)}.`;
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue;
+    const match = /^(\d+)\.[0-9a-f]+\.tmp(?:-journal|-wal|-shm)?$/.exec(name.slice(prefix.length));
+    if (!match) continue;
+    const path = join(dir, name);
+    const modified = statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+    if (processAlive(Number(match[1])) && Date.now() - modified < STALE_TEMP_MS) continue;
+    rmSync(path, { force: true });
+  }
+}
+
 /**
  * Build the index into a temporary file and move it over the old one. A same-version index is copied
  * first, so its vector cache survives a rebuild; a forced build starts from nothing, which also drops the
@@ -754,11 +802,20 @@ function removeIndexFiles(path: string): void {
 async function buildIndex(root: string, fingerprint: string, force: boolean): Promise<void> {
   const dbPath = memoryIndexPath(root);
   const docs = await collectMemoryDocs(root);
+  removeStaleTempFiles(dbPath);
   const previous = force ? null : readState(dbPath);
-  const reusable = previous !== null && previous.version === MEMORY_INDEX_SCHEMA_VERSION;
+  let reusable = previous !== null && previous.version === MEMORY_INDEX_SCHEMA_VERSION;
   const tmp = `${dbPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
-    if (reusable) copyFileSync(dbPath, tmp);
+    if (reusable) {
+      try {
+        copyIndex(dbPath, tmp);
+      } catch {
+        // An index that cannot be copied is not reused: the build starts from nothing.
+        removeIndexFiles(tmp);
+        reusable = false;
+      }
+    }
     const store = openIndexDatabase(tmp);
     try {
       const db = store.db;
@@ -767,6 +824,7 @@ async function buildIndex(root: string, fingerprint: string, force: boolean): Pr
         : 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS vectors; DROP TABLE IF EXISTS rejected;');
       for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
       insertDocs(db, docs);
+      db.exec('DELETE FROM vectors WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents); DELETE FROM rejected WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents);');
       await fillVectors(db);
       setMeta(db, 'fingerprint', fingerprint);
       db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);

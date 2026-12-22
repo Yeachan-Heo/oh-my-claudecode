@@ -803,6 +803,21 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(refusedRequests).toBe(refusedSoFar);
   });
 
+  it('drops the vectors of texts that a rebuild no longer holds', async () => {
+    await addPages();
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Release plan', content: 'Canary notes only.', workingDirectory: root });
+    await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    const db = new Database(memoryIndexPath(root), { readonly: true });
+    try {
+      const orphans = db.prepare('SELECT COUNT(*) AS n FROM vectors WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents)').get() as { n: number };
+      expect(orphans.n).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
   it('sends at most 6000 characters of each text to the endpoint', async () => {
     await wikiAddIndexTool.handler({ title: 'Long runbook', content: 'rollout '.repeat(5000), workingDirectory: root });
 
@@ -1036,5 +1051,18 @@ describe('memory index: search tokens, tag case, project memory entries and fall
 
     expect(titles(result.content[0].text)).toEqual(['Rollout']);
     expect(warn.mock.calls.some(call => String(call[0]).includes('memory index unavailable'))).toBe(true);
+  });
+
+  it('removes temporary index files left by a dead build', async () => {
+    await wikiAddTool.handler({ title: 'Rollout', content: 'Gradual rollout.', workingDirectory: root });
+    await searchMemoryWiki(root, 'rollout', { limit: 5 });
+    const stale = `${memoryIndexPath(root)}.999999999.abcdef12.tmp`;
+    writeFileSync(stale, 'left by a build that was killed');
+    await wikiAddTool.handler({ title: 'Lunch', content: 'Soup.', workingDirectory: root });
+
+    const matches = (await searchMemoryWiki(root, 'soup', { limit: 5 }))?.matches ?? [];
+
+    expect(matches.map(match => match.doc.title)).toEqual(['Lunch']);
+    expect(existsSync(stale)).toBe(false);
   });
 });
