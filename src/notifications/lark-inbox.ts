@@ -1,9 +1,11 @@
 /**
- * Owner-local inbox of Lark events. Every event is written before it is injected into a session:
- * `<state>/lark/inbox/<route>/<message_id>.json` (0600, directory 0700). The states are
- * captured -> processing -> replied -> acked. A reply is acknowledged only after the sent reply reads back.
+ * Owner-local inbox of Lark events. The daemon writes every message it routes (OMC_REPLY_ROUTES) before it injects it into
+ * a session, and catch-up writes the messages it reads: `<state>/lark/inbox/<route>/<message_id>.json` (0600, directory
+ * 0700). The states are captured -> processing -> replied -> acked. A reply is acknowledged only after the sent reply
+ * reads back. Replies to the notifications the bot sent are injected without an inbox item.
  */
 
+import { createHash } from "crypto";
 import { chmodSync, mkdirSync, readdirSync, readFileSync } from "fs";
 import { join } from "path";
 import { atomicWriteFileSync } from "../lib/atomic-write.js";
@@ -23,6 +25,8 @@ export interface LarkInboxItem {
   state: LarkInboxState;
   /** Id of the reply that was sent, once the item is replied */
   replyMessageId?: string;
+  /** Id of the document comment a doc_comment item belongs to: the target of `docs reply` */
+  commentId?: string;
 }
 
 export type CapturedLarkEvent = Omit<LarkInboxItem, "state" | "replyMessageId">;
@@ -92,7 +96,14 @@ export function listItems(stateDir: string, route: string): LarkInboxItem[] {
 }
 
 /** Moves an item to the next state; any other move is refused. */
-function advance(stateDir: string, route: string, messageId: string, from: LarkInboxState, to: LarkInboxState, patch: Partial<LarkInboxItem> = {}): LarkInboxItem {
+export function advanceItem(
+  stateDir: string,
+  route: string,
+  messageId: string,
+  from: LarkInboxState,
+  to: LarkInboxState,
+  patch: Partial<LarkInboxItem> = {},
+): LarkInboxItem {
   const item = readItem(stateDir, route, messageId);
   if (item === null) throw new Error(`no inbox item ${messageId} on route ${route}`);
   if (item.state !== from) throw new Error(`inbox item ${messageId} is ${item.state}, expected ${from}`);
@@ -105,7 +116,7 @@ function advance(stateDir: string, route: string, messageId: string, from: LarkI
 export function markProcessing(stateDir: string, route: string, messageId: string): LarkInboxItem {
   const item = readItem(stateDir, route, messageId);
   if (item !== null && item.state === "processing") return item;
-  return advance(stateDir, route, messageId, "captured", "processing");
+  return advanceItem(stateDir, route, messageId, "captured", "processing");
 }
 
 /** Reaction that shows the event is being handled (Lark emoji type). */
@@ -117,8 +128,16 @@ export async function reactProcessing(options: { domain: FeishuDomain; messageId
 }
 
 /**
- * Sends a reply to a processing item and reads the reply back. The item becomes acked only when the readback finds
- * the reply; otherwise it stays replied, and `ackItem` repeats the readback.
+ * Idempotency key of the reply to one item. It depends on the item only, so a retry of the same item sends the same key
+ * and Lark does not take a second message for it.
+ */
+export function replyUuid(messageId: string): string {
+  return createHash("sha256").update(`omc-reply:${messageId}`).digest("hex").slice(0, 40);
+}
+
+/**
+ * Sends a reply to an item and reads the reply back. A captured item goes through processing first. The item becomes
+ * acked only when the readback finds the reply; otherwise it stays replied, and `ackItem` repeats the readback.
  */
 export async function replyItem(options: {
   stateDir: string;
@@ -129,14 +148,15 @@ export async function replyItem(options: {
   text: string;
 }): Promise<LarkInboxItem> {
   const { stateDir, route, messageId, domain, token, text } = options;
-  const item = readItem(stateDir, route, messageId);
-  if (item === null) throw new Error(`no inbox item ${messageId} on route ${route}`);
-  if (item.kind !== "message") throw new Error(`inbox item ${messageId} is a ${item.kind}; only message items get an IM reply`);
+  const existing = readItem(stateDir, route, messageId);
+  if (existing === null) throw new Error(`no inbox item ${messageId} on route ${route}`);
+  if (existing.kind !== "message") throw new Error(`inbox item ${messageId} is a ${existing.kind}; only message items get an IM reply`);
+  const item = existing.state === "captured" ? markProcessing(stateDir, route, messageId) : existing;
   if (item.state !== "processing") throw new Error(`inbox item ${messageId} is ${item.state}; reply needs processing`);
 
-  const replyMessageId = await replyText({ domain, parentMessageId: messageId, text, token });
+  const replyMessageId = await replyText({ domain, parentMessageId: messageId, text, token, uuid: replyUuid(messageId) });
   if (replyMessageId === undefined) throw new Error("Lark did not return the id of the reply");
-  const replied = advance(stateDir, route, messageId, "processing", "replied", { replyMessageId });
+  const replied = advanceItem(stateDir, route, messageId, "processing", "replied", { replyMessageId });
   return (await verifyReplyAndAck(stateDir, route, replied, domain, token)) ?? replied;
 }
 
@@ -144,15 +164,18 @@ export async function replyItem(options: {
 export interface CatchUpResult {
   route: string;
   execute: boolean;
-  /** Messages of the page that were kept: from authorized senders and not from the bot, oldest first */
+  /** Messages read that were kept: from authorized senders and not from an app, oldest first */
   pageSize: number;
-  /** Messages of the page that the inbox does not hold yet */
+  /** Kept messages that the inbox does not hold yet */
   newMessageIds: string[];
-  /** Messages newly written by this call */
+  /** Kept messages newly written by this call */
   captured: number;
-  /** Create time of the newest kept message; the route cursor file takes it with `execute`. Nothing reads that file yet: the command starts from --start. */
+  /**
+   * Create time (ms) of the newest message read, kept or not. The next catch-up can start from it: its seconds are
+   * never later than the message, so a re-read message is dropped as already held.
+   */
   cursorMs: number | null;
-  /** True when Lark reports more pages after this one; they are not read by this call */
+  /** True when Lark reports more pages after the last page read */
   hasMore: boolean;
 }
 
@@ -166,10 +189,14 @@ function textOf(message: FeishuMessage): string {
   }
 }
 
+function isKept(message: FeishuMessage, authorizedOpenIds: string[]): boolean {
+  return message.sender?.sender_type !== "app" && authorizedOpenIds.includes(message.sender?.id ?? "");
+}
+
 /**
- * Reads one ascending page of a chat from startTimeSec into the inbox of a route. Without `execute` it only reports what
- * would be written. With `execute` it first writes every message and reads each one back, and only then moves the
- * route cursor, so a repeated call never duplicates a message id.
+ * Reads the chat from startTimeSec into the inbox of a route. Pages are read in ascending order until one holds a kept
+ * message or Lark has no more pages, so a page of bot or outsider messages does not end the catch-up. Without `execute`
+ * it only reports what would be written. With `execute` it writes every kept message and reads each one back.
  */
 export async function catchUpInbox(options: {
   stateDir: string;
@@ -183,23 +210,32 @@ export async function catchUpInbox(options: {
   execute: boolean;
 }): Promise<CatchUpResult> {
   const { stateDir, route, chatId, domain, token, startTimeSec, authorizedOpenIds, execute } = options;
-  const page = await listMessages({ domain, chatId, startTimeSec, token });
-  const events: CapturedLarkEvent[] = page.items
-    .filter((message) => message.sender?.sender_type !== "app" && authorizedOpenIds.includes(message.sender?.id ?? ""))
-    .map((message) => ({
-      kind: "message",
-      messageId: message.message_id,
-      route,
-      chatId: message.chat_id || chatId,
-      senderId: message.sender?.id ?? "",
-      text: textOf(message),
-      createTimeMs: Number(message.create_time),
-    }));
+  const read: FeishuMessage[] = [];
+  const kept: FeishuMessage[] = [];
+  let pageToken: string | undefined;
+  let hasMore = false;
+  do {
+    const page = await listMessages({ domain, chatId, startTimeSec, pageToken, token });
+    read.push(...page.items);
+    kept.push(...page.items.filter((message) => isKept(message, authorizedOpenIds)));
+    hasMore = page.hasMore;
+    pageToken = page.hasMore ? page.pageToken : undefined;
+  } while (kept.length === 0 && pageToken !== undefined);
+
+  const events: CapturedLarkEvent[] = kept.map((message) => ({
+    kind: "message",
+    messageId: message.message_id,
+    route,
+    chatId: message.chat_id || chatId,
+    senderId: message.sender?.id ?? "",
+    text: textOf(message),
+    createTimeMs: Number(message.create_time),
+  }));
   const fresh = events.filter((event) => readItem(stateDir, route, event.messageId) === null);
-  const newest = events.reduce<number | null>(
-    (max, event) => (Number.isFinite(event.createTimeMs) && (max === null || event.createTimeMs > max) ? event.createTimeMs : max),
-    null,
-  );
+  const newest = read.reduce<number | null>((max, message) => {
+    const time = Number(message.create_time);
+    return Number.isFinite(time) && (max === null || time > max) ? time : max;
+  }, null);
   const result: CatchUpResult = {
     route,
     execute,
@@ -207,7 +243,7 @@ export async function catchUpInbox(options: {
     newMessageIds: fresh.map((event) => event.messageId),
     captured: 0,
     cursorMs: newest,
-    hasMore: page.hasMore,
+    hasMore,
   };
   if (!execute) return result;
 
@@ -215,20 +251,9 @@ export async function catchUpInbox(options: {
     if (captureItem(stateDir, event)) result.captured++;
   }
   for (const event of events) {
-    if (readItem(stateDir, route, event.messageId) === null) throw new Error(`inbox readback missed ${event.messageId}; cursor not moved`);
+    if (readItem(stateDir, route, event.messageId) === null) throw new Error(`inbox readback missed ${event.messageId}`);
   }
-  if (newest !== null) writeCursor(stateDir, route, newest);
   return result;
-}
-
-/** The route cursor: create time (ms) of the newest message the catch-up has read back. */
-function writeCursor(stateDir: string, route: string, cursorMs: number): void {
-  inboxDir(stateDir, route);
-  const root = join(stateDir, "lark", "inbox");
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  const path = join(root, `${route}.cursor.json`);
-  atomicWriteFileSync(path, `${JSON.stringify({ lastCreateTimeMs: cursorMs })}\n`);
-  chmodSync(path, 0o600);
 }
 
 /** acked only for a replied item whose reply reads back; the caller sees the state that remains. */
@@ -261,5 +286,5 @@ async function verifyReplyAndAck(
   if (item.replyMessageId === undefined) return null;
   const readBack = await readMessage({ domain, messageId: item.replyMessageId, token });
   if (readBack === undefined || readBack.messageId !== item.replyMessageId) return null;
-  return advance(stateDir, route, item.messageId, "replied", "acked");
+  return advanceItem(stateDir, route, item.messageId, "replied", "acked");
 }

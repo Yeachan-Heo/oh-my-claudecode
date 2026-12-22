@@ -1,12 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "fs";
-import { tmpdir } from "os";
+import { homedir } from "os";
 import { join } from "path";
 import { syncKanban, type KanbanTask } from "../lark-kanban.js";
 
 const TOKEN = "t-test";
 const APP_TOKEN = "bascnApp1";
 const TABLE = "tblKanban1";
+const TEAM = "/work/team-a";
 
 interface Write {
   method: string;
@@ -50,7 +51,7 @@ describe("Lark Base kanban sync", () => {
   let stateDir: string;
 
   beforeEach(() => {
-    stateDir = mkdtempSync(join(tmpdir(), "omc-lark-kanban-"));
+    stateDir = mkdtempSync(join(homedir(), "omc-lark-kanban-"));
   });
 
   afterEach(() => {
@@ -58,19 +59,19 @@ describe("Lark Base kanban sync", () => {
     rmSync(stateDir, { recursive: true, force: true });
   });
 
-  function sync(tasks: KanbanTask[]) {
-    return syncKanban({ stateDir, domain: "lark", token: TOKEN, appToken: APP_TOKEN, tableId: TABLE, tasks });
+  function sync(tasks: KanbanTask[], teamKey = TEAM) {
+    return syncKanban({ stateDir, domain: "lark", token: TOKEN, appToken: APP_TOKEN, tableId: TABLE, teamKey, tasks });
   }
 
   it("writes three tasks as three rows and writes nothing when nothing changed", async () => {
     const writes = installBase();
 
-    expect(await sync(TASKS)).toEqual({ created: 3, updated: 0, unchanged: 0, failed: 0 });
+    expect(await sync(TASKS)).toEqual({ created: 3, updated: 0, unchanged: 0, failed: 0, errors: [] });
     expect(writes.filter((write) => write.method === "POST")).toHaveLength(3);
     expect(writes[0].fields).toEqual({ title: "Write parser", status: "pending", owner: "worker-1" });
 
     writes.length = 0;
-    expect(await sync(TASKS)).toEqual({ created: 0, updated: 0, unchanged: 3, failed: 0 });
+    expect(await sync(TASKS)).toEqual({ created: 0, updated: 0, unchanged: 3, failed: 0, errors: [] });
     expect(writes).toHaveLength(0);
   });
 
@@ -80,14 +81,28 @@ describe("Lark Base kanban sync", () => {
     writes.length = 0;
 
     const changed = [TASKS[0], { ...TASKS[1], status: "completed" }, TASKS[2]];
-    expect(await sync(changed)).toEqual({ created: 0, updated: 1, unchanged: 2, failed: 0 });
+    expect(await sync(changed)).toEqual({ created: 0, updated: 1, unchanged: 2, failed: 0, errors: [] });
     expect(writes).toEqual([
       {
         method: "PUT",
-        url: expect.stringMatching(new RegExp(`/records/rec-2$`)),
+        url: expect.stringMatching(/\/records\/rec-2$/),
         fields: { title: "Review parser", status: "completed", owner: "" },
       },
     ]);
+  });
+
+  it("keeps the rows of two teams apart when both write to one table with the same task ids", async () => {
+    const writes = installBase();
+    const teamA: KanbanTask[] = [{ id: "1", subject: "Team A task", status: "pending" }];
+    const teamB: KanbanTask[] = [{ id: "1", subject: "Team B task", status: "in_progress" }];
+
+    expect(await sync(teamA, "/work/team-a")).toEqual({ created: 1, updated: 0, unchanged: 0, failed: 0, errors: [] });
+    expect(await sync(teamB, "/work/team-b")).toEqual({ created: 1, updated: 0, unchanged: 0, failed: 0, errors: [] });
+    expect(writes.filter((write) => write.method === "PUT")).toHaveLength(0);
+
+    writes.length = 0;
+    expect(await sync(teamA, "/work/team-a")).toEqual({ created: 0, updated: 0, unchanged: 1, failed: 0, errors: [] });
+    expect(writes).toHaveLength(0);
   });
 
   it("sends only the public fields: no description and no result", async () => {
@@ -99,7 +114,7 @@ describe("Lark Base kanban sync", () => {
     expect(JSON.stringify(writes)).not.toContain("private");
   });
 
-  it("goes on with the other tasks when one record update fails, and counts the failure", async () => {
+  it("goes on with the other tasks when one record update fails, and says why", async () => {
     const writes: Write[] = [];
     let next = 0;
     vi.stubGlobal(
@@ -123,7 +138,13 @@ describe("Lark Base kanban sync", () => {
     writes.length = 0;
 
     const changed = [{ ...TASKS[0], status: "completed" }, { ...TASKS[1], status: "completed" }, TASKS[2]];
-    expect(await sync(changed)).toEqual({ created: 0, updated: 1, unchanged: 1, failed: 1 });
+    expect(await sync(changed)).toEqual({
+      created: 0,
+      updated: 1,
+      unchanged: 1,
+      failed: 1,
+      errors: [expect.stringContaining("record not found")],
+    });
     expect(writes.map((write) => write.url.split("/").pop())).toEqual(["rec-1", "rec-2"]);
   });
 });

@@ -1992,7 +1992,7 @@ larkInboxCmd
   .description('List the items of one route as JSON')
   .requiredOption('--route <name>', 'Inbox route name')
   .action(async (options) => {
-    process.exit(await larkInboxListCommand(options.route));
+    process.exitCode = await larkInboxListCommand(options.route);
   });
 
 larkInboxCmd
@@ -2002,18 +2002,17 @@ larkInboxCmd
   .requiredOption('--message <id>', 'Lark message id of the item')
   .requiredOption('--text <text>', 'Reply text')
   .action(async (options) => {
-    process.exit(await larkInboxReplyCommand(options));
+    process.exitCode = await larkInboxReplyCommand(options);
   });
 
 larkInboxCmd
   .command('catch-up')
-  .description('Read one ascending page of a chat into the inbox; without --execute only preview')
-  .requiredOption('--route <name>', 'Inbox route name')
-  .requiredOption('--chat <id>', 'Lark chat id of the route')
+  .description('Read the messages of one chat into the inbox of route <appId>-<chat> (appId = OMC_FEISHU_APP_ID); without --execute only preview')
+  .requiredOption('--chat <id>', 'Lark chat id; the route is <appId>-<chat>')
   .requiredOption('--start <time>', 'Start of the page, for example 2026-08-01T00:00:00Z')
-  .option('--execute', 'Write and read back the page, then move the route cursor')
+  .option('--execute', 'Write the kept messages into the inbox and read each one back')
   .action(async (options) => {
-    process.exit(await larkInboxCatchUpCommand(options));
+    process.exitCode = await larkInboxCatchUpCommand(options);
   });
 
 larkInboxCmd
@@ -2022,7 +2021,7 @@ larkInboxCmd
   .requiredOption('--route <name>', 'Inbox route name')
   .requiredOption('--message <id>', 'Lark message id of the item')
   .action(async (options) => {
-    process.exit(await larkInboxAckCommand(options));
+    process.exitCode = await larkInboxAckCommand(options);
   });
 
 const larkDocsCmd = larkCmd
@@ -2036,7 +2035,7 @@ larkDocsCmd
   .requiredOption('--file-token <token>', 'Drive token of the document')
   .option('--file-type <type>', 'Drive file type', 'docx')
   .action(async (options) => {
-    process.exit(await larkDocsSyncCommand(options));
+    process.exitCode = await larkDocsSyncCommand(options);
   });
 
 const larkKanbanCmd = larkCmd
@@ -2050,18 +2049,18 @@ larkKanbanCmd
   .requiredOption('--app-token <token>', 'Base app token')
   .requiredOption('--table-id <id>', 'Base table id')
   .action(async (options) => {
-    process.exit(await larkKanbanSyncCommand(options));
+    process.exitCode = await larkKanbanSyncCommand(options);
   });
 
 larkDocsCmd
   .command('reply')
   .description('Reply to a document comment and read the reply back')
-  .requiredOption('--file-token <token>', 'Drive token of the document')
-  .requiredOption('--comment <id>', 'Comment id')
+  .requiredOption('--route <name>', 'Inbox route of the comment item')
+  .requiredOption('--message <id>', 'Inbox id of the comment item: doc-<reply id>, as inbox list shows it')
   .requiredOption('--text <text>', 'Reply text')
   .option('--file-type <type>', 'Drive file type', 'docx')
   .action(async (options) => {
-    process.exit(await larkDocsReplyCommand(options));
+    process.exitCode = await larkDocsReplyCommand(options);
   });
 
 /**

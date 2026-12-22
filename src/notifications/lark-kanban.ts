@@ -1,7 +1,8 @@
 /**
  * One-way projection of team tasks into a Lark Base table. Only the public fields leave the machine: the title (the task
  * subject), the status and the owner. A new task creates a record, a changed task updates its record, and an unchanged
- * task is not written. The record id of each task is kept in `<state>/lark/kanban/<table>.json` (0600).
+ * task is not written. The record id of each task is kept in `<state>/lark/kanban/<table>.json` (0600), keyed by the app
+ * token, the team and the task id, so two teams that share a table never write over each other's rows.
  */
 
 import { createHash } from "crypto";
@@ -23,6 +24,8 @@ export interface KanbanSyncResult {
   unchanged: number;
   /** Tasks whose record could not be written; the next sync tries them again */
   failed: number;
+  /** Messages of the first failed records (at most three) */
+  errors: string[];
 }
 
 interface KanbanEntry {
@@ -32,10 +35,16 @@ interface KanbanEntry {
 }
 
 const NAME = /^[A-Za-z0-9_-]+$/;
+const MAX_ERRORS = 3;
 
 /** The Base fields of one task. The Base columns are named title, status and owner. */
 export function kanbanFields(task: KanbanTask): Record<string, string> {
   return { title: task.subject, status: task.status, owner: task.owner ?? "" };
+}
+
+/** The state key of one task: the table is shared, so the app token and the team identity come first. */
+function recordKey(appToken: string, teamKey: string, taskId: string): string {
+  return JSON.stringify([appToken, teamKey, taskId]);
 }
 
 function statePath(stateDir: string, tableId: string): string {
@@ -59,8 +68,8 @@ function writeState(path: string, state: Record<string, KanbanEntry>): void {
 }
 
 /**
- * Projects the tasks into the Base table. The state is written after every record, so a record created before a later
- * failure is never created twice.
+ * Projects the tasks of one team into the Base table. `teamKey` identifies the team (its state root). The state is
+ * written after every record, so a record created before a later failure is never created twice.
  */
 export async function syncKanban(options: {
   stateDir: string;
@@ -68,34 +77,37 @@ export async function syncKanban(options: {
   token: string;
   appToken: string;
   tableId: string;
+  teamKey: string;
   tasks: KanbanTask[];
 }): Promise<KanbanSyncResult> {
-  const { stateDir, domain, token, appToken, tableId, tasks } = options;
+  const { stateDir, domain, token, appToken, tableId, teamKey, tasks } = options;
   const path = statePath(stateDir, tableId);
   const state = readState(path);
-  const result: KanbanSyncResult = { created: 0, updated: 0, unchanged: 0, failed: 0 };
+  const result: KanbanSyncResult = { created: 0, updated: 0, unchanged: 0, failed: 0, errors: [] };
 
   for (const task of tasks) {
+    const key = recordKey(appToken, teamKey, task.id);
     try {
       const fields = kanbanFields(task);
       const hash = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
-      const entry = state[task.id];
+      const entry = state[key];
       if (entry === undefined) {
         const recordId = await createBaseRecord({ domain, token, appToken, tableId, fields });
-        state[task.id] = { recordId, hash };
+        state[key] = { recordId, hash };
         writeState(path, state);
         result.created++;
       } else if (entry.hash !== hash) {
         await updateBaseRecord({ domain, token, appToken, tableId, recordId: entry.recordId, fields });
-        state[task.id] = { recordId: entry.recordId, hash };
+        state[key] = { recordId: entry.recordId, hash };
         writeState(path, state);
         result.updated++;
       } else {
         result.unchanged++;
       }
-    } catch {
-      // One failing record must not stop the tasks after it; the count shows it and the next sync tries it again
+    } catch (error) {
+      // One failing record must not stop the tasks after it; the count and the messages show it, and the next sync tries it again
       result.failed++;
+      if (result.errors.length < MAX_ERRORS) result.errors.push(error instanceof Error ? error.message : String(error));
     }
   }
   return result;

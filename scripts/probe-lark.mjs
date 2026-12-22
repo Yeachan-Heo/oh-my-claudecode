@@ -11,6 +11,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { hardenWindowsExeSearch } from "./lib/windows-search.mjs";
 
 const base = process.env.OMC_FEISHU_DOMAIN?.trim() === "lark" ? "https://open.larksuite.com" : "https://open.feishu.cn";
 const appId = process.env.OMC_FEISHU_APP_ID?.trim() ?? "";
@@ -48,6 +49,7 @@ const history = await historyResponse.json();
 console.log(`token: ok; chat history of the last hour: code ${history.code}, items ${history.data?.items?.length ?? 0}`);
 
 const cli = process.env.OMC_LARK_CLI?.trim() || "lark-cli";
+hardenWindowsExeSearch();
 const help = spawnSync(cli, ["event", "consume", "--help"], { encoding: "utf8" });
 if (help.error) {
   console.log(`lark-cli: not runnable (${help.error.code ?? "error"}); set OMC_LARK_CLI to its path`);

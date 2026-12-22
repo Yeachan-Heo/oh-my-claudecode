@@ -1,9 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "fs";
-import { tmpdir } from "os";
+import { homedir } from "os";
 import { join } from "path";
 import { listItems } from "../lark-inbox.js";
-import { replyDocCommentVerified, syncDocComments } from "../lark-doc-comments.js";
+import { replyDocCommentVerified, replyDocItem, syncDocComments } from "../lark-doc-comments.js";
 
 const TOKEN = "t-test";
 const DOC = "doccnTest1";
@@ -58,7 +58,7 @@ describe("Lark document comments", () => {
   let stateDir: string;
 
   beforeEach(() => {
-    stateDir = mkdtempSync(join(tmpdir(), "omc-lark-doc-"));
+    stateDir = mkdtempSync(join(homedir(), "omc-lark-doc-"));
   });
 
   afterEach(() => {
@@ -110,5 +110,47 @@ describe("Lark document comments", () => {
       text: "done",
     });
     expect(unverified.verified).toBe(false);
+  });
+
+  it("replies to the comment id that inbox list shows, and acks the item once the reply reads back", async () => {
+    installComments({ replyVisible: true });
+    const args = { stateDir, route: "docs", domain: "lark" as const, token: TOKEN, fileToken: DOC, fileType: "docx", authorizedOpenIds: ["ou_owner"] };
+    await syncDocComments(args);
+
+    const [item] = listItems(stateDir, "docs");
+    expect(item.commentId).toBe("c-1");
+
+    const done = await replyDocItem({ stateDir, route: "docs", messageId: item.messageId, domain: "lark", token: TOKEN, fileType: "docx", text: "done" });
+    expect(done.state).toBe("acked");
+    expect(vi.mocked(fetch).mock.calls.some(([url, init]) => String(url).includes("/comments/c-1/replies") && init?.method === "POST")).toBe(true);
+  });
+
+  it("reads the replies past the first page of a long comment thread", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.includes("/comments/c-1/replies?")) {
+          return jsonResponse({
+            code: 0,
+            msg: "ok",
+            data: { has_more: false, items: [{ reply_id: "rp-2", user_id: "ou_owner", create_time: "1700000200", content: { elements: [{ type: "text_run", text_run: { text: "late reply" } }] } }] },
+          });
+        }
+        return jsonResponse({
+          code: 0,
+          msg: "ok",
+          data: {
+            has_more: false,
+            items: [{ comment_id: "c-1", has_more: true, page_token: "rp-page-2", reply_list: { replies: [{ reply_id: "rp-1", user_id: "ou_owner", create_time: "1700000000", content: { elements: [{ type: "text_run", text_run: { text: "first" } }] } }] } }],
+          },
+        });
+      }),
+    );
+
+    const captured = await syncDocComments({ stateDir, route: "docs", domain: "lark", token: TOKEN, fileToken: DOC, fileType: "docx", authorizedOpenIds: ["ou_owner"] });
+
+    expect(captured).toBe(2);
+    expect(listItems(stateDir, "docs").map((item) => item.messageId)).toEqual(["doc-rp-1", "doc-rp-2"]);
   });
 });

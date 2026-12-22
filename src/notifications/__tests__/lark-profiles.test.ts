@@ -22,7 +22,7 @@ describe("lark profiles", () => {
     expect(resolveLarkProfiles({}, assistant)).toEqual({ assistant });
   });
 
-  it("sends notifications with the steward token when the steward is configured", () => {
+  it("chooses the steward app for review notifications when the steward is configured", () => {
     const env = { OMC_FEISHU_STEWARD_APP_ID: "cli_steward", OMC_FEISHU_STEWARD_APP_SECRET: "secret-s" };
     const profiles = resolveLarkProfiles(env, assistant);
     expect(notificationApp(profiles)).toEqual({ appId: "cli_steward", appSecret: "secret-s" });

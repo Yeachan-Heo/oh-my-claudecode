@@ -3,15 +3,16 @@
  * captured; the credentials are the assistant app of OMC_FEISHU_APP_ID and OMC_FEISHU_APP_SECRET.
  */
 
+import { existsSync } from "fs";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
 import { getTenantToken, type FeishuDomain } from "../../notifications/feishu.js";
-import { replyDocCommentVerified, syncDocComments } from "../../notifications/lark-doc-comments.js";
+import { replyDocItem, syncDocComments } from "../../notifications/lark-doc-comments.js";
 import { syncKanban } from "../../notifications/lark-kanban.js";
 import { teamStateRoot } from "../../team/state-paths.js";
 import { listTasks } from "../../team/state/tasks.js";
 import { normalizeTaskRecord } from "../../team/team-ops.js";
 import type { TeamTask } from "../../team/types.js";
-import { ackItem, catchUpInbox, listItems, replyItem } from "../../notifications/lark-inbox.js";
+import { ackItem, catchUpInbox, larkRouteName, listItems, replyItem } from "../../notifications/lark-inbox.js";
 import { larkProviderEnabled, resolveLarkProfiles } from "../../notifications/lark-profiles.js";
 
 export class LarkCliError extends Error {
@@ -70,7 +71,7 @@ export async function larkInboxListCommand(route: string): Promise<number> {
   }
 }
 
-/** omc lark inbox reply --route <name> --message <id> --text <text>: reply to a processing item and verify it. */
+/** omc lark inbox reply --route <name> --message <id> --text <text>: reply to a captured or processing item and verify it. */
 export async function larkInboxReplyCommand(options: { route: string; message: string; text: string }): Promise<number> {
   try {
     const runtime = larkRuntime();
@@ -107,15 +108,31 @@ export async function larkInboxAckCommand(options: { route: string; message: str
   }
 }
 
-/** omc lark inbox catch-up --route <name> --chat <id> --start <time> [--execute]: one ascending page of the chat. */
-export async function larkInboxCatchUpCommand(options: { route: string; chat: string; start: string; execute?: boolean }): Promise<number> {
+/**
+ * The open_ids allowed to write into the owner inbox: OMC_FEISHU_AUTHORIZED_OPEN_IDS, comma separated. An empty list is
+ * an error, because every message would be skipped.
+ */
+function authorizedOpenIds(): string[] {
+  const ids = (process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => id !== "");
+  if (ids.length === 0) throw new LarkCliError("OMC_FEISHU_AUTHORIZED_OPEN_IDS is empty; nothing is read");
+  return ids;
+}
+
+/**
+ * omc lark inbox catch-up --chat <id> --start <time> [--execute]: one page of the chat into the inbox of the route
+ * <appId>-<chat>, the route the daemon writes for that chat. Pages are read on until one holds an authorized message.
+ */
+export async function larkInboxCatchUpCommand(options: { chat: string; start: string; execute?: boolean }): Promise<number> {
   try {
     const runtime = larkRuntime();
     const startMs = Date.parse(options.start);
     if (!Number.isFinite(startMs)) throw new LarkCliError("--start needs a time, for example 2026-08-01T00:00:00Z");
     const result = await catchUpInbox({
       stateDir: runtime.stateDir,
-      route: options.route,
+      route: larkRouteName(runtime.appId, options.chat),
       chatId: options.chat,
       domain: runtime.domain,
       token: await tokenOf(runtime),
@@ -130,20 +147,10 @@ export async function larkInboxCatchUpCommand(options: { route: string; chat: st
   }
 }
 
-/** The open_ids allowed to write into the owner inbox: OMC_FEISHU_AUTHORIZED_OPEN_IDS, comma separated. */
-function authorizedOpenIds(): string[] {
-  return (process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS ?? "")
-    .split(",")
-    .map((id) => id.trim())
-    .filter((id) => id !== "");
-}
-
 /** omc lark docs sync --route <name> --file-token <token>: the new replies of one document by authorized open_ids. */
 export async function larkDocsSyncCommand(options: { route: string; fileToken: string; fileType?: string }): Promise<number> {
   try {
     const runtime = larkRuntime();
-    const authorized = authorizedOpenIds();
-    if (authorized.length === 0) throw new LarkCliError("OMC_FEISHU_AUTHORIZED_OPEN_IDS is empty; no comment is read");
     const captured = await syncDocComments({
       stateDir: runtime.stateDir,
       route: options.route,
@@ -151,7 +158,7 @@ export async function larkDocsSyncCommand(options: { route: string; fileToken: s
       token: await tokenOf(runtime),
       fileToken: options.fileToken,
       fileType: options.fileType ?? "docx",
-      authorizedOpenIds: authorized,
+      authorizedOpenIds: authorizedOpenIds(),
     });
     process.stdout.write(`${captured} new comment reply(ies) in ${options.route}\n`);
     return 0;
@@ -160,20 +167,24 @@ export async function larkDocsSyncCommand(options: { route: string; fileToken: s
   }
 }
 
-/** omc lark docs reply --file-token <token> --comment <id> --text <text>: reply to a comment and read it back. */
-export async function larkDocsReplyCommand(options: { fileToken: string; fileType?: string; comment: string; text: string }): Promise<number> {
+/**
+ * omc lark docs reply --route <name> --message <id> --text <text>: reply to the comment of a doc_comment item. The item
+ * is acked once the reply reads back; its comment id is the one `inbox list` shows.
+ */
+export async function larkDocsReplyCommand(options: { route: string; message: string; fileType?: string; text: string }): Promise<number> {
   try {
     const runtime = larkRuntime();
-    const result = await replyDocCommentVerified({
+    const item = await replyDocItem({
+      stateDir: runtime.stateDir,
+      route: options.route,
+      messageId: options.message,
       domain: runtime.domain,
       token: await tokenOf(runtime),
-      fileToken: options.fileToken,
       fileType: options.fileType ?? "docx",
-      commentId: options.comment,
       text: options.text,
     });
-    process.stdout.write(`${JSON.stringify(result)}\n`);
-    return result.verified ? 0 : 1;
+    process.stdout.write(`${item.messageId} ${item.state}\n`);
+    return item.state === "acked" ? 0 : 1;
   } catch (error) {
     return fail(error);
   }
@@ -184,12 +195,18 @@ function isTeamTask(value: unknown): value is TeamTask {
   return typeof task === "object" && task !== null && typeof task.id === "string" && typeof task.subject === "string" && typeof task.status === "string";
 }
 
-/** omc lark kanban sync --team <name> --app-token <token> --table-id <id>: the team tasks into a Base table. */
+/**
+ * omc lark kanban sync --team <name> --app-token <token> --table-id <id>: the team tasks into a Base table. A missing team
+ * is an error; so is any record that was not written, and then the first message is on stderr with exit code 1.
+ */
 export async function larkKanbanSyncCommand(options: { team: string; appToken: string; tableId: string }): Promise<number> {
   try {
     const runtime = larkRuntime();
-    const tasks = await listTasks(options.team, process.cwd(), {
-      teamDir: (name, cwd) => teamStateRoot(cwd, name),
+    const cwd = process.cwd();
+    const teamRoot = teamStateRoot(cwd, options.team);
+    if (!existsSync(teamRoot)) throw new LarkCliError(`team ${options.team} has no state under ${teamRoot}`);
+    const tasks = await listTasks(options.team, cwd, {
+      teamDir: (name, dir) => teamStateRoot(dir, name),
       isTeamTask,
       normalizeTask: (task) => normalizeTaskRecord(task),
     });
@@ -199,9 +216,13 @@ export async function larkKanbanSyncCommand(options: { team: string; appToken: s
       token: await tokenOf(runtime),
       appToken: options.appToken,
       tableId: options.tableId,
+      teamKey: teamRoot,
       tasks: tasks.map((task) => ({ id: task.id, subject: task.subject, status: task.status, owner: task.owner })),
     });
     process.stdout.write(`${JSON.stringify(result)}\n`);
+    if (result.failed > 0) {
+      throw new LarkCliError(`${result.failed} record(s) not written; first error: ${result.errors[0] ?? "unknown"}`);
+    }
     return 0;
   } catch (error) {
     return fail(error);
