@@ -114,6 +114,27 @@ describe('omc tasks events', () => {
     }
   });
 
+  it('tail ends with code 0 when the reader closes the pipe while a record waits for drain', async () => {
+    const logs = join(TMP, 'epipe-logs');
+    L.recordListCall(
+      { session_id: 'epipe-session', tool_name: LIST_TOOL, tool_input: { items: [{ content: 'task 1', status: 'pending' }] }, tool_use_id: 'epipe-1' },
+      env({ OMC_TASK_LIST_LOG_DIR: logs, OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+    );
+    const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation((() => false) as unknown as typeof process.stdout.write);
+    try {
+      const running = tasksCommand(['events', 'tail'], {
+        cwd: CWD,
+        processEnv: env({ OMC_TASK_LIST_LOG_DIR: logs, OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      process.stdout.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+      const result = await running;
+      expect(result.code).toBe(0);
+    } finally {
+      writeSpy.mockRestore();
+    }
+  });
+
   it('follows new records until stdin closes, then exits 0', async () => {
     const stdin = new PassThrough();
     const lines: string[] = [];

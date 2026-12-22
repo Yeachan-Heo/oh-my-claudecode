@@ -358,7 +358,13 @@ async function tailJournal(options: TasksOptions, env: NodeJS.ProcessEnv): Promi
     for (;;) {
       const batch = readJournal(cursor, limit, env);
       if (batch.truncated) return windowRefused(batch);
-      for (const record of batch.records) await write(`${JSON.stringify(record)}\n`);
+      try {
+        for (const record of batch.records) await write(`${JSON.stringify(record)}\n`);
+      } catch (error) {
+        // A reader that closed the pipe (`| head -n 1`) ends the output; that is not a failure of the command.
+        if ((error as NodeJS.ErrnoException | undefined)?.code === 'EPIPE') return { code: 0, stdout: '' };
+        throw error;
+      }
       if (batch.records.length > 0) cursor = batch.records[batch.records.length - 1].seq;
       if (!options.follow || stdinEnded) return { code: 0, stdout: '' };
       // A batch that filled the limit may have more behind it: the next read is at once. Only a short batch waits for the next change.
