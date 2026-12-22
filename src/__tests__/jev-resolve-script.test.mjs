@@ -184,7 +184,7 @@ describe('entry modifiers: the script channel reads them as the TS config does',
   ])('OMC_JEV=%j matches the TS config for every point, in both readings', (value) => {
     for (const extra of [{}, STRICT]) {
       const env = { TYPESAFE_API_KEY: 'test-key', OMC_JEV: value, ...extra };
-      for (const point of ['model-routing', 'model-routing', 'compaction']) {
+      for (const point of ['model-routing', 'delegation', 'session-routing']) {
         expect(parseJevEnv(point, env), `${value} ${point} ${JSON.stringify(extra)}`).toBe(pointState(point, parseJevConfig(env)));
       }
     }
@@ -259,16 +259,21 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
   const env = (omcJev, extra = {}) => ({ OMC_JEV: omcJev, TYPESAFE_API_KEY: 'test-key', ...extra });
 
   it.each([
-    ['all:active,model-routing:shadow', { 'model-routing': 'shadow', intent: 'off', 'model-routing': 'active' }],
-    ['all:active,compaction:active,model-routing:off,intent:off,model-routing:off,model-routing:off,model-routing:shadow', { 'model-routing': 'shadow', intent: 'off', 'model-routing': 'off', 'model-routing': 'off', 'model-routing': 'active', 'model-routing': 'active' }],
-    ['all:active,intent:off', { intent: 'off', 'model-routing': 'active' }],
-    ['all:active', { intent: 'off', 'model-routing': 'active' }],
-    ['all:active,compaction:shadow', { intent: 'off', 'model-routing': 'active' }],
-    ['all:active,compaction:active', { intent: 'off', 'model-routing': 'active' }],
-    ['all:active,model-routing', { 'model-routing': 'active', 'model-routing': 'active' }],
-    ['all:active,model-routing:abc', { 'model-routing': 'active' }],
-    ['all:active,model-routing:shadow,model-routing:active,model-routing:active,model-routing:shadow', { 'model-routing': 'active', 'model-routing': 'shadow', 'model-routing': 'active' }],
-    ...['model-routing', 'intent:active', 'intent:shadow', 'all:active,intent', 'all:active,intent:abc', 'intent:off,intent:active', 'intent:off,intent', 'all:active,intent:shadow,intent:active', 'all:active,intent:active,intent:shadow'].map(value => [value, { intent: 'off' }]),
+    ['all:active,model-routing:shadow', { 'model-routing': 'shadow', delegation: 'off', 'session-routing': 'off' }],
+    ['all:active,session-routing:active,model-routing:off,delegation:off,model-routing:off,model-routing:shadow', { 'model-routing': 'shadow', delegation: 'off', 'session-routing': 'active' }],
+    ['all:active,delegation:off', { 'model-routing': 'active', delegation: 'off', 'session-routing': 'off' }],
+    ['all:active', { 'model-routing': 'active', delegation: 'off', 'session-routing': 'off' }],
+    ['all:active,model-routing:off', { 'model-routing': 'off', delegation: 'off', 'session-routing': 'off' }],
+    ['all:active,session-routing:shadow', { 'model-routing': 'active', delegation: 'off', 'session-routing': 'shadow' }],
+    ['all:active,model-routing,session-routing', { 'model-routing': 'active', delegation: 'off', 'session-routing': 'shadow' }],
+    ['all:active,model-routing:abc', { 'model-routing': 'active', delegation: 'off' }],
+    ['all:active,model-routing:shadow,model-routing:active', { 'model-routing': 'active' }],
+    ['all:active,model-routing:shadow,model-routing:active,model-routing:active,model-routing:shadow', { 'model-routing': 'shadow' }],
+    ['all,delegation:active', { 'model-routing': 'shadow', delegation: 'active', 'session-routing': 'off' }],
+    ['delegation,session-routing', { 'model-routing': 'off', delegation: 'shadow', 'session-routing': 'shadow' }],
+    ['delegation:off,delegation:active', { delegation: 'active' }],
+    ['delegation:active,delegation:off', { 'model-routing': 'off', delegation: 'off', 'session-routing': 'off' }],
+    ['all:off', { 'model-routing': 'off', delegation: 'off', 'session-routing': 'off' }],
   ])('OMC_JEV=%s, in both readings', (omcJev, expected) => {
     for (const extra of [{}, STRICT]) {
       for (const [point, want] of Object.entries(expected)) {
@@ -281,14 +286,14 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
   });
 
   it('plan mode: the shadow entry keeps its rule; OMC_JEV_PLAN_MODE=shadow and =off apply as before', () => {
-    const planShadow = env('all:active,model-routing:shadow', { OMC_JEV_PLAN_MODE: 'shadow' });
-    for (const [point, want] of [['model-routing', 'shadow'], ['model-routing', 'shadow'], ['model-routing', 'off']]) {
+    const planShadow = env('all:active,model-routing:shadow,session-routing:active', { OMC_JEV_PLAN_MODE: 'shadow' });
+    for (const [point, want] of [['model-routing', 'shadow'], ['session-routing', 'shadow'], ['delegation', 'off']]) {
       expect(parseJevEnv(point, planShadow, 'plan'), point).toBe(want);
       expect(jevModeFor(point, planShadow, 'plan'), point).toBe(want);
       expect(isJevShadowOptedIn(point, planShadow, 'plan'), point).toBe(want !== 'off');
     }
-    const planOff = env('all:active,model-routing:shadow', { OMC_JEV_PLAN_MODE: 'off' });
-    for (const [point, want] of [['model-routing', 'off'], ['model-routing', 'off'], ['model-routing', 'off']]) {
+    const planOff = env('all:active,model-routing:shadow,session-routing:active', { OMC_JEV_PLAN_MODE: 'off' });
+    for (const [point, want] of [['model-routing', 'off'], ['session-routing', 'off'], ['delegation', 'off']]) {
       expect(parseJevEnv(point, planOff, 'plan'), point).toBe(want);
       expect(jevModeFor(point, planOff, 'plan'), point).toBe(want);
       expect(isJevShadowOptedIn(point, planOff, 'plan'), point).toBe(false);
@@ -298,14 +303,13 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
   it('TS track: shadow wins over all:active; all:active, point:off and an opted-in point are unchanged', () => {
     const state = (omcJev, point) => pointState(point, parseJevConfig(env(omcJev)));
     expect(state('all:active,model-routing:shadow', 'model-routing')).toBe('shadow');
-    expect(state('all:active,model-routing:shadow', 'model-routing')).toBe('active');
-    expect(state('all:active,compaction:active,model-routing:off,intent:off,model-routing:off,model-routing:off,model-routing:shadow', 'model-routing')).toBe('shadow');
-    expect(state('all:active,compaction:active,model-routing:off,intent:off,model-routing:off,model-routing:off,model-routing:shadow', 'model-routing')).toBe('off');
-    expect(state('all:active,intent:off', 'model-routing')).toBe('off');
-    // intent is retired (#5039): no entry, not even `all:active`, makes it run.
-    expect(state('all:active', 'model-routing')).toBe('off');
-    expect(state('all:active,intent:shadow,intent:active', 'model-routing')).toBe('off');
-    expect(state('all:active,intent:active,intent:shadow', 'model-routing')).toBe('off');
+    expect(state('all:active,session-routing:active,model-routing:off,delegation:off,model-routing:off,model-routing:shadow', 'model-routing')).toBe('shadow');
+    expect(state('all:active,model-routing:shadow,model-routing:off', 'model-routing')).toBe('off');
+    expect(state('all:active,delegation:off', 'model-routing')).toBe('active');
+    expect(state('all:active,delegation:off', 'delegation')).toBe('off');
+    // delegation is named-only: `all:active` alone never turns it on.
+    expect(state('all:active', 'delegation')).toBe('off');
+    expect(state('all:active', 'model-routing')).toBe('active');
   });
 
   it('TS track: a later entry of the same name takes the point back from :off; the last entry wins, as in parseJevEnv', () => {
@@ -338,14 +342,16 @@ describe('excerpt limit parity with the TS config contract', () => {
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS: '512', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '12000' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS_TASK_SIZE: '300' }, 'model-routing'],
+    [{ OMC_JEV_EXCERPT_CHARS_DELEGATION: '300' }, 'model-routing'],
+    [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'delegation'],
+    [{ OMC_JEV_EXCERPT_CHARS_DELEGATION: '300' }, 'delegation'],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '1e3' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '0' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: ' 80 ' }, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '80' }, 'model-routing'],
     [{}, 'model-routing'],
     [{ OMC_JEV_EXCERPT_CHARS: '512' }, 'model-routing'],
-    [{ OMC_JEV_EXCERPT_CHARS_LOOP_CONTINUATION: '200' }, 'model-routing'],
+    [{ OMC_JEV_EXCERPT_CHARS_SESSION_ROUTING: '200' }, 'session-routing'],
   ])('script and TS agree for %j and point %s', (env, point) => {
     expect(resolveExcerptChars(point, env)).toBe(excerptCharsFor(point, parseJevConfig(env)));
   });
@@ -410,9 +416,9 @@ describe('wire shape parity with the TS client (#4091)', () => {
 
   it('leaves choice and noul criteria as the named map', () => {
     const wire = serializeQuestions({
-      intent: { type: 'noul', criteria: { true: 'yes', false: 'no' } },
+      done: { type: 'noul', criteria: { true: 'yes', false: 'no' } },
     });
-    expect(wire.intent.criteria).toEqual({ true: 'yes', false: 'no' });
+    expect(wire.done.criteria).toEqual({ true: 'yes', false: 'no' });
   });
 
   it('sends the serialized questions on the wire', async () => {
@@ -453,9 +459,10 @@ describe('validateJevResponse', () => {
 });
 
 describe('resolveRequest', () => {
-  it.each(['model-routing', 'intent:active', 'all:active,intent:active'])('retired intent stays off with zero fetch and no log under %s', async (value) => {
+  it.each(['unregistered-point', 'unregistered-point:active', 'unregistered-point:active,delegation:off'])('a name outside the registry in OMC_JEV sends no request and writes no log under %s', async (value) => {
+    expect(JEV_POINT_NAMES).not.toContain('unregistered-point');
     let fetched = false;
-    const logDir = mkdtempSync(join(tmp, 'retired-intent-'));
+    const logDir = mkdtempSync(join(tmp, 'unregistered-'));
     const result = await resolveRequest(
       { point: 'model-routing', state: {}, questions: QUESTIONS },
       baseEnv({ OMC_JEV: value, OMC_JEV_LOG_DIR: logDir }),
@@ -568,7 +575,7 @@ describe('resolveRequest', () => {
   it('bounds excerpts before send and log', async () => {
     let body;
     const fetchFn = async (_url, init) => { body = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'x' } } }) }; };
-    await resolveRequest({ point: 'model-routing', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'model-routing', OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
+    await resolveRequest({ point: 'delegation', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'delegation', OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
     expect(body.state.prompt).toHaveLength(50);
   });
 
@@ -576,7 +583,7 @@ describe('resolveRequest', () => {
     let body;
     const fetchFn = async (_url, init) => { body = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'x' } } }) }; };
     const questions = { route: { type: 'choice', instructions: 'i'.repeat(300), criteria: { haiku: 'h'.repeat(300), opus: 'o'.repeat(300) } } };
-    await resolveRequest({ point: 'model-routing', state: { prompt: 'a'.repeat(500) }, questions }, baseEnv({ OMC_JEV: 'model-routing', OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
+    await resolveRequest({ point: 'delegation', state: { prompt: 'a'.repeat(500) }, questions }, baseEnv({ OMC_JEV: 'delegation', OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
     expect(body.state.prompt).toHaveLength(50);
     expect(body.questions.route.instructions).toHaveLength(300);
     expect(body.questions.route.criteria.opus).toHaveLength(300);
@@ -585,50 +592,36 @@ describe('resolveRequest', () => {
   it('model-routing sends up to 12000 characters of state by default and ignores OMC_JEV_EXCERPT_CHARS', async () => {
     let body;
     const fetchFn = async (_url, init) => { body = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'x' } } }) }; };
-    await resolveRequest({ point: 'model-routing', state: { prompt: 'a'.repeat(13000) }, questions: QUESTIONS }, baseEnv({ OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
+    await resolveRequest({ point: 'model-routing', state: { prompt: 'a'.repeat(12500) }, questions: QUESTIONS }, baseEnv({ OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
     expect(body.state.prompt).toHaveLength(12000);
-  });
-
-  it('model-routing sends up to 2000 characters of state by default and its own variable lowers it', async () => {
-    const bodies = [];
-    const fetchFn = async (_url, init) => { bodies.push(JSON.parse(init.body)); return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'x' } } }) }; };
-    const state = { last_assistant_message: 'a'.repeat(2500), continuation_excerpt: 'b'.repeat(2500) };
-    await resolveRequest({ point: 'model-routing', state, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'model-routing', OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
-    await resolveRequest({ point: 'model-routing', state, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'model-routing', OMC_JEV_EXCERPT_CHARS_LOOP_CONTINUATION: '200' }), fetchFn);
-    expect(bodies[0].state.last_assistant_message).toHaveLength(2000);
-    expect(bodies[0].state.continuation_excerpt).toHaveLength(2000);
-    expect(bodies[1].state.last_assistant_message).toHaveLength(200);
-    expect(bodies[1].state.continuation_excerpt).toHaveLength(200);
   });
 
   it('bounds the state of one point with its own OMC_JEV_EXCERPT_CHARS_<POINT> variable', async () => {
     const bodies = [];
     const fetchFn = async (_url, init) => { bodies.push(JSON.parse(init.body)); return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'x' } } }) }; };
-    const env = baseEnv({ OMC_JEV: 'model-routing,model-routing', OMC_JEV_EXCERPT_CHARS: '50', OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '300' });
+    const env = baseEnv({ OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING: '300' });
     await resolveRequest({ point: 'model-routing', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, env, fetchFn);
-    await resolveRequest({ point: 'model-routing', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, env, fetchFn);
+    // The global variable does not reach a point with its own default: model-routing keeps 12000.
+    await resolveRequest({ point: 'model-routing', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, baseEnv({ OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
     expect(bodies[0].state.prompt).toHaveLength(300);
-    expect(bodies[1].state.prompt).toHaveLength(50);
+    expect(bodies[1].state.prompt).toHaveLength(500);
   });
 
   it('falls back to the safe excerpt default for a truncated numeric override', async () => {
     let body;
     const fetchFn = async (_url, init) => { body = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'x' } } }) }; };
-    await resolveRequest({ point: 'model-routing', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'model-routing', OMC_JEV_EXCERPT_CHARS: '1e3' }), fetchFn);
+    await resolveRequest({ point: 'delegation', state: { prompt: 'a'.repeat(500) }, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'delegation', OMC_JEV_EXCERPT_CHARS: '1e3' }), fetchFn);
     expect(body.state.prompt).toHaveLength(200);
   });
 
-  it.each([
-    ['model-routing', 4000, 'OMC_JEV_EXCERPT_CHARS_TASK_SIZE'],
-    ['model-routing', 1000, 'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER'],
-  ])('%s sends up to %i characters of state by default, ignores OMC_JEV_EXCERPT_CHARS and obeys %s', async (point, limit, variable) => {
+  it('delegation sends 200 characters of state by default, obeys OMC_JEV_EXCERPT_CHARS, then its own variable', async () => {
     const bodies = [];
     const fetchFn = async (_url, init) => { bodies.push(JSON.parse(init.body)); return { ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'x' } } }) }; };
-    const state = { prompt: 'a'.repeat(limit + 500) };
-    await resolveRequest({ point, state, questions: QUESTIONS }, baseEnv({ OMC_JEV: point, OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
-    await resolveRequest({ point, state, questions: QUESTIONS }, baseEnv({ OMC_JEV: point, [variable]: '300' }), fetchFn);
-    expect(bodies[0].state.prompt).toHaveLength(limit);
-    expect(bodies[1].state.prompt).toHaveLength(300);
+    const state = { prompt: 'a'.repeat(500) };
+    await resolveRequest({ point: 'delegation', state, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'delegation' }), fetchFn);
+    await resolveRequest({ point: 'delegation', state, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'delegation', OMC_JEV_EXCERPT_CHARS: '50' }), fetchFn);
+    await resolveRequest({ point: 'delegation', state, questions: QUESTIONS }, baseEnv({ OMC_JEV: 'delegation', OMC_JEV_EXCERPT_CHARS: '50', OMC_JEV_EXCERPT_CHARS_DELEGATION: '300' }), fetchFn);
+    expect(bodies.map((body) => body.state.prompt.length)).toEqual([200, 50, 300]);
   });
 
   it.each(['1e3', '2147483648'])(
