@@ -65,6 +65,11 @@ function writeTranscript(name: string, turns: Turn[], folder = 'app'): string {
   return file;
 }
 
+function writeRecords(file: string, records: Record<string, unknown>[]): void {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, records.map((item) => JSON.stringify(item)).join('\n') + '\n');
+}
+
 function runExport(args: string[], options: { allowFailure?: boolean; env?: Record<string, string> } = {}): { status: number; stdout: string; stderr: string } {
   try {
     const stdout = execFileSync(process.execPath, [EXPORT, '--out', out, ...args], {
@@ -81,7 +86,7 @@ function runExport(args: string[], options: { allowFailure?: boolean; env?: Reco
 }
 
 const TOKEN = `ghp_${'a'.repeat(36)}`;
-const PLAN = 'the plan: rewrite the login parser so the session token is checked first, then run the suite and report the result.';
+const PLAN = 'the plan: rewrite the login parser so the session token is checked first, then run the suite and report the result, and list every file that changed along the way with the reason for each change.';
 const LONG_ROLE = `You are the reviewer for this change. ${'Check the diff carefully. '.repeat(20)}`;
 
 function fixtureTurns(): Turn[] {
@@ -154,6 +159,63 @@ describe('owner-goals export: owner prompts', () => {
     const summary = JSON.parse(runExport(['--days', '31']).stdout) as Record<string, unknown>;
 
     expect(summary).toMatchObject({ owner_prompts: 2, excluded_agent_written: 1 });
+  });
+
+  it('keeps a long owner prompt that an agent quotes only after it was typed', () => {
+    const prompt = `Please review the migration plan for the report store and say which steps are risky before we move the cached files. ${'Keep the old paths as links until the owner confirms the switch. '.repeat(3)}`;
+    writeTranscript('quote', [
+      { type: 'user', ts: at(300), text: prompt },
+      { type: 'assistant', ts: at(200), text: `Reviewing: ${prompt}`, messageId: 'm-3' },
+    ]);
+
+    const summary = JSON.parse(runExport(['--days', '31']).stdout) as Record<string, unknown>;
+
+    expect(summary).toMatchObject({ owner_prompts: 1, excluded_agent_written: 0 });
+  });
+
+  it('excludes a long owner prompt that an agent quotes later in a tool input, a subagent transcript, a Codex call or just before the window', () => {
+    const DAY_MINUTES = 1440;
+    const prompts = {
+      tool: `Please audit the cache folder layout for the report store and list every path that still points at the old location. ${'Keep the links working. '.repeat(6)}`,
+      subagent: `Please move the subagent logs into the session folder and update the reader so it finds them there. ${'Keep the layout stable. '.repeat(6)}`,
+      codex: `Please read the Codex rollouts from the configured home and count the interactive sessions per day for me. ${'Skip exec runs. '.repeat(6)}`,
+      window: `Please reconcile the nightly backup with the report store before the export window closes on Friday. ${'Ask before deleting. '.repeat(6)}`,
+      kept: `Please keep this long prompt that no agent repeats, because the owner typed it after an echo that was too old. ${'Nothing else. '.repeat(6)}`,
+    };
+    const assistant = (ts: string, content: unknown[]): Record<string, unknown> => ({
+      type: 'assistant',
+      timestamp: ts,
+      sessionId: 'aaaaaaaa-1111-2222-3333-444444444444',
+      cwd: '/work/app',
+      isSidechain: false,
+      message: { role: 'assistant', content },
+    });
+    writeRecords(join(claudeDir, 'projects', 'app', 'main.jsonl'), [
+      record({ type: 'user', ts: at(300), text: prompts.tool }),
+      assistant(at(200), [{ type: 'tool_use', id: 't-1', name: 'Bash', input: { command: `echo ${prompts.tool}` } }]),
+      record({ type: 'user', ts: at(DAY_MINUTES * 25), text: prompts.window }),
+      // Before the 31-day window, but inside the 9 provenance days before it.
+      assistant(at(DAY_MINUTES * 33), [{ type: 'text', text: `Earlier I wrote: ${prompts.window}` }]),
+      record({ type: 'user', ts: at(DAY_MINUTES * 25 - 60), text: prompts.kept }),
+      // Older than the provenance days, so it cannot be the source.
+      assistant(at(DAY_MINUTES * 45), [{ type: 'text', text: prompts.kept }]),
+      record({ type: 'user', ts: at(400), text: prompts.subagent }),
+    ]);
+    writeRecords(join(claudeDir, 'projects', 'app', 'main', 'subagents', 'agent-1.jsonl'), [
+      assistant(at(250), [{ type: 'text', text: `Summary: ${prompts.subagent}` }]),
+    ]);
+    writeRecords(join(home, '.codex', 'sessions', '2026', '12', '10', 'rollout-6.jsonl'), [
+      { timestamp: at(300), type: 'session_meta', payload: { id: 'c-6', cwd: '/work/proj', source: 'cli', originator: 'codex_tui' } },
+      { timestamp: at(300), type: 'event_msg', payload: { type: 'user_message', message: prompts.codex } },
+      { timestamp: at(200), type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: JSON.stringify({ command: prompts.codex }) } },
+    ]);
+
+    const summary = JSON.parse(runExport(['--days', '31']).stdout) as Record<string, unknown>;
+
+    expect(summary).toMatchObject({ owner_prompts: 1, excluded_agent_written: 4 });
+    const owner = readFileSync(join(out, 'owner-prompts.md'), 'utf-8');
+    expect(owner).toContain('Please keep this long prompt');
+    for (const quoted of [prompts.tool, prompts.subagent, prompts.codex, prompts.window]) expect(owner).not.toContain(quoted);
   });
 
   it('excludes an uppercase prompt that opens with text an agent wrote earlier', () => {
