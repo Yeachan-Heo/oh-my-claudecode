@@ -27,7 +27,7 @@
 // Real binary: OMC_PROVIDER_CLAUDE_BIN, then profile.claudeBinary, then the first `claude` on PATH outside the shim directories.
 // Exit codes: 1 integrity failure, 2 bad configuration, 3 no key, no slot or refused, 4 quota gate refusal, 5 role unknown, 6 local model service of the profile not ready (its last stderr lines follow the message),
 // 127 no binary or not startable, otherwise the exit code of `claude` (128 + signal number after a signal).
-const { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } = require('node:fs');
+const { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { homedir } = require('node:os');
@@ -610,10 +610,24 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // so a decided failure is not decided twice.
   const handed = new Map();
   let toSkip = null;
+  // A fault of the failure rows (the file cannot be read, a row cannot be decided) is reported on stderr once per text; the start goes on.
+  let poolFault = null;
+  const reportPoolFault = (e) => {
+    const text = mask(`${(e && e.code) || 'error'}: ${(e && e.message) || e}`).slice(0, 300);
+    if (text === poolFault) return;
+    poolFault = text;
+    console.error(`provider-worker: the failure rows of this start cannot be read or decided (${text}); the start goes on`);
+  };
+  // The rows of the failures file that are not read yet. The file is opened once; its size and inode come from fstat of that descriptor, so a rename
+  // between a path stat and the open cannot split them.
   const readFailureRows = () => {
     if (!failuresFile) return [];
-    let stat;
-    try { stat = statSync(failuresFile); } catch { return []; }
+    let fd;
+    try { fd = openSync(failuresFile, 'r'); } catch (e) { if (e && e.code === 'ENOENT') return []; throw e; }
+    try { return readOpenRows(fd); } finally { closeSync(fd); }
+  };
+  const readOpenRows = (fd) => {
+    const stat = fstatSync(fd);
     const size = stat.size;
     if (size < failureOffset || (failureIno !== null && stat.ino !== failureIno)) { // the file was replaced or cut down
       failureOffset = 0;
@@ -625,8 +639,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       return [];
     }
     const data = Buffer.alloc(size - failureOffset);
-    const fd = openSync(failuresFile, 'r');
-    try { readSync(fd, data, 0, data.length, failureOffset); } finally { closeSync(fd); }
+    readSync(fd, data, 0, data.length, failureOffset);
     const end = data.lastIndexOf(0x0a) + 1; // complete lines only
     if (end === 0) return [];
     failureOffset += end;
@@ -644,7 +657,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     if (toSkip && failureOffset === size) toSkip = null; // the whole replaced file has been read: nothing left to skip, the rows after it are new
     return rows;
   };
-  readFailureRows(); // the rows written before this start belong to other starts
+  try { readFailureRows(); } catch (e) { reportPoolFault(e); } // the rows written before this start belong to other starts
   // Resume state of this start: the decision of the run that is going on ({ row, resume }; a decided run reads no more rows), the resumes
   // so far, and the limit rows so far (the bench ladder climbs with them).
   let pendingFailure = null;
@@ -713,10 +726,12 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     currentChild = child;
     const poll = () => {
       if (!poolWorker) return;
-      for (const row of readFailureRows()) {
-        decide(row, child);
-        if (pendingFailure) return;
-      }
+      try {
+        for (const row of readFailureRows()) {
+          decide(row, child);
+          if (pendingFailure) return;
+        }
+      } catch (e) { reportPoolFault(e); } // a fault does not end the wrapper: the child is still awaited and its exit ends the run
     };
     const timer = poolWorker ? setInterval(poll, FAILURE_POLL_MS) : null;
     child.on('error', (e) => { clearInterval(timer); done({ error: e }); });

@@ -118,6 +118,16 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
   const keyFile = (value) => fakeKeyFile(join(tmp.dir, `keys-${++counter}`), value);
   const pool = (ids) => ids.map((id) => account(id, { file: keyFile(tokenOf(id)) }));
 
+  it('a failures file that cannot be read is reported on stderr once, and the start goes on: the child runs and its exit code is passed on', () => {
+    const f = fixture(pool(['a']), 'process');
+    // A directory in place of the file: it opens, but reading it fails (EISDIR) at every check.
+    mkdirSync(join(f.state, 'failures.jsonl'), { recursive: true });
+    const r = f.run();
+    expect(r.status, r.stderr).toBe(0);
+    expect(f.runs()).toHaveLength(1);
+    expect(r.stderr.split('cannot be read or decided').length - 1).toBe(1);
+  });
+
   it('rate_limit on account a stops the live child, starts the session again with --resume on account b, and writes resumed_on', () => {
     const f = fixture(pool(['a', 'b']), 'process');
     const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1' });
