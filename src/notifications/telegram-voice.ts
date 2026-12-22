@@ -86,7 +86,6 @@ export function runFfmpeg(args: string[], env: NodeJS.ProcessEnv = process.env):
 function telegramGet(path: string, maxBytes: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     let settled = false;
-    let total: ReturnType<typeof setTimeout> | undefined;
     const finish = (error: Error | null, body?: Buffer) => {
       if (settled) return;
       settled = true;
@@ -118,7 +117,7 @@ function telegramGet(path: string, maxBytes: number): Promise<Buffer> {
         });
       },
     );
-    total = setTimeout(() => {
+    const total = setTimeout(() => {
       req.destroy();
       finish(new Error(`Telegram request passed the time limit of ${TELEGRAM_TOTAL_TIMEOUT_MS} ms`));
     }, TELEGRAM_TOTAL_TIMEOUT_MS);

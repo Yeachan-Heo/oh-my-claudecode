@@ -425,7 +425,7 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
-This is an internal library: it converts reply text to speech text. Nothing calls it yet, so no reply is spoken and `OMC_VOICE_REWRITE` has no effect in this release. The speech hook that calls it is added later in the same change set. Everything is off by default.
+This is an internal library: it converts reply text to speech text. Nothing calls it in this release, so no reply is spoken and `OMC_VOICE_REWRITE` has no effect. Everything is off by default.
 
 ### Variables
 
@@ -439,7 +439,7 @@ This is an internal library: it converts reply text to speech text. Nothing call
 
 ## Local Voice Conversation
 
-Internal library: the speech engine runner. Nothing calls `speak()` yet, so no reply is spoken and `OMC_VOICE_TTS_CMD` has no effect in this release; the speech hook that calls it is added later in the same change set.
+Internal library: the file render for Telegram voice notes. No reply is spoken in this release, so `OMC_VOICE_TTS_CMD` has no effect.
 
 ### Variables
 

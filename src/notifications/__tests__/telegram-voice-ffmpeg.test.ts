@@ -7,11 +7,12 @@ const started = vi.hoisted(() => ({ options: [] as Array<Record<string, unknown>
 vi.mock("child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("child_process")>();
   const { EventEmitter } = await import("node:events");
+  type Emitter = InstanceType<typeof EventEmitter>;
   return {
     ...actual,
     spawn: (_cmd: string, _args: string[], options: Record<string, unknown>) => {
       started.options.push(options);
-      const child = new EventEmitter() as EventEmitter & { stderr: EventEmitter & { setEncoding(enc: string): void } };
+      const child = new EventEmitter() as Emitter & { stderr: Emitter & { setEncoding(enc: string): void } };
       child.stderr = Object.assign(new EventEmitter(), { setEncoding: () => {} });
       setImmediate(() => child.emit("close", 0));
       return child;
