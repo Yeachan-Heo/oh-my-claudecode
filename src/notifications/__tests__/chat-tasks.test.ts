@@ -40,9 +40,9 @@ function codeOf(run: () => void): string | undefined {
   return undefined;
 }
 
-function newTask(name: string, sessionId?: string) {
+function newTask(name: string) {
   return updateChatTasks(KEY, (record) => {
-    addChatTask(record, { name, paneId: `%${name}`, sessionId, state: "active" });
+    addChatTask(record, { name, paneId: `%${name}`, server: "4100:1795000000", state: "active" });
   }, path);
 }
 
@@ -65,24 +65,16 @@ describe("chat task store", () => {
     expect(record.tasks.some((task) => task.name === "t9")).toBe(false);
   });
 
-  it("closing a task takes it out of the active list and keeps its sessionId", () => {
-    newTask("a", "sess-a");
+  it("closing a task takes it out of the active list and keeps the record in closed state", () => {
+    newTask("a");
 
     updateChatTasks(KEY, (record) => closeChatTask(record, "a"), path);
 
     const record = readChatTasks(path).records[0];
     expect(activeTasks(record)).toHaveLength(0);
     expect(record.tasks).toEqual([
-      expect.objectContaining({ name: "a", state: "closed", sessionId: "sess-a" }),
+      expect.objectContaining({ name: "a", state: "closed" }),
     ]);
-  });
-
-  it("closing a task without a known sessionId stores the one the caller resolved", () => {
-    newTask("a");
-
-    updateChatTasks(KEY, (record) => closeChatTask(record, "a", "sess-late"), path);
-
-    expect(readChatTasks(path).records[0].tasks[0].sessionId).toBe("sess-late");
   });
 
   it("writes version 1 with a 0600 file and leaves no temporary file behind", () => {

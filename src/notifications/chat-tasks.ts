@@ -1,7 +1,7 @@
 /**
  * Named chat tasks (OMC_CHAT_SESSIONS=1). One sender in one routed chat keeps up to CHAT_TASK_LIMIT named tasks, each
  * a tmux pane running a session. The file is version 1 JSON in the global state root and is replaced atomically, so
- * a reader never sees a half-written file. A closed task keeps its sessionId: its transcript can be resumed later.
+ * a reader never sees a half-written file. A closed task stays in the file with state closed.
  */
 
 import { randomUUID } from "crypto";
@@ -23,7 +23,8 @@ export type ChatTaskChannel = ReplyRoute["platform"];
 export interface ChatTask {
   name: string;
   paneId: string;
-  sessionId?: string;
+  /** tmux server identity, "pid:start_time". A pane id repeats after the server restarts, so a pane is its id and this. */
+  server: string;
   worktree?: string;
   state: "active" | "closed";
 }
@@ -136,18 +137,17 @@ export function selectChatTask(record: ChatTaskRecord, name: string): void {
   record.selected = name;
 }
 
-/**
- * Takes a task out of the active list and keeps its sessionId. The caller passes the sessionId it resolved when the
- * task does not know one yet. Closing the selected task clears the selection.
- */
-export function closeChatTask(record: ChatTaskRecord, name: string, sessionId?: string): ChatTask {
+/** Takes a task out of the active list. Closing the selected task clears the selection. */
+export function closeChatTask(record: ChatTaskRecord, name: string): ChatTask {
   const task = activeTasks(record).find((candidate) => candidate.name === name);
   if (!task) throw new ChatTaskError("no-such-task", `${name}.`);
   task.state = "closed";
-  if (task.sessionId === undefined && sessionId !== undefined) task.sessionId = sessionId;
   if (record.selected === name) record.selected = undefined;
   return task;
 }
+
+/** Where a task's pane is now: live, gone (its server or its pane is not there any more), or unknown (tmux cannot be read). */
+export type TaskPaneState = "live" | "gone" | "unknown";
 
 /**
  * The "[name] " prefix of an outgoing result sent to one chat, or "" when the result needs no label. The label is
