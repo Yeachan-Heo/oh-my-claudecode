@@ -88,7 +88,7 @@ OMC_ACP_AGENT=1 OMC_SERVE_TOKEN=... omc serve --port 8765
 | GET | `/v1/capabilities` | What this server supports, including the settings below |
 | POST | `/v1/runs` | `{prompt, session?}` returns 202 and `run_id` |
 | GET | `/v1/runs/:id/events` | SSE: `message.delta`, `tool.start`, `tool.end`, `run.completed`, `run.failed`, `run.cancelled` |
-| POST | `/v1/runs/:id/steer` | `{text}`. The text waits until the turn in progress has its result, then runs as the next prompt of the run; the run ends at the result of the last one. 200 means it is queued. 409 `run_not_accepting_steer` unless the run is running and not being stopped |
+| POST | `/v1/runs/:id/steer` | `{text}`. The text waits until the turn in progress has its result, then runs as the next prompt of the run; the run ends at the result of the last one. 200 means it is queued. A text already accepted is dropped, not sent, when the run is stopped, its job is deleted, or its turn fails. 409 `run_not_accepting_steer` unless the run is running and not being stopped |
 | POST | `/v1/runs/:id/stop` | Cancels the run |
 | POST | `/v1/chat/completions` | OpenAI-style reply, optionally streamed and ending with `[DONE]` |
 | POST | `/v1/responses` | OpenAI-style response; `previous_response_id` continues the conversation that answered it, `conversation` names a session as `X-OMC-Session-Id` does; no streaming |
