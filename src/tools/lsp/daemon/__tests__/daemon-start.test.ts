@@ -68,7 +68,10 @@ describe('LSP daemon start and attach failures', () => {
     const paths = pathsIn('crashed');
     // No process has this pid: the files are what a daemon killed with SIGKILL leaves behind.
     fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: 2_000_000_000, startTime: 1, protocol: 1 }), { mode: 0o600 });
-    fs.writeFileSync(paths.socketPath, '');
+    // A child binds the socket and SIGKILLs itself, so the socket file stays with no listener behind it, as after a crash.
+    const crashed = spawnSync(process.execPath, ['-e', "require('net').createServer().listen(process.argv[1], () => process.kill(process.pid, 'SIGKILL'))", paths.socketPath]);
+    expect(crashed.signal).toBe('SIGKILL');
+    expect(fs.lstatSync(paths.socketPath).isSocket()).toBe(true);
 
     await serve(paths, [hoverTool()]);
 
