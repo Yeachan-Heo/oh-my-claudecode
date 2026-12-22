@@ -94,14 +94,14 @@ export function referencesCommand(): Command {
 
   cmd
     .command('sync')
-    .description('Clone the repository references that are not cached yet (a cached clone is not fetched again)')
+    .description('Clone the repository references that have no clone yet, and refresh every clone')
     .option('--cwd <dir>', 'project directory (defaults to the working directory)')
     .action((options: { cwd?: string }) => {
       run(() => {
-        const results = syncReferences(projectDir(options.cwd));
+        const results = syncReferences(projectDir(options.cwd), { refresh: true });
         if (results.length === 0) console.log('No repository references.');
         for (const result of results) {
-          if (result.ok) console.log(`@${result.alias}: ${result.cloned ? 'cloned' : 'cached'}`);
+          if (result.ok) console.log(`@${result.alias}: ${result.cloned ? 'cloned' : result.refreshed ? 'refreshed' : 'cached'}`);
           else {
             console.log(`@${result.alias}: failed: ${result.error ?? 'unknown error'}`);
             process.exitCode = 1;

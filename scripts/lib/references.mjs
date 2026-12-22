@@ -3,7 +3,7 @@
 // rules follow the opencode references docs (MIT); the code is written for this repository.
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,7 @@ import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 const BLOCK_MAX_BYTES = 800;
 const DESCRIPTION_MAX_CHARS = 120;
 const CLONE_TIMEOUT_MS = 120_000;
+const SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const SYNC_SCRIPT = fileURLToPath(new URL('../references-sync.mjs', import.meta.url));
 const ALIAS = /^[^\s/`,@]+$/;
 const URL_SCHEMES = new Set(['https:', 'http:', 'ssh:', 'git:', 'file:']);
@@ -217,15 +218,30 @@ export function isInsideReferenceClone(target, cwd) {
   });
 }
 
-// Clones every repository reference that has no cache yet. A cached clone is never fetched again, so a second sync is a
-// no-op. A clone goes to a staging directory first, so an interrupted clone never leaves a half-written cache.
-export function syncReferences(cwd) {
+// The stamp of a repository's last sync attempt, next to its clone. Written before git runs, so a failed attempt also waits
+// a day before the background tries again.
+function syncStampFile(target) {
+  return `${target}.synced`;
+}
+
+// A repository is due when its last attempt is a day old or more, or when it was never attempted.
+function isSyncDue(entry) {
+  try {
+    return Date.now() - statSync(syncStampFile(entry.location)).mtimeMs >= SYNC_INTERVAL_MS;
+  } catch {
+    return true;
+  }
+}
+
+// Clones each repository reference that has no clone yet, and refreshes each clone that is due. `refresh` makes every
+// clone due (`omc references sync`); the background sync passes nothing, so a clone is attempted at most once a day.
+export function syncReferences(cwd, { refresh = false } = {}) {
   return loadReferences(cwd, { strict: true })
     .filter((entry) => entry.kind === 'repository')
     .map((entry) => {
       if (entry.error) return { alias: entry.alias, ok: false, error: entry.error };
-      if (existsSync(entry.location)) return { alias: entry.alias, ok: true, cloned: false };
-      return cloneReference(entry);
+      if (!refresh && !isSyncDue(entry)) return { alias: entry.alias, ok: true, cloned: false };
+      return fetchReference(entry);
     });
 }
 
@@ -245,12 +261,15 @@ function removeStaleStaging(target) {
   }
 }
 
-function cloneReference(entry) {
+// Clones into a staging directory, then moves it into place. For an existing clone the old one moves aside only after the
+// new clone is complete, and comes back if the swap fails. A failed clone leaves the old clone untouched.
+function fetchReference(entry) {
   const target = entry.location;
   const staging = `${target}.staging-${process.pid}`;
   rmSync(staging, { recursive: true, force: true });
   mkdirSync(dirname(target), { recursive: true });
   removeStaleStaging(target);
+  writeFileSync(syncStampFile(target), new Date().toISOString());
   const args = ['clone', '--depth', '1', ...(entry.branch ? ['--branch', entry.branch] : []), '--', entry.url, staging];
   const run = spawnSync('git', args, {
     cwd: dirname(target),
@@ -264,15 +283,33 @@ function cloneReference(entry) {
     rmSync(staging, { recursive: true, force: true });
     return { alias: entry.alias, ok: false, error: (run.error?.message ?? run.stderr ?? 'git clone failed').trim() };
   }
+  if (!existsSync(target)) {
+    try {
+      renameSync(staging, target);
+      return { alias: entry.alias, ok: true, cloned: true };
+    } catch (error) {
+      rmSync(staging, { recursive: true, force: true });
+      // A concurrent sync may have finished the same clone first; that is success, not a failure.
+      if (existsSync(target)) return { alias: entry.alias, ok: true, cloned: false };
+      return { alias: entry.alias, ok: false, error: error.message };
+    }
+  }
+  const replaced = `${target}.staging-replaced-${process.pid}`;
   try {
-    renameSync(staging, target);
+    rmSync(replaced, { recursive: true, force: true });
+    renameSync(target, replaced);
+    try {
+      renameSync(staging, target);
+    } catch (error) {
+      renameSync(replaced, target);
+      throw error;
+    }
   } catch (error) {
     rmSync(staging, { recursive: true, force: true });
-    // A concurrent sync may have finished the same clone first; that is success, not a failure.
-    if (existsSync(target)) return { alias: entry.alias, ok: true, cloned: false };
     return { alias: entry.alias, ok: false, error: error.message };
   }
-  return { alias: entry.alias, ok: true, cloned: true };
+  rmSync(replaced, { recursive: true, force: true });
+  return { alias: entry.alias, ok: true, cloned: false, refreshed: true };
 }
 
 // The config value for a command-line target: a folder path, or a repository for anything else.
@@ -340,10 +377,10 @@ export function removeReference(cwd, scope, alias) {
 }
 
 // Runs the sync in a detached child so a slow network never delays the SessionStart answer. The child never starts another one.
-// The child is started only when a repository has no cache yet; a cached or refused repository needs no clone.
+// The child is started only when a repository is due for its daily sync; a refused repository is never due.
 export function startReferenceSyncInBackground(cwd) {
   if (!referencesEnabled() || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
-  if (!loadReferences(cwd).some((entry) => entry.kind === 'repository' && !entry.error && !existsSync(entry.location))) return;
+  if (!loadReferences(cwd).some((entry) => entry.kind === 'repository' && !entry.error && isSyncDue(entry))) return;
   try {
     const child = spawn(process.execPath, [SYNC_SCRIPT, cwd], {
       cwd: tmpdir(),

@@ -300,6 +300,7 @@ describe('repository references: validation, clone and cache', () => {
     const url = 'file:///unused.git';
     writeUser({ r: { repository: url, branch: 'main' }, bad: { repository: '--upload-pack=x' } });
     mkdirSync(referenceCacheDir(url, 'main'), { recursive: true });
+    writeFileSync(`${referenceCacheDir(url, 'main')}.synced`, new Date().toISOString());
     vi.mocked(spawn).mockClear();
     startReferenceSyncInBackground(project);
     expect(vi.mocked(spawn)).not.toHaveBeenCalled();
@@ -329,6 +330,44 @@ describe('repository references: validation, clone and cache', () => {
     expect(existsSync(stale)).toBe(false);
     expect(existsSync(fresh)).toBe(true);
     expect(readFileSync(join(cache, 'README'), 'utf8')).toBe('hi\n');
+  });
+
+  it('refreshes a clone on an explicit sync, and in the background only once a day', () => {
+    const url = makeRemote();
+    writeUser({ r: { repository: url, branch: 'main' } });
+    const cache = referenceCacheDir(url, 'main');
+    const newVersion = (text: string) => {
+      writeFileSync(join(root, 'work', 'README'), text);
+      execFileSync('git', ['commit', '-q', '-am', text], { cwd: join(root, 'work'), env: GIT_ENV });
+      execFileSync('git', ['push', '-q', join(root, 'r.git'), 'main'], { cwd: join(root, 'work'), env: GIT_ENV });
+    };
+    expect(syncReferences(project)).toEqual([expect.objectContaining({ alias: 'r', ok: true, cloned: true })]);
+
+    newVersion('v2\n');
+    expect(syncReferences(project)).toEqual([expect.objectContaining({ alias: 'r', ok: true, cloned: false })]);
+    expect(readFileSync(join(cache, 'README'), 'utf8')).toBe('hi\n');
+
+    const yesterday = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    utimesSync(`${cache}.synced`, yesterday, yesterday);
+    expect(syncReferences(project)).toEqual([expect.objectContaining({ alias: 'r', ok: true, cloned: false })]);
+    expect(readFileSync(join(cache, 'README'), 'utf8')).toBe('v2\n');
+
+    newVersion('v3\n');
+    expect(syncReferences(project, { refresh: true })).toEqual([expect.objectContaining({ alias: 'r', ok: true, refreshed: true })]);
+    expect(readFileSync(join(cache, 'README'), 'utf8')).toBe('v3\n');
+    expect(readdirSync(dirname(cache)).filter((name) => name.includes('.staging-'))).toEqual([]);
+  });
+
+  it('keeps the old clone whole when a refresh fails, and reports the failure', () => {
+    const url = makeRemote();
+    writeUser({ r: { repository: url, branch: 'main' } });
+    const cache = referenceCacheDir(url, 'main');
+    expect(syncReferences(project)).toEqual([expect.objectContaining({ ok: true, cloned: true })]);
+    rmSync(join(root, 'r.git'), { recursive: true, force: true });
+
+    expect(syncReferences(project, { refresh: true })).toEqual([expect.objectContaining({ alias: 'r', ok: false, error: expect.any(String) })]);
+    expect(readFileSync(join(cache, 'README'), 'utf8')).toBe('hi\n');
+    expect(readdirSync(dirname(cache)).filter((name) => name.includes('.staging-'))).toEqual([]);
   });
 
   it('starts the clone with windowsHide, a positive timeout and a working directory outside the project', () => {
