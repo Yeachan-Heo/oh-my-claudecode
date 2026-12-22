@@ -102,6 +102,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTOPILOT_NEEDS_FIX_FAILS",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
@@ -127,6 +131,10 @@
     },
     {
       "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CRASH_REPO",
       "class": "public"
     },
     {
@@ -278,6 +286,26 @@
       "class": "public"
     },
     {
+      "name": "OMC_GEOIP_ATTRIBUTION_TEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_ATTRIBUTION_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DB",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DB_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DOWNLOAD",
+      "class": "public"
+    },
+    {
       "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
       "class": "public"
     },
@@ -311,6 +339,10 @@
     },
     {
       "name": "OMC_GRAPH_WAITS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_WHEN",
       "class": "public"
     },
     {
@@ -451,6 +483,10 @@
     },
     {
       "name": "OMC_JEV_QUIET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_SESSION_STRICT",
       "class": "public"
     },
     {
@@ -698,6 +734,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PRECOMPACT_MODES",
+      "class": "public"
+    },
+    {
       "name": "OMC_PRECOMPACT_PUBLISHER_IMPORT",
       "class": "internal"
     },
@@ -740,6 +780,10 @@
     {
       "name": "OMC_RALPH_VERIFY_TIMEOUT_SECONDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_RALPLAN_INTENT",
+      "class": "public"
     },
     {
       "name": "OMC_RECOVERY_GATE_SPEC",
@@ -786,6 +830,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REPLY_CARRY_CURSORS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_REPLY_DISCORD_USER_IDS",
       "class": "internal"
     },
@@ -808,6 +856,10 @@
     {
       "name": "OMC_REPLY_SLACK_USER_IDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_REPORT_METRIC",
+      "class": "public"
     },
     {
       "name": "OMC_REPO_MAP",
@@ -902,6 +954,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_QUESTIONS",
       "class": "public"
     },
@@ -970,8 +1026,16 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_PR_FLOW",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_RESUME_BRANCH",
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_ROLE_OVERRIDES",
@@ -1007,6 +1071,10 @@
     },
     {
       "name": "OMC_TEAM_STATE_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_STRICT_MANIFEST_READ",
       "class": "public"
     },
     {
@@ -1047,6 +1115,14 @@
     },
     {
       "name": "OMC_TELEGRAM_NOTIFIER_UID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEMP_CLEANUP",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_SQLITE_NO_FTS5",
       "class": "internal"
     },
     {
@@ -1142,14 +1218,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_TEMP_CLEANUP",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_TEST_SQLITE_NO_FTS5",
-      "class": "internal"
-    },
-    {
       "name": "OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64",
       "class": "internal"
     },
@@ -1167,6 +1235,10 @@
     },
     {
       "name": "OMC_ULTRAGOAL_MAX_CANDIDATES",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE",
       "class": "internal"
     },
     {
@@ -1190,15 +1262,19 @@
       "class": "internal"
     },
     {
-      "name": "OMC_WHATS_NEW_NOTICE",
-      "class": "public"
-    },
-    {
       "name": "OMC_WIKI_GRAPH",
       "class": "public"
     },
     {
+      "name": "OMC_WHATS_NEW_NOTICE",
+      "class": "public"
+    },
+    {
       "name": "OMC_WORKER_BINARY_ATTEST",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WORKER_DESCRIPTOR_TRUST_CHECK",
       "class": "public"
     },
     {

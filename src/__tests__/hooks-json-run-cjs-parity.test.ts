@@ -34,6 +34,10 @@ interface Scenario {
   payload: Record<string, unknown>;
   seed?: Seed[];
   env?: Record<string, string>;
+  // What the direct run must show, for a scenario whose parity alone would also hold when both runs fail the same way.
+  check?: (direct: Outcome) => void;
+  // Text the direct run must print, so a scenario cannot pass with both outputs empty.
+  expectStdout?: string[];
   // Substrings the run's stdout must hold (a scenario whose output must not be empty).
   expectOut?: string[];
 }
@@ -116,8 +120,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'kd-ralph', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'ralph: fix the failing test in src/a.ts until it passes' } },
   { id: 'kd-plain', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'what does src/a.ts do?' } },
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
-  { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectOut: ['<top-of-mind>', 'Never push to main'] },
-  { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectOut: ['<top-of-mind>', 'Never use rm -rf'] },
+  { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never push to main'], expectOut: ['<top-of-mind>', 'Never push to main'] },
+  { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never use rm -rf'], expectOut: ['<top-of-mind>', 'Never use rm -rf'] },
   { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
@@ -129,6 +133,17 @@ const SCENARIOS: Scenario[] = [
   { id: 'ptv-bash', script: 'post-tool-verifier.mjs', payload: post('Bash', { command: 'npm test' }, { stdout: 'Tests 3 passed', stderr: '', interrupted: false, isImage: false }) },
   { id: 'ptv-edit', script: 'post-tool-verifier.mjs', payload: post('Edit', { file_path: '$PROJ/src/a.ts', old_string: '1', new_string: '2' }, { filePath: '$PROJ/src/a.ts', oldString: '1', newString: '2', structuredPatch: [] }) },
   { id: 'ptv-agent-remember', script: 'post-tool-verifier.mjs', payload: post('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix' }, { content: [{ type: 'text', text: 'Done. <remember>tests live in src</remember>' }], totalTokens: 12000, totalToolUseCount: 4, totalDurationMs: 9000 }) },
+  {
+    id: 'rules-edit-formatter-off',
+    script: 'post-tool-rules-injector.mjs',
+    payload: post('Edit', { file_path: '$PROJ/src/a.ts', old_string: '1', new_string: '2' }, { filePath: '$PROJ/src/a.ts', oldString: '1', newString: '2', structuredPatch: [] }),
+    check: (direct) => {
+      // The module loads and runs with the formatter off: no error, and no formatter note in the context.
+      expect(direct.status).toBe(0);
+      expect(direct.stderr).toBe('');
+      expect(direct.stdout).not.toContain('formatted by');
+    },
+  },
   { id: 'pm-read', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'pm-bash', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Bash', { command: 'python --version' }, { stdout: 'Python 3.12.1', stderr: '', interrupted: false, isImage: false }) },
   { id: 'rules-read', script: 'post-tool-rules-injector.mjs', seed: ['rules'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
@@ -361,11 +376,17 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
     expect(mismatched.map(scenario => scenario.id)).toEqual([]);
   });
 
+  it.each(SCENARIOS.filter(scenario => scenario.check).map(scenario => [scenario.id, scenario] as const))('%s: direct outcome meets its check', (_id, scenario) => {
+    scenario.check!(outcome(scenario, 'direct'));
+  }, 60_000);
+
   it.each(SCENARIOS.map(scenario => [scenario.id, scenario] as const))('%s: run.cjs matches direct execution', (_id, scenario) => {
     const run = outcome(scenario, 'run');
     expect(run.stderr).not.toMatch(RUN_TIMEOUT_MARKER);
+    const direct = outcome(scenario, 'direct');
     for (const text of scenario.expectOut ?? []) expect(run.stdout).toContain(text);
-    expect(run).toEqual(outcome(scenario, 'direct'));
+    expect(run).toEqual(direct);
+    for (const text of scenario.expectStdout ?? []) expect(direct.stdout).toContain(text);
   }, 60_000);
 
   it.each([...WORKER_SCRIPTS].filter(script => !STATIC_STDIN_ONLY.has(script)))('%s: a scenario depends on the payload (empty stdin differs)', (script) => {
