@@ -12,7 +12,7 @@ import { getRuntimeDir } from '../../python-repl/paths.js';
 import { SessionLock, isProcessAlive } from '../../python-repl/session-lock.js';
 import { LspDaemonConnection, LspDaemonUnavailableError } from './client.js';
 import { LSP_DAEMON_PROTOCOL_VERSION, type LspToolResult } from './protocol.js';
-import { pidClaimLockName } from './server.js';
+import { readPidRecord, withPidClaimLock } from './server.js';
 
 /** How long a client waits for another client's start to finish. */
 const LOCK_TIMEOUT_MS = 10_000;
@@ -32,13 +32,6 @@ export interface LspDaemonStatus {
   reachable: boolean;
   pid: number | null;
   pidAlive: boolean;
-}
-
-interface PidRecord {
-  pid: number;
-  startTime?: number;
-  /** The endpoint the daemon listens on, as the daemon recorded it when it started. */
-  socketPath?: string;
 }
 
 export interface EnsureOptions {
@@ -126,23 +119,6 @@ function ensurePrivateDir(dir: string): void {
   fs.chmodSync(dir, 0o700);
 }
 
-function readPidRecord(pidPath: string): PidRecord | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(fs.readFileSync(pidPath, 'utf8'));
-  } catch {
-    return null;
-  }
-  if (typeof value !== 'object' || value === null) return null;
-  const { pid, startTime, socketPath } = value as { pid?: unknown; startTime?: unknown; socketPath?: unknown };
-  if (typeof pid !== 'number') return null;
-  return {
-    pid,
-    startTime: typeof startTime === 'number' ? startTime : undefined,
-    socketPath: typeof socketPath === 'string' ? socketPath : undefined,
-  };
-}
-
 /** Attaches to the daemon at endpoint. Returns null when nothing answers there. A socket path is checked for its owner first. */
 async function tryAttach(
   endpoint: string,
@@ -165,18 +141,15 @@ async function tryAttach(
 async function removeStaleDaemon(paths: LspDaemonPaths, pipe: boolean): Promise<void> {
   // Hold the same gate a direct daemon start uses to claim the pid file, so a live daemon cannot publish its pid file and
   // start listening between this snapshot and the unlinks below.
-  const lock = new SessionLock(pidClaimLockName(paths.pidPath));
-  await lock.acquire();
-  try {
+  await withPidClaimLock(paths.pidPath, async () => {
     const record = readPidRecord(paths.pidPath);
-    if (record && (await isProcessAlive(record.pid, record.startTime))) {
+    if (record && !record.failed && (await isProcessAlive(record.pid, record.startTime))) {
       throw new LspDaemonUnavailableError(`LSP daemon pid ${record.pid} is alive but its socket does not answer`);
     }
     if (!pipe) fs.rmSync(paths.socketPath, { force: true });
-    fs.rmSync(paths.pidPath, { force: true });
-  } finally {
-    await lock.release();
-  }
+    // A record that names staging sockets stays: the next start reads it to remove them.
+    if (!record?.staging && !record?.retained) fs.rmSync(paths.pidPath, { force: true });
+  });
 }
 
 function spawnDetachedDaemon(entryPath: string, endpoint: string, pidPath: string): void {

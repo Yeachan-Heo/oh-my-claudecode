@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
-import { basename, dirname, join } from 'path';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { basename, dirname, join, sep } from 'path';
 import { pathToFileURL } from 'url';
 import { tmpdir } from 'os';
 
@@ -454,4 +454,93 @@ describe('devcontainer LSP helpers', () => {
     const mod = await import('../devcontainer.js');
     expect(await mod.resolveDevContainerContext(workspaceRoot)).toBeNull();
   });
+
+  it('does not map encoded backslashes or remote hosts in container URIs', async () => {
+    const mod = await import('../devcontainer.js');
+    const context = { containerId: 'c1', hostWorkspaceRoot: workspaceRoot, containerWorkspaceRoot: DEFAULT_WORKSPACE_FOLDER };
+
+    for (const unmapped of [
+      'file:///workspaces/app/a%5Cb.ts',
+      'file:///workspaces/app/sub/..%5Csecret.ts',
+      'file://remote-host/workspaces/app/index.ts',
+      'file:///workspaces/app/a%5cb.ts',
+      'file:///workspaces/app/a%2F%5Cb.ts',
+      'file:///C:/workspaces/app/index.ts'
+    ]) {
+      expect(mod.containerUriToHostUri(unmapped, context)).toBe(unmapped);
+    }
+
+    expect(mod.containerUriToHostUri('file://localhost/workspaces/app/src/index.ts', context))
+      .toBe(pathToFileURL(join(workspaceRoot, 'src', 'index.ts')).href);
+  });
+
+  it('maps file names that start or contain two dots inside the workspace', async () => {
+    const mod = await import('../devcontainer.js');
+    const context = { containerId: 'c1', hostWorkspaceRoot: workspaceRoot, containerWorkspaceRoot: DEFAULT_WORKSPACE_FOLDER };
+
+    expect(mod.hostPathToContainerPath(join(workspaceRoot, '..config.ts'), context)).toBe('/workspaces/app/..config.ts');
+    expect(mod.hostPathToContainerPath(join(workspaceRoot, 'dir..', 'index.ts'), context)).toBe('/workspaces/app/dir../index.ts');
+    expect(mod.containerPathToHostPath('/workspaces/app/..config.ts', context)).toBe(join(workspaceRoot, '..config.ts'));
+    expect(mod.containerPathToHostPath('/workspaces/app/dir../index.ts', context)).toBe(join(workspaceRoot, 'dir..', 'index.ts'));
+  });
+
+  it('treats only exact parent segments and absolute relative paths as outside the workspace', async () => {
+    const mod = await import('../devcontainer.js');
+
+    expect(mod.isOutsideWorkspace('..')).toBe(true);
+    expect(mod.isOutsideWorkspace(`..${sep}app.ts`)).toBe(true);
+    expect(mod.isOutsideWorkspace(`${sep}etc${sep}passwd`)).toBe(true);
+    expect(mod.isOutsideWorkspace('..config.ts')).toBe(false);
+    expect(mod.isOutsideWorkspace(`dir..${sep}index.ts`)).toBe(false);
+  });
+
+  it('derives the container root for a workspace folder whose name starts with two dots', async () => {
+    const nestedWorkspace = join(workspaceRoot, '..app');
+    mkdirSync(nestedWorkspace);
+    process.env.OMC_LSP_CONTAINER_ID = 'forced-container';
+
+    mockSpawnSync.mockImplementation((command: string, args: ReadonlyArray<string> | undefined) => {
+      expect(command).toBe('docker');
+      if (args?.[0] === 'inspect') {
+        return {
+          status: 0,
+          stdout: dockerInspectResult({
+            Id: 'forced-container',
+            State: { Running: true },
+            Config: { Labels: {} },
+            Mounts: [{ Source: workspaceRoot, Destination: '/workspaces' }]
+          })
+        } as ReturnType<typeof spawnSync>;
+      }
+
+      throw new Error(`Unexpected docker args: ${args}`);
+    });
+
+    const mod = await import('../devcontainer.js');
+    expect(mod.resolveDevContainerContext(nestedWorkspace)?.containerWorkspaceRoot).toBe('/workspaces/..app');
+  });
+
+  it('skips a .devcontainer file instead of crashing config discovery', async () => {
+    writeFileSync(join(workspaceRoot, '.devcontainer'), 'not a directory');
+    mockSpawnSync.mockReturnValue({ status: 0, stdout: '' } as ReturnType<typeof spawnSync>);
+
+    const mod = await import('../devcontainer.js');
+    expect(mod.resolveDevContainerContext(workspaceRoot)).toBeNull();
+  });
+
+  it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)(
+    'fails on an unreadable .devcontainer directory instead of searching a parent',
+    async () => {
+      const devcontainerDir = join(workspaceRoot, '.devcontainer');
+      mkdirSync(devcontainerDir);
+      mockSpawnSync.mockReturnValue({ status: 0, stdout: '' } as ReturnType<typeof spawnSync>);
+      chmodSync(devcontainerDir, 0o000);
+      try {
+        const mod = await import('../devcontainer.js');
+        expect(() => mod.resolveDevContainerContext(workspaceRoot)).toThrow(/EACCES/);
+      } finally {
+        chmodSync(devcontainerDir, 0o755);
+      }
+    }
+  );
 });

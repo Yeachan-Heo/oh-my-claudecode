@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import { fileURLToPath } from 'url';
 import { LspDaemonUnavailableError } from '../client.js';
 import { SharedLspDaemon } from '../ensure.js';
-import { hoverTool, installDaemonTestHooks, listenWith, pathsIn, serve, servers, until } from './daemon-test-helpers.js';
+import { hoverTool, installDaemonTestHooks, listenWith, pathsIn, serve, servers, until } from './daemon-discovery-helpers.js';
 
 installDaemonTestHooks();
 

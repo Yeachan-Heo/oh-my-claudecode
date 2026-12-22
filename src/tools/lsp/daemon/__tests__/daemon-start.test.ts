@@ -5,9 +5,8 @@ import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
 import { getRuntimeDir, getSessionLockPath } from '../../../python-repl/paths.js';
-import { SessionLock } from '../../../python-repl/session-lock.js';
 import { LspDaemonConnection, LspDaemonUnavailableError } from '../client.js';
-import { pidClaimLockName, startLspDaemonServer, type LspDaemonServer } from '../server.js';
+import { startLspDaemonServer, withPidClaimLock, type LspDaemonServer } from '../server.js';
 import {
   assertSocketOwner,
   ensureLspDaemonConnection,
@@ -26,7 +25,7 @@ import {
   serve,
   servers,
   until,
-} from './daemon-test-helpers.js';
+} from './daemon-discovery-helpers.js';
 
 const mocks = vi.hoisted(() => ({
   staleGate: null as { pid: number; entered: () => void; wait: Promise<void> } | null,
@@ -223,8 +222,17 @@ describe('LSP daemon ensure', () => {
 
   it('a first-time daemon start waits for the pid-claim gate before publishing its pid file', async () => {
     const paths = pathsIn('first-claim-gate');
-    const lock = new SessionLock(pidClaimLockName(paths.pidPath));
-    await lock.acquire();
+    let releaseLock: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let holder: Promise<void> | undefined;
+    await new Promise<void>((entered) => {
+      holder = withPidClaimLock(paths.pidPath, async () => {
+        entered();
+        await released;
+      });
+    });
 
     let settled = false;
     let server: LspDaemonServer | undefined;
@@ -252,7 +260,8 @@ describe('LSP daemon ensure', () => {
       settledBeforeRelease = settled;
       pidBeforeRelease = fs.existsSync(paths.pidPath);
     } finally {
-      await lock.release();
+      releaseLock();
+      await holder;
     }
     await start;
 

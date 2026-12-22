@@ -235,6 +235,12 @@ export function validatePathSegment(segment: string, name: string): void {
     throw new Error(`Invalid ${name}: contains null byte`);
   }
 
+  // On Windows, reject colons (drive-relative paths, NTFS alternate data streams, "CON:" style
+  // device names) and ASCII control characters; other platforms accept them as before
+  if (process.platform === "win32" && [...normalized].some((ch) => ch === ":" || ch.charCodeAt(0) < 0x20)) {
+    throw new Error(`Invalid ${name}: contains colon or control character`);
+  }
+
   // Limit byte length (filesystems typically limit to 255 bytes, not chars)
   if (Buffer.byteLength(normalized, "utf8") > 255) {
     throw new Error(`Invalid ${name}: exceeds maximum length of 255 bytes`);
