@@ -36,7 +36,11 @@ process.exit(rule.code ?? 0);
 `;
 
 const DOCKER_SCRIPT = `#!/usr/bin/env node
+const fs = require('fs');
+const path = require('path');
 const cp = require('child_process');
+const dir = __dirname;
+const args = process.argv.slice(2);
 const home = fs.readFileSync(path.join(dir, 'container-home.txt'), 'utf8').trim();
 const rewrite = (s) => s.split('/tmp/home').join(home);
 fs.appendFileSync(path.join(dir, 'docker.log'), JSON.stringify({ args, envKeys: Object.keys(process.env).sort() }) + '\\n');
