@@ -80,6 +80,14 @@ function binDir(scripts = {}) {
   return dir;
 }
 
+// Absolute path of git as the test process finds it. A PATH holding only a wrapper around it lets the hook and the CLI ask
+// git for the project identity, as they do in a session, without any other tool on PATH.
+const GIT = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+
+function gitBinDir() {
+  return binDir({ git: `exec "${GIT}" "$@"` });
+}
+
 function withPath(dir, run) {
   process.env.PATH = dir;
   return Promise.resolve().then(run).finally(() => {
@@ -423,6 +431,21 @@ describe('omc media-memory add', () => {
     }
   }
 
+  it('records the file when the command runs from a subfolder of the project', async () => {
+    const path = writeFile('cli-sub.png', PNG_1X1);
+    const previous = process.cwd();
+    process.chdir(join(REPO_ROOT, 'src'));
+    try {
+      const result = await withPath(gitBinDir(), () => runAdd([path], { OMC_MEDIA_MEMORY: '1', CLAUDE_CODE_SESSION_ID: SESSION }));
+      expect(result.exitCode).toBeUndefined();
+      expect(result.stdout).toMatch(new RegExp(`^media:${sha8(PNG_1X1)} image/png 1x1\n`));
+      const dir = mediaStoreDir(getOmcRoot(REPO_ROOT), SESSION);
+      expect(readMediaEntries(dir).find((e) => e.kind === 'metadata')).toMatchObject({ sha256: sha256(PNG_1X1) });
+    } finally {
+      process.chdir(previous);
+    }
+  });
+
   it('stays off without OMC_MEDIA_MEMORY=1', async () => {
     const result = await runAdd([writeFile('cli-off.png', PNG_1X1), '--session', SESSION], {});
     expect(result.exitCode).toBe(1);
@@ -443,7 +466,7 @@ describe('omc media-memory add', () => {
 
   it('records the file in the session named by CLAUDE_CODE_SESSION_ID and prints its handle', async () => {
     const path = writeFile('cli-ok.png', PNG_1X1);
-    const result = await withPath(binDir(), () => runAdd([path], { OMC_MEDIA_MEMORY: '1', CLAUDE_CODE_SESSION_ID: SESSION }));
+    const result = await withPath(gitBinDir(), () => runAdd([path], { OMC_MEDIA_MEMORY: '1', CLAUDE_CODE_SESSION_ID: SESSION }));
     expect(result.exitCode).toBeUndefined();
     expect(result.stdout).toMatch(new RegExp(`^media:${sha8(PNG_1X1)} image/png 1x1\n`));
     const dir = mediaStoreDir(getOmcRoot(validateWorkingDirectory()), SESSION);
@@ -516,7 +539,7 @@ describe('recall tool', () => {
 
   it('answers the handle a hook gave, with OMC_SESSION_ID empty and no session named', async () => {
     const path = writeFile('recall.png', PNG_1X1);
-    const recorded = hookRun(readPayload(path, { cwd: process.cwd() }), { OMC_MEDIA_MEMORY: '1' });
+    const recorded = hookRun(readPayload(path, { cwd: process.cwd() }), { OMC_MEDIA_MEMORY: '1', PATH: gitBinDir() });
     expect(recorded.status).toBe(0);
     expect(contextOf(recorded.stdout)).toContain(`media:${sha8(PNG_1X1)}`);
     const restore = withEnv({ OMC_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: undefined });
@@ -530,8 +553,24 @@ describe('recall tool', () => {
     }
   });
 
+  it('answers a handle recorded by a hook whose cwd is a subfolder of the project', async () => {
+    const path = writeFile('sub.png', PNG_1X1);
+    const recorded = hookRun(readPayload(path, { cwd: join(REPO_ROOT, 'src') }), { OMC_MEDIA_MEMORY: '1', PATH: gitBinDir() });
+    expect(recorded.status).toBe(0);
+    expect(contextOf(recorded.stdout)).toContain(`media:${sha8(PNG_1X1)}`);
+    const restore = withEnv({ OMC_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: undefined });
+    try {
+      const tool = buildAllTools({ OMC_MEDIA_MEMORY: '1' }).find((t) => t.name === 'media_memory_recall');
+      const answer = await tool.handler({ handle: `media:${sha8(PNG_1X1)}` });
+      expect(answer.isError).toBeUndefined();
+      expect(answer.content[0].text).toContain('sub.png');
+    } finally {
+      restore();
+    }
+  });
+
   it('rejects an argument it does not know (path), even when the handle is held', async () => {
-    hookRun(readPayload(writeFile('strict.png', PNG_1X1), { cwd: process.cwd() }), { OMC_MEDIA_MEMORY: '1' });
+    hookRun(readPayload(writeFile('strict.png', PNG_1X1), { cwd: process.cwd() }), { OMC_MEDIA_MEMORY: '1', PATH: gitBinDir() });
     const tool = buildAllTools({ OMC_MEDIA_MEMORY: '1' }).find((t) => t.name === 'media_memory_recall');
     const result = await tool.handler({ handle: `media:${sha8(PNG_1X1)}`, path: '/etc/passwd' });
     expect(result.isError).toBe(true);
