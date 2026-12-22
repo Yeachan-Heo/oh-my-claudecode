@@ -77,6 +77,14 @@ describe('unified MCP registry sync', () => {
     expect(readFileSync(getCodexConfigPath(), 'utf-8')).toBe('[mcp_servers.acme-plain]\ncommand = "manual"\n');
   });
 
+  it('does not report an identical manual Codex table of the same name as skipped', () => {
+    writeFileSync(getCodexConfigPath(), '[mcp_servers.acme-plain]\ncommand = "acme-cmd"\n');
+
+    const result = addUnifiedMcpRegistryEntry('acme-plain', { command: 'acme-cmd' });
+
+    expect(result.codexSkippedNames).toEqual([]);
+  });
+
   it('finds the Claude config and the manual Codex table that already hold an entry of the name', () => {
     writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({ mcpServers: { 'acme-plain': { command: 'hand-tuned' } } }));
     writeFileSync(getCodexConfigPath(), '[mcp_servers.acme-plain]\ncommand = "manual"\n');
