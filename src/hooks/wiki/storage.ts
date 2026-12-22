@@ -415,6 +415,18 @@ export function listPages(root: string): string[] {
     .sort();
 }
 
+/** Read a page from its file, for a page outside the project wiki (the global library). Null when it cannot be read. */
+export function readPageFile(filePath: string, filename: string): WikiPage | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = parseFrontmatter(readFileSync(filePath, 'utf-8'));
+    if (!parsed) return null;
+    return { filename, frontmatter: parsed.frontmatter, content: parsed.content };
+  } catch {
+    return null;
+  }
+}
+
 /** Read all wiki pages. */
 export function readAllPages(root: string): WikiPage[] {
   return listPages(root)

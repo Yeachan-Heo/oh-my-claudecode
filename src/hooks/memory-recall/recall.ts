@@ -8,7 +8,7 @@
 
 import { basename } from 'path';
 import { searchMemoryWiki, memoryIndexEnabled } from '../wiki/memory-index.js';
-import { hasActiveLifecycle, readPage } from '../wiki/storage.js';
+import { hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
 import { changesBlock, changesFitCount, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, isUserPrompt, recallGate, recallMode, sanitizeQuery, type RecallMode } from './gate.js';
 import { loadApprovedCandidates, overlapScore, sha256Of, wordsOf, type Candidate } from './candidates.js';
@@ -132,7 +132,8 @@ async function freeHits(root: string, query: string, now: number): Promise<FreeH
   if (!search) return [];
   const hits: FreeHit[] = [];
   for (const match of search.matches) {
-    const page = readPage(root, basename(match.doc.path));
+    // The page is read from its own file: a hit in the global library is not a page of the project wiki.
+    const page = readPageFile(match.doc.path, basename(match.doc.path));
     if (!page || page.frontmatter.conflicted || !hasActiveLifecycle(page)) continue;
     const validUntil = page.frontmatter.valid_until ? Date.parse(page.frontmatter.valid_until) : Number.NaN;
     if (!Number.isNaN(validUntil) && validUntil <= now) continue;

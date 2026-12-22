@@ -316,12 +316,14 @@ describe('approved items, reminders and the deadline', () => {
     const sub = path.join(root, 'sub');
     await fsp.mkdir(sub);
     await fsp.writeFile(path.join(root, 'package.json'), '{}');
-    writePage(root, deployPage());
+    await saveProjectMemory(root, projectMemory({
+      customNotes: [{ timestamp: 2, source: 'manual', category: 'inbox', content: 'Deploy notes live in the wiki' }],
+    }));
     const savedMode = process.env.OMC_MEMORY_RECALL;
     process.env.OMC_MEMORY_RECALL = 'on';
     try {
       const text = await recallForPrompt({ cwd: sub, sessionId: SESSION, prompt: PAST_PROMPT });
-      expect(text).toContain('czwartek');
+      expect(text).toContain('Deploy notes live in the wiki');
     } finally {
       if (savedMode === undefined) delete process.env.OMC_MEMORY_RECALL;
       else process.env.OMC_MEMORY_RECALL = savedMode;
