@@ -132,6 +132,18 @@ describe('omc a2a agents enable / disable', () => {
     expect(saved[0].capabilities).toEqual(['chat']);
   });
 
+  it('refuses to enable or disable a name the user file has twice, and changes no file', async () => {
+    const file = userAgentsFile(userDir);
+    writeJson(file, [
+      { name: 'ping', agent_card_url: 'not a url' },
+      { name: 'ping', agent_card_url: 'https://a.example/card.json' },
+    ]);
+    const before = readFileSync(file, 'utf8');
+    expect(await setAgentEnabledByName(ctx(), 'ping', false)).toBe(1);
+    expect(err.join('\n')).toContain('appears 2 times');
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+
   it('refuses an unknown name and changes no file', async () => {
     const file = userAgentsFile(userDir);
     writeJson(file, [{ name: 'partner', agent_card_url: 'https://a.example/card.json' }]);
@@ -212,5 +224,37 @@ describe('omc a2a discover', () => {
 
   it('rejects a URL that is not http or https', async () => {
     expect(await discoverAgent(ctx(), 'file:///etc/passwd', undefined)).toBe(1);
+  });
+
+  it('refuses a data: URL with --add, and writes no file', async () => {
+    expect(await discoverAgent(ctx(), 'data:application/json,{"name":"x"}', 'x')).toBe(1);
+    expect(err.join('\n')).toContain('must be http or https');
+    expect(() => readFileSync(userAgentsFile(userDir))).toThrow();
+  });
+
+  it('keeps the existing user entries on --add, and never overwrites a user file it cannot read', async () => {
+    const url = await startCardServer({ name: 'Ping', protocolVersion: '1.0' });
+    const file = userAgentsFile(userDir);
+    writeJson(file, [{ name: 'other', agent_card_url: 'https://a.example/card.json', auth: { type: 'apiKey', key: 'k' } }]);
+    expect(await discoverAgent(ctx(), url, 'ping')).toBe(0);
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual([
+      { name: 'other', agent_card_url: 'https://a.example/card.json', auth: { type: 'apiKey', key: 'k' } },
+      { name: 'ping', agent_card_url: url },
+    ]);
+
+    writeFileSync(file, '{ not json', 'utf8');
+    expect(await discoverAgent(ctx(), url, 'pong')).toBe(1);
+    expect(err.join('\n')).toContain('cannot add to');
+    expect(readFileSync(file, 'utf8')).toBe('{ not json');
+  });
+
+  it('refuses --add for a name the user file already has, even when the loader rejected that entry', async () => {
+    const url = await startCardServer({ name: 'Ping', protocolVersion: '1.0' });
+    const file = userAgentsFile(userDir);
+    writeJson(file, [{ name: 'ping', agent_card_url: 'not a url' }]);
+    const before = readFileSync(file, 'utf8');
+    expect(await discoverAgent(ctx(), url, 'ping')).toBe(1);
+    expect(err.join('\n')).toContain('already exists');
+    expect(readFileSync(file, 'utf8')).toBe(before);
   });
 });

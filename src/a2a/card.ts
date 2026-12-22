@@ -69,7 +69,11 @@ async function sendOnce(
  * `agent_card_url`. The URL is fetched without credentials first; only a 401 or
  * 403 on that fetch leads to a retry with the configured auth.
  */
-export async function fetchAgentCard(agent: A2aAgentEntry, env: NodeJS.ProcessEnv = process.env): Promise<unknown> {
+export async function fetchAgentCard(
+  agent: A2aAgentEntry,
+  env: NodeJS.ProcessEnv = process.env,
+  options: { withCredentials?: boolean } = {},
+): Promise<unknown> {
   if (agent.agentCardJson) {
     verifyAgentCardSignature(agent.agentCardJson, env);
     return agent.agentCardJson;
@@ -81,6 +85,11 @@ export async function fetchAgentCard(agent: A2aAgentEntry, env: NodeJS.ProcessEn
   let response = anonymous;
   if (AUTH_STATUSES.has(anonymous.status) && hasAuth(agent)) {
     await anonymous.body?.cancel();
+    if (options.withCredentials === false) {
+      throw new Error(
+        `agent card for "${agent.name}" is protected (HTTP ${anonymous.status}); set authorization_url and token_url in the entry, then run omc a2a login again`,
+      );
+    }
     response = await fetchWithAuthRetry(agent, url, {}, env);
   }
   if (!response.ok) {

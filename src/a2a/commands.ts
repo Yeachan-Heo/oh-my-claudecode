@@ -10,7 +10,7 @@
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
 import { fetchAgentCard } from './card.js';
-import { runAuthorizationCodeFlow, writeStoredTokens } from './oauth.js';
+import { requireSecureEndpoint, runAuthorizationCodeFlow, writeStoredTokens } from './oauth.js';
 import { rpcMethods } from './rpc.js';
 import { verifyAgentCardSignature } from './signature.js';
 import {
@@ -94,15 +94,27 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** One endpoint of the card's oauth2 authorizationCode flow, for an entry that does not set it. */
-function oauthEndpointFromCard(card: unknown, field: 'authorizationUrl' | 'tokenUrl', name: string): string {
+/**
+ * The oauth2 authorizationCode flow of the card: the 0.3 `type: "oauth2"` scheme, or the 1.0 `oauth2SecurityScheme`
+ * (ProtoJSON, so `scopes` is a map from scope name to description).
+ */
+function cardAuthorizationCodeFlow(card: unknown, name: string): Record<string, unknown> {
   const schemes = isRecord(card) && isRecord(card.securitySchemes) ? Object.values(card.securitySchemes) : [];
   for (const scheme of schemes) {
-    if (!isRecord(scheme) || scheme.type !== 'oauth2' || !isRecord(scheme.flows)) continue;
-    const flow = scheme.flows.authorizationCode;
-    if (isRecord(flow) && typeof flow[field] === 'string') return flow[field];
+    if (!isRecord(scheme)) continue;
+    const oauth = scheme.type === 'oauth2' ? scheme : scheme.oauth2SecurityScheme;
+    if (!isRecord(oauth) || !isRecord(oauth.flows)) continue;
+    const flow = oauth.flows.authorizationCode;
+    if (isRecord(flow)) return flow;
   }
-  throw new Error(`the agent card of "${name}" has no oauth2 authorizationCode flow with ${field}; set it in the entry`);
+  throw new Error(`the agent card of "${name}" has no oauth2 authorizationCode flow; set authorization_url and token_url in the entry`);
+}
+
+/** One endpoint of the card's flow, for an entry that does not set it. */
+function endpointFromFlow(flow: Record<string, unknown>, field: 'authorizationUrl' | 'tokenUrl', name: string): string {
+  const value = flow[field];
+  if (typeof value === 'string') return value;
+  throw new Error(`the agent card of "${name}" has no ${field} in its oauth2 authorizationCode flow; set it in the entry`);
 }
 
 /** `omc a2a login <name>`: sign in through the browser and store the tokens. */
@@ -124,13 +136,23 @@ export async function loginAgent(ctx: A2aCommandContext, name: string): Promise<
     return 1;
   }
   try {
-    const card = auth.authorization_url && auth.token_url ? undefined : await fetchAgentCard(agent, ctx.env);
+    // The card is read only for what the entry does not set. There is no token yet, so it is fetched without credentials.
+    const needsCard = !(auth.authorization_url && auth.token_url && auth.scopes);
+    const card = needsCard ? await fetchAgentCard(agent, ctx.env, { withCredentials: false }) : undefined;
+    let flow: Record<string, unknown> = {};
+    if (card !== undefined) {
+      // Endpoints from a card are trusted only when the card came over https or loopback.
+      if (agent.agentCardUrl) requireSecureEndpoint(agent.agentCardUrl);
+      flow = cardAuthorizationCodeFlow(card, name);
+    }
     const tokens = await runAuthorizationCodeFlow({
       name,
       auth,
       source: agent.source,
-      authorizationUrl: auth.authorization_url ?? oauthEndpointFromCard(card, 'authorizationUrl', name),
-      tokenUrl: auth.token_url ?? oauthEndpointFromCard(card, 'tokenUrl', name),
+      authorizationUrl: auth.authorization_url ?? endpointFromFlow(flow, 'authorizationUrl', name),
+      tokenUrl: auth.token_url ?? endpointFromFlow(flow, 'tokenUrl', name),
+      scopes: auth.scopes ?? Object.keys(isRecord(flow.scopes) ? flow.scopes : {}),
+      agentCardUrl: agent.agentCardUrl,
       env: ctx.env,
       onAuthorizationUrl: (url) => ctx.out(`Open this address to sign in if no browser opens: ${url}`),
     });
@@ -212,16 +234,17 @@ export async function discoverAgent(ctx: A2aCommandContext, url: string, addName
   if (addName === undefined) return 0;
 
   const registry = loadA2aRegistry({ cwd: ctx.cwd, userConfigDir: ctx.userConfigDir });
-  if (findAgent(registry, addName)) {
-    ctx.err(`an agent named "${addName}" already exists; choose another name or edit its entry`);
-    return 1;
-  }
   const file = userAgentsFile(ctx.userConfigDir);
   let entries: unknown[];
   try {
     entries = readUserEntries(file);
   } catch (error) {
     ctx.err(`cannot add to ${file}: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  // A name in the raw file counts even when the loader rejected that entry: a second copy would make the name ambiguous.
+  if (findAgent(registry, addName) || entries.some((entry) => isRecord(entry) && entry.name === addName)) {
+    ctx.err(`an agent named "${addName}" already exists; choose another name or edit its entry`);
     return 1;
   }
   entries.push({ name: addName, agent_card_url: url });
