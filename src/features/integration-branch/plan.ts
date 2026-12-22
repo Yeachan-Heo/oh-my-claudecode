@@ -364,10 +364,21 @@ export function resolvedState(repo: string, plan: IntegrationPlan): ResolvedStat
 }
 
 /**
+ * The plan that replaces an existing one. The receipt keeps the integration head that the last sync produced and whether
+ * that head carries supplied commits, so a head the tool built can be rebuilt and a head with other commits stays
+ * protected. Its sources are cleared, so the receipt never matches the new plan and the next sync is required.
+ */
+function replacedPlan(requested: IntegrationPlan, previous: SyncReceipt | null): IntegrationPlan {
+  if (previous === null) return requested;
+  return { ...requested, last_sync: { ...previous, sources: [] } };
+}
+
+/**
  * Write the ordered integration-branch plan under the OMC state root.
  *
- * A plan with other values is refused unless `replace` is set; replacing it
- * resets the sync receipt. Nothing outside the ignored plan file is written.
+ * A plan with other values is refused unless `replace` is set; replacing it keeps
+ * the integration head of the sync receipt (see `replacedPlan`). Nothing outside the
+ * ignored plan file is written.
  */
 export function configureIntegrationBranch(options: ConfigureOptions): ConfigurePayload {
   const repo = repositoryRoot(options.repoPath);
@@ -393,8 +404,10 @@ export function configureIntegrationBranch(options: ConfigureOptions): Configure
       plan = existing;
     } else if (!options.replace) {
       throw new IntegrationBranchError(
-        'integration branch plan already exists with different values; pass `--replace` to reset its sync receipt',
+        'integration branch plan already exists with different values; pass `--replace` to replace it',
       );
+    } else {
+      plan = replacedPlan(requested, existing.last_sync);
     }
   }
 
