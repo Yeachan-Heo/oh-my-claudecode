@@ -219,8 +219,9 @@ async function main() {
     const data = JSON.parse(input);
     if (process.env.OMC_KEEP_AWAKE === '1') {
       try {
-        const { graceLease, deliverSystemMessage } = await import('./lib/keep-awake.mjs');
-        const notice = graceLease(data.session_id, 90);
+        const { graceLease, touchLease, stopListsBackgroundWork, deliverSystemMessage } = await import('./lib/keep-awake.mjs');
+        // Background work runs without tool calls, so a Stop that lists it keeps the normal lease; any other Stop ends the lease in 90 s.
+        const notice = stopListsBackgroundWork(data) ? touchLease(data.session_id, 900) : graceLease(data.session_id, 90);
         if (notice) deliverSystemMessage(notice);
       } catch { /* keep-awake never breaks the stop hook */ }
     }

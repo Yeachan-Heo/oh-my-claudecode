@@ -4,7 +4,7 @@
 // argument, so nothing touches the real power state. The process tests run on Linux only.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ import {
   deliverSystemMessage,
   ensureHolder,
   graceLease,
+  hasLiveLease,
   inhibitorCommand,
   releaseLease,
   touchLease,
@@ -172,7 +173,12 @@ describe('inhibitorCommand', () => {
     const windows = inhibitorCommand('win32', 4242) ?? [];
     expect(windows[0]).toBe('powershell');
     const script = windows[windows.length - 1];
-    expect(script).toContain('SetThreadExecutionState(0x80000001)');
+    // A failing call (it returns 0) must end the script with a non-zero exit, so the holder records it in failed.json.
+    expect(script.startsWith("$ErrorActionPreference = 'Stop'; ")).toBe(true);
+    expect(script).toContain('SetThreadExecutionState([uint32]2147483649)');
+    expect(script).toContain('SetThreadExecutionState([uint32]2147483649) -eq 0) { exit 1 }');
+    // The bare hex literal is Int32 in Windows PowerShell and does not convert to the uint parameter.
+    expect(script).not.toMatch(/0x[0-9a-f]/i);
     expect(script).toContain('Wait-Process -Id 4242');
     expect(inhibitorCommand('freebsd', 4242)).toBeNull();
   });
@@ -254,12 +260,21 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
     expect(await until(() => !alive(holderPid()), 5000)).toBe(true);
   });
 
-  it('graceLease never shortens an existing lease', async () => {
+  it('graceLease sets the lease to the grace period and shortens a longer one', async () => {
     fakeInhibitor();
-    const later = Date.now() + 10_000_000;
-    writeLease('s1', later);
+    writeLease('s1', Date.now() + 10_000_000);
+    const before = Date.now();
     expect(graceLease('s1', 90)).toBeNull();
-    expect(readUntil('s1')).toBe(later);
+    expect(readUntil('s1')).toBeGreaterThanOrEqual(before + 90_000);
+    expect(readUntil('s1')).toBeLessThanOrEqual(Date.now() + 90_000);
+  });
+
+  it('the holder runs in the keep-awake state directory, not in the directory of the hook', () => {
+    fakeInhibitor();
+    expect(touchLease('s1', 900)).toBeNull();
+    const pid = holderPid();
+    expect(pid).toBeGreaterThan(0);
+    expect(readlinkSync(`/proc/${pid}/cwd`)).toBe(realpathSync(leaseDir()));
   });
 
   it('a missing inhibitor is reported once and starts no holder', () => {
@@ -410,6 +425,24 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
     }
   });
 
+  it('the Stop hook shortens the lease to 90 s, but keeps the normal lease while the payload lists background work', () => {
+    fakeInhibitor();
+    writeLease('stop-1', Date.now() + 900_000);
+    expect(runHook('context-guard-stop.mjs', { hook_event_name: 'Stop', session_id: 'stop-1', cwd: base }).status).toBe(0);
+    const short = readUntil('stop-1') - Date.now();
+    expect(short).toBeGreaterThan(80_000);
+    expect(short).toBeLessThanOrEqual(90_000);
+    for (const [i, background] of ([{ background_tasks: [{ id: 't1' }] }, { session_crons: 1 }, { background_tasks: { t1: {} } }] as Record<string, unknown>[]).entries()) {
+      const sid = `stop-bg-${i}`;
+      writeLease(sid, Date.now() + 900_000);
+      expect(runHook('context-guard-stop.mjs', { hook_event_name: 'Stop', session_id: sid, cwd: base, ...background }).status).toBe(0);
+      expect(readUntil(sid) - Date.now(), JSON.stringify(background)).toBeGreaterThan(889_000);
+    }
+    writeLease('stop-empty', Date.now() + 900_000);
+    runHook('context-guard-stop.mjs', { hook_event_name: 'Stop', session_id: 'stop-empty', cwd: base, background_tasks: [], session_crons: 0 });
+    expect(readUntil('stop-empty') - Date.now()).toBeLessThanOrEqual(90_000);
+  });
+
   it('the hooks write no lease and start no holder when OMC_KEEP_AWAKE is unset', () => {
     fakeInhibitor();
     delete process.env.OMC_KEEP_AWAKE;
@@ -440,6 +473,19 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
     process.env.OMC_KEEP_AWAKE = '1';
     runHook('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 'end-1', cwd: base });
     expect(existsSync(join(leaseDir(), 'end-1.json'))).toBe(false);
+  });
+});
+
+describe('keep-awake lease files', () => {
+  it('removes a lease that ended more than an hour ago and keeps one that ended recently or is still live', () => {
+    const now = Date.now();
+    writeLease('stale', now - 2 * 60 * 60_000);
+    writeLease('recent', now - 60_000);
+    writeLease('live', now + 60_000);
+    expect(hasLiveLease(leaseDir(), now)).toBe(true);
+    expect(existsSync(join(leaseDir(), 'stale.json'))).toBe(false);
+    expect(existsSync(join(leaseDir(), 'recent.json'))).toBe(true);
+    expect(existsSync(join(leaseDir(), 'live.json'))).toBe(true);
   });
 });
 

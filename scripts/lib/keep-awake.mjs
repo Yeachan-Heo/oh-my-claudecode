@@ -24,6 +24,8 @@ const DEFAULT_POLL_MS = 5000;
 const FRESH_POLLS = 3;
 // After an inhibitor fails while a lease is live, the next start is held back this long; see ensureHolder.
 const INHIBITOR_RETRY_MS = 10 * 60 * 1000;
+// A lease that ended this long ago is removed when the leases are checked; see hasLiveLease.
+const STALE_LEASE_MS = 60 * 60 * 1000;
 const HOLDER_SCRIPT = fileURLToPath(new URL('../keep-awake-holder.mjs', import.meta.url));
 
 export function keepAwakeDir() {
@@ -64,8 +66,10 @@ export function inhibitorCommand(platform, holderPid) {
   }
   if (platform === 'win32') {
     const script = [
+      "$ErrorActionPreference = 'Stop'",
       `$t = Add-Type -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);' -Name Power -Namespace OmcKeepAwake -PassThru`,
-      '$t::SetThreadExecutionState(0x80000001) | Out-Null',
+      // ES_CONTINUOUS | ES_SYSTEM_REQUIRED as uint32. A hex literal is Int32 in Windows PowerShell and does not convert to the uint parameter.
+      `if ($t::SetThreadExecutionState([uint32]2147483649) -eq 0) { exit 1 }`,
       `Wait-Process -Id ${holderPid}`,
     ].join('; ');
     return ['powershell', '-NoProfile', '-NonInteractive', '-Command', script];
@@ -117,12 +121,29 @@ export function touchLease(sessionId, ttlSec, env = process.env) {
   return ensureHolder(env);
 }
 
-/** Extends the lease of `sessionId` to at least `sec` from now. Returns the same notice as touchLease. */
+/**
+ * Sets the lease of `sessionId` to end `sec` from now, shortening a longer one. The next touch extends it again. Returns the same notice
+ * as touchLease.
+ */
 export function graceLease(sessionId, sec, env = process.env) {
   if (env.OMC_KEEP_AWAKE !== '1') return null;
-  const path = leasePath(sessionId);
-  writeLease(path, Math.max(readUntil(path), Date.now() + sec * 1000));
+  writeLease(leasePath(sessionId), Date.now() + sec * 1000);
   return ensureHolder(env);
+}
+
+/**
+ * True when a Stop payload lists background work of the session: a non-empty background_tasks or session_crons, read as an array, an
+ * object or a positive count. The same reading as waitsOnBackgroundWork in scripts/persistent-mode.mjs, which cannot be imported here
+ * because that script runs on import. Background work runs without tool calls, so a Stop with it keeps the normal lease.
+ */
+export function stopListsBackgroundWork(data) {
+  return nonEmptyWait(data?.background_tasks) || nonEmptyWait(data?.session_crons);
+}
+
+function nonEmptyWait(value) {
+  if (Array.isArray(value)) return value.length > 0;
+  if (value && typeof value === 'object') return Object.keys(value).length > 0;
+  return typeof value === 'number' && value > 0;
 }
 
 /** Removes the lease of `sessionId`; the holder ends on its next poll when no other lease is live. */
@@ -142,9 +163,18 @@ function leaseFiles(dir) {
     .map((name) => join(dir, name));
 }
 
-/** True when some lease in `dir` ends after `now`. */
+/**
+ * True when some lease in `dir` ends after `now`. A lease that ended more than STALE_LEASE_MS ago is removed on the way, since a session
+ * that ends without SessionEnd leaves its file behind. An unreadable lease file reads as ended and is removed the same way.
+ */
 export function hasLiveLease(dir = keepAwakeDir(), now = Date.now()) {
-  return leaseFiles(dir).some((file) => readUntil(file) > now);
+  let live = false;
+  for (const file of leaseFiles(dir)) {
+    const until = readUntil(file);
+    if (until > now) live = true;
+    else if (until < now - STALE_LEASE_MS) rmSync(file, { force: true });
+  }
+  return live;
 }
 
 /**
@@ -270,7 +300,8 @@ export function ensureHolder(env = process.env) {
   }
   withStateFileLockSync(record, () => {
     if (holderAlive(record)) return;
-    const child = spawn(process.execPath, [HOLDER_SCRIPT], { detached: true, stdio: 'ignore', windowsHide: true, env });
+    // The holder and its inhibitor keep the working directory they start in, so it is the state directory, not the hook's directory.
+    const child = spawn(process.execPath, [HOLDER_SCRIPT], { cwd: dir, detached: true, stdio: 'ignore', windowsHide: true, env });
     child.on('error', () => {});
     child.unref();
     if (child.pid) {
