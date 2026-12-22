@@ -17,6 +17,7 @@ import {
   writeSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   statSync,
   constants as fsConstants,
 } from "fs";
@@ -62,10 +63,15 @@ const DEFAULT_RETRY_DELAY_MS = 50;
 // ============================================================================
 
 /**
- * Check if an existing lock file is stale.
- * A lock is stale if older than staleLockMs AND its owner is dead: the PID is gone, or the PID is alive
- * with a different start identity than the one recorded in the lock (the PID was reused).
+ * Verdict of isLockStale. `reusedPidPayload` is set only when the owner is alive with a reused PID: it holds the payload that was
+ * judged, which the caller must find unchanged before it removes the lock.
  */
+type StaleVerdict = { stale: false } | { stale: true; reusedPidPayload: string | null };
+
+const NOT_STALE: StaleVerdict = { stale: false };
+const STALE: StaleVerdict = { stale: true, reusedPidPayload: null };
+
+/** True when the PID names a live process: it exists and, on Linux, is not a zombie. */
 function isLiveProcess(pid: number): boolean {
   if (!isProcessAlive(pid)) return false;
   if (process.platform === 'linux') {
@@ -90,6 +96,26 @@ function recordsStartIdentity(): boolean {
   return process.platform !== 'win32';
 }
 
+let ownNamespace: { pid: number; ns: string | null } | null = null;
+
+/**
+ * PID namespace of this process, read from /proc/self/ns/pid on Linux. Read once per process and reused for every lock it writes.
+ * Null elsewhere: macOS has no PID namespaces, so its locks carry no namespace.
+ */
+function ownPidNamespace(): string | null {
+  if (process.platform !== 'linux') return null;
+  if (ownNamespace === null || ownNamespace.pid !== process.pid) {
+    let ns: string | null = null;
+    try {
+      ns = readlinkSync('/proc/self/ns/pid');
+    } catch {
+      // /proc unavailable -- no namespace is recorded, so a live PID keeps the lock.
+    }
+    ownNamespace = { pid: process.pid, ns };
+  }
+  return ownNamespace.ns;
+}
+
 /**
  * Start identity of this process. Read once per process and reused for every lock it writes.
  */
@@ -102,11 +128,19 @@ function ownProcessStartIdentity(): string | null {
 }
 
 /**
- * True only when a recorded start identity is readable now and differs from the recorded one.
+ * True only when a recorded start identity is readable now and differs from the recorded one, and the lock was written in the
+ * same PID namespace as this process (on Linux a missing or different namespace on either side keeps the live PID holding the lock;
+ * macOS compares as before, but a lock that carries a Linux namespace is never compared there).
  * An unknown identity on either side never proves PID reuse.
  */
-function isReusedPid(pid: number, recordedStart: string | null): boolean {
+function isReusedPid(pid: number, recordedStart: string | null, recordedNs: string | null): boolean {
   if (recordedStart === null) return false;
+  if (process.platform === 'linux') {
+    const ownNs = ownPidNamespace();
+    if (ownNs === null || recordedNs !== ownNs) return false;
+  } else if (recordedNs !== null) {
+    return false;
+  }
   const current = getProcessStartIdentitySync(pid);
   return current !== null && current !== recordedStart;
 }
@@ -229,42 +263,73 @@ function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs
   return false;
 }
 
+/**
+ * Check if an existing lock file is stale.
+ * A lock is stale if older than staleLockMs AND its owner is dead: the PID is gone, or the PID is alive
+ * with a different start identity than the one recorded in the lock (the PID was reused, see isReusedPid).
+ */
 function isLockStale(
   lockPath: string,
   staleLockMs: number,
   incompleteGraceMs: number,
   relatedPidFiles?: string[],
-): boolean {
+): StaleVerdict {
   try {
     const stat = statSync(lockPath);
-    if (!stat.isFile()) return true;
+    if (!stat.isFile()) return STALE;
     const ageMs = Math.max(0, Date.now() - stat.mtimeMs);
-    if (ageMs < staleLockMs) return false;
+    if (ageMs < staleLockMs) return NOT_STALE;
 
     // Establish owner death before sampling its related children: a live owner may still publish a child.
+    let raw: string | null = null;
     let ownerPid: number | null = null;
     let ownerStart: string | null = null;
+    let ownerNs: string | null = null;
     try {
-      const raw = readRegularFile(lockPath);
-      const payload = JSON.parse(raw) as { pid?: number; start?: unknown } | null;
+      raw = readRegularFile(lockPath);
+      const payload = JSON.parse(raw) as { pid?: number; start?: unknown; ns?: unknown } | null;
       if (payload && typeof payload.pid === "number" && payload.pid > 0) ownerPid = payload.pid;
       if (recordsStartIdentity() && payload && typeof payload.start === "string" && payload.start.length > 0) ownerStart = payload.start;
+      if (payload && typeof payload.ns === "string" && payload.ns.length > 0) ownerNs = payload.ns;
     } catch {
       // Incomplete, unreadable, or non-regular payload -- fall through to the grace period.
     }
 
     if (ownerPid !== null) {
-      if (isLiveProcess(ownerPid) && !isReusedPid(ownerPid, ownerStart)) return false;
-      if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return false;
-      return true;
+      const live = isLiveProcess(ownerPid);
+      if (live && !isReusedPid(ownerPid, ownerStart, ownerNs)) return NOT_STALE;
+      if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return NOT_STALE;
+      return live ? { stale: true, reusedPidPayload: raw } : STALE;
     }
 
-    if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return false;
-    return ageMs >= incompleteGraceMs;
+    if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return NOT_STALE;
+    return ageMs >= incompleteGraceMs ? STALE : NOT_STALE;
   } catch {
     // Lock file disappeared -- not stale, just gone
-    return false;
+    return NOT_STALE;
   }
+}
+
+/**
+ * Remove a lock file only while its content is still the payload that was judged reused. A different payload means a live lock
+ * took the path after the judgement, so it is kept and the caller treats the lock as held. A file already gone counts as removed.
+ * The read and the unlink are separate calls: another process can replace the file between them. Closing that window would need
+ * an atomic rename, which this lock does not use.
+ */
+function unlinkIfUnchanged(lockPath: string, judgedPayload: string): boolean {
+  let current: string;
+  try {
+    current = readRegularFile(lockPath);
+  } catch (err: unknown) {
+    return err !== null && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT";
+  }
+  if (current !== judgedPayload) return false;
+  try {
+    unlinkSync(lockPath);
+  } catch {
+    // Another process reaped it — fall through to retry
+  }
+  return true;
 }
 
 /**
@@ -301,13 +366,19 @@ function tryAcquireSync(
   const createLock = (): FileLockHandle | null => {
     // Read the identity before O_EXCL creates the file, so the lock file is never observable empty.
     const start = ownProcessStartIdentity();
+    const ns = ownPidNamespace();
     const fd = openSync(
       lockPath,
       fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
       0o600,
     );
     try {
-      const payload = JSON.stringify({ pid: process.pid, timestamp: Date.now(), ...(start ? { start } : {}) });
+      const payload = JSON.stringify({
+        pid: process.pid,
+        timestamp: Date.now(),
+        ...(start ? { start } : {}),
+        ...(ns ? { ns } : {}),
+      });
       writeSync(fd, payload, null, "utf-8");
     } catch (writeErr) {
       try { closeSync(fd); } catch { /* already closed */ }
@@ -333,21 +404,25 @@ function tryAcquireSync(
       (err as { code: string }).code === "EEXIST"
     ) {
       // Lock file exists — check if stale
-      if (isLockStale(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles)) {
+      const verdict = isLockStale(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
+      if (!verdict.stale) return null;
+      if (verdict.reusedPidPayload !== null) {
+        // Owner judged by a reused PID: remove only the judged payload, otherwise a fresh live lock is kept.
+        if (!unlinkIfUnchanged(lockPath, verdict.reusedPidPayload)) return null;
+      } else {
         try {
           unlinkSync(lockPath);
         } catch {
           // Another process reaped it — fall through to retry
         }
-        // Immediately retry a single time after reaping stale lock
-        try {
-          return createLock();
-        } catch {
-          // Another process won the race — lock is legitimately held
-          return null;
-        }
       }
-      return null;
+      // Immediately retry a single time after reaping stale lock
+      try {
+        return createLock();
+      } catch {
+        // Another process won the race — lock is legitimately held
+        return null;
+      }
     }
     throw err;
   }
