@@ -414,6 +414,21 @@ describe('audio and the side read', () => {
   });
 });
 
+describe('recall of a handle when one copy has changed', () => {
+  it('answers the copy whose current version still has the handle, and leaves out the changed copy', async () => {
+    const dir = mediaStoreDir(stateBase, SESSION);
+    await withPath(binDir(), async () => {
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('copy-a.png', PNG_1X1) });
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('copy-b.png', PNG_1X1) });
+      await addMediaFile({ omcRoot: stateBase, sessionId: SESSION, filePath: writeFile('copy-b.png', Buffer.concat([PNG_1X1, Buffer.from([3])])) });
+    });
+    const answer = recallMedia({ dir, handle: `media:${sha8(PNG_1X1)}` });
+    expect(answer.ok).toBe(true);
+    expect(answer.text).toContain('copy-a.png');
+    expect(answer.text).not.toContain('copy-b.png');
+  });
+});
+
 describe('media deps', () => {
   it('finds the dist/ folder of the package from scripts/lib and from the bundled bridge/ folder', () => {
     expect(mediaDistRootOf(join(REPO_ROOT, 'scripts', 'lib'))).toBe(join(REPO_ROOT, 'dist'));

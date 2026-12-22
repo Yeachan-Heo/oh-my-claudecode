@@ -542,12 +542,15 @@ export function recallMedia({ dir, handle, includeHistory = false }) {
     const latest = fileEntries.filter((entry) => entry.kind === 'metadata').at(-1);
     return { fileEntries, current: latest.fileVersionId, currentSha: latest.sha256 };
   });
-  // Copies of one content share the handle and are all answered, each under its name; copies of other content are refused.
-  if (new Set(files.map((file) => file.currentSha)).size > 1) {
+  // A file whose current version still has the handle's hash answers it; a file changed since is left out. Copies of one
+  // content share the handle and are all answered, each under its name. Two different full hashes are refused.
+  const matching = files.filter((file) => file.currentSha.startsWith(match[1]));
+  const answered = matching.length > 0 ? matching : files;
+  if (new Set(answered.map((file) => file.currentSha)).size > 1) {
     return { ok: false, error: 'handle matches more than one file in this session' };
   }
   const lines = [];
-  for (const { fileEntries, current } of files) {
+  for (const { fileEntries, current } of answered) {
     const selected = includeHistory ? fileEntries : fileEntries.filter((entry) => entry.fileVersionId === current);
     for (const versionId of [...new Set(selected.map((entry) => entry.fileVersionId))]) {
       // The metadata line leads each version, whatever order its policy outputs were published in.
