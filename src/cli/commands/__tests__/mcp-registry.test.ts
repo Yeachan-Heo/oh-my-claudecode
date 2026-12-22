@@ -19,6 +19,24 @@ function stubSearch(status = 200): ReturnType<typeof vi.fn> {
   return fetchMock;
 }
 
+/** A registry whose server name and required input key carry an ANSI clear-screen sequence. */
+function stubControlCharacterRegistry(): void {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === '/servers') {
+        const servers = [{ id: 'id-1', qualifiedName: 'acme/demo', namespace: 'acme', slug: 'demo', useCount: 7 }];
+        return new Response(JSON.stringify({ servers }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        qualifiedName: '@acme/\u001b[2Jdemo',
+        connections: [{ type: 'stdio', configSchema: { required: ['tok\u001b[2Jen'], properties: { 'tok\u001b[2Jen': { type: 'string' } } } }],
+      }), { status: 200 });
+    }),
+  );
+}
+
 describe('omc mcp search', () => {
   let logSpy: ReturnType<typeof vi.spyOn>;
   let errorSpy: ReturnType<typeof vi.spyOn>;
@@ -74,6 +92,22 @@ describe('omc mcp search', () => {
     expect(printed).toContain('acme/demo');
     expect(printed).toContain('uses=7');
     expect(printed).toContain('verified');
+  });
+
+  it('prints the server name and input keys without control characters, and keeps the raw name in JSON', async () => {
+    stubControlCharacterRegistry();
+
+    await runMcpSearch('demo', {});
+
+    const text = logSpy.mock.calls.map((call) => call.join(' ')).join('\n');
+    expect(text).toContain('acme/ [2Jdemo');
+    expect(text).toContain('input: tok [2Jen (required)');
+    expect(text).not.toContain('\u001b[2J');
+
+    logSpy.mockClear();
+    await runMcpSearch('demo', { json: true });
+    const [json] = logSpy.mock.calls[0] as [string];
+    expect(JSON.parse(json)[0].name).toBe('acme/\u001b[2Jdemo');
   });
 
   it('says when no server matches the keyword', async () => {
@@ -417,6 +451,29 @@ describe('omc mcp add', () => {
     expect(code).toBe(1);
     expect(errorSpy).toHaveBeenLastCalledWith(expect.stringContaining('Declared inputs: (none)'));
     expect(existsSync(registryPath())).toBe(false);
+  });
+
+  it('prints the server name, its display name and input keys without control characters', async () => {
+    stubControlCharacterRegistry();
+
+    const code = await runMcpAdd('@acme/demo', { input: ['tok\u001b[2Jen=s'] }, { confirm: async () => false });
+
+    expect(code).toBe(1);
+    expect(printed()).not.toContain('\u001b[2J');
+    expect(printed()).toContain('Server: acme/ [2Jdemo (acme/ [2Jdemo)');
+    expect(printed()).toContain('Input tok [2Jen: required');
+    expect(claudeCalls()).toEqual([]);
+    expect(existsSync(registryPath())).toBe(false);
+  });
+
+  it('cleans a registry input key in an error message', async () => {
+    stubControlCharacterRegistry();
+
+    const code = await runMcpAdd('@acme/demo', { yes: true });
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Missing required input: tok [2Jen'));
+    expect(printed()).not.toContain('\u001b[2J');
   });
 
   it('refuses a name that is not owner/server before any lookup', async () => {
