@@ -7,16 +7,16 @@ import { formatDirectoryGroups, groupByDirectory } from './grouped.mjs';
 
 const SECTION = /^(Changes to be committed|Changes not staged for commit|Untracked files|Unmerged paths|Ignored files):$/;
 const SECTION_PREFIX = { 'Changes to be committed': 'staged ', 'Changes not staged for commit': 'unstaged ' };
-const SECTION_KIND = { 'Untracked files': 'untracked', 'Unmerged paths': 'unmerged' };
+const SECTION_KIND = { 'Untracked files': 'untracked', 'Unmerged paths': 'unmerged', 'Ignored files': 'ignored' };
 // The seven two-letter codes of an unmerged path (git status --short during a merge, rebase or conflicting stash pop).
 const UNMERGED_CODES = new Set(['DD', 'AA', 'AU', 'UD', 'UA', 'DU', 'UU']);
 const LONG_ENTRY = /^\t([a-z][a-z ]+?):\s+(.+)$/;
 const SHORT_ENTRY = /^([ MADRCTU?!]{2}) (.+)$/;
 const SHORT_LABEL = { M: 'modified', A: 'new file', D: 'deleted', R: 'renamed', C: 'copied', T: 'typechange', U: 'unmerged', '?': 'untracked' };
 const COMMIT = /^commit ([0-9a-f]{40})(?: |$)/;
-const DECORATION = /^([-=_*~─━═])\1{4,}$/;
 
-// Long and short `git status`. Each state is one line with its directories; the hint lines and the branch lines stay.
+// Long and short `git status`. Each state is one line with its directories; the hint lines go, the branch lines and the
+// rebase lines stay. A rename and a directory entry are kept whole, since their paths do not group.
 // A change keeps its side in the label (`staged modified`, `unstaged modified`); untracked and unmerged paths have their own.
 function gitStatus(text) {
   const header = [];
@@ -35,8 +35,8 @@ function gitStatus(text) {
       section = SECTION_KIND[heading[1]] ?? SECTION_PREFIX[heading[1]] ?? '';
       continue;
     }
-    if (section === 'untracked' && line.startsWith('\t')) {
-      add('untracked', line.slice(1));
+    if ((section === 'untracked' || section === 'ignored') && line.startsWith('\t')) {
+      add(section, line.slice(1));
       continue;
     }
     const long = line.startsWith('\t') ? LONG_ENTRY.exec(line) : null;
@@ -57,13 +57,14 @@ function gitStatus(text) {
       }
       continue;
     }
-    if (line.trim() === '' || line.startsWith(' ') || line.startsWith('\t')) continue;
+    if (line.trim() === '' || line.startsWith('  (')) continue;
     (entries === 0 ? header : footer).push(line);
   }
   if (entries === 0) return null;
   const out = [...header];
   for (const [label, paths] of groups) {
-    out.push(`${label} (${paths.length}):`, ...formatDirectoryGroups(groupByDirectory(paths)));
+    const whole = (path) => path.includes(' -> ') || path.endsWith('/');
+    out.push(`${label} (${paths.length}):`, ...formatDirectoryGroups(groupByDirectory(paths.filter((path) => !whole(path)))), ...paths.filter(whole));
   }
   return [...out, ...footer].join('\n');
 }
@@ -130,17 +131,6 @@ function gitDiff(text) {
   return out.join('\n');
 }
 
-// Blank runs shrink to one line; the lines of ASCII decoration go.
-function ghPrView(text) {
-  const out = [];
-  for (const line of text.split('\n')) {
-    if (DECORATION.test(line)) continue;
-    if (line.trim() === '' && out.length > 0 && out[out.length - 1].trim() === '') continue;
-    out.push(line);
-  }
-  return out.join('\n');
-}
-
 // Passing checks become one line of names; every other check line stays as it is.
 function ghPrChecks(text) {
   const out = [];
@@ -180,12 +170,6 @@ export const GIT_FILTERS = [
     match: /^git (diff|show)(\s|$)/,
     apply: gitDiff,
     fixtures: [{ file: 'git-diff.txt', command: 'git diff HEAD~1' }],
-  },
-  {
-    id: 'gh-pr-view',
-    match: /^gh pr view(\s|$)/,
-    apply: ghPrView,
-    fixtures: [{ file: 'gh-pr-view.txt', command: 'gh pr view 12' }],
   },
   {
     id: 'gh-pr-checks',
