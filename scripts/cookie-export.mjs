@@ -8,16 +8,19 @@
  *   node scripts/cookie-export.mjs --browser <firefox|chromium> --profile <dir> --domain <domain>
  *
  * Opt-in: OMC_COOKIE_EXPORT=1. The output holds a live session, so it is written with mode 0600 to
- * ${XDG_STATE_HOME:-~/.local/state}/omc/cookies/<domain>.json and never inside a repository.
+ * ${XDG_STATE_HOME:-~/.local/state}/omc/cookies/<domain>.json. A relative XDG_STATE_HOME is ignored, and the file is
+ * refused inside the git worktree of the working directory.
  * A profile inside the user's own browser data directory is refused: attach to that browser over CDP.
  *
- * Firefox expiry is in milliseconds from database schema 16 on and is written in seconds.
+ * Firefox expiry is in milliseconds from database schema 16 on and is written in seconds. Firefox session cookies are
+ * not stored in cookies.sqlite, so they are not exported.
  *
  * Chromium values are read on Linux only. Their encryption is decrypted with the v10 key (fixed) or
  * the v11 key (keyring); from cookie database schema version 24 the plaintext starts with the SHA-256 of
  * the host key, which is checked and removed. A value that does not decrypt to printable ASCII is refused, not guessed.
  * The live-profile guard covers the common locations of Firefox on Linux, macOS and Windows, and of Chromium, Chrome,
- * Brave, Edge and Vivaldi on Linux (after resolving links); a profile elsewhere is not checked.
+ * Brave, Edge and Vivaldi on Linux, including beta and dev channels and Flatpak (after resolving links); a profile
+ * elsewhere is not checked. Firefox also keeps its profiles under $XDG_CONFIG_HOME/mozilla/firefox from version 147.
  * Exit codes: 0 written, 2 usage error, 3 refused, 1 other failure.
  */
 import { spawnSync } from 'node:child_process';
@@ -25,7 +28,7 @@ import { createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync, writeFileSync, chmodSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -40,7 +43,25 @@ const CHROMIUM_V10_PASSWORD = 'peanuts';
 const CHROMIUM_HASHED_SCHEMA = 24;
 // From schema 16 Firefox keeps moz_cookies.expiry in milliseconds (migration 15 multiplied it by 1000).
 const FIREFOX_MILLISECOND_SCHEMA = 16;
-const CHROMIUM_CONFIG_NAMES = ['chromium', 'google-chrome', 'chromium-browser', 'BraveSoftware/Brave-Browser', 'microsoft-edge', 'vivaldi'];
+const CHROMIUM_CONFIG_NAMES = [
+  'chromium',
+  'google-chrome',
+  'google-chrome-beta',
+  'google-chrome-unstable',
+  'chromium-browser',
+  'BraveSoftware/Brave-Browser',
+  'BraveSoftware/Brave-Browser-Beta',
+  'microsoft-edge',
+  'microsoft-edge-dev',
+  'vivaldi',
+];
+// Flatpak keeps each browser's config under its app id, in the sandbox XDG_CONFIG_HOME. This layout is not verified on a live system.
+const FLATPAK_BROWSER_CONFIGS = [
+  ['com.google.Chrome', 'google-chrome'],
+  ['org.chromium.Chromium', 'chromium'],
+  ['com.brave.Browser', 'BraveSoftware/Brave-Browser'],
+  ['com.microsoft.Edge', 'microsoft-edge'],
+];
 const EXIT_CODES = {
   usage: 2,
   invalid_browser: 2,
@@ -51,6 +72,7 @@ const EXIT_CODES = {
   unsupported_encryption: 3,
   unsupported_platform: 3,
   keyring_unavailable: 3,
+  inside_repository: 3,
 };
 const DEFAULT_FS = { existsSync, mkdirSync, writeFileSync, chmodSync };
 const DEFAULT_CRYPTO = { createDecipheriv, pbkdf2Sync, createHash };
@@ -99,6 +121,7 @@ function liveRoots(env) {
     join(env.APPDATA || join(home, 'AppData', 'Roaming'), 'Mozilla', 'Firefox'),
     join(home, 'snap', 'chromium', 'common', 'chromium'),
     ...configs.flatMap((config) => CHROMIUM_CONFIG_NAMES.map((name) => join(config, name))),
+    ...FLATPAK_BROWSER_CONFIGS.map(([id, name]) => join(home, '.var', 'app', id, 'config', name)),
   ];
 }
 
@@ -141,7 +164,8 @@ function readFirefox(profileDir, domain, fs) {
   const db = openDatabase(dbPath);
   try {
     const scale = firefoxSchemaVersion(db) >= FIREFOX_MILLISECOND_SCHEMA ? 1000 : 1;
-    const rows = db.prepare('SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite FROM moz_cookies').all();
+    // Only the default container and unpartitioned cookies: others share the name and domain of a plain one.
+    const rows = db.prepare("SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite FROM moz_cookies WHERE originAttributes = ''").all();
     return rows.filter((row) => inDomain(row.host, domain)).map((row) => ({
       name: row.name,
       value: row.value,
@@ -247,7 +271,10 @@ function readChromium(profileDir, domain, { fs, crypto, run, platform }) {
   const db = openDatabase(dbPath);
   try {
     const hashed = chromiumSchemaVersion(db) >= CHROMIUM_HASHED_SCHEMA;
-    const rows = db.prepare('SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite FROM cookies').all();
+    const columns = db.prepare('PRAGMA table_info(cookies)').all().map((column) => column.name);
+    // A partitioned cookie (top_frame_site_key set) is not a plain cookie. The column exists from a later schema.
+    const where = columns.includes('top_frame_site_key') ? " WHERE top_frame_site_key = ''" : '';
+    const rows = db.prepare(`SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite FROM cookies${where}`).all();
     const keyFor = chromiumKeys(crypto, run, keyringApplication(profileDir));
     return rows.filter((row) => inDomain(row.host_key, domain)).map((row) => ({
       name: row.name,
@@ -293,19 +320,40 @@ export function readCookies({
     : readChromium(profileDir, name, { fs, crypto, run, platform });
 }
 
-/** Read the cookies and write them as a Playwright storage state (0600). Returns the file path. */
+// The git worktree root of `dir` (a directory that holds .git), or null.
+function gitRootOf(dir, fs) {
+  for (let current = dir; ; current = dirname(current)) {
+    if (fs.existsSync(join(current, '.git'))) return current;
+    if (dirname(current) === current) return null;
+  }
+}
+
+function isInside(path, root) {
+  return path === root || path.startsWith(root + sep);
+}
+
+/** Read the cookies and write them as a Playwright storage state (0600). Returns the file path and the cookie count. */
 export function exportCookies(options) {
   const { env = process.env, fs = DEFAULT_FS } = options;
   const cookies = readCookies(options);
   const name = normalizeDomain(options.domain);
-  const stateHome = env.XDG_STATE_HOME || join(homeDir(env), '.local', 'state');
+  if (cookies.length === 0) {
+    // Nothing is written, so a previous export of the domain is kept.
+    throw new CookieExportError('no_cookies', `no cookie of ${name} in the profile; nothing written`);
+  }
+  // The XDG Base Directory spec ignores a relative XDG_STATE_HOME.
+  const stateHome = isAbsolute(env.XDG_STATE_HOME ?? '') ? env.XDG_STATE_HOME : join(homeDir(env), '.local', 'state');
   const dir = join(stateHome, 'omc', 'cookies');
+  const repo = gitRootOf(process.cwd(), fs);
+  if (repo && isInside(resolve(dir), repo)) {
+    throw new CookieExportError('inside_repository', 'the cookie file would be written inside the git worktree of the working directory; set XDG_STATE_HOME outside it');
+  }
   const file = join(dir, `${name}.json`);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.chmodSync(dir, 0o700);
   fs.writeFileSync(file, `${JSON.stringify({ cookies, origins: [] }, null, 2)}\n`, { mode: 0o600 });
   fs.chmodSync(file, 0o600);
-  return file;
+  return { file, count: cookies.length };
 }
 
 const USAGE = 'usage: cookie-export.mjs --browser <firefox|chromium> --profile <dir> --domain <domain>';
@@ -326,8 +374,8 @@ function parseArgs(argv) {
 export function main(argv, { env = process.env, out = (line) => console.log(line), err = (line) => console.error(line) } = {}) {
   try {
     const options = parseArgs(argv);
-    const file = exportCookies({ browser: options.browser, profileDir: options.profile, domain: options.domain, env });
-    out(`cookie-export: wrote ${file}`);
+    const { file, count } = exportCookies({ browser: options.browser, profileDir: options.profile, domain: options.domain, env });
+    out(`cookie-export: wrote ${file} (${count} cookies)`);
     return 0;
   } catch (error) {
     if (!(error instanceof CookieExportError)) {
@@ -340,7 +388,7 @@ export function main(argv, { env = process.env, out = (line) => console.log(line
   }
 }
 
-const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH;
+const invokedDirectly = process.argv[1] && realPath(process.argv[1]) === realPath(SCRIPT_PATH);
 if (invokedDirectly) {
   hardenWindowsExeSearch();
   process.exitCode = main(process.argv.slice(2));
