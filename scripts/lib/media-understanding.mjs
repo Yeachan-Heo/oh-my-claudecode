@@ -61,6 +61,9 @@ function sha256(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
+/** The line above a transcript that the recognizer cut at its output limit: the rest of the recording was never read. */
+const TRUNCATED_NOTE = '[transcript cut: the recognizer output was over its limit; the rest of the recording was not read]';
+
 /** The transcript cut to `maxChars`, with a line that says how many characters were left out. */
 function cutText(text, maxChars) {
   if (text.length <= maxChars) return text;
@@ -108,19 +111,27 @@ async function describeAudio(item, { settings, deadlineAt, omcRoot, room }) {
   if (!(maxChars > 0)) return omittedLine(item);
   let sha;
   let text;
+  let truncated = false;
   try {
     sha = sha256(item.path);
     text = readCache(omcRoot, sha);
     if (text === null) {
       const built = await loadBuilt();
       if (typeof built?.transcribeQueued !== 'function') throw new Error('the plugin build is missing');
-      text = (await built.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt })).text;
-      // Empty text is not cached, so a later prompt tries the recognizers again.
-      if (text !== '') cacheQuietly(omcRoot, sha, text);
+      const transcript = await built.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt });
+      text = transcript.text;
+      truncated = transcript.truncated === true;
+      // Empty text is not cached, so a later prompt tries the recognizers again. A cut transcript is not cached either: the
+      // cache keeps no notice, so a later prompt would read it as the whole recording.
+      if (text !== '' && !truncated) cacheQuietly(omcRoot, sha, text);
     }
   } catch (error) {
     if (Date.now() >= deadlineAt) return DEADLINE_LINE;
     return `[Audio] transcription failed: ${oneLine(error)}`;
+  }
+  if (truncated) {
+    const textRoom = Math.max(0, maxChars - TRUNCATED_NOTE.length - 1);
+    return `${head}${TRUNCATED_NOTE}\n${untrustedEnvelope(cutText(text, textRoom), 'file-content')}`;
   }
   return head + untrustedEnvelope(cutText(text, maxChars), 'file-content');
 }

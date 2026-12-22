@@ -25,6 +25,8 @@ export interface TranscribeOptions {
 export interface Transcript {
   /** Empty when nothing was said or the recognizer produced a silence phrase. */
   text: string;
+  /** Set when the transcript file was over the output limit: `text` holds only its first part. */
+  truncated?: true;
 }
 
 export const TRANSCRIBE_TIMEOUT_MS = 60_000;
@@ -151,9 +153,9 @@ export async function transcribeQueued(audioPath: string, options: QueueOptions 
   if (statSync(audioPath).size > maxBytes) throw new Error("file is larger than OMC_MEDIA_MAX_BYTES");
 
   const lang = options.lang ?? (env.OMC_VOICE_LANG?.trim() || "en");
-  const attempts: Array<(timeoutMs: number) => Promise<string>> = [];
+  const attempts: Array<(timeoutMs: number) => Promise<Transcript>> = [];
   if (sttCommand(env) || sttUrl(env)) {
-    attempts.push(async (timeoutMs) => (await transcribe(audioPath, { ...options, env, lang, timeoutMs })).text);
+    attempts.push((timeoutMs) => transcribe(audioPath, { ...options, env, lang, timeoutMs }));
   }
   for (const recognizer of LOCAL_RECOGNIZERS) {
     const bin = findExecutable(recognizer.name, env);
@@ -174,8 +176,8 @@ export async function transcribeQueued(audioPath: string, options: QueueOptions 
       break;
     }
     try {
-      const text = await attempt(remaining);
-      if (text !== "") return { text };
+      const transcript = await attempt(remaining);
+      if (transcript.text !== "") return transcript;
       empty += 1;
       failures.push("a speech recognizer returned no text");
     } catch (error) {
@@ -187,7 +189,7 @@ export async function transcribeQueued(audioPath: string, options: QueueOptions 
 }
 
 /** The first STT_OUTPUT_MAX_BYTES bytes of a transcript file, cut back to a whole UTF-8 character. The rest is not read. */
-function readTranscript(file: string, size: number): string {
+function readTranscript(file: string, size: number): Transcript {
   const length = Math.min(size, STT_OUTPUT_MAX_BYTES);
   const buffer = Buffer.alloc(length);
   const fd = openSync(file, "r");
@@ -198,7 +200,8 @@ function readTranscript(file: string, size: number): string {
       if (read === 0) break;
       filled += read;
     }
-    return dropSilence(wholeUtf8(buffer.subarray(0, filled)).toString("utf8"));
+    const text = dropSilence(wholeUtf8(buffer.subarray(0, filled)).toString("utf8"));
+    return size > STT_OUTPUT_MAX_BYTES ? { text, truncated: true } : { text };
   } finally {
     closeSync(fd);
   }
@@ -221,7 +224,7 @@ async function runLocal(
   audioPath: string,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
-): Promise<string> {
+): Promise<Transcript> {
   const outDir = mkdtempSync(join(tmpdir(), "omc-stt-"));
   try {
     await runCommand(bin, recognizer.argv(audioPath, outDir), engineEnv(env), timeoutMs, outDir);

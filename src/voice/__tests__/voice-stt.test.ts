@@ -423,7 +423,10 @@ describe("transcribeQueued order, empty text, limits and deadline", () => {
     const bins = join(dir, "bin");
     // One byte of "a" puts the 64 KiB cut inside a two-byte character: that character is left out, not split.
     localRecognizer(bins, "whisper", `a${"ą".repeat(40 * 1024)}`);
-    await expect(transcribeQueued(audio, { env: { ...process.env, PATH: bins } })).resolves.toEqual({ text: `a${"ą".repeat(32767)}` });
+    await expect(transcribeQueued(audio, { env: { ...process.env, PATH: bins } })).resolves.toEqual({
+      text: `a${"ą".repeat(32767)}`,
+      truncated: true,
+    });
   });
 
   it("starts no recognizer when the deadline has already passed", async () => {
