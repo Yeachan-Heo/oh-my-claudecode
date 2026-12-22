@@ -32,7 +32,7 @@ let prompt = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => { prompt += chunk; });
 process.stdin.on("end", () => {
-  appendFileSync(process.env.STUB_LOG, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), prompt, env: { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? null, ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL ?? null } }) + "\\n");
+  appendFileSync(process.env.STUB_LOG, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), prompt, env: { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? null, ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL ?? null, CLAUDE_CODE_DISABLE_ATTACHMENTS: process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS ?? null } }) + "\\n");
   if (process.env.STUB_FAIL === "1") { process.stderr.write("boom"); process.exit(1); }
   process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: process.env.STUB_ANSWER ?? "stub answer" }));
 });
@@ -231,10 +231,28 @@ describe("X mention adapter", () => {
       await pollXMentions(options({ guests: { enabled: true, perAuthorPerDay: 5 } }));
 
       const [run] = runs();
-      expect(run.env).toEqual({ ANTHROPIC_API_KEY: "sk-test", ANTHROPIC_BASE_URL: null });
+      expect(run.env).toEqual({ ANTHROPIC_API_KEY: "sk-test", ANTHROPIC_BASE_URL: null, CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" });
     } finally {
       delete process.env.ANTHROPIC_API_KEY;
       delete process.env.ANTHROPIC_BASE_URL;
+    }
+  });
+
+  it("turns attachments off in an isolated run and keeps them in the owner's run", async () => {
+    const saved = process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS;
+    delete process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS;
+    try {
+      mentions = [mention("935", "222", "@bot read this")];
+      await pollXMentions(options({ guests: { enabled: true, perAuthorPerDay: 5 } }));
+      mentions.push(mention("936", "111", "@bot owner question"));
+      await pollXMentions(options({ guests: { enabled: true, perAuthorPerDay: 5 } }));
+
+      const [guest, owner] = runs();
+      expect(guest.env.CLAUDE_CODE_DISABLE_ATTACHMENTS).toBe("1");
+      expect(owner.env.CLAUDE_CODE_DISABLE_ATTACHMENTS).toBeNull();
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS;
+      else process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS = saved;
     }
   });
 

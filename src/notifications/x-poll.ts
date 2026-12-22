@@ -199,12 +199,18 @@ function neutralize(prompt: string): string {
 }
 
 /**
- * The environment of an isolated run: the caller's, with the OMC hooks off. The provider credentials stay, as the run
+ * The environment of an isolated run: the caller's, with the OMC hooks off and the attachments off, so an `@path` in a
+ * guest's text cannot attach a file (`neutralize` is the second layer). The provider credentials stay, as the run
  * cannot log in without them. The variables that send its requests to another address (base URLs, custom headers) go,
  * so the credentials are not sent anywhere the owner did not set.
  */
 function isolatedEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, DISABLE_OMC: "1", CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1" };
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    DISABLE_OMC: "1",
+    CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1",
+    CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
+  };
   for (const key of Object.keys(env)) if (REDIRECT_ENV.test(key)) delete env[key];
   return env;
 }
