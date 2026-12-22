@@ -43,25 +43,59 @@ export function tokenize(text: string): string[] {
   return words.filter((word) => !STOPWORDS.has(word));
 }
 
-/** The file part of a frame line: `src/upload/client.py:10` and `at run (src/upload/client.py:10:3)` both give the path. */
+const FRAME_PATH = /(?:^|[\s(\["'])((?:\.{1,2}\/|\/)?[\w@+.-]+(?:\/[\w@+.-]+)*\.[A-Za-z]\w*)(?=:\d|[)\]"',]|$)/;
+
+/**
+ * The file part of a frame line: `src/upload/client.py:10`, `at run (src/upload/client.ts:10:3)`,
+ * `at com.acme.Upload.send(Upload.java:10)` and `File "/srv/app/x.py", line 10` all give the path. A method name is
+ * followed by a space or `(`, never by `:line`, so it is not taken for a file. Undefined when no file is named.
+ */
 export function framePath(frame: string): string | undefined {
-  return /[\w.@-]+(?:\/[\w.@-]+)*\.\w+/.exec(frame)?.[0];
+  return FRAME_PATH.exec(frame)?.[1].replace(/^\.\//, '');
 }
 
-/** Issue and pull request numbers referenced as `#N` in a text. */
+/**
+ * True when two paths name the same file: they are equal, or one is the other with leading directories, as
+ * `/srv/app/src/x.ts` is `src/x.ts`. Whole path segments only: `reindex.js` is not `index.js`.
+ */
+export function samePath(a: string, b: string): boolean {
+  if (a === b) return true;
+  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
+  return longer.endsWith(`/${shorter}`);
+}
+
+/** Issue and pull request numbers referenced as `#N` in a text. Code blocks and backtrace lines are not prose. */
 export function referencedNumbers(text: string): number[] {
-  return [...text.matchAll(/(?:^|[^\w&/])#(\d{1,7})\b/g)].map((match) => Number(match[1]));
+  const prose = text
+    .replace(/```[\s\S]*?```/g, '')
+    .split('\n')
+    .filter((line) => !/^\s*#\d+\s/.test(line))
+    .join('\n');
+  return [...prose.matchAll(/(?:^|[^\w&/])#(\d{1,7})\b/g)].map((match) => Number(match[1]));
 }
 
-function errorCodes(text: string): Set<string> {
-  return new Set(text.match(/\b(?:E[A-Z]{3,}|ERR_[A-Z0-9_]+)\b/g) ?? []);
+/** Errno names (POSIX and Node DNS) and Node `ERR_*` codes. A generic upper-case word such as ERROR is not a code. */
+const ERROR_CODE = new RegExp(
+  `\\b(?:${[
+    'EACCES', 'EADDRINUSE', 'EADDRNOTAVAIL', 'EAGAIN', 'EAI_AGAIN', 'EBADF', 'EBUSY', 'ECANCELED', 'ECONNABORTED',
+    'ECONNREFUSED', 'ECONNRESET', 'EEXIST', 'EFBIG', 'EHOSTUNREACH', 'EINTR', 'EINVAL', 'EIO', 'EISDIR', 'ELOOP', 'EMFILE',
+    'ENAMETOOLONG', 'ENETDOWN', 'ENETUNREACH', 'ENFILE', 'ENOBUFS', 'ENODEV', 'ENOENT', 'ENOMEM', 'ENOSPC', 'ENOSYS',
+    'ENOTCONN', 'ENOTDIR', 'ENOTEMPTY', 'ENOTFOUND', 'ENOTSUP', 'EOVERFLOW', 'EPERM', 'EPIPE', 'ERANGE', 'EROFS', 'ESRCH',
+    'ETIMEDOUT', 'ETXTBSY', 'EXDEV',
+  ].join('|')}|ERR_[A-Z0-9_]+)\\b`,
+  'g',
+);
+
+export function errorCodes(text: string): Set<string> {
+  return new Set(text.match(ERROR_CODE) ?? []);
 }
 
 function versions(text: string): Set<string> {
   return new Set(text.match(/\b\d+\.\d+\.\d+\b/g) ?? []);
 }
 
-function paths(text: string): string[] {
+/** File paths with at least one directory in any text: `src/upload/client.py:10` gives `src/upload/client.py`. */
+export function filePaths(text: string): string[] {
   return text.match(/[\w.@-]+(?:\/[\w.@-]+)+\.\w+/g) ?? [];
 }
 
@@ -130,7 +164,7 @@ function draftFramePaths(draft: Draft): string[] {
     const path = framePath(frame);
     if (path !== undefined && !ordered.includes(path)) ordered.push(path);
   }
-  for (const path of paths(draft.body)) {
+  for (const path of filePaths(draft.body)) {
     if (!ordered.includes(path)) ordered.push(path);
   }
   return ordered;
@@ -156,15 +190,16 @@ export function scoreIssues(draft: Draft, issues: IssueRecord[], referenced: Rea
   const framePaths = draftFramePaths(draft);
   const component = draft.component?.toLowerCase();
 
+  const issueFiles = issues.map((issue) => filePaths(issueText(issue)));
   const frameWeights = framePaths.map((path, position) => {
-    const withPath = issues.filter((issue) => issueText(issue).includes(path)).length;
+    const withPath = issueFiles.filter((files) => files.some((file) => samePath(path, file))).length;
     return idfOf(issues.length, withPath) / (position + 1);
   });
   const totalFrameWeight = frameWeights.reduce((sum, weight) => sum + weight, 0);
 
   const scored = issues.map((issue, i): Scored => {
     const text = issueText(issue);
-    const frameHits = framePaths.filter((path) => text.includes(path));
+    const frameHits = framePaths.filter((path) => issueFiles[i].some((file) => samePath(path, file)));
     const hitWeight = framePaths.reduce((sum, path, position) => (frameHits.includes(path) ? sum + frameWeights[position] : sum), 0);
     const frameScore = totalFrameWeight > 0 ? hitWeight / totalFrameWeight : 0;
     const issueVersions = versions(text);

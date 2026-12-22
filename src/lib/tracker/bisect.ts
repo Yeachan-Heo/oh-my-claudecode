@@ -6,7 +6,7 @@
 
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { framePath } from './score.js';
+import { framePath, samePath } from './score.js';
 
 export const BISECT_LABEL = 'ranking of candidates, not a reproduction';
 
@@ -31,6 +31,12 @@ export interface BisectInput {
   component?: string;
 }
 
+export interface BisectResult {
+  candidates: BisectCandidate[];
+  /** Set when frames were given but none names a file changed between good and bad: the ranking then ignores them. */
+  warning?: string;
+}
+
 async function git(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', args, { cwd, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
   return stdout;
@@ -46,14 +52,15 @@ function scoreFiles(files: string[], frameFiles: string[], component: string | u
   const frameDirs = frameFiles.map(directoryOf).filter((dir) => dir !== '');
   let score = 0;
   for (const file of files) {
-    if (frameFiles.includes(file)) score += FILE_IN_FRAME_WEIGHT;
-    else if (frameDirs.includes(directoryOf(file))) score += FILE_IN_FRAME_DIR_WEIGHT;
+    const dir = directoryOf(file);
+    if (frameFiles.some((frame) => samePath(frame, file))) score += FILE_IN_FRAME_WEIGHT;
+    else if (dir !== '' && frameDirs.some((frameDir) => samePath(frameDir, dir))) score += FILE_IN_FRAME_DIR_WEIGHT;
     if (component !== undefined && component !== '' && file.split('/').includes(component)) score += COMPONENT_WEIGHT;
   }
   return score;
 }
 
-export async function rankCandidates(input: BisectInput): Promise<BisectCandidate[]> {
+export async function rankCandidates(input: BisectInput): Promise<BisectResult> {
   for (const ref of [input.good, input.bad]) {
     if (ref === '' || ref.startsWith('-')) throw new Error(`not a git ref: "${ref}"`);
   }
@@ -68,5 +75,13 @@ export async function rankCandidates(input: BisectInput): Promise<BisectCandidat
     const files = (await git(input.cwd, ['diff', '--name-only', `${sha}^`, sha])).split('\n').filter((file) => file !== '');
     candidates.push({ sha, subject, files, score: scoreFiles(files, frameFiles, input.component) });
   }
-  return candidates.sort((a, b) => b.score - a.score).slice(0, MAX_CANDIDATES);
+
+  const frameHit = candidates.some((candidate) =>
+    candidate.files.some((file) => frameFiles.some((frame) => samePath(frame, file))),
+  );
+  const result: BisectResult = { candidates: candidates.sort((a, b) => b.score - a.score).slice(0, MAX_CANDIDATES) };
+  if (input.frames.length > 0 && !frameHit) {
+    result.warning = `no frame names a file changed between ${input.good} and ${input.bad}; the ranking does not follow the frames`;
+  }
+  return result;
 }
