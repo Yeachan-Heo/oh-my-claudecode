@@ -3,7 +3,15 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureMessage, openInbox } from "../inbox.js";
-import { buildPrompt, parseAnswer, readBatch, runClaude, type BatchMessage } from "../scan.js";
+import {
+  buildPrompt,
+  claudeInvocation,
+  parseAnswer,
+  readBatch,
+  requireOwnerPlatform,
+  runClaude,
+  type BatchMessage,
+} from "../scan.js";
 import { CommitmentError } from "../store.js";
 
 const messages: BatchMessage[] = [
@@ -34,6 +42,18 @@ describe("follow-through batch", () => {
     expect(captureMessage({ channel: "lk", chat: "oc_1", messageId: "om_2", senderId: "ou_42", text: "wyśleć" }, ["lk:oc_1"], inbox, now)).toBe(true);
     const batch = readBatch(inbox, { ownerId: "ou_42", sources: ["lk:oc_1"] }, 0);
     expect(batch.messages).toEqual([{ source: "lk:oc_1:om_2", sender: "ou_42", fromOwner: true, text: "wyśleć", ts: now.toISOString() }]);
+    inbox.close();
+  });
+
+  it("skips a chat removed from sources but moves the cursor past its rows", () => {
+    const inbox = openInbox(":memory:");
+    const now = new Date("2026-12-19T10:00:00Z");
+    captureMessage({ channel: "tg", chat: "9", messageId: "1", senderId: "42", text: "old chat" }, ["tg:9"], inbox, now);
+    captureMessage({ channel: "tg", chat: "1", messageId: "2", senderId: "42", text: "kept" }, ["tg:1"], inbox, now);
+    const rows = inbox.since(0, 50);
+    const batch = readBatch(inbox, { ownerId: "42", sources: ["tg:1"] }, 0);
+    expect(batch.messages.map((message) => message.source)).toEqual(["tg:1:2"]);
+    expect(batch.lastId).toBe(rows[1].id);
     inbox.close();
   });
 
@@ -115,6 +135,38 @@ describe("follow-through answer check", () => {
   });
 });
 
+describe("follow-through owner and platform", () => {
+  it("refuses a missing owner", () => {
+    expect(() => requireOwnerPlatform({ sources: ["tg:1"] })).toThrow("ownerId is not configured");
+  });
+
+  it("refuses sources of several platforms, because one ownerId names one platform", () => {
+    expect(() => requireOwnerPlatform({ ownerId: "42", sources: ["tg:1", "dc:555"] })).toThrow(CommitmentError);
+  });
+
+  it("accepts one owner and several chats of one platform", () => {
+    expect(() => requireOwnerPlatform({ ownerId: "42", sources: ["tg:1", "tg:2"] })).not.toThrow();
+  });
+});
+
+describe("claude invocation", () => {
+  it("starts claude directly off Windows with no tools, no settings and no MCP servers", () => {
+    expect(claudeInvocation("linux", "cmd.exe")).toEqual({
+      command: "claude",
+      args: ["-p", "--tools", "", "--setting-sources", "", "--strict-mcp-config"],
+      verbatim: false,
+    });
+  });
+
+  it("starts claude through cmd.exe on Windows, where the npm install is claude.cmd, quoting the empty arguments", () => {
+    expect(claudeInvocation("win32", "C:\\Windows\\system32\\cmd.exe")).toEqual({
+      command: "C:\\Windows\\system32\\cmd.exe",
+      args: ["/d", "/s", "/c", 'claude -p --tools "" --setting-sources "" --strict-mcp-config'],
+      verbatim: true,
+    });
+  });
+});
+
 describe.skipIf(process.platform === "win32")("runClaude", () => {
   let dir: string;
   let savedPath: string | undefined;
@@ -151,16 +203,16 @@ describe.skipIf(process.platform === "win32")("runClaude", () => {
     await expect(runClaude("x")).rejects.toThrow("exited with code 3");
   });
 
-  it("runs claude with no tools and with OMC hooks disabled", async () => {
+  it("runs claude with no tools, no settings, no MCP servers and with OMC hooks disabled", async () => {
     const captured = join(dir, "argv.txt");
     const fake = join(dir, "claude");
-    writeFileSync(fake, `#!/bin/sh\nprintf '%s|%s' "$*" "$DISABLE_OMC" > "${captured}"\nprintf '{"commitments":[]}'\n`);
+    writeFileSync(fake, `#!/bin/sh\nprintf '%s|' "$@" > "${captured}"\nprintf '%s' "$DISABLE_OMC" >> "${captured}"\nprintf '{"commitments":[]}'\n`);
     chmodSync(fake, 0o755);
     process.env.PATH = `${dir}:${savedPath ?? ""}`;
 
     await runClaude("x");
 
-    expect(readFileSync(captured, "utf8")).toBe("-p --tools |1");
+    expect(readFileSync(captured, "utf8")).toBe("-p|--tools||--setting-sources||--strict-mcp-config|1");
   });
 
   it("rejects when claude does not answer in time and stops it", async () => {

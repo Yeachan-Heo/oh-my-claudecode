@@ -1,7 +1,7 @@
 ---
 name: follow-through
 description: Track the promises the owner makes in authorized private chats. Reads new messages with omc commitments batch and proposes only the owner's own promises. Manual only.
-argument-hint: "[batch|list|accept <id>|correct <id>|reject <id>]"
+argument-hint: "[batch|list|accept <id>|done <id>|correct <id>|reject <id>]"
 disable-model-invocation: true
 ---
 
@@ -9,6 +9,14 @@ disable-model-invocation: true
 
 Requires `OMC_FOLLOW_THROUGH=1` and `notifications.followThrough` in `.omc-config.json` (`ownerId`, `sources` such as `tg:1`).
 Adapted from loopx `docs/product/use-cases/office-operations/personal-follow-through.md` (Apache-2.0).
+
+## Requirements
+
+- `ownerId` is set. `batch` and `scan` refuse to read without it.
+- `sources` name one platform only (all `tg:` or all `dc:`). `ownerId` is one platform's id, so `batch` and `scan` refuse a mix.
+- Messages are captured by the reply listener, and it reads one chat per platform: `tg:` the `telegramChatId`, `dc:` the `discordChannelId`, `sl:` the `slackChannelId`, `lk:` the `feishuChatId`. Other sources are never captured. At daemon start a `WARN` line names each source it does not read.
+- The reply listener must be configured (`buildDaemonConfig` returns nothing without it), or no message is captured.
+- Capture stores each message once, also after a listener restart.
 
 ## Procedure
 
@@ -19,11 +27,13 @@ Adapted from loopx `docs/product/use-cases/office-operations/personal-follow-thr
 
 ## Other operations
 
+- `omc commitments accept <id>`: the entry becomes `open` and one confirmation is sent to its source chat. A proposal is accepted once; a second `accept` is refused.
+- `omc commitments done <id>`: an open commitment the owner has kept becomes `done`. The entry stays in the ledger.
 - Date or text changed: `omc commitments correct <id> --due YYYY-MM-DD` keeps the id and adds a revision.
 - Not a commitment: `omc commitments reject <id>`. The source is never proposed again.
-- Stop intake: `omc commitments pause --all`; restart with `resume --all`.
-- Inspect: `omc commitments list --json`, `omc commitments export`.
+- Stop intake: `omc commitments pause --all`; restart with `resume --all`. A pause made while `scan` waits for the model refuses its answer; the messages stay unread for the next run.
+- Inspect: `omc commitments list --json`, `omc commitments list --status open`, `omc commitments export`.
 
-Exit codes: 1 the switch is off, 2 refused (unknown id, other owner, source not in `followThrough.sources`, source not in the inbox or not sent by the owner, bad date), 3 intake paused.
+Exit codes: 1 the switch is off, 2 refused (unknown id, other owner, source not in `followThrough.sources`, source not in the inbox or not sent by the owner, bad date, no `ownerId`, mixed platforms, wrong state for the change), 3 intake paused, 4 `accept` saved the change but the confirmation did not reach the source chat. On 4 the commitment is already `open`: do not run `accept` again, and tell the owner the confirmation is missing.
 
-Unattended runs use `omc commitments scan`, which applies the same rules through `claude -p`.
+Unattended runs use `omc commitments scan`, which applies the same rules through `claude -p`. The model runs with no tools, no MCP servers and no settings.

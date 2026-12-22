@@ -2,18 +2,26 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vite
 import { mkdirSync } from "fs";
 import type { EventEmitter } from "events";
 import { openInbox } from "../../features/commitments/inbox.js";
+import { clearFeishuTokenCache } from "../feishu.js";
 import {
   pollDiscord,
+  pollFeishu,
+  pollLoop,
   pollTelegram,
+  unreadFollowThroughSources,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
 } from "../reply-listener.js";
 
 // The follow-through capture of the reply listener: a message is stored only from a configured source chat, and on
-// Discord and Telegram only from the chat or senders the listener is authorized for.
+// every platform only from the chat or senders the listener is authorized for.
 const telegram = vi.hoisted(() => ({ updates: [] as unknown[] }));
-const sandbox = vi.hoisted(() => {
-  const root = `${process.env.TMPDIR ?? "/tmp"}/omc-follow-capture-${process.pid}`;
+const slack = vi.hoisted(() => ({
+  onEvent: undefined as undefined | ((event: Record<string, unknown>) => Promise<void>),
+}));
+const sandbox = await vi.hoisted(async () => {
+  const { homedir } = await import("os");
+  const root = `${homedir()}/omc-test-follow-capture-${process.pid}`;
   return { root, ingress: `${root}/ingress.db` };
 });
 
@@ -56,7 +64,34 @@ vi.mock("../channel-state.js", async (importOriginal) => ({
 
 vi.mock("../config.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../config.js")>()),
-  getFollowThroughConfig: () => ({ ownerId: "42", sources: ["tg:123", "tg:-5", "dc:555"] }),
+  getFollowThroughConfig: () => ({ ownerId: "42", sources: ["tg:123", "tg:-5", "dc:555", "sl:C1", "lk:oc_1"] }),
+  getReplyConfig: () => ({
+    enabled: true,
+    pollIntervalMs: 3000,
+    maxMessageLength: 500,
+    rateLimitPerMinute: 10,
+    includePrefix: true,
+    authorizedDiscordUserIds: [],
+    authorizedSlackUserIds: ["U42"],
+    routes: [],
+  }),
+  getNotificationConfig: () => ({}),
+  getReplyListenerPlatformConfig: () => ({
+    slackAppToken: "xapp-token",
+    slackBotToken: "xoxb-token",
+    slackChannelId: "C1",
+  }),
+}));
+
+vi.mock("../slack-socket.js", () => ({
+  SlackSocketClient: class {
+    constructor(_options: unknown, onEvent: (event: Record<string, unknown>) => Promise<void>) {
+      slack.onEvent = onEvent;
+    }
+    async start(): Promise<void> {}
+    stop(): void {}
+  },
+  addSlackReaction: vi.fn(async () => {}),
 }));
 
 const rateLimiter = { canProceed: () => true } as unknown as Parameters<typeof pollTelegram>[2];
@@ -97,6 +132,13 @@ function telegramUpdate(updateId: number, messageId: number, text: string, fromI
     update_id: updateId,
     message: { message_id: messageId, chat: { id: chatId }, from: { id: fromId, username: `user${fromId}` }, text },
   };
+}
+
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
 }
 
 /** Rows of the shared inbox; the file is never deleted, because the listener keeps its connection open. */
@@ -167,5 +209,60 @@ describe("follow-through capture in the reply listener", () => {
     vi.stubGlobal("fetch", async () => new Response(JSON.stringify(messages), { status: 200 }));
     await pollDiscord(daemonConfig(), daemonState(), rateLimiter);
     expect(inboxRows().length).toBe(before);
+  });
+
+  it("stores a Feishu message of the configured chat from an authorized sender, with or without a mention", async () => {
+    clearFeishuTokenCache();
+    const before = inboxRows().length;
+    const item = (messageId: string, mentions: unknown[]) => ({
+      message_id: messageId,
+      msg_type: "text",
+      create_time: "1000500",
+      chat_id: "oc_1",
+      sender: { id: "ou_alice", id_type: "open_id", sender_type: "user" },
+      body: { content: JSON.stringify({ text: "wyślę raport" }) },
+      mentions,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        if (String(input).includes("/open-apis/auth/v3/tenant_access_token/internal")) {
+          return jsonResponse({ code: 0, msg: "ok", tenant_access_token: "t-1", expire: 7200 });
+        }
+        const items = [item("om_plain", []), item("om_mention", [{ key: "@_user_1", name: "bot" }])];
+        return jsonResponse({ code: 0, msg: "success", data: { has_more: false, items } });
+      }),
+    );
+    const config = daemonConfig({
+      authorizedFeishuOpenIds: ["ou_alice"],
+      feishuAppId: "cli_test",
+      feishuAppSecret: "secret_test",
+      feishuChatId: "oc_1",
+      feishuDomain: "feishu",
+    });
+    const state: ReplyListenerState = { ...daemonState(), feishuLastCreateTimeMs: 1_000_000, feishuLastMessageIds: [] };
+    await pollFeishu(config, state, rateLimiter);
+    expect(inboxRows().slice(before).map((row) => [row.channel, row.chat, row.messageId, row.senderId])).toEqual([
+      ["lk", "oc_1", "om_plain", "ou_alice"],
+      ["lk", "oc_1", "om_mention", "ou_alice"],
+    ]);
+  });
+
+  it("stores a Slack message of the configured channel from an authorized user and ignores other users", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ ok: false })));
+    const before = inboxRows().length;
+    void pollLoop();
+    await vi.waitFor(() => expect(slack.onEvent).toBeDefined());
+    await slack.onEvent!({ type: "message", channel: "C1", user: "U42", ts: "1700000000.000100", text: "wyślę raport" });
+    await slack.onEvent!({ type: "message", channel: "C1", user: "U43", ts: "1700000000.000200", text: "wyślę raport" });
+    expect(inboxRows().slice(before)).toEqual([
+      expect.objectContaining({ channel: "sl", chat: "C1", messageId: "1700000000.000100", senderId: "U42", text: "wyślę raport" }),
+    ]);
+  });
+
+  it("names the followThrough sources the listener does not read", () => {
+    expect(
+      unreadFollowThroughSources({ ownerId: "42", sources: ["tg:123", "tg:-5", "dc:555", "lk:oc_1"] }, daemonConfig()),
+    ).toEqual(["tg:-5", "lk:oc_1"]);
   });
 });

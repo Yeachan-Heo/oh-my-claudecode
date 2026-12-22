@@ -8,6 +8,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { quoteForCmd } from "../../cli/tmux-utils.js";
 import type { Inbox } from "./inbox.js";
 import { CommitmentError, EXIT_REFUSED, isCalendarDate, type FollowThroughPolicy } from "./store.js";
 
@@ -53,19 +54,41 @@ export const PROCEDURE = [
   'Answer with one JSON object and nothing else: {"commitments":[{"source":"<source of the message>","text":"<the promise in the owner\'s words>","due":"YYYY-MM-DD" or null}]}',
 ].join("\n");
 
-/** Reads the batch after `cursor` without changing the inbox. */
+/**
+ * Reads the batch after `cursor` without changing the inbox. A row of a chat that is no longer in `sources` is not
+ * returned, but the cursor counts it: `lastId` is the last row read, so the next batch starts after it.
+ */
 export function readBatch(inbox: Inbox, policy: FollowThroughPolicy, cursor: number): Batch {
   const rows = inbox.since(cursor, BATCH_LIMIT);
   return {
-    messages: rows.map((row) => ({
-      source: `${row.channel}:${row.chat}:${row.messageId}`,
-      sender: row.senderId,
-      fromOwner: policy.ownerId !== undefined && row.senderId === policy.ownerId,
-      text: row.text,
-      ts: row.ts,
-    })),
+    messages: rows
+      .filter((row) => policy.sources.includes(`${row.channel}:${row.chat}`))
+      .map((row) => ({
+        source: `${row.channel}:${row.chat}:${row.messageId}`,
+        sender: row.senderId,
+        fromOwner: policy.ownerId !== undefined && row.senderId === policy.ownerId,
+        text: row.text,
+        ts: row.ts,
+      })),
     lastId: rows.length > 0 ? rows[rows.length - 1].id : cursor,
   };
+}
+
+/**
+ * Refuses to read the inbox without an owner, or with sources of several platforms: `ownerId` is one platform's id,
+ * so the owner of another platform could never be recognised.
+ */
+export function requireOwnerPlatform(policy: FollowThroughPolicy): void {
+  if (!policy.ownerId) {
+    throw new CommitmentError("followThrough.ownerId is not configured", EXIT_REFUSED);
+  }
+  const platforms = [...new Set(policy.sources.map((source) => source.split(":")[0]))];
+  if (platforms.length > 1) {
+    throw new CommitmentError(
+      `followThrough.sources mixes platforms (${platforms.join(", ")}); ownerId names one platform, so list sources of one platform`,
+      EXIT_REFUSED,
+    );
+  }
 }
 
 export function buildPrompt(messages: readonly BatchMessage[]): string {
@@ -120,15 +143,34 @@ function findCommitmentsObject(output: string): { commitments: unknown[] } | nul
   return null;
 }
 
+/** Arguments of the one-shot call: no built-in tools, no MCP servers, no user or project settings. */
+const CLAUDE_ARGS = ["-p", "--tools", "", "--setting-sources", "", "--strict-mcp-config"];
+
 /**
- * Runs `claude -p` with the prompt on stdin and returns its stdout. The model gets no tools, and the OMC hooks are
- * off in the child, because the prompt carries other people's messages. The exit code is reported, never stderr.
+ * The program and arguments that start `claude` on a platform. The npm install on Windows is a `claude.cmd` shim that
+ * only cmd.exe runs, so there the call goes through cmd.exe as launch.ts does.
+ */
+export function claudeInvocation(
+  platform: NodeJS.Platform,
+  comspec: string,
+): { command: string; args: string[]; verbatim: boolean } {
+  if (platform !== "win32") return { command: "claude", args: [...CLAUDE_ARGS], verbatim: false };
+  const commandLine = ["claude", ...CLAUDE_ARGS].map(quoteForCmd).join(" ");
+  return { command: comspec, args: ["/d", "/s", "/c", commandLine], verbatim: true };
+}
+
+/**
+ * Runs `claude -p` with the prompt on stdin and returns its stdout. The model gets no tools, no MCP servers and no
+ * settings, and the OMC hooks are off in the child, because the prompt carries other people's messages. The exit code
+ * is reported, never stderr.
  */
 export function runClaude(prompt: string, timeoutMs = MODEL_TIMEOUT_MS): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn("claude", ["-p", "--tools", ""], {
+    const invocation = claudeInvocation(process.platform, process.env.COMSPEC || "cmd.exe");
+    const child = spawn(invocation.command, invocation.args, {
       stdio: ["pipe", "pipe", "ignore"],
       env: { ...process.env, DISABLE_OMC: "1" },
+      windowsVerbatimArguments: invocation.verbatim,
     });
     let stdout = "";
     const timer = setTimeout(() => {

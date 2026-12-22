@@ -3,11 +3,19 @@ import { Command } from "commander";
 import { getFollowThroughConfig } from "../../notifications/config.js";
 import { evaluate, loadSamples } from "../../features/commitments/eval.js";
 import { openSharedInbox, type Inbox } from "../../features/commitments/inbox.js";
-import { buildPrompt, parseAnswer, readBatch, runClaude } from "../../features/commitments/scan.js";
+import {
+  buildPrompt,
+  parseAnswer,
+  readBatch,
+  requireOwnerPlatform,
+  runClaude,
+  type ParsedAnswer,
+} from "../../features/commitments/scan.js";
 import { acknowledgementText, sendToChatRef, sourceChatRef } from "../../features/commitments/reply.js";
 import {
   acceptEntry,
   commitmentsPath,
+  completeEntry,
   correctEntry,
   EXIT_INTAKE_PAUSED,
   EXIT_REFUSED,
@@ -27,6 +35,7 @@ import {
   type Store,
   CommitmentError,
 } from "../../features/commitments/store.js";
+import { lockPathFor, withFileLockSync } from "../../lib/file-lock.js";
 
 /** Side effects of the command group, injectable so tests need no config file or real state directory. */
 export interface CommitmentsDeps {
@@ -107,9 +116,11 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
   /** Loads the ledger, applies one change and saves it only when the change did not throw. */
   const mutate = (change: (store: Store) => void): void => {
     const path = deps.storePath();
-    const store = loadStore(path);
-    change(store);
-    saveStore(path, store);
+    withLedgerLock(path, () => {
+      const store = loadStore(path);
+      change(store);
+      saveStore(path, store);
+    });
   };
 
   commitments
@@ -123,12 +134,14 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
     .action((options: ProposeOptions) =>
       guarded(() => {
         const path = deps.storePath();
-        const store = loadStore(path);
-        const policy = deps.config();
-        const outcome = proposeEntry(store, options, policy, deps.now());
-        requireOwnerMessage(deps.inbox(), options.source, policy.ownerId);
-        if (outcome.created) saveStore(path, store);
-        deps.out(outcome.commitment.id);
+        withLedgerLock(path, () => {
+          const store = loadStore(path);
+          const policy = deps.config();
+          const outcome = proposeEntry(store, options, policy, deps.now());
+          requireOwnerMessage(deps.inbox(), options.source, policy.ownerId);
+          if (outcome.created) saveStore(path, store);
+          deps.out(outcome.commitment.id);
+        });
       }),
     );
 
@@ -152,9 +165,12 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
     .action((id: string) =>
       guarded(async () => {
         const path = deps.storePath();
-        const store = loadStore(path);
-        const entry = acceptEntry(store, id, deps.now());
-        saveStore(path, store);
+        const entry = withLedgerLock(path, () => {
+          const store = loadStore(path);
+          const accepted = acceptEntry(store, id, deps.now());
+          saveStore(path, store);
+          return accepted;
+        });
         const chatRef = sourceChatRef(entry);
         if (!(await deps.sendToChat(chatRef, acknowledgementText(entry)))) {
           throw new CommitmentError(
@@ -164,6 +180,11 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
         }
       }),
     );
+
+  commitments
+    .command("done <id>")
+    .description("Mark an open commitment as done; the entry stays in the ledger with a revision")
+    .action((id: string) => guarded(() => mutate((store) => completeEntry(store, id, deps.now()))));
 
   commitments
     .command("reject <id>")
@@ -225,17 +246,21 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
     .action(() =>
       guarded(() => {
         const path = deps.storePath();
-        const store = loadStore(path);
-        if (store.intakePaused) {
-          throw new CommitmentError("intake is paused; run `omc commitments resume --all`", EXIT_INTAKE_PAUSED);
-        }
-        const inbox = deps.inbox();
-        const batch = readBatch(inbox, deps.config(), store.inboxCursor);
-        if (batch.messages.length > 0) {
-          store.inboxCursor = batch.lastId;
-          saveStore(path, store);
-        }
-        deps.out(JSON.stringify(batch.messages, null, 2));
+        const messages = withLedgerLock(path, () => {
+          const store = loadStore(path);
+          if (store.intakePaused) {
+            throw new CommitmentError("intake is paused; run `omc commitments resume --all`", EXIT_INTAKE_PAUSED);
+          }
+          const policy = deps.config();
+          requireOwnerPlatform(policy);
+          const batch = readBatch(deps.inbox(), policy, store.inboxCursor);
+          if (batch.lastId !== store.inboxCursor) {
+            store.inboxCursor = batch.lastId;
+            saveStore(path, store);
+          }
+          return batch.messages;
+        });
+        deps.out(JSON.stringify(messages, null, 2));
       }),
     );
 
@@ -250,29 +275,46 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
           throw new CommitmentError("intake is paused; run `omc commitments resume --all`", EXIT_INTAKE_PAUSED);
         }
         const policy = deps.config();
-        const inbox = deps.inbox();
-        const batch = readBatch(inbox, policy, store.inboxCursor);
-        if (batch.messages.length === 0) {
+        requireOwnerPlatform(policy);
+        const batch = readBatch(deps.inbox(), policy, store.inboxCursor);
+        if (batch.lastId === store.inboxCursor) {
           deps.out("0 new messages");
           return;
         }
-        const answer = parseAnswer(await deps.runModel(buildPrompt(batch.messages)), batch.messages);
-        // The model may take minutes: the answer is applied to the ledger as it is saved now, so a rejection or a
-        // pause made meanwhile is kept.
-        const latest = loadStore(path);
-        let proposed = 0;
-        let rejected = answer.rejected;
-        for (const item of answer.proposals) {
-          try {
-            const outcome = proposeEntry(latest, { source: item.source, text: item.text, due: item.due ?? undefined }, policy, deps.now());
-            if (outcome.created) proposed++;
-          } catch (error) {
-            if (!(error instanceof CommitmentError)) throw error;
-            rejected++;
+        const answer: ParsedAnswer =
+          batch.messages.length > 0
+            ? parseAnswer(await deps.runModel(buildPrompt(batch.messages)), batch.messages)
+            : { proposals: [], rejected: 0 };
+        // The model may take minutes: the answer is applied to the ledger as it is saved now, so a rejection made
+        // meanwhile is kept. A pause made meanwhile refuses the answer and keeps the cursor, so the batch is read again.
+        const { proposed, rejected } = withLedgerLock(path, () => {
+          const latest = loadStore(path);
+          if (latest.intakePaused) {
+            throw new CommitmentError(
+              "intake was paused while the model answered; the messages stay unread",
+              EXIT_INTAKE_PAUSED,
+            );
           }
-        }
-        latest.inboxCursor = Math.max(latest.inboxCursor, batch.lastId);
-        saveStore(path, latest);
+          let proposed = 0;
+          let rejected = answer.rejected;
+          for (const item of answer.proposals) {
+            try {
+              const outcome = proposeEntry(
+                latest,
+                { source: item.source, text: item.text, due: item.due ?? undefined },
+                policy,
+                deps.now(),
+              );
+              if (outcome.created) proposed++;
+            } catch (error) {
+              if (!(error instanceof CommitmentError)) throw error;
+              rejected++;
+            }
+          }
+          latest.inboxCursor = Math.max(latest.inboxCursor, batch.lastId);
+          saveStore(path, latest);
+          return { proposed, rejected };
+        });
         deps.out(`${proposed} proposed, ${rejected} rejected, ${batch.messages.length} messages read`);
       }),
     );
@@ -292,6 +334,14 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
     .action(() => guarded(() => deps.out(JSON.stringify(loadStore(deps.storePath()), null, 2))));
 
   return commitments;
+}
+
+/**
+ * One read-modify-write of the ledger under its lock file, so two commands (or a scan and a reject) never write over
+ * each other's change.
+ */
+function withLedgerLock<T>(path: string, change: () => T): T {
+  return withFileLockSync(lockPathFor(path), change);
 }
 
 /** A manual proposal must name a message the inbox holds from the owner: the model cannot vouch for a sender. */

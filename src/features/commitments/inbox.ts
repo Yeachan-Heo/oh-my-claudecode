@@ -29,6 +29,12 @@ CREATE TABLE IF NOT EXISTS followthrough_inbox (
   text TEXT NOT NULL,
   ts TEXT NOT NULL
 );
+-- A message is read from the platform again after a listener restart or a queue retry; the row is kept once.
+-- The oldest copy is kept, so a copy that was already read is not read again; later copies are removed first.
+DELETE FROM followthrough_inbox WHERE id NOT IN (
+  SELECT MIN(id) FROM followthrough_inbox GROUP BY channel, chat, message_id
+);
+CREATE UNIQUE INDEX IF NOT EXISTS followthrough_inbox_message ON followthrough_inbox (channel, chat, message_id);
 `;
 
 export interface InboxRow {
@@ -51,7 +57,8 @@ export interface CapturedMessage {
 }
 
 export interface Inbox {
-  append(message: CapturedMessage, ts: string): void;
+  /** Stores the message; false when the same message of the same chat is already stored. */
+  append(message: CapturedMessage, ts: string): boolean;
   since(cursor: number, limit: number): InboxRow[];
   /** The newest row for one message, whether or not it was read. */
   find(channel: SourceChannel, chat: string, messageId: string): InboxRow | undefined;
@@ -92,7 +99,7 @@ export function openInbox(file: string): Inbox {
   db.exec(SCHEMA);
 
   const insert = db.prepare(
-    "INSERT INTO followthrough_inbox (channel, chat, message_id, sender_id, text, ts) VALUES (?, ?, ?, ?, ?, ?)",
+    "INSERT OR IGNORE INTO followthrough_inbox (channel, chat, message_id, sender_id, text, ts) VALUES (?, ?, ?, ?, ?, ?)",
   );
   const prune = db.prepare(
     "DELETE FROM followthrough_inbox WHERE id <= (SELECT id FROM followthrough_inbox ORDER BY id DESC LIMIT 1 OFFSET ?)",
@@ -106,8 +113,9 @@ export function openInbox(file: string): Inbox {
 
   return {
     append(message, ts) {
-      insert.run(message.channel, message.chat, message.messageId, message.senderId, message.text, ts);
+      const stored = insert.run(message.channel, message.chat, message.messageId, message.senderId, message.text, ts);
       prune.run(INBOX_MAX_ROWS);
+      return stored.changes > 0;
     },
     since(cursor, limit) {
       return readSince.all(cursor, limit).map(toRow);
@@ -123,8 +131,8 @@ export function openInbox(file: string): Inbox {
 }
 
 /**
- * Stores a message when its chat is in `sources`. Returns false for a chat that is not a source or a message
- * without text. Sources are read as `<channel>:<chat>`, the form the ledger uses.
+ * Stores a message when its chat is in `sources`. Returns false for a chat that is not a source, a message without
+ * text, or a message already stored. Sources are read as `<channel>:<chat>`, the form the ledger uses.
  */
 export function captureMessage(
   message: CapturedMessage,
@@ -134,8 +142,7 @@ export function captureMessage(
 ): boolean {
   if (!sources.includes(`${message.channel}:${message.chat}`)) return false;
   if (message.text.trim() === "") return false;
-  inbox.append(message, now.toISOString());
-  return true;
+  return inbox.append(message, now.toISOString());
 }
 
 const CHANNEL_BY_PLATFORM: Record<InboundMessage["platform"], SourceChannel> = {

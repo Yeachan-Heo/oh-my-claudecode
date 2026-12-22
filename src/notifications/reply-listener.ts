@@ -73,6 +73,7 @@ import {
   type IngressQueue,
 } from "./ingress-queue.js";
 import { noteFollowThroughMessage, noteFollowThroughText } from "../features/commitments/inbox.js";
+import { followThroughEnabled, type FollowThroughPolicy } from "../features/commitments/store.js";
 import {
   recordStartupFailure,
   startupVerdict,
@@ -342,6 +343,29 @@ function readDaemonState(): ReplyListenerState | null {
  */
 function writeDaemonState(state: ReplyListenerState): void {
   writeSecureFile(STATE_FILE_PATH, JSON.stringify(state, null, 2));
+}
+
+/**
+ * Sources of followThrough the listener does not read. The listener reads one chat per platform, the reply chat, and
+ * only while that platform's reply listener is configured; a source outside that chat is never captured.
+ */
+export function unreadFollowThroughSources(
+  policy: FollowThroughPolicy,
+  config: ReplyListenerDaemonConfig,
+): string[] {
+  const readable = new Set<string>();
+  if (config.telegramBotToken && config.telegramChatId) readable.add(`tg:${config.telegramChatId}`);
+  if (config.discordBotToken && config.discordChannelId) readable.add(`dc:${config.discordChannelId}`);
+  if (config.slackAppToken && config.slackBotToken && config.slackChannelId) readable.add(`sl:${config.slackChannelId}`);
+  if (
+    config.feishuAppId &&
+    config.feishuAppSecret &&
+    config.feishuChatId &&
+    (config.authorizedFeishuOpenIds ?? []).length > 0
+  ) {
+    readable.add(`lk:${config.feishuChatId}`);
+  }
+  return policy.sources.filter((source) => !readable.has(source));
 }
 
 /**
@@ -2060,6 +2084,13 @@ async function pollLoop(): Promise<void> {
   if (!config) {
     log("ERROR: No notification config found for reply listener, exiting");
     process.exit(1);
+  }
+
+  if (followThroughEnabled()) {
+    const { getFollowThroughConfig } = await import("./config.js");
+    for (const source of unreadFollowThroughSources(getFollowThroughConfig(), config)) {
+      log(`WARN: follow-through source ${source} is not read by the reply listener; its messages are not captured`);
+    }
   }
 
   if (config.x) startXPolling(config.x);

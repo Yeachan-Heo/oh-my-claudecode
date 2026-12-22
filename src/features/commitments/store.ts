@@ -31,7 +31,7 @@ export interface SourceRef {
 
 export interface Revision {
   at: string;
-  action: "propose" | "correct" | "accept" | "reject" | "pause" | "resume";
+  action: "propose" | "correct" | "accept" | "reject" | "pause" | "resume" | "done";
   text: string;
   due: string | null;
   status: CommitmentStatus;
@@ -255,6 +255,17 @@ export function acceptEntry(store: Store, id: string, now: Date): Commitment {
   }
   entry.status = "open";
   record(entry, "accept", now);
+  return entry;
+}
+
+/** An open commitment becomes done once the owner has kept it; the entry stays in the ledger. */
+export function completeEntry(store: Store, id: string, now: Date): Commitment {
+  const entry = findEntry(store, id);
+  if (entry.status !== "open") {
+    throw new CommitmentError(`only an open commitment can be done, this one is ${entry.status}`, EXIT_REFUSED);
+  }
+  entry.status = "done";
+  record(entry, "done", now);
   return entry;
 }
 

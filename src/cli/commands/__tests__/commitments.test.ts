@@ -1,6 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { commitmentsCommand, type CommitmentsDeps } from "../commitments.js";
@@ -25,7 +25,7 @@ describe("omc commitments", () => {
   let onModel: (() => Promise<void>) | undefined;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "omc-commitments-cli-"));
+    dir = mkdtempSync(join(homedir(), "omc-commitments-cli-"));
     path = join(dir, "commitments.json");
     stdout = [];
     stderr = [];
@@ -258,6 +258,86 @@ describe("omc commitments", () => {
     const entries = JSON.parse(readFileSync(path, "utf8")).commitments;
     expect(entries).toHaveLength(1);
     expect(entries[0].status).toBe("rejected");
+  });
+
+  it("done moves an open commitment to done and keeps it in the ledger", async () => {
+    const id = await proposeOne();
+    expect(await run(["done", id])).toBe(2);
+    expect(await run(["accept", id])).toBe(0);
+    expect(await run(["done", id])).toBe(0);
+    const entry = JSON.parse(readFileSync(path, "utf8")).commitments[0];
+    expect(entry.status).toBe("done");
+    expect(entry.revisions.map((revision: { action: string }) => revision.action)).toEqual(["propose", "accept", "done"]);
+    expect(await run(["list", "--status", "done", "--json"])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1])).toHaveLength(1);
+    expect(await run(["done", id])).toBe(2);
+  });
+
+  it("refuses batch and scan without ownerId, and leaves the cursor where it was", async () => {
+    receive("42", "42", "wyśleć raport");
+    policy = { sources: ["tg:1"] };
+    expect(await run(["batch"])).toBe(2);
+    expect(await run(["scan"])).toBe(2);
+    expect(stderr.join("\n")).toContain("ownerId is not configured");
+    expect(existsSync(path)).toBe(false);
+    policy = { ownerId: "42", sources: ["tg:1"] };
+    expect(await run(["batch"])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1])).toHaveLength(1);
+  });
+
+  it("refuses batch and scan when sources mix platforms, so no owner message is misread", async () => {
+    receive("42", "42", "wyśleć raport");
+    policy = { ownerId: "42", sources: ["tg:1", "dc:555"] };
+    expect(await run(["batch"])).toBe(2);
+    expect(await run(["scan"])).toBe(2);
+    expect(stderr.join("\n")).toContain("mixes platforms");
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("drops the messages of a chat removed from sources and does not read them again", async () => {
+    captureMessage({ channel: "tg", chat: "9", messageId: "7", senderId: "42", text: "old chat" }, ["tg:9"], inbox, NOW);
+    receive("42", "42", "wyśleć raport");
+    expect(await run(["batch"])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1])).toEqual([
+      expect.objectContaining({ source: "tg:1:42", sender: "42", fromOwner: true }),
+    ]);
+    expect(await run(["batch"])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1])).toEqual([]);
+  });
+
+  it("scan keeps the messages unread when intake is paused while the model answers", async () => {
+    receive("42", "42", "wyśleć raport");
+    answer = JSON.stringify({ commitments: [{ source: "tg:1:42", text: "wyśleć raport", due: null }] });
+    onModel = async () => {
+      expect(await run(["pause", "--all"])).toBe(0);
+    };
+    expect(await run(["scan"])).toBe(3);
+    expect(JSON.parse(readFileSync(path, "utf8")).commitments).toHaveLength(0);
+    onModel = undefined;
+    expect(await run(["resume", "--all"])).toBe(0);
+    expect(await run(["batch"])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1])).toEqual([
+      expect.objectContaining({ source: "tg:1:42" }),
+    ]);
+  });
+
+  it("a message captured again after a listener restart or a queue retry is stored and read once", async () => {
+    receive("42", "42", "wyśleć raport");
+    receive("42", "42", "wyśleć raport");
+    expect(await run(["batch"])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1])).toHaveLength(1);
+    receive("42", "42", "wyśleć raport");
+    expect(await run(["batch"])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1])).toEqual([]);
+  });
+
+  it("is registered on the omc program", async () => {
+    vi.stubEnv("OMC_CLI_SKIP_PARSE", "1");
+    vi.resetModules();
+    const { buildProgram } = await import("../../index.js");
+    const names = buildProgram().commands.map((command) => command.name());
+    vi.unstubAllEnvs();
+    expect(names).toContain("commitments");
   });
 
   it("batch refuses with exit 3 and keeps the cursor while intake is paused, then returns the message after resume", async () => {
