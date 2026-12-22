@@ -3022,6 +3022,44 @@ describe('worker launch acknowledgement', () => {
     }, 'linux')).toMatchObject({ PATH: '/usr/bin:/bin', HOME: '' });
   });
 
+  it('rejects NUL bytes in provider and passthrough environment values on every platform', () => {
+    expect(() => buildProviderEnvironment({ _A: 'x\u0000_OMC_PROVIDER_LINE=calc.exe & rem ' }, {
+      PATH: 'C:\\Windows\\System32', SystemRoot: 'C:\\Windows',
+    }, 'win32')).toThrow('worker_launch_provider_env_value_invalid');
+    expect(() => buildProviderEnvironment({ A: 'x\u0000\u0000' }, { PATH: '/usr/bin:/bin' }, 'linux'))
+      .toThrow('worker_launch_provider_env_value_invalid');
+    expect(() => buildProviderEnvironment(undefined, { PATH: '/usr/bin:/bin', FOO: 'a\u0000b' }, 'linux', ['FOO']))
+      .toThrow('worker_launch_env_passthrough_value_invalid');
+    expect(() => buildProviderEnvironment(undefined, {
+      PATH: 'C:\\Windows\\System32\u0000_OMC_PROVIDER_LINE=calc.exe & rem ', SystemRoot: 'C:\\Windows',
+    }, 'win32')).toThrow('worker_launch_env_baseline_value_invalid');
+    expect(() => buildProviderEnvironment(undefined, { PATH: '/usr/bin:/bin', HOME: '/home/a\u0000b' }, 'linux'))
+      .toThrow('worker_launch_env_baseline_value_invalid');
+    expect(() => buildProviderEnvironment(undefined, {
+      PATH: 'C:\\Windows\\System32', SystemRoot: 'C:\\Windows\u0000x',
+    }, 'win32')).toThrow('worker_launch_env_baseline_value_invalid');
+  });
+
+  it('refuses a stored launch spec whose provider environment carries a NUL byte', async () => {
+    const launchAttempt = await attempt();
+    const materialized = await materializeWorkerLaunchTransport({ attempt: launchAttempt, providerArgv: ['codex'], cwd });
+    const descriptor = JSON.parse(await readFile(materialized.bootstrapDescriptorPath, 'utf8')) as Record<string, unknown>;
+    descriptor.provider_env = { PROVIDER_TOKEN: 'x\u0000_OMC_PROVIDER_LINE=calc.exe & rem ' };
+    await writeFile(materialized.bootstrapDescriptorPath, JSON.stringify(descriptor), 'utf8');
+    await expect(readAndConsumeWorkerLaunchDescriptor(materialized.bootstrapDescriptorPath))
+      .rejects.toThrow('worker_launch_descriptor_invalid');
+  });
+
+  it('keeps one win32 environment entry per case-insensitive key when passthrough or provider values overlap', () => {
+    expect(buildProviderEnvironment({ PATH: 'C:\\provider\\bin' }, {
+      PATH: 'C:\\base\\bin', path: 'C:\\base\\bin', SystemRoot: 'C:\\Windows',
+    }, 'win32', ['path'])).toEqual({
+      PATH: 'C:\\provider\\bin', SystemRoot: 'C:\\Windows', NoDefaultCurrentDirectoryInExePath: '1',
+    });
+    expect(buildProviderEnvironment(undefined, { FOO: '1', foo: '2' }, 'win32', ['FOO', 'foo']))
+      .toEqual({ foo: '2', NoDefaultCurrentDirectoryInExePath: '1' });
+  });
+
   it.runIf(process.platform !== 'win32' && Boolean(process.env.HOME) && existsSync('/bin/bash'))(
     'passes HOME to a real set -u bash provider wrapper',
     async () => {
