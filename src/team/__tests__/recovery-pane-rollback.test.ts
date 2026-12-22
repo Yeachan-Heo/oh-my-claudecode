@@ -271,6 +271,10 @@ afterEach(() => {
 });
 
 async function expectRecoveryLockReleased(teamName: string, workerName: string, suffix: string): Promise<void> {
+  // Probe first: the original recovery has already returned, so it must have released the lifecycle lock.
+  // A zero-wait acquisition succeeds only when no owner holds the lock. Checking before the followup attributes
+  // a leaked lock to the original recovery, not to the followup attempt.
+  await expect(withTeamInstanceLifecycleLock(cwd, teamName, () => 'free', 0)).resolves.toBe('free');
   const requestId = `${suffix}-followup-request`;
   const followupRecoveryId = `${suffix}-followup-recovery`;
   reserveRecoveryRequest(cwd, requestId, {
@@ -291,8 +295,6 @@ async function expectRecoveryLockReleased(teamName: string, workerName: string, 
     error: 'team_mutation_busy',
     recoveryId: followupRecoveryId,
   });
-  // Direct probe: a zero-wait acquisition succeeds only when no owner holds the lifecycle lock.
-  await expect(withTeamInstanceLifecycleLock(cwd, teamName, () => 'free', 0)).resolves.toBe('free');
   const config = JSON.parse(readFileSync(absPath(cwd, TeamPaths.config(teamName)), 'utf8'));
   expect(config.active_recovery?.recovery_id).not.toBe(followupRecoveryId);
 }
