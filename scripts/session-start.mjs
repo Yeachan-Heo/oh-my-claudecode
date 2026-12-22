@@ -19,6 +19,7 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
+import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
 import { ensureBaseline, hookIntegrityMode } from './lib/hook-integrity.mjs';
 import {
@@ -32,6 +33,7 @@ import { escalationStartContext } from './lib/escalation-start.mjs';
 import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { presenceHintLine } from './lib/presence-hint.mjs';
 import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
@@ -43,6 +45,17 @@ import {
   STAR_REMINDER_MESSAGE,
 } from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
+import {
+  claimMcpHealthRefresh,
+  mcpHealthNotice,
+  MCP_HEALTH_MAX_AGE_MS,
+  MCP_HEALTH_REFRESH_INTERVAL_MS,
+  readMcpHealth,
+  refreshMcpHealth,
+  requiredMcpServers,
+  toolSearchDisabled,
+} from './lib/mcp-health.mjs';
+import { childEnv } from './lib/windows-search.mjs';
 import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
@@ -54,6 +67,8 @@ const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
 const REFRESH_UPDATE_CACHE_DEADLINE_MS = 4500;
 // Detached star-reminder check: argv flag. The gh call inside has its own 10 s limit.
 const CHECK_STAR_REMINDER_FLAG = '--check-star-reminder';
+// Detached MCP health refresh: argv flag, then the project directory.
+const REFRESH_MCP_HEALTH_FLAG = '--refresh-mcp-health';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1630,6 +1645,32 @@ function checkStarReminderInBackground() {
   }
 }
 
+// MCP health refresh: `claude mcp list` can take seconds, so it runs in a detached child keyed by the project directory.
+// The start is claimed first: at most one refresh per project per interval, failed ones included.
+function checkMcpHealthInBackground(directory) {
+  if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    if (!claimMcpHealthRefresh(directory)) return;
+    const child = spawn(process.execPath, [__filename, REFRESH_MCP_HEALTH_FLAG, directory], {
+      cwd: directory,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: childEnv({ ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' }),
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The MCP notice is advisory and must never affect hook output.
+  }
+}
+
+// Detached child entrypoint: store the current `claude mcp list` result for the directory, then exit.
+function refreshMcpHealthAndExit(directory) {
+  try { if (directory) refreshMcpHealth(directory, Date.now()); } catch {}
+  process.exit(0);
+}
+
 // Check if HUD is properly installed (with retry for race conditions)
 async function checkHudInstallation(retryCount = 0) {
   const hudDir = join(configDir, 'hud');
@@ -2061,6 +2102,12 @@ async function main() {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
       refreshUpdateCacheInBackground();
+      // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
+      // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.
+      const noWorkspaceSessionId = data.session_id || data.sessionId || '';
+      if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
+        await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
+      }
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
@@ -2114,6 +2161,11 @@ async function main() {
     const isStable = startStableFirstPredicate(omcRoot);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
+    // Unchanged-file read placeholder (OMC_READ_DEDUP=1): after these sources the host may have dropped the earlier tool
+    // results, so no file counts as still in the conversation.
+    if (readDedupEnabled() && sessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
+      await clearReadDedupSession(directory, sessionId);
+    }
     startAutoMemoryInBackground(directory, sessionId);
     // The observer takes the queue of the sessions before this one; the current session is still running.
     startObserverInBackground({ directory, exclude: sessionId ?? '' });
@@ -2290,6 +2342,20 @@ async function main() {
     const updateNotice = await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
 
+    // Crash journal (opt-in, OMC_CRASH_LOG=1). Loaded only with the switch on; a failure here never drops the SessionStart output.
+    if (process.env.OMC_CRASH_LOG === '1') {
+      try {
+        // One line for the user when a signature has no issue, at most once a day.
+        const crashNudge = createRequire(import.meta.url)('./lib/crash-log.cjs').crashNudgeMessage();
+        if (crashNudge) userMessages.push(crashNudge);
+      } catch { /* best-effort */ }
+      try {
+        // Sends the unsent crash signatures to the configured Sentry project, in a detached process (no DSN: nothing starts).
+        const { startCrashRelayInBackground } = await import(pathToFileURL(join(__dirname, 'lib', 'crash-relay.mjs')).href);
+        startCrashRelayInBackground();
+      } catch { /* best-effort */ }
+    }
+
     // Star request (opt-in, default off): one line per install, at the startup of a top-level session with a workspace.
     // The state is read here; a due check runs in a detached child, so this path never waits on GitHub.
     let starReminderLine = null;
@@ -2353,6 +2419,29 @@ async function main() {
     if (shouldEmitModelRoutingOverride(directory)) {
       messages.push(MODEL_ROUTING_OVERRIDE_MESSAGE);
     }
+
+    // MCP health (opt-in, OMC_MCP_HEALTH=1): the stored `claude mcp list` result, with its check time in the notice.
+    // A refresh runs in a detached child when the record is missing, older than an hour, or shows a notice, so a
+    // fixed server is re-checked at the next session.
+    if (process.env.OMC_MCP_HEALTH === '1') {
+      try {
+        const health = readMcpHealth(directory, MCP_HEALTH_MAX_AGE_MS);
+        let notice = null;
+        if (health) {
+          notice = mcpHealthNotice(health, {
+            required: requiredMcpServers(readJsonFile(join(configDir, '.omc-config.json'))),
+            toolSearchOff: toolSearchDisabled(process.env),
+          });
+          if (notice) messages.push(notice);
+        }
+        const stale = !health || Date.now() - Date.parse(health.checkedAt) >= MCP_HEALTH_REFRESH_INTERVAL_MS;
+        if (stale || notice) checkMcpHealthInBackground(directory);
+      } catch {
+        // The MCP notice is advisory and must never affect hook output.
+      }
+    }
+    const presenceLine = await presenceHintLine(join(omcRoot, 'state'), sessionId, true);
+    if (presenceLine) messages.push(presenceLine);
 
     // Check for ralph loop state
     // Session-scoped ONLY when session_id exists — no legacy fallback
@@ -2722,6 +2811,21 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       }
     }
 
+    // Project registers (opt-in OMC_PROJECT_REGISTERS=1): the design revisions of this branch and the open-issue counts.
+    // The block is read in a child step with its own budget, so a slow git call or a large designs folder cannot hold up
+    // this hook. It is fitted after the advisories and before the workspace layout block, so it never displaces the restore
+    // or an advisory that fits, and the layout block stays the lowest-priority start block.
+    const registersBlock = process.env.OMC_PROJECT_REGISTERS === '1'
+      ? await settledStep(runAbsorbedStep('registers', { omcRoot, directory }))
+      : null;
+    const registersDelivered = registersBlock
+      ? fitStartBlocks(messages, [registersBlock], resolveSessionStartContextBudget())
+      : [];
+    if (registersDelivered.length > 0) {
+      messages = [...messages, ...registersDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
     // The repo map block is kept only whole and only when the final context, advisories included, still fits.
     const repoMapDelivered = repoMap ? fitStartBlocks(messages, [repoMap], resolveSessionStartContextBudget()) : [];
     if (repoMapDelivered.length > 0) {
@@ -2803,6 +2907,8 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
     .finally(() => process.exit(0));
 } else if (process.argv[2] === CHECK_STAR_REMINDER_FLAG) {
   checkStarReminderAndExit();
+} else if (process.argv[2] === REFRESH_MCP_HEALTH_FLAG) {
+  refreshMcpHealthAndExit(process.argv[3]);
 } else if (process.argv[2] === STABILIZE_TOOL_FAILURE_CLEANUP_FLAG) {
   const omcRoot = process.argv[3];
   if (!omcRoot) {

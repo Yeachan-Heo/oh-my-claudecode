@@ -46,11 +46,16 @@ export const POWERSHELL_PROBE_COMMAND = `Write-Output "${POWERSHELL_PROBE_MARKER
 const OS_VALUES: readonly string[] = ['windows', 'macos', 'linux', 'unknown'];
 const SHELL_VALUES: readonly string[] = ['bash', 'zsh', 'powershell', 'cmd', 'sh', 'unknown'];
 
+/** cmd.exe echo keeps its quotes: "OMC_HOSTINFO|...|" becomes OMC_HOSTINFO|...| before the marker check. */
+function unquoteEcho(line: string): string {
+  return line.length >= 2 && line.startsWith('"') && line.endsWith('"') ? line.slice(1, -1) : line;
+}
+
 /** The rest of the first line of the output that starts with the marker, or undefined when no line does. */
 function markedLine(output: string, marker: string): string | undefined {
   const marked = output
     .split('\n')
-    .map((candidate) => candidate.trim())
+    .map((candidate) => unquoteEcho(candidate.trim()))
     .find((candidate) => candidate.startsWith(marker));
   return marked === undefined ? undefined : marked.slice(marker.length);
 }

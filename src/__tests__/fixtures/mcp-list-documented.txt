@@ -1,0 +1,10 @@
+Checking MCP server health...
+
+ok: npx -y example-server - ✔ Connected
+gh: npx -y gh-server - ✘ Failed to connect
+auth: https://example.invalid/mcp (HTTP) - ! Needs authentication
+pending: npx -y pending-server - ⏸ Pending approval
+off: npx -y off-server - ⊘ Disabled for this project
+managed: npx -y managed-server - ✘ Blocked by enterprise managed policy
+plugin:tools:docs: npx -y docs-server - ✔ Connected
+odd: npx -y odd-server - something the parser has no word for

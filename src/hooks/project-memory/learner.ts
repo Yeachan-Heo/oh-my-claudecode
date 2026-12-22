@@ -22,7 +22,7 @@ const writeMutexes = new Map<string, Promise<void>>();
  */
 function withMutex<T>(projectRoot: string, fn: () => Promise<T>): Promise<T> {
   const prev = writeMutexes.get(projectRoot) ?? Promise.resolve();
-  const next = prev.then(() => fn()).catch(() => fn());
+  const next = prev.then(() => fn());
   // Store the chain tail without the result so callers don't chain errors forward
   const tail = next.then(
     () => {},
