@@ -5,7 +5,8 @@
 // A simple command that is a gh pr create, and a bash, sh, zsh, eval or xargs command whose words hold the text of one, is checked: a cd,
 // a git step that moves HEAD or the index, and a gh pr checkout before it are followed, and the --base and --head of a gh pr create are
 // compared when they are literal branch names (origin/HEAD and HEAD by default). Any other command is not checked.
-// A command that cannot be split is searched for the text of gh pr create, and only the current branch is compared then.
+// A command that cannot be split is searched for the text of gh pr create. With exactly one such create, its literal --base and --head (long
+// form) on the same line are compared; otherwise only the current branch is compared, and the refusal asks for a separate call or the ACK.
 // Exports: evaluatePrAuthorityGate(command, cwd) -> null (no decision) or { reason } for a deny.
 
 import { execFileSync } from 'node:child_process';
@@ -53,9 +54,15 @@ const LITERAL_BRANCH = /^[\w.\/@:+-]+$/;
 const HEREDOC_IN_QUOTES = /"\$\(cat <<(['"])(\w+)\1\n(?:(?!\2\n)[^\n]*\n)*?\2\n\)"/g;
 // Any other quoted here-document: its operator, the rest of its line, its body and its delimiter line. Only the operator and the body are removed.
 const HEREDOC_QUOTED = /<<-?(['"])(\w+)\1([^\n]*)\n(?:(?!\t*\2(?:\n|$))[^\n]*\n)*?\t*\2(\n|$)/g;
-// A here-document whose line runs text: eval, source, a shell or an interpreter, xargs, a command substitution, a process substitution,
-// a pipe into a program, or a -c option. Its body is kept, so the command is read with it.
-const EXEC_LINE = /(?:^|[\s;&|(`])(?:eval|source|\.|bash|sh|zsh|dash|ksh|xargs|python3?|perl|ruby|node|ssh)(?=[\s;&|)`]|$)|\$\(|`|<\(|(?:^|\s)-[A-Za-z]*c(?=\s|$)/;
+// A here-document whose line runs text: a command word that is eval, source, ., a shell or an interpreter, xargs or ssh, a command
+// substitution, a process substitution, or a backtick. Its body is kept, so the command is read with it.
+const EXEC_COMMAND = /(?:^|[;&|(`])\s*(?:(?:[A-Za-z_]\w*=\S*|env|command|nohup|sudo|time)\s+)*(?:eval|source|\.|bash|sh|zsh|dash|ksh|xargs|python3?|perl|ruby|node|ssh)(?=[\s;&|)`]|$)/;
+const EXEC_SUBSTITUTION = /\$\(|`|<\(/;
+
+// Whether the line of a here-document runs its body. Quoted text is removed before the command word is looked for, so a name in quotes is text.
+function runsCommand(line) {
+  return EXEC_COMMAND.test(line.replace(/"[^"]*"|'[^']*'/g, '_')) || EXEC_SUBSTITUTION.test(line);
+}
 // The text before a "$(cat <<'DELIM' form: eval, source or bash -c runs its output, and so does the start of a command.
 const EXEC_BEFORE =
   /(?:\beval|\bsource|(?:^|\s)-[A-Za-z]*c)\s+$|(?:^|[;&|(\n]|\b(?:then|do|else)\b)\s*(?:(?:[A-Za-z_]\w*=\S*|env|command|nohup|sudo|time|timeout\s+\S+)\s+)*$/;
@@ -403,8 +410,8 @@ function stripHeredocBodies(command) {
     })
     .replace(HEREDOC_QUOTED, (match, quote, delimiter, rest, end, offset, whole) => {
       const line = whole.slice(whole.lastIndexOf('\n', offset - 1) + 1, offset) + rest;
-      if (EXEC_LINE.test(line)) return match;
-      return end === '\n' ? `${rest} ; ` : rest;
+      if (runsCommand(line)) return match;
+      return end === '\n' ? `${rest}\n` : rest;
     });
 }
 
@@ -430,17 +437,45 @@ function checkCurrentBranch(cwd) {
   if (widened) refuse(widenedReason(widened.file));
 }
 
+// The words of an unreadable command after a gh pr create, up to the next ;, &, | or line break, with the quotes of each word removed.
+// The short forms -B and -H are dropped: a cluster such as -B2 in a substitution is not a branch.
+function unreadableWords(command, index) {
+  return command
+    .slice(index)
+    .split(/[;&|\n]/, 1)[0]
+    .split(/\s+/)
+    .filter((word) => !/^-[BH]/.test(word))
+    .map((word) => word.replace(/^(["'])(.*)\1$/, '$2'));
+}
+
+const UNREADABLE =
+  'The command cannot be read exactly, so gh pr create is refused. Run gh pr create in a separate call without substitutions, or put OMC_PR_AUTHORITY_ACK=1 in front of the command.';
+
 // A command the splitter cannot read. Its text is searched for gh pr create; a match in a gh issue create, or with the ACK in front of it, is not
-// checked. The --base and --head values of the text are not read: only the current branch is compared.
+// checked. With exactly one such create, its literal --base and --head are compared; otherwise the default base and the current branch are
+// compared. A base or head that does not resolve is refused with the reason for an unreadable command.
 function checkUnreadable(command, cwd) {
-  const pending = [...command.matchAll(PR_CREATE_TEXT)].some(
+  const creates = [...command.matchAll(PR_CREATE_TEXT)].filter(
     (match) => !ISSUE_CREATE_START.test(match[0]) && !ackBefore(command, match.index),
   );
-  if (pending) checkCurrentBranch(cwd);
+  if (creates.length === 0) return;
+  const words = creates.length === 1 ? unreadableWords(command, creates[0].index) : [];
+  let widened;
+  try {
+    widened = widenedFile(
+      cwd,
+      branchOption(words, '--base', '-B', DEFAULT_BASE),
+      branchOption(words, '--head', '-H', undefined),
+    );
+  } catch (error) {
+    if (error instanceof Refusal) refuse(UNREADABLE);
+    throw error;
+  }
+  if (widened) refuse(widenedReason(widened.file));
 }
 
 function checkPrCreate(command, cwd) {
-  const parsed = splitSimpleCommands(command);
+  const parsed = splitSimpleCommands(command, { newlineSeparates: true });
   if (!parsed.ok) {
     checkUnreadable(command, cwd);
     return;

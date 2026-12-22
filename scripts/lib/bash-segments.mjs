@@ -1,11 +1,13 @@
 // Splits a Bash command into simple commands for the role guards (role-bash-guard.mjs). A simple command is the text between two
 // list or pipeline operators: its words, its leading assignments and its redirections. The split reads the tokens of tokenizeBash
 // and decides nothing about the commands; it refuses (ok: false, with the reason) every text whose simple commands it cannot
-// read exactly: a lexer error, a newline or subshell operator, a command or process substitution, a backtick, a control construct
+// read exactly: a lexer error, a subshell operator, a newline (unless newlineSeparates is set), a command or process substitution, a backtick, a control construct
 // at the start of a command, an empty command, a here-document (unless heredocStdin is set, which reads the operator and
 // its delimiter; the body is not read), and a $'...' word whose escapes do not decode (decodedWordValue).
 //
-// Exports: splitSimpleCommands(command, { heredocStdin }) -> { ok, reason, segments }.
+// Exports: splitSimpleCommands(command, { heredocStdin, newlineSeparates }) -> { ok, reason, segments }.
+//   newlineSeparates: a newline outside quotes ends a simple command as ';' does. An empty line adds nothing, and a line after '&&', '|' or the
+//     like continues that operator. Without it a newline is refused.
 //   segment: { words, assignments, redirects, operatorBefore }
 //     words: the values of the command words (quote removal and the $'...' escapes applied; expansions read as written in the text)
 //     assignments: the values of the NAME=value words before the command word
@@ -41,7 +43,7 @@ function commandWordExpands(word) {
 }
 
 // Builds the result from the words and operators of the list: segments in source order.
-function buildSegments(tokens, src, heredocStdin) {
+function buildSegments(tokens, src, heredocStdin, newlineSeparates) {
   const segments = [];
   let current = { words: [], redirects: [], operatorBefore: null };
   let heredocPending = false;
@@ -72,7 +74,11 @@ function buildSegments(tokens, src, heredocStdin) {
     if (t.value === '\n') {
       // The line break that ends the line of a here-document: its body follows, and nothing may follow the body on this list.
       if (heredocPending && i === lastIndex) { heredocPending = false; continue; }
-      return refused(REFUSED_OPERATORS['\n']);
+      if (!newlineSeparates) return refused(REFUSED_OPERATORS['\n']);
+      if (current.words.length === 0 && current.redirects.length === 0) continue;
+      segments.push(current);
+      current = { words: [], redirects: [], operatorBefore: ';' };
+      continue;
     }
     if (!SEPARATORS.has(t.value)) return refused(REFUSED_OPERATORS[t.value] ?? `operator ${t.value}`);
     if (current.words.length === 0 && current.redirects.length === 0) return refused('empty command before an operator');
@@ -88,7 +94,7 @@ function buildSegments(tokens, src, heredocStdin) {
   return { ok: true, reason: null, segments, heredocPending };
 }
 
-export function splitSimpleCommands(command, { heredocStdin = false } = {}) {
+export function splitSimpleCommands(command, { heredocStdin = false, newlineSeparates = false } = {}) {
   const src = String(command ?? '');
   const parsed = tokenizeBash(src);
   if (parsed.errors.length > 0) return refused(`tokenizer error: ${parsed.errors[0].kind}`);
@@ -96,7 +102,7 @@ export function splitSimpleCommands(command, { heredocStdin = false } = {}) {
   walkBashParts(parsed.tokens, (p) => { if (substitution === null && SUBSTITUTION_KINDS.has(p.kind)) substitution = p.kind; });
   if (substitution !== null) return refused(`${substitution} in the command text`);
 
-  const built = buildSegments(parsed.tokens, src, heredocStdin);
+  const built = buildSegments(parsed.tokens, src, heredocStdin, newlineSeparates);
   if (!built.ok) return built;
   if (built.heredocPending) return refused('here-document without a body');
   if (built.segments.length === 0) return refused('empty command');

@@ -51,6 +51,7 @@ let tightenRepo = '';
 let hooksOffRepo = '';
 let sandboxOffRepo = '';
 let staleRepo = '';
+let noOriginRepo = '';
 
 function git(cwd: string, ...args: string[]): void {
   execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, stdio: 'pipe' });
@@ -182,6 +183,10 @@ beforeAll(() => {
   writeFileSync(join(staleRepo, '.claude', 'settings.json'), SETTINGS_WIDENING);
   git(staleRepo, 'add', '.claude/settings.json');
   git(staleRepo, 'commit', '-q', '-m', 'widen');
+  // No origin/main and no origin/HEAD: the default base is absent, so only a literal --base can be compared.
+  noOriginRepo = makeRepo('no-origin', { 'src/a.ts': 'export const a = 1;\n' });
+  git(noOriginRepo, 'update-ref', '-d', 'refs/remotes/origin/main');
+  git(noOriginRepo, 'update-ref', '--no-deref', '-d', 'refs/remotes/origin/HEAD');
 });
 
 afterAll(() => {
@@ -407,9 +412,50 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(callBash(`gh pr create --fill $(cat <<'EOF'\n--base dev\nEOF\n)`, tidyRepo))).toBe('allow');
   });
 
-  it('does not read the --head of an unreadable gh pr create: only the current branch is compared', () => {
-    expect(decisionOf(callBash('gh pr create --head feature --body "$(printf x)"', headRepo))).toBe('allow');
+  it('reads the literal --head of an unreadable gh pr create, and refuses a branch that widens the settings', () => {
+    const result = callBash('gh pr create --head feature --body "$(printf x)"', headRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('.claude/settings.json');
+    expect(decisionOf(callBash('gh pr create --head feature --body "$(printf x)"', tidyRepo))).toBe('allow');
     expect(decisionOf(callBash('gh pr create --head feature --body "$(printf x)"', widenRepo))).toBe('deny');
+  });
+
+  it('compares a literal --base in a repository without origin/HEAD, and refuses an unreadable create that names none', () => {
+    expect(decisionOf(callBash('gh pr create --base main --fill', noOriginRepo))).toBe('allow');
+    expect(decisionOf(callBash('gh pr create --base main --body "$(printf x)"', noOriginRepo))).toBe('allow');
+    const result = callBash('gh pr create --fill --body "$(printf x)"', noOriginRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('separate call');
+    expect(reasonOf(result)).not.toContain('--base and --head');
+  });
+
+  it('reads a line break outside quotes as the end of a command, as a semicolon is', () => {
+    expect(decisionOf(callBash(`cd ${widenRepo}\ngh pr create --fill`, tidyRepo))).toBe('deny');
+    expect(decisionOf(callBash(`cd ${tidyRepo}\ngh pr create --fill`, widenRepo))).toBe('allow');
+    expect(decisionOf(callBash(`cd ${widenRepo} && \\\ngh pr create --fill`, tidyRepo))).toBe('deny');
+    expect(decisionOf(callBash('git add -A\ngit commit -m x\ngit push\ngh pr create --fill', widenRepo))).toBe('deny');
+    expect(decisionOf(callBash('git add -A\ngit commit -m x\ngit push\ngh pr create --fill', tidyRepo))).toBe('allow');
+  });
+
+  it('refuses a git add that may stage an untracked settings file, when it is on a line of its own before gh pr create', () => {
+    const result = callBash('git add -A\ngit commit -m x\ngit push\ngh pr create --fill', stagedRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('separate call');
+  });
+
+  it('reads the commands after a here-document operator that ends in a comment', () => {
+    const command = "cat > b.md <<'EOF' # opis\ntekst\nEOF\ngh pr create --body-file b.md";
+    expect(decisionOf(callBash(command, widenRepo))).toBe('deny');
+    expect(decisionOf(callBash(command, tidyRepo))).toBe('allow');
+  });
+
+  it('reads an interpreter name only as a command word, not inside quotes or as the -c of git', () => {
+    const title = "gh pr create --title \"run bash -c later\" --body-file - <<'EOF'\nopis\nEOF";
+    expect(decisionOf(callBash(title, widenRepo))).toBe('deny');
+    expect(decisionOf(callBash(title, tidyRepo))).toBe('allow');
+    const commit = "git add . && git commit -F - <<'EOF'\nfix: x\nEOF\ngh pr create --fill";
+    expect(decisionOf(callBash(commit, widenRepo))).toBe('deny');
+    expect(decisionOf(callBash(commit, tidyRepo))).toBe('allow');
   });
 
   it('refuses sandbox.enabled false that the branch adds when the base has no sandbox key', () => {
