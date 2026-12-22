@@ -326,10 +326,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_EGRESS_TUNNEL",
-      "class": "public"
-    },
-    {
       "name": "OMC_EFFECT_ACCEPT",
       "class": "public"
     },
@@ -359,6 +355,10 @@
     },
     {
       "name": "OMC_EMAIL_TRUST_FROM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EGRESS_TUNNEL",
       "class": "public"
     },
     {
@@ -543,6 +543,10 @@
     },
     {
       "name": "OMC_GRAPH_SIGNAL_CLEANUP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_TARGETS",
       "class": "public"
     },
     {
@@ -1634,10 +1638,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_TEAM_CUSTOM_PROVIDERS",
-      "class": "public"
-    },
-    {
       "name": "OMC_TEAM_CONTAINER_ENV",
       "class": "public"
     },
@@ -1655,6 +1655,10 @@
     },
     {
       "name": "OMC_TEAM_CONTAINER_NETWORK",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CUSTOM_PROVIDERS",
       "class": "public"
     },
     {
@@ -1974,6 +1978,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_VERIFY_ASSETS_BRANCH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VERIFY_ASSETS_REPO",
+      "class": "internal"
+    },
+    {
       "name": "OMC_VOICE",
       "class": "public"
     },
@@ -2020,14 +2032,6 @@
     {
       "name": "OMC_VOICE_TELEGRAM_REPLY",
       "class": "public"
-    },
-    {
-      "name": "OMC_VERIFY_ASSETS_BRANCH",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_VERIFY_ASSETS_REPO",
-      "class": "internal"
     },
     {
       "name": "OMC_VOICE_TTS_CMD",

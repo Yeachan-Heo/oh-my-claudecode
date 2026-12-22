@@ -57,7 +57,7 @@ export function buildTeamStartupPreview(
       worker,
       agent_type: agentType,
       role: config.workerRoles?.[index] ?? agentType,
-      binary_path: plan.resolvedBinaryPaths[agentType] ?? null,
+      binary_path: plan.resolvedBinaryPaths.get(agentType) ?? null,
       binary_error: binaryError?.reason ?? null,
       trust_level: plan.workerTrust.get(worker) ?? null,
     };
