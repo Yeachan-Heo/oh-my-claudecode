@@ -355,8 +355,17 @@ export function unreadFollowThroughSources(
 ): string[] {
   const readable = new Set<string>();
   if (config.telegramBotToken && config.telegramChatId) readable.add(`tg:${config.telegramChatId}`);
-  if (config.discordBotToken && config.discordChannelId) readable.add(`dc:${config.discordChannelId}`);
-  if (config.slackAppToken && config.slackBotToken && config.slackChannelId) readable.add(`sl:${config.slackChannelId}`);
+  // Discord and Slack messages are captured only from the authorized senders; Slack Socket Mode also needs WebSocket.
+  if (config.discordBotToken && config.discordChannelId && config.authorizedDiscordUserIds.length > 0)
+    readable.add(`dc:${config.discordChannelId}`);
+  if (
+    config.slackAppToken &&
+    config.slackBotToken &&
+    config.slackChannelId &&
+    config.authorizedSlackUserIds.length > 0 &&
+    typeof WebSocket !== "undefined"
+  )
+    readable.add(`sl:${config.slackChannelId}`);
   if (
     config.feishuAppId &&
     config.feishuAppSecret &&
@@ -2087,9 +2096,16 @@ async function pollLoop(): Promise<void> {
   }
 
   if (followThroughEnabled()) {
-    const { getFollowThroughConfig } = await import("./config.js");
-    for (const source of unreadFollowThroughSources(getFollowThroughConfig(), config)) {
-      log(`WARN: follow-through source ${source} is not read by the reply listener; its messages are not captured`);
+    // An invalid followThrough config disables only the capture; the reply listener keeps running.
+    try {
+      const { getFollowThroughConfig } = await import("./config.js");
+      for (const source of unreadFollowThroughSources(getFollowThroughConfig(), config)) {
+        log(`WARN: follow-through source ${source} is not read by the reply listener; its messages are not captured`);
+      }
+    } catch (error) {
+      log(
+        `WARN: follow-through config is invalid, no message is captured: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 

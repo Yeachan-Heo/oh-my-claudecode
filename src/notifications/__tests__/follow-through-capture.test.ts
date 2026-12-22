@@ -16,6 +16,7 @@ import {
 // The follow-through capture of the reply listener: a message is stored only from a configured source chat, and on
 // every platform only from the chat or senders the listener is authorized for.
 const telegram = vi.hoisted(() => ({ updates: [] as unknown[] }));
+const followThrough = vi.hoisted(() => ({ invalid: false }));
 const slack = vi.hoisted(() => ({
   onEvent: undefined as undefined | ((event: Record<string, unknown>) => Promise<void>),
 }));
@@ -64,7 +65,10 @@ vi.mock("../channel-state.js", async (importOriginal) => ({
 
 vi.mock("../config.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../config.js")>()),
-  getFollowThroughConfig: () => ({ ownerId: "42", sources: ["tg:123", "tg:-5", "dc:555", "sl:C1", "lk:oc_1"] }),
+  getFollowThroughConfig: () => {
+    if (followThrough.invalid) throw new Error("notifications.followThrough.sources must be an array");
+    return { ownerId: "42", sources: ["tg:123", "tg:-5", "dc:555", "sl:C1", "lk:oc_1"] };
+  },
   getReplyConfig: () => ({
     enabled: true,
     pollIntervalMs: 3000,
@@ -251,6 +255,7 @@ describe("follow-through capture in the reply listener", () => {
   it("stores a Slack message of the configured channel from an authorized user and ignores other users", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ ok: false })));
     const before = inboxRows().length;
+    vi.stubGlobal("WebSocket", class {});
     void pollLoop();
     await vi.waitFor(() => expect(slack.onEvent).toBeDefined());
     await slack.onEvent!({ type: "message", channel: "C1", user: "U42", ts: "1700000000.000100", text: "wyślę raport" });
@@ -264,5 +269,29 @@ describe("follow-through capture in the reply listener", () => {
     expect(
       unreadFollowThroughSources({ ownerId: "42", sources: ["tg:123", "tg:-5", "dc:555", "lk:oc_1"] }, daemonConfig()),
     ).toEqual(["tg:-5", "lk:oc_1"]);
+  });
+
+  it("does not read Discord or Slack without an authorized sender, and Slack without WebSocket", () => {
+    const slackConfig = { slackAppToken: "xapp-token", slackBotToken: "xoxb-token", slackChannelId: "C1" };
+    const policy = { ownerId: "42", sources: ["dc:555", "sl:C1"] };
+    vi.stubGlobal("WebSocket", class {});
+    expect(
+      unreadFollowThroughSources(policy, daemonConfig({ ...slackConfig, authorizedDiscordUserIds: [], authorizedSlackUserIds: ["U42"] })),
+    ).toEqual(["dc:555"]);
+    expect(unreadFollowThroughSources(policy, daemonConfig({ ...slackConfig, authorizedSlackUserIds: [] }))).toEqual(["sl:C1"]);
+    vi.stubGlobal("WebSocket", undefined);
+    expect(unreadFollowThroughSources(policy, daemonConfig({ ...slackConfig, authorizedSlackUserIds: ["U42"] }))).toEqual(["sl:C1"]);
+  });
+
+  it("keeps the reply listener running when the followThrough config is invalid", async () => {
+    vi.stubGlobal("WebSocket", class {});
+    slack.onEvent = undefined;
+    followThrough.invalid = true;
+    try {
+      void pollLoop();
+      await vi.waitFor(() => expect(slack.onEvent).toBeDefined());
+    } finally {
+      followThrough.invalid = false;
+    }
   });
 });

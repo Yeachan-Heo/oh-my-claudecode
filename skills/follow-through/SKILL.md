@@ -14,7 +14,7 @@ Adapted from loopx `docs/product/use-cases/office-operations/personal-follow-thr
 
 - `ownerId` is set. `batch` and `scan` refuse to read without it.
 - `sources` name one platform only (all `tg:` or all `dc:`). `ownerId` is one platform's id, so `batch` and `scan` refuse a mix.
-- Messages are captured by the reply listener, and it reads one chat per platform: `tg:` the `telegramChatId`, `dc:` the `discordChannelId`, `sl:` the `slackChannelId`, `lk:` the `feishuChatId`. Other sources are never captured. At daemon start a `WARN` line names each source it does not read.
+- Messages are captured by the reply listener, and it reads one chat per platform: `tg:` the `telegramChatId`, `dc:` the `discordChannelId`, `sl:` the `slackChannelId`, `lk:` the `feishuChatId`. Other sources are never captured. At daemon start a `WARN` line names each source it does not read. The owner must be on the platform's authorized list (`authorizedDiscordUserIds`, `authorizedSlackUserIds`, `authorizedFeishuOpenIds`): with an empty list nothing is captured from that platform, and the `WARN` line names its sources. `sl:` also needs a runtime with a global `WebSocket`.
 - The reply listener must be configured (`buildDaemonConfig` returns nothing without it), or no message is captured.
 - Capture stores each message once, also after a listener restart.
 
