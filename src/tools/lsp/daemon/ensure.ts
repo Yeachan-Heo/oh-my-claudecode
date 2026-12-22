@@ -8,9 +8,10 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import type { OutputContext } from '../../grouped-file-output.js';
 import { getRuntimeDir } from '../../python-repl/paths.js';
 import { SessionLock, isProcessAlive } from '../../python-repl/session-lock.js';
-import { LspDaemonConnection, LspDaemonUnavailableError } from './client.js';
+import { LspDaemonConnection, LspDaemonUnavailableError, isLspDaemonEnabled } from './client.js';
 import { LSP_DAEMON_PROTOCOL_VERSION, type LspToolResult } from './protocol.js';
 import { readPidRecord, withPidClaimLock } from './server.js';
 
@@ -60,9 +61,27 @@ function ownerOf(): string {
 }
 
 /**
+ * POSIX resolves relative and empty PATH entries against the process working directory. Resolve them before hashing the
+ * daemon identity or launching the daemon so clients started in different directories cannot share a daemon whose
+ * executable search path differs from theirs.
+ */
+function normalizeLspDaemonPathEnv(pathEnv: string): string {
+  if (process.platform === 'win32') return pathEnv;
+  const cwd = process.cwd();
+  return pathEnv
+    .split(path.delimiter)
+    .map((entry) => {
+      if (entry === '') return cwd;
+      return path.isAbsolute(entry) ? entry : path.resolve(cwd, entry);
+    })
+    .join(path.delimiter);
+}
+
+/**
  * Socket and pid paths for this user. The daemon directory and the file name carry the user, the protocol version and a hash of
  * the settings read by the LSP tools (OMC_LSP_*, OMC_DEVCONTAINER* and OMC_PYTHON_LSP) plus the executable-search environment,
- * so users on one host do not share a daemon directory, and clients with different settings use different daemons.
+ * with PATH resolved against the working directory. Users on one host do not share a daemon directory, and clients with
+ * different settings or search paths use different daemons.
  */
 export function resolveLspDaemonPaths(): LspDaemonPaths {
   const executableEnvKeys = new Set(['PATH', 'PATHEXT', 'COMSPEC']);
@@ -73,7 +92,10 @@ export function resolveLspDaemonPaths(): LspDaemonPaths {
       key === 'OMC_PYTHON_LSP' ||
       executableEnvKeys.has(key.toUpperCase()))
     .sort()
-    .map((key) => `${key}=${process.env[key] ?? ''}`);
+    .map((key) => {
+      const value = process.env[key] ?? '';
+      return `${key}=${key.toUpperCase() === 'PATH' ? normalizeLspDaemonPathEnv(value) : value}`;
+    });
   const owner = ownerOf();
   const safeOwner = owner.replace(/[^A-Za-z0-9_.-]/g, '_');
   const runtimeDir = getRuntimeDir();
@@ -136,7 +158,8 @@ async function tryAttach(
 
 /**
  * Removes the files of a daemon that is gone. A live pid that does not answer on its socket is left alone:
- * starting a second daemon next to it would split the language servers again.
+ * starting a second daemon next to it would split the language servers again. A record marked failed is taken over even while
+ * its process lives: the daemon keeps that mark when its start failed.
  */
 async function removeStaleDaemon(paths: LspDaemonPaths, pipe: boolean): Promise<void> {
   // Hold the same gate a direct daemon start uses to claim the pid file, so a live daemon cannot publish its pid file and
@@ -153,10 +176,11 @@ async function removeStaleDaemon(paths: LspDaemonPaths, pipe: boolean): Promise<
 }
 
 function spawnDetachedDaemon(entryPath: string, endpoint: string, pidPath: string): void {
+  const env = { ...process.env, PATH: normalizeLspDaemonPathEnv(process.env.PATH ?? '') };
   const child = childProcess.spawn(
     process.execPath,
     [entryPath, '--socket', endpoint, '--pid', pidPath],
-    { detached: true, stdio: 'ignore', windowsHide: true },
+    { detached: true, stdio: 'ignore', windowsHide: true, env },
   );
   // A failed spawn shows up as the start timeout in waitForDaemon; the listener keeps the error from crashing this process.
   child.on('error', () => undefined);
@@ -303,9 +327,14 @@ export class SharedLspDaemon {
   }
 
   /** Runs one LSP tool on the daemon. Throws LspDaemonUnavailableError when the daemon cannot be used. */
-  async call(tool: string, args: Record<string, unknown>, cwd: string): Promise<LspToolResult> {
+  async call(
+    tool: string,
+    args: Record<string, unknown>,
+    context: OutputContext,
+    timeoutMs?: number,
+  ): Promise<LspToolResult> {
     const connection = await this.connect();
-    return connection.call(tool, args, { cwd });
+    return connection.call(tool, args, { context, timeoutMs });
   }
 
   /** Detaches this process from the daemon. The daemon stops once its last lease is gone. */
@@ -325,9 +354,20 @@ export class SharedLspDaemon {
 
 const sharedDaemon = new SharedLspDaemon(() => ({ paths: resolveLspDaemonPaths(), entryPath: resolveDaemonEntry() }));
 
-/** Runs one LSP tool on the shared daemon. Throws LspDaemonUnavailableError when the daemon cannot be used. */
-export function callLspDaemon(tool: string, args: Record<string, unknown>, cwd: string): Promise<LspToolResult> {
-  return sharedDaemon.call(tool, args, cwd);
+/**
+ * Runs one LSP tool on the shared daemon. Throws LspDaemonUnavailableError when OMC_LSP_DAEMON is not 1 or the daemon cannot be
+ * used. timeoutMs bounds the call on this side; without it the client default applies.
+ */
+export function callLspDaemon(
+  tool: string,
+  args: Record<string, unknown>,
+  context: OutputContext,
+  timeoutMs?: number,
+): Promise<LspToolResult> {
+  if (!isLspDaemonEnabled()) {
+    return Promise.reject(new LspDaemonUnavailableError('the shared LSP daemon is off: OMC_LSP_DAEMON is not 1'));
+  }
+  return sharedDaemon.call(tool, args, context, timeoutMs);
 }
 
 /** Detaches this process from the daemon. The daemon stops once its last lease is gone. */
