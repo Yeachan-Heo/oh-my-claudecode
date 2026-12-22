@@ -2,7 +2,7 @@
  * Downloads an image from an https URL, for the input images of an edit.
  *
  * Each address is checked with validatePublicHttpUrl (src/utils/ssrf-guard.ts) before its request, and at every
- * redirect. The request then connects to the address that passed the check: its lookup returns that address, so the
+ * redirect. The request then connects only to the addresses that passed the check: its lookup returns only those, so the
  * name is not resolved a second time between the check and the connection.
  */
 
@@ -22,24 +22,29 @@ export interface DownloadOptions {
   resolver?: AddressResolver;
 }
 
-/** A lookup that returns `address`, whatever name the request asks for. */
-function lookupTo(address: string): LookupFunction {
-  const family = isIP(address);
+/**
+ * A lookup that returns only the addresses that passed the check, whatever name the request asks for. When the caller
+ * asks for all of them, it gets every one, so Node can move on to the next address when one does not connect.
+ */
+function lookupTo(addresses: string[]): LookupFunction {
   return (_hostname, options, callback) => {
-    if (typeof options === 'object' && options.all) callback(null, [{ address, family }]);
-    else callback(null, address, family);
+    if (typeof options === 'object' && options.all) {
+      callback(null, addresses.map((address) => ({ address, family: isIP(address) })));
+    } else {
+      callback(null, addresses[0], isIP(addresses[0]));
+    }
   };
 }
 
-/** One GET to `url` that connects to `address`. Resolves with the response, whatever its status. */
-function requestOnce(url: string, address: string, signal: AbortSignal | undefined): Promise<IncomingMessage> {
+/** One GET to `url` that connects only to the checked `addresses`. Resolves with the response, whatever its status. */
+function requestOnce(url: string, addresses: string[], signal: AbortSignal | undefined): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
     const request = https.request(
       url,
       {
         method: 'GET',
         headers: { accept: 'image/png, image/jpeg, image/gif, image/webp', 'accept-encoding': 'identity' },
-        lookup: lookupTo(address),
+        lookup: lookupTo(addresses),
         signal,
       },
       resolve,
@@ -105,7 +110,7 @@ export async function downloadImage(url: string, options: DownloadOptions = {}):
     const check = await validatePublicHttpUrl(current, { resolver: options.resolver });
     if (!check.allowed) throw new Error(`Image URL refused: ${check.reason}`);
 
-    const response = await requestOnce(current, check.addresses[0], options.signal);
+    const response = await requestOnce(current, check.addresses, options.signal);
     const status = response.statusCode ?? 0;
     if (REDIRECT_STATUSES.has(status)) {
       response.resume();

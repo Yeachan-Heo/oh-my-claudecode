@@ -81,6 +81,18 @@ describe('downloadImage: which URLs are fetched', () => {
     expect(address).toBe(PUBLIC_ADDRESS);
   });
 
+  it('hands every checked address to a lookup that asks for all of them, so a connection can fall back to the next', async () => {
+    serve(() => reply(200, { 'content-type': 'image/png' }, PNG_BYTES));
+    await downloadImage('https://images.example.com/a.png', { resolver: resolverFor(['93.184.216.34', '93.184.216.35']) });
+    const records = await new Promise<unknown>((resolve) => {
+      calls[0].options.lookup?.('images.example.com', { all: true }, (_error: unknown, found: unknown) => resolve(found));
+    });
+    expect(records).toEqual([
+      { address: '93.184.216.34', family: 4 },
+      { address: '93.184.216.35', family: 4 },
+    ]);
+  });
+
   it('refuses a redirect to plain http on loopback, and makes no request to it', async () => {
     serve(() => reply(302, { location: 'http://127.0.0.1/a.png' }));
     await expect(downloadImage('https://images.example.com/a.png', { resolver: resolverFor([PUBLIC_ADDRESS]) })).rejects.toThrow(
