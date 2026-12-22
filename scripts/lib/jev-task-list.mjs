@@ -1132,10 +1132,11 @@ export const JOURNAL_PRUNE_EVERY = 1000;
 const JOURNAL_RECORD = /^\d{12}\.json$/;
 const DAY_MS = 24 * 3600 * 1000;
 
+// The floor of a retention variable: the default when unset, null when it is not a whole number of 0 or more (pruneJournal then removes nothing).
 function retainFloor(value, fallback) {
   if (value === undefined || value === '') return fallback;
   const n = Number(value);
-  return Number.isInteger(n) && n >= 0 ? n : fallback;
+  return Number.isInteger(n) && n >= 0 ? n : null;
 }
 
 // The time a record was written (its ts); NaN when the file cannot be read, which leaves it to the rows floor and the age floor alike.
@@ -1146,6 +1147,11 @@ const recordTime = (path) => {
 export function pruneJournal(env = process.env, now = Date.now()) {
   const days = retainFloor(env.OMC_TASK_JOURNAL_RETAIN_DAYS, 7);
   const rows = retainFloor(env.OMC_TASK_JOURNAL_RETAIN_ROWS, 100000);
+  if (days === null || rows === null) {
+    const reason = `OMC_TASK_JOURNAL_RETAIN_DAYS=${env.OMC_TASK_JOURNAL_RETAIN_DAYS ?? ''} OMC_TASK_JOURNAL_RETAIN_ROWS=${env.OMC_TASK_JOURNAL_RETAIN_ROWS ?? ''} is not a whole number of 0 or more`;
+    storeEvent('journal_prune_failed', journalDir(env), env, { reason });
+    return 0;
+  }
   if (days === 0 && rows === 0) return 0;
   const dir = journalDir(env);
   try {

@@ -320,4 +320,17 @@ describe('retention of the event journal', () => {
     expect(L.readJournal(3, 100, environment).records.map((r) => r.seq)).toEqual([4, 5, 6, 7, 8]);
     expect(L.readJournal(2, 100, environment)).toMatchObject({ truncated: true, since: 2, floor: 4 });
   });
+
+  it('removes nothing and logs the reason when a retention value is not a whole number', () => {
+    const c = fresh();
+    seedJournal(c, 3, [1, 2, 3]);
+    const environment = envFor(c, { OMC_TASK_JOURNAL_RETAIN_ROWS: '500k', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' });
+
+    expect(L.pruneJournal(environment)).toBe(0);
+
+    expect(recordNames(c)).toHaveLength(3);
+    const log = readFileSync(join(c.logs, 'task-list.jsonl'), 'utf8');
+    expect(log).toContain('journal_prune_failed');
+    expect(log).toContain('OMC_TASK_JOURNAL_RETAIN_ROWS=500k');
+  });
 });
