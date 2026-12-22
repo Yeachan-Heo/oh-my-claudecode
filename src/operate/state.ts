@@ -49,7 +49,7 @@ export interface OperateState {
   lastClass: PaneClass | null;
   lastSend: PaneSendOutcome | null;
   resumedBy: 'daemon' | 'operate' | null;
-  /** When the last resume sequence was delivered (ms since epoch), or null when none is pending. Cleared when the limit screen is gone and by `resume`. */
+  /** When the last resume sequence was delivered (ms since epoch), or null when none is pending. Kept while the limit screen is gone, so a limit back within the retry window is not answered again; cleared by `resume`. */
   resumeSentAt: number | null;
   /** The program that holds the pane's terminal when the loop started (see paneProviderIdentity), or null when it could not be told. */
   paneIdentity: string | null;
