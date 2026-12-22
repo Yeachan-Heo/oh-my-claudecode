@@ -32,8 +32,7 @@ import {
   type MemoryMatchMode,
 } from '../hooks/wiki/memory-index.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
-import type { WikiCategory, WikiIngestResult, WikiRelationInput } from '../hooks/wiki/types.js';
-import type { WikiCategory, WikiIngestResult, WikiPage, WikiRelationInput } from '../hooks/wiki/types.js';
+import type { WikiCategory, WikiIngestResult, WikiRelationInput, WikiPage } from '../hooks/wiki/types.js';
 import { basename } from 'node:path';
 import { ToolDefinition } from './types.js';
 
