@@ -291,6 +291,12 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
     expect(runKeywordHook(cwd, 'summarize the interviews', 'session-off')).not.toContain(NOTE_START);
   });
 
+  it('gives the note on an explicit /ralplan prompt', () => {
+    const cwd = fixtureProject();
+    writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
+    expect(runKeywordHook(cwd, '/ralplan summarize the research report', 'session-ralplan', ON)).toContain(NOTE_START);
+  });
+
   it('keeps the note for a later prompt when a cancel prompt drops it', () => {
     const cwd = fixtureProject();
     writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
