@@ -42,7 +42,7 @@ Repeated `--pr` flags define the stack order and every PR must be listed. Omit `
 Capture uses the existing `gh` login, which belongs to the user. Never index, read, copy, or forward credentials or tokens. If `gh` is unauthenticated or the repository is inaccessible, the command fails with a typed error and a nonzero exit. Report it and stop. Do not retry with another identity, log in, or fall back to unauthenticated discovery.
 
 With `OMC_PR_WATCH=1`, you can hand the polling to the opt-in watch: run `omc pr-watch add <url>` for the PR
-(add `--session <id>` for this session) and wait. The watch reads the PR for you and delivers `[omc pr-watch]`
+(add `--session <id>` for this session). `add` starts the watch daemon when it is not running, so no separate `daemon start` is needed; then wait. The watch reads the PR for you and delivers `[omc pr-watch]`
 events (CI failure, merge conflict, new head, state change, new comments) to this session, waking it when idle.
 Act on each event with the steps under "Act and report", and stop the watch with `omc pr-watch rm <url>` once the
 PR is merged or closed. Without the switch, the one-shot observation rule above applies.
