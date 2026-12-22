@@ -6,6 +6,8 @@ import {
   restoreTools,
   toolPruneMode,
   toolPruneProjectKey,
+  toolPruneRestoreDirs,
+  toolPruneSettingsDir,
   toolPruneThresholds,
 } from '../../../scripts/lib/toolprune.mjs';
 
@@ -69,7 +71,7 @@ export function toolpruneCommand(args: string[], options: ToolPruneCommandOption
         console.error(`omc toolprune apply refused: ${quiet.message}`);
         return 1;
       }
-      const result = applyTools(project, proposeTools(stats, project, thresholds));
+      const result = applyTools(toolPruneSettingsDir(options.cwd ?? process.cwd(), env), proposeTools(stats, project, thresholds));
       if (!result.ok) {
         console.error(`omc toolprune apply refused: ${result.message}`);
         return 1;
@@ -80,7 +82,8 @@ export function toolpruneCommand(args: string[], options: ToolPruneCommandOption
       return 0;
     }
     case 'restore': {
-      const result = restoreTools(project);
+      // The state may sit in the session directory (this version) or in its project root (earlier versions).
+      const result = restoreTools(toolPruneRestoreDirs(options.cwd ?? process.cwd(), env));
       if (!result.ok) {
         console.error(`omc toolprune restore refused: ${result.message}`);
         return 1;

@@ -74,9 +74,10 @@ function clipUtf8(text: string, maxBytes: number): string {
   return bytes.subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/, '');
 }
 
-/** A path as one shell word: plain paths as they are, others in single quotes. */
+/** A path as one shell word: plain paths as they are, others in single quotes (double quotes on Windows, where cmd.exe passes single quotes through). */
 function shellWord(path: string): string {
-  return /^[\w@%+=:,./-]+$/.test(path) ? path : `'${path.replace(/'/g, "'\\''")}'`;
+  if (/^[\w@%+=:,./-]+$/.test(path)) return path;
+  return process.platform === 'win32' ? `"${path}"` : `'${path.replace(/'/g, "'\\''")}'`;
 }
 
 /**
