@@ -26,7 +26,7 @@ The approval comment of a `vm` or `host` round carries this line, with these fou
 - `mode`: the round's `--execution` value.
 - `head`: the PR head SHA that `prepare` reads.
 - `round`: the watch state's `seq` plus one; 1 when the watch state does not exist yet.
-- `nonce`: the `registrationNonce` in `<omc state root>/state/verify-pr-watch/<n>.json`; `none` when that file does not exist yet.
+- `nonce`: the `registrationNonce` in `<omc state root>/state/verify-pr-watch/<n>.json`; `none` when that file does not exist yet and `prepare` runs without `--watch`; with `--watch`, `prepare` creates the file first, so the value is its new nonce.
 
 `prepare` compares the marker with these values, and the comment's author needs write access. The expected values are the ones
 `prepare` names in its error when the marker is missing or does not match; the missing-marker error prints the whole expected line.
