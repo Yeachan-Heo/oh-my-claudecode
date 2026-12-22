@@ -72,6 +72,10 @@ function formatRollbackResult(result: RollbackResult): string {
   for (const refusal of result.refused) {
     lines.push(`  refused: ${refusal.name ?? refusal.target} (${refusal.reason}); left in place`);
   }
+  if (result.userBeforeFile) {
+    lines.push(`  user scope: nothing was written; the copy from before apply is ${result.userBeforeFile}`);
+    lines.push(`  after you undo your own change, run omc migrate --rollback ${result.id} again`);
+  }
   return lines.join('\n');
 }
 

@@ -1,22 +1,20 @@
 import { randomBytes } from 'crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync } from 'fs';
-import { basename, dirname, join, resolve } from 'path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync } from 'fs';
+import { basename, dirname, join } from 'path';
 
 import {
   extractClaudeMcpRegistry,
-  findExistingUnifiedMcpRegistryPath,
   getClaudeMcpConfigPath,
   getCodexConfigPath,
   getUnifiedMcpRegistryPath,
   getUnifiedMcpRegistryStatePath,
   readUnifiedMcpRegistryStrict,
-  syncCodexConfigToml,
   syncUnifiedMcpRegistryTargets,
   writeUnifiedMcpRegistry,
   type UnifiedMcpRegistry,
   type UnifiedMcpRegistryEntry,
 } from '../../installer/mcp-registry.js';
-import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { atomicReplaceUserFileSync, atomicWriteFileSync, atomicWriteJsonSync, type UserFileSnapshot } from '../../lib/atomic-write.js';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { isRecord, readBytesOrNull, readJsonObjectStrict, writeProtectedFile } from './files.js';
@@ -59,12 +57,20 @@ export interface ApplyResult {
   sideEffects: string[];
 }
 
-interface ServerRecord {
+interface ProjectServerRecord {
   name: string;
-  scope: MigrationScope;
+  scope: 'project';
   sha256Before: string | null;
   sha256After: string;
 }
+
+/** User-scope records need no hashes: the rollback judges the four user-scope targets as a whole. */
+interface UserServerRecord {
+  name: string;
+  scope: 'user';
+}
+
+type ServerRecord = ProjectServerRecord | UserServerRecord;
 
 interface FileRecord {
   path: string;
@@ -89,24 +95,26 @@ interface EntryBefore {
 
 /**
  * The user-scope targets before apply, kept for rollback in user-before.json. File contents are base64 so their bytes come back
- * exactly; null when the file did not exist. claudeServers is the raw mcpServers object of ~/.claude.json.
+ * exactly; null when the file did not exist. claudeServers is the mcpServers object of ~/.claude.json, null when the key was absent.
  */
 interface UserBefore {
   registry: string | null;
   registryState: string | null;
   codex: string | null;
-  claudeServers: Record<string, unknown>;
+  claudeServers: Record<string, unknown> | null;
 }
 
 /**
- * The user-scope targets as apply left them, by hash. claudeServers maps each name in ~/.claude.json to the hash of its raw
- * entry; null when that file could not be read after the sync.
+ * The user-scope targets as apply left them. Files are compared by the hash of their bytes, ~/.claude.json by the hash of its
+ * mcpServers object (null when the key is absent). The per-name hashes only name the servers that differ in a refusal.
  */
 interface UserAfter {
   registry: string | null;
+  registryNames: Record<string, string>;
   registryState: string | null;
   codex: string | null;
-  claudeServers: Record<string, string> | null;
+  claudeServers: string | null;
+  claudeNames: Record<string, string>;
 }
 
 interface Manifest {
@@ -117,14 +125,17 @@ interface Manifest {
   scope: MigrationScope;
   servers: ServerRecord[];
   files: FileRecord[];
-  /** User scope only: the user-scope targets as apply left them. Rollback compares the current state against it. */
+  /**
+   * User scope only: the user-scope targets as apply left them. Absent when apply did not reach that point or could not read the
+   * targets afterwards; rollback then accepts only the state before apply.
+   */
   userAfter?: UserAfter;
 }
 
 export interface RollbackRefusal {
   target: string;
   name?: string;
-  reason: 'changed-since-apply' | 'restore-not-verified';
+  reason: 'changed-since-apply';
 }
 
 export interface RollbackResult {
@@ -136,6 +147,8 @@ export interface RollbackResult {
   restoredFiles: string[];
   removedFiles: string[];
   refused: RollbackRefusal[];
+  /** Set when a user-scope rollback was refused: the copy of the user-scope targets as they were before apply. */
+  userBeforeFile?: string;
 }
 
 function newMigrationId(): string {
@@ -213,12 +226,15 @@ function ownValue(record: Record<string, unknown>, name: string): unknown {
   return Object.hasOwn(record, name) ? record[name] : null;
 }
 
-/** The raw mcpServers ~/.claude.json holds, read strictly: an unreadable file throws rather than read as none. */
-function readClaudeUserServersRawStrict(): Record<string, unknown> {
+/**
+ * The mcpServers object ~/.claude.json holds, read strictly. Null when the file or the key is absent, so an absent key is a state
+ * of its own and not an empty object. An unreadable file throws rather than read as none.
+ */
+function readClaudeMcpServersStrict(): Record<string, unknown> | null {
   const path = getClaudeMcpConfigPath();
-  if (!existsSync(path)) return {};
+  if (!existsSync(path)) return null;
   const doc = readJsonObjectStrict(path);
-  return isRecord(doc.mcpServers) ? doc.mcpServers : {};
+  return isRecord(doc.mcpServers) ? doc.mcpServers : null;
 }
 
 /** Stores an entry as an own key, never through an inherited property. */
@@ -238,29 +254,46 @@ function hashOrNull(bytes: Buffer | null): string | null {
   return bytes === null ? null : sha256Text(bytes);
 }
 
-/** The hash of one raw ~/.claude.json entry, as apply records it in userAfter.claudeServers. */
-function rawEntryHash(entry: unknown): string {
-  return sha256Text(JSON.stringify(entry));
+/** The hash of an mcpServers object, over its canonical JSON so key order does not matter. Null when the key is absent. */
+function serversHash(servers: Record<string, unknown> | null): string | null {
+  return servers === null ? null : sha256Text(canonicalJson(servers));
 }
 
-/** The raw hash of every server in ~/.claude.json, or null when the file cannot be read. */
-function claudeServerHashes(): Record<string, string> | null {
-  try {
-    const raw = readClaudeUserServersRawStrict();
-    return Object.fromEntries(Object.entries(raw).map(([name, entry]) => [name, rawEntryHash(entry)]));
-  } catch {
-    return null;
-  }
+/** The hash of every entry by name. */
+function entryHashes(servers: Record<string, unknown>): Record<string, string> {
+  return Object.fromEntries(Object.entries(servers).map(([name, entry]) => [name, sha256Entry(entry)]));
 }
 
-/** The user-scope targets as they are on disk now. */
+/** The user-scope targets before apply. */
 function captureUserBefore(): UserBefore {
   return {
     registry: encodeBytes(readBytesOrNull(getUnifiedMcpRegistryPath())),
     registryState: encodeBytes(readBytesOrNull(getUnifiedMcpRegistryStatePath())),
     codex: encodeBytes(readBytesOrNull(getCodexConfigPath())),
-    claudeServers: readClaudeUserServersRawStrict(),
+    claudeServers: readClaudeMcpServersStrict(),
   };
+}
+
+/**
+ * The user-scope targets as they are after the sync. Undefined when one of them cannot be read: the rollback then accepts
+ * only the state before apply, and refuses the rest with the same message.
+ */
+function captureUserAfter(): UserAfter | undefined {
+  try {
+    const registryBytes = readBytesOrNull(getUnifiedMcpRegistryPath());
+    const registry = registryOf(registryBytes);
+    const claudeServers = readClaudeMcpServersStrict();
+    return {
+      registry: hashOrNull(registryBytes),
+      registryNames: entryHashes(registry),
+      registryState: hashOrNull(readBytesOrNull(getUnifiedMcpRegistryStatePath())),
+      codex: hashOrNull(readBytesOrNull(getCodexConfigPath())),
+      claudeServers: serversHash(claudeServers),
+      claudeNames: entryHashes(claudeServers ?? {}),
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Writes the plan's items. The order is fixed: read the before state, persist
@@ -300,11 +333,9 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
     projectTarget = { path, before, mode: modeOf(path), doc, beforeEntries };
   }
 
-  // Without a registry file the registry is empty before apply. The servers ~/.claude.json holds are not registry entries then,
-  // so they are neither recorded as such nor left in the registry by rollback. The merge read below still derives them, for the write.
-  const registryExisted = findExistingUnifiedMcpRegistryPath() !== undefined;
+  // The merge read below takes the registry as the readers see it (a legacy location included), for the write. Rollback restores
+  // the registry file at its main path only, the one apply writes.
   const registryMerged = userItems.length > 0 ? readUnifiedMcpRegistryStrict() : null;
-  const registryBeforeOf = (name: string): UnifiedMcpRegistryEntry | null => (registryExisted ? ownEntry(registryMerged, name) : null);
   const userBefore = userItems.length > 0 ? captureUserBefore() : null;
 
   const fileBefore = new Map<string, Buffer | null>();
@@ -338,7 +369,8 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
   const servers: ServerRecord[] = [];
   const files: FileRecord[] = [];
   const written: AppliedItem[] = [];
-  const userAfter: UserAfter = { registry: null, registryState: null, codex: null, claudeServers: null };
+  // Set only once the user-scope targets have been read after the sync; see captureUserAfter.
+  let userAfter: UserAfter | undefined;
   const manifestOf = (): Manifest => ({
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     id,
@@ -347,7 +379,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
     scope: plan.scope,
     servers,
     files,
-    ...(userBefore ? { userAfter } : {}),
+    ...(userAfter ? { userAfter } : {}),
   });
 
   try {
@@ -382,18 +414,13 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
         for (const item of userItems) {
           const name = item.name ?? '';
           setOwnEntry(next, name, item.entry);
-          const before = registryBeforeOf(name);
-          servers.push({ name, scope: 'user', sha256Before: before ? sha256Entry(before) : null, sha256After: sha256Entry(item.entry as UnifiedMcpRegistryEntry) });
+          servers.push({ name, scope: 'user' });
         }
         writeUnifiedMcpRegistry(next);
-        // Taken right after the write, before the sync: a sync that fails still leaves the registry hash recorded for rollback.
-        userAfter.registry = hashOrNull(readBytesOrNull(getUnifiedMcpRegistryPath()));
         syncUnifiedMcpRegistryTargets({});
       } finally {
         // Taken also when the sync threw: rollback compares against what the targets hold now, whatever the sync left.
-        userAfter.registryState = hashOrNull(readBytesOrNull(getUnifiedMcpRegistryStatePath()));
-        userAfter.codex = hashOrNull(readBytesOrNull(getCodexConfigPath()));
-        userAfter.claudeServers = claudeServerHashes();
+        userAfter = captureUserAfter();
       }
       for (const item of userItems) written.push(toApplied(item));
     }
@@ -476,7 +503,7 @@ function restoreFile(file: FileRecord, stateDir: string, result: RollbackResult)
  */
 function rollbackProjectServers(
   projectRoot: string,
-  records: ServerRecord[],
+  records: ProjectServerRecord[],
   entriesBefore: EntryBefore[],
   result: RollbackResult,
   settled: Set<string>,
@@ -487,7 +514,7 @@ function rollbackProjectServers(
   const current = extractClaudeMcpRegistry(doc);
   const nextServers: Record<string, unknown> = { ...(isRecord(doc.mcpServers) ? doc.mcpServers : {}) };
   // Settled only after the write below: a failed write must leave these records in the manifest for a retry.
-  const undone: ServerRecord[] = [];
+  const undone: ProjectServerRecord[] = [];
 
   for (const record of records) {
     const now = ownEntry(current, record.name);
@@ -534,97 +561,100 @@ function registryOf(bytes: Buffer | null): UnifiedMcpRegistry {
   return parsed as UnifiedMcpRegistry;
 }
 
-/** The registry after rollback, before it is written: each accepted record back to its registry entry before apply, or removed. */
-function registryAfterRollback(current: UnifiedMcpRegistry, accepted: ServerRecord[], before: UnifiedMcpRegistry): UnifiedMcpRegistry {
-  const next: UnifiedMcpRegistry = { ...current };
-  for (const record of accepted) {
-    const beforeEntry = ownEntry(before, record.name);
-    if (beforeEntry !== null) {
-      setOwnEntry(next, record.name, beforeEntry);
-    } else {
-      delete next[record.name];
-    }
-  }
-  return next;
+/** The snapshot of a file as it is now, or null when it does not exist. Taken before the file is read, so a later write refuses a file changed since. */
+function userFileSnapshot(path: string): UserFileSnapshot | null {
+  if (!existsSync(path)) return null;
+  const target = lstatSync(path).isSymbolicLink() ? realpathSync(path) : path;
+  const stats = statSync(target, { bigint: true });
+  return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+}
+
+interface FileNow {
+  bytes: Buffer | null;
+  snap: UserFileSnapshot | null;
+}
+
+function readFileNow(path: string): FileNow {
+  const snap = userFileSnapshot(path);
+  return { bytes: readBytesOrNull(path), snap };
 }
 
 /**
- * The raw mcpServers after rollback, before it is written. Accepted records get their raw entry from before apply, or lose it
- * when there was none. Another server that apply's sync rewrote (its current raw hash is the one apply recorded) gets its raw
- * entry back too, since the sync loses fields such as cwd, oauth and headersHelper. Anything else stays as it is.
+ * Writes a user file. An existing file keeps its mode and owner, and a symbolic link stays a link: the content goes to the target.
+ * A new file is created by atomicWriteFileSync, with mode 0600.
  */
-function claudeServersAfterRollback(
-  current: Record<string, unknown>,
-  accepted: ServerRecord[],
-  before: Record<string, unknown>,
-  userAfter: UserAfter,
-): Record<string, unknown> {
-  const next: Record<string, unknown> = { ...current };
-  const acceptedNames = new Set(accepted.map(record => record.name));
-  for (const name of acceptedNames) {
-    if (Object.hasOwn(before, name)) {
-      setOwnEntry(next, name, before[name]);
-    } else {
-      delete next[name];
-    }
+function writeUserFile(path: string, content: string | Uint8Array, snap: UserFileSnapshot | null): void {
+  if (snap === null) {
+    mkdirSync(dirname(path), { recursive: true });
+    atomicWriteFileSync(path, content);
+    return;
   }
-  for (const name of Object.keys(before)) {
-    if (acceptedNames.has(name) || !Object.hasOwn(current, name)) continue;
-    const afterHash = userAfter.claudeServers === null ? null : ownValue(userAfter.claudeServers, name);
-    const rewritten = rawEntryHash(current[name]) === afterHash && canonicalJson(current[name]) !== canonicalJson(before[name]);
-    if (rewritten) setOwnEntry(next, name, before[name]);
-  }
-  return next;
-}
-
-/** Writes the mcpServers of ~/.claude.json. Other keys of the file are kept. */
-function writeClaudeServers(path: string, servers: Record<string, unknown>): void {
-  const doc = existsSync(path) ? readJsonObjectStrict(path) : {};
-  const next: Record<string, unknown> = { ...doc };
-  if (Object.keys(servers).length > 0) {
-    next.mcpServers = servers;
-  } else {
-    delete next.mcpServers;
-  }
-  mkdirSync(dirname(path), { recursive: true });
-  atomicWriteJsonSync(path, next);
+  atomicReplaceUserFileSync(path, content, snap);
 }
 
 /** Writes a file back to its exact bytes from before apply, or removes it when it did not exist. */
-function restoreBytes(path: string, bytes: Buffer | null): void {
+function restoreBytes(path: string, bytes: Buffer | null, snap: UserFileSnapshot | null): void {
   if (bytes === null) {
     rmSync(path, { force: true });
     return;
   }
-  mkdirSync(dirname(path), { recursive: true });
-  atomicWriteFileSync(path, bytes);
-}
-
-/** The managed-server state as a JSON object, or null when there is no state file. */
-function parseManagedState(bytes: Buffer | null): Record<string, unknown> | null {
-  if (bytes === null) return null;
-  const parsed: unknown = JSON.parse(bytes.toString('utf-8'));
-  return isRecord(parsed) ? parsed : null;
-}
-
-/** The names the state lists as synced into this Claude MCP config. */
-function managedNamesFor(state: Record<string, unknown> | null, claudePath: string): string[] {
-  const byClaude = state?.managedServersByClaudeConfig;
-  if (!isRecord(byClaude)) return [];
-  const names = ownValue(byClaude, resolve(claudePath));
-  return Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [];
+  writeUserFile(path, bytes, snap);
 }
 
 /**
- * Undoes the user-scope records. The rollback reads every target and judges every record first; only then does it write, in
- * a fixed order: ~/.claude.json, config.toml, the managed-server state, the registry. A record is settled only after every write
- * has landed, and a record refused in one target is left alone in all of them, so a retry after the user fixes the refusal
- * goes through the same steps. The sync is never run here: it would rewrite the targets from the registry.
+ * Writes ~/.claude.json with its mcpServers set to `servers`, or without the key when null. The rest of the document is kept as
+ * it was read.
+ */
+function writeClaudeServers(
+  path: string,
+  doc: Record<string, unknown>,
+  servers: Record<string, unknown> | null,
+  snap: UserFileSnapshot | null,
+): void {
+  const next: Record<string, unknown> = { ...doc };
+  if (servers === null) {
+    delete next.mcpServers;
+  } else {
+    next.mcpServers = servers;
+  }
+  writeUserFile(path, `${JSON.stringify(next, null, 2)}\n`, snap);
+}
+
+/** The state of one user-scope target now: as before apply, as apply left it, or changed since. */
+type TargetState = 'before' | 'after' | 'other';
+
+/** Without a recorded state after apply (undefined) nothing is 'after'. */
+function stateOf(nowHash: string | null, beforeHash: string | null, afterHash: string | null | undefined): TargetState {
+  if (nowHash === beforeHash) return 'before';
+  if (afterHash !== undefined && nowHash === afterHash) return 'after';
+  return 'other';
+}
+
+/** The names whose entry now differs from the entry apply left: changed, added or removed. None without a recorded state after apply. */
+function namesChanged(now: Record<string, string>, after: Record<string, string> | undefined): string[] {
+  if (after === undefined) return [];
+  const names = new Set([...Object.keys(now), ...Object.keys(after)]);
+  return [...names].filter(name => ownValue(now, name) !== ownValue(after, name));
+}
+
+/** One refusal per changed name, or one for the whole target when no name differs. */
+function refusalsFor(target: string, names: string[] = []): RollbackRefusal[] {
+  if (names.length === 0) return [{ target, reason: 'changed-since-apply' }];
+  return names.map((name): RollbackRefusal => ({ target, name, reason: 'changed-since-apply' }));
+}
+
+/**
+ * Undoes the user-scope records, all or nothing. Every target is read and judged first: each one is before apply, as apply left
+ * it (after), or changed since (other). When one is changed, nothing is written and every record stays in the manifest. Otherwise
+ * the targets that are after go back to their state before apply, in the order ~/.claude.json, config.toml, the managed-server
+ * state, the registry; then all records are settled together. The sync is never run here: it would rewrite the targets from the
+ * registry.
  */
 function rollbackUserScope(
-  records: ServerRecord[],
+  records: UserServerRecord[],
   userBefore: UserBefore,
-  userAfter: UserAfter,
+  userAfter: UserAfter | undefined,
+  userBeforePath: string,
   result: RollbackResult,
   settled: Set<string>,
 ): void {
@@ -633,122 +663,50 @@ function rollbackUserScope(
   const codexPath = getCodexConfigPath();
   const claudePath = getClaudeMcpConfigPath();
 
-  // Phase 1: read every target and judge every record. Nothing is written here, so a target that cannot be read throws
-  // before the first write.
+  // Phase 1: read and judge every target. Nothing is written here, so a target that cannot be read throws before the first write.
   const registryBeforeBytes = decodeBytes(userBefore.registry);
   const registryBefore = registryOf(registryBeforeBytes);
-  const registryNowBytes = readBytesOrNull(registryPath);
-  const registryNow = registryOf(registryNowBytes);
-  const stateNowBytes = readBytesOrNull(statePath);
-  const codexNowBytes = readBytesOrNull(codexPath);
-  const claudeNow = readClaudeUserServersRawStrict();
-  const claudeNowNormalized = extractClaudeMcpRegistry({ mcpServers: claudeNow });
-  const claudeBeforeNormalized = extractClaudeMcpRegistry({ mcpServers: userBefore.claudeServers });
+  const registryFile = readFileNow(registryPath);
+  const stateFile = readFileNow(statePath);
+  const codexFile = readFileNow(codexPath);
+  const claudeSnap = userFileSnapshot(claudePath);
+  const claudeDoc: Record<string, unknown> = claudeSnap === null ? {} : readJsonObjectStrict(claudePath);
+  const claudeNow = isRecord(claudeDoc.mcpServers) ? claudeDoc.mcpServers : null;
 
-  const judged = records.map(record => {
-    const name = record.name;
+  const states = {
+    claude: stateOf(serversHash(claudeNow), serversHash(userBefore.claudeServers), userAfter?.claudeServers),
+    codex: stateOf(hashOrNull(codexFile.bytes), hashOrNull(decodeBytes(userBefore.codex)), userAfter?.codex),
+    registryState: stateOf(hashOrNull(stateFile.bytes), hashOrNull(decodeBytes(userBefore.registryState)), userAfter?.registryState),
+    registry: stateOf(hashOrNull(registryFile.bytes), hashOrNull(registryBeforeBytes), userAfter?.registry),
+  };
 
-    // The registry entry is what apply wrote, or what it was before apply (also when the entry is absent).
-    const registryNowEntry = ownEntry(registryNow, name);
-    const registryBeforeEntry = ownEntry(registryBefore, name);
-    const registryHash = registryNowEntry ? sha256Entry(registryNowEntry) : null;
-    const registryOk = registryHash === record.sha256After
-      || registryHash === (registryBeforeEntry ? sha256Entry(registryBeforeEntry) : null);
-
-    // The raw ~/.claude.json entry: what apply left, what it was before apply, or what the sync rewrote.
-    const claudeBefore = ownValue(userBefore.claudeServers, name);
-    const claudeNowRaw = ownValue(claudeNow, name);
-    const claudeNowHash = claudeNowRaw === null ? null : rawEntryHash(claudeNowRaw);
-    const claudeAfter = userAfter.claudeServers === null ? null : ownValue(userAfter.claudeServers, name);
-    const normalizedNow = ownEntry(claudeNowNormalized, name);
-    const normalizedNowHash = normalizedNow ? sha256Entry(normalizedNow) : null;
-    const normalizedBefore = ownEntry(claudeBeforeNormalized, name);
-    const normalizedBeforeHash = normalizedBefore ? sha256Entry(normalizedBefore) : null;
-    const claudeOk = canonicalJson(claudeNowRaw) === canonicalJson(claudeBefore)
-      || (claudeNowHash !== null && claudeNowHash === claudeAfter)
-      || normalizedNowHash === record.sha256After
-      || normalizedNowHash === normalizedBeforeHash;
-
-    return { record, registryOk, claudeOk };
-  });
-
-  for (const judgement of judged) {
-    const name = judgement.record.name;
-    if (!judgement.registryOk) result.refused.push({ target: 'mcp-registry', name, reason: 'changed-since-apply' });
-    if (!judgement.claudeOk) result.refused.push({ target: claudePath, name, reason: 'changed-since-apply' });
+  const refused: RollbackRefusal[] = [];
+  if (states.registry === 'other') {
+    refused.push(...refusalsFor(registryPath, namesChanged(entryHashes(registryOf(registryFile.bytes)), userAfter?.registryNames)));
   }
-  // A record refused in one target is not touched in any of them.
-  let accepted = judged.filter(judgement => judgement.registryOk && judgement.claudeOk).map(judgement => judgement.record);
-  let clean = accepted.length === records.length;
-
-  // Phase 2, step 1: ~/.claude.json, one write. The write is read back; a record whose entry did not land is refused here,
-  // before any other target is written.
-  const claudeNext = claudeServersAfterRollback(claudeNow, accepted, userBefore.claudeServers, userAfter);
-  if (canonicalJson(claudeNext) !== canonicalJson(claudeNow)) {
-    writeClaudeServers(claudePath, claudeNext);
-    const landed = readClaudeUserServersRawStrict();
-    const notLanded = accepted.filter(record => canonicalJson(ownValue(landed, record.name)) !== canonicalJson(ownValue(claudeNext, record.name)));
-    for (const record of notLanded) {
-      result.refused.push({ target: claudePath, name: record.name, reason: 'restore-not-verified' });
-    }
-    accepted = accepted.filter(record => !notLanded.includes(record));
-    clean = clean && notLanded.length === 0;
+  if (states.registryState === 'other') refused.push(...refusalsFor(statePath));
+  if (states.codex === 'other') refused.push(...refusalsFor(codexPath));
+  if (states.claude === 'other') {
+    refused.push(...refusalsFor(claudePath, namesChanged(entryHashes(claudeNow ?? {}), userAfter?.claudeNames)));
+  }
+  if (refused.length > 0) {
+    result.refused.push(...refused);
+    result.userBeforeFile = userBeforePath;
+    return;
   }
 
-  // Everything below depends on whether the rollback is clean. Only a clean rollback puts a target back to its bytes from before
-  // apply; otherwise the accepted records are undone one by one and the rest of the file is kept as the user has it.
-  const registryRestorable = clean && hashOrNull(registryNowBytes) === userAfter.registry;
-  const registryNext = registryRestorable ? registryBefore : registryAfterRollback(registryNow, accepted, registryBefore);
+  // Phase 2: every target is before or after apply. Only the ones after are written, back to their state before apply.
+  if (states.claude === 'after') writeClaudeServers(claudePath, claudeDoc, userBefore.claudeServers, claudeSnap);
+  if (states.codex === 'after') restoreBytes(codexPath, decodeBytes(userBefore.codex), codexFile.snap);
+  if (states.registryState === 'after') restoreBytes(statePath, decodeBytes(userBefore.registryState), stateFile.snap);
+  if (states.registry === 'after') restoreBytes(registryPath, registryBeforeBytes, registryFile.snap);
 
-  // Phase 2, step 2: config.toml. Unchanged since apply: its bytes from before apply. Otherwise only the managed block is synced
-  // to the registry as it is after rollback.
-  const codexRestorable = clean && hashOrNull(codexNowBytes) === userAfter.codex;
-  if (codexRestorable) {
-    restoreBytes(codexPath, decodeBytes(userBefore.codex));
-  } else {
-    const content = codexNowBytes === null ? '' : codexNowBytes.toString('utf-8');
-    const next = syncCodexConfigToml(content, registryNext);
-    if (next.changed) {
-      mkdirSync(dirname(codexPath), { recursive: true });
-      atomicWriteFileSync(codexPath, next.content);
-    }
-  }
-
-  // Phase 2, step 3: the managed-server state. Unchanged since apply: its bytes from before apply. Otherwise only the accepted
-  // names that were not managed before apply leave the list of this Claude config.
-  const stateRestorable = clean && hashOrNull(stateNowBytes) === userAfter.registryState;
-  if (stateRestorable) {
-    restoreBytes(statePath, decodeBytes(userBefore.registryState));
-  } else {
-    const beforeNames = managedNamesFor(parseManagedState(decodeBytes(userBefore.registryState)), claudePath);
-    const leaving = accepted.map(record => record.name).filter(name => !beforeNames.includes(name));
-    const state = parseManagedState(stateNowBytes);
-    const key = resolve(claudePath);
-    const byClaude = state?.managedServersByClaudeConfig;
-    if (state && leaving.length > 0 && isRecord(byClaude) && Array.isArray(ownValue(byClaude, key))) {
-      const names = ownValue(byClaude, key) as unknown[];
-      const kept = names.filter(name => !(typeof name === 'string' && leaving.includes(name)));
-      if (kept.length !== names.length) {
-        byClaude[key] = kept;
-        atomicWriteJsonSync(statePath, state);
-      }
-    }
-  }
-
-  // Phase 2, step 4: the registry, last. Unchanged since apply and clean: its bytes from before apply, or removed when there was no
-  // file. Otherwise the accepted records go back one by one.
-  if (registryRestorable) {
-    restoreBytes(registryPath, registryBeforeBytes);
-  } else if (canonicalJson(registryNext) !== canonicalJson(registryNow)) {
-    writeUnifiedMcpRegistry(registryNext);
-  }
-
-  // Phase 3: every write has landed. Settle the accepted records and report them.
-  for (const record of accepted) {
+  // Phase 3: every write has landed. All records are settled together and reported one by one.
+  for (const record of records) {
     settled.add(serverKey(record));
-    const hadRegistryEntry = ownEntry(registryBefore, record.name) !== null;
-    const hadClaudeEntry = ownValue(userBefore.claudeServers, record.name) !== null;
-    if (hadRegistryEntry || hadClaudeEntry) {
+    const hadEntry = Object.hasOwn(registryBefore, record.name)
+      || (userBefore.claudeServers !== null && Object.hasOwn(userBefore.claudeServers, record.name));
+    if (hadEntry) {
       result.reverted.push(record.name);
     } else {
       result.removed.push(record.name);
@@ -758,10 +716,13 @@ function rollbackUserScope(
 
 /**
  * Undoes one apply. A file whose bytes still match what apply wrote is restored
- * exactly. A server whose entry still matches its recorded hash is removed or
- * reverted. Anything changed since apply is refused and named; its record stays
- * in the manifest so a later rollback can retry it. A rollback that fails part-way
- * rewrites the manifest with the records it did not settle, so a retry is correct.
+ * exactly. A project server whose entry still matches its recorded hash is removed
+ * or reverted. User scope is all or nothing: when one of its four targets changed
+ * since apply, nothing is written and every user record stays in the manifest, with
+ * the changed targets named; otherwise every user target goes back to its state
+ * before apply. Anything else changed since apply is refused and named. A rollback
+ * that fails part-way leaves each target before or after apply, and rewrites the
+ * manifest with the records it did not settle, so a retry is correct.
  */
 export function rollbackMigration(id: string, projectRoot: string): RollbackResult {
   assertMigrationId(id);
@@ -772,12 +733,8 @@ export function rollbackMigration(id: string, projectRoot: string): RollbackResu
   const manifest = readManifest(manifestPath, id);
   const stateDir = stateDirFor(id);
   const entriesBefore = JSON.parse(readFileSync(join(stateDir, ENTRIES_BEFORE_FILE), 'utf-8')) as EntryBefore[];
-  const userRecords = manifest.servers.filter(server => server.scope === 'user');
+  const userRecords = manifest.servers.filter((server): server is UserServerRecord => server.scope === 'user');
   const userBefore = userRecords.length > 0 ? readUserBefore(stateDir) : null;
-  const userAfter = manifest.userAfter;
-  if (userRecords.length > 0 && (userBefore === null || userAfter === undefined)) {
-    throw new Error(`Unsupported migration manifest: ${manifestPath}`);
-  }
 
   const result: RollbackResult = {
     id,
@@ -833,7 +790,7 @@ export function rollbackMigration(id: string, projectRoot: string): RollbackResu
       }
     }
 
-    const projectRecords = manifest.servers.filter(server => server.scope === 'project');
+    const projectRecords = manifest.servers.filter((server): server is ProjectServerRecord => server.scope === 'project');
     if (!mcpFileUnchanged && projectRecords.length > 0) {
       rollbackProjectServers(projectRoot, projectRecords, entriesBefore, result, settledServers);
     }
@@ -842,8 +799,8 @@ export function rollbackMigration(id: string, projectRoot: string): RollbackResu
       settledFiles.add(mcpFile.path);
     }
 
-    if (userBefore !== null && userAfter !== undefined) {
-      rollbackUserScope(userRecords, userBefore, userAfter, result, settledServers);
+    if (userBefore !== null) {
+      rollbackUserScope(userRecords, userBefore, manifest.userAfter, join(stateDir, USER_BEFORE_FILE), result, settledServers);
     }
   } catch (error) {
     try {
