@@ -4,7 +4,8 @@
 // --mode pong|large|write|block, --kind K (tool call kind for write/block), --out FILE
 // (written when write permission is granted), --log FILE (one line per event),
 // --delay-ms N (first prompt waits N ms, then answers), --mode silent (never answers initialize),
-// --mode crash (writes to stderr and exits during the prompt), --mode refuse (answers with stopReason refusal).
+// --mode crash (writes to stderr and exits during the prompt), --mode refuse (answers with stopReason refusal),
+// --log-keys (with --log: one `keys` line with the *_API_KEY variables of its environment).
 import { appendFileSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
@@ -25,6 +26,9 @@ const record = (line) => {
 };
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 record(`pid ${process.pid}`);
+if (args.includes('--log-keys')) {
+  record(`keys ${JSON.stringify(Object.entries(process.env).filter(([name]) => name.endsWith('_API_KEY')))}`);
+}
 
 let nextRequestId = 1000;
 const awaitingClient = new Map();

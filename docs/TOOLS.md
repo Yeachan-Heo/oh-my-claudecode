@@ -1600,7 +1600,7 @@ Set `OMC_A2A_GUARD=1` on both instances to turn on the protected channel. The me
 
 ## ACP provider keys
 
-With `OMC_ENABLE_TOOLS=secrets`, an ACP adapter gets its provider key from the secrets store: `ANTHROPIC_API_KEY` for `claude`, `OPENAI_API_KEY` for `codex`, `GEMINI_API_KEY` for `gemini`, `OPENCODE_API_KEY` for `opencode`. The store entry must be an `env` entry named like the variable, and only that provider's adapter receives it. `omc acp doctor` reports a login file of an adapter and notes that the login takes precedence over the key.
+With `OMC_ENABLE_TOOLS=secrets`, an ACP adapter gets its provider key from the secrets store: `ANTHROPIC_API_KEY` for `claude`, `OPENAI_API_KEY` for `codex`, `GEMINI_API_KEY` for `gemini`, `OPENCODE_API_KEY` for `opencode`. The store entry must be an `env` entry named like the variable, and only that provider's built-in adapter receives it. An `acp.agents` entry in the project's `.omc/config.json` never receives a stored key, even under the alias of a built-in adapter. No stored key is added while a login file of that provider is present in the adapter's home (`.claude/.credentials.json` for `claude`, `.codex/auth.json` for `codex`, and so on). `omc acp doctor` reports the login file and says that a stored key is not added while it is present.
 
 ## Session Resources
 
