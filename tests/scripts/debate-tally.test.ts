@@ -507,6 +507,24 @@ describe('debate-tally verdict script', () => {
       expect(run.json.warnings.join(' ')).toContain('seat C');
     });
 
+    it('reads a REJECT list item as the veto even after an APPROVE line, and keeps a list remark after a REJECT line', () => {
+      const run = summaryRun(
+        {
+          ...base,
+          quorum: { met: true, valid: 4, blind_seats: [] },
+          seats: [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude'), seatOf('D', 'codex')],
+        },
+        {
+          'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n- VERDICT: REJECT because the cache key is unguarded.\n',
+          'rounds/r002_B.md': 'Seat A wrote:\n> VERDICT: APPROVE\n- **VERDICT: REJECT** (blocks until the guard exists)\n',
+          'rounds/r002_C.md': 'Drop it.\nVERDICT: REJECT\n- VERDICT: APPROVE once the guard exists.\n',
+          'rounds/r002_D.md': 'Part A is fine.\n- VERDICT: APPROVE for part A\n- VERDICT: REJECT for part B\n',
+        },
+      );
+      expect(run.json.seats.map((seat: { verdict: string }) => seat.verdict)).toEqual(['REJECT', 'REJECT', 'REJECT', 'REJECT']);
+      expect(run.json.counts).toMatchObject({ APPROVE: 0, REJECT: 4 });
+    });
+
     it('exits 4 and recommends nothing when one of the two votes comes from an unknown family', () => {
       const run = summaryRun(
         { ...base, quorum: { met: true, valid: 2, blind_seats: [] }, seats: [seatOf('A', 'codex'), seatOf('B', 'muse')] },

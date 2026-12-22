@@ -13,9 +13,11 @@ export function verdictWordOf(text) {
   let word = '';
   for (const [, prefix, found, rest] of text.matchAll(VERDICT_LINE)) {
     // A list item with words after its verdict word is a remark. It is skipped once an earlier line gave a verdict, so
-    // "VERDICT: REJECT" followed by "- VERDICT: APPROVE once X is fixed." stays REJECT. With no earlier verdict, the list
+    // "VERDICT: REJECT" followed by "- VERDICT: APPROVE once X is fixed." stays REJECT. A REJECT list item is never a
+    // remark: "VERDICT: APPROVE" followed by "- VERDICT: REJECT because X" gives the veto. With no earlier verdict, the list
     // item is the verdict like any other line, so "- VERDICT: REJECT because ..." alone still gives the veto.
-    if (prefix.includes('-') && word !== '' && rest.replace(/[ \t*_`.]/g, '') !== '') continue;
+    const remark = prefix.includes('-') && rest.replace(/[ \t*_`.]/g, '') !== '';
+    if (remark && word !== '' && found.toUpperCase() !== 'REJECT') continue;
     word = found.toUpperCase();
   }
   return word;
