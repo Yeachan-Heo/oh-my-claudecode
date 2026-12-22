@@ -77,7 +77,7 @@
  * LONG_LINE.
  *
  * Binding prohibitions (OMC_JEV_COMPACT_BINDING=active; any mode). When the built-in summary runs, the blocks of the user's rows that carry a prohibition marker
- * (OMC_JEV_COMPACT_BINDING_MARKERS; default: do not, don't, never, must not) are written before it runs to <state dir>/compaction-binding/<session>--<agent or main>.json:
+ * (OMC_JEV_COMPACT_BINDING_MARKERS; default: do not, don't, never, must not) are written before it runs to <state dir>/compaction-binding/<session>.<agent or main>.json:
  * the newest 40, each cut to 300 characters, none that secret masking would change. scripts/lib/jev-compaction-state.mjs puts them into the context of the next
  * SessionStart and removes the file. The record gets `binding_saved` (the count of blocks written).
  *
@@ -291,6 +291,7 @@ import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PR
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
 import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TTL_S, STEP_LABEL_MAX_PER_SESSION, STEP_LABEL_MAX_WAITING, STEP_LABEL_MIN_GAP_MS, STEP_LABEL_MODEL, STEP_LABEL_ROW_PREFIX, cacheWarmDue, cacheWarmIntervalMs, cacheWarmMiss, cacheWriteFiveMinutes, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, requestBodyOf, requestCompressFile, stepBatchOf, stepLabelOf, stepLabelPrompt, toolResultsOf } from '../scripts/lib/omc-compaction-extras.mjs';
 import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
+import { memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText } from '../scripts/lib/omc-compaction-extras.mjs';
 import { STEP_SUMMARY_FIELD_CHARS, STEP_SUMMARY_MODEL, summarizeCells } from '../scripts/lib/jev-step-summary.mjs';
 import { compressedMarker, cutToolOutput } from '../scripts/lib/tool-output-cut.mjs';
 
@@ -687,15 +688,15 @@ const PRELUDES_MAX = 4;
 // .env name ends before such a delimiter, a glob or backup mark (* ~ #) or a dot that ends a sentence
 // (`/repo/.env:2:` of grep, "edit .env, then", "in `.env`."), not before a slash (a `.env/` directory). Every prefix
 // and suffix is bounded, so the check stays linear.
+// The match starts at the anchor; the bounded prefix before it is checked with a lookbehind, so an input with
+// millions of boundary characters and no secret path does not scan 80 characters from each of them.
 const SECRET_START = String.raw`(?:^|[\s"'\x60\\/=;|&<>()[\]{},:@*])`;
 const SECRET_BOUNDARY = String.raw`[\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_NAME = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_FILE = String.raw`[^\s"'\x60\\/;|&<>()[\]{},:]`;
 const SECRET_ENV = String.raw`\.env(?:rc)?(?:[._-](?!example(?![a-z0-9]))[a-z0-9]+){0,4}(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
-// `SECRET_START` + a bounded prefix before an anchor: the same match read from the anchor itself, so the scan finds the
-// anchor first and only checks the bounded prefix there instead of backtracking the prefix from every boundary in the text.
-const boundedBefore = (anchor, prefix) =>
-  `${anchor}(?:(?<=${SECRET_BOUNDARY}${prefix}${anchor})|(?<=^${prefix}${anchor}))`;
+const boundedBefore = (anchor, prefix, next = '') =>
+  `${anchor}${next ? `(?=${next})` : ''}(?:(?<=${SECRET_BOUNDARY}${prefix}${anchor})|(?<=^${prefix}${anchor}))`;
 const PATH_PREFIX = String.raw`[^\s"'\\/]{0,80}`;
 const SSH_ANCHOR = String.raw`\.ssh`;
 const AWS_ANCHOR = String.raw`\.aws`;
@@ -712,7 +713,7 @@ const SECRET_PATH = new RegExp([
   `${boundedBefore('netrc', `${SECRET_NAME}{0,80}[._]`)}${String.raw`\b`}`,
   `${SECRET_START}${SECRET_ENV}`,
   // a named env file (prod.env, backup.env, my-app.env, x_1.env); its prefix has no dot, so code such as ctx.app.env is not one
-  `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX)}${SECRET_ENV}`,
+  `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX, String.raw`\.env`)}${SECRET_ENV}`,
 ].join('|'), 'i');
 // Fields that name a path or run a command, in any tool (built-in or MCP).
 const PATH_FIELDS = ['file_path', 'notebook_path', 'path', 'command'];
@@ -767,10 +768,13 @@ export function isLoopbackJevEndpoint(endpoint) {
   return (url.protocol === 'http:' || url.protocol === 'https:') && (url.hostname === '127.0.0.1' || url.hostname === '[::1]');
 }
 
-/** Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point: a key or a loopback endpoint enables it. */
-export function pointMode(raw, key, endpoint) {
+/**
+ * Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point: a key or a loopback endpoint enables it.
+ * strict is OMC_JEV_SESSION_STRICT=1, the same two readings as parseJevEnv: released (default) and strict.
+ */
+export function pointMode(raw, key, endpoint, strict = false) {
   const value = String(raw ?? '').trim();
-  if ((!key && !isLoopbackJevEndpoint(endpoint)) || value === 'off') return 'off';
+  if ((!key && !isLoopbackJevEndpoint(endpoint)) || (strict ? value.toLowerCase() : value) === 'off') return 'off';
   let listed = false;
   let active = false;
   let off = false;
@@ -780,16 +784,23 @@ export function pointMode(raw, key, endpoint) {
     if (!token) continue;
     const colon = token.lastIndexOf(':');
     const name = colon === -1 ? token : token.slice(0, colon);
+    const suffix = colon === -1 ? '' : token.slice(colon + 1);
+    const offSuffix = suffix.trim().toLowerCase(); // `point: off` is off, with the spaces trimmed as parseJevEnv does
+    const modifier = strict ? offSuffix : suffix.toLowerCase();
+    // Strict: only active, shadow and off are modifiers; an entry with any other suffix is ignored (as parseJevEnv).
+    if (strict && colon !== -1 && !['active', 'shadow', 'off'].includes(modifier)) continue;
     if (name !== POINT) continue;
-    explicitShadow = colon !== -1 && token.slice(colon + 1) === 'shadow';
-    if (colon !== -1 && token.slice(colon + 1).trim().toLowerCase() === 'off') {
+    explicitShadow = modifier === 'shadow';
+    if (offSuffix === 'off') {
       off = true;
       active = false;
       continue;
     }
     off = false;
     listed = true;
-    if (colon !== -1 && token.slice(colon + 1) === 'active') active = true;
+    // Strict: the last entry of the name decides, so a bare entry after point:active clears the activation.
+    if (modifier === 'active') active = true;
+    else if (strict) active = false;
   }
   if (off || !listed) return 'off';
   if (explicitShadow) active = false;
@@ -935,7 +946,7 @@ export const blockedReasonOf = ($, cfg) => blockedReason($, cfg, Date.now(), und
 export const admissionForTests = { admit: admitRequest, giveBack: releaseAdmission, settled: () => session.sharedQueue };
 
 // The variables that decide the mode of the point: readConfig fills them from the settings first, and the gap check below leaves them out.
-const MODE_ENV_KEYS = new Set(['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT']);
+const MODE_ENV_KEYS = new Set(['OMC_JEV', 'OMC_JEV_SESSION_STRICT', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT']);
 // A variable takes the settings value when the process leaves it unset, or sets a Jev variable (OMC_JEV*) to an empty string. The key is not such a
 // variable: TYPESAFE_API_KEY does not start with OMC_JEV, so a blank key stays blank whatever the endpoint is (the same rule as jevEnvironment in
 // src/hooks/jev/live-state.ts, which takes the settings value for every other blank Jev variable).
@@ -947,6 +958,7 @@ const takesSettingsValue = (name, value) => value === undefined || (value === ''
 export async function readConfig($) {
   const env = {
     OMC_JEV: await $.env.get('OMC_JEV'),
+    OMC_JEV_SESSION_STRICT: await $.env.get('OMC_JEV_SESSION_STRICT'),
     TYPESAFE_API_KEY: await $.env.get('TYPESAFE_API_KEY'),
     OMC_JEV_ENDPOINT: await $.env.get('OMC_JEV_ENDPOINT'),
     OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
@@ -1047,7 +1059,7 @@ export async function readConfig($) {
     }
   }
   // Short-circuit: if mode is 'off' after filling from settings, don't read the other settings.
-  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT);
+  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT, String(env.OMC_JEV_SESSION_STRICT ?? '').trim() === '1');
   // Every other variable that is a gap (the options of the stages, the breaker and the shared request limit) is read from the settings too, also when
   // the mode stands in the process environment: the first read may have been skipped for them. The mode's variables are not refilled here.
   const gaps = Object.keys(env).filter((name) => takesSettingsValue(name, env[name]) && !MODE_ENV_KEYS.has(name));
@@ -1650,7 +1662,15 @@ async function admitRequest($, cfg, deadline) {
   if (cfg.maxRequests && session.requests >= cfg.maxRequests) return { skip: { mode: 'process-cap' } };
   session.requests++;
   const admission = {};
-  const outcome = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
+  let outcome = {};
+  if (cfg.shared) {
+    const remaining = deadline - Date.now();
+    const expired = { expired: true };
+    const step = await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), expired, Math.min(SHARED_OP_MS, remaining));
+    // A step bounded by the decision deadline that expires reached that deadline even when its timer fires a millisecond
+    // early: no request may go out without its admission. A step that used its full SHARED_OP_MS budget still fails open.
+    outcome = step === expired ? (remaining <= SHARED_OP_MS ? { skip: { mode: 'deadline' } } : {}) : step;
+  }
   // The deadline comes first: a refusal of the shared step that is answered after the deadline has passed is a deadline, so decide falls back to the timeout.
   const skip = Date.now() >= deadline ? { mode: 'deadline' } : outcome.skip;
   if (skip) {
@@ -4669,6 +4689,8 @@ async function sessionStart($, e, next) {
   try {
     if ((await $.env.get('OMC_CUT_COMMAND')) === '1') $.command.register({ name: 'cut', description: 'Remove message groups from context', argumentHint: 'list | <n>[-<m>][,<n>...] | confirm | clear' });
   } catch { /* no command API: /cut stays out */ }
+  // A new session starts a new cycle of the facts before a compaction.
+  session.memoryFlushed = false;
   return next(e);
 }
 
@@ -5058,7 +5080,7 @@ async function keepBinding($, cfg, record, messages) {
       return text;
     }
     if (!cfg.bindingDir || !record.session_id) return '';
-    const path = `${cfg.bindingDir}/${safeName(record.session_id)}--${record.agent_id ? safeName(record.agent_id) : 'main'}.json`;
+    const path = `${cfg.bindingDir}/${safeName(record.session_id)}.${record.agent_id ? safeName(record.agent_id) : 'main'}.json`; // the reader's bindingPath in scripts/lib/jev-compaction-state.mjs
     const settled = await withDeadline($, $.fs.write(path, JSON.stringify({ ts: record.ts, blocks })), HOST_MS);
     if ('value' in settled) record.binding_saved = blocks.length;
   } catch { /* the summary runs without the file */ }
