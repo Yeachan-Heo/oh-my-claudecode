@@ -251,6 +251,8 @@ export class DebugSession {
 
 let active: DebugSession | null = null;
 let cleanupTimer: ReturnType<typeof setInterval> | null = null;
+/** True from beginSessionStart until the started session is set active or the start is released. */
+let sessionStarting = false;
 let shuttingDown = false;
 /** Disposals that were started without an await, such as the idle check's, so shutdown can wait for them too. */
 const disposals = new Set<Promise<void>>();
@@ -293,10 +295,11 @@ export function requireSession(): DebugSession {
 }
 
 /**
- * Before a launch or an attach: refuses when a live session exists, and forgets a dead one.
- * @throws Error when a live session is still open.
+ * Before a launch or an attach: refuses when a live session exists or another start is in flight, and forgets a dead one.
+ * @throws Error when a live session is still open or a start is already in flight.
  */
 export function assertNoLiveSession(): void {
+  if (sessionStarting) throw new Error('A debug session is already starting. Wait for it to finish before launching another.');
   if (!active) return;
   if (active.isLive) {
     throw new Error(`Debug session ${active.id} is still active. Terminate it before launching another.`);
@@ -306,11 +309,23 @@ export function assertNoLiveSession(): void {
   clearCleanupTimer();
 }
 
+/** Reserve the one session slot across the asynchronous adapter startup. @throws Error as assertNoLiveSession does. */
+export function beginSessionStart(): void {
+  assertNoLiveSession();
+  sessionStarting = true;
+}
+
+/** Release a startup reservation when the adapter could not be opened. */
+export function releaseSessionStart(): void {
+  sessionStarting = false;
+}
+
 /**
  * Make `session` the current one and start the idle check.
  * @throws Error when another session is live. `session` is closed then, so a racing launch cannot leak its adapter.
  */
 export function setActiveSession(session: DebugSession): void {
+  sessionStarting = false;
   if (shuttingDown) {
     retireSession(session);
     throw new Error('Debug sessions are shutting down. Launch is refused.');
