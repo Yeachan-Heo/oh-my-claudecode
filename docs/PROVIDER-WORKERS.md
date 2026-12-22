@@ -224,7 +224,7 @@ A task file that exists but is not valid JSON (an empty file included) or is val
 
 - Sources: one link (`name`, `base_url`, `protocol`, `models`, or `payload` as JSON or base64url JSON, or `manifest`), `--manifest URL` (https, no redirects, 10 s, 128 KiB) or `--file PATH`.
 - A key is never read from the input. An `api_key` field in a link, payload or manifest is refused. Give the key with `--key-env NAME` or `--key-file PATH` (providers), or `--key-slot N` (endpoints).
-- The preview prints the address, protocol and models as given, so a value with a control or format character (CR, ESC, bidi marks) is refused, and `base_url` must be printable ASCII (an internationalised host goes in punycode).
+- The preview prints the address, protocol and models as given, so a value with a control or format character (CR, ESC, bidi marks) is refused, and `base_url` must be printable ASCII with no space (an internationalised host goes in punycode).
 - A providers file with one profile and no `defaultProfile` keeps that profile selected: when a second profile is imported, the same write names the existing profile as `defaultProfile`.
 - Protocols: `anthropic_messages` (no `wireApi`), `openai_chat_completions` (`wireApi: chat-completions`), `openai_responses` (`wireApi: responses`). Gemini protocols are refused.
 - Models: `opus:ID,sonnet:ID,haiku:ID`, or one model for every tier, or several models with `--opus`, `--sonnet` and optionally `--haiku`.

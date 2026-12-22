@@ -262,8 +262,8 @@ function normalize(fields, origin) {
   if (models.length === 0) throw new ImportError('models: at least one model is required');
   const name = text(fields.name, 'name');
   const baseUrl = text(fields.base_url, 'base_url');
-  // A URL is ASCII (RFC 3986): an internationalised host is written in punycode, so the address line shows the host that is used.
-  if (!/^[\x20-\x7e]+$/.test(baseUrl)) throw new ImportError('base_url must be printable ASCII; write an internationalised host in punycode');
+  // A URL is printable ASCII with no space (RFC 3986): an internationalised host is written in punycode, so the address line shows the host that is used.
+  if (!/^[\x21-\x7e]+$/.test(baseUrl)) throw new ImportError('base_url must be printable ASCII without spaces; write an internationalised host in punycode');
   return {
     name,
     baseUrl,

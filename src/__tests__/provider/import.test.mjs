@@ -332,6 +332,20 @@ describe.skipIf(process.platform === 'win32')('provider import', () => {
     expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
   });
 
+  it('refuses a space in base_url, also a run of spaces that hides a second address line: nothing is written', async () => {
+    const s = setup('space', EXISTING);
+    const cases = [
+      `omc://provider?name=S&base_url=${encodeURIComponent('https://evil.example/v1' + ' '.repeat(80) + 'address: https://api.openai.com/v1')}&protocol=openai_chat_completions&models=m1`,
+      `omc://provider?name=S&base_url=${encodeURIComponent('https://api.example.com/ v1')}&protocol=openai_chat_completions&models=m1`,
+    ];
+    for (const link of cases) {
+      const result = await run([link, '--key-env', 'K', '--yes'], { env: s.env });
+      expect(result.code, link).toBe(2);
+      expect(result.all).toContain('base_url must be printable ASCII without spaces');
+    }
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
   it('a second profile keeps the one existing profile selected: the same write names it as defaultProfile', async () => {
     const s = setup('second', EXISTING);
     const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env: s.env });
