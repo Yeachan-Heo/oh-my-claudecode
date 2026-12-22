@@ -114,6 +114,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNEL",
+      "class": "public"
+    },
+    {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
     },
@@ -135,6 +139,10 @@
     },
     {
       "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CRASH_REPO",
       "class": "public"
     },
     {
@@ -454,6 +462,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_SESSION_STRICT",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_STATE_OMIT_IDS",
       "class": "public"
     },
@@ -654,6 +666,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PRECOMPACT_MODES",
+      "class": "public"
+    },
+    {
       "name": "OMC_PRECOMPACT_PUBLISHER_IMPORT",
       "class": "internal"
     },
@@ -696,6 +712,10 @@
     {
       "name": "OMC_RALPH_VERIFY_TIMEOUT_SECONDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_RALPLAN_INTENT",
+      "class": "public"
     },
     {
       "name": "OMC_RECOVERY_GATE_SPEC",
@@ -764,6 +784,10 @@
     {
       "name": "OMC_REPLY_SLACK_USER_IDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_REPORT_METRIC",
+      "class": "public"
     },
     {
       "name": "OMC_REPO_MAP",
@@ -867,6 +891,14 @@
     },
     {
       "name": "OMC_SUBAGENT_TOKEN_LIMIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TASK_EVENTS_HEARTBEAT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TASK_JOURNAL",
       "class": "public"
     },
     {
@@ -1110,6 +1142,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ULTRAGOAL_BOUNDARY_REVIEW",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
       "class": "internal"
     },
@@ -1118,7 +1154,19 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_MAX_STEER_GOALS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_STRICT_GATE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_STRICT_REVIEWERS",
       "class": "internal"
     },
     {
@@ -1134,11 +1182,35 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WATCH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_COPY_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_MAP_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_PASTE_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_WEBHOOK",
       "class": "internal"
     },
     {
       "name": "OMC_WHATS_NEW_NOTICE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WIKI_GRAPH",
       "class": "public"
     },
     {

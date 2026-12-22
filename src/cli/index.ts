@@ -12,6 +12,7 @@
  */
 
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { Command, CommanderError, Option } from 'commander';
 import chalk from 'chalk';
 import { join } from 'path';
@@ -53,6 +54,7 @@ import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
+import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { kmCommand } from './commands/km.js';
@@ -70,10 +72,18 @@ import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import {
+  backupCompareCommand,
+  backupExportCommand,
+  backupReceiptCommand,
+  backupRestoreCommand,
+  backupVerifyCommand,
+} from './commands/backup.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
@@ -101,6 +111,8 @@ import { rtkCheckCommand } from './commands/rtk-check.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
+import { webchatCommand } from './commands/webchat.js';
+import { watchCommand } from './commands/watch.js';
 import { sshCommand } from './commands/ssh.js';
 import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
@@ -164,6 +176,7 @@ function warnDeprecatedCommand(name: string, replacement?: string): void {
 }
 
 const program = new Command();
+installCrashHandlers('cli');
 
 // Win32 platform warning - OMC requires tmux which is not available on native Windows
 warnIfWin32();
@@ -1490,6 +1503,60 @@ Examples:
     process.exit(exitCode);
   });
 
+// Copy of the OMC state and configuration: export, verify, restore, compare (no switch).
+const backupCmd = program
+  .command('backup')
+  .description('Export, verify, restore and compare a copy of the OMC state and configuration');
+
+backupCmd
+  .command('export')
+  .description('Write an archive of the OMC state and configuration (secrets masked by default)')
+  .requiredOption('--out <file>', 'Archive file to create (an existing file is not overwritten)')
+  .option('--include-logs', 'Include the logs directory')
+  .option('--include-secrets', 'Keep notification tokens, webhook URLs and API keys unmasked')
+  .addHelpText('after', `
+Examples:
+  $ omc backup export --out ~/omc-backup.ndjson
+  $ omc backup export --out ~/omc-backup.ndjson --include-logs`)
+  .action(async (options) => {
+    process.exit(await backupExportCommand({
+      out: options.out,
+      includeLogs: options.includeLogs,
+      includeSecrets: options.includeSecrets,
+    }));
+  });
+
+backupCmd
+  .command('verify <file>')
+  .description('Check an archive: its chain, its seal and every record hash (exit 1 on any failure)')
+  .option('--expected-sha256 <hex>', 'Also require this archive_sha256')
+  .action(async (file, options) => {
+    process.exit(await backupVerifyCommand(file, { expectedSha256: options.expectedSha256 }));
+  });
+
+backupCmd
+  .command('restore <file>')
+  .description('Restore an archive into a new empty directory (a dry run unless --execute is given)')
+  .requiredOption('--destination <dir>', 'Directory to restore into: absent or empty, never the active state root')
+  .option('--execute', 'Write the files; without it only the plan is printed')
+  .action(async (file, options) => {
+    process.exit(await backupRestoreCommand(file, { destination: options.destination, execute: options.execute }));
+  });
+
+backupCmd
+  .command('receipt <dir>')
+  .description('Print whether a restore into a directory is verified, incomplete or absent (exit 0 only when verified)')
+  .action(async (dir) => {
+    process.exit(await backupReceiptCommand(dir));
+  });
+
+backupCmd
+  .command('compare <a> <b>')
+  .description('Compare two archives or restored directories by SHA-256 and print added, removed and changed paths as JSON')
+  .action(async (a, b) => {
+    process.exit(await backupCompareCommand(a, b));
+  });
+
 // Local decision server for the Jev judgment points: models and their files (nothing is fetched except by download).
 const jevOnnxCmd = program
   .command('jev-onnx')
@@ -1853,18 +1920,29 @@ program
 
 program
   .command('tasks [words...]')
-  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file] (opt-in: OMC_TASK_LIST=1)')
+  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file], events tail|export|prune|serve (opt-in: OMC_TASK_LIST=1; the event journal: OMC_TASK_JOURNAL=1)')
   .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
   .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
   .option('--json', 'Print the lists as JSON')
+  .option('--since <n>', 'events tail: the checkpoint to read after (default 0)')
+  .option('--limit <n>', 'events tail: at most this many records per read (1 to 10000, default 1000)')
+  .option('--follow', 'events tail: keep printing new records every second')
+  .option('--exit-on-stdin-eof', 'events tail with --follow: stop when stdin closes')
+  .option('--port <n>', 'events serve: the loopback port (0 picks a free one, default 0)')
   .action(async (words: string[], options) => {
     const { tasksCommand } = await import('./commands/tasks.js');
     const result = await tasksCommand(words, {
       session: options.session,
       agent: options.agent,
       json: options.json ?? false,
+      since: options.since,
+      limit: options.limit,
+      follow: options.follow ?? false,
+      exitOnStdinEof: options.exitOnStdinEof ?? false,
+      port: options.port,
     });
-    console.log(result.stdout);
+    if (result.stdout !== '') console.log(result.stdout);
+    if (result.stderr) console.error(result.stderr);
     process.exitCode = result.code;
   });
 
@@ -1906,6 +1984,34 @@ program
  * Deep-interview generates PRD, ralph loop executes tasks,
  * auto-hardening phase, terminates after clean waves.
  */
+const crashCmd = program
+  .command('crash')
+  .description('Crash journal of hooks, the MCP server and the CLI (written with OMC_CRASH_LOG=1)');
+
+crashCmd
+  .command('list')
+  .description('Group recorded crashes by signature')
+  .option('--json', 'Output as JSON')
+  .action((options) => {
+    crashListCommand({ json: Boolean(options.json) });
+  });
+
+crashCmd
+  .command('report <signature>')
+  .description('Show the sanitized text of one crash; with --confirm, file a GitHub issue')
+  .option('--confirm <hash>', 'First 12 characters of the sha256 that the preview prints')
+  .action((signature: string, options) => {
+    process.exitCode = printCrashReport(crashReportCommand(signature, { confirm: options.confirm as string | undefined }));
+  });
+
+crashCmd
+  .command('show <signature>')
+  .description('Show every recorded row of one signature')
+  .option('--json', 'Output as JSON')
+  .action((signature: string, options) => {
+    process.exitCode = crashShowCommand(signature, { json: Boolean(options.json) });
+  });
+
 program
   .command('ralphthon')
   .description('Autonomous hackathon lifecycle: interview -> execute -> harden -> done')
@@ -1936,6 +2042,21 @@ program
   .addHelpText('after', `\n${ULTRAGOAL_HELP}`)
   .action(async (args: string[]) => {
     await ultragoalCommand(args);
+  });
+
+/**
+ * Extragoal command - External review gate: a reviewer from another model family judges the branch diff
+ */
+program
+  .command('extragoal')
+  .description('External review gate for a finished branch (see omc extragoal help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'extragoal subcommand arguments')
+  .addHelpText('after', `\n${EXTRAGOAL_HELP}`)
+  .action(async (args: string[]) => {
+    await extragoalCommand(args);
   });
 
 /**
@@ -1993,6 +2114,8 @@ program.addCommand(rtkCheckCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
+program.addCommand(webchatCommand());
+program.addCommand(watchCommand());
 program.addCommand(sshCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
