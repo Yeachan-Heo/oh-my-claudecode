@@ -181,7 +181,7 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('200000');
     });
 
-    it('describes each tier with its own window and leaves the other tiers on their own model', () => {
+    it('describes each tier with its own window; both window variables take the smallest tier window', () => {
       const base = fixture('tiers', {
         models: { sonnet: { id: 'glm-5' }, haiku: { id: 'fixture-small', contextWindow: 128000 }, default: 'sonnet' },
         cache: fixtureCache({ 'glm-5': { context: 1000000 } }),
@@ -189,7 +189,8 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       const e = sessionEnv(base);
       expect(e.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION).toContain('context 1000000 tokens');
       expect(e.ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION).toContain('context 128000 tokens');
-      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('1000000');
+      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('128000');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('128000');
     });
 
     it('ignores a cache whose projection version is older or whose stamp is not a valid time', () => {
