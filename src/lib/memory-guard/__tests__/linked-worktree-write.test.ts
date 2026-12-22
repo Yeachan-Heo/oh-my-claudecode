@@ -62,7 +62,8 @@ describe('memory guard writes from a linked worktree', () => {
   const storedNotes = (): StoredNote[] =>
     JSON.parse(readFileSync(getWorktreeProjectMemoryPath(main), 'utf-8')).customNotes ?? [];
 
-  const addNote = () => projectMemoryAddNoteTool.handler({ category: 'deploy', content: FRIDAY, workingDirectory: linked });
+  // The category matches the wiki page's default category ('reference'): verdict.ts selectCandidates compares only candidates that share a tag or the category.
+  const addNote = () => projectMemoryAddNoteTool.handler({ category: 'reference', content: FRIDAY, workingDirectory: linked });
   const addWikiPage = () => wikiAddTool.handler({
     title: 'Deploy schedule',
     content: THURSDAY,

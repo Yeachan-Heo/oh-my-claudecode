@@ -124,7 +124,8 @@ describe('memory-write-guard hook (native memory files)', () => {
     mkdirSync(join(root, '.omc', 'rules'), { recursive: true });
     writeFileSync(join(root, '.omc', 'rules', 'no-force-push.md'), "---\ncondition: 'git\\s+push\\s+.*--force'\naction: deny\n---\nNever force push.\n");
 
-    const output = run({ tool_name: 'Write', tool_input: { file_path: memoryFile('a.md'), content: 'git push --force origin main' } }, '1', { OMC_CONTENT_RULES: '1' });
+    // The content rules run only for a call with a session id (scripts/lib/content-rules.mjs, openContentRules returns null without one).
+    const output = run({ session_id: 'ses-memory-write-guard', tool_name: 'Write', tool_input: { file_path: memoryFile('a.md'), content: 'git push --force origin main' } }, '1', { OMC_CONTENT_RULES: '1' });
 
     expect(output).toMatchObject({ permissionDecision: 'deny' });
     expect(output.permissionDecisionReason).not.toContain('bl-badregex');
