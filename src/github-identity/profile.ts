@@ -8,6 +8,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { z } from 'zod';
+import { tokenVariableForHost } from '../lib/github-view-auth.js';
 import { NO_HOOK_BUDGET_MS, secretsEnvironment } from '../notifications/secrets-helper.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 
@@ -16,6 +17,8 @@ const BOT_TOKEN_NAME = 'OMC_GITHUB_BOT_TOKEN';
 /** gh reads these in its own precedence; a profile replaces them, so the caller's login cannot leak into its runs. */
 const TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const;
 const PROFILE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+/** A pat profile has no API base URL, so its token belongs to github.com. */
+const PAT_HOST = 'github.com';
 
 const profileId = z
   .string()
@@ -82,7 +85,7 @@ export function ghConfigDirFor(profile: GithubProfile, configDir: string = getCl
 export function identityEnv(
   profile: GithubProfile,
   configDir: string = getClaudeConfigDir(),
-): { GH_CONFIG_DIR: string; GH_TOKEN?: string } {
+): { GH_CONFIG_DIR: string; GH_TOKEN?: string; GH_ENTERPRISE_TOKEN?: string } {
   const dir = ghConfigDirFor(profile, configDir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
@@ -91,7 +94,8 @@ export function identityEnv(
   if (!token) {
     throw new Error(`githubIdentity: ${BOT_TOKEN_NAME} is not set, so the pat profile "${profile.profileId}" has no token`);
   }
-  return { GH_CONFIG_DIR: dir, GH_TOKEN: token };
+  // The variable is the one gh reads the token of PAT_HOST from, the same rule the reads of readIdentity use.
+  return { GH_CONFIG_DIR: dir, [tokenVariableForHost(PAT_HOST)]: token };
 }
 
 /**

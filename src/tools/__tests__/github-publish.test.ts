@@ -339,4 +339,54 @@ describe.skipIf(IS_WINDOWS)('github_publish and github_identity_status', () => {
     expect(calls().filter((call) => call.args[0] === 'issue')).toEqual([]);
   });
 
+  // The stand-in token reply of the GitHub App API: one repository, the asked-for permission.
+  const mintReply = (repository: string): Response =>
+    new Response(
+      JSON.stringify({ token: 'ghs_app_token', permissions: { contents: 'read' }, repositories: [{ full_name: repository }] }),
+      { status: 201, headers: { 'content-type': 'application/json' } },
+    );
+
+  it('github_view of an app-installation profile mints one token per fetch and gh reads with that token', async () => {
+    writeConfig({ githubIdentity: { profileId: 'app', kind: 'app-installation', appId: 123, installationId: 77, permissions: { contents: 'read' } } });
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', async (url: string | URL | Request) => {
+      requests.push(String(url));
+      return mintReply('acme/widgets');
+    });
+    try {
+      const result = await tool('github_view').handler({ kind: 'issue', number: 1, repo: 'acme/widgets' });
+      expect(result.isError).toBeFalsy();
+      expect(requests).toEqual(['https://api.github.com/app/installations/77/access_tokens']);
+      expect(calls().at(-1)).toMatchObject({
+        args: ['issue', 'view', '1', '--repo', 'acme/widgets'],
+        configDir: profileDir('app'),
+        token: 'ghs_app_token',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('github_view of an enterprise app profile mints from its own API host and refuses a repository on github.com', async () => {
+    writeConfig({
+      githubIdentity: { profileId: 'app', kind: 'app-installation', appId: 123, installationId: 77, permissions: { contents: 'read' }, apiBaseUrl: 'https://ghe.corp/api/v3' },
+    });
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', async (url: string | URL | Request) => {
+      requests.push(String(url));
+      return mintReply('acme/widgets');
+    });
+    try {
+      const refused = await tool('github_view').handler({ kind: 'issue', number: 1, repo: 'github.com/acme/widgets' });
+      expect(refused.isError).toBe(true);
+      expect(requests).toEqual([]);
+      const result = await tool('github_view').handler({ kind: 'issue', number: 1, repo: 'ghe.corp/acme/widgets' });
+      expect(result.isError).toBeFalsy();
+      expect(requests).toEqual(['https://ghe.corp/api/v3/app/installations/77/access_tokens']);
+      expect(calls().at(-1)).toMatchObject({ args: ['issue', 'view', '1', '--repo', 'ghe.corp/acme/widgets'], configDir: profileDir('app') });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
 });
