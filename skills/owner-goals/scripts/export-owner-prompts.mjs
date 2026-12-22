@@ -57,17 +57,17 @@ export function parseOptions(argv) {
   return { out: resolve(values.out), days, start: values.start, end: values.end, since: values.since, entrypoints };
 }
 
-// Local midnight of a YYYY-MM-DD day, in epoch milliseconds.
-function localMidnight(day) {
+// Local midnight of a YYYY-MM-DD day, moved by `addDays`, in epoch milliseconds. The window ends at the midnight after --end, so --end is inside it.
+function localMidnight(day, addDays = 0) {
   const [year, month, date] = day.split('-').map(Number);
-  return new Date(year, month - 1, date).getTime();
+  return new Date(year, month - 1, date + addDays).getTime();
 }
 
 export function windowOf(options, now) {
   if (!options.start) return { lower: now - options.days * DAY_MS, upper: Infinity, label: `last ${options.days} days` };
   const lower = localMidnight(options.start);
-  const upper = localMidnight(options.end);
-  if (upper <= lower) throw new Error('--end must be after --start');
+  const upper = localMidnight(options.end, 1);
+  if (upper <= lower) throw new Error('--end must not be before --start');
   return { lower, upper, label: `${options.start} to ${options.end}` };
 }
 

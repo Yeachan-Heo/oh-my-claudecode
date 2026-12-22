@@ -174,6 +174,45 @@ describe('owner-goals export: owner prompts', () => {
     expect(fresh).not.toContain('rewrite the login parser');
   });
 
+  it('keeps the whole --end day, and --days leaves out prompts older than the window', () => {
+    const pad = (value: number): string => String(value).padStart(2, '0');
+    const dayDate = (daysAgo: number): Date => {
+      const now = new Date(NOW);
+      return new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo);
+    };
+    const dayOf = (daysAgo: number): string => {
+      const date = dayDate(daysAgo);
+      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+    };
+    const localAt = (daysAgo: number, hour: number, minute = 0): string => {
+      const date = dayDate(daysAgo);
+      return new Date(date.getFullYear(), date.getMonth(), date.getDate(), hour, minute).toISOString();
+    };
+    writeTranscript('main', [
+      { type: 'user', ts: localAt(40, 12), text: 'Rewrite the old report generator from the first design notes we wrote.' },
+      { type: 'user', ts: localAt(9, 12), text: 'Write the release notes for the export helper before the freeze.' },
+      { type: 'user', ts: localAt(6, 12), text: 'Check the nightly export folder for stale prompts before the next run.' },
+      { type: 'user', ts: localAt(5, 0, 30), text: 'Update the owner-goals rules after the review of the last batch.' },
+      { type: 'user', ts: localAt(4, 12), text: 'Ship the owner-goals export change to the fork once it passes review.' },
+    ]);
+
+    const byDays = JSON.parse(runExport(['--days', '31']).stdout) as Record<string, unknown>;
+    expect(byDays).toMatchObject({ owner_prompts: 4 });
+    expect(readFileSync(join(out, 'owner-prompts.md'), 'utf-8')).not.toContain('Rewrite the old report');
+
+    const range = JSON.parse(runExport(['--start', dayOf(9), '--end', dayOf(6)]).stdout) as Record<string, unknown>;
+    expect(range).toMatchObject({ owner_prompts: 2 });
+    const owner = readFileSync(join(out, 'owner-prompts.md'), 'utf-8');
+    expect(owner).toContain('release notes for the export helper');
+    expect(owner).toContain('stale prompts');
+    expect(owner).not.toContain('Update the owner-goals rules');
+    expect(owner).not.toContain('Ship the owner-goals');
+
+    const oneDay = JSON.parse(runExport(['--start', dayOf(6), '--end', dayOf(6)]).stdout) as Record<string, unknown>;
+    expect(oneDay).toMatchObject({ owner_prompts: 1 });
+    expect(readFileSync(join(out, 'owner-prompts.md'), 'utf-8')).toContain('stale prompts');
+  });
+
   it('reads Codex interactive sessions and skips non-interactive ones', () => {
     const codexFile = join(home, '.codex', 'sessions', '2026', '12', '10', 'rollout-1.jsonl');
     mkdirSync(dirname(codexFile), { recursive: true });
