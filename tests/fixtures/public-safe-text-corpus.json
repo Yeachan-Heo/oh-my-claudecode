@@ -122,7 +122,7 @@
     "PERCENT_PASSWORD_VALUE": ["p%40", "ssw0rd123"],
     "DJANGO_KEY_VALUE": ["django-insecure-", "k#9x!qz7"],
     "MYSQL_PASSWORD_VALUE": ["S!g", "ma2024x"],
-    "SENDGRID_VALUE": ["SG", ".abcDEF123", ".xyzABC456"],
+    "SENDGRID_VALUE": ["SG", ".abcDEF1234567890ABCDEFG", ".xyzABC4567890abcdefghijKLMNOPQRSTUVWX"],
     "DOTTED_PASSWORD_VALUE": ["john", ".Smith99"],
     "ADMIN_SHARE_PATH": ["\\\\", "fileserver", "\\", "c$", "\\backup"],
     "SRV_ADMIN_SHARE_PATH": ["\\\\srv01", "\\", "d$", "\\backup"],
@@ -214,7 +214,24 @@
     {"id": "shell_name_without_credential_word", "template": "HANDLER=processIncomingRequest", "shape": "non_credential_prose"},
     {"id": "code_template_literal_token", "template": "const token = `tok_${id}`;", "shape": "non_credential_prose"},
     {"id": "markdown_backtick_token_prose", "template": "fix refresh token `expiresAt` handling", "shape": "non_credential_prose"},
-    {"id": "code_camel_token_call_value", "template": "accessToken: base64Encode(raw),", "shape": "plain_assignment_value"}
+    {"id": "markdown_backtick_password_no_copula", "template": "rotate the password `Summer2024!` every quarter", "shape": "credential_word_only"},
+    {"id": "code_req_body_password_digit_suffix", "template": "password: req.body.password2,", "shape": "plain_assignment_value"},
+    {"id": "code_env_secret_digit_suffix", "template": "secret: process.env.AUTH_SECRET_1", "shape": "plain_assignment_value"},
+    {"id": "code_config_oauth_digit_suffix", "template": "secret: config.oauth2", "shape": "plain_assignment_value"},
+    {"id": "code_ref_double_type", "template": "token: &&str,", "shape": "plain_assignment_value"},
+    {"id": "code_ref_mut_type", "template": "secret: &mut Config,", "shape": "plain_assignment_value"},
+    {"id": "code_ref_lifetime_type", "template": "token: &'a str,", "shape": "plain_assignment_value"},
+    {"id": "code_deref_pointer_secret", "template": "secret: *secretPtr,", "shape": "plain_assignment_value"},
+    {"id": "code_deref_arrow_secret", "template": "secret: *cfg->secret,", "shape": "plain_assignment_value"},
+    {"id": "code_deref_star_run", "template": "secret: ********,", "shape": "plain_assignment_value"},
+    {"id": "code_yaml_alias_secret", "template": "secret: *default,", "shape": "plain_assignment_value"},
+    {"id": "code_yaml_tag_secret", "template": "secret: !Ref,", "shape": "plain_assignment_value"},
+    {"id": "code_yaml_custom_tag_secret", "template": "secret: !vault,", "shape": "plain_assignment_value"},
+    {"id": "code_ts_double_non_null_run", "template": "password: pwd!!,", "shape": "plain_assignment_value"},
+    {"id": "code_ts_non_null_dotted_chain", "template": "secret: user!.password!,", "shape": "plain_assignment_value"},
+    {"id": "code_variable_trailing_bang", "template": "password: $password!,", "shape": "plain_assignment_value"},
+    {"id": "code_optional_type_password", "template": "password: String?,", "shape": "plain_assignment_value"},
+    {"id": "code_sendgrid_short_segments", "template": "carry SG.abcDEF123.xyzABC456 forward", "shape": "non_credential_prose"}
   ],
   "private_looking": [
     {
@@ -551,7 +568,17 @@
     {"id": "sendgrid_key_unlabeled", "template": "carry {SENDGRID_VALUE} forward", "shape": "unlabeled_secret_shape"},
     {"id": "unc_administrative_share_path", "template": "carry {ADMIN_SHARE_PATH} forward", "shape": "non_credential_local_path"},
     {"id": "unc_server_administrative_share_path", "template": "carry {SRV_ADMIN_SHARE_PATH} forward", "shape": "non_credential_local_path"},
-    {"id": "special_char_trailing_bang_digit_value", "template": "{PASSWORD_LOWER}={SUMMER_TRAILING_VALUE}", "shape": "assignment_punctuation", "note": "A value with a digit may end in ! or ?: the trailing mark is code only in a digit-free run."}
+    {"id": "special_char_trailing_bang_digit_value", "template": "{PASSWORD_LOWER}={SUMMER_TRAILING_VALUE}", "shape": "assignment_punctuation", "note": "A value with a digit may end in ! or ?: the trailing mark is code only in a digit-free run."},
+    {"id": "password_leading_bang_with_digit", "template": "{PASSWORD_LOWER}=!Passw0rd", "shape": "assignment_punctuation"},
+    {"id": "password_leading_bang_with_digit_trailing_bang", "template": "{PASSWORD_LOWER}=!Passw0rd!", "shape": "assignment_punctuation"},
+    {"id": "password_leading_star_special_value", "template": "{PASSWORD_LOWER}=*Qz7#kLm9", "shape": "assignment_punctuation"},
+    {"id": "password_leading_amp_special_value", "template": "{PASSWORD_LOWER}=&P@ss2024", "shape": "assignment_punctuation"},
+    {"id": "password_at_sign_trailing_bang", "template": "{PASSWORD_LOWER}=P@ssword!", "shape": "assignment_punctuation"},
+    {"id": "password_dotted_hash_trailing_bang", "template": "{PASSWORD_LOWER}=My.S3cr3t#Pass!", "shape": "assignment_punctuation"},
+    {"id": "env_pwd_letter_run_floor", "template": "MYSQL_PWD=AbCdEfGhIjKlMnOp", "shape": "assignment_punctuation"},
+    {"id": "backtick_password_is_digit_value", "template": "the password is `Summer2024!`", "shape": "quoted_value"},
+    {"id": "backtick_password_is_short_value", "template": "password is `hunter2`", "shape": "quoted_value"},
+    {"id": "backtick_secret_set_to_digit_value", "template": "the secret set to `Tr0ub4dor`", "shape": "quoted_value"}
   ],
   "internal_state_prose": [
     {
