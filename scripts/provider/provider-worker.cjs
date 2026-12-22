@@ -608,11 +608,22 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // this start's id. Reads continue from the last position; rows of other workers and rows with a session id that is not valid are skipped.
   const failuresFile = accountsStateDir ? join(accountsStateDir, 'failures.jsonl') : null;
   let failureOffset = 0;
+  let failureIno = null;
+  // The rows of this start already handed out, by line text and count. The writer (appendFailure) rotates by a rename, which gives the file a new inode
+  // and may leave it larger than the read position: a replaced file is therefore read again from the top, and the rows already handed out are skipped,
+  // so a decided failure is not decided twice.
+  const handed = new Map();
+  let toSkip = null;
   const readFailureRows = () => {
     if (!failuresFile) return [];
-    let size;
-    try { size = statSync(failuresFile).size; } catch { return []; }
-    if (size < failureOffset) failureOffset = 0; // the file was replaced
+    let stat;
+    try { stat = statSync(failuresFile); } catch { return []; }
+    const size = stat.size;
+    if (size < failureOffset || (failureIno !== null && stat.ino !== failureIno)) { // the file was replaced or cut down
+      failureOffset = 0;
+      toSkip = new Map(handed);
+    }
+    failureIno = stat.ino;
     if (size <= failureOffset) return [];
     const data = Buffer.alloc(size - failureOffset);
     const fd = openSync(failuresFile, 'r');
@@ -620,12 +631,17 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     const end = data.lastIndexOf(0x0a) + 1; // complete lines only
     if (end === 0) return [];
     failureOffset += end;
+    if (toSkip && failureOffset === size) toSkip = null; // the whole replaced file has been read: nothing left to skip
     const lines = data.subarray(0, end).toString('utf8').split('\n');
     const rows = [];
     for (const line of lines) {
       let row = null;
       try { row = JSON.parse(line); } catch { continue; }
-      if (row && row.worker_id === accountsWorkerId && accountsLib.sessionName(row.session_id)) rows.push(row);
+      if (!row || row.worker_id !== accountsWorkerId || !accountsLib.sessionName(row.session_id)) continue;
+      const skip = toSkip ? toSkip.get(line) : 0;
+      if (skip > 0) { toSkip.set(line, skip - 1); continue; }
+      handed.set(line, (handed.get(line) || 0) + 1);
+      rows.push(row);
     }
     return rows;
   };
