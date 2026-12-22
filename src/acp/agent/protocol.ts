@@ -3,7 +3,7 @@
  * Everything except protocol messages goes to stderr, so stdout stays a clean protocol stream.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import type { McpServerConfig, PermissionMode } from '@anthropic-ai/claude-agent-sdk';
@@ -215,10 +215,11 @@ function recordOf(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }
 
+/** The working directory as a real path, so a symlink and its target name the same session store and record. */
 function absoluteCwd(params: unknown): string {
   const cwd = requireString(params, 'cwd');
   if (!isAbsolute(cwd)) throw new JsonRpcError(-32602, 'cwd must be an absolute path');
-  return cwd;
+  return existsSync(cwd) ? realpathSync(cwd) : cwd;
 }
 
 function requireString(params: unknown, key: string): string {
