@@ -44,10 +44,10 @@ const MODES = new Map([
 // The tools that write a file. The PreToolUse guard refuses them and the PostToolUse recorder sets the state for them (isTddWriteCall).
 const TDD_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 // The MCP write tools of this plugin (server `t`), by bare name (the name without its server prefix): ast_grep_replace writes only with
-// dryRun false (its default is true), lsp_rename only with apply true. The hook does not read OMC_LSP_APPLY, so apply true counts as a write.
+// dryRun false (its default is true), lsp_rename only with apply true and OMC_LSP_APPLY=1 (lsp/apply-edit.ts lspApplyEnabled).
 const TDD_MCP_WRITE_TOOLS = new Map([
   ['ast_grep_replace', (input) => input.dryRun === false],
-  ['lsp_rename', (input) => input.apply === true],
+  ['lsp_rename', (input) => input.apply === true && process.env.OMC_LSP_APPLY === '1'],
 ]);
 
 /** The bare name of a tool: an MCP name without its server prefix (mcp__plugin_oh-my-claudecode_t__ast_grep_replace is ast_grep_replace). */
@@ -71,7 +71,7 @@ const TEST_PROJECT_DIR = /\.[A-Za-z0-9]*Tests$/;
 const TEST_FILE_PATTERNS = [
   /\.test\./, /\.spec\./, /_test\.go$/, /^test_.*\.py$/, /_test\.py$/,
   /[a-z0-9]Tests?\.(?:cs|swift|java|kt|php)$/,
-  /^conftest\.py$/, /\.setup\.[cm]?[jt]sx?$/, /^setupTests\.[cm]?[jt]sx?$/,
+  /^conftest\.py$/, /^(?:vitest|jest|test)\.setup\.[cm]?[jt]sx?$/, /^setupTests\.[cm]?[jt]sx?$/,
 ];
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java', '.kt', '.rb', '.php', '.cs', '.c', '.cc', '.cpp', '.h', '.hpp', '.swift', '.scala']);
 
@@ -119,28 +119,24 @@ export function tddProjectRoot(cwd) {
   return start;
 }
 
-/** Path of a write relative to the project root, '/' separated; null when there is no path or it lies outside the root. */
+/** Path of a write relative to the project root, '/' separated; '.' for the root. A write that names no path targets the working
+ * directory (ast_grep_replace defaults its path to '.'). Null when the path lies outside the root. */
 export function relativeWritePath(data, cwd) {
   const root = tddProjectRoot(cwd);
-  for (const input of [data?.tool_input, data?.toolInput]) {
-    if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
-    for (const field of WRITE_PATH_FIELDS) {
-      const value = input[field];
-      if (typeof value !== 'string' || value.trim() === '') continue;
-      const rel = relative(root, resolve(cwd, value));
-      if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
-      return rel.split(sep).join('/');
-    }
-  }
-  return null;
+  const named = [data?.tool_input, data?.toolInput]
+    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
+    .flatMap((input) => WRITE_PATH_FIELDS.map((field) => input[field]))
+    .find((value) => typeof value === 'string' && value.trim() !== '');
+  const rel = relative(root, resolve(cwd, named ?? '.'));
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  return rel === '' ? '.' : rel.split(sep).join('/');
 }
 
-/** A test file by its name or by a test directory on the path (relative path, '/' separated). */
+/** A test file, or a test directory or a path under one (relative path, '/' separated). */
 export function isTestPath(rel) {
   const parts = rel.split('/');
   const name = parts[parts.length - 1];
-  const dirs = parts.slice(0, -1);
-  if (dirs.some((part) => TEST_DIRS.has(part) || TEST_PROJECT_DIR.test(part))) return true;
+  if (parts.some((part) => TEST_DIRS.has(part) || TEST_PROJECT_DIR.test(part))) return true;
   return TEST_FILE_PATTERNS.some((pattern) => pattern.test(name));
 }
 
@@ -152,6 +148,14 @@ export function isGuardedSource(rel) {
   if (!SOURCE_EXTENSIONS.has(extname(name))) return false;
   if (name.includes('.config.') || name.endsWith('.d.ts')) return false;
   return !isTestPath(rel);
+}
+
+/** True when the rules refuse a write to `rel`: a source file (isGuardedSource), or an MCP write to a directory or a pattern (`src`, `.`,
+ * `src/**`). Those carry no source extension but can rewrite sources. Test files and test directories are not guarded. */
+export function isGuardedWrite(toolName, rel) {
+  if (isGuardedSource(rel)) return true;
+  if (TDD_WRITE_TOOLS.has(toolName) || rel.split('/').includes('.omc')) return false;
+  return extname(basename(rel)) === '' && !isTestPath(rel);
 }
 
 const isStamp = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -191,7 +195,7 @@ const TEST_SUBCOMMANDS = new Map([
 const OPTION_TOOLS = new Map([
   ['npm', ['--prefix', '-w', '--workspace']], ['pnpm', ['--filter', '-F', '--dir', '-C']], ['yarn', ['--cwd']], ['bun', []],
   ['npx', ['-p', '--package']], ['bunx', ['--package']], ['mvn', ['-f', '-pl', '-P', '-s', '-rf']], ['make', ['-C', '-f']],
-  ['./gradlew', ['-p']], ['cargo', []], ['dotnet', []],
+  ['./gradlew', ['-p']], ['gradle', ['-p']], ['cargo', []], ['dotnet', []],
 ]);
 // Wrappers that run the command after them: `poetry run pytest`, `bundle exec rspec`, `uv run pytest`.
 const RUN_WRAPPERS = new Map([['poetry', ['run']], ['bundle', ['exec']], ['uv', ['run']]]);
@@ -370,8 +374,18 @@ export function tddTaskOutputTerminal(status) {
   return !(status && TASK_OUTPUT_NON_TERMINAL.has(status));
 }
 
+// No test ran: the runner found no test script or no test files (npm, bun, yarn, vitest, jest). Such a run is neither red nor green.
+const TEST_NOT_RUN_PATTERN = /\bMissing script:|\bScript not found\b|\bCommand \\?"test\\?" not found|\bCouldn't find a script named|\bNo test files found\b|\bNo tests found\b/;
+
+/** True when the output of a test command says that no test ran. The callers record neither a red nor a green run for it. */
+export function tddTestNotRun(output) {
+  const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
+  return TEST_NOT_RUN_PATTERN.test(text);
+}
+
 /** True when a TaskOutput result reports a failed test command. */
 export function tddTaskOutputFailed(output, status) {
+  if (tddTestNotRun(output)) return false;
   if (status && /^(?:fail(?:ed|ure)?|error|cancelled|canceled|timeout|timed_out|killed|aborted)$/.test(status)) return true;
   const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
   if (/^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(text)) return true;
@@ -392,12 +406,25 @@ const GO_TEST_VALUE_FLAGS = new Set([
   '-installsuffix', '-mod', '-modfile', '-overlay', '-p', '-pkgdir', '-toolexec', '-C',
 ]);
 
-function goTestTargets(command) {
-  if (typeof command !== 'string' || !/\bgo\s+test\b/.test(command)) return null;
+/** The words of a command without its redirections: `2>&1` and `> file` are not arguments, so their targets are dropped too.
+ * Null when the command does not tokenize. */
+function commandArgWords(command) {
   const source = command.trim();
   const { tokens, errors } = tokenizeBash(source);
   if (errors.length > 0) return null;
-  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const words = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.type === 'redir') { i += 1; continue; }
+    if (token.type === 'word') words.push(String(wordValue(token, source) ?? ''));
+  }
+  return words;
+}
+
+function goTestTargets(command) {
+  if (typeof command !== 'string' || !/\bgo\s+test\b/.test(command)) return null;
+  const words = commandArgWords(command);
+  if (words === null) return null;
   const goIndex = words.indexOf('go');
   if (goIndex < 0 || words[goIndex + 1] !== 'test') return null;
   const args = words.slice(goIndex + 2);
@@ -419,10 +446,8 @@ function goTestTargets(command) {
 // tags, so a file guarded by `//go:build integration` belongs to the package set of `go test -tags=integration ./...`.
 function goInvocationTags(command) {
   if (typeof command !== 'string') return [];
-  const source = command.trim();
-  const { tokens, errors } = tokenizeBash(source);
-  if (errors.length > 0) return [];
-  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const words = commandArgWords(command);
+  if (words === null) return [];
   const goIndex = words.indexOf('go');
   if (goIndex < 0 || words[goIndex + 1] !== 'test') return [];
   const args = words.slice(goIndex + 2);
@@ -642,9 +667,8 @@ function effectiveTestCwd(command, cwd) {
 function cargoTestRoot(command, cwd) {
   if (typeof command !== 'string') return null;
   const source = command.trim();
-  const { tokens, errors } = tokenizeBash(source);
-  if (errors.length > 0) return null;
-  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const words = commandArgWords(source);
+  if (words === null) return null;
   const cargoIndex = words.indexOf('cargo');
   if (cargoIndex < 0 || words[cargoIndex + 1] !== 'test') return null;
   let dir = effectiveTestCwd(source, cwd);
@@ -658,10 +682,8 @@ function cargoTestRoot(command, cwd) {
 }
 
 function cargoTargetSelection(command) {
-  const source = command.trim();
-  const { tokens, errors } = tokenizeBash(source);
-  if (errors.length > 0) return null;
-  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const words = commandArgWords(command);
+  if (words === null) return null;
   const cargoIndex = words.indexOf('cargo');
   if (cargoIndex < 0 || words[cargoIndex + 1] !== 'test') return null;
   const args = words.slice(cargoIndex + 2);

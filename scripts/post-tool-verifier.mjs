@@ -17,7 +17,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { isTddWriteCall, isTestCommand, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
+import { isTddWriteCall, isTestCommand, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -592,6 +592,8 @@ function tddBackgroundReadOutcome(rawResponse, fallbackText) {
   if (outcome.interrupted) return { ...outcome, failed: false, terminal: false };
   if (outcome.authoritativeExit) return { ...outcome, terminal: true };
   const failureText = outcome.text.replace(/^\s*\d+→/gm, '');
+  // No test ran (missing script, no test files): the output file is final, but the run is neither red nor green.
+  if (tddTestNotRun(failureText)) return { ...outcome, failed: false, terminal: false, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: false, cargoResultCount: 0 };
   const jsonEvents = goJsonPackageEvents(failureText);
   if (jsonEvents.length > 0) {
     // `-json` is the only format present: decide from its events, never from text embedded in an Output field.
@@ -1731,7 +1733,7 @@ async function main() {
         } else if (isTaskOutputTool) {
           const taskId = tddTaskOutputTaskId(toolInput, toolOutput);
           const status = tddTaskOutputStatus(toolOutput);
-          if (taskId && tddTaskOutputTerminal(status)) {
+          if (taskId && tddTaskOutputTerminal(status) && !tddTestNotRun(toolOutput)) {
             const failed = tddTaskOutputFailed(toolOutput, status) || isNonZeroExitWithOutput(toolOutput) || CLAUDE_FAILED_EXIT_LINE.test(toolOutput);
             backgroundResult = { taskId, failed };
           }
