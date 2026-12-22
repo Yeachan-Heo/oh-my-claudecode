@@ -457,14 +457,15 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
   });
 
-  it('the SessionStart child stops at its hard bound: a collect still waiting on the provider does not outlive it', async () => {
+  it('the SessionStart child ends a collect still waiting on the provider at its read bound: the task is released and settles on the next collect', async () => {
     const hard = await submit('plan-hard.json', plan([{ id: 'x', source: 'a.md', target: 'hard/x.md' }]));
     expect(hard.status, hard.stderr).toBe(0);
     const task = taskOf(hard.stdout);
     const batchId = lastBatch();
     complete(batchId, [outputLine('x#1', { content: 'X-OUT' })]);
-    // The status answer comes twenty seconds late. The child has a 4 s budget, so its hard exit is 12 s after the message. The
-    // test waits for the child's status request, then requires the child to exit well before the late answer.
+    // The status answer comes twenty seconds late. The child has a 4 s budget: its reads end at the read bound (2 budgets, 8 s),
+    // and its hard exit (3 budgets, 12 s) is the backstop. The test waits for the child's status request, then requires the child
+    // to exit well before the late answer.
     state.delayStatus[batchId] = 20000;
     const mark = state.hits.length;
     const statusPath = `/v1/batches/${batchId}`;
@@ -484,8 +485,8 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     expect(outcome, `the child still ran 15 s after its status request; stderr: ${stderr}`).not.toBeNull();
     expect(outcome.at - requested).toBeLessThan(15000);
     expect(existsSync(join(project, 'hard/x.md'))).toBe(false);
-    // The killed holder left its lock behind; the next command takes over the orphan lock and settles the task.
-    expect(existsSync(join(tmp.dir, 'state', 'batch', task, 'lock'))).toBe(true);
+    // The read was cut at the read bound, so the lock was released on that path: no orphan is left, and the task stays submitted.
+    expect(existsSync(join(tmp.dir, 'state', 'batch', task, 'lock'))).toBe(false);
     expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
   }, 60000);
 
@@ -598,16 +599,22 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const dry = await run(['run', 'plan-inflight.json', '--dry-run'], { cwd: project, env });
     const mark = state.hits.length;
     const sending = run(['run', 'plan-inflight.json', '--expect', digestOf(dry.stdout)], { cwd: project, env });
-    const until = Date.now() + 20000;
-    while (!state.hits.slice(mark).some((h) => h.path === '/v1/batches') && Date.now() < until) {
-      await new Promise((done) => setTimeout(done, 50));
-    }
-    const task = readdirSync(storeDir).find((id) => /^[0-9a-f]{16}$/.test(id) && !known.has(id));
-    expect(task).toBeDefined();
+    let task = null;
     const recordOf = () => JSON.parse(readFileSync(join(storeDir, task, 'task.json'), 'utf8'));
-    expect(await batchAutocollectLine({ directory: project, env: { ...env, OMC_BATCH: '1' } })).toBeNull();
-    expect(recordOf().attempts.at(-1).state).toBe('intent');
-    const sent = await sending;
+    let sent = null;
+    try {
+      const until = Date.now() + 20000;
+      while (!state.hits.slice(mark).some((h) => h.path === '/v1/batches') && Date.now() < until) {
+        await new Promise((done) => setTimeout(done, 50));
+      }
+      task = readdirSync(storeDir).find((id) => /^[0-9a-f]{16}$/.test(id) && !known.has(id)) ?? null;
+      expect(task).not.toBeNull();
+      expect(await batchAutocollectLine({ directory: project, env: { ...env, OMC_BATCH: '1' } })).toBeNull();
+      expect(recordOf().attempts.at(-1).state).toBe('intent');
+    } finally {
+      // Awaited on every path: a failed assertion above must not leave the submission running into the next test.
+      sent = await sending;
+    }
     expect(sent.status, sent.stderr).toBe(0);
     expect(recordOf().attempts.at(-1).state).toBe('submitted');
   }, 30000);

@@ -28,8 +28,11 @@ const PLAIN = { opus: { id: 'plain-model' }, sonnet: { id: 'plain-model' }, haik
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
-// The proxy's server.out of a case: the message of a failed assertion names what the server printed.
-const serverOut = (c) => (existsSync(join(c.stateDir, 'server.out')) ? readFileSync(join(c.stateDir, 'server.out'), 'utf8') : '<no server.out>');
+// The proxy's server.out and proxy.log of a case: the message of a failed assertion names what the server printed. An uncaught error
+// in the proxy is logged to proxy.log (provider-proxy.mjs, uncaughtException), not to server.out.
+const serverOut = (c) => ['server.out', 'proxy.log']
+  .map((name) => `--- ${name}\n${existsSync(join(c.stateDir, name)) ? readFileSync(join(c.stateDir, name), 'utf8') : '<none>'}`)
+  .join('\n');
 
 // Account of a request that reached the fake provider, by the key it carried.
 const accountOf = (record) => Object.keys(POOL_KEYS).find((id) => record.headers.authorization === `Bearer ${POOL_KEYS[id]}`) ?? 'unknown';
@@ -719,7 +722,13 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     c.stop = () => run(['stop', '--state-dir', c.stateDir], c.env);
     const port = Number(readFileSync(join(c.stateDir, 'proxy.port'), 'utf8'));
     try {
-      const reply = await post(port, '/v1/messages', { ...chatUser, stream: true });
+      // A silent stream should end within about 2 s (silence bound 1.5 s, checked each second). A reply that does not end is named with the
+      // proxy's output instead of waiting for the test timeout.
+      let timer = null;
+      const reply = await Promise.race([
+        post(port, '/v1/messages', { ...chatUser, stream: true }),
+        new Promise((_, rejectAfter) => { timer = setTimeout(() => rejectAfter(new Error(`no end of the stream 10 s after the request; ${serverOut(c)}`)), 10000); }),
+      ]).finally(() => clearTimeout(timer));
       expect(reply.status, serverOut(c)).toBe(200);
       const errors = sseEvents(reply.text).filter((e) => e.event === 'error');
       expect(errors, serverOut(c)).toHaveLength(1);
