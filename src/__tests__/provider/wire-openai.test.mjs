@@ -888,7 +888,7 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     const blocks = new Map();
     events.forEach((e, at) => {
       const d = e.data;
-      if (e.event === 'content_block_start') blocks.set(d.index, { block: d.content, args: '', start: at, stop: -1 });
+      if (e.event === 'content_block_start') blocks.set(d.index, { block: d.content_block, args: '', start: at, stop: -1 });
       if (e.event === 'content_block_delta' && d.delta.type === 'input_json_delta') blocks.get(d.index).args += d.delta.partial_json;
       if (e.event === 'content_block_stop') blocks.get(d.index).stop = at;
     });
