@@ -389,7 +389,67 @@ describe('document-renderer.mjs: a configuration that cannot be read', () => {
     const r = run(['--format', 'pptx', 'notes.md'], repo);
     expect(r.status).toBe(1);
     expect(r.stdout).toBe('');
-    expect(r.stderr).toContain('cannot be read (EISDIR)');
+    expect(r.stderr).toContain('cannot be read');
+  });
+});
+
+describe('document-renderer.mjs: input hardening', () => {
+  const SAVED = (extra: Record<string, unknown> = {}) => JSON.stringify({ pptx: { skill: 'house:slides', ...extra } });
+
+  it('a relative template in the saved choice is refused (exit 1), not read from the working directory', () => {
+    const dir = tempDir();
+    write(join(dir, 'brand.pptx'), 'template');
+    const config = write(join(dir, 'renderers.json'), SAVED({ template: 'brand.pptx' }));
+    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', '--config', config, 'notes.md'], dir);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('absolute path');
+  });
+
+  it('a configuration larger than 64 KB is refused (exit 1)', () => {
+    const dir = tempDir();
+    const config = write(join(dir, 'renderers.json'), SAVED({ pad: 'x'.repeat(70 * 1024) }));
+    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', '--config', config, 'notes.md'], dir);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('larger than 64 KB');
+  });
+
+  it('a configuration that starts with a byte order mark is read', () => {
+    const dir = tempDir();
+    const config = write(join(dir, 'renderers.json'), `\uFEFF${SAVED()}`);
+    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', '--config', config, 'notes.md'], dir);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ skill: 'house:slides', selection: 'config' });
+  });
+
+  it('a malformed configuration is reported without quoting its content', () => {
+    const dir = tempDir();
+    const config = write(join(dir, 'renderers.json'), '{ "pptx": SECRET-TOKEN-1234 ');
+    const r = run(['--format', 'pptx', '--config', config, 'notes.md'], dir);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('not valid JSON');
+    expect(r.stderr).not.toContain('SECRET-TOKEN');
+  });
+
+  it('after -- a Markdown name that starts with a dash gets a ./ prefix in the command', () => {
+    const dir = tempDir();
+    const r = run(['--format', 'pptx', '--', '-draft.md'], dir);
+    expect(r.status).toBe(0);
+    expect(json(r).command).toEqual(['omc', 'docs', 'export', './-draft.md', '--to', 'pptx', '--out', './-draft.pptx']);
+  });
+
+  it.skipIf(process.platform !== 'win32')('on Windows a template written as ~\\ is read from the home directory', () => {
+    const home = tempDir();
+    write(join(home, 'brand.pptx'), 'template');
+    const r = run(['--format', 'pptx', '--template', '~\\brand.pptx', 'notes.md'], tempDir(), { HOME: home, USERPROFILE: home });
+    expect(r.status).toBe(0);
+    expect(json(r).template).toBe(join(home, 'brand.pptx'));
+  });
+
+  it('SKILL.md names xlsx in the argument hint and the description, and the locator clears NoDefaultCurrentDirectoryInExePath', () => {
+    expect(SKILL_MD).toContain('argument-hint: "<file.md> [pptx|docx|pdf|xlsx|md]"');
+    expect(SKILL_MD).toContain('XLSX');
+    expect(SKILL_MD).toContain('NoDefaultCurrentDirectoryInExePath');
   });
 });
 

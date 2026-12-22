@@ -6,11 +6,12 @@
 // Usage: node document-renderer.mjs --format pptx|docx|xlsx|pdf [--available-skill NAME]... [--renderer NAME]
 //          [--template FILE] [--config FILE] [--out FILE] <file.md>
 // Exit codes: 0 selected (JSON on stdout), 1 error, 2 several advertised renderers need a choice.
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, extname, join, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import process from 'node:process';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 hardenWindowsExeSearch();
@@ -23,6 +24,12 @@ const REFERENCE_FORMATS = ['pptx', 'docx'];
 const BUILTIN_RENDERER = 'omc-docs-export';
 const SKILL_NAME = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const VALUE_OPTIONS = new Set(['format', 'renderer', 'template', 'config', 'out']);
+const CONFIG_MAX_BYTES = 64 * 1024;
+
+// Control characters are shown escaped, so a message never carries raw terminal sequences or file content.
+function printable(text) {
+  return text.replace(/[\u0000-\u001f\u007f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
 
 class RendererError extends Error {
   constructor(message, exitCode = 1) {
@@ -35,22 +42,27 @@ function parseArgs(argv) {
   const options = new Map();
   const available = [];
   const positional = [];
+  let afterSeparator = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (!arg.startsWith('--')) {
+    if (!afterSeparator && arg === '--') {
+      afterSeparator = true;
+      continue;
+    }
+    if (afterSeparator || !arg.startsWith('--')) {
       positional.push(arg);
       continue;
     }
     const name = arg.slice(2);
-    if (name !== 'available-skill' && !VALUE_OPTIONS.has(name)) throw new RendererError(`unknown option ${arg}`);
+    if (name !== 'available-skill' && !VALUE_OPTIONS.has(name)) throw new RendererError(`unknown option ${printable(arg)}`);
     i += 1;
-    if (i >= argv.length) throw new RendererError(`${arg} requires a value`);
+    if (i >= argv.length) throw new RendererError(`${printable(arg)} requires a value`);
     const value = argv[i];
     if (name === 'available-skill') {
-      if (!SKILL_NAME.test(value)) throw new RendererError(`Invalid skill name: ${value}`);
+      if (!SKILL_NAME.test(value)) throw new RendererError(`Invalid skill name: ${printable(value)}`);
       available.push(value);
     } else {
-      if (options.has(name)) throw new RendererError(`duplicate option ${arg}`);
+      if (options.has(name)) throw new RendererError(`duplicate option ${printable(arg)}`);
       options.set(name, value);
     }
   }
@@ -70,7 +82,7 @@ function parseArgs(argv) {
 
 function resolvePath(value) {
   if (value === '~') return homedir();
-  if (value.startsWith('~/')) return resolve(homedir(), value.slice(2));
+  if (value.startsWith('~/') || (process.platform === 'win32' && value.startsWith('~\\'))) return resolve(homedir(), value.slice(2));
   return resolve(value);
 }
 
@@ -87,19 +99,22 @@ function isObject(value) {
 
 // Returns the saved entry for the format, or null. A malformed file is an error; the caller skips it for an explicit renderer.
 // A missing default file is no configuration. A file named by --config that is missing, and any other read error, is an error.
+// The file is a regular file of at most 64 KB; its message never quotes the content.
 function readEntry(configPath, format, explicit) {
   let text;
   try {
-    text = readFileSync(configPath, 'utf8');
+    if (statSync(configPath).size > CONFIG_MAX_BYTES) throw new RendererError(`Renderer config ${printable(configPath)} is larger than 64 KB`);
+    text = readRegularFile(configPath);
   } catch (error) {
+    if (error instanceof RendererError) throw error;
     if (error.code === 'ENOENT' && !explicit) return null;
-    throw new RendererError(`Renderer config ${configPath} cannot be read (${error.code ?? 'error'})`);
+    throw new RendererError(`Renderer config ${printable(configPath)} cannot be read (${error.code ?? 'error'})`);
   }
   let config;
   try {
-    config = JSON.parse(text);
-  } catch (error) {
-    throw new RendererError(`Renderer config ${configPath} is not valid JSON: ${error.message}`);
+    config = JSON.parse(text.replace(/^\uFEFF/, ''));
+  } catch {
+    throw new RendererError(`Renderer config ${printable(configPath)} is not valid JSON`);
   }
   if (!isObject(config)) throw new RendererError('Renderer config must be a JSON object');
   if (!Object.hasOwn(config, format)) return null;
@@ -128,11 +143,15 @@ function chooseSkill(format, available, renderer, entry) {
   return null;
 }
 
-function resolveTemplate(value) {
+// A template from the saved choice must be absolute or start with ~: a relative one would be read from the working directory.
+function resolveTemplate(value, fromConfig) {
   if (value === undefined) return null;
   if (typeof value !== 'string' || value.trim() === '') throw new RendererError('Template must be a nonempty file path');
+  if (fromConfig && !isAbsolute(value) && !value.startsWith('~')) {
+    throw new RendererError(`Template in the saved choice must be an absolute path: ${printable(value)}`);
+  }
   const path = resolvePath(value);
-  if (!isFile(path)) throw new RendererError(`Template must name an existing file: ${path}`);
+  if (!isFile(path)) throw new RendererError(`Template must name an existing file: ${printable(path)}`);
   return path;
 }
 
@@ -146,7 +165,8 @@ function isFile(path) {
 
 function selectRenderer({ format, available, renderer, template, entry, markdown, out }) {
   const choice = chooseSkill(format, available, renderer, entry);
-  const templatePath = resolveTemplate(choice?.selection === 'config' && template === undefined ? entry.template : template);
+  const fromConfig = choice?.selection === 'config' && template === undefined;
+  const templatePath = resolveTemplate(fromConfig ? entry.template : template, fromConfig);
 
   if (choice === null) {
     if (!BUILTIN_FORMATS.includes(format)) {
@@ -155,8 +175,10 @@ function selectRenderer({ format, available, renderer, template, entry, markdown
     if (templatePath !== null && !REFERENCE_FORMATS.includes(format)) {
       throw new RendererError(`--template applies only to pptx and docx in omc docs export (${format} given)`);
     }
-    const outPath = out ?? join(dirname(markdown), `${basename(markdown, extname(markdown))}.${format}`);
-    const command = ['omc', 'docs', 'export', markdown, '--to', format, '--out', outPath];
+    // omc would read a name that starts with '-' as an option, so such a name gets a ./ prefix.
+    const dashSafe = (path) => (path.startsWith('-') ? `./${path}` : path);
+    const outPath = out ?? dashSafe(join(dirname(markdown), `${basename(markdown, extname(markdown))}.${format}`));
+    const command = ['omc', 'docs', 'export', dashSafe(markdown), '--to', format, '--out', outPath];
     if (templatePath !== null) command.push('--reference-doc', templatePath);
     return { format, renderer: BUILTIN_RENDERER, template: templatePath, selection: 'builtin', command };
   }

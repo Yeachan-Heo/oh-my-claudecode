@@ -36,7 +36,8 @@ no skill for the format is advertised in the session.
 
 ## Template
 
-`--template FILE` names a file that must exist. A saved template is used only with its saved renderer. The script
+`--template FILE` names a file that must exist. A saved template is used only with its saved renderer, and it must be an absolute path (or start with `~`): a relative
+one is refused, because it would be read from the working directory. `--template` on the command line stays relative to it. The script
 resolves the path before it returns it.
 
 ## Handoff to a skill renderer
