@@ -66,7 +66,11 @@ async function retrying(attempt, deadline) {
     } catch (error) {
       if (!(error instanceof WireError) || !error.transient || tries >= RETRY_LIMIT) throw error;
       const wait = error.retryAfterMs ?? Math.min(RETRY_BASE_MS * 2 ** tries, RETRY_MAX_MS);
-      if (Date.now() + wait >= deadline) throw error;
+      if (Date.now() + wait >= deadline) {
+        // A wait that would end after the deadline is refused: the failure is one the deadline cut short.
+        error.atDeadline = true;
+        throw error;
+      }
       await sleep(wait);
     }
   }
@@ -135,9 +139,18 @@ async function json(response) {
 // TIMEOUT_MS. Creates and cancels make one attempt; reads go through readJson.
 async function call(method, url, apiKey, body, deadline = Infinity) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(1, Math.min(TIMEOUT_MS, deadline - Date.now())));
+  // A call the deadline cuts short is marked atDeadline when its timer fires: the wait reports it as still running, not as a failure.
+  const span = deadline - Date.now();
+  let fired = false;
+  const timer = setTimeout(() => {
+    fired = true;
+    controller.abort();
+  }, Math.max(1, Math.min(TIMEOUT_MS, span)));
   try {
     return await json(await request(method, url, apiKey, body, controller));
+  } catch (error) {
+    if (fired && span < TIMEOUT_MS && error instanceof WireError) error.atDeadline = true;
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -209,27 +222,42 @@ async function status({ baseUrl, apiKey, remoteId, deadline = Infinity }) {
 // Streams the results file line by line. The URL is `<baseUrl>/v1/messages/batches/<id>/results`, so the key only ever goes to
 // the endpoint the task was created with. The body is bounded by an idle limit: the timer is re-armed on every chunk, so a
 // large file that keeps flowing is not cut, while a stalled connection is. Any failure while reading the body is a WireError.
-async function results({ baseUrl, apiKey, remoteId, idleMs = RESULTS_IDLE_MS }) {
+async function results({ baseUrl, apiKey, remoteId, deadline = Infinity, idleMs = RESULTS_IDLE_MS }) {
   const resultsUrl = `${baseUrl}${BATCHES}/${encodeURIComponent(remoteId)}/results`;
   // Each try has its own controller; the idle timer aborts the controller of the try that is streaming the body.
   let controller = null;
   const response = await retrying(async () => {
     controller = new AbortController();
-    // The headers are bounded here; the body is bounded by the idle timer below.
-    const headers = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    // The headers are bounded by the time left before the deadline, at most TIMEOUT_MS; a cut at the deadline is marked atDeadline.
+    const span = deadline - Date.now();
+    let fired = false;
+    const headers = setTimeout(() => {
+      fired = true;
+      controller.abort();
+    }, Math.max(1, Math.min(TIMEOUT_MS, span)));
     try {
       return await request('GET', resultsUrl, apiKey, undefined, controller);
+    } catch (error) {
+      if (fired && span < TIMEOUT_MS && error instanceof WireError) error.atDeadline = true;
+      throw error;
     } finally {
       clearTimeout(headers);
     }
-  }, Infinity);
+  }, deadline);
   const out = [];
   const decoder = new TextDecoder();
   let pending = '';
   let idle = null;
+  // The body's idle timer is capped by the deadline; a stall cut by the deadline is marked atDeadline.
+  let cutAtDeadline = false;
   const arm = () => {
     clearTimeout(idle);
-    idle = setTimeout(() => controller.abort(), idleMs);
+    const left = deadline - Date.now();
+    const byDeadline = left < idleMs;
+    idle = setTimeout(() => {
+      cutAtDeadline = byDeadline;
+      controller.abort();
+    }, Math.max(1, Math.min(idleMs, left)));
   };
   try {
     if (response.body) {
@@ -250,7 +278,9 @@ async function results({ baseUrl, apiKey, remoteId, idleMs = RESULTS_IDLE_MS }) 
     if (pending.trim() !== '') out.push(normalize(pending));
   } catch (error) {
     if (error instanceof WireError) throw error;
-    throw new WireError(`results download stopped (${error.name}); collect again`, false);
+    const stopped = new WireError(`results download stopped (${error.name}); collect again`, false);
+    if (cutAtDeadline) stopped.atDeadline = true;
+    throw stopped;
   } finally {
     clearTimeout(idle);
   }

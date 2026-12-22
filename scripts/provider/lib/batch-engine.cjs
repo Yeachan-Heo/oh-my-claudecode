@@ -493,7 +493,7 @@ async function collectOnce(ctx, dir, batchId = null, deadline = Infinity) {
     if (!status.resultsUrl && !status.errorUrl && status.endedWithoutResults !== true) throw new BatchError(EXIT.FAILURE, `task ${task.id}: batch ${attempt.remoteId} ended without a results_url; collect again`);
     if (status.resultsUrl || status.errorUrl) {
       // Both files are read: a batch can carry answers in its output file and failures in its error file.
-      const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId, resultsUrl: status.resultsUrl ?? null, errorUrl: status.errorUrl ?? null });
+      const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId, resultsUrl: status.resultsUrl ?? null, errorUrl: status.errorUrl ?? null, deadline });
       applyResults(task, attempt, rows, lines);
     } else {
       // A batch that ended with no results file (failed, expired, cancelled) fails the items of this attempt with its status.
@@ -520,7 +520,8 @@ async function collectOnce(ctx, dir, batchId = null, deadline = Infinity) {
 function stalledAtDeadline(taskId) {
   return (error) => {
     if (error?.atDeadline !== true) throw error;
-    return { settled: false, lines: [`task ${taskId}: a read of the batch stalled at the timeout; collect again later`] };
+    // The line names the error that stopped the read; a Retry-After the provider sent is passed on to the --wait pause.
+    return { settled: false, lines: [`task ${taskId}: a read of the batch stalled at the timeout (${error.message}); collect again later`], retryAfterMs: error.retryAfterMs ?? null };
   };
 }
 
@@ -538,7 +539,9 @@ async function collect(ctx, taskId, { wait, timeoutMs, batchId = null }) {
     if (timeoutMs !== null && Date.now() - started >= timeoutMs) {
       return [...outcome.lines, `task ${taskId}: still running after the timeout; collect again later`];
     }
-    await sleep(delay);
+    // A Retry-After the provider sent is waited out, but not past the timeout: the next read then runs at the deadline.
+    const remaining = deadline - Date.now();
+    await sleep(Math.max(delay, Math.min(outcome.retryAfterMs ?? 0, remaining)));
     delay = Math.min(delay * 2, WAIT_MAX_MS);
   }
 }

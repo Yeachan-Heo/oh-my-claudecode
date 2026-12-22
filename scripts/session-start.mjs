@@ -34,6 +34,7 @@ import {
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
+import { batchDeliver } from './lib/batch-deliver.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1754,23 +1755,6 @@ const SESSION_START_INNER_MS = resolveInnerTimeoutMs({
   timeoutMs: SESSION_START_HOOK_TIMEOUT_MS,
 });
 
-// The batch child waits for the answer about its line. An ack confirms the notice, since the line reached the output; a disconnect
-// leaves it on the record for the next SessionStart. The wait is bounded by the budget, and the child's hard exit bounds it too.
-function batchDeliver(child, budgetMs, printed) {
-  return new Promise((done) => {
-    const end = () => {
-      clearTimeout(bound);
-      done();
-    };
-    const bound = setTimeout(end, budgetMs);
-    if (!child.connected) return end();
-    child.once('disconnect', end);
-    child.once('exit', end);
-    if (printed) child.send({ ack: true });
-    else child.disconnect();
-  });
-}
-
 async function runAbsorbedStep(step, options, budgetMs = ABSORBED_STEP_BUDGET_MS) {
   // Include Node startup and module loading in the runner's child budget.
   if (SESSION_START_INNER_MS - performance.now() < SESSION_START_OUTPUT_RESERVE_MS + budgetMs) {
@@ -2647,7 +2631,6 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         };
       }
       console.log(JSON.stringify(output));
-      if (batchNotice) await batchNotice.deliver(output.systemMessage?.includes(batchNotice.line) === true);
       // Recorded only after the line reached the output: a cut line is asked again at the next startup.
       if (starReminderLine && output.systemMessage?.includes(starReminderLine)) {
         try { markStarReminderShown(Date.now()); } catch { /* the request repeats next session */ }
@@ -2659,6 +2642,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
           writeFileSync(hudReminderMarker, hudCheck.reason);
         } catch { /* the reminder repeats next session */ }
       }
+      // Last: the ack confirms the batch notice only after every marker above is written.
+      if (batchNotice) await batchNotice.deliver(output.systemMessage?.includes(batchNotice.line) === true);
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }

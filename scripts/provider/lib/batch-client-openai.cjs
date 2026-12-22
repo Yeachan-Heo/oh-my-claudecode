@@ -259,12 +259,19 @@ async function status({ baseUrl, apiKey, remoteId, deadline = Infinity }) {
 
 // Streams one results file line by line. The URL must be on the endpoint's origin, so the key never travels elsewhere.
 // The start of the download is a read (retried); the body is bounded by the idle limit, re-armed on every chunk.
-async function download(url, apiKey, idleMs) {
+async function download(url, apiKey, idleMs, deadline = Infinity) {
   let controller = null;
   let idle = null;
+  // The idle timer is capped by the deadline; a cut at the deadline is marked atDeadline.
+  let cutAtDeadline = false;
   const arm = () => {
     clearTimeout(idle);
-    idle = setTimeout(() => controller.abort(), idleMs);
+    const left = deadline - Date.now();
+    const byDeadline = left < idleMs;
+    idle = setTimeout(() => {
+      cutAtDeadline = byDeadline;
+      controller.abort();
+    }, Math.max(1, Math.min(idleMs, left)));
   };
   const response = await retrying(async () => {
     controller = new AbortController();
@@ -273,9 +280,10 @@ async function download(url, apiKey, idleMs) {
       return await request('GET', url, apiKey, { signal: controller.signal });
     } catch (error) {
       clearTimeout(idle);
+      if (cutAtDeadline && error instanceof WireError) error.atDeadline = true;
       throw error;
     }
-  });
+  }, deadline);
   const out = [];
   const decoder = new TextDecoder();
   let pending = '';
@@ -297,7 +305,9 @@ async function download(url, apiKey, idleMs) {
     if (pending.trim() !== '') out.push(normalize(pending));
   } catch (error) {
     if (error instanceof WireError) throw error;
-    throw new WireError(`results download stopped (${error.name}); collect again`, false);
+    const stopped = new WireError(`results download stopped (${error.name}); collect again`, false);
+    if (cutAtDeadline) stopped.atDeadline = true;
+    throw stopped;
   } finally {
     clearTimeout(idle);
   }
@@ -305,13 +315,13 @@ async function download(url, apiKey, idleMs) {
 }
 
 // The output file and the error file of a batch, read in that order: a batch can carry answers in one and failures in the other.
-async function results({ baseUrl, apiKey, resultsUrl = null, errorUrl = null, idleMs = RESULTS_IDLE_MS }) {
+async function results({ baseUrl, apiKey, resultsUrl = null, errorUrl = null, deadline = Infinity, idleMs = RESULTS_IDLE_MS }) {
   let out = [];
   for (const url of [resultsUrl, errorUrl]) {
     if (url === null) continue;
     if (!sameOrigin(baseUrl, url)) throw new WireError('results_url is not on the endpoint origin', false);
     try {
-      out = out.concat(await download(url, apiKey, idleMs));
+      out = out.concat(await download(url, apiKey, idleMs, deadline));
     } catch (error) {
       // The paid answers of the output file are kept when the error file is missing (404): its items have no row, and the engine
       // fails them with 'no result line'. Any other failure of either file still fails the collect.

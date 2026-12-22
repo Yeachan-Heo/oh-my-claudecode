@@ -629,6 +629,24 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     expect(existsSync(join(project, 'partial/q.md'))).toBe(false);
   });
 
+  it('a batch whose error file is gone (404) keeps the answers of its output file; the item without a row fails as no result line', async () => {
+    const real = await submit('plan-noerr.json', plan([
+      { id: 'p', source: 'a.md', target: 'noerr/p.md' },
+      { id: 'q', source: 'b.md', target: 'noerr/q.md' },
+    ]));
+    expect(real.status).toBe(0);
+    const task = taskOf(real.stdout);
+    const batch = lastBatch();
+    complete(batch, [outputLine('p#1', { content: 'P-OUT' })]);
+    state.batches[batch].error_file_id = `file-err-missing-${batch}`;
+    const out = await run(['collect', task], { cwd: project, env });
+    expect(out.status).toBe(0);
+    expect(out.stdout).toContain('1 delivered, 1 failed');
+    expect(out.stdout).toContain('no result line');
+    expect(readFileSync(join(project, 'noerr/p.md'), 'utf8')).toBe('P-OUT');
+    expect(existsSync(join(project, 'noerr/q.md'))).toBe(false);
+  });
+
   it('a read of the batch stops at the collect timeout: a provider that answers late does not hold the collect', async () => {
     const real = await submit('plan-slow.json', plan([{ id: 'l', source: 'a.md', target: 'slow/l.md' }]));
     expect(real.status).toBe(0);
