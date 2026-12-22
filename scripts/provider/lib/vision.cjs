@@ -136,9 +136,10 @@ function mainHasVision(profile, model) {
   return Object.values(profile.extraModels).some((entry) => entry.id === model && entry.vision === true);
 }
 
-// Key of a cached description: the vision model and the image block (its data or url, media type included).
+// Key of a cached description: the vision model and the image source (media type and data or url). The cache_control mark is
+// left out, so the same picture with or without the mark is one image.
 function descriptionKey(ref, image) {
-  return createHash('sha256').update(ref).update('\n').update(JSON.stringify(image)).digest('hex');
+  return createHash('sha256').update(ref).update('\n').update(JSON.stringify(image.source ?? null)).digest('hex');
 }
 
 // Stores an entry (a description, or the call that makes it) as the most recently used one; the least recently used goes when full.
@@ -151,18 +152,19 @@ function remember(key, entry) {
 
 // Text of one image from the vision model (the bridge). Throws VisionError 502 when every attempt fails; only the status of
 // the failed call is named, never its text.
-async function askVision(profile, ref, image, { env, timeoutMs }) {
+async function askVision(profile, ref, image, { env, timeoutMs, apiKey, signal }) {
   const request = { max_tokens: 1024, messages: [{ role: 'user', content: [image, { type: 'text', text: DESCRIBE_PROMPT }] }] };
   let status = null;
   for (let attempt = 0; attempt < BRIDGE_ATTEMPTS; attempt++) {
     try {
-      const answer = await callModel(profile, ref, request, { env, timeoutMs });
+      const answer = await callModel(profile, ref, request, { env, timeoutMs, apiKey, signal });
       const text = Array.isArray(answer.content)
         ? answer.content.filter((block) => isObject(block) && block.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n').trim()
         : '';
       if (text !== '') return text.slice(0, DESCRIPTION_LIMIT);
     } catch (error) {
-      // retried below; the error text can hold the request, so only the status is kept
+      // retried below; the error text can hold the request, so only the status is kept. A cut-off call is not retried.
+      if (signal?.aborted) throw error;
       status = error.status ?? status;
     }
   }
@@ -171,11 +173,11 @@ async function askVision(profile, ref, image, { env, timeoutMs }) {
 
 // Text of one image, from the cache when the image was described before (or is being described: concurrent requests share
 // one call). A failed call is dropped from the cache, so the next request tries again.
-async function describe(profile, ref, image, { env, timeoutMs }) {
+async function describe(profile, ref, image, { env, timeoutMs, apiKey, signal }) {
   const key = descriptionKey(ref, image);
   const cached = descriptionCache.get(key);
   if (cached !== undefined) return remember(key, cached);
-  const pending = askVision(profile, ref, image, { env, timeoutMs });
+  const pending = askVision(profile, ref, image, { env, timeoutMs, apiKey, signal });
   remember(key, pending);
   try {
     return await pending;
@@ -190,7 +192,9 @@ async function describe(profile, ref, image, { env, timeoutMs }) {
 // With a vision model that is an agent, the whole current turn goes there. Otherwise every image of the current turn is
 // described by the first vision model (the bridge) and the main model gets the text "[image N: ...]" in its place.
 // Throws VisionError when the current turn has an image and no vision model is configured, or the bridge fails.
-async function prepareTurn(body, profile, { env = process.env, stateDir, fallbackTimeoutMs }) {
+// apiKey: the key the gateway uses for this session (null when keyless), so the bridge call uses the same account as the turn.
+// Without it the bridge reads the key of the profile's first account. signal: the client's abort; a turn cut short gives null.
+async function prepareTurn(body, profile, { env = process.env, stateDir, fallbackTimeoutMs, apiKey, signal }) {
   let parsed;
   try {
     parsed = JSON.parse(body.toString('utf8'));
@@ -219,14 +223,21 @@ async function prepareTurn(body, profile, { env = process.env, stateDir, fallbac
   const timeoutMs = visionTimeoutFor(stateDir, ref, fallbackTimeoutMs);
   const descriptions = [];
   for (const image of imagesFrom(messages, start)) {
-    descriptions.push(await describe(profile, ref, image, { env, timeoutMs }));
+    try {
+      descriptions.push(await describe(profile, ref, image, { env, timeoutMs, apiKey, signal }));
+    } catch (error) {
+      if (signal?.aborted) return null;
+      throw error;
+    }
   }
   let ordinal = 0;
   const next = {
     ...parsed,
-    messages: rewriteImages(messages, start, () => {
+    messages: rewriteImages(messages, start, (block) => {
       ordinal++;
-      return { type: 'text', text: `[image ${ordinal}: ${descriptions[ordinal - 1]}]` };
+      // The cache mark of the image block moves to its text, so the cache point of the request stays where the client put it.
+      const text = { type: 'text', text: `[image ${ordinal}: ${descriptions[ordinal - 1]}]` };
+      return block.cache_control ? { ...text, cache_control: block.cache_control } : text;
     }),
   };
   return { body: Buffer.from(JSON.stringify(next)), virtualModel: null };
