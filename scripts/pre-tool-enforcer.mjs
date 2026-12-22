@@ -27,7 +27,7 @@ import { evaluateReadBudget, evaluateReadHistoryContext } from './lib/read-budge
 import { readDedupDenial } from './lib/read-dedup.mjs';
 import { fileObservationRows, HISTORY_CONTEXT_BYTES, timelineText } from './lib/read-gate-history.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
+import { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
@@ -4324,7 +4324,8 @@ async function main() {
     // is warned once and denied afterwards; targeted reads, small files,
     // allowlisted paths, and OMC_READ_BUDGET=off pass through.
     // OMC_READ_GATE_HISTORY=1: the warning and the denial quote the observations of the file (see read-gate-history.mjs).
-    const historyLookup = (absolutePath) => fileObservationRows({ omcRoot, absolutePath, projectRoot: directory });
+    // Relative spellings of the file are read from the project root, not from the cwd, which may be a subdirectory of it.
+    const historyLookup = (absolutePath) => fileObservationRows({ omcRoot, absolutePath, projectRoot: projectRootOf(directory) ?? directory });
     let readBudget = evaluateReadBudget({
       toolName,
       toolInput: data.toolInput || data.tool_input || {},

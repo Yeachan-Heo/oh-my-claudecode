@@ -3621,6 +3621,23 @@ describe('pre-tool-enforcer observation timeline in the read gate (OMC_READ_GATE
     expect(String(hook.permissionDecisionReason)).not.toContain('mem_get');
   });
 
+  it('matches the relative spelling from the project root when the hook runs in a subdirectory', () => {
+    const filePath = writeLines('packages/api/src/index.ts', 200, 99);
+    seed([
+      { title: 'Routed the index', file: 'packages/api/src/index.ts', ts: Date.now() + 1000 },
+      { title: 'Other package index', file: 'src/index.ts', ts: Date.now() + 2000 },
+    ]);
+
+    const hook = hookOutputOf(
+      runPreToolEnforcerWithEnv(
+        { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: join(tempDir, 'packages', 'api'), session_id: 'session-hist-subdir' },
+        HISTORY_ON,
+      ),
+    );
+    expect(String(hook.additionalContext)).toContain('Routed the index');
+    expect(String(hook.additionalContext)).not.toContain('Other package index');
+  });
+
   it('stays silent without the switch', () => {
     writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
     const filePath = writeLines('src/big.ts', 400);
