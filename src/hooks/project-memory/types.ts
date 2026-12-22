@@ -127,6 +127,8 @@ export interface UserDirective {
   expiresAt?: number;
   /** Correction waiting for review. Used in the start context only while the offline tuner is on. */
   provisional?: DirectiveProvisional;
+  /** Absolute epoch ms when the user confirmed a correction. A merge compares it with `timestamp`, so a confirmed text beats an older copy. */
+  confirmedAt?: number;
   /** Epoch ms of the newest user message the offline tuner has sent to the model; only later user messages are checked again. */
   checkedAt?: number;
   /** Answers in a row that the offline tuner could not read for this directive. From 3 on the directive is checked after the others. */

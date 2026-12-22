@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { deepMerge, mergeProjectMemory } from '../lib/project-memory-merge.js';
-import type { ProjectMemory } from '../hooks/project-memory/types.js';
+import { directiveId } from '../hooks/project-memory/directive-lifecycle.js';
+import type { ProjectMemory, UserDirective } from '../hooks/project-memory/types.js';
 
 // ---------------------------------------------------------------------------
 // Helper: minimal valid ProjectMemory
@@ -163,6 +164,36 @@ describe('mergeProjectMemory', () => {
 
     expect(merged.userDirectives[0].provisional).toBeUndefined();
     expect(merged.userDirectives[0].rejected).toEqual(['Use spaces']);
+  });
+
+  it('keeps a confirmed text over a stale copy without a waiting proposal, in both merge orders', () => {
+    const confirmed: UserDirective = {
+      id: 'dir-tabs', timestamp: 100, directive: 'Use spaces', context: '', source: 'explicit', priority: 'normal', confirmedAt: 150, checkedAt: 150,
+    };
+    const stale: UserDirective = { id: 'dir-tabs', timestamp: 100, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' };
+
+    const staleIncoming = mergeProjectMemory(baseMemory({ userDirectives: [stale] }), { userDirectives: [confirmed] });
+    const confirmedIncoming = mergeProjectMemory(baseMemory({ userDirectives: [confirmed] }), { userDirectives: [stale] });
+
+    for (const merged of [staleIncoming, confirmedIncoming]) {
+      expect(merged.userDirectives).toHaveLength(1);
+      expect(merged.userDirectives[0]).toMatchObject({ id: 'dir-tabs', directive: 'Use spaces', confirmedAt: 150, checkedAt: 150 });
+    }
+  });
+
+  it('keeps a confirmed text over a stale copy written before ids, in both merge orders', () => {
+    const original: UserDirective = { timestamp: 100, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' };
+    const confirmed: UserDirective = {
+      id: directiveId(original), timestamp: 100, directive: 'Use spaces', context: '', source: 'explicit', priority: 'normal', confirmedAt: 150,
+    };
+
+    const staleIncoming = mergeProjectMemory(baseMemory({ userDirectives: [original] }), { userDirectives: [confirmed] });
+    const confirmedIncoming = mergeProjectMemory(baseMemory({ userDirectives: [confirmed] }), { userDirectives: [original] });
+
+    for (const merged of [staleIncoming, confirmedIncoming]) {
+      expect(merged.userDirectives).toHaveLength(1);
+      expect(merged.userDirectives[0]).toMatchObject({ id: directiveId(original), directive: 'Use spaces', confirmedAt: 150 });
+    }
   });
 
   // -------------------------------------------------------------------------

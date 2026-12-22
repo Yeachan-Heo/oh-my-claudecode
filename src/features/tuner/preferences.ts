@@ -248,6 +248,7 @@ export function confirmCorrection({ directory, id }: { directory: string; id: st
   return changeProvisional(directory, id, (directive) => {
     if (!directive.provisional) return;
     directive.directive = directive.provisional.text;
+    directive.confirmedAt = Date.now();
     delete directive.provisional;
   });
 }

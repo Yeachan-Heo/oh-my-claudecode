@@ -13,6 +13,7 @@
  */
 
 import type { ProjectMemory, CustomNote, UserDirective, HotPath } from '../hooks/project-memory/types.js';
+import { directiveId } from '../hooks/project-memory/directive-lifecycle.js';
 
 // ---------------------------------------------------------------------------
 // Generic deep-merge utilities
@@ -32,12 +33,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * The winner of two directives with one text keeps the offline tuner's fields of both: the rejected corrections (union)
- * and the newest check time; the waiting proposal of either copy, unless the rejected list names its text.
+ * The winner of two directives with one text keeps the offline tuner's fields of both: the rejected corrections (union),
+ * the newest check time and the newest confirmation time; the waiting proposal of either copy, unless the rejected list names its text.
  */
 function keepTunerFields(winner: UserDirective, a: UserDirective, b: UserDirective): UserDirective {
   const rejected = [...new Set([...(a.rejected ?? []), ...(b.rejected ?? [])])];
   const checkedAt = Math.max(a.checkedAt ?? -Infinity, b.checkedAt ?? -Infinity);
+  const confirmedAt = Math.max(a.confirmedAt ?? -Infinity, b.confirmedAt ?? -Infinity);
   // A proposal that already is the directive text was confirmed; a stale copy must not offer it again.
   const proposal = [winner, a, b].find((copy) => (
     copy.provisional && copy.provisional.text !== winner.directive && !rejected.includes(copy.provisional.text)
@@ -49,6 +51,7 @@ function keepTunerFields(winner: UserDirective, a: UserDirective, b: UserDirecti
     ...(proposal ? { provisional: proposal } : {}),
     ...(rejected.length > 0 ? { rejected } : {}),
     ...(Number.isFinite(checkedAt) ? { checkedAt } : {}),
+    ...(Number.isFinite(confirmedAt) ? { confirmedAt } : {}),
   };
 }
 
@@ -153,8 +156,10 @@ function mergeArrays(fieldName: string, base: unknown[], incoming: unknown[]): u
 }
 
 /**
- * Directives with an id on both sides are the same entry when the ids match. Other directives are the same entry when
- * their text matches. A correction changes the text of an entry but not its id, so a stale copy cannot restore the old text.
+ * Directives are the same entry when their ids match. A directive without id is the same entry as one with an id when its
+ * derived id matches (see directiveId), so a copy written before ids existed still finds its entry. Two directives without id
+ * are the same entry when their text matches. The copy with the later version time keeps the text (see newerDirective), so a
+ * stale copy cannot restore a text that was confirmed later.
  */
 function mergeDirectives(base: UserDirective[], incoming: UserDirective[]): UserDirective[] {
   const merged: UserDirective[] = [];
@@ -166,15 +171,24 @@ function mergeDirectives(base: UserDirective[], incoming: UserDirective[]): User
   return merged;
 }
 
+// Entries without id compare by text. Otherwise the ids compare. An entry without id gets the id derived from its timestamp and
+// its text; for a copy from before a correction that is the id the entry got when it was created.
 function isSameDirective(a: UserDirective, b: UserDirective): boolean {
-  if (a.id && b.id) return a.id === b.id;
-  return a.directive === b.directive;
+  if (!a.id && !b.id) return a.directive === b.directive;
+  return directiveId(a) === directiveId(b);
 }
 
-// The newer copy wins. At the same time a copy that is not waiting for review wins, so a confirmed correction beats a stale
-// proposal (confirming does not move the time).
+// A directive is as new as its text: its timestamp, or the time its correction was confirmed when that is later.
+function versionTime(directive: UserDirective): number {
+  return Math.max(directive.timestamp, directive.confirmedAt ?? directive.timestamp);
+}
+
+// The copy with the later version time wins. Rejecting a proposal does not move the time, so at the same time a copy that is
+// not waiting for review wins: a rejected proposal stays rejected.
 function newerDirective(a: UserDirective, b: UserDirective): UserDirective {
-  if (a.timestamp !== b.timestamp) return b.timestamp > a.timestamp ? b : a;
+  const timeA = versionTime(a);
+  const timeB = versionTime(b);
+  if (timeA !== timeB) return timeB > timeA ? b : a;
   if (a.provisional && !b.provisional) return b;
   if (b.provisional && !a.provisional) return a;
   return b;
