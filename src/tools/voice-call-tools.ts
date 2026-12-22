@@ -91,7 +91,7 @@ async function run(runtime: VoiceRuntime, args: Args): Promise<string> {
       refuseOnRealtime(manager.get(args.callId), 'continue_call');
       const line = await manager.continueCall(args.callId);
       if (line === '') return `Call ${args.callId}: the agent stayed silent.`;
-      await manager.sayOnCall(args.callId, line);
+      await manager.speakAgentLine(args.callId, line);
       return `Call ${args.callId}: said ${line}`;
     }
     case 'speak_to_user': {

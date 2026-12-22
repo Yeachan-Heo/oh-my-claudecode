@@ -188,6 +188,18 @@ export class CallManager {
    * when the policy allows it. Returns the line to speak, or an empty string when the agent stays silent.
    */
   async hear(callId: string, heard: string | null, opening: boolean = heard === null): Promise<string> {
+    const spoken = await this.draft(callId, heard, opening);
+    if (spoken !== '') this.writeAgentLine(callId, spoken);
+    return spoken;
+  }
+
+  /** The next line of an open call when the callee has said nothing new. The line is not written to the transcript: speakAgentLine does that. */
+  continueCall(callId: string): Promise<string> {
+    return this.draft(callId, null, false);
+  }
+
+  /** The callee's words go to the agent, which writes the line. Writes no agent line: the caller decides when it is written. */
+  private async draft(callId: string, heard: string | null, opening: boolean): Promise<string> {
     let record = this.get(callId);
     if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
     // The prompt adds the callee's words after the transcript, so the transcript passed on is the one before them.
@@ -202,16 +214,16 @@ export class CallManager {
       opening,
       policy: record.policy,
     });
-    // The call may have ended while the agent wrote the line; a line is not added to a finished call.
+    // The call may have ended while the agent wrote the line; a line is not written to a finished call.
     const current = this.get(callId);
     if (TERMINAL.includes(current.state)) throw new Error(`call ${callId} is ${current.state}`);
-    this.append(current, 'agent', spoken);
     return spoken;
   }
 
-  /** The next line of an open call when the callee has said nothing new. */
-  continueCall(callId: string): Promise<string> {
-    return this.hear(callId, null, false);
+  private writeAgentLine(callId: string, text: string): void {
+    const current = this.get(callId);
+    if (TERMINAL.includes(current.state)) throw new Error(`call ${callId} is ${current.state}`);
+    this.append(current, 'agent', text);
   }
 
   /**
@@ -278,6 +290,12 @@ export class CallManager {
     if (TERMINAL.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
     if (record.providerCallId === undefined) throw new Error(`call ${callId} is not connected yet`);
     await this.options.provider.say({ callId, providerCallId: record.providerCallId }, text);
+  }
+
+  /** Speaks the agent's line on the call. The transcript gets the line only after the provider accepted it. */
+  async speakAgentLine(callId: string, text: string): Promise<void> {
+    await this.sayOnCall(callId, text);
+    this.writeAgentLine(callId, text);
   }
 
   /** Says the owner's own line on the call, verbatim, and records it as the owner's. */
