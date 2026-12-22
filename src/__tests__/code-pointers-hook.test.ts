@@ -169,6 +169,22 @@ describe('code-pointers in the host hooks', () => {
     expect(JSON.parse(skipped.stdout).hookSpecificOutput?.updatedInput).toBeUndefined();
   });
 
+  it('keeps the model the hook injects in the same updatedInput as the block', () => {
+    // The configured model of the agent is injected by the guards before the block is appended. Replacing the base with
+    // the call's own input would drop the model.
+    const configDir = join(home, '.config', 'claude-omc');
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'config.jsonc'), JSON.stringify({ agents: { executor: { model: 'haiku' } } }));
+    const injected = runHost(
+      PRE_TOOL_ENFORCER,
+      { hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_input: AGENT_INPUT },
+      { OMC_CODE_POINTERS_AGENTS: '1', XDG_CONFIG_HOME: join(home, '.config') },
+    );
+    const updated = JSON.parse(injected.stdout).hookSpecificOutput?.updatedInput;
+    expect(updated.model).toEqual(expect.any(String));
+    expect(updated.prompt).toContain(POINTER_HEADER);
+  });
+
   it('leaves a refusal of an Agent call as it is, with the pointers on', () => {
     const refused = runHost(
       PRE_TOOL_ENFORCER,
