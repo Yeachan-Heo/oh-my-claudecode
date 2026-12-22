@@ -257,12 +257,7 @@ class AcpAgentServer {
             ...(this.readsFiles ? { readEditorFile: (path: string) => this.readEditorFile(record.id, path) } : {}),
             onSessionId: (sdkSessionId) => {
               record.sdkSessionId = sdkSessionId;
-              record.updatedAt = new Date().toISOString();
-              try {
-                saveAgentSession(record);
-              } catch (error) {
-                console.error(`could not save the session record: ${String(error)}`);
-              }
+              this.touch(record);
             },
             onCommands: (names) =>
               this.peer.notify('session/update', {
@@ -301,12 +296,26 @@ class AcpAgentServer {
     const sessionId = requireString(params, 'sessionId');
     const live = this.sessionFor(sessionId);
     const text = promptText(recordOf(params).prompt);
-    if (live.session === undefined) return this.graphPrompt(live, text);
-    const stopReason = await live.session.prompt(text, {
-      onEvent: (event) => this.peer.notify('session/update', { sessionId, update: eventUpdate(event) }),
-      onPermission: (request) => this.requestPermission(sessionId, request),
-    });
-    return { stopReason };
+    try {
+      if (live.session === undefined) return await this.graphPrompt(live, text);
+      const stopReason = await live.session.prompt(text, {
+        onEvent: (event) => this.peer.notify('session/update', { sessionId, update: eventUpdate(event) }),
+        onPermission: (request) => this.requestPermission(sessionId, request),
+      });
+      return { stopReason };
+    } finally {
+      this.touch(live.record);
+    }
+  }
+
+  /** Marks the record as used now and saves it, so session/list orders the sessions by their last prompt. */
+  private touch(record: AgentSessionRecord): void {
+    record.updatedAt = new Date().toISOString();
+    try {
+      saveAgentSession(record);
+    } catch (error) {
+      console.error(`could not save the session record: ${String(error)}`);
+    }
   }
 
   private async setMode(params: unknown): Promise<unknown> {

@@ -58,15 +58,17 @@ describe('session/list, close, resume and fork (E26b-07 step 2)', () => {
     const unused = await openSession(agent, cwd);
 
     expectNoError(await agent.request('session/prompt', { sessionId: second, prompt: [{ type: 'text', text: 'two' }] }));
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => setTimeout(resolve, 10));
     expectNoError(await agent.request('session/prompt', { sessionId: first, prompt: [{ type: 'text', text: 'one' }] }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expectNoError(await agent.request('session/prompt', { sessionId: second, prompt: [{ type: 'text', text: 'again' }] }));
 
     expect(findAgentSession(cwd, second)?.sdkSessionId).toBe('s1');
     expect(findAgentSession(cwd, first)?.sdkSessionId).toBe('s1');
     const listed = await agent.request('session/list', { cwd });
     expectNoError(listed);
     const sessions = listed.result.sessions as Message[];
-    expect(sessions.map((session) => session.sessionId)).toEqual([first, second]);
+    expect(sessions.map((session) => session.sessionId)).toEqual([second, first]);
     expect(sessions.map((session) => session.sessionId)).not.toContain(unused);
     expect(sessions[0].cwd).toBe(cwd);
     await agent.close();
