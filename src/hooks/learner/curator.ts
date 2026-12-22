@@ -346,6 +346,7 @@ export function archiveStamp(now: number): string {
 const ARCHIVE_NAME = /^\d{4}-\d{2}-\d{2}T[\d-]+Z(?:-\d+)?_(.+\.md)$/;
 
 export function listArchived(): string[] {
+  settleStagedPurgesBeforeLookup();
   const { archiveDir } = skillCuratorPaths();
   try {
     return readdirSync(archiveDir).filter((name) => ARCHIVE_NAME.test(name)).sort();
@@ -361,6 +362,7 @@ export function listArchived(): string[] {
  * still returned, so the command can report that the skill already exists instead of claiming there is no archive.
  */
 export function latestArchiveOf(path: string): { path: string; archive: string } | null {
+  settleStagedPurgesBeforeLookup();
   const rows = readLedger();
   const consumedByRestore = new Set(rows.flatMap((row) =>
     row.action === 'restore' && row.archive !== undefined ? [row.archive] : []));
@@ -393,6 +395,7 @@ export function withSkillLifecycleLock<T>(fn: () => T): T {
 /** Moves an archived skill back to the path it was archived from. Never overwrites, and the move is retryable. */
 export function restoreSkill(archive: string, path: string, now: number): void {
   withCuratorLock(() => {
+    settleStagedPurges();
     if (existsSync(path)) throw new Error(`already exists: ${path}`);
     moveFileNoClobber(archive, path);
     try {
@@ -419,26 +422,59 @@ export function restoreSkill(archive: string, path: string, now: number): void {
 
 const PURGE_STAGE_SUFFIX = '.purging';
 
+/** Archive paths whose purge was staged under the suffix and not settled yet. */
+function stagedPurgeArchives(): string[] {
+  const { archiveDir } = skillCuratorPaths();
+  let names: string[];
+  try {
+    names = readdirSync(archiveDir);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => name.endsWith(PURGE_STAGE_SUFFIX))
+    .map((name) => join(archiveDir, name.slice(0, -PURGE_STAGE_SUFFIX.length)));
+}
+
 /**
  * Settles a purge that stopped after its archive was staged. The ledger decides: a purge row for the archive means the
- * purge was recorded, so the staged copy is removed and true is returned. Without that row the staged copy goes back to
- * the archive, and the caller purges it from the start.
+ * purge was recorded, so the staged copy is removed. Without that row the staged copy goes back to the archive, unless
+ * the archive name already holds a copy with the same bytes, which makes the staged copy a duplicate. Different bytes
+ * under the same name are an error and nothing is overwritten.
  */
-function settleStagedPurge(archive: string): boolean {
+function settleStagedPurge(archive: string): void {
   const staged = `${archive}${PURGE_STAGE_SUFFIX}`;
-  if (!existsSync(staged)) return false;
+  if (!existsSync(staged)) return;
   if (readLedger().some((row) => row.action === 'purge' && row.archive === archive)) {
     unlinkSync(staged);
-    return true;
+    return;
+  }
+  if (existsSync(archive) && readFileSync(staged).equals(readFileSync(archive))) {
+    unlinkSync(staged);
+    return;
   }
   moveFileNoClobber(staged, archive);
-  return false;
+}
+
+/** Settles every staged purge. Call under the lifecycle lock. */
+function settleStagedPurges(): void {
+  for (const archive of stagedPurgeArchives()) settleStagedPurge(archive);
+}
+
+/**
+ * Settles staged purges before a lookup, so the copies a lookup sees are the ones on disk. The lock is taken only when a
+ * purge is staged, so a plain lookup creates no lock file.
+ */
+function settleStagedPurgesBeforeLookup(): void {
+  if (stagedPurgeArchives().length > 0) withCuratorLock(settleStagedPurges);
 }
 
 /** Removes an archived file for good. The only operation that deletes learned skill content. */
 export function purgeArchived(archive: string, path: string, now: number): void {
   withCuratorLock(() => {
-    if (settleStagedPurge(archive)) return;
+    settleStagedPurges();
+    // A purge already recorded for this archive has nothing left to delete.
+    if (readLedger().some((row) => row.action === 'purge' && row.archive === archive)) return;
     const sha256 = sha256Hex(readFileSync(archive));
     // The archive leaves its name until the purge is recorded, so a failed ledger write can put the file back.
     const staged = `${archive}${PURGE_STAGE_SUFFIX}`;
@@ -493,9 +529,14 @@ export function archiveSkill(path: string, now: number, options: { requireIdle?:
     }
     moveFile(path, candidate);
     const compatName = omcLearnedCompatName(path);
-    let previousRecord: SkillUsageRecord | undefined;
+    // The archive row is written first: once the file has left its path, a failure or interruption below leaves a copy
+    // that restore can find.
+    let ledgerWritten = false;
+    const previous: { state?: SkillUsageRecord['state'] } = {};
     let usageUpdated = false;
     try {
+      appendLedger({ action: 'archive', path, archive: candidate, sha256, at: now });
+      ledgerWritten = true;
       // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
       if (compatName !== null) {
         removeClaudeCodeUserSkillCompat(compatName, path, candidate);
@@ -503,19 +544,19 @@ export function archiveSkill(path: string, now: number, options: { requireIdle?:
       }
       updateUsage((usage) => {
         const record = usage[path];
-        previousRecord = record ? { ...record } : undefined;
+        previous.state = record?.state;
         if (record) record.state = 'archived';
       });
       usageUpdated = true;
-      appendLedger({ action: 'archive', path, archive: candidate, sha256, at: now });
     } catch (error) {
-      // A failed archive leaves the skill where it was: usage record, compat entry and file go back. A skill that a
+      // A failed archive leaves the skill where it was: usage state, compat entry and file go back. A skill that a
       // concurrent learner recreated at that path is never overwritten; the archive copy is kept when the path is taken.
+      const restoredState = previous.state;
       if (usageUpdated) {
         try {
           updateUsage((usage) => {
-            if (previousRecord) usage[path] = previousRecord;
-            else delete usage[path];
+            const record = usage[path];
+            if (record?.state === 'archived' && restoredState !== undefined) record.state = restoredState;
           });
         } catch {
           // Best-effort rollback; the original error is reported below.
@@ -535,6 +576,15 @@ export function archiveSkill(path: string, now: number, options: { requireIdle?:
           // Best-effort rollback; the original error is reported below.
         }
       }
+      // The file is back at its path, so the archive row that was written is compensated. A copy left in the archive keeps
+      // its row, so restore still finds it.
+      if (restored && ledgerWritten) {
+        try {
+          appendLedger({ action: 'restore', path, archive: candidate, at: now });
+        } catch {
+          // Best-effort: the file is back at its path and the archive name stays reserved in the ledger.
+        }
+      }
       throw error;
     }
     return candidate;
@@ -551,7 +601,8 @@ export function applyCuration(entries: CurationEntry[], now: number, trackingSta
     updateUsage((usage) => {
       for (const entry of entries) {
         const current = usage[entry.path];
-        if (!current) continue;
+        // A missing file keeps its record as it is, archived or not; only a file still at its path gets a new state.
+        if (!current || !existsSync(entry.path)) continue;
         const record = liveUsageRecord(current) ?? newUsageRecord(now);
         if (entry.decision === 'stale') record.state = 'stale';
         else if (entry.decision === 'active') record.state = 'active';
@@ -579,20 +630,32 @@ export function setSkillFlag(
   now: number,
 ): void {
   withCuratorLock(() => {
-    let previousRecord: SkillUsageRecord | undefined;
+    const snapshot: { before?: SkillUsageRecord; createdJson?: string } = {};
     updateUsage((usage) => {
-      previousRecord = usage[path] ? { ...usage[path] } : undefined;
-      const record = liveUsageRecord(usage[path]) ?? newUsageRecord(now);
+      const current = usage[path];
+      snapshot.before = current ? { ...current } : undefined;
+      const record = liveUsageRecord(current) ?? newUsageRecord(now);
       record[flag] = value;
       usage[path] = record;
+      snapshot.createdJson = JSON.stringify(record);
     });
     try {
       appendLedger({ action: 'flag', path, at: now, flag, value });
     } catch (error) {
       try {
         updateUsage((usage) => {
-          if (previousRecord) usage[path] = previousRecord;
-          else delete usage[path];
+          const { before, createdJson } = snapshot;
+          const record = usage[path];
+          if (before?.state === 'archived') {
+            // The change replaced an archived record: the archived record goes back as it was.
+            usage[path] = before;
+          } else if (before) {
+            // Only the flag this change set goes back; the rest of the record may have moved on.
+            if (record) record[flag] = before[flag];
+          } else if (record && JSON.stringify(record) === createdJson) {
+            // No record existed before, and the one this change created is untouched: remove it.
+            delete usage[path];
+          }
         });
       } catch {
         // Best-effort rollback; the original error is reported below.
