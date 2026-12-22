@@ -74,7 +74,7 @@ import {
   startLarkEventConsumer,
   type LarkConsumerHandle,
 } from "./lark-consume.js";
-import { handleCardAction, patchDecidedElsewhereCard, patchResultCard, type ApprovalDecision } from "./lark-cards.js";
+import { GATE_CLOSED_TEXT, handleCardAction, patchDecidedElsewhereCard, patchGateClosedCard, patchResultCard, type ApprovalDecision } from "./lark-cards.js";
 import { listPendingApprovals, writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
@@ -526,6 +526,15 @@ export function handleApprovalReply(
 /** Whether the gate still waits for its decision: its pending artifact is listed. A gate that timed out or ended has none. */
 function approvalGateWaits(ref: NonNullable<SessionMapping["approvalRef"]>): boolean {
   return listPendingApprovals(ref.runsRoot).some((entry) => entry.run_id === ref.runId && entry.activation_id === ref.activationId);
+}
+
+/**
+ * Whether the gate already holds its decision. remote-approval.ts keeps a decision as <run>/approvals/decisions/<activation>.json
+ * after the pending artifact is retired. Ids that are not plain names do not name a file.
+ */
+function approvalDecisionStands(ref: NonNullable<SessionMapping["approvalRef"]>): boolean {
+  if (!/^[A-Za-z0-9_-]+$/.test(ref.runId) || !/^[A-Za-z0-9_-]+$/.test(ref.activationId)) return false;
+  return existsSync(join(ref.runsRoot, ref.runId, "approvals", "decisions", `${ref.activationId}.json`));
 }
 
 /**
@@ -1603,16 +1612,32 @@ export async function pollFeishu(
     return;
   }
 
-  // The realtime consumer delivers the events while it runs. While it starts, or while it is down before its restart,
-  // the backlog read owns the cursor
+  // The realtime consumer delivers the events while it runs. While it starts, the backlog read owns the cursor
   if (larkStarting || (larkRealtime?.running() ?? false)) return;
 
-  await readFeishuHistory(config, state, rateLimiter, {
+  await readHistory(config, state, rateLimiter, {
     appId: feishuAppId,
     appSecret: feishuAppSecret,
     chatId: feishuChatId,
     domain: config.feishuDomain ?? "feishu",
   });
+}
+
+/**
+ * The history reads of the daemon run one after the other: each reads the cursor the previous one left, so two reads never
+ * hand the same message twice (a poll, the backlog before a start and the read after a consumer's ready line can overlap).
+ */
+let historyReads: Promise<boolean> = Promise.resolve(true);
+
+function readHistory(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  target: FeishuTarget,
+): Promise<boolean> {
+  const read = historyReads.then(() => readFeishuHistory(config, state, rateLimiter, target));
+  historyReads = read;
+  return read;
 }
 
 /** Reads the chat from the saved cursor and hands each new message to its handler. The first run only sets the cursor. */
@@ -1753,6 +1778,9 @@ const REALTIME_MESSAGE_ID_LIMIT = 500;
 const LARK_RESTART_BASE_MS = 1_000;
 const LARK_RESTART_MAX_MS = 60_000;
 
+/** The first stderr line of `lark-cli event consume` once the consumer is subscribed; events follow it */
+const LARK_READY_MARKER = "[event] ready";
+
 /** A lark-cli consumer that is started again when it exits, until it is stopped */
 interface LarkConsumerSupervisor {
   /** Whether a consumer process is running now; false while the supervisor waits to start it again */
@@ -1769,25 +1797,49 @@ function superviseLarkConsumer(options: {
   args: string[];
   secret: string;
   onEvent: (event: unknown) => void;
-  /** Runs before a restart subscribes again; false keeps the consumer down for one more pause */
-  beforeRestart?: () => Promise<boolean>;
+  /**
+   * Runs when the consumer reports its ready line. The events wait until it returns true; false stops the consumer, which
+   * then starts again after a pause.
+   */
+  onReady?: () => Promise<boolean>;
 }): LarkConsumerSupervisor {
   let stopped = false;
   let failures = 0;
   let current: LarkConsumerHandle | null = null;
   let restart: ReturnType<typeof setTimeout> | undefined;
+  /** Events that came before the ready hook ran; they are handed on in order once it has run */
+  const waiting: unknown[] = [];
   const redact = (text: string): string => {
     const clean = redactTokens(text);
     return options.secret === "" ? clean : clean.split(options.secret).join("[redacted]");
   };
   const start = (): void => {
     const startedAt = Date.now();
-    const handle = startLarkEventConsumer({
+    // Without a ready hook the events go on at once; with one they wait until the hook has run
+    let open = options.onReady === undefined;
+    let readying = false;
+    const handle: LarkConsumerHandle = startLarkEventConsumer({
       command: process.env.OMC_LARK_CLI?.trim() || "lark-cli",
       args: options.args,
-      onEvent: options.onEvent,
+      onEvent: (event) => {
+        if (open) options.onEvent(event);
+        else waiting.push(event);
+      },
       onError: (error) => log(`WARN: lark-cli ${options.label}: ${redact(error instanceof Error ? error.message : String(error))}`),
-      onStderr: (line) => log(`lark-cli ${options.label} stderr: ${redact(line)}`),
+      onStderr: (line) => {
+        log(`lark-cli ${options.label} stderr: ${redact(line)}`);
+        if (readying || options.onReady === undefined || !line.startsWith(LARK_READY_MARKER)) return;
+        readying = true;
+        void options.onReady().then((caught) => {
+          if (stopped) return;
+          if (!caught) {
+            handle.stop();
+            return;
+          }
+          open = true;
+          for (const event of waiting.splice(0)) options.onEvent(event);
+        });
+      },
     });
     current = handle;
     void handle.closed.then((code) => {
@@ -1803,15 +1855,8 @@ function superviseLarkConsumer(options: {
   const restartAfter = (pauseMs: number): void => {
     restart = setTimeout(() => {
       restart = undefined;
-      void resume();
+      start();
     }, pauseMs);
-  };
-  const resume = async (): Promise<void> => {
-    if (options.beforeRestart !== undefined && !(await options.beforeRestart())) {
-      if (!stopped) restartAfter(LARK_RESTART_BASE_MS);
-      return;
-    }
-    if (!stopped) start();
   };
   start();
   return {
@@ -1847,7 +1892,7 @@ export async function startLarkRealtime(config: ReplyListenerDaemonConfig, state
   // The messages since the saved cursor are read before the consumers start, so the realtime cursor cannot pass them.
   // A failed read starts no consumer: it is tried again, and the polling reads the chat meanwhile
   larkStarting = true;
-  const backlogRead = await readFeishuHistory(config, state, rateLimiter, target);
+  const backlogRead = await readHistory(config, state, rateLimiter, target);
   if (!larkStarting) return; // stopped while the backlog was read
   larkStarting = false;
   if (!backlogRead) {
@@ -1866,17 +1911,13 @@ export async function startLarkRealtime(config: ReplyListenerDaemonConfig, state
       log(`WARN: Lark event failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
     },
   });
+  // The history since the saved cursor is read once the consumer is subscribed: a message sent before the subscription is
+  // read then, and the events that come meanwhile wait for that read
   larkRealtime = superviseLarkConsumer({
     label: "message consumer",
     args: ["event", "consume", "im.message.receive_v1"],
     secret: target.appSecret,
-    // Before it subscribes again, the messages of the pause are read: the consumer takes the events from then on
-    beforeRestart: async () => {
-      larkStarting = true;
-      const read = await readFeishuHistory(config, state, rateLimiter, target);
-      larkStarting = false;
-      return read;
-    },
+    onReady: () => readHistory(config, state, rateLimiter, target),
     onEvent: (event) => {
       const msg = feishuMessageFromEvent(event);
       if (!msg || msg.chat_id !== target.chatId) return;
@@ -1895,8 +1936,10 @@ export async function startLarkRealtime(config: ReplyListenerDaemonConfig, state
     args: ["event", "consume", "card.action.trigger"],
     secret: target.appSecret,
     onEvent: (event) => {
-      // Set when the gate already holds a decision: the card is then replaced by one without buttons
+      // Set when the gate already holds a decision: the card is then replaced by one without buttons. Set when the gate no
+      // longer waits and holds none: the card then says that nothing was recorded
       let decidedBefore = false;
+      let closedWithoutDecision = false;
       const outcome = handleCardAction(event, {
         stateDir: getGlobalOmcStateRoot(),
         appId: target.appId,
@@ -1905,6 +1948,8 @@ export async function startLarkRealtime(config: ReplyListenerDaemonConfig, state
           // A gate that is not waiting any more (its time limit passed, or its run ended) takes no decision: the click changes nothing
           if (!approvalGateWaits(ref)) {
             log(`Lark card click ignored: approval ${ref.runId}/${ref.activationId} is no longer waiting`);
+            if (approvalDecisionStands(ref)) decidedBefore = true;
+            else closedWithoutDecision = true;
             return false;
           }
           const result = recordApprovalDecision(ref, decision, "feishu-card");
@@ -1918,7 +1963,9 @@ export async function startLarkRealtime(config: ReplyListenerDaemonConfig, state
       } else if (decidedBefore) {
         log("Lark card click ignored: the gate already has a decision");
         // handleCardAction checked the card before it asked the gate, so the click's message id is a card of this app
-        void finishLarkCardDecidedElsewhere(target, String((event as { message_id?: unknown }).message_id));
+        void finishLarkGateCard(target, String((event as { message_id?: unknown }).message_id), patchDecidedElsewhereCard);
+      } else if (closedWithoutDecision) {
+        void finishLarkGateCard(target, String((event as { message_id?: unknown }).message_id), patchGateClosedCard);
       } else {
         log(`Lark card click ignored: ${outcome.reason}`);
       }
@@ -1948,14 +1995,29 @@ async function finishLarkCard(target: FeishuTarget, messageId: string, decision:
   }
 }
 
-/** Replaces the card of a gate that already has a decision by a card without buttons; the readback is logged only. */
-async function finishLarkCardDecidedElsewhere(target: FeishuTarget, messageId: string): Promise<void> {
+/** Replaces the card of a gate that holds no pending decision by a card without buttons; `patch` picks the card. The readback is logged only. */
+async function finishLarkGateCard(
+  target: FeishuTarget,
+  messageId: string,
+  patch: (options: { domain: FeishuDomain; token: string; messageId: string }) => Promise<boolean>,
+): Promise<void> {
   try {
     const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
-    const verified = await patchDecidedElsewhereCard({ domain: target.domain, token, messageId });
+    const verified = await patch({ domain: target.domain, token, messageId });
     if (!verified) log("WARN: Lark closed card did not read back");
   } catch (error) {
     log(`WARN: Lark closed card failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  }
+}
+
+/** Tells the chat that the gate of a reply no longer waits, so the reply recorded nothing. */
+async function sendGateClosedNotice(target: FeishuTarget): Promise<void> {
+  try {
+    const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+    await sendFeishuText({ domain: target.domain, chatId: target.chatId, text: GATE_CLOSED_TEXT, token });
+  } catch (error) {
+    if (error instanceof FeishuApiError && error.invalidToken) invalidateTenantToken(target.appId, target.domain);
+    log(`WARN: Failed to send the gate notice: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
   }
 }
 
@@ -2174,6 +2236,12 @@ async function handleFeishuMessage(
 
   // Approval-gate replies resolve the gate instead of injecting a pane
   if (mapping.approvalRef) {
+    // A gate that no longer waits takes no decision from a reply: the chat is told so, as the card is
+    if (parseApprovalReply(text) !== null && !approvalGateWaits(mapping.approvalRef)) {
+      log(`Feishu reply on approval message ${msg.parent_id} ignored: approval ${mapping.approvalRef.runId}/${mapping.approvalRef.activationId} is no longer waiting`);
+      await sendGateClosedNotice(target);
+      return;
+    }
     const decision = handleApprovalReply(mapping.approvalRef, text, "feishu");
     if (decision === null) {
       log(`Feishu reply on approval message ${msg.parent_id} was not a decision; ignored`);

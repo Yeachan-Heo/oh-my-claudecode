@@ -263,6 +263,23 @@ export async function patchDecidedElsewhereCard(options: { domain: FeishuDomain;
   return replaceCard({ domain: options.domain, token: options.token, messageId: options.messageId, card: buildDecidedElsewhereCard() });
 }
 
+/** The text of a gate that no longer waits: it took no decision, so the click or the reply changed nothing. */
+export const GATE_CLOSED_TEXT = "The gate no longer waits for a decision, and no decision was recorded.";
+
+/** The card that replaces an approval card whose gate no longer waits and holds no decision: no buttons, and the fact. */
+export function buildGateClosedCard(): Record<string, unknown> {
+  return {
+    config: { update_multi: true },
+    header: { template: "grey", title: { tag: "plain_text", content: "Gate no longer waiting" } },
+    elements: [{ tag: "div", text: { tag: "plain_text", content: GATE_CLOSED_TEXT } }],
+  };
+}
+
+/** Replaces an approval card whose gate no longer waits and holds no decision. True only when the readback finds the same message id. */
+export async function patchGateClosedCard(options: { domain: FeishuDomain; token: string; messageId: string }): Promise<boolean> {
+  return replaceCard({ domain: options.domain, token: options.token, messageId: options.messageId, card: buildGateClosedCard() });
+}
+
 /** Sends a card in place of a message and reads the message back; true only when the readback finds the same message id. */
 async function replaceCard(options: { domain: FeishuDomain; token: string; messageId: string; card: Record<string, unknown> }): Promise<boolean> {
   await patchCard({ domain: options.domain, messageId: options.messageId, card: options.card, token: options.token });
