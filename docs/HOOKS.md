@@ -154,6 +154,8 @@ The exact canonical shipped script runs in the trusted Worker path; untrusted pa
 With `OMC_SHELL_CHECKS=1` it also checks Bash and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
 With `OMC_ROOT_SEARCH_GUARD=1` it refuses `Grep`, `Glob` and `Bash` searches that read the filesystem root, the home directory or a directory above it (`scripts/lib/root-search.mjs`; the rule for broad directories is in `scripts/lib/broad-directory.mjs`). A refused Bash command can run once with the prefix `OMC_ALLOW_ROOT_SEARCH=1`. Limits: a search that `find -exec`, `xargs` or `env -S` runs, a script run by file name, and a search after a `cd` to a directory the guard cannot name are not read.
 
+With `OMC_CLI_REDIRECTION_GUARD=1` the `omc` CLI bypass of the goal guard (`omc cancel`, `omc state ...`, `omc ultragoal status|checkpoint|record-user-blocker`, see `scripts/lib/omc-cli-match.mjs`) refuses a command with a `<` or `>` outside quotes, such as `omc cancel 2>/dev/null`. Without the switch such a command passes, as before. Text inside quotes is argument text and passes either way. The same switch applies to `omc ultragoal record-user-blocker` in PostToolUse: with a redirection the call leaves no blocker mark for the AskUserQuestion guard (`OMC_ULTRAGOAL_ASK_GUARD=1`, written by `post-tool-verifier.mjs`), so the next question stays refused.
+
 The agent-spawn preflight context gate (`evaluateAgentHeavyPreflight` in `scripts/lib/pre-tool-enforcer-preflight.mjs`) was removed. `Agent` calls were never blocked by it, and a `Task` call is no longer blocked from the transcript context percentage. `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` is retired and has no effect; a SessionStart with it set prints a notice. To guard context near the end of a session, set `OMC_CONTEXT_GUARD_THRESHOLD` for `context-guard-stop.mjs` (see [Stop](#stop)).
 
 ### Denial counter
@@ -443,6 +445,14 @@ The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry f
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PLAN_TURN_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+#### Test summaries in progress detection (`scripts/lib/jev-progress.mjs`)
+
+The Stop guard of an ultragoal counts a test run as progress when its output has a summary such as `5 tests passed` or `1 failing`. The singular form `1 test passed` counts only with the switch below.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_JEV_PROGRESS_SINGULAR_TESTS` | (unset) | `1` reads the singular `test` in a summary (`1 test passed`) like `tests`. Any other value leaves it off. |
 
 ### SessionEnd
 
@@ -735,7 +745,7 @@ Opt-in guard for the agents that must not change files. With `OMC_ROLE_BASH_GUAR
 | `OMC_ROLE_BASH_GUARD_ROLES` | the default map | Comma-separated `agent_type=profile` entries (`readonly` or `verify`). When set, it replaces the default map; an entry with another profile name is skipped. |
 | `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `role-bash-guard.jsonl`. |
 
-The `readonly` profile refuses a Bash, Monitor or PowerShell call unless every simple command of the text is on the read-only list (grep, rg, ls, cat, find without its writing options, git with the read-only subcommands, and similar), with no assignment before the command and only the redirections `2>&1`, `2>/dev/null`, `>/dev/null` and `&>/dev/null`. It refuses PowerShell as a whole, and also `NotebookEdit`, `MultiEdit` and `ast_grep_replace` with `dryRun: false`, the binary tools that change a Ghidra project or run code (`binary_edit`, `binary_script`), `lsp_replace_symbol`, and `lsp_rename` with `apply: true`. `python_repl` stays allowed: the bridge refuses `open()` for writing without `OMC_SECURITY=strict` or `OMC_PYTHON_SANDBOX`, and the test `src/tools/python-repl/__tests__/python-sandbox.test.ts` keeps that assumption in the repository.
+The `readonly` profile refuses a Bash, Monitor or PowerShell call unless every simple command of the text is on the read-only list (grep, rg, ls, cat, find without its writing options, git with the read-only subcommands, and similar), with no assignment before the command and only the redirections `2>&1`, `2>/dev/null`, `>/dev/null` and `&>/dev/null`. It refuses PowerShell as a whole, and also `NotebookEdit`, `MultiEdit`, `ast_grep_replace` with `dryRun: false`, `oc_path` with `action: set` unless `dryRun: true`, the binary tools that change a Ghidra project or run code (`binary_edit`, `binary_script`), `lsp_replace_symbol`, and `lsp_rename` with `apply: true`. `python_repl` stays allowed: the bridge refuses `open()` for writing without `OMC_SECURITY=strict` or `OMC_PYTHON_SANDBOX`, and the test `src/tools/python-repl/__tests__/python-sandbox.test.ts` keeps that assumption in the repository.
 
 The `verify` profile is weaker by design: it lets test runners, builds and scripts run. It refuses the commands that write, move, delete or change permissions (`rm`, `mv`, `cp`, `dd`, `truncate`, `chmod`, `chown`, `ln`), `tee` and redirections that write outside `/tmp/`, `.omc/` and `/dev/null`, `sed -i` and `perl -i`, `find` with its writing options, and git subcommands outside the read-only list. It reads the text of `sh -c`, `bash -c`, `zsh -c` and `eval` again, up to three levels deep. It is not a sandbox: a file written under `/tmp/` can be run later, a variable such as `BASH_ENV` or `NODE_OPTIONS` changes how a runner starts, and the commands it lets through (python, node and the test runners) can write any file. PowerShell is refused in this profile too, because its text is not read.
 
@@ -1022,7 +1032,7 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 - The result keeps its shape: a string stays a string, an array an array, an object keeps its keys and their types. For an MCP tool (`mcp__` name) whose result is an object with a `content` array, the replacement is the masked `content` array.
 - The data of an image (`type: "image"`) and every string of an object flagged `isImage: true` are not masked.
 - The masking of one result has a time budget of 3 seconds. A part that is not scanned in time is replaced by `[output withheld: not scanned]`, and the hook writes a row to `state/tool-output-redact/redact.jsonl` in the OMC state directory (tool name, size, reason `budget`). The log holds names, sizes and reasons, never the text. There is no size limit: a result is scanned until the budget is spent. A tool whose replacement the host rejects is listed in `NO_REPLACE` (`scripts/lib/tool-output-redact.mjs`); its result is never replaced, and a credential found in it gives the message the notice `[REDACT] <tool> output contains a credential pattern and could not be masked`.
-- The message the hook writes is masked with the same profile. If masking fails, the result is kept as it is and the message gets `[REDACT] masking failed`.
+- The message the hook writes is masked with the same profile. If masking fails, no text is returned unmasked: the result is replaced by the notice `[REDACT] masking failed` (every text value; the keys and the `type` of a block stay), and the message is the notice alone. A tool in `NO_REPLACE` keeps its result, as above.
 - The hook reads the original result for its own checks (for example the write failure detection), never the masked one.
 - Known effect on editing: after a `Read` of a file that holds a secret, the model sees the masked text. An `Edit` whose `old_string` copies that text with the mask does not match the file. The host's telemetry still records the original input and output; the plugin does not change that.
 - When the host stores a large result (over 30 000 characters) in a file and gives the model a reference to it, the hook masks the text it receives, not that file. This is the expected behaviour; the probe (`OMC_PROBE_TOOL_RESPONSE`) is the way to confirm it on a live session.
@@ -1258,6 +1268,7 @@ The graph runtime (`omc graph`) reads these variables. None of them changes beha
 | `OMC_GRAPH_REPAIR_TORN_WAL` | (unset) | `1` makes `omc graph gc` repair a torn last journal line, as `--repair-torn-wal` does. Writing the repair still needs `OMC_GRAPH_GC=1`. |
 | `OMC_GRAPH_RUNS_ROOT` | `.omc/graph-runs` | Runs root of `omc graph gc` when `--runs-root` is not given. The directory must be named `.omc/graph-runs`. |
 | `OMC_GRAPH_OUTPUT_ROUTE` | (unset) | `on` lets a succeeded node result that has no route take one from its output. The route is the name after `ROUTE:` or `SCORE:` on the first non-empty line of the result (optional leading spaces, `*` or backticks before the keyword; the name is case-insensitive). An agent node reads its whole answer; a command node reads only the stdout part of its summary, and not when that stdout tail is full (2000 characters), because its head may have been cut. The name must be a `conditional` or `back_edge` edge of that node; otherwise the node keeps no route and the scheduler rejects it with `route_required`. Any other value keeps the default: built-in executors never produce a route. |
+| `OMC_GRAPH_WHEN` | (unset) | `1` allows a node to carry `when`, `on_unavailable` and `skip_route`. `when` is a 0/1 condition over `products.<nodeId>.hasEvidence`, `hasSummary` and `hasRoute` (whether that node has produced evidence, a summary or a route; `==`, `!=`, `&&`, `||`, `!`, parentheses; at most 512 characters). The named node must be a strict ancestor of the node that carries the condition, reached by forward edges: a node cannot read its own product, a parallel node's product, or a downstream node's product. A node runs when its condition is 1 and is skipped when it is 0: the skip is a succeeded transition with `output_summary` `skipped: when=0`, `skip_route` and no evidence, and the executor is not called. A condition whose journal cannot be read is `unavailable`, and `on_unavailable` (`run`, the default, or `skip`) decides it. Unset or any other value rejects a descriptor that uses these fields when it is sealed or parsed as a new draft, which includes `omc graph run <descriptorPath>` on the file. Stored runs are read without the switch: `omc graph status` and `omc graph gc` classify a run whose descriptor uses these fields, and the runtime replays it, with the switch unset. The terminal verification node cannot have `when`. |
 
 **Interrupted runs.** A run stopped by a signal (with `OMC_GRAPH_SIGNAL_CLEANUP=1`) leaves its `owner.lock` behind, with the process id of the stopped run. The signal path exits without releasing the lock. A dead owner's lock is taken over only once it is 30 s old (the stale grace period of the single-writer fence), so a rerun with the same run id is refused with exit 19 ("another writer owns this run") until then. Wait 30 s before rerunning the same run id.
 
@@ -1277,3 +1288,20 @@ Both features are off unless their variable is set; the command is not registere
 |----------|---------|-------------|
 | `OMC_CRON` | (unset) | `1` registers `omc cron`. `omc cron add` writes `OMC_CRON=1` into the scheduled command (crontab line, or the `cmd /c` task on Windows), so the host scheduler runs the job without the switch in its own environment. |
 | `OMC_PLANS` | (unset) | `1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders. |
+
+## Prompt Prerequisite Switches
+
+The prompt prerequisites hook (`src/hooks/prompt-prerequisites`) reads these variables. Each changes nothing unless it is set to `1`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PROMPT_PREREQUISITES_SKIP_FENCES` | (unset) | `1` ignores a heading inside a fenced code block (a backtick or tilde fence closes by the CommonMark rules), so such a heading neither starts nor ends a section. Unset, a heading inside a fence counts, as before. Skipping fences can hide a required section: a fence left open hides every later section. |
+| `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` | (unset) | `1` treats a single-segment absolute token without an extension, such as `/ralph` or `/Makefile`, as a slash command and not as a required file. Unset, such a token is a required file path, as before. `./Makefile` and absolute paths with more than one segment or an extension are required paths in both cases. |
+
+## Autopilot Switches
+
+The autopilot validation reads this variable. It changes nothing unless it is set.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_AUTOPILOT_NEEDS_FIX_FAILS` | (unset) | `1` makes a `NEEDS_FIX` validation verdict count as a failure: `shouldRetryValidation` asks for another round while rounds remain, and `getIssuesToFix` returns that verdict's issues. Unset, only `REJECTED` counts, as on dev. Retries stay bounded by `maxRounds`. |
