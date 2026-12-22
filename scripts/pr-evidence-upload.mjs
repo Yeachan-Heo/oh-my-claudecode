@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global process, Buffer, fetch, FormData, Blob, URL */
+/* global process, Buffer, fetch, FormData, Blob, URL, AbortSignal */
 /**
  * Uploads evidence files (text logs, reviewed images) to a pull request as GitHub user attachments through the web session
  * of the owner, and prints one line per file: the attachment URL, the file name, the size in bytes and the content type.
@@ -7,11 +7,11 @@
  *   OMC_PR_EVIDENCE_UPLOAD=1 OMC_GH_WEB_COOKIE_FILE=<cookie file> node scripts/pr-evidence-upload.mjs <pr-url> <file>... [--reviewed]
  *
  * Exit codes: 0 uploaded; 1 failed (usage, network, unexpected answer, no web session, a file outside the project and the OMC
- * state directory, a file under a dot directory of the project); 2 the switch is off; 3 an image was not marked --reviewed; 4 the
+ * state directory, a file under a dot directory of the project, a file that is not a regular file or is too large, an image whose content does not match its extension, text that is neither UTF-8 nor UTF-16 with a byte order mark); 2 the switch is off; 3 an image was not marked --reviewed; 4 the
  * cookie file is readable by others than its owner.
  *
  * A file must lie inside the project (the working directory) or the OMC state directory. Its real path is checked, so a symlink
- * whose target leaves both is refused.
+ * whose target leaves both is refused. The extension of the real path must match the name given.
  *
  * The upload flow (the page, the policy, the storage host, the finish request) is not documented by GitHub. Its fields are read
  * from the answers as they are and checked for shape; scripts/pr-evidence-probe.mjs prints the field names of a live answer.
@@ -21,7 +21,9 @@
  */
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { TextDecoder } from 'node:util';
 import { maskSecrets } from './lib/jev-mask.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -46,6 +48,12 @@ const IMAGE_TYPES = new Map([
   ['.webp', 'image/webp'],
 ]);
 const ASSET_URL = /^https:\/\/github\.com\/user-attachments\/assets\/[A-Za-z0-9-]+$/;
+const MAX_BYTES = 25 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS = 120_000;
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const JPEG_SIGNATURE = [0xff, 0xd8, 0xff];
+const UTF16LE_BOM = [0xff, 0xfe];
+const UTF16BE_BOM = [0xfe, 0xff];
 
 class UploadFailure extends Error {
   constructor(code, message) {
@@ -88,32 +96,108 @@ function isInside(file, dir) {
 
 // A file may lie in the project or in the OMC state directory. Its real path decides, so a symlink whose target leaves both is
 // refused. A dot directory of the project (credentials, tool config) is refused even when it lies inside the project.
-function assertLocation(file, { project, stateRoot }) {
+// The cookie file is refused under any name: its identity is compared, so a link to it is refused too. The state directory is checked
+// for dot directories as well. The real path is returned: it is the file that is read.
+function assertLocation(file, { project, stateRoot, cookieId }) {
   const name = basename(file);
   const real = realPathOrNull(file);
   if (real === null) throw fail(EXIT.failed, `${name}: the file cannot be read`);
+  if (cookieId !== null && fileId(real) === cookieId) throw fail(EXIT.failed, `${name}: the cookie file cannot be uploaded`);
   const state = realPathOrNull(stateRoot);
-  if (state !== null && isInside(real, state)) return;
-  if (!isInside(real, project)) throw fail(EXIT.failed, `${name}: the file is outside the project and the OMC state directory`);
-  if (relative(project, real).split(sep).some((part) => part.startsWith('.'))) {
-    throw fail(EXIT.failed, `${name}: files under a dot directory are not uploaded`);
+  if (state !== null && isInside(real, state)) {
+    if (hasDotPart(relative(state, real))) throw fail(EXIT.failed, `${name}: files under a dot directory are not uploaded`);
+    return real;
   }
+  if (!isInside(real, project)) throw fail(EXIT.failed, `${name}: the file is outside the project and the OMC state directory`);
+  if (hasDotPart(relative(project, real))) throw fail(EXIT.failed, `${name}: files under a dot directory are not uploaded`);
+  return real;
 }
 
 // A text file is masked before it leaves the machine. An image cannot be scanned, so it needs --reviewed, which the agent sets after
-// it opened the image itself.
-function readEvidence(path, reviewed) {
+// it opened the image itself. The file is read at its real path, the one that was checked, and the real path must have the extension
+// of the name given: a link named `shot.png` to a text file would otherwise send the text unmasked.
+function readEvidence(path, real, reviewed) {
   const extension = extname(path).toLowerCase();
   const name = basename(path);
-  const raw = readFileSync(path);
-  if (TEXT_TYPES.has(extension)) {
-    return { name, type: TEXT_TYPES.get(extension), bytes: Buffer.from(maskSecrets(raw.toString('utf8')), 'utf8') };
+  const isText = TEXT_TYPES.has(extension);
+  if (!isText && !IMAGE_TYPES.has(extension)) throw fail(EXIT.failed, `${name}: unsupported file type`);
+  if (extname(real).toLowerCase() !== extension) throw fail(EXIT.failed, `${name}: the link target has another extension`);
+  const stats = statSync(real);
+  if (!stats.isFile()) throw fail(EXIT.failed, `${name}: not a regular file`);
+  if (stats.size > MAX_BYTES) throw fail(EXIT.failed, `${name}: larger than ${MAX_BYTES} bytes`);
+  if (isText) {
+    return { name, type: TEXT_TYPES.get(extension), bytes: Buffer.from(maskSecrets(decodeText(readFileSync(real), name)), 'utf8') };
   }
-  if (IMAGE_TYPES.has(extension)) {
-    if (!reviewed) throw fail(EXIT.notReviewed, `${name} is an image: open it with Read, then pass --reviewed`);
-    return { name, type: IMAGE_TYPES.get(extension), bytes: raw };
+  if (!reviewed) throw fail(EXIT.notReviewed, `${name} is an image: open it with Read, then pass --reviewed`);
+  const raw = readFileSync(real);
+  if (!hasImageSignature(raw, extension)) throw fail(EXIT.failed, `${name}: the content is not an image of its extension`);
+  return { name, type: IMAGE_TYPES.get(extension), bytes: raw };
+}
+
+// The text of a file: UTF-8, or UTF-16 with a byte order mark (Windows PowerShell's `>` writes UTF-16LE). Other text with NUL bytes, and
+// text that is not valid UTF-8, is refused, so the masking reads every character of what it sends.
+function decodeText(raw, name) {
+  if (startsWith(raw, UTF16LE_BOM) || startsWith(raw, UTF16BE_BOM)) {
+    const body = Buffer.from(raw.subarray(2));
+    if (body.length % 2 !== 0) throw fail(EXIT.failed, `${name}: the UTF-16 text has an odd number of bytes`);
+    if (startsWith(raw, UTF16BE_BOM)) body.swap16();
+    return body.toString('utf16le');
   }
-  throw fail(EXIT.failed, `${name}: unsupported file type`);
+  if (raw.includes(0)) throw fail(EXIT.failed, `${name}: the text has NUL bytes and no UTF-16 byte order mark`);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(raw);
+  } catch {
+    throw fail(EXIT.failed, `${name}: the text is not valid UTF-8`);
+  }
+}
+
+function startsWith(raw, bytes, offset = 0) {
+  const expected = Buffer.from(bytes);
+  return raw.length >= offset + expected.length && raw.subarray(offset, offset + expected.length).equals(expected);
+}
+
+function hasImageSignature(raw, extension) {
+  if (extension === '.png') return startsWith(raw, PNG_SIGNATURE);
+  if (extension === '.jpg' || extension === '.jpeg') return startsWith(raw, JPEG_SIGNATURE);
+  if (extension === '.gif') return startsWith(raw, 'GIF87a') || startsWith(raw, 'GIF89a');
+  return startsWith(raw, 'RIFF') && startsWith(raw, 'WEBP', 8);
+}
+
+// The identity of a file (device and inode), or null when it cannot be read or the platform reports no inode number.
+function fileId(path) {
+  try {
+    const stats = statSync(path);
+    return stats.ino === 0 ? null : `${stats.dev}:${stats.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+function hasDotPart(relativePath) {
+  return relativePath.split(sep).some((part) => part.startsWith('.'));
+}
+
+// True when `dir` is `path` or holds it.
+function contains(dir, path) {
+  return path === dir || isInside(path, dir);
+}
+
+// The OMC state directory is an evidence directory only when it holds neither the project nor the home directory: a broader one (a
+// mis-set OMC_STATE_DIR) would let every file under it through the checks.
+function assertStateRoot(stateRoot, project) {
+  const state = realPathOrNull(stateRoot);
+  if (state === null) return;
+  const home = realPathOrNull(homedir()) ?? resolve(homedir());
+  if (contains(state, project) || contains(state, home)) {
+    throw fail(EXIT.failed, 'the OMC state directory holds the project or the home directory: it cannot be an evidence directory');
+  }
+}
+
+// The reason of a failure for stderr. Only our own messages carry text; any other error reports its name or the code of its cause,
+// since a fetch error can quote a header value, such as the cookie.
+function reason(error) {
+  if (error instanceof UploadFailure) return error.message;
+  return `unexpected ${error?.cause?.code ?? error?.name ?? 'error'}`;
 }
 
 // The cookie file holds one line: the cookie pairs, or a copied `Cookie:` header line with its name. Any permission broader than 0600 is
@@ -131,7 +215,7 @@ function readCookie(path) {
     throw fail(EXIT.cookieExposed, 'the cookie file must be readable and writable by its owner only (0600)');
   }
   const cookie = readFileSync(path, 'utf8').trim().replace(/^cookie:\s*/i, '');
-  if (cookie === '' || /[\r\n]/.test(cookie)) throw fail(EXIT.failed, 'the cookie file must hold one non-empty line');
+  if (!/^[\x20-\x7e]+$/.test(cookie)) throw fail(EXIT.failed, 'the cookie file must hold one line of printable ASCII');
   return cookie;
 }
 
@@ -148,7 +232,12 @@ function webSession(cookie) {
 
 async function github(base, jar, path, init) {
   const cookie = [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
-  const response = await fetch(new URL(path, base), { ...init, headers: { cookie, ...init.headers }, redirect: 'manual' });
+  const response = await fetch(new URL(path, base), {
+    ...init,
+    headers: { cookie, ...init.headers },
+    redirect: 'manual',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
   for (const setCookie of response.headers.getSetCookie()) {
     const [pair] = setCookie.split(';');
     const eq = pair.indexOf('=');
@@ -176,10 +265,11 @@ function uploadHeaders(context) {
 async function pageContext(base, jar, pathName) {
   const response = await github(base, jar, pathName, { headers: { accept: 'text/html' } });
   const html = await response.text();
-  // A redirect is not followed (redirect: 'manual'): a private PR without a session redirects to the sign-in page.
+  // A redirect is not followed (redirect: 'manual').
   if (response.status >= 300 && response.status < 400) {
     throw fail(EXIT.failed, 'the PR page redirects: the web session is missing or expired, or the PR URL moved');
   }
+  if (response.status === 404) throw fail(EXIT.failed, 'the PR page answered 404: the PR URL is wrong, or the web session is missing or expired');
   if (!response.ok) throw fail(EXIT.failed, `the PR page answered ${response.status}`);
   const repository = /<meta name="octolytics-dimension-repository_id" content="(\d+)"/.exec(html);
   const tokenInput = /<input\b[^>]*\bname="authenticity_token"[^>]*>/.exec(html);
@@ -212,7 +302,7 @@ async function requestPolicy(base, jar, context, file) {
 
 function assertPolicy(policy) {
   const shaped =
-    typeof policy?.upload_url === 'string' &&
+    typeof policy?.upload_url === 'string' && URL.canParse(policy.upload_url) &&
     typeof policy.form === 'object' && policy.form !== null &&
     ((typeof policy.asset?.id === 'string' && policy.asset.id !== '') || Number.isSafeInteger(policy.asset?.id)) &&
     typeof policy.asset_upload_authenticity_token === 'string';
@@ -226,7 +316,7 @@ async function sendBytes(base, policy, file) {
   const form = new FormData();
   for (const [key, value] of Object.entries(policy.form)) form.append(key, String(value));
   form.append('file', new Blob([file.bytes], { type: file.type }), file.name);
-  const response = await fetch(uploadUrl, { method: 'POST', body: form, redirect: 'manual' });
+  const response = await fetch(uploadUrl, { method: 'POST', body: form, redirect: 'manual', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   await response.arrayBuffer();
   if (!response.ok) throw fail(EXIT.failed, `the upload answered ${response.status}`);
 }
@@ -271,9 +361,12 @@ export async function runPrEvidenceUpload({
     const pathName = pullPath(prUrl, base);
     const project = realpathSync(resolve(cwd));
     const omcStateRoot = stateRoot ?? await resolveOmcStateRoot(project);
-    const files = paths.map((path) => resolve(project, path));
-    for (const file of files) assertLocation(file, { project, stateRoot: omcStateRoot });
-    const evidence = files.map((file) => readEvidence(file, reviewed));
+    assertStateRoot(omcStateRoot, project);
+    const cookieId = fileId(env[COOKIE_FILE]);
+    const evidence = paths.map((path) => {
+      const file = resolve(project, path);
+      return readEvidence(file, assertLocation(file, { project, stateRoot: omcStateRoot, cookieId }), reviewed);
+    });
     const jar = webSession(readCookie(env[COOKIE_FILE]));
     const context = await pageContext(base, jar, pathName);
     for (const file of evidence) {
@@ -285,13 +378,13 @@ export async function runPrEvidenceUpload({
     }
     return EXIT.ok;
   } catch (error) {
-    stderr.write(`pr-evidence-upload: ${error.message}\n`);
+    stderr.write(`pr-evidence-upload: ${reason(error)}\n`);
     return error instanceof UploadFailure ? error.code : EXIT.failed;
   }
 }
 
 /**
- * Owner probe: reads the PR page and asks for an upload policy of an empty file, then prints the field names of the answers
+ * Owner probe: reads the PR page and asks for an upload policy of an empty file, then prints the field names of the answers and the host of the upload URL
  * (never their values). It uploads nothing and finishes no asset. Resolves to the exit code.
  */
 export async function probePrEvidence({
@@ -314,13 +407,23 @@ export async function probePrEvidence({
     stdout.write(`form keys: ${Object.keys(policy?.form ?? {}).sort().join(', ')}\n`);
     assertPolicy(policy);
     stdout.write('policy shape: as expected\n');
+    stdout.write(`upload host: ${new URL(policy.upload_url).host}\n`);
     return EXIT.ok;
   } catch (error) {
-    stderr.write(`pr-evidence-probe: ${error.message}\n`);
+    stderr.write(`pr-evidence-probe: ${reason(error)}\n`);
     return error instanceof UploadFailure ? error.code : EXIT.failed;
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// The script is also the CLI through a symlink: the real path of the entry is compared with this module, as scripts/runs-reconciler.mjs does.
+function isCliEntry() {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+if (isCliEntry()) {
   process.exitCode = await runPrEvidenceUpload({ argv: process.argv.slice(2) });
 }

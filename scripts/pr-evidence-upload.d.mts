@@ -28,5 +28,5 @@ export interface EvidenceProbeOptions {
 /** Uploads the files of `argv` as PR attachments and resolves to the exit code (0, 1, 2, 3 or 4). */
 export function runPrEvidenceUpload(options: EvidenceUploadOptions): Promise<number>;
 
-/** Reads the PR page and an upload policy and prints the field names of the answers; uploads nothing. */
+/** Reads the PR page and an upload policy and prints the field names of the answers and the host of the upload URL; uploads nothing. */
 export function probePrEvidence(options: EvidenceProbeOptions): Promise<number>;

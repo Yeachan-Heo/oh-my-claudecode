@@ -1,8 +1,9 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { probePrEvidence, runPrEvidenceUpload } from '../../scripts/pr-evidence-upload.mjs';
 
@@ -14,6 +15,8 @@ const ASSET_TOKEN = 'ASSET-TOKEN-QQQ';
 const ASSET_URL = 'https://github.com/user-attachments/assets/0f8e1c2a-7b3d-4e5f-9a1b-2c3d4e5f6a7b';
 const TOKEN = 'ghp_aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5';
 const FETCH_NONCE = 'FETCH-NONCE-ABC';
+const SCRIPT = resolve('scripts', 'pr-evidence-upload.mjs');
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const SESSION_PART = 'user_session=SESSION-SECRET-VALUE';
 const PAGE_WITH_SESSION = `<html><head><meta name="octolytics-dimension-repository_id" content="${REPOSITORY_ID}"><meta name="fetch-nonce" content="${FETCH_NONCE}"></head>` +
   `<body><form><input type="hidden" name="authenticity_token" value="${CSRF}"></form></body></html>`;
@@ -35,6 +38,16 @@ let statePath: string;
 let stateInProjectPath: string;
 let prefixedCookiePath: string;
 let leakPath: string;
+let utf16Path: string;
+let utf16BePath: string;
+let nulPath: string;
+let badUtf8Path: string;
+let bigPath: string;
+let aliasPath: string;
+let fakeImagePath: string;
+let cookieInProjectPath: string;
+let nulCookiePath: string;
+let stateDotPath: string;
 let page: string;
 let pageRedirect = false;
 let seen: Seen[];
@@ -48,6 +61,11 @@ let rotation: number;
 let uploadUrlOverride: string | null;
 // When set, the policy answer leaves this field out.
 let dropPolicyField: string | null;
+// The status of the PR page answer.
+let pageStatus: number;
+// The policy request (1-based, counted per test) that answers 500, or null.
+let failOnPolicy: number | null;
+let policyCalls: number;
 
 function json(res: ServerResponse, status: number, value: unknown, headers: Record<string, string> = {}): void {
   res.writeHead(status, { 'content-type': 'application/json', ...headers });
@@ -63,7 +81,8 @@ function serve(req: IncomingMessage, res: ServerResponse): void {
     const path = req.url ?? '';
     seen.push({ method: req.method ?? '', path, cookie: req.headers.cookie, body });
     if (path === '/s3') {
-      res.writeHead(204).end();
+      const fields = /\bname="key"/.test(body) && /\bname="policy"/.test(body) && /name="file"; filename="/.test(body);
+      res.writeHead(fields ? 204 : 400).end();
       return;
     }
     if (!req.headers.cookie?.includes(SESSION_PART)) {
@@ -86,10 +105,15 @@ function serve(req: IncomingMessage, res: ServerResponse): void {
       return;
     }
     if (req.method === 'GET' && path === '/o/r/pull/1') {
-      res.writeHead(200, { 'content-type': 'text/html', ...rotated }).end(page);
+      res.writeHead(pageStatus, { 'content-type': 'text/html', ...rotated }).end(page);
       return;
     }
     if (req.method === 'POST' && path === '/upload/policies/assets') {
+      policyCalls += 1;
+      if (policyCalls === failOnPolicy) {
+        json(res, 500, {}, rotated);
+        return;
+      }
       const form = new URLSearchParams(body);
       if (form.get('authenticity_token') !== CSRF || form.get('repository_id') !== REPOSITORY_ID) {
         json(res, 422, {}, rotated);
@@ -150,7 +174,7 @@ beforeAll(async () => {
   writeFileSync(widePath, `${COOKIE}\n`);
   chmodSync(widePath, 0o644);
   imagePath = join(project, 'a.png');
-  writeFileSync(imagePath, Buffer.alloc(12, 7));
+  writeFileSync(imagePath, Buffer.concat([PNG_SIGNATURE, Buffer.alloc(4, 7)]));
   logPath = join(project, 'log.txt');
   writeFileSync(logPath, `build token ${TOKEN}\nCookie: a=b\nplain line\n`);
   secretPath = join(outside, 'secret.txt');
@@ -168,6 +192,33 @@ beforeAll(async () => {
   chmodSync(prefixedCookiePath, 0o600);
   leakPath = join(project, 'leak.txt');
   symlinkSync(secretPath, leakPath);
+  const text = `build token ${TOKEN}\nCookie: a=b\nplain line\n`;
+  utf16Path = join(project, 'log16.txt');
+  writeFileSync(utf16Path, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]));
+  utf16BePath = join(project, 'log16be.log');
+  const be = Buffer.from(text, 'utf16le');
+  be.swap16();
+  writeFileSync(utf16BePath, Buffer.concat([Buffer.from([0xfe, 0xff]), be]));
+  nulPath = join(project, 'nul.txt');
+  writeFileSync(nulPath, Buffer.from(`build token ${TOKEN}\n\u0000\u0000\n`));
+  badUtf8Path = join(project, 'bad.txt');
+  writeFileSync(badUtf8Path, Buffer.from([0x70, 0x6c, 0xf3, 0x0a]));
+  bigPath = join(project, 'big.txt');
+  writeFileSync(bigPath, '');
+  truncateSync(bigPath, 26 * 1024 * 1024);
+  aliasPath = join(project, 'alias.png');
+  symlinkSync(logPath, aliasPath);
+  fakeImagePath = join(project, 'fake.png');
+  writeFileSync(fakeImagePath, `not an image ${TOKEN}`);
+  cookieInProjectPath = join(project, 'cookie.txt');
+  writeFileSync(cookieInProjectPath, `${COOKIE}\n`, { mode: 0o600 });
+  chmodSync(cookieInProjectPath, 0o600);
+  nulCookiePath = join(dir, 'nul-cookie.txt');
+  writeFileSync(nulCookiePath, Buffer.from('user_session=FAKE\u0000SECRET-VALUE\n'), { mode: 0o600 });
+  chmodSync(nulCookiePath, 0o600);
+  mkdirSync(join(state, '.keys'));
+  stateDotPath = join(state, '.keys', 'k.txt');
+  writeFileSync(stateDotPath, 'STATE-DOT-FILE');
 });
 
 afterAll(async () => {
@@ -183,6 +234,9 @@ beforeEach(() => {
   rotation = 0;
   uploadUrlOverride = null;
   dropPolicyField = null;
+  pageStatus = 200;
+  failOnPolicy = null;
+  policyCalls = 0;
 });
 
 describe('pr evidence upload', () => {
@@ -367,8 +421,133 @@ describe('pr evidence upload', () => {
     expect(code).toBe(0);
     expect(text).toContain('upload_url');
     expect(text).toContain('asset_upload_authenticity_token');
+    expect(text).toContain(`upload host: ${new URL(base).host}`);
     for (const secret of [COOKIE, 'SESSION-SECRET-VALUE', CSRF, ASSET_TOKEN, 'POLICY']) expect(text).not.toContain(secret);
     expect(err.join('')).toBe('');
     expect(seen.some((s) => s.path === '/s3' || s.method === 'PUT')).toBe(false);
+  });
+
+  it('uploads a UTF-16LE log with a byte order mark, masked and sent as UTF-8', async () => {
+    const result = await run([`${base}/o/r/pull/1`, utf16Path]);
+    expect(result.code).toBe(0);
+    const uploaded = seen.find((s) => s.path === '/s3')?.body ?? '';
+    expect(uploaded).toContain('plain line');
+    expect(uploaded).not.toContain(TOKEN);
+    expect(uploaded).not.toContain('a=b');
+  });
+
+  it('uploads a UTF-16BE log with a byte order mark, masked and sent as UTF-8', async () => {
+    const result = await run([`${base}/o/r/pull/1`, utf16BePath]);
+    expect(result.code).toBe(0);
+    const uploaded = seen.find((s) => s.path === '/s3')?.body ?? '';
+    expect(uploaded).toContain('plain line');
+    expect(uploaded).not.toContain(TOKEN);
+    expect(uploaded).not.toContain('a=b');
+  });
+
+  it('refuses text with NUL bytes and no byte order mark (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, nulPath]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('NUL bytes');
+    expect(result.stdout).toBe('');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses text that is not valid UTF-8 (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, badUtf8Path]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('not valid UTF-8');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses a file larger than the limit before reading it (exit 1)', async () => {
+    const result = await run([`${base}/o/r/pull/1`, bigPath]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('larger than');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses a link named .png whose target has another extension (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, aliasPath, '--reviewed']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('another extension');
+    expect(result.stdout).toBe('');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses an image whose content lacks the signature of its extension (exit 1) and sends no bytes', async () => {
+    const result = await run([`${base}/o/r/pull/1`, fakeImagePath, '--reviewed']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('not an image');
+    expect(result.stderr).not.toContain(TOKEN);
+    expect(seen.some((s) => s.path === '/s3')).toBe(false);
+  });
+
+  it('refuses the cookie file as evidence, even inside the project (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, cookieInProjectPath], { OMC_GH_WEB_COOKIE_FILE: cookieInProjectPath });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('cookie file cannot be uploaded');
+    expect(result.stderr).not.toContain('SESSION-SECRET-VALUE');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses a cookie file with a NUL byte (exit 1) before any request, without echoing the cookie', async () => {
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed'], { OMC_GH_WEB_COOKIE_FILE: nulCookiePath });
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('printable ASCII');
+    expect(result.stderr).not.toContain('SECRET-VALUE');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses a state directory that holds the project (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed'], {}, dir);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('holds the project');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses a dot directory inside the state directory (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, stateDotPath]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('dot directory');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses a PR page that answers 404 and names the session as a possible cause (exit 1)', async () => {
+    pageStatus = 404;
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('404');
+    expect(result.stderr).toContain('web session');
+  });
+
+  it('stops at the failed file: the first file stays on stdout and the second is not sent (exit 1)', async () => {
+    failOnPolicy = 2;
+    const result = await run([`${base}/o/r/pull/1`, imagePath, logPath, '--reviewed']);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe(`${ASSET_URL}\ta.png\t12\timage/png\n`);
+    expect(result.stderr).toContain('upload policy answered 500');
+    expect(seen.filter((s) => s.path === '/s3')).toHaveLength(1);
+  });
+
+  it('sends the storage form with the key, the policy and the file last, as the file part', async () => {
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed']);
+    expect(result.code).toBe(0);
+    const body = seen.find((s) => s.path === '/s3')?.body ?? '';
+    const names = [...body.matchAll(/\bname="([^"]+)"/g)].map((m) => m[1]);
+    expect(names).toEqual(['key', 'policy', 'file']);
+    expect(body).toContain('filename="a.png"');
+  });
+
+  it('runs as the CLI through a symlink to the script (switch off: exit 2 with a message)', () => {
+    const link = join(dir, 'pr-evidence-upload-link.mjs');
+    symlinkSync(SCRIPT, link);
+    const child = spawnSync(process.execPath, [link, `${base}/o/r/pull/1`, imagePath], {
+      env: { ...process.env, OMC_PR_EVIDENCE_UPLOAD: '' },
+      encoding: 'utf8',
+    });
+    expect(child.status).toBe(2);
+    expect(child.stderr).toContain('OMC_PR_EVIDENCE_UPLOAD=1');
   });
 });
