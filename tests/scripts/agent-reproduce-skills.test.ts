@@ -564,6 +564,7 @@ truncated = llm_dump._decode(big)["text"]
 sse = llm_dump._decode(b'data: {"api_key": "opaque-sse-key"}' + bytes([10, 10]))["text"]
 print(json.dumps({
     "form": form,
+    "formCode": llm_dump._decode(b"grant_type=authorization_code&code=opaque-code-value&note=sk-ant-api03-OPAQUEFORMVALUE")["text"],
     "truncated_secret_kept": "opaque-client-secret-xyz" in truncated,
     "truncated_max_tokens_kept": '"max_tokens": 1024' in truncated,
     "sse": sse,
@@ -591,6 +592,9 @@ describe("redaction of non-JSON bodies and free text", () => {
     expect(form).not.toContain("1//0gSECRETVALUE");
     expect(form).not.toContain("abcd1234");
     expect(form).toContain("grant_type=refresh_token");
+    expect(String(probe.formCode)).not.toContain("opaque-code-value");
+    expect(String(probe.formCode)).not.toContain("OPAQUEFORMVALUE");
+    expect(String(probe.formCode)).toContain("grant_type=authorization_code");
     expect(String(probe.sse)).not.toContain("opaque-sse-key");
     expect(probe.truncated_secret_kept).toBe(false);
     expect(probe.truncated_max_tokens_kept).toBe(true);
