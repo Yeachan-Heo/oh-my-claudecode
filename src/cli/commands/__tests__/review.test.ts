@@ -171,6 +171,14 @@ describe('omc review', () => {
       expect(submitReview).toHaveBeenCalledWith(expect.objectContaining({ repo: 'o/r', pr: 7, round: 3, dryRun: true }));
     });
 
+    it('leaves the round to submitReview when --round is not given', async () => {
+      vi.mocked(submitReview).mockReturnValue(submitted(0));
+
+      await submit();
+
+      expect(submitReview).toHaveBeenCalledWith(expect.objectContaining({ round: undefined }));
+    });
+
     it('exits 0 when every superseded review is dismissed or none is due', async () => {
       vi.mocked(submitReview).mockReturnValue(submitted(0));
 

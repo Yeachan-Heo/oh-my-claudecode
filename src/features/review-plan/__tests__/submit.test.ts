@@ -427,6 +427,16 @@ describe('omc review submit', () => {
     expect(callsMatching(calls, '--method PUT')).toHaveLength(1);
   });
 
+  it('takes the round of the reused review when no round is given', async () => {
+    const posted = review(8, 'COMMENTED', BOT, `${REPORT}\n\n${ledger(2, HEAD)}`);
+    const { result, calls } = await run({ hub: hubWith({ reviews: [R1, R2, R3, R4, posted] }) });
+
+    expect(result).toMatchObject({ posted: false, reused: true, reviewId: 8 });
+    expect(callsMatching(calls, '--method PUT').map((call) => JSON.parse(call.input ?? '{}'))).toEqual([
+      { message: `Superseded by round 2 review at ${HEAD.slice(0, 7)}: 0 blocking findings remain.` },
+    ]);
+  });
+
   it('uses the round given on the command line', async () => {
     const { calls } = await run({ round: 4 });
     const [post] = callsMatching(calls, '--method POST');

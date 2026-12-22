@@ -304,14 +304,20 @@ function nextRound(reviews: Reviews, login: string): number {
 }
 
 /** The id of the account's review that already holds this report on this head with this event, if one is published. */
-function findPostedReview(reviews: Reviews, login: string, headSha: string, report: string, event: ReviewEvent): number | undefined {
+function findPostedReview(
+  reviews: Reviews,
+  login: string,
+  headSha: string,
+  report: string,
+  event: ReviewEvent,
+): Reviews[number] | undefined {
   return reviews.find(
     (review) =>
       review.state === STATE_BY_EVENT[event] &&
       review.user?.login.toLowerCase() === login &&
       ledgerOf(review.body ?? '')?.head === headSha &&
       reportOf(review.body ?? '') === report,
-  )?.id;
+  );
 }
 
 /**
@@ -420,14 +426,18 @@ export function submitReview(options: SubmitOptions): SubmitResult {
 
   const login = readLogin(gh, warn);
   // Without the account the reviews cannot be told apart from others, so none is read, reused or dismissed.
-  const reviews = login === undefined ? [] : listReviews(gh, pullPath);
+  const reviews: Reviews = login === undefined ? [] : listReviews(gh, pullPath);
   const coverage: SubmitResult['coverage'] = planCoversPull(plan, listPullFiles(gh, pullPath)) ? 'proven' : 'unproven';
   // OMC has no step that lowers a verdict after it is stored, so the stored verdict is the pre-downgrade base event.
   const baseEvent = saved.verdict;
-  const dismissalsEligible = event === 'COMMENT' && baseEvent !== 'REQUEST CHANGES' && coverage === 'proven';
+  const dismissalsEligible =
+    login !== undefined && event === 'COMMENT' && baseEvent !== 'REQUEST CHANGES' && coverage === 'proven';
 
-  const round = options.round ?? (login === undefined ? 1 : nextRound(reviews, login));
-  const reusedId = login === undefined ? undefined : findPostedReview(reviews, login, headSha, report, event);
+  const posted = login === undefined ? undefined : findPostedReview(reviews, login, headSha, report, event);
+  const reusedId = posted?.id;
+  // A reused review keeps the round it was posted with; a new one is one above the highest round of the account.
+  const reusedRound = posted === undefined ? undefined : ledgerOf(posted.body ?? '')?.round;
+  const round = options.round ?? reusedRound ?? (login === undefined ? 1 : nextRound(reviews, login));
   let reviewId: number | undefined = reusedId;
   if (reusedId === undefined && !options.dryRun) {
     const marker = `<!-- omc-review-ledger ${JSON.stringify({ round, head: headSha })} -->`;
@@ -440,8 +450,7 @@ export function submitReview(options: SubmitOptions): SubmitResult {
     ).id;
   }
 
-  const stale: DismissalPass =
-    login !== undefined && dismissalsEligible
+  const stale: DismissalPass = dismissalsEligible
     ? dismissSuperseded({
         gh,
         warn,
