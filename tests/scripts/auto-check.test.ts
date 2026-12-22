@@ -476,6 +476,7 @@ describe('auto check: test run on Stop', () => {
     runHook(sb, [], edit(file));
     expect(runHook(sb, ['stop'], stop).decision).toBe('block');
   });
+
   it('a test command that runs out of time is reported on every Stop and blocks nothing', () => {
     const sb = sandbox({ test: ['node', '-e', 'setTimeout(() => {}, 10000)'], testTimeoutMs: 500 });
     const file = join(sb.proj, 'a.ts');
