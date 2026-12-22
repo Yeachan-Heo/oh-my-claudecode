@@ -99,6 +99,17 @@ describe('readonly profile: git', () => {
     expect(ro('git -C /etc log')).toBe(false);
     expect(ro('git -C ../other log')).toBe(false);
     expect(ro('git checkout .')).toBe(false);
+    expect(ro('git -C ~ status')).toBe(false);
+    expect(ro('git -C ~/src status')).toBe(false);
+    expect(ro('git -C ~root status')).toBe(false);
+    expect(ro('git -C ~- status')).toBe(false);
+    expect(ro('git -C~ status')).toBe(false);
+    expect(ro('git -C{~,.} status')).toBe(false);
+    expect(ro('git -C{/etc,.} log')).toBe(false);
+    expect(ro('git -C {/etc,.} log')).toBe(false);
+    expect(ro('git -C{..,.} status')).toBe(false);
+    expect(ro('git -C s*c status')).toBe(false);
+    expect(ro('git -C s[r]c status')).toBe(false);
     expect(ro('git branch')).toBe(false);
     expect(ro('git stash')).toBe(false);
   });
@@ -132,6 +143,34 @@ describe('readonly profile: xargs and the OMC CLI', () => {
   });
 });
 
+describe('ANSI-C words', () => {
+  it('matches the options, the command names and the write targets on the decoded value of a $\'...\' word', () => {
+    expect(ro("find . $'-\\x64elete'")).toBe(false);
+    expect(ro("sort $'-\\x6f' /tmp/x f")).toBe(false);
+    expect(ro("git $'-\\x63' x")).toBe(false);
+    expect(vf("$'\\x72m' -rf src")).toBe(false);
+    expect(vf("echo x > $'/tmp/\\x2e\\x2e/etc/x'")).toBe(false);
+  });
+
+  it('lets a $\'...\' word through when its decoded value is allowed', () => {
+    expect(ro("find . $'-\\x6eame' '*.ts'")).toBe(true);
+    expect(vf("echo x > $'/tmp/\\x61'")).toBe(true);
+  });
+
+  it('refuses a $\'...\' word whose escapes do not decode', () => {
+    expect(ro("cat $'\\q'")).toBe(false);
+    expect(ro("echo $'a\\nb'")).toBe(false);
+    expect(vf("$'\\x72m\\0' -rf src")).toBe(false);
+  });
+
+  it('refuses a $\'...\' word with a control escape in both profiles, though bash decodes \\t and \\n exactly (fail-closed, see docs/HOOKS.md)', () => {
+    expect(ro("git log --format=$'%h\\t%s'")).toBe(false);
+    expect(vf("printf $'%s\\n' x | tee /tmp/out")).toBe(false);
+    expect(vf("FOO=$'a\\nb' npm test")).toBe(false);
+    expect(vf("grep -P $'\\t' file")).toBe(false);
+  });
+});
+
 describe('verify profile', () => {
   it('lets the test runners and scripts run, with the redirections to the test output', () => {
     expect(vf('npm test')).toBe(true);
@@ -151,6 +190,14 @@ describe('verify profile', () => {
     expect(vf('echo x >| src/a.ts')).toBe(false);
     expect(vf('echo x &>> src/a.ts')).toBe(false);
     expect(vf('echo x >&file')).toBe(false);
+  });
+
+  it('does not take the text of $TMPDIR for a temp directory, so a write through it is refused', () => {
+    expect(vf('echo x > ${TMPDIR}/owned')).toBe(false);
+    expect(vf('echo x > $TMPDIR/owned')).toBe(false);
+    expect(vf('export TMPDIR=/etc; echo x > ${TMPDIR}/owned')).toBe(false);
+    expect(vf('echo x | tee ${TMPDIR}/owned')).toBe(false);
+    expect(vf('git -C ~ status')).toBe(false);
   });
 
   it('refuses the commands that change files, also behind a wrapper or in a shell -c', () => {

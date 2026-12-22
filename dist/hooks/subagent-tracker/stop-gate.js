@@ -1,7 +1,9 @@
 /**
  * Completion gate for OMC subagents on SubagentStop (opt-in: OMC_SUBAGENT_STOP_GATE=1).
  *
- * A stop is held back, with a reason the agent can act on, while the agent's final report is
+ * A stop is held back, with a reason the agent can act on, while the agent still owns a running background job
+ * (OMC_BG_JOBS_GATE=1), or declared a structured result it has not submitted (OMC_AGENT_YIELD=1). Those two apply to
+ * every tracked agent type. For an OMC role only, the stop is also held back while the agent's final report is
  * empty or misses the section its role contract requires. Each agent is held back at most
  * STOP_GATE_MAX_REMINDERS times; after that the stop completes whatever the report says.
  */
@@ -75,6 +77,12 @@ const OMC_AGENT_PREFIX = "oh-my-claudecode:";
 const AGENTS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "agents");
 const AGENT_FILE_NAME = /^[a-z][a-z0-9-]*$/;
 const EXIT_OPTIONS = "Either finish the work and end with the full report for your role, or end with a report that starts with SUCCESS or FAILED: <reason>.";
+// Job list in a reminder: each description is cut to JOB_DESCRIPTION_MAX_BYTES, the whole list to JOB_LIST_MAX_BYTES.
+const JOB_DESCRIPTION_MAX_BYTES = 200;
+const JOB_LIST_MAX_BYTES = 400;
+// Reminders of a declared result that agent_yield has not submitted (ported from oh-my-pi (MIT), prompts/system/subagent-yield-reminder.md).
+const YIELD_REMINDER = 'Your structured result is not submitted. Submit it with agent_yield: {"data": <your output>} for the result, {"error": "message"} for a failure, or {"key": N, ...} for a workpool item.';
+const YIELD_LAST_REMINDER = 'Your structured result is still not submitted. Call agent_yield now, and do not call any other tool.';
 const PASS = { decision: "pass" };
 /**
  * Role name of an OMC agent type: the part after the `oh-my-claudecode:` prefix, or an unprefixed
@@ -109,17 +117,28 @@ export function reviewVerdictOf(role, report) {
 /**
  * Decide whether a SubagentStop may complete the agent.
  *
- * Criteria in order: an abnormal termination passes; a host agent passes; the reminder limit passes;
- * (a) an empty or short report reminds; (b) a role with a contract whose report lacks its section
- * reminds (SUCCESS and FAILED: reports exempt); (c) open tasks remind.
+ * Criteria in order, for every tracked agent type: an abnormal termination passes; the reminder limit passes;
+ * (a) background jobs the agent still owns remind (OMC_BG_JOBS_GATE=1, see owned-jobs.ts); (b) a declared
+ * structured result that agent_yield has not submitted reminds (yieldPending, set by the caller from the record).
+ * Then, for an OMC role only (a host agent type passes from here on): (c) an empty or short report reminds;
+ * (d) a role with a contract whose report lacks its section reminds (SUCCESS and FAILED: reports exempt);
+ * (e) open tasks remind.
  */
 export function evaluateStopGate(input) {
     if (input.abnormal)
         return PASS;
+    if (input.attempts >= STOP_GATE_MAX_REMINDERS)
+        return PASS;
+    if (input.ownedJobs !== undefined && input.ownedJobs.length > 0) {
+        return remind(ownedJobsReason(input.ownedJobs));
+    }
+    if (input.yieldPending === true) {
+        // The last reminder names the call, as the structured result is the one thing still missing.
+        const lastReminder = input.attempts + 1 >= STOP_GATE_MAX_REMINDERS;
+        return remind(lastReminder ? YIELD_LAST_REMINDER : YIELD_REMINDER);
+    }
     const role = roleOfAgentType(input.agentType);
     if (role === undefined)
-        return PASS;
-    if (input.attempts >= STOP_GATE_MAX_REMINDERS)
         return PASS;
     const text = input.report.trim();
     if (text.length < MIN_FINAL_REPORT_LENGTH) {
@@ -133,6 +152,34 @@ export function evaluateStopGate(input) {
         return remind(`${input.openTasks.length} task(s) are still open. ${EXIT_OPTIONS}`);
     }
     return PASS;
+}
+// Wording follows the reminder in oh-my-pi (MIT) packages/coding-agent/src/prompts/system/subagent-jobs-block.md.
+function ownedJobsReason(jobs) {
+    const listed = [];
+    let listBytes = 0;
+    for (const job of jobs) {
+        const entry = `${job.id}: ${truncateBytes(job.description, JOB_DESCRIPTION_MAX_BYTES)}`;
+        const next = listBytes + Buffer.byteLength(entry, "utf8") + (listed.length > 0 ? 2 : 0);
+        if (next > JOB_LIST_MAX_BYTES)
+            break;
+        listed.push(entry);
+        listBytes = next;
+    }
+    const more = jobs.length > listed.length ? ` and ${jobs.length - listed.length} more` : "";
+    return (`${jobs.length} background job(s) you started are still running: ${listed.join("; ")}${more}. ` +
+        "Read a job's output file with Read, or stop the job with TaskStop, then report again.");
+}
+/** Cut text to at most maxBytes of UTF-8, never splitting a character; a cut ends with "...". */
+function truncateBytes(text, maxBytes) {
+    if (Buffer.byteLength(text, "utf8") <= maxBytes)
+        return text;
+    let out = "";
+    for (const char of text) {
+        if (Buffer.byteLength(out + char, "utf8") > maxBytes - 3)
+            break;
+        out += char;
+    }
+    return `${out}...`;
 }
 function remind(reason) {
     return { decision: "remind", reason };

@@ -2417,6 +2417,8 @@ async function processHookImpl(hookType, rawInput) {
                     stop_hook_active: normalizedStop.stop_hook_active,
                     last_assistant_message: normalizedStop.last_assistant_message,
                 };
+                // The background-job and agent_yield holds need the owned jobs and the yield flag, which only the script route
+                // (scripts/subagent-tracker.mjs) passes to handleSubagentStop. This route holds report criteria only.
                 // recordAgentStop is already called inside processSubagentStop,
                 // so we don't call it here to avoid duplicate session replay entries.
                 return handleSubagentStop(stopInput);

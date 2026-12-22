@@ -56,7 +56,7 @@ describe('binding of the user\'s own blocks (OMC_JEV_COMPACT_BINDING)', () => {
   });
 });
 
-const BINDING_FILE = `${STATE}/compaction-binding/sess-1--main.json`;
+const BINDING_FILE = `${STATE}/compaction-binding/sess-1.main.json`;
 const BINDING_ENV = { ...ACTIVE_ENV, OMC_JEV_COMPACT_BINDING: 'active' };
 const FAILING = () => ({ ok: false, status: 500, headers: {}, text: 'boom' });
 const HEADER = '[OMC: instructions of the user from before the compaction, word for word; a newer message of the user overrides an older one]';

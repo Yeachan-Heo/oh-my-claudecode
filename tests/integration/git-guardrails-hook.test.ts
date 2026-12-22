@@ -144,17 +144,30 @@ describe('git-guardrails hook', () => {
     ['git push -- --dry-run', 'git push'],
     ['git push -o --dry-run origin main', 'git push'],
     ['git reset --hard HEAD~1', 'git reset --hard'],
+    ['git reset --har HEAD~1', 'git reset --hard'],
+    ['git reset --ha HEAD~1', 'git reset --hard'],
     ['git -C /tmp -c user.name=agent reset --hard HEAD~1', 'git reset --hard'],
     ['git reset -q --hard HEAD~1', 'git reset --hard'],
     ['git clean -fd', 'git clean -f'],
     ['git clean -fdx', 'git clean -f'],
     ['git clean --force', 'git clean -f'],
+    ['git clean --for', 'git clean -f'],
+    ['git clean --f', 'git clean -f'],
+    ['git clean --ex x -f', 'git clean -f'],
+    ['git clean --dr --no-dry-run -f', 'git clean -f'],
+    ['git clean --dry-run --no-dry-run -f', 'git clean -f'],
+    ['git clean -n --no-dry-run -f', 'git clean -f'],
+    ['git clean --no-dr -f', 'git clean -f'],
     ['git -c core.quotePath=false clean -f', 'git clean -f'],
     ['git branch -D feature/x', 'git branch -D'],
+    // `--s` names --set-upstream, --set-upstream-to, --show-current and --sort, so it is ambiguous: the -D after it still counts.
+    ['git branch -d --s -D x', 'git branch -D'],
     ['git branch -d --force feature/x', 'git branch -D'],
     ['git branch -fd feature/x', 'git branch -D'],
     ['git branch --force --delete feature/x', 'git branch -D'],
     ['git branch --delete --force feature/x', 'git branch -D'],
+    ['git branch --delete --forc topic', 'git branch -D'],
+    ['git branch --del --force topic', 'git branch -D'],
     ['git -C /tmp -c user.name=agent branch -D feature/x', 'git branch -D'],
     ['git checkout .', 'git checkout . (working-tree discard)'],
     ['git checkout -- .', 'git checkout . (working-tree discard)'],
@@ -198,6 +211,105 @@ describe('git-guardrails hook', () => {
       'git checkout . (working-tree discard)',
     ],
     ['git --no-pager restore .', 'git restore . (working-tree discard)'],
+    // Whole-tree pathspecs that name the same tree as `.`: `./`, `./.`, `:/`, `:/.` and `*`, with or without `--`.
+    ['git checkout ./', 'git checkout . (working-tree discard)'],
+    ['git checkout ./.', 'git checkout . (working-tree discard)'],
+    ['git checkout :/', 'git checkout . (working-tree discard)'],
+    ['git checkout :/.', 'git checkout . (working-tree discard)'],
+    ['git checkout -- ./', 'git checkout . (working-tree discard)'],
+    ['git checkout -- ./.', 'git checkout . (working-tree discard)'],
+    ['git checkout -- :/', 'git checkout . (working-tree discard)'],
+    ['git checkout -- :/.', 'git checkout . (working-tree discard)'],
+    ["git checkout '*'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- '*'", 'git checkout . (working-tree discard)'],
+    ['git -C /tmp -c user.name=agent checkout ./', 'git checkout . (working-tree discard)'],
+    ['git restore ./', 'git restore . (working-tree discard)'],
+    ['git restore ./.', 'git restore . (working-tree discard)'],
+    ['git restore :/', 'git restore . (working-tree discard)'],
+    ['git restore -- ./', 'git restore . (working-tree discard)'],
+    ['git restore -- :/.', 'git restore . (working-tree discard)'],
+    ["git restore -- '*'", 'git restore . (working-tree discard)'],
+    // Whole-tree spellings beyond the six above: the root magic in long form, repeated slashes and dots, a star glob, the
+    // parent of a subdirectory, a tree-ish before the pathspec, a glued redirection, a shell text, and exclude magic (git
+    // checks out every path but the excluded ones, so it is refused whatever else is named).
+    ['git checkout ./*', 'git checkout . (working-tree discard)'],
+    ['git checkout -- ./*', 'git checkout . (working-tree discard)'],
+    ['git checkout :/*', 'git checkout . (working-tree discard)'],
+    ['git checkout -- :/*', 'git checkout . (working-tree discard)'],
+    ['git checkout :(top)', 'git checkout . (working-tree discard)'],
+    ['git checkout -- :(top)', 'git checkout . (working-tree discard)'],
+    ['git checkout -- :(top).', 'git checkout . (working-tree discard)'],
+    ['git checkout -- :(top)/', 'git checkout . (working-tree discard)'],
+    ["git checkout -- ':(top)*'", 'git checkout . (working-tree discard)'],
+    ['git checkout -- .//', 'git checkout . (working-tree discard)'],
+    ['git checkout -- ././/', 'git checkout . (working-tree discard)'],
+    ['git checkout -- ././', 'git checkout . (working-tree discard)'],
+    ["git checkout -- '**'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- ':(glob)**'", 'git checkout . (working-tree discard)'],
+    ['git checkout *', 'git checkout . (working-tree discard)'],
+    ['git checkout ..', 'git checkout . (working-tree discard)'],
+    ['git checkout -- ../', 'git checkout . (working-tree discard)'],
+    ['git checkout -- src/..', 'git checkout . (working-tree discard)'],
+    ['git checkout -- src/../', 'git checkout . (working-tree discard)'],
+    ['git checkout HEAD ./', 'git checkout . (working-tree discard)'],
+    ['git checkout>/dev/null ./', 'git checkout . (working-tree discard)'],
+    ["bash -c 'git checkout ./'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- ':!foo'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- ':^foo'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- ':(exclude)foo'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- ':/!foo'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- ':!foo' ':!bar'", 'git checkout . (working-tree discard)'],
+    ["git checkout HEAD ':!foo'", 'git checkout . (working-tree discard)'],
+    ['git restore ./*', 'git restore . (working-tree discard)'],
+    ["git restore -- ':(top)'", 'git restore . (working-tree discard)'],
+    ["git restore -- '**'", 'git restore . (working-tree discard)'],
+    ['git restore ..', 'git restore . (working-tree discard)'],
+    ['git restore --source=HEAD :/', 'git restore . (working-tree discard)'],
+    ['git restore --source=HEAD -- :/.', 'git restore . (working-tree discard)'],
+    ['git restore -s HEAD ./', 'git restore . (working-tree discard)'],
+    ['git restore --staged :/', 'git restore . (working-tree discard)'],
+    ['git restore --worktree ./', 'git restore . (working-tree discard)'],
+    ["git restore --source=HEAD -- ':!foo'", 'git restore . (working-tree discard)'],
+    ['git restore>/dev/null --source=HEAD :/', 'git restore . (working-tree discard)'],
+    ["bash -c 'git restore :/'", 'git restore . (working-tree discard)'],
+    // Whole-tree spellings added in review: the magic `:/:` (a trailing colon ends the short magic), stars and question marks with a star,
+    // `[!/]*`, and `**/*` under glob magic.
+    ["git checkout ':/:'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- ':/:'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- '?*'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- '*?'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- '[!/]*'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- './[!/]*'", 'git checkout . (working-tree discard)'],
+    ["git checkout -- ':(glob)**/*'", 'git checkout . (working-tree discard)'],
+    ["git restore -- ':(glob)**/*'", 'git restore . (working-tree discard)'],
+    ["git restore '?*'", 'git restore . (working-tree discard)'],
+    ['git checkout . $(git rev-parse HEAD)', 'git checkout . (working-tree discard)'],
+    ['git restore . $(git diff --name-only)', 'git restore . (working-tree discard)'],
+    // Hook bypass: commit and push with --no-verify (or -n on commit, also in a cluster). A push with the flag is blocked by its own label.
+    ['git commit --no-verify -m "msg"', 'git commit --no-verify'],
+    ['git commit -m "msg" --no-verify', 'git commit --no-verify'],
+    ['git commit -n -m msg', 'git commit --no-verify'],
+    ['git commit -nm msg', 'git commit --no-verify'],
+    ['git commit -an -m msg', 'git commit --no-verify'],
+    ['git commit --amend --no-v --no-edit', 'git commit --no-verify'],
+    ['git -C /tmp -c user.name=agent commit -n -m msg', 'git commit --no-verify'],
+    ["sh -c 'git commit --no-verify -m msg'", 'git commit --no-verify'],
+    ['echo --no-verify | xargs git commit -m msg', 'git commit --no-verify'],
+    // The value of -F and --message is the next word, so -n after them is still a flag. -u takes only an attached value, so -n after -um is a flag too.
+    ['git commit -F msg.txt -n', 'git commit --no-verify'],
+    ['git commit --message x --no-verify', 'git commit --no-verify'],
+    ['git commit -um -n', 'git commit --no-verify'],
+    // The flag after the value of -c, -t or a long value option is still a flag.
+    ['git commit -c HEAD -n', 'git commit --no-verify'],
+    ['git commit -t msg.txt -n', 'git commit --no-verify'],
+    ['git commit --author x --no-verify', 'git commit --no-verify'],
+    // A hook-bypass commit does not hide a destructive command later in the same line: the second detector reads the commit, the search goes on.
+    ['git commit -n -m x && git reset --hard', 'git reset --hard'],
+    // A commit option word that does not decode may be the flag: refused with its own label, as the flag itself is.
+    ["git commit $'--no-verif\\u0079' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
+    ["git commit $'-\\u006e' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
+    ['git push --no-verify origin main', 'git push'],
+    ['git push origin main --no-verify', 'git push'],
     // Allowed before the shared parser was added to the guard: a redirection glued to the subcommand or to an option, a
     // redirection before the command word, between the command word and the subcommand, or before the -c flag, and an
     // ANSI-C word. Bash runs each of them as the destructive command.
@@ -231,6 +343,33 @@ describe('git-guardrails hook', () => {
     ['f() { git push; }', 'git push'],
     ['command { git push; }', 'git push'],
     ['A=1 { git push; }', 'git push'],
+    // An assignment or `!` after `{` is skipped as before the command word: bash runs git push (or git reset --hard) there.
+    ['{ A=1 git push origin main; }', 'git push'],
+    ["{ GIT_SSH_COMMAND='ssh -i k' git push origin main; }", 'git push'],
+    ['{ ! git push; }', 'git push'],
+    ['{ { A=1 git push; }; }', 'git push'],
+    ['time { A=1 git reset --hard; }', 'git reset --hard'],
+    // The repetition of skipPrefix: a keyword and an assignment alternate before the command word. Each row needs the second pass.
+    ['{ ! A=1 git push; }', 'git push'],
+    ['! A=1 git push', 'git push'],
+    ['if A=1 git push; then :; fi', 'git push'],
+    // An assignment before `!` is skipped as a prefix too: an over-block, kept as a block (no allow replaces it).
+    ['A=1 ! git push', 'git push'],
+    // `!` after a brace group, `if` and `while` after a brace group, and `!` after time: bash runs the command word after them.
+    ['{ ! git reset --hard; }', 'git reset --hard'],
+    ['{ if git push --force; then :; fi; }', 'git push'],
+    ['{ while git clean -fd; do break; done; }', 'git clean -f'],
+    ['time ! git push --force', 'git push'],
+    // An append (NAME+=v) and a subscripted (NAME[i]=v) assignment are prefixes too, as the first word and after `{`: bash runs the
+    // command word after them. `env` reads NAME+=v and NAME[i]=v as operands that set a variable, so git push runs after them.
+    ['A+=1 git push', 'git push'],
+    ['{ A+=1 git push; }', 'git push'],
+    ['A[1]=x git push', 'git push'],
+    ['{ A[1]=x git push; }', 'git push'],
+    // A subscript with a nested or an escaped ']' is still an assignment prefix: bash runs git push after it.
+    ['A[x[1]]=7 git push', 'git push'],
+    ['{ A[1\\]]=x git push; }', 'git push'],
+    ['env A+=1 git push', 'git push'],
     // A brace group as the command of shell -c text and of an if body: bash runs git push. A quoted `{` and a brace
     // group under a wrapper (sudo, env, exec, nohup) name a command that fails, so git does not run; they are pinned
     // as blocks.
@@ -412,6 +551,11 @@ describe('git-guardrails hook', () => {
     ['xargs -n1 sh', 'command from input to inspect'],
     ['xargs bash -x', 'command from input to inspect'],
     ['xargs bash -o pipefail', 'command from input to inspect'],
+    ["xargs bash -- -c 'git push -f'", 'command from input to inspect'],
+    ["xargs bash - -c 'git push -f'", 'command from input to inspect'],
+    // The input can be the script after a -c whose separator has nothing after it, so a missing script is refused under xargs.
+    ['xargs bash -c --', 'command from input to inspect'],
+    ['xargs bash -c -', 'command from input to inspect'],
     ['xargs -- sh', 'command from input to inspect'],
     ['xargs env bash', 'command from input to inspect'],
     ['xargs zsh', 'command from input to inspect'],
@@ -514,6 +658,15 @@ describe('git-guardrails hook', () => {
     ["mksh -oc pipefail 'git push -f'", 'git push'],
     ["bash -eo pipefail -c 'git push -f'", 'git push'],
     ["bash -co pipefail 'git push -f'", 'git push'],
+    // The options after -c end with --, or are read as options: the script is the first word that is no option. bash, dash, sh and ksh take it.
+    ["bash -c -- 'git push -f'", 'git push'],
+    ["sh -c -- 'git reset --hard'", 'git reset --hard'],
+    ["bash -c - 'git push -f'", 'git push'],
+    ["bash -c -e - 'git push -f'", 'git push'],
+    ["bash -c -e 'git push -f'", 'git push'],
+    ["bash -c -x 'git push -f'", 'git push'],
+    ["bash -c -o pipefail 'git push -f'", 'git push'],
+    ["ksh -c -- 'git push -f'", 'git push'],
     // csh and tcsh: -D takes the rest of its word, and the -c after it is read.
     ["tcsh -DFOO -c 'git push -f'", 'git push'],
     ["csh -Dfoo -c 'git push -f'", 'git push'],
@@ -571,6 +724,12 @@ describe('git-guardrails hook', () => {
     ["cat <<B\nit's $(cat <<EOF\nx\nEOF\n)\nB\necho $(git push origin main)", 'git push'],
     ["cat <<-EOF\n\tit's $(cat <<-B\n\t\tit's $(git push origin main)\n\t\tB\n\t)\n\tEOF", 'git push'],
     ["echo $(cat <<-EOF\n\tit's $(git push origin main)\n\tEOF\n)", 'git push'],
+    // A newline inside a substitution reads no body of a here-document opened on the line before it: the push in the substitution is a command.
+    // The apostrophe of the outer body blinds the splitter, so only the tokenizer finds it.
+    ["cat <<A\nit's\nA\ncat <<EOF $(echo a\ngit push origin main)\nx\nEOF\n", 'git push'],
+    // UNTERMINATED: a here-document that a substitution opens and never reads has no body. The closing EOF line matters: read after the
+    // outer newline (the old reading) it is a terminated body, so this row is allowed without the fix.
+    ['x=$(cat <<EOF)\nfoo\nEOF\n', 'unterminated here-document to inspect'],
     // The apostrophe is data inside ${...} and $[...] in a here-document body and in a double-quoted string.
     ["cat <<EOF\n${x:-it's $(git push origin main)}\nEOF", 'git push'],
     ["cat <<EOF\n${x:-'$(git push origin main)'}\nEOF", 'git push'],
@@ -758,6 +917,14 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('You do not have authority');
   });
 
+  it('refuses a hook-bypass commit with a message to run it without the flag, not a claim that it destroys state', async () => {
+    const result = await runHook('git commit -n -m x', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git commit --no-verify"');
+    expect(result.stderr).toContain('Run the commit without --no-verify or -n');
+    expect(result.stderr).not.toContain('destroys or publishes');
+  });
+
   const allowed = [
     // The contrasts of the wrappers above: the wrapper is skipped and the command behind it is not destructive, or it is not git.
     // Git config on the command line that defines no destructive alias, or an alias the command does not run.
@@ -842,6 +1009,19 @@ describe('git-guardrails hook', () => {
     "fish -C'echo ok'",
     "fish -d 1 -c 'echo ok'",
     "bash -cl 'echo ok'",
+    // The options after -c end with --, or are read as options: the script after them is echo ok.
+    "bash -c -- 'echo ok'",
+    "bash -c -e 'echo ok'",
+    // Without xargs a separator with no script after the -c runs no text, so the plain shell is allowed where xargs is refused.
+    'bash -c --',
+    'bash -c -',
+    // A separator before any -c ends the options: the next word is a script file named -c, and the git text is its positional parameter.
+    "bash -- -c 'git push -f'",
+    "bash - -c 'git push -f'",
+    // After -- the next word is the script even when it is an option word: the -c after it is a positional parameter, not a script.
+    "bash -c -- --login -c 'git push -f'",
+    // A bare - ends the options too: the script is the function definition, and the -c after it is a positional parameter.
+    "bash -c - '-(){ :; }; -' -c 'git push -f'",
     "fish -iC 'echo ok'",
     "fish -C 'echo ok' -c 'ls'",
     "fish -D 1 -c 'echo ok'",
@@ -872,7 +1052,53 @@ describe('git-guardrails hook', () => {
     'command -v git',
     'function f { echo ok; }; f',
     'git status',
+    '{ A=1 git status; }',
+    'time ! git status',
+    '{ if A=1 git status; then :; fi; }',
+    // The append and subscripted forms of an assignment before the command word, as the contrast of the blocked rows above.
+    'A+=1 git status',
+    '{ A+=1 git status; }',
+    'A[1]=x git status',
+    'env A+=1 git status',
     'git add -A && git commit -m "fix: safe work"',
+    // A --no-verify or -n that is the value of -m or -F, or text in a quoted argument, is not the flag (the false positive that closed #1772).
+    'git commit -m "--no-verify"',
+    "git commit -m '-n'",
+    'git commit -am "--no-verify"',
+    'git commit -m -n',
+    'git commit -mn',
+    'git commit -m "docs: explain --no-verify"',
+    'git commit --no-edit -m msg -- -n',
+    'git commit --amend --no-edit',
+    'git log -n 5',
+    'git log -n 5 --oneline',
+    'git commit -m msg',
+    // The commit message is data: an ANSI-C value attached to -m, -am or --message= is not an option word, and a glued redirection is not a flag.
+    "git commit -m$'a\\tb'",
+    "git commit -am$'a\\n\\nb'",
+    "git commit --message=$'x\\u2014y'",
+    'git commit -q>/dev/null -m x',
+    // The value of -F, --message and -C is the next word, and -S takes only an attached value: none of these words is the flag.
+    'git commit -F -n',
+    'git commit --message --no-verify',
+    'git commit -C -n',
+    'git commit -Sn',
+    // The value of -c, -t and the long value options is the next word, whatever it is: a flag-looking value is not the flag.
+    'git commit -c --no-verify',
+    'git commit -t --no-verify',
+    'git commit --file --no-verify',
+    'git commit --author --no-verify',
+    'git commit --date --no-verify',
+    'git commit --template --no-verify',
+    'git commit --cleanup --no-verify',
+    'git commit --reuse-message --no-verify',
+    'git commit --reedit-message --no-verify',
+    'git commit --squash --no-verify',
+    'git commit --fixup --no-verify',
+    'git commit --trailer --no-verify',
+    'git commit --pathspec-from-file --no-verify',
+    'echo git commit --no-verify',
+    "printf '%s\\n' 'git commit -n'",
     'echo git push',
     'echo "git push"',
     "echo 'git push'",
@@ -889,24 +1115,74 @@ describe('git-guardrails hook', () => {
     'git push -n origin main',
     'git pushd',
     'git reset --soft HEAD~1',
+    'git reset --so HEAD~1',
     'git reset --soft HEAD~1\necho --hard',
     'git reset -- --hard',
     'git clean -n',
     'git clean -nf',
+    'git clean --dr -f',
+    'git clean --ex -f',
+    'git clean --exclude=x -n',
+    'git clean --no-dry-run --dr -f',
     'git clean -fn',
     'git clean -n\necho -f',
     'git clean -n -- -f',
     'git clean -- -f',
     'git clean -e -f',
     'git branch -d merged-branch',
+    'git branch --del merged-branch',
+    'git branch --f --delete merged-branch',
     'git branch -- --delete --force',
     'git branch --format -D',
+    'git branch --form -D',
+    'git branch --so -D',
+    'git branch --sort=-D',
     'git checkout .github/workflows/ci.yml',
     'git checkout ./path',
     'git checkout -- ./path',
     'git restore src/foo.ts',
     'git restore ./file',
     'git restore -- ./file',
+    // Near-misses of the whole-tree pathspecs: a single path under the tree, a root-relative path, and a commit that carries -c.
+    'git checkout ./src/file.ts',
+    'git checkout -- path',
+    'git checkout :/src/file.ts',
+    'git restore ./src/file.ts',
+    'git restore -- :/src/file.ts',
+    // Near-misses that name less than the tree: a glob with a name in it, a glob under a directory, a star over one level, a `..`
+    // that stays in the tree, a dot-file, and a value option whose value is not a pathspec.
+    "git checkout '*.ts'",
+    "git checkout -- '**/*.ts'",
+    'git checkout ./src/*',
+    "git checkout -- '*/*'",
+    "git checkout -- ':/src/*'",
+    "git checkout -- ':(top)src/file.ts'",
+    'git checkout -- ./.gitignore',
+    'git checkout -- src/../README.md',
+    'git checkout -- ../src',
+    'git checkout HEAD src/file.ts',
+    'git restore --source HEAD src/file.ts',
+    'git restore -s HEAD ./src/file.ts',
+    "bash -c 'git checkout ./src/file.ts'",
+    // Substitutions: the guard cannot read what they print, so the empty word they leave names nothing, before `--` in checkout, after `--`, and in restore.
+    'git checkout $(git merge-base HEAD main)',
+    'git checkout "$(git describe --tags --abbrev=0)"',
+    'git checkout -b fix/x $(git rev-parse HEAD)',
+    'git checkout $(git symbolic-ref --short HEAD)',
+    'git checkout main $(true)',
+    'git checkout -- $(git diff --name-only)',
+    'git checkout -- "$(git diff --name-only)"',
+    'git restore $(git diff --name-only)',
+    'git restore "$(git diff --name-only)"',
+    // Exclude magic next to a positive pathspec after `--` narrows that pathspec; it does not name the tree.
+    "git checkout -- src ':!src/gen'",
+    "git checkout main -- src ':(exclude)src/x'",
+    // Pathspecs that name less than the tree: a star or a question mark inside a name, and `**/*` without glob magic.
+    "git checkout -- '*.ts'",
+    'git checkout -- src/*',
+    "git checkout -- '?.md'",
+    "git checkout -- '**/*'",
+    'git -c user.name=x commit',
     'git --no-pager log --oneline -5',
     'git --no-pager push --dry-run origin main',
     'git --git-dir push status',
@@ -921,6 +1197,8 @@ describe('git-guardrails hook', () => {
     "git $'status'",
     "echo $'\\x70ush'",
     "git commit -m $'fix\\n\\nbody'",
+    // An undecodable escape in the value of -m is not read as an option word.
+    "git commit -m $'a\\qb'",
     // Regressions of the second detector: a descriptor redirection on a command that is not git, and a dry run in a group.
     'echo {fd}>x git push',
     '{ git push --dry-run; }',
@@ -935,6 +1213,9 @@ describe('git-guardrails hook', () => {
     "cat <<'EOF'\ndon't $(( $(git push origin main) ))\nEOF",
     // The usual form of a commit message: a quoted here-document inside a command substitution inside double quotes.
     "git commit -m \"$(cat <<'EOF'\nit's $(git push origin main)\nEOF\n)\"",
+    // A quoted here-document body with an apostrophe and a quoted -n or --no-verify is data, not the flag.
+    "git commit -m \"$(cat <<'EOF'\nfix: the hook's \"head -n 5\" check\nEOF\n)\"",
+    "git commit -m \"$(cat <<'EOF'\nfix: don't run \"git log -n 5\" twice\nEOF\n)\"",
     "echo \"$(cat <<'EOF'\nit's $(echo hi)\nEOF\n)\"",
     // The same shape with other quoted delimiters, and with a parenthesis or '#' in the body of a substitution in an array assignment: the body is data.
     `git commit -m "$(cat <<"EOF"\nit's $(git push origin main)\nEOF\n)"`,
@@ -1025,6 +1306,85 @@ describe('git-guardrails hook', () => {
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
   });
+
+  it('allows a long tail of -c options without recursing', async () => {
+    const command = `bash ${'-c '.repeat(3000)}'echo ok'`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
+  });
+
+  it('allows a long tail of -c clusters without exceeding the argument limit', async () => {
+    const command = `bash ${Array(130000).fill('-cc').join(' ')} 'echo ok'`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
+  });
+
+  it('bounds the script text accumulated by a long option scan', async () => {
+    const huge = `bash ${Array(15).fill(`-${'c'.repeat(8500)}`).join(' ')} 'echo ok'`;
+    const result = await runHook(huge, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('shell text too large to inspect');
+    const withPush = await runHook(`${huge}; git push -f`, enabled);
+    expect(withPush.code).toBe(2);
+    expect(withPush.stderr).toContain('blocked "git push"');
+    const splitterOnly = await runHook(huge.replace(' ', '\u00a0'), enabled);
+    expect(splitterOnly.code).toBe(2);
+    expect(splitterOnly.stderr).toContain('blocked "shell text too large to inspect"');
+  });
+
+  it('bounds generated commands from a semicolon-heavy -c option scan', async () => {
+    const command = `bash -c '-${'c;'.repeat(3000)}' || :; g$'it' push -f`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "');
+  });
+
+  it('bounds the candidate count independently of text size', async () => {
+    const command = `bash ${Array(150000).fill('-cc').join(' ')} 'echo ok'`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "shell text too large to inspect"');
+  });
+
+  it('charges raw suffix length before resolving positional parameters', async () => {
+    const command = `bash -c '-${'c'.repeat(100000)}${'x'.repeat(2000000)}$@' unused || :; g$'it' push -f`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "');
+  });
+
+  it('shares the expansion budget across the entire command', async () => {
+    const command = `${`bash -c '-${'c;'.repeat(1400)}' || :; `.repeat(12)}g$'it' push -f`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "');
+  });
+
+  it('bounds the scan work of expanded option suffixes under the hook deadline', async () => {
+    const command = `bash -c '-${'c'.repeat(20)}; find ${'git '.repeat(24000)}' || :; g$'it' push -f`;
+    const child = spawn('node', [runner, script], {
+      cwd: root,
+      env: childEnvironment(enabled),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    const startedAt = performance.now();
+    const exit = new Promise<{ code: number | null; elapsedMs: number }>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, elapsedMs: performance.now() - startedAt }));
+    });
+    child.stdin.write(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: root }));
+    child.stdin.end();
+    const result = await exit;
+    expect(result.code).toBe(2);
+    expect(stderr).toContain('blocked "');
+    expect(result.elapsedMs).toBeLessThan(10000);
+  }, 40000);
 
   // A single quote is data in $[...], $((...)) and ((...)): bash expands the substitution between two quotes there. The unquoted
   // here-document bodies below are expanded, so their substitutions run.
@@ -1432,6 +1792,33 @@ describe('git-guardrails hook', () => {
       expect(result.code).toBe(0);
     });
 
+    it('does not block git commit --no-verify during an unattended run (opt-in only)', async () => {
+      const dir = await dirWithActiveMode('autopilot', true);
+      for (const command of [
+        'git commit --no-verify -m msg',
+        'git commit -n -m msg',
+        "git commit $'--no-verif\\u0079' -m x",
+        'echo --no-verify | xargs git commit -m msg',
+      ]) {
+        const result = await runHook(command, {}, dir, 'guardrail-test');
+        expect(result.code, command).toBe(0);
+        expect(result.stderr, command).toBe('');
+      }
+    });
+
+    it('a commit before a destructive command does not hide that command from an unattended run', async () => {
+      const dir = await dirWithActiveMode('autopilot', true);
+      for (const [command, label] of [
+        ['git commit -n -m x && git push origin main', 'git push'],
+        ['git commit --no-verify -m x; git reset --hard', 'git reset --hard'],
+        ['echo --no-verify | xargs git commit -m x && git push', 'git push'],
+      ]) {
+        const result = await runHook(command, {}, dir, 'guardrail-test');
+        expect(result.code, command).toBe(2);
+        expect(result.stderr, command).toContain(`blocked "${label}"`);
+      }
+    });
+
     it('an active mode state still allows safe commands', async () => {
       const dir = await dirWithActiveMode('autopilot', true);
       const result = await runHook('git status', {}, dir, 'guardrail-test');
@@ -1609,6 +1996,29 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
 
     expect(result.code).toBe(0);
     expect(snapshots(repo)).toEqual([]);
+  });
+
+  it('snapshots the reset that follows git commit -n without the switch', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git commit -n -m x && git reset --hard', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(1);
+  });
+
+  it('blocks git commit -n with the switch and takes no snapshot first', async () => {
+    const env = { OMC_GIT_GUARDRAILS: '1', ...preserve };
+    for (const [command, label] of [
+      ['git commit -n -m x', 'git commit --no-verify'],
+      ["git commit $'-\\u006e' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
+    ] as const) {
+      const repo = dirtyRepo();
+      const result = await runHook(command, env, repo);
+
+      expect(result.code, command).toBe(2);
+      expect(result.stderr, command).toContain(`blocked "${label}"`);
+      expect(snapshots(repo), command).toEqual([]);
+    }
   });
 
   it('keeps the ignored and untracked files that git clean -fdx removes, copied with the same hashes', async () => {

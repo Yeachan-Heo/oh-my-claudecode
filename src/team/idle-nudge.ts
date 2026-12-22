@@ -195,7 +195,7 @@ export class NudgeTracker {
             || ownership.tmuxServerIdentity.socket_path !== authority.tmuxServerIdentity.socket_path
             || ownership.tmuxServerIdentity.server_pid !== authority.tmuxServerIdentity.server_pid
             || ownership.tmuxServerIdentity.process_started_at !== authority.tmuxServerIdentity.process_started_at))
-        || (provider === 'cmux' && ownership.tmuxServerIdentity !== undefined)) {
+        || ((provider === 'cmux' || provider === 'herdr') && ownership.tmuxServerIdentity !== undefined)) {
         continue;
       }
 

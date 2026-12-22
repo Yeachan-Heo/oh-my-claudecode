@@ -26,6 +26,8 @@ it('loads the external ESM session from the bundled CommonJS CLI for info and te
     // Principles must resolve inside the installed package, not through a symlink.
     cpSync(join(root, 'skills/principles'), join(cwd, 'skills/principles'), { recursive: true });
     copyFileSync(join(root, 'package.json'), join(cwd, 'package.json'));
+    // Native guidance resolves real paths and requires package-contained resources.
+    cpSync(join(root, 'skills'), join(cwd, 'skills'), { recursive: true });
     const run = (...args: string[]) => execFileSync(process.execPath, args, {
       cwd, encoding: 'utf8', timeout: 30000,
     });

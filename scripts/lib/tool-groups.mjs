@@ -22,6 +22,9 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'wiki': 'wiki',
   'task-list': 'task-list',
   'agent-result': 'agent-result',
+  'repo-map': 'repo-map',
+  'agent': 'agent',
+  'report-metric': 'report-metric',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',
@@ -33,7 +36,13 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'research': 'research',
   'ssh': 'ssh',
   'image': 'image',
+  'path': 'path',
+  'geoip': 'geoip',
+  'desktop': 'desktop',
+  'acp': 'acp',
   'binary': 'binary',
+  'sandbox': 'sandbox',
+  'effect': 'effect',
   'artifact': 'artifact',
 };
 
@@ -50,7 +59,12 @@ const OPT_IN_GROUPS = [
   'research',
   'ssh',
   'image',
+  'path',
+  'geoip',
+  'acp',
   'binary',
+  'sandbox',
+  'effect',
   'artifact',
 ];
 

@@ -1,7 +1,21 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, utimesSync } from 'fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+});
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return { ...actual, openSync: vi.fn(actual.openSync) };
+});
+import { execFileSync, spawn } from 'child_process';
+import * as childProcess from 'child_process';
+import { mkdirSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, utimesSync } from 'fs';
+import * as fsModule from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { getProcessStartIdentitySync } from '../platform/index.js';
+import * as platform from '../platform/index.js';
 import {
   acquireFileLockSync,
   releaseFileLockSync,
@@ -101,6 +115,398 @@ describe('file-lock', () => {
       rmSync(lockPath, { force: true });
     });
 
+    it('should keep a fresh incomplete payload during grace but reap a proven dead PID immediately', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000 };
+
+      // An empty payload inside the publication window is not stale.
+      writeFileSync(lockPath, '');
+      expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+
+      // The same incomplete payload is reaped once past the grace period.
+      const oldTime = new Date(Date.now() - 5000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const reaped = acquireFileLockSync(lockPath, opts);
+      expect(reaped).not.toBeNull();
+      releaseFileLockSync(reaped!);
+
+      // A complete payload naming a dead PID is reaped without waiting for the grace period, even with a future mtime.
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      const future = new Date(Date.now() + 5000);
+      utimesSync(lockPath, future, future);
+      const dead = acquireFileLockSync(lockPath, opts);
+      expect(dead).not.toBeNull();
+      releaseFileLockSync(dead!);
+    });
+
+    it('should keep a dead-owner lock held while a related child PID is alive', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: getProcessStartIdentitySync(process.pid) }));
+
+      expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+
+      writeFileSync(childPidFile, JSON.stringify({ pid: 999999999, start: 'dead' }));
+      const handle = acquireFileLockSync(lockPath, opts);
+      expect(handle).not.toBeNull();
+      releaseFileLockSync(handle!);
+    });
+
+    it('should not treat a reused live PID with another start identity as a live child', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: 'unrelated-start-identity' }));
+
+      const handle = acquireFileLockSync(lockPath, opts);
+      expect(handle).not.toBeNull();
+      releaseFileLockSync(handle!);
+    });
+
+    it('should fall back to PID liveness when the child start identity is unavailable', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: null }));
+
+      expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+    });
+
+    it('should fall back to PID liveness when the reader cannot probe the child start identity', () => {
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue(null);
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: 'recorded-start' }));
+
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+        expect(spy).toHaveBeenCalledWith(process.pid);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('should check native Windows descendants when the sidecar PID is dead', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+      spawnSyncMock.mockReturnValueOnce({
+        status: 0, stdout: 'yes', stderr: '', output: [], pid: 1, signal: null,
+      });
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: 999999998, start: 'dead' }));
+
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+        expect(spawnSyncMock).toHaveBeenCalledWith('powershell', expect.any(Array), expect.any(Object));
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+        spawnSyncMock.mockClear();
+      }
+    });
+
+    it('should retain a lock when the native Windows descendant probe fails', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+      spawnSyncMock.mockReturnValueOnce({
+        status: 1, stdout: '', stderr: 'probe failed', output: [], pid: 1, signal: null,
+      });
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: 999999998, start: 'dead' }));
+
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+        expect(spawnSyncMock).toHaveBeenCalledWith('powershell', expect.any(Array), expect.any(Object));
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+        spawnSyncMock.mockClear();
+      }
+    });
+
+    it('should ignore post-reuse native Windows descendants when the sidecar PID belongs to a reused process', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+      const identitySpy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('ticks:2');
+      const actualSpawnSync = spawnSyncMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      spawnSyncMock.mockImplementation((...args: unknown[]) => {
+        if (args[0] === 'powershell') {
+          return { status: 0, stdout: 'no', stderr: '', output: [], pid: 1, signal: null };
+        }
+        return actualSpawnSync(...args);
+      });
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: 'ticks:1' }));
+
+        const handle = acquireFileLockSync(lockPath, opts);
+        expect(handle).not.toBeNull();
+        expect(spawnSyncMock).toHaveBeenCalledWith('powershell', expect.any(Array), expect.any(Object));
+        const command = (spawnSyncMock.mock.calls[0]?.[1] as string[])[3] ?? '';
+        expect(command).toContain('CreationDate');
+        expect(command).toContain('-ge 1');
+        expect(command).toContain('-lt 2');
+        expect(command).toContain('-ErrorAction Stop');
+        releaseFileLockSync(handle!);
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+        identitySpy.mockRestore();
+        spawnSyncMock.mockImplementation(actualSpawnSync);
+        spawnSyncMock.mockClear();
+      }
+    });
+
+    it('should retain a live wrapper ownership fence after its child exits', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      writeFileSync(childPidFile, JSON.stringify({
+        pid: 999999998,
+        start: 'ticks:1',
+        token: 'unused',
+        wrapperPid: process.pid,
+        wrapperStart: getProcessStartIdentitySync(process.pid),
+      }));
+
+      expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+    });
+
+    it('should ignore a completed sidecar marker whose removal failed', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({
+          pid: 999999998, start: 'ticks:1', cleanupPending: false,
+        }));
+
+        const handle = acquireFileLockSync(lockPath, opts);
+        expect(handle).not.toBeNull();
+        expect(spawnSyncMock.mock.calls.some((c) => c[0] === 'powershell')).toBe(false);
+        releaseFileLockSync(handle!);
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+        spawnSyncMock.mockClear();
+      }
+    });
+
+    it('should retain the lock when the Windows CIM descendant probe reports an error with status 0', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+      spawnSyncMock.mockReturnValueOnce({
+        status: 0, stdout: 'no', stderr: 'Get-CimInstance failed', output: [], pid: 1, signal: null,
+      });
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: 999999998, start: 'dead' }));
+
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+        const command = (spawnSyncMock.mock.calls[0]?.[1] as string[])[3] ?? '';
+        expect(command).toContain("$ErrorActionPreference = 'Stop'");
+        expect(command).toContain('-ErrorAction Stop');
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+        spawnSyncMock.mockClear();
+      }
+    });
+
+    it('should retain the lock for a surviving pre-reuse Windows child after PID reuse', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+      const identitySpy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('ticks:2');
+      spawnSyncMock.mockReturnValueOnce({
+        status: 0, stdout: 'yes', stderr: '', output: [], pid: 1, signal: null,
+      });
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: 'ticks:1' }));
+
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+        expect(spawnSyncMock).toHaveBeenCalledWith('powershell', expect.any(Array), expect.any(Object));
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+        identitySpy.mockRestore();
+        spawnSyncMock.mockClear();
+      }
+    });
+
+    it('should recheck the child fence after acquiring the lock', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      const openSyncMock = fsModule.openSync as unknown as ReturnType<typeof vi.fn>;
+      const actualOpen = openSyncMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      let injected = false;
+      openSyncMock.mockImplementation((...args: unknown[]) => {
+        if (!injected && args[0] === lockPath) {
+          injected = true;
+          writeFileSync(childPidFile, JSON.stringify({
+            pid: process.pid,
+            start: getProcessStartIdentitySync(process.pid),
+            cleanupPending: true,
+          }));
+        }
+        return actualOpen(...args);
+      });
+      try {
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+        expect(injected).toBe(true);
+        expect(existsSync(lockPath)).toBe(false);
+      } finally {
+        openSyncMock.mockImplementation(actualOpen);
+      }
+    });
+
+    it('should retain the lock when a related sidecar cannot be inspected', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      mkdirSync(childPidFile);
+      try {
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+      } finally {
+        rmSync(childPidFile, { recursive: true, force: true });
+      }
+      const handle = acquireFileLockSync(lockPath, opts);
+      expect(handle).not.toBeNull();
+      releaseFileLockSync(handle!);
+    });
+
+    it.skipIf(process.platform !== 'linux')('should refuse a new lock while a cleanup-pending child is alive, then recover', async () => {
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(childPidFile, JSON.stringify({
+          pid: child.pid,
+          start: getProcessStartIdentitySync(child.pid!),
+          cleanupPending: true,
+        }));
+
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+
+        child.kill('SIGKILL');
+        await new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) resolve();
+          else child.once('exit', () => resolve());
+        });
+        const handle = acquireFileLockSync(lockPath, opts);
+        expect(handle).not.toBeNull();
+        releaseFileLockSync(handle!);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }
+    });
+
+    it.skipIf(process.platform !== 'linux')('should keep a lock held while a sidecar token process is alive', async () => {
+      const token = `tok-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        env: { ...process.env, OMC_FLEET_GH_TOKEN: token },
+        stdio: 'ignore',
+      });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: 999999999, start: 'dead', token }));
+
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+
+        child.kill('SIGKILL');
+        await new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) resolve();
+          else child.once('exit', () => resolve());
+        });
+        const handle = acquireFileLockSync(lockPath, opts);
+        expect(handle).not.toBeNull();
+        releaseFileLockSync(handle!);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }
+    });
+
+    it('should honor fresh and expired pending marker child markers', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      writeFileSync(childPidFile, 'pending');
+
+      expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+
+      const oldTime = new Date(Date.now() - 5000);
+      utimesSync(childPidFile, oldTime, oldTime);
+      const handle = acquireFileLockSync(lockPath, opts);
+      expect(handle).not.toBeNull();
+      releaseFileLockSync(handle!);
+    });
+
+    it.skipIf(process.platform !== 'linux')('should treat a zombie related child PID as dead', async () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const child = spawn('sh', ['-c', 'exit 0']);
+      try {
+        const deadline = Date.now() + 2000;
+        for (;;) {
+          try {
+            const stat = readFileSync(`/proc/${child.pid}/stat`, 'utf-8');
+            const closeParen = stat.lastIndexOf(')');
+            if (stat.charAt(closeParen + 2) === 'Z') break;
+          } catch {
+            // proc entry not ready yet
+          }
+          if (Date.now() > deadline) throw new Error('child did not become a zombie');
+        }
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: child.pid, start: getProcessStartIdentitySync(child.pid!) }));
+
+        const handle = acquireFileLockSync(lockPath, {
+          staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile],
+        });
+        expect(handle).not.toBeNull();
+        releaseFileLockSync(handle!);
+      } finally {
+        await new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) resolve();
+          else child.once('exit', () => resolve());
+        });
+      }
+    });
+
     it('should retry with timeout and acquire stale lock', () => {
       const lockPath = join(testDir, 'test.lock');
 
@@ -117,6 +523,22 @@ describe('file-lock', () => {
       expect(handle).not.toBeNull();
 
       releaseFileLockSync(handle!);
+    });
+
+    it.skipIf(process.platform === 'win32')('should reap a FIFO at the lock path without blocking', () => {
+      const lockPath = join(testDir, 'fifo.lock');
+      execFileSync('mkfifo', [lockPath]);
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+
+      const start = Date.now();
+      const handle = acquireFileLockSync(lockPath, { timeoutMs: 1000, staleLockMs: 1000 });
+      expect(handle).not.toBeNull();
+      expect(Date.now() - start).toBeLessThan(500);
+      expect(statSync(lockPath).isFile()).toBe(true);
+
+      releaseFileLockSync(handle!);
+      expect(existsSync(lockPath)).toBe(false);
     });
 
     it('should fail after timeout expires', () => {
