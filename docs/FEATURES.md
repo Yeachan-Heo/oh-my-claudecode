@@ -473,7 +473,7 @@ Off by default. A meeting keeps a transcript of spoken lines and running notes, 
 - `OMC_DISCORD_VOICE_FOLLOW`: comma-separated Discord user ids whose speech is transcribed. Unset means none.
 - `OMC_DISCORD_VOICE_AUTOJOIN=1`: joins an allowed channel when a followed user enters it. Off unless set.
 
-The libraries of these two features (`@discordjs/ws`, `@discordjs/rest`, `@discordjs/voice`, `opusscript` and `playwright`) are not part of the default install. Install them into the OMC package directory before you turn the switches on; without them the feature fails when it starts with a module-not-found or "not installed" error.
+The libraries of these two features (`@discordjs/ws`, `@discordjs/rest`, `@discordjs/voice`, `opusscript` and `playwright`) are not part of the default install. Install them into the OMC package directory before you turn the switches on; without them the feature fails when it starts with a module-not-found or "not installed" error. `@discordjs/voice` needs Node 22.12 or newer: install it with `npm install @discordjs/voice@0.19.2` in the OMC package directory.
 
 ### Commands
 

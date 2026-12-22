@@ -29,7 +29,7 @@ const receiveStreams = vi.hoisted(() => [] as EventEmitter[]);
 const speakingEmitters = vi.hoisted(() => [] as EventEmitter[]);
 
 // Only productionDeps() reaches the real voice library; its receive stream is a bare EventEmitter.
-vi.mock('@discordjs/voice', async () => {
+const voiceLib = vi.hoisted(() => async () => {
   const { EventEmitter: Emitter } = await import('events');
   return {
     VoiceConnectionStatus: { Ready: 'ready' },
@@ -52,6 +52,7 @@ vi.mock('@discordjs/voice', async () => {
     entersState: async () => undefined,
   };
 });
+vi.mock('@discordjs/voice', async () => voiceLib());
 
 const BOT = 'bot-1';
 const APP = 'app-1';
@@ -730,13 +731,26 @@ describe('Discord voice channel REST client', () => {
     expect(requests[1].authorization).toBeUndefined();
   });
 
-  it('pins @discordjs/voice to a release with DAVE support, as an optional dependency', () => {
+  it('pins @discordjs/voice to a release with DAVE support, as a dev dependency', () => {
     const pkg = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as {
       devDependencies?: Record<string, string>;
       optionalDependencies?: Record<string, string>;
     };
-    expect(pkg.optionalDependencies?.['@discordjs/voice']).toMatch(/^0\.19\./);
-    expect(pkg.devDependencies?.['@discordjs/voice']).toBeUndefined();
+    expect(pkg.devDependencies?.['@discordjs/voice']).toMatch(/^0\.19\./);
+    expect(pkg.optionalDependencies?.['@discordjs/voice']).toBeUndefined();
+  });
+
+  it('names the install command and Node 22.12 when @discordjs/voice is missing', async () => {
+    vi.doMock('@discordjs/voice', () => {
+      throw new Error("Cannot find package '@discordjs/voice'");
+    });
+    try {
+      await expect(loadDiscordLibs()).rejects.toThrow(
+        /needs @discordjs\/voice 0\.19 on Node 22\.12 or newer.*npm install @discordjs\/voice@0\.19\.2/,
+      );
+    } finally {
+      vi.doMock('@discordjs/voice', async () => voiceLib());
+    }
   });
 });
 

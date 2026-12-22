@@ -522,13 +522,13 @@ export function productionDeps(): DiscordVoiceDeps {
 /** Transport of the REST client. Tests pass a fake; production leaves the library default in place. */
 export type RestTransport = NonNullable<Partial<RESTOptions>['makeRequest']>;
 
-/** @discordjs/voice 0.19 needs Node 22.12 or newer; npm skips the optional dependency elsewhere, so the import fails here. */
+/** @discordjs/voice is not part of the default install. Version 0.19 needs Node 22.12 or newer, so the import fails without it. */
 async function importVoice() {
   try {
     return await import('@discordjs/voice');
   } catch (error) {
     throw new Error(
-      `Discord voice channel needs @discordjs/voice 0.19 on Node 22.12 or newer: ${error instanceof Error ? error.message : String(error)}`,
+      `Discord voice channel needs @discordjs/voice 0.19 on Node 22.12 or newer, and it is not part of the default install. Install it in the OMC package directory with "npm install @discordjs/voice@0.19.2": ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }
