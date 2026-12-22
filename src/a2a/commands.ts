@@ -224,12 +224,12 @@ export async function discoverAgent(ctx: A2aCommandContext, url: string, addName
     verifyAgentCardSignature(card, ctx.env);
     methods = rpcMethods(card);
   } catch (error) {
-    ctx.err(`discover failed: ${error instanceof Error ? error.message : String(error)}`);
+    ctx.err(`discover failed: ${visibleControls(error instanceof Error ? error.message : String(error), { singleLine: true })}`);
     return 1;
   }
 
-  ctx.out(`card name: ${JSON.stringify(card.name ?? null)}`);
-  ctx.out(`protocolVersion: ${JSON.stringify(card.protocolVersion ?? null)}`);
+  ctx.out(`card name: ${visibleControls(JSON.stringify(card.name ?? null), { singleLine: true })}`);
+  ctx.out(`protocolVersion: ${visibleControls(JSON.stringify(card.protocolVersion ?? null), { singleLine: true })}`);
   ctx.out(`methods: ${methods.send}, ${methods.get}, ${methods.cancel}`);
 
   if (addName === undefined) return 0;

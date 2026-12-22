@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { a2aCommand } from '../a2a.js';
@@ -201,5 +202,44 @@ describe('omc a2a serve, knock and tasks through the command tree', () => {
       if (before === undefined) rmSync(file, { force: true });
       else writeFileSync(file, before);
     }
+  });
+
+  /** Serves one body as the agent card at a local URL for the length of `run`. */
+  async function withCardServer(body: string, run: (url: string) => Promise<void>): Promise<void> {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(body);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('no port');
+      await run(`http://127.0.0.1:${address.port}/card.json`);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  it('discover prints an error that holds the peer text with ESC as a visible escape', async () => {
+    setEnv({ OMC_A2A: '1' });
+    await withCardServer('\u001b[2J not a card', async (url) => {
+      await a2aCommand().parseAsync(['discover', url], { from: 'user' });
+    });
+    expect(process.exitCode).toBe(1);
+    const shown = errors.join('\n');
+    expect(shown).toContain('discover failed');
+    expect(shown).toContain('\\x1b');
+    expect(shown).not.toContain('\u001b');
+  });
+
+  it('discover prints the card name with a C1 control character as a visible escape', async () => {
+    setEnv({ OMC_A2A: '1', OMC_A2A_TRUSTED_SIGNERS: undefined, OMC_A2A_REQUIRE_CARD_SIGNATURE: undefined });
+    await withCardServer(JSON.stringify({ name: 'Partner\u009b[2J' }), async (url) => {
+      await a2aCommand().parseAsync(['discover', url], { from: 'user' });
+    });
+    expect(process.exitCode).toBeFalsy();
+    const shown = logs.join('\n');
+    expect(shown).toContain('card name: "Partner\\x9b[2J"');
+    expect(shown).not.toContain('\u009b');
   });
 });
