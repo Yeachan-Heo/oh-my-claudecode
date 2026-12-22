@@ -1,24 +1,21 @@
 /**
- * Judgment-point registry - the single place a judgment point is declared.
+ * Judgment-point registry - the TypeScript view of the points declared in
+ * scripts/lib/jev-points.mjs.
  *
  * Each entry records the point's resolver key, its TypeSafe question sets,
  * and whether it is gate-type (blocking: callers wait on the Jev verdict) or
- * detector-type (non-blocking: the twin returns immediately, the Jev call
- * settles in the background). The question sets are read from the
+ * detector-type (non-blocking). The question sets are read from the
  * judgment-point registry (scripts/lib/jev-points.mjs), which also carries
  * the script-side and hooks-module variants of every point. The registry
- * holds declarations only; the one execution path stays resolveJudgment
- * (resolver.ts), reached through recordJudgment below.
+ * holds declarations only; the requests are sent by scripts/jev-resolve.mjs.
  *
- * Adding a judgment point (the ticket #8 precondition): one
- * defineJudgmentPoint entry here plus a thin recorder in the owning module -
- * no copied module.
+ * Adding a judgment point: one defineJudgmentPoint entry here, the registry
+ * entry in scripts/lib/jev-points.mjs, and the script that sends it.
  */
 
 import { JEV_POINTS } from '../../../scripts/lib/jev-points.mjs';
 import type { JevPointVariant } from '../../../scripts/lib/jev-points.mjs';
-import { resolveJudgment } from './resolver.js';
-import type { JevAnswer, JevQuestions, JudgmentPointName, ResolveResult } from './types.js';
+import type { JevQuestions, JudgmentPointName } from './types.js';
 
 /** A registered point's TypeScript question set, as the local wire types. */
 function tsQuestionSet(point: string, set = 0): JevQuestions {
@@ -62,60 +59,7 @@ export function defineJudgmentPoint(definition: {
   };
 }
 
-/** The judgment-point registry: name -> declaration. */
+/** The judgment-point registry: name -> declaration. Read by `omc jev status` for the point names. */
 export const JUDGMENT_POINTS: Readonly<Record<JudgmentPointName, JudgmentPointDefinition>> = {
   'model-routing': defineJudgmentPoint({ name: 'model-routing', questions: MODEL_ROUTING_QUESTIONS, blocking: false }),
 };
-
-/** Look up a declared judgment point. */
-export function getJudgmentPoint(name: string): JudgmentPointDefinition {
-  const point = JUDGMENT_POINTS[name as JudgmentPointName];
-  if (!point) throw new Error('[jev] unknown judgment point: ' + name);
-  return point;
-}
-
-export interface RecordJudgmentCall<T> {
-  /** State the caller wants judged (bounded by the resolver before send/log). */
-  state: unknown;
-  /** Heuristic twin thunk. Errors propagate (twins must not be masked). */
-  twin: () => T;
-  /** Maps Jev's answer onto the result type. Only used in active mode. */
-  mapAnswer?: (answer: JevAnswer) => T;
-  /** Extracts the comparison-relevant heuristic value from the twin result for shadow logging.
-   * When not provided, the full twin result is logged as the heuristic.
-   * For judgment points with non-primitive twins, this should return the comparable primitive
-   * (boolean for noul, string for choice, number for score). */
-  mapHeuristic?: (twinResult: T, questionSet?: number) => unknown;
-  /** Index into the point's question sets. Provided to mapHeuristic to allow conditional extraction of the right field. */
-  questionSet?: number;
-  /** Ids of the hook call for the log line (OMC_JEV_LOG_CONTEXT); see ResolveJudgmentArgs.logContext. */
-  logContext?: unknown;
-  /** Test hook: injected transport. */
-  fetchFn?: typeof fetch;
-}
-
-/**
- * Record one shadow comparison at a declared judgment point. Thin wrapper
- * over resolveJudgment that fills in the registry's name, questions, and
- * blocking flag; the caller supplies only the call-specific state and twin.
- */
-export function recordJudgment<T>(pointName: string, call: RecordJudgmentCall<T>): Promise<ResolveResult<T>> {
-  const point = getJudgmentPoint(pointName);
-  const questionSet = call.questionSet ?? 0;
-  const questions = point.questions[questionSet];
-  if (!questions) {
-    throw new Error('[jev] ' + pointName + ': question set #' + questionSet + ' is not declared');
-  }
-  return resolveJudgment<T>({
-    point: point.name,
-    state: call.state,
-    questions: typeof questions === 'function' ? questions() : questions,
-    twin: call.twin,
-    mapAnswer: call.mapAnswer,
-    mapHeuristic: call.mapHeuristic,
-    questionSet,
-    blocking: point.blocking,
-    logContext: call.logContext,
-    fetchFn: call.fetchFn,
-  });
-}

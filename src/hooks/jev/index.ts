@@ -1,12 +1,10 @@
 /**
- * Jev judgment points: zero-dependency client, config, resolver seam.
- *
- * Call sites (hooks) consult resolveJudgment only — they never talk to the
- * Jev client directly.
+ * Jev judgment points: TypeScript side. Declarations and the config and state
+ * readers used by `omc jev status`, `omc doctor jev` and the HUD. The requests
+ * are sent by the hook scripts, not from here.
  */
 
 export * from './types.js';
 export * from './config.js';
 export * from './client.js';
-export * from './resolver.js';
 export * from './points.js';

@@ -35,18 +35,16 @@
  * - OMC_JEV_LOG_DIR: directory of the Jev logs, default state/jev under the
  *   state root; the hook scripts write their own logs there too
  * - OMC_JEV_LOG_MAX_MB: size limit in MiB of each Jev log file; a larger
- *   file is renamed before the next append (see rotateJevLog in
- *   resolver.ts). Unset or not a canonical positive integer = no rotation
+ *   file is renamed before the next append (scripts/jev-resolve.mjs rotates it). Unset or not a canonical positive integer = no rotation
  * - OMC_JEV_LOG_CONTEXT=1: shadow-log lines carry the ids of the hook call
- *   (ResolveJudgmentArgs.logContext) and a request_id, and their `jev` and
+ *   (see scripts/jev-resolve.mjs) and a request_id, and their `jev` and
  *   confidence answer the first question only (see isJevLogContextEnabled)
  * - OMC_JEV_QUIET=1: silence the env-activation stderr warning (hook
  *   processes are one-shot, so warn-once-per-process degrades to warn-every)
  *
  * Per-point activation defaults to shadow. A point runs active when listed in
  * the compile-time ACTIVATED_POINTS, activated via env (point:active suffix,
- * or the `all` wildcard — see below), or when the caller forces mode: 'active'
- * on a single resolveJudgment call. Promotion (ticket 07) flips entries in
+ * or the `all` wildcard — see below). Promotion (ticket 07) flips entries in
  * ACTIVATED_POINTS; env activation is the user-facing one-line experiment
  * channel (ADR 03672).
  *
@@ -231,20 +229,6 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (mes
 export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 
 /**
- * Excerpt limit for one point: its own variable, else the point's default
- * (POINT_DEFAULT_EXCERPT_CHARS: model-routing), else OMC_JEV_EXCERPT_CHARS.
- * The global variable does not apply to a point with its own default.
- */
-export function excerptCharsFor(point: string, config: JevConfig): number {
-  return (
-    config.pointExcerptChars[point.toUpperCase().replace(/-/g, '_')] ??
-    (Object.hasOwn(POINT_DEFAULT_EXCERPT_CHARS, point)
-      ? POINT_DEFAULT_EXCERPT_CHARS[point]
-      : config.excerptChars)
-  );
-}
-
-/**
  * OMC_JEV_LOG_CONTEXT=1 (or `true`): shadow-log lines carry the ids of the
  * hook call and a request_id, and their `jev` and confidence belong to the
  * first question only. Mirror of isJevLogContextEnabled in
@@ -281,29 +265,6 @@ export function pointState(
   return (activated.has(point) || (!namedOnly && config.activateAll) || config.activatedPoints.has(point))
     ? 'active'
     : 'shadow';
-}
-
-/**
- * Recursively bound every string value to `max` chars. Applied to the state
- * sent to Jev and to the state recorded in the shadow log. Question
- * definitions are static text and are not bounded.
- */
-export function boundExcerpts(value: unknown, max: number): unknown {
-  if (typeof value === 'string') {
-    return value.length > max ? value.slice(0, max) : value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => boundExcerpts(item, max));
-  }
-  if (value !== null && typeof value === 'object') {
-    // State keys are data: no prototype, so a key such as __proto__ stays an entry of its own.
-    const out: Record<string, unknown> = Object.create(null);
-    for (const [key, val] of Object.entries(value)) {
-      out[key] = boundExcerpts(val, max);
-    }
-    return out;
-  }
-  return value;
 }
 
 function positiveInt(

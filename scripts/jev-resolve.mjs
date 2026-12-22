@@ -26,7 +26,7 @@
  * state and in the cwd of the log context (lib/jev-private-paths.mjs), and
  * OMC_JEV_MASK_PROSE=1 masks secrets written in prose in the state.
  *
- * mode mirrors the resolver's ResolveMode contract: off (config gates),
+ * mode is one of: off (config gates),
  * shadow (twin decides, comparison recorded), active (Jev decides), degraded
  * (a Jev call was attempted and failed - caller falls back to its twin),
  * circuit-open and cap (the shared breaker or request limit held the call
@@ -75,7 +75,7 @@ function positiveInt(raw, fallback, max = Number.MAX_SAFE_INTEGER) {
  * Per-point excerpt limit: OMC_JEV_EXCERPT_CHARS_<POINT>, with the point name
  * upper-cased and dashes turned into underscores (model-routing reads
  * OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING). Undefined when that variable is unset
- * or not a canonical positive integer. Mirror of excerptCharsFor in config.ts.
+ * or not a canonical positive integer. The limit is read per point the way parseJevConfig reads it.
  */
 export function pointExcerptChars(point, env = process.env) {
   const name = "OMC_JEV_EXCERPT_CHARS_" + String(point).toUpperCase().replace(/-/g, "_");
@@ -123,7 +123,6 @@ export function resolveJevLogMaxBytes(env = process.env) {
  * the file first, the file is locked) is ignored: rotation is best-effort and
  * must never cost the line being appended. Rotated files are never deleted.
  * Every writer of a Jev log file calls this right before appending.
- * Mirror of rotateJevLog in src/hooks/jev/resolver.ts.
  */
 export function rotateJevLog(path, maxBytes, now = new Date()) {
   if (!(maxBytes > 0)) return;
@@ -321,7 +320,7 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
   return "shadow";
 }
 
-/** Mirror of boundExcerpts in config.ts: recursively bound strings to max chars. */
+/** Recursively bound strings to max chars. */
 export function boundExcerpts(value, max) {
   if (typeof value === "string")
     return value.length > max ? value.slice(0, max) : value;
@@ -337,7 +336,7 @@ export function boundExcerpts(value, max) {
   return value;
 }
 
-/** Mirror of validateJevResponse in client.ts. Throws on any invalid shape. */
+/** Throws on any invalid response shape. */
 /**
  * A logged heuristic is comparable with the logged Jev answer only when it is
  * a valid answer to the same question: the first declared question, whose
@@ -411,7 +410,7 @@ export function isJevRowTelemetryEnabled(env = process.env) {
 /**
  * Keep only finite, non-negative token counts; null when the usage is absent
  * or is not an input/output pair. The client does not validate `usage`.
- * Port of sanitizeUsage in src/hooks/jev/resolver.ts.
+ * Keeps only finite, non-negative counts.
  */
 export function sanitizeUsage(usage) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
@@ -493,7 +492,7 @@ const LOG_CONTEXT_MAX_CHARS = 1000;
  * request_id (set by the hook script for each request). Only non-empty
  * strings are kept, each cut to 1000 characters; anything else is left out.
  * A private path of OMC_JEV_COMPACT_PRIVATE_PATHS in cwd is hidden before the cut.
- * Mirror of jevLogContextOf in src/hooks/jev/resolver.ts.
+ * The ids of one hook call for the Jev logs.
  */
 export function jevLogContextOf(source, env = process.env) {
   const context = {};

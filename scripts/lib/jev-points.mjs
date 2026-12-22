@@ -11,8 +11,7 @@
  * sends.
  *
  * Variants are keyed by path:
- * - `ts`     - the TypeScript hook side (src/hooks/jev/points.ts and the senders
- *              that call recordJudgment);
+ * - `ts`     - the TypeScript side (src/hooks/jev/points.ts);
  * - `script` - the plain-Node hook scripts (scripts/*.mjs) that send through
  *              scripts/lib/jev-shadow.mjs and scripts/jev-resolve.mjs.
  *

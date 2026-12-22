@@ -44,7 +44,7 @@
  * no usable Retry-After header (retryAfterFromBody).
  *
  * Imported by scripts/jev-resolve.mjs, scripts/lib/jev-shadow.mjs
- * and src/hooks/jev/resolver.ts (types in jev-breaker.d.mts).
+ * (types in jev-breaker.d.mts).
  */
 
 import { createHash } from "node:crypto";
