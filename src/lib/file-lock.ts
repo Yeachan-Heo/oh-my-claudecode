@@ -15,6 +15,7 @@ import {
   closeSync,
   unlinkSync,
   writeSync,
+  readFileSync,
   readdirSync,
   statSync,
   constants as fsConstants,
