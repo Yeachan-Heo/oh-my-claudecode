@@ -5,7 +5,7 @@
  * progress.jsonl and leaves a pointer the reply daemon reads. Cases: flag
  * parsing, start and tool rows with redaction and the 120-character cut,
  * the 2 KB row cap, rotation at 256 KB, unsafe session ids, and the hook
- * entry for Interrupt and StopFailure run as a subprocess.
+ * entry for StopFailure runs as a subprocess.
  */
 import { spawnSync } from 'node:child_process';
 import { Buffer } from 'node:buffer';

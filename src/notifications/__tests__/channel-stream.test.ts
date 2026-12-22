@@ -352,7 +352,7 @@ describe('channel stream typing indicator over Telegram', () => {
     expect(typingCalls()).toHaveLength(0);
   });
 
-  it('stops at an interrupt and at an error', async () => {
+  it('stops at an error row', async () => {
     const stream = typingStream();
     recordChannelStreamRow('UserPromptSubmit', { session_id: 't3', cwd: proj }, proj);
     await stream.tick(0);
