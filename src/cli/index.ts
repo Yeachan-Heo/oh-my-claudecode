@@ -95,13 +95,6 @@ import { sessionDiscoverCommand } from './commands/session-discover.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
-import {
-  backupCompareCommand,
-  backupExportCommand,
-  backupReceiptCommand,
-  backupRestoreCommand,
-  backupVerifyCommand,
-} from './commands/backup.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign, ciEvidenceVerify } from '../lib/ci-evidence/commands.js';
