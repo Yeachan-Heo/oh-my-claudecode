@@ -24,9 +24,12 @@ export const HERDR_BRIDGE_AGENT = 'claude';
 const CLI_TIMEOUT_MS = 5000;
 // The seq lock is taken synchronously, before the report's first await: a few short retries, a 50 ms probe of a dead owner, and at most
 // 100 ms overall. When the lock is not taken, no report is sent: a clock value issued without the lock can equal another process's value
-// in the same millisecond, and Herdr drops the later report. A standalone report (herdr-report.mjs) waits up to 3 s for the seq lock; its transport call keeps the CLI limit.
+// in the same millisecond, and Herdr drops the later report. A standalone report (herdr-report.mjs) waits up to 500 ms for the seq lock and each transport call uses
+// STANDALONE_TRANSPORT_TIMEOUT_MS. Its hook registration allows 5 s: the worst case is the seq lock, the authority claim, the socket and the
+// CLI calls and the authority restore, 500 + 500 + 2 * 1000 + 500 = 3500 ms.
 const HOOK_SEQ_LOCK = { attempts: 3, busyTimeoutMs: 20, processProbeTimeoutMs: 50, overallTimeoutMs: 100 };
-const STANDALONE_SEQ_LOCK = { overallTimeoutMs: 3000 };
+const STANDALONE_SEQ_LOCK = { overallTimeoutMs: 500 };
+export const STANDALONE_TRANSPORT_TIMEOUT_MS = 1000;
 export const MAX_MESSAGE_LEN = 120;
 // A state file that has not been written for this long no longer counts as an active workflow (persistent-mode reads it the same way).
 const LEGACY_STATE_MAX_AGE_MS = 2 * 60 * 60 * 1000;
@@ -58,7 +61,8 @@ export function herdrBridgeEnabled(env = process.env) {
 /**
  * A session nested in another one (for example `claude -p` run by OMC itself) inherits the pane variables of its parent and must not
  * move the parent's pane. CLAUDE_CODE_ENTRYPOINT names the entry point of the session: unset or `cli` is the interactive terminal session;
- * any other value is non-interactive.
+ * any other value is non-interactive. A nested session can inherit `cli` from its parent, so reportHerdrLifecycle also skips a session
+ * whose pane record names another live session.
  */
 export function isNestedNonInteractive(env = process.env) {
   const entrypoint = typeof env.CLAUDE_CODE_ENTRYPOINT === 'string' ? env.CLAUDE_CODE_ENTRYPOINT.trim() : '';
@@ -459,6 +463,19 @@ function paneOwnedByAnotherSession(stateRoot, paneId, sessionId) {
   return typeof record?.session_id === 'string' && record.session_id !== sessionId;
 }
 
+/**
+ * True when the pane's authority record names another session whose owner process is alive and is not this session's owner. A nested
+ * `claude -p` can inherit CLAUDE_CODE_ENTRYPOINT=cli, so this record is the second signal that a session is nested. A /clear or /resume
+ * keeps the owner process, so the successor session is not treated as nested.
+ */
+function paneOwnedByLiveOtherSession(stateRoot, paneId, sessionId, ownerPid) {
+  if (!sessionId) return false;
+  const record = readJson(herdrAuthorityPath(stateRoot, paneId));
+  if (typeof record?.session_id !== 'string' || record.session_id === sessionId) return false;
+  if (record.owner_pid === ownerPid) return false;
+  return ownerAlive(record.owner_pid);
+}
+
 function ownerAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -542,7 +559,10 @@ function currentWorkerNames(teamDir, manifest) {
   return namesFrom(manifest) ?? namesFrom(readJson(join(teamDir, 'config.json')));
 }
 
-/** The task records the team runtime writes: state/team/<team>/tasks/<id>.json, each with its status and optional retry metadata. */
+/**
+ * The task records the team runtime writes: state/team/<team>/tasks/<id>.json, each with its status and optional retry metadata. A record
+ * that cannot be read counts as an open task.
+ */
 function readTeamTasks(teamDir) {
   const tasksDir = join(teamDir, 'tasks');
   let names;
@@ -551,13 +571,17 @@ function readTeamTasks(teamDir) {
   } catch {
     return [];
   }
-  return names.map((name) => readJson(join(tasksDir, name))).filter((task) => task && typeof task === 'object');
+  return names.map((name) => {
+    const task = readJson(join(tasksDir, name));
+    return task && typeof task === 'object' ? task : { status: 'pending' };
+  });
 }
 
 /**
  * A team is over when its tasks are settled: none pending, blocked or in progress, and no failed task with retries left. A team with no
  * task records yet is not over. The runtime's own phase (inferPhase in src/team/phase-controller.ts) is not stored on disk, so the rule
- * is derived here from the same task records. A failed task without retry metadata counts as final.
+ * is derived here from the same task records and the same retry defaults (retryCount 0, maxRetries 3): a failed task without retry metadata
+ * still has retries left.
  */
 function teamIsOver(tasks) {
   if (tasks.length === 0) return false;
@@ -565,7 +589,7 @@ function teamIsOver(tasks) {
     if (task.status === 'pending' || task.status === 'blocked' || task.status === 'in_progress') return false;
     const meta = task.metadata ?? {};
     const failed = task.status === 'failed' || (task.status === 'completed' && meta.permanentlyFailed === true);
-    const retriesLeft = Number.isFinite(meta.retryCount) && Number.isFinite(meta.maxRetries) && meta.retryCount < meta.maxRetries;
+    const retriesLeft = (meta.retryCount ?? 0) < (meta.maxRetries ?? 3);
     if (failed && retriesLeft) return false;
   }
   return true;
@@ -651,6 +675,7 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
     const stateRoot = options.stateRoot ?? await resolveOmcStateRoot(cwd);
     const paneId = env.HERDR_PANE_ID;
     const sessionId = typeof payload.session_id === 'string' ? payload.session_id : undefined;
+    if (paneOwnedByLiveOtherSession(stateRoot, paneId, sessionId, sessionOwnerPid(env))) return skipped('pane owned by another live session');
     if (event === 'SessionStart') reconcileStaleAuthority(stateRoot);
     const seqLock = options.seqLock ?? STANDALONE_SEQ_LOCK;
     // A /clear or /resume ends this session and a new one follows in the same pane, so a running workflow keeps the pane.

@@ -407,6 +407,56 @@ describe('processSessionEnd team cleanup (#1632)', () => {
     );
   });
 
+  it.each(['clear', 'resume'])('keeps the leader team running when the session ends with %s', async (reason) => {
+    const sessionId = `pid-5708-${reason}-leader`;
+    const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
+    fs.mkdirSync(teamSessionDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(teamSessionDir, 'team-state.json'),
+      JSON.stringify({ active: true, session_id: sessionId, team_name: 'running-team', current_phase: 'team-exec' }),
+      'utf-8',
+    );
+    teamCleanupMocks.shutdownTeamV2.mockClear();
+    teamCleanupMocks.teamReadConfig.mockResolvedValue({
+      instance_id: INSTANCE_A,
+      leader_session_id: sessionId,
+      workers: [{ name: 'worker-1' }],
+    } as never);
+    teamCleanupMocks.teamReadManifest.mockResolvedValue({ instance_id: INSTANCE_A, leader: { session_id: sessionId } } as never);
+
+    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId, ['running-team'], reason)).resolves.toEqual({
+      attempted: [],
+      cleaned: [],
+      failed: [],
+    });
+    expect(teamCleanupMocks.shutdownTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('still shuts down the leader team when the session ends with another reason', async () => {
+    const sessionId = 'pid-5708-exit-leader';
+    const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
+    fs.mkdirSync(teamSessionDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(teamSessionDir, 'team-state.json'),
+      JSON.stringify({ active: true, session_id: sessionId, team_name: 'running-team', current_phase: 'team-exec' }),
+      'utf-8',
+    );
+    teamCleanupMocks.shutdownTeamV2.mockClear();
+    teamCleanupMocks.teamReadConfig.mockResolvedValue({
+      instance_id: INSTANCE_A,
+      leader_session_id: sessionId,
+      workers: [{ name: 'worker-1' }],
+    } as never);
+    teamCleanupMocks.teamReadManifest.mockResolvedValue({ instance_id: INSTANCE_A, leader: { session_id: sessionId } } as never);
+
+    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId, ['running-team'], 'prompt_input_exit')).resolves.toEqual({
+      attempted: ['running-team'],
+      cleaned: ['running-team'],
+      failed: [],
+    });
+    expect(teamCleanupMocks.shutdownTeamV2).toHaveBeenCalledWith('running-team', tmpDir, { instanceId: INSTANCE_A, force: true, timeoutMs: 0 });
+  });
+
   it('does not treat a tmux session name as Claude-session ownership', async () => {
     const sessionId = 'pid-1632-tmux-is-not-owner';
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);

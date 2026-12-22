@@ -20,8 +20,8 @@ async function main() {
     return;
   }
   if (!data || typeof data.hook_event_name !== 'string') return;
-  const { reportHerdrLifecycle } = await import('./lib/herdr-bridge.mjs');
-  await reportHerdrLifecycle(data.hook_event_name, data, process.env);
+  const { reportHerdrLifecycle, STANDALONE_TRANSPORT_TIMEOUT_MS } = await import('./lib/herdr-bridge.mjs');
+  await reportHerdrLifecycle(data.hook_event_name, data, process.env, { timeoutMs: STANDALONE_TRANSPORT_TIMEOUT_MS });
 }
 
 main();

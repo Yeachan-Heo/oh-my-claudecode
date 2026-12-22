@@ -796,14 +796,19 @@ export async function findSessionOwnedTeams(directory: string, sessionId: string
   return [...teamNames];
 }
 
+// /clear and /resume end the leader session, and a new session continues the same workflow in the same pane: a team of this leader keeps running.
+const TEAM_KEEPING_SESSION_END_REASONS = new Set(['clear', 'resume']);
+
 export async function cleanupSessionOwnedTeams(
   directory: string,
   sessionId: string,
   initialTeamNames: string[] = [],
+  reason?: string,
 ): Promise<SessionOwnedTeamCleanupResult> {
   const attempted: string[] = [];
   const cleaned: string[] = [];
   const failed: Array<{ teamName: string; error: string }> = [];
+  if (reason !== undefined && TEAM_KEEPING_SESSION_END_REASONS.has(reason)) return { attempted, cleaned, failed };
   const discoveredTeamNames = await findSessionOwnedTeams(directory, sessionId);
   const teamNames = [
     ...new Set(

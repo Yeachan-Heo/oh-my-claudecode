@@ -473,6 +473,14 @@ describe('omc connectors github-reply-monitor', () => {
     expect(argvLog()).not.toContain('/comments');
   });
 
+  it('refuses a private repository in the public probe before any issue call', async () => {
+    writeFixture('repo-meta', { full_name: 'o/r', private: true });
+    const result = await githubPublicProbe({ url: 'https://github.com/o/r/issues/1', json: true, env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('private');
+    expect(argvLog()).not.toContain('issues/1');
+  });
+
   it('rejects an issue URL that carries a login or a password, and calls nothing', async () => {
     const result = await githubReplyMonitor({ issueUrl: 'https://user:TOKEN@github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
     expect(result.exitCode).toBe(1);

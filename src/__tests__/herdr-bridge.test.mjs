@@ -672,6 +672,24 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     expect(readArgv()[0]).toContain('--state blocked');
   });
 
+  it('does not roll up a team whose failed task has no retry metadata as over', async () => {
+    writeTeamModeActive();
+    const teamDir = writeTeam('fixing-default', { tasks: [{ id: '1', status: 'completed' }, { id: '2', status: 'failed' }] });
+    writeWorker(teamDir, 'w1', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-19T10:05:00Z' });
+    await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    expect(readArgv()[0]).toContain('--state blocked');
+  });
+
+  it('does not roll up a team with an unreadable task record, which counts as open', async () => {
+    writeTeamModeActive();
+    const teamDir = writeTeam('unreadable', { tasks: [{ id: '1', status: 'completed' }] });
+    mkdirSync(join(teamDir, 'tasks'), { recursive: true });
+    writeFileSync(join(teamDir, 'tasks', '2.json'), '{not json');
+    writeWorker(teamDir, 'w1', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-19T10:05:00Z' });
+    await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    expect(readArgv()[0]).toContain('--state blocked');
+  });
+
   it('rolls a team with one user-blocked worker up to blocked', async () => {
     writeTeamModeActive();
     const teamDir = writeTeam('t1');
@@ -735,6 +753,22 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
   it('records the Claude Code process as the owner, from OMC_SESSION_OWNER_PID', async () => {
     await reportHerdrLifecycle('SessionStart', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: '424242' }, { stateRoot });
     expect(authorityRecords().map((record) => record.owner_pid)).toEqual([424242]);
+  });
+
+  it('keeps a live session pane when a nested session with the inherited cli entrypoint reports into it', async () => {
+    await reportHerdrLifecycle('SessionStart', { cwd: dir, session_id: 'parent' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: String(process.pid) }, { stateRoot });
+    // The nested claude -p has its own owner process (the parent process here stands in for it) and a different session id.
+    const nested = await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 'nested' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: String(process.ppid), CLAUDE_CODE_ENTRYPOINT: 'cli' }, { stateRoot });
+    expect(nested).toMatchObject({ attempted: false, skipped: true, reason: 'pane owned by another live session' });
+    expect(authorityRecords().map((record) => record.session_id)).toEqual(['parent']);
+    expect(readArgv()).toHaveLength(1);
+  });
+
+  it('lets the successor of a /clear in the same owner process report into the pane', async () => {
+    await reportHerdrLifecycle('SessionStart', { cwd: dir, session_id: 'before-clear' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: String(process.pid) }, { stateRoot });
+    const successor = await reportHerdrLifecycle('SessionStart', { cwd: dir, session_id: 'after-clear', source: 'clear' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: String(process.pid) }, { stateRoot });
+    expect(successor.skipped).toBe(false);
+    expect(authorityRecords().map((record) => record.session_id)).toEqual(['after-clear']);
   });
 
   it('falls back to the parent process as owner when OMC_SESSION_OWNER_PID is not a pid', async () => {
@@ -1011,6 +1045,27 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
     expect(hookOutput(stdout).hookSpecificOutput?.decision?.behavior).toBe('allow');
     expect(readArgv()).toEqual([]);
   }, HOOK_TEST_TIMEOUT_MS);
+
+  it('herdr-report ends within its 5 s hook limit when the socket never answers, and falls back to the CLI', async () => {
+    const path = join(dir, 'silent.sock');
+    const sockets = new Set();
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise((resolve) => server.listen(path, resolve));
+    const started = Date.now();
+    try {
+      await runHookScript('herdr-report.mjs', { hook_event_name: 'Notification', notification_type: 'idle_prompt' }, { extraEnv: { HERDR_SOCKET_PATH: path } });
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(readArgv()).toEqual([
+        'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
+      ]);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }, 15_000);
 
   it('herdr-report reports idle on an idle Notification when the user registers it', async () => {
     await runHookScript('herdr-report.mjs', { hook_event_name: 'Notification', notification_type: 'idle_prompt' });
