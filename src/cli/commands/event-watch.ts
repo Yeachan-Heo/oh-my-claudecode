@@ -13,7 +13,8 @@ import {
 import { readEventWatchConfig } from '../../features/event-watch/config.js';
 import { gitStateFile } from '../../features/event-watch/paths.js';
 import type { WatchOptions } from '../../features/event-watch/loop.js';
-import { anyPlatformActivated, getNotificationConfig } from '../../notifications/config.js';
+import type { WatchEventName } from '../../features/event-watch/types.js';
+import { getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
 
 export interface EventWatchOptions {
   git: string[];
@@ -127,6 +128,39 @@ function checkGh(): string | undefined {
   return 'gh is not logged in: run gh auth login (--gh needs it)';
 }
 
+/** Every event the watcher can send. The record type makes a missing or unknown event a compile error. */
+const WATCH_EVENTS: Record<WatchEventName, true> = {
+  'git-commit': true,
+  'git-branch': true,
+  'tmux-stale': true,
+  'tmux-keyword': true,
+  'github-pr': true,
+  'github-run': true,
+  'github-status': true,
+  'ws-event': true,
+  'deploy-drift': true,
+};
+
+/**
+ * Why no event could reach a platform, or undefined when at least one can. A platform switch alone is not
+ * enough: the platform also needs its entry in .omc-config.json. OMC_NOTIFY=0 suppresses every notification.
+ */
+function notificationProblem(): string | undefined {
+  if (process.env.OMC_NOTIFY === '0') {
+    return 'OMC_NOTIFY=0 suppresses every notification (set by omc --notify false): unset it before starting';
+  }
+  const config = getNotificationConfig();
+  if (config === null || config.enabled !== true) {
+    return 'notifications are not enabled: set "enabled": true under "notifications" in .omc-config.json';
+  }
+  const reachable = (Object.keys(WATCH_EVENTS) as WatchEventName[]).some(
+    (event) => getEnabledPlatforms(config, event).length > 0,
+  );
+  return reachable
+    ? undefined
+    : 'no event-watch event reaches a notification platform: set a platform switch (OMC_TELEGRAM=1, OMC_DISCORD=1, OMC_SLACK=1, OMC_FEISHU=1 or OMC_WEBHOOK=1) and enable that platform in "notifications" in .omc-config.json';
+}
+
 /** What stops a run before any process is detached. */
 function runProblem(options: EventWatchOptions, watch: WatchOptions, deps: EventWatchDeps): string | undefined {
   const notRepo = watch.gitRepos.find((repo) => !isGitRepository(repo));
@@ -135,13 +169,7 @@ function runProblem(options: EventWatchOptions, watch: WatchOptions, deps: Event
     const ghProblem = (deps.checkGh ?? checkGh)();
     if (ghProblem !== undefined) return ghProblem;
   }
-  if (!anyPlatformActivated()) {
-    return 'no notification platform is enabled: set OMC_TELEGRAM=1, OMC_DISCORD=1, OMC_SLACK=1, OMC_FEISHU=1 or OMC_WEBHOOK=1';
-  }
-  if (getNotificationConfig()?.enabled !== true) {
-    return 'notifications are not enabled: set "enabled": true under "notifications" in .omc-config.json';
-  }
-  return undefined;
+  return notificationProblem();
 }
 
 /** Runs one `omc event-watch` action and returns the process exit code. */
