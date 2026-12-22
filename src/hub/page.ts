@@ -225,11 +225,13 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
     var content = JSON.stringify(body);
     if (!startAttempt || startAttempt.content !== content) startAttempt = { content: content, key: newKey() };
     body.idempotency_key = startAttempt.key;
+    var sent = { cwd: body.cwd, name: body.name || '', prompt: body.prompt };
     locked($('start-button'), function () { return api('POST', '/api/sessions', body); }, function () {
       startAttempt = null;
-      $('new-cwd').value = '';
-      $('new-name').value = '';
-      $('new-prompt').value = '';
+      // Clear only the fields that still hold what was sent: text typed while the start was pending stays.
+      if ($('new-cwd').value === sent.cwd) $('new-cwd').value = '';
+      if ($('new-name').value === sent.name) $('new-name').value = '';
+      if ($('new-prompt').value === sent.prompt) $('new-prompt').value = '';
     });
   });
   $('send').addEventListener('submit', function (event) {
@@ -237,7 +239,8 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
     if (!selected) return fail('Select a session first.');
     var prompt = $('send-prompt').value;
     locked($('send-button'), function () { return api('POST', '/api/sessions/' + encodeURIComponent(selected) + '/prompt', { prompt: prompt }); }, function () {
-      $('send-prompt').value = '';
+      // Clear only the message that was sent: text typed while the send was pending stays.
+      if ($('send-prompt').value === prompt) $('send-prompt').value = '';
       fail('Message sent.');
     });
   });

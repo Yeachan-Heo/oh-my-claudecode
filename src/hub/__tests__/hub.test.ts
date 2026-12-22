@@ -1,5 +1,8 @@
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
 import { createConnection, Server as NetServer, type AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hubCommand } from '../../cli/commands/hub.js';
@@ -455,6 +458,26 @@ describe('hub mutations', () => {
     expect(coordinatorEnvOf({ OMC_HUB: '1', OMC_HUB_SECRET: SECRET, PATH: '/usr/bin' })).toEqual({ OMC_HUB: '1', PATH: '/usr/bin' });
   });
 
+  it('never hands the hub secret to the host starter the default coordinator runs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hub-starter-'));
+    try {
+      const seen = join(dir, 'env-keys.json');
+      const starter = join(dir, 'claude');
+      writeFileSync(starter, `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(seen)}, JSON.stringify(Object.keys(process.env)));\nprocess.stdout.write('[]');\n`);
+      chmodSync(starter, 0o755);
+      const server = createHubServer({ env: { OMC_HUB: '1', OMC_HUB_SECRET: SECRET, OMC_JEV_SESSION_STARTER: starter }, secret: SECRET });
+      servers.push(server);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      const port = (server.address() as AddressInfo).port;
+      expect((await send(port, 'GET', '/api/sessions', auth)).status).toBe(200);
+      const keys = JSON.parse(readFileSync(seen, 'utf8')) as string[];
+      expect(keys).toContain('OMC_HUB');
+      expect(keys).not.toContain('OMC_HUB_SECRET');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('refuses a body that is not JSON with 415', async () => {
     const { port, backend } = await start({ OMC_COORDINATOR_MCP_MUTATIONS: '1' }, { secret: SECRET });
     const reply = await send(port, 'POST', '/api/sessions/s1/prompt', { ...auth, 'content-type': 'text/plain' }, { prompt: 'x' });
@@ -802,6 +825,26 @@ describe('hub page actions', () => {
     expect(posted.map((request) => [request.url, request.body])).toEqual([['/api/questions/q9/answer', { answers: { 'Which?': ['A', 'C'] } }]]);
   });
 
+  it('sends the one option picked in a single-choice question as its label, not as a list', async () => {
+    const posted: PageRequest[] = [];
+    const single = { question_id: 'q8', session: 's1', questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }] };
+    const { dom, settle } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        posted.push(request);
+        return { data: { accepted: true } };
+      }
+      if (request.url.startsWith('/api/questions')) return { data: { questions: [single], errors: [] } };
+      return listings(request) ?? { data: {} };
+    });
+    const select = dom.created.find((element) => element.tagName === 'SELECT');
+    expect(select?.multiple).toBe(false);
+    const [, second] = select?.children ?? [];
+    second.selected = true;
+    findButton(dom, 'Answer')?.click();
+    await settle();
+    expect(posted.map((request) => [request.url, request.body])).toEqual([['/api/questions/q8/answer', { answers: { 'Which?': 'B' } }]]);
+  });
+
   it('keeps a refused message in view through the refresh and clears it only once it is sent', async () => {
     let refused = true;
     const { dom, settle, tick } = await mountPage((request) => {
@@ -824,6 +867,48 @@ describe('hub page actions', () => {
     await settle();
     expect(dom.byId.get('actionline')?.textContent).toBe('Message sent.');
     expect(dom.byId.get('send-prompt')?.value).toBe('');
+  });
+
+  it('keeps a message typed while the send is pending, and clears only the message that was sent', async () => {
+    let release: () => void = () => {};
+    const { dom, settle } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        return new Promise<PageReply>((resolve) => {
+          release = () => resolve({ data: { accepted: true } });
+        });
+      }
+      return listings(request, [{ id: 's1', name: 'work', state: 'done' }]) ?? { data: {} };
+    });
+    findButton(dom, 'work')?.click();
+    setValue(dom, 'send-prompt', 'first');
+    dom.byId.get('send')?.dispatch('submit');
+    await settle();
+    setValue(dom, 'send-prompt', 'second');
+    release();
+    await settle();
+    expect(dom.byId.get('actionline')?.textContent).toBe('Message sent.');
+    expect(dom.byId.get('send-prompt')?.value).toBe('second');
+  });
+
+  it('keeps a first prompt typed while the start is pending, and clears only the fields that were sent', async () => {
+    let release: () => void = () => {};
+    const { dom, settle } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        return new Promise<PageReply>((resolve) => {
+          release = () => resolve({ data: { key: 'new-1' } });
+        });
+      }
+      return listings(request) ?? { data: {} };
+    });
+    setValue(dom, 'new-cwd', '/work/projekt');
+    setValue(dom, 'new-prompt', 'go');
+    dom.byId.get('new-session')?.dispatch('submit');
+    await settle();
+    setValue(dom, 'new-prompt', 'next');
+    release();
+    await settle();
+    expect(dom.byId.get('new-cwd')?.value).toBe('');
+    expect(dom.byId.get('new-prompt')?.value).toBe('next');
   });
 
   it('sends one start for a double press, with one idempotency key, and clears the form once it succeeds', async () => {
@@ -924,5 +1009,17 @@ describe('hub page actions', () => {
     tick();
     await settle();
     expect(cards()).toHaveLength(built);
+  });
+
+  it('rebuilds the permission cards on a refresh when the requests changed', async () => {
+    let requests: unknown[] = [{ request_id: 'p1', session: 's1', tool_name: 'Bash', tool_input: { command: 'ls' } }];
+    const { dom, tick, settle } = await mountPage((request) => {
+      if (request.url.startsWith('/api/permissions')) return { data: { requests, errors: [] } };
+      return listings(request) ?? { data: {} };
+    });
+    requests = [{ request_id: 'p2', session: 's1', tool_name: 'Edit', tool_input: { command: 'pwd' } }];
+    tick();
+    await settle();
+    expect(dom.byId.get('permissions')?.children.map((card) => card.children[0]?.textContent)).toEqual(['Session s1 asks to use Edit']);
   });
 });
