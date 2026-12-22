@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getProjectIdentifier } from '../../src/lib/worktree-paths.js';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const SCRIPTS = join(REPO, 'skills', 'project-journey', 'scripts');
@@ -151,7 +152,7 @@ describe('build-timeline.mjs', () => {
   });
 
   it('lists decision trail and verification ledger rows from the state directory', () => {
-    const state = join(parent, '.omc', 'demo-id', 'state');
+    const state = join(parent, '.omc', getProjectIdentifier(parent, { ...process.env, OMC_DISABLE_MULTIREPO: '1' }), 'state');
     mkdirSync(state, { recursive: true });
     writeFileSync(
       join(state, 'verification-ledger.tsv'),
@@ -183,6 +184,83 @@ describe('build-timeline.mjs', () => {
     expect(text).toContain('session S3 start: Here is the token:');
     expect(text).not.toContain('PRIVATE-NOTE');
     expect(text).not.toContain('hunter2secret');
+  });
+
+  it('masks a password split over the lines of a command, before and after the lines are joined', () => {
+    // The password is assembled from parts, so the fixture holds no secret-shaped literal.
+    const secret = ['S3cret', 'Pw9'].join('');
+    writeTranscript('-parent-proj', 's5.jsonl', [
+      userPrompt('2026-12-18T10:00:00Z', parent, 's5', ['Dump the shop database:', 'mysqldump -h db \\', '  -u root \\', `  -p${secret} shop`].join('\n')),
+    ]);
+    const out = join(root, 'out');
+    const result = run(TIMELINE, ['--out', out], parent);
+    expect(result.status, result.stderr).toBe(0);
+    const text = readFileSync(join(out, 'timeline.md'), 'utf-8');
+    expect(text).toContain('Dump the shop database');
+    expect(text).not.toContain(secret);
+  });
+
+  it('leaves out an owner prompt that an agent wrote in another transcript of the project', () => {
+    const agentText = 'Please review the export parser carefully. It must handle "quoted" values and multi line input.\nThen write the summary for the team and list every open risk before you stop working today.';
+    writeTranscript('-parent-proj', 'lead.jsonl', [
+      { type: 'assistant', timestamp: '2026-12-18T08:00:00Z', cwd: parent, sessionId: 'lead', isSidechain: false, message: { role: 'assistant', id: 'lead1', model: 'claude-test', content: [{ type: 'tool_use', id: 'tu1', name: 'Task', input: { prompt: agentText } }] } },
+    ]);
+    writeTranscript('-parent-proj', 'worker.jsonl', [
+      userPrompt('2026-12-18T09:00:00Z', parent, 'worker', agentText),
+      userPrompt('2026-12-18T09:30:00Z', parent, 'worker', 'Owner typed this one'),
+    ]);
+    const out = join(root, 'out');
+    const result = run(TIMELINE, ['--out', out], parent);
+    expect(result.status, result.stderr).toBe(0);
+    const text = readFileSync(join(out, 'timeline.md'), 'utf-8');
+    expect(text).not.toContain('Please review the export parser');
+    expect(text).toContain('Owner typed this one');
+  });
+
+  it('reads the state of its own repository only, not the state of a sibling in the same workspace', () => {
+    const workspace = join(root, 'ws');
+    const repoA = join(workspace, 'a');
+    const repoB = join(workspace, 'b');
+    for (const repo of [repoA, repoB]) {
+      mkdirSync(repo, { recursive: true });
+      git(repo, ['init', '-q']);
+    }
+    writeFileSync(join(workspace, '.omc-workspace'), '{}\n');
+    commitAt(repoA, 'a.txt', 'repo a subject', '2026-12-16T10:00:00Z');
+    commitAt(repoB, 'b.txt', 'repo b subject', '2026-12-16T11:00:00Z');
+    // OMC_STATE_DIR keeps the workspace state root where the test can name it: the workspace id and the project id are the native ones.
+    const stateDir = join(root, 'omc-state');
+    const env = { OMC_STATE_DIR: stateDir };
+    const trail = (repo: string, name: string, row: string) => {
+      const dir = join(stateDir, getProjectIdentifier(repo), getProjectIdentifier(repo, { ...process.env, OMC_DISABLE_MULTIREPO: '1' }), 'state');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, `decision-trail-${name}.tsv`), `ts\ttask\tdecision\trejected\tevidence\n${row}\n`);
+    };
+    trail(repoA, 'a', '2026-12-16T12:00:00Z\t{"taskSlug":"a","runId":"ra"}\tdecided in repo a\t\twhy: repo a');
+    trail(repoB, 'b', '2026-12-16T12:30:00Z\t{"taskSlug":"b","runId":"rb"}\tdecided in repo b\t\twhy: repo b');
+    const out = join(root, 'out');
+    const result = run(TIMELINE, ['--out', out], repoA, env);
+    expect(result.status, result.stderr).toBe(0);
+    const text = readFileSync(join(out, 'timeline.md'), 'utf-8');
+    expect(text).toContain('decided in repo a');
+    expect(text).not.toContain('decided in repo b');
+  });
+
+  it('excludes only the files it writes from git and writes them 0600, leaving the other files of the output folder tracked', () => {
+    const out = join(parent, 'docs');
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, 'my-notes.md'), 'notes\n');
+    const result = run(TIMELINE, ['--out', out, '--usage'], parent);
+    expect(result.status, result.stderr).toBe(0);
+    const exclude = readFileSync(join(parent, '.git', 'info', 'exclude'), 'utf-8').split('\n');
+    expect(exclude).toContain('/docs/timeline.md');
+    expect(exclude).toContain('/docs/usage.md');
+    expect(exclude).not.toContain('/docs/');
+    const status = execFileSync('git', ['-C', parent, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf-8' });
+    expect(status).toContain('?? docs/my-notes.md');
+    expect(status).not.toContain('timeline.md');
+    expect(statSync(join(out, 'timeline.md')).mode & 0o777).toBe(0o600);
+    expect(statSync(join(out, 'usage.md')).mode & 0o777).toBe(0o600);
   });
 
   it('runs through a symbolic link to the script', () => {
@@ -334,6 +412,16 @@ describe('split-weeks.mjs', () => {
     expect(readFileSync(join(out, '2026-W10-retro.md'), 'utf-8')).toBe('my retro\n');
   });
 
+  it('writes and verifies the week files while a note of the owner beside them stays', () => {
+    const { tl, out } = writeDemo();
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, '2026-W10-retro.md'), 'my retro\n');
+    const written = run(WEEKS, [tl, '--out', out], root);
+    expect(written.status, written.stderr).toBe(0);
+    expect(run(WEEKS, [tl, '--verify', out], root).status).toBe(0);
+    expect(readFileSync(join(out, '2026-W10-retro.md'), 'utf-8')).toBe('my retro\n');
+  });
+
   it('clips the carry-forward block to 350 words', () => {
     const digest = join(root, 'digest.md');
     const words = Array.from({ length: 351 }, (_, index) => `w${index}`);
@@ -412,8 +500,12 @@ describe('year-review.mjs', () => {
     expect(result.stdout).toContain('projects: 1\n');
     expect(result.stdout).toContain('busiest_day: 2026-02-01 (1)\n');
     expect(result.stdout).toContain('longest_streak_days: 1\n');
-    // The three fixture commits of 2026 and the two edge commits inside it.
-    expect(result.stdout).toContain('commits: 5\n');
+    // The commits of the fixture as git lists their committer dates, counted by the year they fall in: the three fixture commits of 2026 and
+    // the two edge commits inside it.
+    const dates = execFileSync('git', ['-C', parent, 'log', '--branches', '--format=%cI'], { encoding: 'utf-8' }).trim().split('\n');
+    const expected = dates.filter((date) => date.startsWith('2026-')).length;
+    expect(expected).toBe(5);
+    expect(result.stdout).toContain(`commits: ${expected}\n`);
   });
 
   it('labels the commit figure as commits of the repositories, not as the owner\'s commits', () => {

@@ -17,7 +17,6 @@ hardenWindowsExeSearch();
 export const CARRY_FORWARD_WORDS = 350;
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const WEEK_FILE = /^\d{4}-W\d{2}-.*\.md$/;
 // The name split-weeks gives its own week files: `YYYY-WNN-MonDD-to-MonDD.md`. Only these are removed when a timeline loses a week.
 const GENERATED_WEEK_FILE = /^\d{4}-W\d{2}-[A-Z][a-z]{2}\d{2}-to-[A-Z][a-z]{2}\d{2}\.md$/;
 const ROW = /^\d{2}:\d{2} /;
@@ -123,7 +122,7 @@ export function writeWeeks(weeks, dir) {
 // Compares the week files in `dir` with the rows of the timeline, row by row. Returns the list of differences; empty when they agree.
 export function verifyWeeks(weeks, dir) {
   const problems = [];
-  const present = new Set(existsSync(dir) ? readdirSync(dir).filter((name) => WEEK_FILE.test(name)) : []);
+  const present = new Set(existsSync(dir) ? readdirSync(dir).filter((name) => GENERATED_WEEK_FILE.test(name)) : []);
   for (const week of weeks) {
     const file = join(dir, week.file);
     if (!present.has(week.file)) {

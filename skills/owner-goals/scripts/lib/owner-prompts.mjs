@@ -17,6 +17,11 @@ export function stripMemoryTags(text) {
   return text.replace(MEMORY_TAG_BLOCK, '').trim();
 }
 
+// Tool inputs and function arguments are stored as JSON text; the text the owner would have seen has the escapes of that text undone.
+export function unescapeJsonText(text) {
+  return text.replace(/\\n/g, '\n').replace(/\\"/g, '"');
+}
+
 // Unicode letters and numbers in lower case, separated by single spaces: the form in which provenance is compared.
 export function normalizeText(text) {
   return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();

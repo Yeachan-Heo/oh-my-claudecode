@@ -175,7 +175,7 @@ async function main(argv) {
   const outDir = resolve(values.out);
   const built = await buildProject({ root, project });
   mkdirSync(outDir, { recursive: true });
-  keepOutOfGit(outDir);
+  keepOutOfGit(outDir, ['timeline.md', ...(values.usage ? ['usage.md'] : [])]);
   const file = join(outDir, 'timeline.md');
   writeFileSync(file, built.text, { mode: 0o600 });
   if (values.usage) writeFileSync(join(outDir, 'usage.md'), renderUsage({ project, sessions: built.sessions }), { mode: 0o600 });

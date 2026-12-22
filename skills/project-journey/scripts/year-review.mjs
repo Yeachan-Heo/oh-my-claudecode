@@ -77,7 +77,12 @@ export async function summarizeYear(year, { sessions }) {
   const unreadRoots = [];
   for (const root of roots) {
     try {
-      for (const hash of gitLines(root, ['log', '--branches', `--since=${year}-01-01T00:00:00`, `--until=${year}-12-31T23:59:59`, '--format=%H'])) hashes.add(hash);
+      // Each commit is dated here, in the same local years as the prompts: git's --since stops at the first older commit of its walk, and that
+      // walk is not in date order, so a date filter in git drops commits.
+      for (const line of gitLines(root, ['log', '--branches', '--format=%H %ct'])) {
+        const [hash, epoch] = line.split(' ');
+        if (inYear(Number(epoch) * 1000)) hashes.add(hash);
+      }
     } catch (error) {
       unreadRoots.push(`${basename(root)}: ${error.message}`);
     }

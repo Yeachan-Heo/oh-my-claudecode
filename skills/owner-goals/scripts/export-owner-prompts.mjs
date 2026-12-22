@@ -18,6 +18,7 @@ import {
   localMinute,
   normalizeText,
   stripMemoryTags,
+  unescapeJsonText,
 } from './lib/owner-prompts.mjs';
 import { keepOutOfGit } from './lib/store.mjs';
 
@@ -69,9 +70,6 @@ export function windowOf(options, now) {
   if (upper <= lower) throw new Error('--end must be after --start');
   return { lower, upper, label: `${options.start} to ${options.end}` };
 }
-
-// Tool inputs and function arguments are stored as JSON text; provenance compares the text the owner would have seen.
-const unescapeJsonText = (text) => text.replace(/\\n/g, '\n').replace(/\\"/g, '"');
 
 function parseLine(line) {
   try {
@@ -190,7 +188,7 @@ export async function main(argv) {
   const options = parseOptions(argv);
   const window = windowOf(options, Date.now());
   mkdirSync(options.out, { recursive: true });
-  keepOutOfGit(options.out);
+  keepOutOfGit(options.out, ['owner-prompts.md', 'excluded-agent-written-prompts.md', ...(options.since ? ['new-owner-prompts.md'] : [])]);
   const { prompts, chunks } = await collectPrompts(options, window);
   const { owner, excluded, fresh } = sectionsOf(prompts, chunks, options.since);
   writeOutput(options.out, 'owner-prompts.md', render(`Owner prompts (typed by the owner, not written by an agent), ${window.label}`, owner));
