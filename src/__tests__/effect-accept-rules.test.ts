@@ -2,6 +2,7 @@
  * parseEffectAcceptRules: a rules file is loaded whole or refused whole, and every refusal names the rule it failed on.
  */
 
+import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -143,6 +144,10 @@ describe('effect acceptance rules file writes', () => {
     ['Bash', { command: 'echo [] > .omc/effect-accept.json' }],
     ['Bash', { command: 'echo [] > .omc/EFFECT-ACCEPT.JSON' }],
     ['PowerShell', { command: 'Set-Content .omc/effect-accept.json' }],
+    ['Bash', { command: 'mv .omc .omc.bak' }],
+    ['Bash', { command: 'rm -rf .omc' }],
+    ['Bash', { command: "python3 -c \"import shutil; shutil.rmtree('.omc')\"" }],
+    ['Write', { file_path: '/repo/.omc' }],
   ])('counts a %s call that writes the rules file', (tool, input) => {
     expect(isEffectRulesWrite(tool, input)).toBe(true);
   });
@@ -153,6 +158,9 @@ describe('effect acceptance rules file writes', () => {
     expect(isEffectRulesWrite('Read', { file_path: '/repo/.omc/effect-accept.json' })).toBe(false);
     expect(isEffectRulesWrite('Write', { file_path: '/repo/effect-accept.json.bak' })).toBe(false);
     expect(isEffectRulesWrite('Bash', { command: 'npm test' })).toBe(false);
+    expect(isEffectRulesWrite('Bash', { command: 'ls .omc' })).toBe(false);
+    expect(isEffectRulesWrite('Bash', { command: 'cat .omc/state/effects/x.json' })).toBe(false);
+    expect(isEffectRulesWrite('Bash', { command: 'rm -f .omc/state/ralph-state.json' })).toBe(false);
     expect(isEffectRulesWrite('Write', null)).toBe(false);
     expect(isEffectRulesWrite('Bash', null)).toBe(false);
   });
@@ -189,6 +197,12 @@ describe('effect acceptance rules loading', () => {
   it('reports a directory in place of the rules file as unreadable', () => {
     const path = join(dir, 'as-dir');
     mkdirSync(path);
+    expect(loadEffectAcceptRules(path)).toStrictEqual({ rules: [], error: 'unreadable' });
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a FIFO without waiting for a writer', () => {
+    const path = join(dir, 'fifo');
+    execFileSync('mkfifo', [path]);
     expect(loadEffectAcceptRules(path)).toStrictEqual({ rules: [], error: 'unreadable' });
   });
 
