@@ -245,8 +245,8 @@ async function main() {
       }
     }
 
-    // Each part fails on its own: an error in one leaves the other part in place. The conflict hint and the formatter note take
-    // their room from the budget first; rules come next, and the directory context gets what the others left.
+    // Each part fails on its own: an error in one leaves the other part in place. The conflict hint and the formatter note
+    // take their room from the budget first; the rules come next, and the directory context gets what the others left.
     const hintText = conflictHintFor(args, toolInput.offset, rawPath);
     const hintBudget = CONTEXT_LIMIT_CHARS - (hintText ? hintText.length + PART_SEPARATOR.length : 0);
     const formatterText = (await formatterContextFor(args).catch(() => null)) ?? '';
