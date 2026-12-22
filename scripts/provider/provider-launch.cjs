@@ -33,6 +33,9 @@ const { acquireSlot, releaseSlot } = require('./lib/slots.cjs');
 const { gate } = require('./lib/quota.cjs');
 const { resolveEndpoint } = require('./lib/proxy-state.cjs');
 const localService = require('./lib/local-service.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const fail = (code, text) => { console.error(`provider-launch: ${mask(text)}`); process.exit(code); };
 const argv = process.argv.slice(2);
@@ -50,6 +53,11 @@ try {
   throw e;
 }
 const profile = loaded.profile;
+// A background session (--bg) outlives this launcher, and the lease of the local service ends with the launcher. An idle stop would
+// then stop the server under a running session, so --bg needs idleStopMs 0 (the service runs until `provider-local-service stop`).
+if (profile.localService && argv.includes('--bg') && profile.localService.idleStopMs > 0) {
+  fail(2, '--bg with localService.idleStopMs above 0 is refused: the background session outlives the launcher and its lease; set idleStopMs to 0 for --bg');
+}
 // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
 if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) fail(3, 'the profile has a subscription account (oauth-token): it starts only through the account gateway; start aborted');
 // A background session (--bg) outlives this launcher, and the lease of the local service ends with the launcher. An idle stop would
@@ -95,8 +103,12 @@ if (read.error) fail(3, read.error);
   const fromProcess = process.env.OMC_JEV;
   const fromFile = typeof settings.env.OMC_JEV === 'string' ? settings.env.OMC_JEV : '';
   const inherited = fromProcess === undefined || fromProcess === '' ? fromFile : fromProcess;
+  // OMC_JEV_SESSION_STRICT is read the way OMC_JEV is: the process environment first, else the env block of the copy.
+  const strictFromProcess = process.env.OMC_JEV_SESSION_STRICT;
+  const strictFromFile = typeof settings.env.OMC_JEV_SESSION_STRICT === 'string' ? settings.env.OMC_JEV_SESSION_STRICT : '';
+  const strict = String(strictFromProcess === undefined || strictFromProcess === '' ? strictFromFile : strictFromProcess).trim() === '1';
   if (printOff) settings.env.OMC_JEV = 'off';
-  else if (profile.launch.jevWithoutCompaction && inherited) settings.env.OMC_JEV = settingsLib.jevWithoutCompaction(inherited);
+  else if (profile.launch.jevWithoutCompaction && inherited) settings.env.OMC_JEV = settingsLib.jevWithoutCompaction(inherited, strict);
   settingsLib.sweepCopies(dirname(source));
   writeFileSync(copy, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   chmodSync(copy, 0o600);

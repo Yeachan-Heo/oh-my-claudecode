@@ -251,12 +251,18 @@ async function acquire(profile, env) {
     writeLease(dir);
     const deadline = Date.now() + service.readyTimeoutMs + READY_SLACK_MS;
     for (;;) {
+      const healthy = await probe(service.healthUrl);
+      const record = readJson(pidFileOf(dir));
       // A record marked stopping belongs to a server that is going away: its answer is not ready. The next round starts a new service once
-      // the supervisor has removed the record.
-      if (await probe(service.healthUrl) && readJson(pidFileOf(dir))?.stopping !== true) return { ok: true };
-      const failed = freshFailure(readJson(pidFileOf(dir)));
-      if (failed) {
-        return { ok: false, reason: `the model service exited before it was ready (${failed.code})`, tail: tailOf(dir) };
+      // the supervisor has removed the record. A healthy server whose recorded supervisor is dead is not supervised either: recover it
+      // under the slot lock before accepting its answer, so idle shutdown and health monitoring come back.
+      if (healthy && record?.stopping !== true) {
+        if (!record || lives(record.runner)) return { ok: true };
+      } else {
+        const failed = freshFailure(record);
+        if (failed) {
+          return { ok: false, reason: `the model service exited before it was ready (${failed.code})`, tail: tailOf(dir) };
+        }
       }
       if (Date.now() >= deadline) {
         return { ok: false, reason: `the model service does not answer at ${service.healthUrl} within ${service.readyTimeoutMs} ms`, tail: tailOf(dir) };
@@ -369,6 +375,8 @@ function supervise(profile, env) {
   });
   let timer = null;
   let killTimer = null;
+  let groupTimer = null;
+  let serverClosed = null;
   const control = supervisorControl({
     dir,
     pidFile: pidFileOf(dir),
@@ -390,25 +398,42 @@ function supervise(profile, env) {
   const finish = (note, failedCode) => {
     clearInterval(timer);
     clearTimeout(killTimer);
+    if (groupTimer) clearInterval(groupTimer);
     control.finish(note, failedCode);
+  };
+  // The wrapper command can exit while a member of its server process group still runs (a child that redirected stderr or delayed
+  // SIGTERM). Keep the record, the escalation timer and the supervisor alive until the whole group has ended, not merely the wrapper.
+  const maybeFinish = () => {
+    if (serverClosed === null) return;
+    if (server.pid && groupAlive(server.pid)) return;
+    const { code, signal } = serverClosed;
+    finish(`server ended (${code ?? signal})`, code ?? signal);
   };
   server.on('error', (e) => finish(`cannot start ${service.command}: ${e.code || e.message}`, e.code || e.message));
   // close, not exit: the stderr lines that the server wrote last are in the log before the supervisor ends.
-  server.on('close', (code, signal) => finish(`server ended (${code ?? signal})`, code ?? signal));
+  server.on('close', (code, signal) => {
+    serverClosed = { code, signal };
+    maybeFinish();
+    if (serverClosed !== null && server.pid && groupAlive(server.pid) && groupTimer === null) {
+      groupTimer = setInterval(maybeFinish, 100);
+    }
+  });
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => control.stopServer(`signal ${signal}`));
 
-  // The health URL is probed every tick, one probe at a time.
+  // The health URL is probed every tick, one probe at a time; each tick runs after its probe answers, so a healthy service with a
+  // readyTimeoutMs of one tick or less is marked ready before the timeout check can stop it. The first probe starts at once.
   let probing = false;
-  timer = setInterval(() => {
-    if (!control.active()) return;
-    control.tick();
+  const poll = () => {
     if (probing || !control.active()) return;
     probing = true;
     probe(service.healthUrl).then((ok) => {
       probing = false;
       control.answered(ok);
+      control.tick();
     });
-  }, TICK_MS);
+  };
+  timer = setInterval(poll, TICK_MS);
+  poll();
 }
 
 // Ends the service: the supervisor first (it stops its server), then whatever of the record is still alive.

@@ -253,3 +253,36 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(existsSync(join(home, '.omc'))).toBe(false);
   });
 });
+
+describe.skipIf(process.platform === 'win32')('provider profile: the batch block', () => {
+  let tmp;
+  beforeAll(() => {
+    tmp = makeTmp('provider-profile-batch-');
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+
+  it('defaults the batch block to nulls when the profile has none', () => {
+    const { env } = writeProfile(join(tmp.dir, 'none'));
+    expect(profile.loadProfile(env).profile.batch).toEqual({ baseUrl: null, wireApi: null, apiKeyEnv: null });
+  });
+
+  it('refuses a plain http batch.baseUrl for a remote host, since the key is sent there, and names the field', () => {
+    const { env } = writeProfile(join(tmp.dir, 'remote'), { batch: { baseUrl: 'http://proxy.example', wireApi: 'anthropic-batches' } });
+    expect(codeOf(() => profile.loadProfile(env))).toMatchObject({ code: 'bad_field', exit: 2 });
+    expect(errorOf(() => profile.loadProfile(env)).message).toContain('batch.baseUrl');
+  });
+
+  it('accepts an http batch.baseUrl for a loopback host', () => {
+    const { env } = writeProfile(join(tmp.dir, 'loopback'), { batch: { baseUrl: 'http://127.0.0.1:8080', wireApi: 'anthropic-batches' } });
+    expect(profile.loadProfile(env).profile.batch.baseUrl).toBe('http://127.0.0.1:8080');
+  });
+
+  it('refuses a non-string batch.wireApi and an empty batch.apiKeyEnv', () => {
+    const numeric = writeProfile(join(tmp.dir, 'wire-number'), { batch: { wireApi: 3 } });
+    expect(codeOf(() => profile.loadProfile(numeric.env))).toMatchObject({ code: 'bad_field', exit: 2 });
+    const empty = writeProfile(join(tmp.dir, 'key-empty'), { batch: { apiKeyEnv: '' } });
+    expect(codeOf(() => profile.loadProfile(empty.env))).toMatchObject({ code: 'bad_field', exit: 2 });
+  });
+});

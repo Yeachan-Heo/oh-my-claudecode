@@ -157,7 +157,7 @@
     {
       "name": "rustfmt",
       "extensions": [".rs"],
-      "command": ["rustfmt", "$FILE"],
+      "command": ["rustfmt", "--config", "skip_children=true", "$RUSTFMT_EDITION_ARGS", "$FILE"],
       "requires": [{ "executable": "rustfmt" }]
     },
     {
