@@ -18,7 +18,6 @@ import { afterAll, describe, expect, it } from 'vitest';
 
 import { isJevLogContextEnabled, jevLogContextOf, resolveRequest } from '../../scripts/jev-resolve.mjs';
 import { parseJevConfig } from '../hooks/jev/config.ts';
-import { jevLogContextOf as tsJevLogContextOf } from '../hooks/jev/resolver.ts';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
@@ -108,12 +107,20 @@ describe('jevLogContextOf', () => {
     expect(jevLogContextOf(source)).toEqual({});
   });
 
-  it.each([
-    [HOOK_INPUT],
-    [{ toolUseId: 'a', sessionId: 'b', directory: 'c', agentId: 'd', agentType: 'e', promptId: 'f', request_id: 'g' }],
-    [{ session_id: '', sessionId: 'second', cwd: 5, prompt_id: 'x'.repeat(2000) }],
-  ])('matches the TS mirror for %j', (source) => {
-    expect(jevLogContextOf(source)).toEqual(tsJevLogContextOf(source));
+  it('maps a hook input, camel case and mixed fields to the ids they name', () => {
+    expect(jevLogContextOf(HOOK_INPUT)).toEqual({
+      tool_use_id: 'toolu_01',
+      session_id: 'session-1',
+      cwd: '/work/project',
+      agent_id: 'agent-7',
+      agent_type: 'executor',
+    });
+    expect(jevLogContextOf({ toolUseId: 'a', sessionId: 'b', directory: 'c', agentId: 'd', agentType: 'e', promptId: 'f', request_id: 'g' })).toEqual({
+      tool_use_id: 'a', session_id: 'b', cwd: 'c', agent_id: 'd', agent_type: 'e', prompt_id: 'f', request_id: 'g',
+    });
+    expect(jevLogContextOf({ session_id: '', sessionId: 'second', cwd: 5, prompt_id: 'x'.repeat(2000) })).toEqual({
+      session_id: 'second', prompt_id: 'x'.repeat(1000),
+    });
   });
 });
 

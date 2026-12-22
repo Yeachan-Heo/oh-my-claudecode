@@ -6,7 +6,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { breakerSettings, minuteKey } from '../../../scripts/lib/jev-breaker.mjs';
 import { parseJevConfig } from '../../hooks/jev/config.js';
-import { resolveJudgment } from '../../hooks/jev/resolver.js';
 import { jevEnvironment } from '../../hooks/jev/live-state.js';
 import { WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
@@ -20,6 +19,7 @@ const WITHHELD = '[withheld]';
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
 const STATUS_URL = pathToFileURL(join(REPO_ROOT, 'src', 'cli', 'commands', 'jev-status.ts')).href;
+const RESOLVE_URL = pathToFileURL(join(REPO_ROOT, 'scripts', 'jev-resolve.mjs')).href;
 // A child that waits on a named pipe (the old code) is ended by this timeout, so its test fails instead of hanging the run.
 const CHILD_TIMEOUT_MS = 30000;
 
@@ -52,6 +52,17 @@ function fragments(secret: string, size: number): string[] {
 /** The environment of the test: the Jev names are set (or emptied), and the state files live in the test directory. */
 function envFor(values: Record<string, string> = {}): NodeJS.ProcessEnv {
   return { OMC_JEV_LOG_DIR: join(dir, 'log'), OMC_JEV_BREAKER_DIR: join(dir, 'breaker'), ...values };
+}
+
+/** Writes one model-routing call to the log through the script resolver, the writer the hook uses. The answer carries `model`. */
+function writeServedCall(model: string): void {
+  const code = [
+    `const { resolveRequest } = await import(${JSON.stringify(RESOLVE_URL)});`,
+    `const questions = { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } };`,
+    `const fetchFn = async () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model: ${JSON.stringify(model)} }) });`,
+    `await resolveRequest({ point: 'model-routing', state: { prompt: 'hi' }, questions, heuristic: 'sonnet' }, process.env, fetchFn);`,
+  ].join('\n');
+  execFileSync(process.execPath, ['--input-type=module', '-e', code], { env: { ...process.env, OMC_JEV_LOG_DIR: join(dir, 'log') }, timeout: CHILD_TIMEOUT_MS });
 }
 
 /**
@@ -338,14 +349,7 @@ describe('the served model the log path writes, read back by the status', () => 
     stubJevEnv({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing' });
     // 95 characters that hold no part of the key, then 12 of it: the cut would keep 5, so the log path checks the raw name first.
     const model = 'm'.repeat(95) + KEY.slice(0, 12);
-    const fetchFn = (async () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model }) })) as unknown as typeof fetch;
-    await resolveJudgment({
-      point: 'model-routing',
-      state: { prompt: 'hi' },
-      questions: { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } },
-      twin: () => 'sonnet',
-      fetchFn,
-    });
+    writeServedCall(model);
     const row = readFileSync(join(dir, 'log', 'shadow.jsonl'), 'utf8');
     expect(JSON.parse(row).model).toBe(WITHHELD);
     expect(row).not.toContain(KEY.slice(0, 5));

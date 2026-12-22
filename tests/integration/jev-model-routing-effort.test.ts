@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { serializeQuestions } from "../../src/hooks/jev/client.js";
-import { getJudgmentPoint } from "../../src/hooks/jev/points.js";
+import { JEV_POINTS } from "../../scripts/lib/jev-points.mjs";
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const API_KEY = "test-key-123";
@@ -179,10 +179,9 @@ describe("pre-tool-enforcer.mjs: Jev model-routing chooses subagent effort", () 
     expect(criteria.map((text) => text.split(":")[0])).toEqual(["Low", "Medium", "High", "Extra high", "Maximum"]);
   }, 15000);
 
-  it("asks the questions of the TypeScript point registry", async () => {
+  it("asks the questions of the judgment-point registry", async () => {
     await routedInput(agentInput());
-    const [questionSet] = getJudgmentPoint("model-routing").questions;
-    const questions = typeof questionSet === "function" ? questionSet() : questionSet;
+    const [questions] = JEV_POINTS["model-routing"].variants.script.questionSets;
     expect(requests[0].questions).toEqual(JSON.parse(JSON.stringify(serializeQuestions(questions))));
   }, 15000);
 

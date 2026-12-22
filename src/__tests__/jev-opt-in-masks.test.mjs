@@ -15,7 +15,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { jevLogContextOf, resolveRequest } from '../../scripts/jev-resolve.mjs';
-import { jevLogContextOf as tsJevLogContextOf } from '../hooks/jev/resolver.ts';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const JEV_SHADOW_URL = pathToFileURL(join(root, 'scripts', 'lib', 'jev-shadow.mjs')).href;
@@ -106,17 +105,14 @@ describe('resolveRequest with the opt-in masks', () => {
     expect(linesOf(dir, 'shadow.jsonl')[0].state).toBe('[state not sent: mask failed]');
   });
 
-  it.each([['scripts', jevLogContextOf], ['TypeScript', tsJevLogContextOf]])(
-    'jevLogContextOf (%s) hides cwd, and only cwd, before the cut',
-    (_channel, contextOf) => {
-      const source = { cwd: `${'/x'.repeat(496)} ${LISTED}/a`, session_id: LISTED };
-      expect(contextOf(source, {}).cwd).toBe(source.cwd.slice(0, 1000));
-      const hidden = contextOf(source, SWITCHES);
-      expect(hidden.cwd).toBe(`${'/x'.repeat(496)} ${M}`.slice(0, 1000));
-      expect(hidden.cwd).not.toContain('acme');
-      expect(hidden.session_id).toBe(LISTED);
-    },
-  );
+  it('jevLogContextOf hides cwd, and only cwd, before the cut', () => {
+    const source = { cwd: `${'/x'.repeat(496)} ${LISTED}/a`, session_id: LISTED };
+    expect(jevLogContextOf(source, {}).cwd).toBe(source.cwd.slice(0, 1000));
+    const hidden = jevLogContextOf(source, SWITCHES);
+    expect(hidden.cwd).toBe(`${'/x'.repeat(496)} ${M}`.slice(0, 1000));
+    expect(hidden.cwd).not.toContain('acme');
+    expect(hidden.session_id).toBe(LISTED);
+  });
 });
 
 /** A local Jev stub: answers every request, keeps the bodies. */

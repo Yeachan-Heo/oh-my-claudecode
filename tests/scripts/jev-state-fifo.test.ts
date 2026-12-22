@@ -18,7 +18,7 @@ const STATE_ROOT_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'state-root.mj
 const STATE_ROOT_CJS = join(REPO, 'scripts', 'lib', 'state-root.cjs');
 const TEMPLATE_STATE_ROOT_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'state-root.mjs')).href;
 const PRE_TOOL_ENFORCER = join(REPO, 'scripts', 'pre-tool-enforcer.mjs');
-const RESOLVER_URL = pathToFileURL(join(REPO, 'src', 'hooks', 'jev', 'resolver.ts')).href;
+const RESOLVE_URL = pathToFileURL(join(REPO, 'scripts', 'jev-resolve.mjs')).href;
 const POOL_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-pool.mjs')).href;
 const TASK_LIST_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-task-list.mjs')).href;
 const DELIVERY_URL = pathToFileURL(join(REPO, 'scripts', 'lib', 'jev-delivery-guard.mjs')).href;
@@ -665,14 +665,14 @@ describe('hook and resolver log lines at a named pipe', () => {
     return { status: run.status, detail: run.error?.message ?? run.stderr };
   }
 
-  /** One resolver judgment whose request fails: the judgment is degraded, and its shadow line is written. The resolver is TypeScript: the child loads tsx by name, from the repository root that is its working directory. */
+  /** One judgment of the script resolver whose request fails: the judgment is degraded, and its shadow line is written. */
   function runResolver(): { status: number | null; stdout: string; detail: string } {
     const script =
-      `const { resolveJudgment } = await import(${J(RESOLVER_URL)});\n` +
+      `const { resolveRequest } = await import(${J(RESOLVE_URL)});\n` +
       `const failing = async () => ({ ok: false, status: 503, json: async () => ({}) });\n` +
-      `const result = await resolveJudgment({ point: 'model-routing', state: { prompt: 'hi' }, questions: { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } }, twin: () => 'sonnet', fetchFn: failing });\n` +
+      `const result = await resolveRequest({ point: 'model-routing', state: { prompt: 'hi' }, questions: { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } }, heuristic: 'sonnet' }, process.env, failing);\n` +
       `process.stdout.write(JSON.stringify({ mode: result.mode }));`;
-    const run = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', script], {
+    const run = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
       cwd: REPO,
       encoding: 'utf8',
       env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: dir, TYPESAFE_API_KEY: 'test-key' },

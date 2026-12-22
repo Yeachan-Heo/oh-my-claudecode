@@ -43,7 +43,7 @@ function namedScoreQuestion(name: string) {
 }
 import { jevOnnxDownloadCommand, jevOnnxModelsCommand, jevOnnxProbeCommand, jevOnnxServeCommand, jevOnnxVerifyCommand } from '../../src/cli/commands/jev-onnx.js';
 import { formatProbe, parseExamples, runProbe } from '../../scripts/lib/jev-onnx/probe.mjs';
-import { JevClientError, queryJev, validateJevResponse } from '../../src/hooks/jev/client.js';
+import { validateJevResponse } from '../../scripts/jev-resolve.mjs';
 
 /** A classifier answer for a state that the classifier read whole. */
 const whole = (probabilities: number[]) => ({ probabilities, truncated: false });
@@ -235,7 +235,7 @@ function post(url: string, body: string): Promise<Response> {
 }
 
 describe('the local decision server over HTTP', () => {
-  it('answers a Jev request with every question answered and a body the TypeScript client accepts', async () => {
+  it('answers a Jev request with every question answered and a body the script validation accepts', async () => {
     const url = await serve(fakeClassify);
     const response = await post(url, JSON.stringify(TASK_BODY));
     expect(response.status).toBe(200);
@@ -300,29 +300,6 @@ describe('the local decision server over HTTP', () => {
     const failed = await post(failing, JSON.stringify(TASK_BODY));
     expect(failed.status).toBe(500);
     expect(await failed.text()).not.toContain('model file');
-  });
-
-  it('makes the TypeScript client degrade on a failed classification, and sends no key to a loopback endpoint', async () => {
-    const url = await serve(async () => { throw new Error('boom'); });
-    await expect(queryJev({ task: 'fix typo' }, { size: { type: 'choice', criteria: { small: 'a', large: 'b' } } }, {
-      endpoint: url,
-      apiKey: null,
-      timeoutMs: 5000,
-    })).rejects.toBeInstanceOf(JevClientError);
-  });
-
-  it('sends a request to a loopback endpoint without an Authorization header even when a key is set', async () => {
-    const url = await serve(async (_text, labels) => whole(labels.map((label) => (label === 'small' ? 0.8 : 0.2))));
-    const headers: Array<Record<string, string | string[] | undefined>> = [];
-    server!.on('request', (req) => headers.push(req.headers));
-    const result = await queryJev({ task: 'fix typo' }, { size: { type: 'choice', criteria: { small: 'tiny', large: 'big' } } }, {
-      endpoint: url,
-      apiKey: 'secret-key',
-      timeoutMs: 5000,
-    });
-    expect(result.answers.size).toMatchObject({ type: 'choice', choice: 'small' });
-    expect(headers).toHaveLength(1);
-    expect(headers[0].authorization).toBeUndefined();
   });
 });
 

@@ -35,7 +35,6 @@ import {
 import { probe } from '../../scripts/jev-account-probe.mjs';
 import { resolveRequest, resolveRequestTimeoutMs } from '../../scripts/jev-resolve.mjs';
 import { JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
-import { resetJevResolverState, resolveJudgment } from '../hooks/jev/resolver.ts';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
@@ -930,66 +929,34 @@ describe('resolveRequest with the shared breaker and limit', () => {
     expect(existsSync(join(settingsFor({ ...env, OMC_JEV_MAX_RPM: '1000' }).dir, 'breaker.json'))).toBe(false);
   });
 
-  it('shares the breaker with the TS resolver in both directions', async () => {
-    const names = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_LOG_DIR', 'OMC_JEV_BREAKER_DIR', 'OMC_JEV_ENDPOINT', 'OMC_JEV_BREAKER'];
-    const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  it('shares the breaker between script calls, per key', async () => {
     const env = jevEnv({ OMC_JEV_BREAKER: '1' });
-    try {
-      for (const name of names) process.env[name] = env[name];
-      resetJevResolverState();
-      const judge = (fetchFn) => resolveJudgment({ point: 'model-routing', state: { task: 'x' }, questions: QUESTIONS, twin: () => false, fetchFn });
-      // Opened by the script channel, honored by the TS resolver.
-      expect((await resolveRequest(request('model-routing'), env, async () => errorResponse(503))).breaker).toMatchObject({ reason: 'http-503' });
-      const tsCalls = countingFetch(() => okResponse());
-      expect((await judge(tsCalls.fetchFn)).mode).toBe('circuit-open');
-      expect(tsCalls.calls).toHaveLength(0);
-      // Opened by the TS resolver (another key, so another scope), honored by the script channel.
-      process.env.TYPESAFE_API_KEY = 'second-key';
-      await judge(async () => errorResponse(402));
-      const scriptCalls = countingFetch(() => okResponse());
-      expect((await resolveRequest(request(), { ...env, TYPESAFE_API_KEY: 'second-key' }, scriptCalls.fetchFn)).mode).toBe('circuit-open');
-      expect(scriptCalls.calls).toHaveLength(0);
-    } finally {
-      for (const name of names) {
-        if (saved[name] === undefined) delete process.env[name];
-        else process.env[name] = saved[name];
-      }
-      resetJevResolverState();
-    }
+    // Opened by one call, honored by the next.
+    expect((await resolveRequest(request('model-routing'), env, async () => errorResponse(503))).breaker).toMatchObject({ reason: 'http-503' });
+    const calls = countingFetch(() => okResponse());
+    expect((await resolveRequest(request(), env, calls.fetchFn)).mode).toBe('circuit-open');
+    expect(calls.calls).toHaveLength(0);
+    // Another key is another scope: opened by a 402 on that key, honored by the next call with it.
+    const second = { ...env, TYPESAFE_API_KEY: 'second-key' };
+    await resolveRequest(request(), second, async () => errorResponse(402));
+    const secondCalls = countingFetch(() => okResponse());
+    expect((await resolveRequest(request(), second, secondCalls.fetchFn)).mode).toBe('circuit-open');
+    expect(secondCalls.calls).toHaveLength(0);
   });
 
   it('without OMC_JEV_BREAKER and OMC_JEV_MAX_RPM an HTTP 402 is still logged with its status, so the account probe sees it; other statuses add no field', async () => {
-    const names = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_LOG_DIR', 'OMC_JEV_BREAKER_DIR', 'OMC_JEV_ENDPOINT', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM'];
-    const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
     const probeOf = (env) => probe(['--state-dir', env.OMC_JEV_BREAKER_DIR, '--log-dir', env.OMC_JEV_LOG_DIR], env);
-    try {
-      // the script channel
-      const script = jevEnv();
-      const first = await resolveRequest(request(), script, async () => errorResponse(402));
-      expect(first.mode).toBe('degraded');
-      expect(logRows(script)[0].error).toEqual({ status: 402, kind: 'http-402' });
-      expect(probeOf(script)).toMatchObject({ alarm: true, rule: 'A', logReadable: true });
-      await resolveRequest(request(), script, async () => okResponse());
-      expect(probeOf(script).alarm).toBe(false);
-      // another status keeps the row as it was
-      const other = jevEnv({ OMC_JEV_LOG_DIR: join(caseDir, 'log-other') });
-      await resolveRequest(request(), other, async () => errorResponse(429));
-      expect(Object.hasOwn(logRows(other)[0], 'error')).toBe(false);
-      // the TS channel
-      const ts = jevEnv({ OMC_JEV_LOG_DIR: join(caseDir, 'log-ts') });
-      for (const name of names) delete process.env[name];
-      for (const name of Object.keys(ts)) process.env[name] = ts[name];
-      resetJevResolverState();
-      await resolveJudgment({ point: 'model-routing', state: { task: 'x' }, questions: QUESTIONS, twin: () => false, fetchFn: async () => errorResponse(402) });
-      expect(logRows(ts)[0].error).toEqual({ status: 402, kind: 'http-402' });
-      expect(probeOf(ts)).toMatchObject({ alarm: true, rule: 'A', logReadable: true });
-    } finally {
-      for (const name of names) {
-        if (saved[name] === undefined) delete process.env[name];
-        else process.env[name] = saved[name];
-      }
-      resetJevResolverState();
-    }
+    const script = jevEnv();
+    const first = await resolveRequest(request(), script, async () => errorResponse(402));
+    expect(first.mode).toBe('degraded');
+    expect(logRows(script)[0].error).toEqual({ status: 402, kind: 'http-402' });
+    expect(probeOf(script)).toMatchObject({ alarm: true, rule: 'A', logReadable: true });
+    await resolveRequest(request(), script, async () => okResponse());
+    expect(probeOf(script).alarm).toBe(false);
+    // another status keeps the row as it was
+    const other = jevEnv({ OMC_JEV_LOG_DIR: join(caseDir, 'log-other') });
+    await resolveRequest(request(), other, async () => errorResponse(429));
+    expect(Object.hasOwn(logRows(other)[0], 'error')).toBe(false);
   });
 
   it('a module that cannot write its state never blocks a request', async () => {
