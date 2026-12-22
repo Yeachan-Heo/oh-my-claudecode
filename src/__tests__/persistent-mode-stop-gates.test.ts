@@ -227,14 +227,36 @@ describe.each(HOOKS)("Stop gates of the %s", (_label, hookOf) => {
     expect(out.continue).toBe(true);
   });
 
-  it("treats a numeric stop_reason as unset without throwing, with the switch unset", () => {
-    const sid = newSession("numeric-unset");
+  it.each([401, 403, 429])("releases a numeric stop_reason %i as text with the switch unset", (status) => {
+    const sid = newSession(`numeric-unset-${status}`);
     writeAutoresearch(sid, "executing");
 
-    const result = runStopProcess(hookOf(), sid, { stop_reason: 401 });
+    const result = runStopProcess(hookOf(), sid, { stop_reason: status });
 
     expect(result.stderr).not.toContain("[persistent-mode] Error");
-    expect(JSON.parse(result.stdout || "{}").decision).toBe("block");
+    const out = JSON.parse(result.stdout || "{}");
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
+  });
+
+  it("releases a user abort in stopReason behind a numeric stop_reason with the switch unset", () => {
+    const sid = newSession("numeric-abort-fallthrough");
+    writeAutoresearch(sid, "executing");
+
+    const out = runStop(hookOf(), sid, { stop_reason: 401, stopReason: "cancel" });
+
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
+  });
+
+  it("releases an abort in stopReason behind an empty stop_reason with the switch unset", () => {
+    const sid = newSession("empty-stop-reason-abort");
+    writeAutoresearch(sid, "executing");
+
+    const out = runStop(hookOf(), sid, { stop_reason: "", stopReason: "abort" });
+
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
   });
 
   it("matches a numeric stop_reason as text with OMC_TODO_STOP_REASON_FIELDS=1 and releases the auth stop", () => {
