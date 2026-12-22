@@ -4,13 +4,17 @@
  * are made-up values.
  */
 import { mkdtempSync, readFileSync, rmSync, statSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { ttsTool } from '../tts/tool.js';
 import { generateMusicTool } from '../media/music.js';
+import { musicGenerateTool, videoGenerateTool } from '../media/tool.js';
+import { listJobs } from '../../../scripts/lib/media-jobs.mjs';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { lettaVideoAdapter } from '../../../scripts/lib/media-letta.mjs';
 import { providerChain, readMediaConfig, saveDownload } from '../../../scripts/lib/media-providers.mjs';
 
@@ -101,7 +105,8 @@ afterAll(() => {
 });
 
 beforeEach(() => {
-  projectRoot = mkdtempSync(join(tmpdir(), 'letta-media-project-'));
+  // The project keeps OMC state (media jobs), so it lives under the home directory, as the other tests with state do.
+  projectRoot = mkdtempSync(join(homedir(), 'letta-media-project-'));
   setEnv({ LETTA_BASE_URL: BASE, LETTA_API_KEY: KEY, OMC_TTS_CHAIN: 'letta', CLAUDE_CONFIG_DIR: emptyConfigDir });
   fetchMock = vi.fn();
   vi.stubGlobal('fetch', fetchMock);
@@ -414,5 +419,119 @@ describe('letta video provider of video_generate', () => {
     expect(providerChain('video', config, env(), undefined)[0]).toBe('letta');
     expect(providerChain('video', config, { LETTA_BASE_URL: BASE, LETTA_API_KEY: KEY }, undefined)).not.toContain('letta');
     expect(providerChain('music', config, env(), undefined)).not.toContain('letta');
+  });
+});
+
+describe('video_generate parameters through the job and the real worker', () => {
+  const MODEL = 'bytedance/seedance-2.5';
+  let server: ReturnType<typeof createServer>;
+  let posts: Array<Record<string, unknown>> = [];
+
+  function readBody(request: IncomingMessage): Promise<string> {
+    return new Promise((resolve) => {
+      let text = '';
+      request.on('data', (chunk: Buffer) => {
+        text += chunk.toString('utf8');
+      });
+      request.on('end', () => resolve(text));
+    });
+  }
+
+  /** The Letta stand-in on loopback: the model list, a job that completes at once, and the MP4 content. */
+  async function answer(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const path = request.url ?? '';
+    response.setHeader('content-type', 'application/json');
+    if (request.method === 'GET' && path === '/v1/videos/models') {
+      response.end(JSON.stringify({ data: [{ id: MODEL, supported_durations: [4, 6, 8], supported_resolutions: ['720p'], supported_aspect_ratios: ['16:9'] }] }));
+      return;
+    }
+    if (request.method === 'POST' && path === '/v1/videos') {
+      posts.push(JSON.parse(await readBody(request)) as Record<string, unknown>);
+      response.end(JSON.stringify({ id: `vid${posts.length}` }));
+      return;
+    }
+    if (request.method === 'GET' && path.endsWith('/content?index=0')) {
+      response.setHeader('content-type', 'video/mp4');
+      response.end('fake-mp4');
+      return;
+    }
+    if (request.method === 'GET' && path.startsWith('/v1/videos/')) {
+      response.end(JSON.stringify({ status: 'completed' }));
+      return;
+    }
+    response.statusCode = 404;
+    response.end();
+  }
+
+  beforeEach(async () => {
+    // The real fetch: the parameter check and the worker (a separate process) reach the loopback stand-in.
+    vi.unstubAllGlobals();
+    posts = [];
+    server = createServer((request, response) => {
+      answer(request, response).catch(() => response.destroy());
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (address === null || typeof address === 'string') throw new Error('the stand-in has no loopback port');
+    setEnv({
+      OMC_VIDEO_PROVIDER: 'letta',
+      LETTA_BASE_URL: `http://127.0.0.1:${address.port}/`,
+      LETTA_API_KEY: KEY,
+      CLAUDE_CONFIG_DIR: emptyConfigDir,
+    });
+  });
+
+  afterEach(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  /** Reads the job until the worker has finished it. */
+  async function finished(jobId: string): Promise<Record<string, unknown>> {
+    for (let attempt = 0; attempt < 300; attempt += 1) {
+      const job = JSON.parse(textOf(await run(videoGenerateTool, { action: 'status', job_id: jobId }))) as Record<string, unknown>;
+      if (job.status === 'succeeded' || job.status === 'failed') return job;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error(`job ${jobId} did not finish`);
+  }
+
+  it('sends the duration the call sets, and another duration is another job', async () => {
+    const six = await run(videoGenerateTool, { action: 'generate', prompt: 'a fox', duration: 6 });
+    const four = await run(videoGenerateTool, { action: 'generate', prompt: 'a fox', duration: 4 });
+    expect(six.isError).toBeFalsy();
+    expect(four.isError).toBeFalsy();
+    const jobSix = JSON.parse(textOf(six)) as { job_id: string };
+    const jobFour = JSON.parse(textOf(four)) as { job_id: string };
+    expect(jobFour.job_id).not.toBe(jobSix.job_id);
+
+    const doneSix = await finished(jobSix.job_id);
+    const doneFour = await finished(jobFour.job_id);
+    expect(doneSix.status).toBe('succeeded');
+    expect(doneFour.status).toBe('succeeded');
+    expect(existsSync(String(doneSix.outputPath))).toBe(true);
+    expect(posts).toEqual(
+      expect.arrayContaining([
+        { model: MODEL, prompt: 'a fox', duration: 6 },
+        { model: MODEL, prompt: 'a fox', duration: 4 },
+      ]),
+    );
+  }, 60_000);
+
+  it('refuses a duration the model does not list before any job is created or POST is sent', async () => {
+    const result = await run(videoGenerateTool, { action: 'generate', prompt: 'a fox', duration: 7 });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/duration 7 is not supported/);
+    expect(posts).toEqual([]);
+    expect(listJobs(getOmcRoot(projectRoot), 'video')).toEqual([]);
+  });
+
+  it('refuses duration for music_generate before any request', async () => {
+    const result = await run(musicGenerateTool, { action: 'generate', prompt: 'a song', duration: 6 });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/video_generate only/);
+    expect(posts).toEqual([]);
   });
 });

@@ -11,7 +11,7 @@ import { openAiSpeechConfig } from './config.js';
 import type { Persona, PersonaBinding } from './persona.js';
 import { maskSecrets } from './http.js';
 import { writeAudio, writeSidecar, type SpeechCodec } from './output.js';
-import { LETTA_SPEECH_MODEL, synthesizeLetta, type LettaWordTiming } from './providers/letta.js';
+import { LETTA_SPEECH_MODEL, LETTA_WAV_MAX_CHARS, synthesizeLetta, type LettaWordTiming } from './providers/letta.js';
 import { synthesizeOpenAi } from './providers/openai.js';
 import { synthesizeXai, xaiApiKey, type XaiSpeechRequest } from './providers/xai.js';
 
@@ -95,6 +95,9 @@ function cloudCall(provider: TtsProviderName, job: SpeechJob, binding: PersonaBi
         throw new Skip('it does not take sample_rate or bit_rate');
       }
       if (voice === undefined) throw new Skip('it needs voice_id');
+      if (job.codec === 'wav' && job.text.length > LETTA_WAV_MAX_CHARS) {
+        throw new Skip(`it takes at most ${LETTA_WAV_MAX_CHARS} characters as wav`);
+      }
       const settings = lettaSettings();
       const model = binding.model ?? LETTA_SPEECH_MODEL;
       const request = {
