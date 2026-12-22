@@ -1644,20 +1644,6 @@ function retiredAgentPreflightNotice(env = process.env) {
 }
 
 /**
- * Retired-point notice for OMC_JEV=intent and OMC_JEV_INTENT_APPLY (scripts/lib/jev-shadow.mjs).
- * Printed once per session here; per-prompt hooks and the HUD do not print it.
- * Returns the notice text or null; any failure leaves session start unchanged.
- */
-async function jevRetiredIntentAtSessionStart() {
-  try {
-    const { retiredIntentNotice } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-shadow.mjs')).href);
-    return retiredIntentNotice(process.env);
-  } catch {
-    return null;
-  }
-}
-
-/**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
  * true; records the session's baseline and returns a message when the pre-tool-enforcer timeout is
  * too short for Jev. Any failure leaves session start unchanged.
@@ -1949,8 +1935,6 @@ async function main() {
     }
     const guardMessage = await jevDeliveryGuardAtSessionStart(data);
     if (guardMessage) userMessages.push(cleanBlock(guardMessage));
-    const retiredIntent = await jevRetiredIntentAtSessionStart();
-    if (retiredIntent) userMessages.push(retiredIntent);
     const retiredPreflight = retiredAgentPreflightNotice();
     if (retiredPreflight) userMessages.push(retiredPreflight);
 

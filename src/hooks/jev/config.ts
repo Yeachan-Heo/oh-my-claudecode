@@ -23,11 +23,8 @@
  * - OMC_JEV_EXCERPT_CHARS: max excerpt length sent in state, default 200
  * - OMC_JEV_EXCERPT_CHARS_<POINT>: the same limit for one point (point name
  *   upper-cased, dashes as underscores, e.g. OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING).
- *   model-routing defaults to 12000 and loop-continuation to 2000; both ignore
- *   OMC_JEV_EXCERPT_CHARS; set the point's own variable to change them.
- *   Points with their own default (POINT_DEFAULT_EXCERPT_CHARS: model-routing,
- *   task-size, skill-trigger, intent, loop-continuation)
- *   ignore OMC_JEV_EXCERPT_CHARS; set the point's own variable to change them.
+ *   model-routing defaults to 12000 and ignores OMC_JEV_EXCERPT_CHARS; set its
+ *   own variable to change it.
  * - OMC_JEV_ENDPOINT: address of the Jev API (default JEV_DEFAULT_ENDPOINT);
  *   base URL overlay for stub servers and tests. TYPESAFE_API_KEY is sent as
  *   a bearer token, except to a literal loopback address (no key is sent there).
@@ -43,8 +40,6 @@
  * - OMC_JEV_LOG_CONTEXT=1: shadow-log lines carry the ids of the hook call
  *   (ResolveJudgmentArgs.logContext) and a request_id, and their `jev` and
  *   confidence answer the first question only (see isJevLogContextEnabled)
- * - OMC_JEV_STATE_OMIT_IDS=1: loop-continuation and simplifier-trigger send
- *   their state without session_id and cwd (see isJevStateOmitIdsEnabled)
  * - OMC_JEV_QUIET=1: silence the env-activation stderr warning (hook
  *   processes are one-shot, so warn-once-per-process degrades to warn-every)
  *
@@ -230,12 +225,7 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (mes
 /**
  * Points whose state needs more than the global default to be judged at all.
  * model-routing judges the work behind the task, which 200 characters hide.
- * loop-continuation judges whether the task is complete; the script hook
- * (scripts/persistent-mode.mjs) sends the last assistant message, which it
- * already bounds to 2000 characters, and a 200-character cut keeps only its
- * opening. Here the state carries the continuation message only.
- * task-size, skill-trigger and intent judge the user's prompt; a 200-character
- * cut keeps only its opening. The values are the registry's (scripts/lib/jev-points.mjs), which
+ * The values are the registry's (scripts/lib/jev-points.mjs), which
  * scripts/jev-resolve.mjs reads as well.
  */
 export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
@@ -262,16 +252,6 @@ export function excerptCharsFor(point: string, config: JevConfig): number {
  */
 export function isJevLogContextEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return ['1', 'true'].includes(String(env.OMC_JEV_LOG_CONTEXT ?? '').trim().toLowerCase());
-}
-
-/**
- * OMC_JEV_STATE_OMIT_IDS=1 (or `true`): the states sent to Jev leave out the
- * ids that describe the session rather than the work: `session_id` in the
- * loop-continuation state and `cwd` in the simplifier-trigger state. Mirror
- * of isJevStateOmitIdsEnabled in scripts/jev-resolve.mjs.
- */
-export function isJevStateOmitIdsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return ['1', 'true'].includes(String(env.OMC_JEV_STATE_OMIT_IDS ?? '').trim().toLowerCase());
 }
 
 /**

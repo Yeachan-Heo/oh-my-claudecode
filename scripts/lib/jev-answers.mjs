@@ -38,11 +38,6 @@ export function noulIsYes(answer) {
   return noulAsBoolean(answer) === true;
 }
 
-/** Yes for a probability from noulProbability; undefined is not yes. */
-export function isYesProbability(probability) {
-  return probability !== undefined && probability >= NOUL_YES_THRESHOLD;
-}
-
 /** The choice of an answer in lower case, or undefined when it has none. */
 export function choiceOf(answer) {
   if (answer?.truncated === true) return undefined;

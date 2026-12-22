@@ -85,11 +85,7 @@ export function pointExcerptChars(point, env = process.env) {
 /**
  * Points whose state needs more than the global default to be judged at all.
  * model-routing judges the work behind the task, which 200 characters hide.
- * loop-continuation judges whether the task is complete from the last
- * assistant message, which persistent-mode.mjs already bounds to 2000
- * characters (boundLastAssistantMessage); a 200-character cut keeps only its
- * opening. task-size, skill-trigger and intent judge the user's prompt; a
- * 200-character cut keeps only its opening. Read from the judgment-point registry (lib/jev-points.mjs).
+ * Read from the judgment-point registry (lib/jev-points.mjs).
  */
 const POINT_DEFAULT_EXCERPT_CHARS = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 
@@ -397,16 +393,6 @@ export function validateJevResponse(body) {
  */
 export function isJevLogContextEnabled(env = process.env) {
   return ["1", "true"].includes(String(env.OMC_JEV_LOG_CONTEXT ?? "").trim().toLowerCase());
-}
-
-/**
- * OMC_JEV_STATE_OMIT_IDS=1 (or `true`): the states sent to Jev leave out the
- * ids that describe the session rather than the work: `session_id` in the
- * loop-continuation state and `cwd` in the simplifier-trigger state. Mirror
- * of isJevStateOmitIdsEnabled in src/hooks/jev/config.ts.
- */
-export function isJevStateOmitIdsEnabled(env = process.env) {
-  return ["1", "true"].includes(String(env.OMC_JEV_STATE_OMIT_IDS ?? "").trim().toLowerCase());
 }
 
 /**
