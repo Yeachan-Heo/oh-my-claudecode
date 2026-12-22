@@ -176,7 +176,7 @@ const SECRET_VALUE_PATTERNS = [
   ],
   [
     'secret_value:url_credentials',
-    /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^@\s]{20,}@/i,
+    /(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^@\s]{20,4096}@/i,
   ],
   [
     'secret_value:assignment',
@@ -340,6 +340,13 @@ export function assessPullRequestSafety({
 
 // The diff is read up to this many bytes; one byte more is the witness that the read was cut short.
 const DIFF_LIMIT_BYTES = 1024 * 1024;
+// compare lists at most this many changed files for a comparison; a diff with more files is not read in full.
+const COMPARE_FILE_LIMIT = 300;
+
+// Files a unified diff touches, counted by its `diff --git` headers. An added line starts with `+`, so it cannot fake one.
+function countDiffFiles(diffText) {
+  return diffText.split('\n').filter((line) => line.startsWith('diff --git ')).length;
+}
 // Repository permissions that count as a maintainer for the trust check.
 const TRUSTED_PERMISSIONS = new Set(['admin', 'maintain', 'write']);
 
@@ -397,7 +404,7 @@ function repoFromUrl(url) {
 // A failed permission lookup or a missing author leaves the author untrusted and the metadata unavailable.
 export async function runPrSafetyPrecheck({ pr, repo = '' }) {
   const repoArgs = repo ? ['--repo', repo] : [];
-  const view = await runGh(['pr', 'view', String(pr), ...repoArgs, '--json', 'headRefOid,title,body,isCrossRepository,author,url']);
+  const view = await runGh(['pr', 'view', String(pr), ...repoArgs, '--json', 'headRefOid,baseRefOid,title,body,isCrossRepository,author,url']);
   if (view.code !== 0) throw new Error(`gh pr view failed: ${view.stderr.trim() || `exit ${view.code}`}`);
   const data = JSON.parse(view.stdout);
   // gh reads a pull request URL's own repository and host, so the URL names the repository the permission lookup uses.
@@ -418,12 +425,24 @@ export async function runPrSafetyPrecheck({ pr, repo = '' }) {
   let diff = '';
   let diffTruncated = false;
   if (!trustedAuthor) {
-    const diffRead = await runGh(['pr', 'diff', String(pr), ...repoArgs], DIFF_LIMIT_BYTES + 1);
-    if (diffRead.truncated) {
-      diff = diffRead.stdout;
-      diffTruncated = true;
-    } else if (diffRead.code === 0) {
-      diff = diffRead.stdout;
+    // compare reads the diff of the two SHAs of the view above, so the diff belongs to the head that is assessed and checked out.
+    // `pr diff` would read the live head, a second read that the author can move in between.
+    const baseSha = typeof data.baseRefOid === 'string' ? data.baseRefOid : '';
+    const headSha = typeof data.headRefOid === 'string' ? data.headRefOid : '';
+    // Without both SHAs there is no diff to read; a failed read leaves the diff empty, and the assessment reports input:diff_unavailable.
+    if (baseSha && headSha && slug) {
+      const diffRead = await runGh(
+        ['api', ...(apiHost ? ['--hostname', apiHost] : []), '-H', 'Accept: application/vnd.github.v3.diff', `repos/${slug}/compare/${baseSha}...${headSha}`],
+        DIFF_LIMIT_BYTES + 1,
+      );
+      if (diffRead.truncated) {
+        diff = diffRead.stdout;
+        diffTruncated = true;
+      } else if (diffRead.code === 0) {
+        diff = diffRead.stdout;
+      }
+      // A comparison above COMPARE_FILE_LIMIT files is not read in full, so it gives no diff at all.
+      if (countDiffFiles(diff) > COMPARE_FILE_LIMIT) diff = '';
     }
   }
 

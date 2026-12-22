@@ -147,6 +147,24 @@ describe('assessPullRequestSafety', () => {
     expect(result.reason_codes).toEqual([]);
   });
 
+  it('scans a long run of scheme-like prefixes without a quadratic blow-up', () => {
+    const result = assessPullRequestSafety({
+      pr: PR,
+      diff: diffAdding('docs/a.md', ['a://b:'.repeat(50_000)]),
+    });
+    expect(result.reason_codes).toEqual([]);
+  });
+
+  it('flags url credentials after a dot, plus, minus or digit', () => {
+    for (const prefix of ['.', '-', '+', '1.', '...']) {
+      const result = assessPullRequestSafety({
+        pr: PR,
+        diff: diffAdding('docs/a.md', [`${prefix}https://admin:ABCDEFGHIJKLMNOPQRSTUVWX@db.example.com`]),
+      });
+      expect(result.reason_codes, prefix).toContain('secret_value:url_credentials');
+    }
+  });
+
   it('refuses a diff that was cut at the read limit', () => {
     const result = assessPullRequestSafety({
       pr: PR,

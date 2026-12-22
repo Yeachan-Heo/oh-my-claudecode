@@ -20,7 +20,11 @@ case "$1" in
       diff) cat "$STUB_DIR/diff.txt" ;;
       *) echo "unexpected gh pr $2" >&2; exit 2 ;;
     esac ;;
-  api) echo read ;;
+  api)
+    case "$*" in
+      *compare/*) cat "$STUB_DIR/diff.txt" ;;
+      *) echo read ;;
+    esac ;;
   *) echo "unexpected gh $1" >&2; exit 2 ;;
 esac
 `;
@@ -46,6 +50,7 @@ beforeAll(() => {
   chmodSync(join(stubDir, 'bin', 'gh'), 0o755);
   writeFileSync(join(stubDir, 'pr.json'), JSON.stringify({
     headRefOid: 'abc123',
+    baseRefOid: 'def456',
     title: 'Add a workflow',
     body: '',
     isCrossRepository: false,
@@ -84,7 +89,8 @@ describe.skipIf(process.platform === 'win32')('omc pr-precheck command registrat
       const ghCalls = readFileSync(join(stubDir, 'gh.log'), 'utf8');
       expect(ghCalls).toContain('pr view 7 --repo owner/repo ');
       expect(ghCalls).toContain('api --hostname github.com repos/owner/repo/collaborators/alice/permission');
-      expect(ghCalls).toContain('pr diff 7 --repo owner/repo');
+      expect(ghCalls).toContain('repos/owner/repo/compare/def456...abc123');
+      expect(ghCalls).not.toContain('pr diff');
       expect(JSON.parse(lines.join('\n'))).toMatchObject({ decision: 'manual_required', head_sha: 'abc123' });
     } finally {
       vi.restoreAllMocks();

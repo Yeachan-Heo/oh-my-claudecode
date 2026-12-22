@@ -38,7 +38,11 @@ case "$1" in
       diff) cat "$GH_STUB_DIR/diff.txt" ;;
       *) exit 2 ;;
     esac ;;
-  api) echo "${GH_PERMISSION:-read}" ;;
+  api)
+    case "$*" in
+      *compare/*) cat "$GH_STUB_DIR/diff.txt" ;;
+      *) echo "${GH_PERMISSION:-read}" ;;
+    esac ;;
   *) exit 2 ;;
 esac
 STUB
@@ -59,7 +63,7 @@ chmod +x "${TMPDIR_TEST}/bin/node"
 export PATH="${TMPDIR_TEST}/bin:${PATH}"
 
 cat > "${TMPDIR_TEST}/pr.json" << 'JSON'
-{"number":7,"title":"Add a hook","body":"","headRefName":"feat/hook","baseRefName":"main","url":"https://github.com/o/r/pull/7","files":[{"path":".claude/settings.json"}],"headRefOid":"abc123","isCrossRepository":true,"author":{"login":"alice"}}
+{"number":7,"title":"Add a hook","body":"","headRefName":"feat/hook","baseRefName":"main","url":"https://github.com/o/r/pull/7","files":[{"path":".claude/settings.json"}],"headRefOid":"abc123","baseRefOid":"def456","isCrossRepository":true,"author":{"login":"alice"}}
 JSON
 cat > "${TMPDIR_TEST}/diff.txt" << 'DIFF'
 diff --git a/.claude/settings.json b/.claude/settings.json
@@ -114,7 +118,7 @@ git -C "${HOME}/Workspace/r" -c user.name=test -c user.email=test@example.invali
 git -C "${HOME}/Workspace/r" update-ref refs/pull/7/head HEAD
 git -C "${HOME}/Workspace/r" remote add origin "${HOME}/Workspace/r"
 cat > "${MOVED_DIR}/pr.json" << 'JSON'
-{"number":7,"title":"Tidy docs","body":"","headRefName":"feat/docs","baseRefName":"main","url":"https://github.com/o/r/pull/7","files":[{"path":"docs/a.md"}],"headRefOid":"0000000000000000000000000000000000000000","isCrossRepository":true,"author":{"login":"alice"}}
+{"number":7,"title":"Tidy docs","body":"","headRefName":"feat/docs","baseRefName":"main","url":"https://github.com/o/r/pull/7","files":[{"path":"docs/a.md"}],"baseRefOid":"def456","headRefOid":"0000000000000000000000000000000000000000","isCrossRepository":true,"author":{"login":"alice"}}
 JSON
 cat > "${MOVED_DIR}/diff.txt" << 'DIFF'
 diff --git a/docs/a.md b/docs/a.md

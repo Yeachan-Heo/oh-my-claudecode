@@ -25,8 +25,12 @@ case "$1" in
       *) echo "unexpected gh pr $2" >&2; exit 2 ;;
     esac ;;
   api)
-    if [ -n "$STUB_API_FAIL" ]; then echo "HTTP 403" >&2; exit 1; fi
-    echo "$STUB_PERMISSION" ;;
+    case "$*" in
+      *compare/*) cat "$STUB_DIR/diff.txt" ;;
+      *)
+        if [ -n "$STUB_API_FAIL" ]; then echo "HTTP 403" >&2; exit 1; fi
+        echo "$STUB_PERMISSION" ;;
+    esac ;;
   *) echo "unexpected gh $1" >&2; exit 2 ;;
 esac
 `;
@@ -77,6 +81,7 @@ beforeEach(() => {
   rmSync(join(stubDir, 'gh.log'), { force: true });
   writeFileSync(join(stubDir, 'pr.json'), JSON.stringify({
     headRefOid: 'abc123',
+    baseRefOid: 'def456',
     title: 'Tidy docs',
     body: '',
     isCrossRepository: true,
@@ -122,6 +127,8 @@ describe.skipIf(process.platform === 'win32')('omc pr-precheck', () => {
     const code = await prPrecheckCommand({ pr: '7', repo: 'owner/repo', json: true });
     expect(code).toBe(0);
     expect(JSON.parse(lines.join('\n'))).toEqual({ decision: 'allow_triage', head_sha: 'abc123', reason_codes: [], cross_repository: true });
+    expect(readGhLog()).not.toContain('pr diff');
+    expect(readGhLog()).not.toContain('compare/');
   });
 
   it('refuses when the permission lookup fails, with input:metadata_unavailable', async () => {
@@ -164,6 +171,24 @@ describe.skipIf(process.platform === 'win32')('omc pr-precheck', () => {
     const result = JSON.parse(lines.join('\n'));
     expect(result.reason_codes).toContain('input:diff_truncated');
     expect(result.reason_codes).not.toContain('protected_path:authority_surface');
+  });
+
+  it('reads the diff by compare on the two SHAs of the view, never by pr diff', async () => {
+    process.env.STUB_PERMISSION = 'read';
+    const lines = captureOutput();
+    expect(await prPrecheckCommand({ pr: '7', repo: 'owner/repo', json: true })).toBe(3);
+    expect(readGhLog()).toContain('repos/owner/repo/compare/def456...abc123');
+    expect(readGhLog()).not.toContain('pr diff');
+    expect(JSON.parse(lines.join('\n')).head_sha).toBe('abc123');
+  });
+
+  it('treats a comparison of more than 300 files as an unavailable diff, exit 3', async () => {
+    process.env.STUB_PERMISSION = 'read';
+    const oneFile = (i: number) => `diff --git a/docs/${i}.md b/docs/${i}.md\n--- a/docs/${i}.md\n+++ b/docs/${i}.md\n@@ -0,0 +1 @@\n+Plain prose.\n`;
+    writeFileSync(join(stubDir, 'diff.txt'), Array.from({ length: 301 }, (_, i) => oneFile(i)).join(''));
+    const lines = captureOutput();
+    expect(await prPrecheckCommand({ pr: '7', repo: 'owner/repo', json: true })).toBe(3);
+    expect(JSON.parse(lines.join('\n')).reason_codes).toEqual(['input:diff_unavailable']);
   });
 
   it('reads the pull request of owner/repo#number with the number and --repo, as gh needs them', async () => {
