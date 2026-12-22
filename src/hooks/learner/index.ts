@@ -25,6 +25,8 @@ export * from "./promotion.js";
 export * from "./config.js";
 export * from "./matcher.js";
 export * from "./auto-invoke.js";
+export { runSkillCuratorAtSessionStart } from "./curator-scan.js";
+export { registerSkillCuratorSession } from "./curator.js";
 // Note: auto-learner exports are renamed to avoid collision with ralph's recordPattern
 export {
   type PatternDetection,
