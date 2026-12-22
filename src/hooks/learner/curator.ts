@@ -366,18 +366,26 @@ export function moveFile(from: string, to: string): void {
   }
 }
 
+/** Errors from linkSync that mean a hard link is not possible here: another device, or a filesystem without hard links. */
+const NO_HARD_LINK_CODES = new Set(['EXDEV', 'EPERM', 'ENOSYS', 'ENOTSUP']);
+
 /**
- * Moves a file without ever replacing an existing destination. A hard link is atomic and refuses an existing file; across
- * devices, where a link is impossible, the destination is created exclusively before the copy.
+ * Moves a file without ever replacing an existing destination. A hard link is atomic and refuses an existing file. Where
+ * a link is not possible, the destination is created exclusively before the copy, and the source is removed only after
+ * the copy succeeds.
  */
 function moveFileNoClobber(from: string, to: string): void {
   mkdirSync(dirname(to), { recursive: true });
+  let linked = false;
   try {
     linkSync(from, to);
+    linked = true;
+  } catch (error) {
+    if (!NO_HARD_LINK_CODES.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
+  }
+  if (linked) {
     unlinkSync(from);
     return;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
   }
   closeSync(openSync(to, 'wx'));
   try {
