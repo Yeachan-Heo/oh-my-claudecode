@@ -9,8 +9,7 @@ import { readFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import { redactTokens } from '../../notifications/redact.js';
-import { detectProvider } from '../../providers/index.js';
-import { GitLabProvider } from '../../providers/gitlab.js';
+import { providerOfHost } from '../../providers/index.js';
 
 export const GLAB_TIMEOUT_MS = 30_000;
 const PROCESS_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
@@ -146,11 +145,14 @@ async function originUrl(): Promise<string | undefined> {
   }
 }
 
-/** The origin remote as a GitLab project: its URL names GitLab, or its host is one that glab's config lists. */
+/**
+ * The origin remote as a GitLab project: its host is a GitLab one, or glab's config lists it. Only the host decides: the user,
+ * the port and the path of the URL do not.
+ */
 function gitlabRemote(url: string, configuredHosts: string[]): { host: string; project: string } | undefined {
   const remote = parseRemote(url);
   if (remote === undefined) return undefined;
-  if (!new GitLabProvider().detectFromRemote(url) && !configuredHosts.includes(remote.host)) return undefined;
+  if (providerOfHost(remote.host) !== 'gitlab' && !configuredHosts.includes(remote.host)) return undefined;
   return remote;
 }
 
@@ -292,9 +294,7 @@ export async function resolveTarget(
   // github.com or another known forge names no GitLab host.
   const named = [
     ...trusted,
-    ...(url !== undefined && origin !== undefined && remote === undefined && detectProvider(url) === 'unknown'
-      ? [origin.host]
-      : []),
+    ...(origin !== undefined && remote === undefined && providerOfHost(origin.host) === 'unknown' ? [origin.host] : []),
   ];
   // The host is fixed here, once: the request's own host; else the origin remote when the project is taken from it (a search
   // over all projects takes none, so it goes to the environment first); else the environment; else the origin remote when

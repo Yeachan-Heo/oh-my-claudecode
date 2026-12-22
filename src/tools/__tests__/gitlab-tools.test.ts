@@ -1043,6 +1043,45 @@ describe('gitlab_view, the host of a request', () => {
     expect(glabArgs()).toEqual([]);
   });
 
+  // The login of the origin URL is built from parts, so no test secret is written out in full.
+  it.each([
+    ['a user name and a password', ['oauth2', ['pass', 'word'].join('')].join(':')],
+    ['a user name only', 'jan'],
+  ])('takes the host of an origin with %s for the token, and names no login in an error', async (_label, login) => {
+    process.env.FAKE_GIT_REMOTE = `https://${login}@gitlab.corp.example/g/s/p.git`;
+    noGlabConfig();
+    setRoutes(baseRoutes());
+    const result = await tool.handler({ op: 'mr', iid: 5 });
+    expect(result.isError).toBeFalsy();
+    expect(hostnameOfFirstCall()).toBe('gitlab.corp.example');
+    const sent = glabArgs().length;
+    const refused = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5, host: 'gitlab.com' });
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).not.toContain(login);
+    expect(glabArgs()).toHaveLength(sent);
+  });
+
+  it('takes the host of an ssh origin with a port, not the port', async () => {
+    process.env.FAKE_GIT_REMOTE = 'ssh://git@gitlab.corp.example:2222/g/s/p.git';
+    noGlabConfig();
+    setRoutes(baseRoutes());
+    const result = await tool.handler({ op: 'mr', iid: 5 });
+    expect(result.isError).toBeFalsy();
+    expect(hostnameOfFirstCall()).toBe('gitlab.corp.example');
+  });
+
+  it('sends no request to github.com when the path of its origin names gitlab.com', async () => {
+    process.env.FAKE_GIT_REMOTE = 'git@github.com:acme/gitlab.com-mirror.git';
+    noGlabConfig();
+    setRoutes(baseRoutes());
+    const refused = await tool.handler({ op: 'mr', iid: 5 });
+    expect(refused.isError).toBe(true);
+    expect(glabArgs()).toEqual([]);
+    const withProject = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
+    expect(withProject.isError).toBeFalsy();
+    expect(hostnameOfFirstCall()).toBe('gitlab.com');
+  });
+
   it('refuses gitlab.com for the token when the environment names another host', async () => {
     process.env.GITLAB_HOST = 'gitlab.corp.example';
     noGlabConfig();
