@@ -10,7 +10,9 @@
  * token is left. Each waiting message is an entry in a state file shared by the hook process (sendLine) and the
  * listener (runLineInbound): PENDING -> READY -> DELIVERING -> DELIVERED, or ERROR when no delivery succeeded. Whoever
  * delivers an answer claims it first (READY -> DELIVERING), so the hook and the listener never send the same answer twice.
- * An entry is kept for an hour after its last change. Reply tokens are kept in the listener's memory only.
+ * An entry is kept for an hour after its last change. An entry is made only for a message the daemon accepted into a
+ * route, and it names that route's session: a session-idle answers the oldest waiting entry of its own session and nothing
+ * else. Reply tokens are kept in the listener's memory only.
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -109,6 +111,8 @@ type EntryState = "PENDING" | "READY" | "DELIVERING" | "DELIVERED" | "ERROR";
 interface LineEntry {
   /** Chat the message came from: the answer goes back there. */
   to: string;
+  /** Session the message was routed to: only its session-idle answers this entry. */
+  sessionId: string;
   /** When the message arrived; an entry older than the retention window is no answer target. */
   createdAt: number;
   /** Last change: the retention window counts from here. */
@@ -143,11 +147,11 @@ function saveEntries(file: string, entries: LineEntries, now: number): void {
   writeSecureJson(file, { entries });
 }
 
-/** Adds a waiting message; false when the message id is already an entry (a redelivered event). */
-function addEntry(file: string, id: string, to: string, now: number): boolean {
+/** Adds a waiting message routed to `sessionId`; false when the message id is already an entry (a redelivered event). */
+function addEntry(file: string, id: string, to: string, sessionId: string, now: number): boolean {
   const entries = readEntries(file);
   if (ownEntry(entries, id)) return false;
-  entries[id] = { to, createdAt: now, updatedAt: now, state: "PENDING", buttonShown: false };
+  entries[id] = { to, sessionId, createdAt: now, updatedAt: now, state: "PENDING", buttonShown: false };
   saveEntries(file, entries, now);
   return true;
 }
@@ -172,10 +176,13 @@ function claimAnswer(file: string, id: string, now: number): LineEntry | undefin
   return entry;
 }
 
-/** The oldest message still waiting for its answer; a message older than the retention window is no answer target. */
-function oldestPending(entries: LineEntries, now: number): [string, LineEntry] | undefined {
+/**
+ * The oldest message of `sessionId` still waiting for its answer; a message older than the retention window is no answer
+ * target.
+ */
+function oldestPending(entries: LineEntries, now: number, sessionId: string): [string, LineEntry] | undefined {
   return Object.entries(entries)
-    .filter(([, entry]) => entry.state === "PENDING" && now - entry.createdAt <= ENTRY_RETENTION_MS)
+    .filter(([, entry]) => entry.state === "PENDING" && entry.sessionId === sessionId && now - entry.createdAt <= ENTRY_RETENTION_MS)
     .sort((a, b) => a[1].createdAt - b[1].createdAt)[0];
 }
 
@@ -252,8 +259,9 @@ async function replyText(ctx: LineContext, replyToken: string, text: string): Pr
 }
 
 /**
- * Send a notification. A session-idle answer goes to the oldest waiting message; everything else goes to the home
- * channel. An answer whose reply token has expired and whose button was never shown is pushed at once.
+ * Send a notification. A session-idle answer goes to the oldest waiting message of its own session. Everything else,
+ * and a session with no waiting message, goes to the home channel. An answer whose reply token has expired and whose
+ * button was never shown is pushed at once.
  */
 export async function sendLine(
   payload: NotificationPayload,
@@ -270,7 +278,7 @@ export async function sendLine(
   const ctx: LineContext = { accessToken: settings.accessToken, fetchImpl, stateFile, now, log: () => {} };
 
   const at = now();
-  const waiting = payload.event === "session-idle" ? oldestPending(readEntries(stateFile), at) : undefined;
+  const waiting = payload.event === "session-idle" ? oldestPending(readEntries(stateFile), at, payload.sessionId) : undefined;
   if (waiting) {
     const [id, entry] = waiting;
     updateEntry(stateFile, id, at, (current) => {
@@ -330,7 +338,15 @@ interface ListenerContext extends LineContext {
   tokens: Map<string, HeldToken>;
 }
 
-function handleMessage(ctx: ListenerContext, event: LineEvent): void {
+/** The session the daemon routed an accepted message to; undefined when it did not accept the message or names no session. */
+function acceptedSession(result: unknown): string | undefined {
+  if (typeof result !== "object" || result === null) return undefined;
+  const { accepted, sessionId } = result as { accepted?: unknown; sessionId?: unknown };
+  return accepted === true && typeof sessionId === "string" ? sessionId : undefined;
+}
+
+/** Hands a text message to the daemon. A waiting entry is made only when the daemon accepted it into a route. */
+async function handleMessage(ctx: ListenerContext, event: LineEvent): Promise<void> {
   const message = event.message;
   if (message?.type !== "text" || typeof message.id !== "string" || typeof message.text !== "string") return;
   const chat = chatOf(event.source);
@@ -341,10 +357,13 @@ function handleMessage(ctx: ListenerContext, event: LineEvent): void {
     return;
   }
   const now = ctx.now();
-  if (event.replyToken !== undefined && ctx.senderAllowed(senderId) && addEntry(ctx.stateFile, message.id, chat, now)) {
+  const sessionId = acceptedSession(
+    await ctx.onMessage({ platform: "line", chat, senderId, sender: senderId, messageId: message.id, text: message.text }),
+  );
+  if (sessionId === undefined || event.replyToken === undefined || !ctx.senderAllowed(senderId)) return;
+  if (addEntry(ctx.stateFile, message.id, chat, sessionId, now)) {
     ctx.tokens.set(message.id, { token: event.replyToken, receivedAt: now });
   }
-  ctx.onMessage({ platform: "line", chat, senderId, sender: senderId, messageId: message.id, text: message.text });
 }
 
 async function handlePostback(ctx: ListenerContext, event: LineEvent): Promise<void> {
@@ -429,7 +448,7 @@ function receiveWebhook(
       if (typeof value !== "object" || value === null) continue;
       const event = value as LineEvent;
       try {
-        if (event.type === "message") handleMessage(ctx, event);
+        if (event.type === "message") await handleMessage(ctx, event);
         else if (event.type === "postback") await handlePostback(ctx, event);
       } catch (error) {
         ctx.log(`ERROR: LINE event failed: ${String(error)}`);

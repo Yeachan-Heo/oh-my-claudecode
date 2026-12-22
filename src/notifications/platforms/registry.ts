@@ -8,8 +8,18 @@ import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import { BUILTIN_PLATFORM_ADAPTERS } from "./builtin.js";
 
-/** Receives one inbound message. The caller applies the sender gate, deduplication and routing. */
-export type InboundHandler = (message: InboundMessage) => void;
+/** What became of one inbound message: accepted when a route or a reply took it, with the session it went to when known. */
+export interface InboundDisposition {
+  accepted: boolean;
+  sessionId?: string;
+}
+
+/**
+ * Receives one inbound message and returns what became of it: an InboundDisposition, or a promise of one. The caller
+ * applies the sender gate, deduplication and routing. An adapter that does not need the result ignores it. The return
+ * type is unknown so that any handler still fits; an adapter checks the value it gets back before it relies on it.
+ */
+export type InboundHandler = (message: InboundMessage) => unknown;
 
 export interface PlatformAdapter {
   /** Platform id: the value of the route `platform` field and of the notification platform name. */
