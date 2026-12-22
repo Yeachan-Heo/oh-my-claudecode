@@ -505,6 +505,28 @@ The setup skill (`/omc-setup`) asks the same question once. The setting is the `
 
 The star line is shown only by the plugin's session-start hook, and only in a directory that has an OMC workspace. A session in a directory without one, and the standalone hook template that `omc install` copies to `~/.claude/hooks`, do not show it.
 
+### X Mention Adapter (reply routing)
+
+The reply-listener daemon can answer mentions of a bot account on X. It is configured under `notifications.reply.x` and is off unless `enabled` is `true`. Every `pollIntervalMs` the daemon reads the new mentions of the bot, runs `claude -p` for each one allowed, and posts the answer as a reply. A long answer is posted as a chain of replies, each part at most 280 characters by X's weighted count: CJK characters, emoji and arrows weigh 2, and a URL weighs 23.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `botUserId` | required | Numeric id of the bot account |
+| `accessToken` | required | OAuth2 user token with `tweet.read`, `tweet.write`, `users.read` and `offline.access`. It is sent only to the X API and never logged |
+| `allowFrom` | required, at least one id | Numeric ids of the owner's accounts. Their mentions run with the owner's tools in the owner's home directory and resume the owner's session |
+| `dailyReadLimit` | `100` | Reads of the mentions endpoint per day. Every page read counts, the failed ones too |
+| `guests.enabled` | `false` | Answer mentions from other authors |
+| `guests.perAuthorPerDay` | `5` | Answers per other author per day |
+| `pollIntervalMs` | `900000` | Time between two polls |
+
+An author who is not in `allowFrom` gets an isolated run only when `guests.enabled` is `true`. An isolated run has no tools, no MCP servers, no settings files, no `CLAUDE.md`, no OMC hooks and no slash commands. It keeps no session on disk, and its prompt goes on stdin, so no text of the post is read as a command-line option. In the prompt, `@` is written as the fullwidth `＠`, so a post cannot pull a file into the run with `@path`.
+
+The owner's mention that quotes or replies to a post by someone else also runs isolated, and keeps no session. An owner's reply to an answer the bot posted from an owner's run keeps the tools. An answer posted from an isolated run does not count as the owner's, so a reply to it runs isolated too.
+
+Risks of guest mode: every guest answer is a public reply. An isolated run cannot read the owner's files or settings, but it still writes whatever text the post asks for. Keep `guests.perAuthorPerDay` low, and leave `guests.enabled` off unless you need guests.
+
+A failed run posts nothing and logs `[x-poll] agent run failed: <reason>` with the reason only: the exit code, `timeout`, a spawn error code, `unreadable output` or `no result text`.
+
 ### Stop Callback Notification Tags
 
 Configure tags for Telegram/Discord stop callbacks with `omc config-stop-callback`.
