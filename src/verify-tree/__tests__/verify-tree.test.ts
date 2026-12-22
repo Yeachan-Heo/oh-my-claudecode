@@ -114,6 +114,16 @@ describe('verify tree check', () => {
     expect(exitCodeFor(result, true)).toBe(3);
   });
 
+  it('fails a named test whose file failed before the test ran, with no assertion for it (exit 1)', () => {
+    const tree = loadUltragoalTree();
+    const refs = testRefs(tree);
+    const { file } = splitTestRef(refs[0]);
+    const report: VitestReport = { testResults: [{ name: join(REPO_ROOT, file), status: 'failed', assertionResults: [] }] };
+    const result = evaluateTree(tree, report);
+    expect(result.verdict).toBe('failed');
+    expect(exitCodeFor(result, false)).toBe(1);
+  });
+
   it('reports a node whose only evidence is not_applicable as not_applicable (exit 0)', () => {
     const tree = parseVerifyTree({
       version: 1,

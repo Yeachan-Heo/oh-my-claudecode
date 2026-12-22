@@ -6,6 +6,7 @@ export type Verdict = 'passed' | 'failed' | 'evidence_unavailable' | 'not_applic
 export interface VitestReport {
   testResults?: Array<{
     name?: string;
+    status?: string;
     assertionResults?: Array<{ title?: string; fullName?: string; status?: string }>;
   }>;
 }
@@ -42,15 +43,19 @@ function testVerdict(ref: string, report: VitestReport | undefined): Verdict {
   if (!report) return 'evidence_unavailable';
   const { file, name } = splitTestRef(ref);
   const statuses: string[] = [];
+  let suiteFailed = false;
   for (const suite of report.testResults ?? []) {
     const path = (suite.name ?? '').replace(/\\/g, '/');
     if (path !== file && !path.endsWith(`/${file}`)) continue;
+    if (suite.status === 'failed') suiteFailed = true;
     for (const assertion of suite.assertionResults ?? []) {
       if (assertion.fullName === name || assertion.title === name) statuses.push(assertion.status ?? '');
     }
   }
   if (statuses.includes('failed')) return 'failed';
   if (statuses.includes('passed')) return 'passed';
+  // A file that failed before its tests ran (an import error, say) reports no assertion for the named test.
+  if (suiteFailed) return 'failed';
   return 'evidence_unavailable';
 }
 
