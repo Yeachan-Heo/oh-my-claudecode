@@ -31,6 +31,7 @@ import type {
 
 import {
   parseMentionAllowedMentions,
+  validateMention,
   validateSlackMention,
   validateSlackChannel,
   validateSlackUsername,
@@ -133,6 +134,15 @@ function getTelegramProxyUrl(): URL | undefined {
   }
 }
 
+/** Decodes a proxy URL credential; a bare '%' that is not an escape is kept as typed. */
+function decodeProxyCredential(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function createTelegramProxyConnection(
   proxyUrl: URL,
   timeoutMs: number = SEND_TIMEOUT_MS,
@@ -141,12 +151,17 @@ function createTelegramProxyConnection(
     _options: unknown,
     callback: (err: Error | null, socket?: Socket) => void,
   ) => {
-    const proxyHost = proxyUrl.hostname;
+    // URL.hostname keeps the brackets of an IPv6 literal; the socket needs them without.
+    const proxyHost = proxyUrl.hostname.replace(/^\[(.*)\]$/, "$1");
     const proxyPort = Number(
       proxyUrl.port || (proxyUrl.protocol === "https:" ? 443 : 80),
     );
     const connectSocket = proxyUrl.protocol === "https:"
-      ? tlsConnect({ host: proxyHost, port: proxyPort, servername: proxyHost })
+      ? tlsConnect({
+        host: proxyHost,
+        port: proxyPort,
+        servername: proxyHost.includes(":") ? undefined : proxyHost,
+      })
       : netConnect({ host: proxyHost, port: proxyPort });
 
     let tlsSocket: Socket | undefined;
@@ -167,7 +182,7 @@ function createTelegramProxyConnection(
     connectSocket.once(proxyUrl.protocol === "https:" ? "secureConnect" : "connect", () => {
       const auth = proxyUrl.username || proxyUrl.password
         ? `Proxy-Authorization: Basic ${Buffer.from(
-            `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`,
+            `${decodeProxyCredential(proxyUrl.username)}:${decodeProxyCredential(proxyUrl.password)}`,
           ).toString("base64")}\r\n`
         : "";
       connectSocket.write(
@@ -257,11 +272,13 @@ function telegramRequestOptions(
  */
 function composeDiscordContent(
   message: string,
-  mention: string | undefined,
+  rawMention: string | undefined,
 ): {
   content: string;
   allowed_mentions: { parse: string[]; users?: string[]; roles?: string[] };
 } {
+  // Re-validate here: callers may pass a mention that never went through config.ts.
+  const mention = validateMention(rawMention);
   const mentionParsed = parseMentionAllowedMentions(mention);
   const allowed_mentions = {
     parse: [] as string[], // disable implicit @everyone/@here
@@ -727,6 +744,9 @@ async function uploadTelegramFile(
   const tail = Buffer.from(`\r\n--${boundary}--\r\n`, "utf-8");
 
   return new Promise<NotificationResult>((resolve) => {
+    let settled = false;
+    let fileSent = false;
+
     const req = httpsRequest(
       telegramRequestOptions(
         head.length + size + tail.length,
@@ -747,7 +767,7 @@ async function uploadTelegramFile(
             } catch {
               // Non-fatal: the file was sent, only the message id is lost
             }
-            resolve({ platform: "telegram", success: true, messageId });
+            finish({ platform: "telegram", success: true, messageId });
             return;
           }
           let description: string | undefined;
@@ -757,7 +777,7 @@ async function uploadTelegramFile(
           } catch {
             // Keep the status line only
           }
-          resolve(fail(`HTTP ${res.statusCode}${description ? `: ${description}` : ""}`));
+          finish(fail(`HTTP ${res.statusCode}${description ? `: ${description}` : ""}`));
         });
       },
     );
@@ -770,19 +790,25 @@ async function uploadTelegramFile(
       readBytes += Buffer.byteLength(chunk);
     });
 
-    req.on("error", (e) => {
+    function finish(result: NotificationResult): void {
+      if (settled) return;
+      settled = true;
       fileStream.destroy();
-      resolve(fail(e.message));
+      if (!fileSent) req.destroy();
+      resolve(result);
+    }
+
+    req.on("error", (e) => {
+      finish(fail(e.message));
     });
     req.on("timeout", () => {
-      fileStream.destroy();
       req.destroy();
-      resolve(fail("Request timeout"));
+      finish(fail("Request timeout"));
     });
     // A response that ends before its body is complete never emits end: resolve on the abort instead.
     const onResponseAborted = (): void => {
       req.destroy();
-      resolve(fail("Response aborted"));
+      finish(fail("Response aborted"));
     };
     req.on("response", (res) => {
       res.on("aborted", onResponseAborted);
@@ -794,16 +820,18 @@ async function uploadTelegramFile(
 
     fileStream.on("error", (e) => {
       req.destroy();
-      resolve(fail(`Cannot read file (${(e as NodeJS.ErrnoException).code ?? "unknown"})`));
+      finish(fail(`Cannot read file (${(e as NodeJS.ErrnoException).code ?? "unknown"})`));
     });
     fileStream.on("end", () => {
+      if (settled) return;
       // The file changed size between the stat and the read: the declared Content-Length would not match the body.
       if (readBytes !== size) {
         req.destroy();
-        resolve(fail("File changed while reading"));
+        finish(fail("File changed while reading"));
         return;
       }
       // The upload is done. Telegram can take longer than the idle limit to answer a large document.
+      fileSent = true;
       req.setTimeout(DOCUMENT_RESPONSE_TIMEOUT_MS);
       req.end(tail);
     });
@@ -1130,6 +1158,9 @@ export function getEffectivePlatformConfig<T>(
 /**
  * Dispatch notifications to all enabled platforms for an event.
  *
+ * When platforms is given (a list or a set), only those platforms are sent to,
+ * even if other platforms are enabled in the config.
+ *
  * Runs all sends in parallel with an overall timeout.
  * Individual failures don't block other platforms.
  */
@@ -1139,11 +1170,12 @@ export async function dispatchNotifications(
   payload: NotificationPayload,
   platformMessages?: Map<NotificationPlatform, string>,
   /** When given, only these platforms are sent to; omitted means every configured platform. */
-  platforms?: readonly NotificationPlatform[],
+  platforms?: readonly NotificationPlatform[] | ReadonlySet<NotificationPlatform>,
 ): Promise<DispatchResult> {
   const promises: Promise<NotificationResult>[] = [];
   const allowed = (platform: NotificationPlatform): boolean =>
-    !platforms || platforms.includes(platform);
+    !platforms ||
+    (platforms instanceof Set ? platforms.has(platform) : (platforms as readonly NotificationPlatform[]).includes(platform));
 
   /** Get payload for a platform, using per-platform message if available. */
   const payloadFor = (platform: NotificationPlatform): NotificationPayload =>

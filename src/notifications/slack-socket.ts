@@ -131,10 +131,12 @@ export function isTimestampValid(
   timestamp: string,
   maxAgeSeconds: number = MAX_TIMESTAMP_AGE_SECONDS,
 ): boolean {
-  const requestTime = parseInt(timestamp, 10);
-  if (isNaN(requestTime)) {
+  // Digits only: parseInt would accept trailing text such as "123:extra" and
+  // return 123, which lets a shifted body reuse the signed base string.
+  if (!/^\d+$/.test(timestamp)) {
     return false;
   }
+  const requestTime = parseInt(timestamp, 10);
 
   const now = Math.floor(Date.now() / 1000);
   return Math.abs(now - requestTime) <= maxAgeSeconds;

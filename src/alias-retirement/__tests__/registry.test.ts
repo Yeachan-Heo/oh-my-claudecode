@@ -64,7 +64,7 @@ describe('alias-retirement registry', () => {
     }
   });
 
-  it('built-in loader exposes 128 entries (126 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+  it('built-in loader exposes 121 entries (119 canonical + 2 aliases) after the 5.0.0 retirement', () => {
     // This is the baseline that retirement must not silently change without an eligibility receipt.
     // Raised 37 -> 40 canonical when execute/review/research shipped as real
     // skill directories; this is an addition, not an alias retirement.
@@ -116,27 +116,23 @@ describe('alias-retirement registry', () => {
     // learn-codebase, beads, doc-sync, release-watch, plan-clusters,
     // design-audit, pathfinder and screenpipe shipped as real skill
     // directories; additions, not alias retirements.
-    // Raised 111 -> 112 canonical when guard shipped as a real skill directory;
-    // an addition, not an alias retirement.
-    // Raised 112 -> 116 canonical when aside, ui-design-qa, import-session and
-    // migrate-config shipped as real skill directories; additions, not alias
-    // retirements.
-    // Raised 116 -> 117 canonical when streamdeck-cmux shipped as a real skill
-    // directory; an addition, not an alias retirement.
-    // Raised 117 -> 118 canonical when session-audit shipped as a real skill
-    // directory; an addition, not an alias retirement.
-    // Raised 118 -> 119 canonical when annotate shipped as a real skill directory; an addition, not an alias retirement.
-    // Raised 119 -> 120 canonical when webchat shipped as a real skill directory; an addition, not an alias retirement.
-    // Raised 120 -> 123 canonical when the instructions-promote, manual mcp-call and manual verify-pr skills
-    // shipped as real skill directories; additions, not alias retirements.
-    // Raised 123 -> 126 canonical when mem-search (manual skill), pr-reviewers and
-    // follow-through (manual skill) shipped as real skill directories; additions,
-    // not alias retirements.
+    // Raised 111 -> 118 canonical when compress-file, design-lineage, issues and
+    // guard shipped as real skill directories; additions, not alias retirements.
+    // Raised 118 -> 120 canonical when instructions-promote, session-audit shipped as real skill
+    // directories; additions, not alias retirements.
+    // Raised 114 -> 118 canonical when the manual mcp-call skill shipped as a real
+    // skill directory; an addition, not an alias retirement.
+    // Raised 129 -> 116 canonical when the manual verify-pr skill shipped as a real
+    // skill directory; an addition, not an alias retirement.
+    // Raised 115 -> 129 canonical when annotate, aside, follow-through,
+    // import-session, mem-search, migrate-config, pr-reviewers, streamdeck-cmux,
+    // ui-design-qa, webchat shipped as real skill directories; additions, not
+    // alias retirements.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(128);
+    expect(all).toHaveLength(121);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(126);
+    expect(canonical).toHaveLength(119);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

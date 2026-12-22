@@ -589,8 +589,8 @@ describe("reply-listener", () => {
       );
 
       expect(configSource).toContain("discordMention");
-      // Should read mention from discordBotConfig
-      expect(configSource).toContain("discordBotConfig?.mention");
+      // Should read mention from discordBotConfig (only when that platform is enabled)
+      expect(configSource).toContain("discordBotConfig.mention");
     });
 
     it("Telegram feedback does not include Discord mention", () => {

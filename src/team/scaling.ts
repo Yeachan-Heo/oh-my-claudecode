@@ -19,6 +19,7 @@ import {
   buildWorkerArgv,
   clearResolvedPathCache,
   getWorkerEnv as getModelWorkerEnv,
+  withPrFlowEnv,
   resolveDefaultWorkerModel,
   assertHeadlessSupported,
   removeWorkerContainer,
@@ -99,6 +100,10 @@ import {
   teamStateRoot as resolveTeamStateRoot,
 } from "./state-paths.js";
 import { writeWorkerOverlay } from "./worker-bootstrap.js";
+import {
+  prFlowPublishBase,
+  shouldInjectContract,
+} from "./cli-worker-contract.js";
 import {
   ensureWorkerWorktree,
   installWorktreeRootAgents,
@@ -980,7 +985,11 @@ export async function scaleUpOwned(
                 }
               }
               if (cleaned) cleanedWorktrees.add(worker.name);
-              if (!cleaned || existsSync(worker.worktree_path))
+              if (
+                !cleaned ||
+                (worker.worktree_created === true &&
+                  existsSync(worker.worktree_path))
+              )
                 cleanupFailures.push(
                   `${worker.name}:worktree:${worker.worktree_path}`,
                 );
@@ -1008,7 +1017,7 @@ export async function scaleUpOwned(
                 /* retry */
               }
             }
-            if (!cleaned || existsSync(pending.path))
+            if (!cleaned || (pending.created && existsSync(pending.path)))
               cleanupFailures.push(
                 `${pending.workerName}:pending-worktree:${pending.path}`,
               );
@@ -1303,16 +1312,19 @@ export async function scaleUpOwned(
           await mkdir(workerDirPath, { recursive: true });
           let worktree: ReturnType<typeof ensureWorkerWorktree> = null;
           if (worktreeMode !== "disabled") {
+            const worktreePath = join(
+              getOmcRoot(leaderCwd),
+              "team",
+              sanitized,
+              "worktrees",
+              workerName,
+            );
+            // A path that already exists was not made by this scale-up: when
+            // ensureWorkerWorktree refuses it, rollback must not remove it.
             const pending = {
               workerName,
-              created: true,
-              path: join(
-                getOmcRoot(leaderCwd),
-                "team",
-                sanitized,
-                "worktrees",
-                workerName,
-              ),
+              created: !existsSync(worktreePath),
+              path: worktreePath,
             };
             pendingWorktrees.push(pending);
             worktree = ensureWorkerWorktree(sanitized, workerName, leaderCwd, {
@@ -1450,7 +1462,7 @@ export async function scaleUpOwned(
               sanitized,
               workerName,
               workerAgentType,
-              env,
+              withPrFlowEnv(env, config.pr_flow_base_branch),
               canonical && hasExplicitOwnedRole ? canonical : undefined,
             ),
             ...cliHomeEnv(workerCliHome),
@@ -1478,6 +1490,13 @@ export async function scaleUpOwned(
                 })),
                 cwd: leaderCwd,
                 instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
+                // A reviewer role gets no publication step, as at team start (runtime-v2 startTeamV2 and spawnV2Worker).
+                ...(prFlowPublishBase(canonical, config.pr_flow_base_branch) !== undefined
+                  ? { prFlowBaseBranch: config.pr_flow_base_branch }
+                  : {}),
+                ...(canonical && shouldInjectContract(canonical, workerAgentType)
+                  ? { reviewerRole: true }
+                  : {}),
               };
               const overlayPath = await writeWorkerOverlay(workerOverlayParams);
               const overlayContent = await readFile(overlayPath, "utf-8");
@@ -2545,16 +2564,21 @@ export async function scaleDownOwned(
           ? await getOwnedWorkerLiveness(initialOwnership)
           : "unknown";
         let paneOwnership: WorkerPaneOwnership | null = null;
-        if (initialPaneLiveness !== "dead") {
+        // A dead Herdr agent does not prove its tab is closed (the agent
+        // inventory lists live agents only), so its pane is adopted too. For a
+        // dead agent a refused adoption is not a failure: the tab may be gone.
+        const herdrPane =
+          providerForTeamTarget(config.tmux_session, paneId) === "herdr";
+        if (initialPaneLiveness !== "dead" || herdrPane) {
           const ownershipResult = await adoptWorkerPaneOwnership(
             workerPaneOwnershipInput(config, worker.name, paneId),
           );
-          if (!ownershipResult.ok) {
+          if (!ownershipResult.ok && initialPaneLiveness !== "dead") {
             const reason = `pane_cleanup_failed:${worker.name}:${ownershipResult.reason}`;
             await markScaleDownFailed(reason);
             return { ok: false, error: reason };
           }
-          paneOwnership = ownershipResult.ownership;
+          if (ownershipResult.ok) paneOwnership = ownershipResult.ownership;
         }
         // Opt-in tree kill: read once more before the provider is ended, for what the worker started after the read before the drain request.
         const earlyPaneTree = earlyPaneTrees.get(worker.name);
