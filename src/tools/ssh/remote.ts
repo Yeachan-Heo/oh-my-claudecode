@@ -6,7 +6,8 @@
  * outside_root. Writes go to a temporary file in the same directory followed by a rename, and keep the owner, group and
  * mode of the file they replace. A write into a .git directory, or into the metadata directory that a .git link or gitdir file in the
  * root points to, is refused. Search reads git's file list only from the repository whose .git is the nearest one at or above the
- * root, and only when that .git is a real directory owned by the account that runs the program. Needs a POSIX shell and python3 on the host.
+ * root, and only when that .git is a real directory owned by the account that runs the program. A root that the repository itself
+ * ignores is walked as plain files. Needs a POSIX shell and python3 on the host.
  */
 
 const PROGRAM = String.raw`
@@ -314,25 +315,35 @@ def git_repository(root):
         candidate = parent
 
 
-def git_files(root):
-    # Inside a repository, ls-files lists the files under root and honours every .gitignore from the repository's top level down
-    # to root. The git directory and the work tree are given explicitly. Outside a repository it is not run and
-    # the caller walks the tree. The repository's config cannot run a command here: core.fsmonitor and the hooks are overridden
-    # for this call only, and missing objects are not fetched lazily.
-    repository = git_repository(root)
-    if repository is None:
-        return None
+def run_git(repository, cwd, args):
+    # Git runs in cwd, with the git directory and the work tree of the repository named explicitly. The repository's config cannot
+    # run a command here: core.fsmonitor and the hooks are overridden for this call only, and missing objects are not fetched lazily.
     env = dict(os.environ, GIT_NO_LAZY_FETCH='1')
     try:
-        done = subprocess.run(
-            ['git', '-C', root, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '--git-dir=' + os.path.join(repository, '.git'), '--work-tree=' + repository, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+        return subprocess.run(
+            ['git', '-C', cwd, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '--git-dir=' + os.path.join(repository, '.git'), '--work-tree=' + repository] + args,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
         )
     except OSError:
         return None
-    if done.returncode != 0:
+
+
+def git_files(root):
+    # Inside a repository, ls-files lists the files under root and honours every .gitignore from the repository's top level down
+    # to root. Outside a repository it is not run and the caller walks the tree. A root that the repository itself ignores is walked
+    # too: the caller asked for that root, so a rule above it does not decide what is searched. Any git error walks the tree as well.
+    repository = git_repository(root)
+    if repository is None:
+        return None
+    if root != repository:
+        # check-ignore exits 0 when a rule ignores the path (a leading directory counts), and 1 when none does.
+        ignored = run_git(repository, repository, ['check-ignore', '-q', '--no-index', '--', os.path.relpath(root, repository)])
+        if ignored is None or ignored.returncode != 1:
+            return None
+    done = run_git(repository, root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'])
+    if done is None or done.returncode != 0:
         return None
     return [name for name in done.stdout.decode('utf-8', 'surrogateescape').split('\0') if name]
 
@@ -380,11 +391,16 @@ def op_search(req, root):
             try:
                 path = resolve_path(root, rel, True)
             except Refusal as refusal:
-                # A link to a directory is listed by git and skipping it loses nothing. Any other entry that is skipped, a directory
-                # such as a submodule or a nested repository (ls-files lists it by its path only), or a path that leaves the root,
-                # makes the result incomplete.
-                if not (refusal.code == 'not_file' and os.path.islink(os.path.join(root, rel))):
-                    incomplete = True
+                # Skipping loses nothing for a link to a directory, nor for a path that git lists and the disk does not hold (a tracked
+                # file removed without git rm, or outside a sparse checkout). Any other entry that is skipped, a directory such as a
+                # submodule or a nested repository (ls-files lists it by its path only), or a path that leaves the root, makes the result
+                # incomplete.
+                if refusal.code == 'not_found' or (refusal.code == 'not_file' and os.path.islink(os.path.join(root, rel))):
+                    continue
+                incomplete = True
+                continue
+            if not os.path.exists(path):
+                # A dangling link inside the root: the link holds no text, and its target is not there.
                 continue
             if not os.path.isfile(path):
                 incomplete = True

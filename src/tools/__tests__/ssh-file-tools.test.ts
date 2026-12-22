@@ -39,7 +39,7 @@ const FILE_TOOL_NAMES = ['ssh_read', 'ssh_write', 'ssh_edit', 'ssh_search'];
 const posix = process.platform !== 'win32';
 const MIB = 1024 * 1024;
 // A group the test user belongs to besides its own: a file owned by the user can be moved to it, and it is the group an edit must keep.
-const supplementaryGroup = posix ? process.getgroups().find((gid) => gid !== process.getegid()) : undefined;
+const supplementaryGroup = posix ? (process.getgroups?.() ?? []).find((gid) => gid !== process.getegid?.()) : undefined;
 
 let base: string;
 let rootDir: string;
@@ -446,6 +446,49 @@ describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
     expect(result.content[0].text).not.toContain('node_modules');
   });
 
+  it('searches a root that the repository ignores, two levels below its top', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: base });
+    writeFileSync(join(base, '.gitignore'), 'vendor/\n');
+    const deep = join(base, 'vendor', 'web');
+    mkdirSync(join(deep, 'src'), { recursive: true });
+    writeFileSync(join(deep, 'src', 'app.txt'), 'needle here\n');
+    registerHosts([{ name: 'prod', host: 'example.com', root: deep }]);
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('src/app.txt:1: needle here');
+    expect(result.content[0].text).toContain('incomplete: false');
+  });
+
+  it('does not report incomplete for a tracked file that is gone from the disk', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: rootDir });
+    writeFileSync(join(rootDir, 'kept.txt'), 'needle kept\n');
+    writeFileSync(join(rootDir, 'gone.txt'), 'needle gone\n');
+    execFileSync('git', ['add', '-A'], { cwd: rootDir });
+    rmSync(join(rootDir, 'gone.txt'));
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('kept.txt:1: needle kept');
+    expect(result.content[0].text).not.toContain('gone.txt');
+    expect(result.content[0].text).toContain('incomplete: false');
+  });
+
+  it('does not report incomplete for a dangling link inside the root', async () => {
+    symlinkSync('missing.txt', join(rootDir, 'dangling.txt'));
+    writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('app.txt:1: needle here');
+    expect(result.content[0].text).toContain('incomplete: false');
+  });
+
+  it('reports incomplete for a dangling link that points outside the root', async () => {
+    symlinkSync(join(base, 'missing-outside.txt'), join(rootDir, 'dangling-out.txt'));
+    writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.content[0].text).toContain('app.txt:1: needle here');
+    expect(result.content[0].text).toContain('incomplete: true');
+  });
+
   it('reports incomplete when an entry leaves the root through a link, and does not read it', async () => {
     writeFileSync(join(base, 'outside.txt'), 'needle outside\n');
     symlinkSync(join(base, 'outside.txt'), join(rootDir, 'out-link.txt'));
@@ -481,7 +524,7 @@ describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
     writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$@" >> '${gitLog}'\nexit 0\n`);
     chmodSync(join(bin, 'git'), 0o755);
     // The program runs as an account other than the one that owns the .git directory.
-    stubRemotePython(`import os; os.geteuid = lambda: ${process.geteuid() + 1}`);
+    stubRemotePython(`import os; os.geteuid = lambda: ${(process.geteuid?.() ?? 0) + 1}`);
     // Control: a command run remotely reaches the git stub, so an empty log after the search means no git ran.
     execFileSync(join(bin, 'ssh'), ['--', 'prod', 'git control']);
     expect(readFileSync(gitLog, 'utf8')).toBe('control\n');
