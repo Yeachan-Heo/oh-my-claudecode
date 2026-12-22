@@ -43,10 +43,15 @@ async function declarationStarts(relPath: string, content: string): Promise<Set<
   const language = LANGUAGES[extname(relPath).toLowerCase()];
   if (!language) return starts;
   const sg = await getSgModule();
-  if (!sg) return starts;
-  const root = sg.parse(sg.Lang[language.lang], content).root();
-  for (const node of root.findAll({ rule: { any: language.kinds.map((kind) => ({ kind })) } })) {
-    starts.add(node.range().start.line);
+  // A grammar this ast-grep build does not have, or a file it cannot parse, is cut by lines like a language without a parser.
+  if (!sg || sg.Lang[language.lang] === undefined) return starts;
+  try {
+    const root = sg.parse(sg.Lang[language.lang], content).root();
+    for (const node of root.findAll({ rule: { any: language.kinds.map((kind) => ({ kind })) } })) {
+      starts.add(node.range().start.line);
+    }
+  } catch {
+    return new Set<number>();
   }
   return starts;
 }
@@ -78,8 +83,11 @@ export async function chunkSource(relPath: string, content: string): Promise<Chu
         current.text += rest;
         rest = '';
       } else {
-        current.text += rest.slice(0, room);
-        rest = rest.slice(room);
+        // A cut never splits a surrogate pair: a high surrogate at the cut goes to the next chunk.
+        const last = rest.charCodeAt(room - 1);
+        const take = room > 1 && last >= 0xd800 && last <= 0xdbff ? room - 1 : room;
+        current.text += rest.slice(0, take);
+        rest = rest.slice(take);
         chunks.push(current);
         current = null;
       }

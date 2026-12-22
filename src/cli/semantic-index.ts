@@ -8,7 +8,7 @@ import { Command } from 'commander';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { semanticIndexEnabled, readSemanticConfig } from '../features/semantic-index/config.js';
 import { isBuildRunning, takeBuildLock } from '../features/semantic-index/build-lock.js';
-import { buildIndex, clearIndex, indexStatus } from '../features/semantic-index/indexer.js';
+import { buildIndex, clearIndex, indexStatus, type IndexStatus } from '../features/semantic-index/indexer.js';
 import { clearAutoBuildError, readAutoBuildError, semanticIndexDbPath } from '../features/semantic-index/store.js';
 
 export interface IndexCommandResult {
@@ -50,7 +50,13 @@ export async function runIndexBuild(root: string, env: NodeJS.ProcessEnv = proce
 
 export function runIndexStatus(root: string, json: boolean): IndexCommandResult {
   const dbPath = semanticIndexDbPath(root);
-  const status = indexStatus(dbPath);
+  let status: IndexStatus;
+  try {
+    status = indexStatus(dbPath);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return failure(`omc index status: the index at ${dbPath} cannot be read (${reason}). Run omc index clear.`);
+  }
   const autoBuildError = readAutoBuildError(dbPath);
   const building = isBuildRunning(dbPath);
   if (json) {
@@ -78,7 +84,15 @@ export function runIndexStatus(root: string, json: boolean): IndexCommandResult 
 }
 
 export function runIndexClear(root: string): IndexCommandResult {
-  clearIndex(semanticIndexDbPath(root));
+  const dbPath = semanticIndexDbPath(root);
+  // The index is deleted only while no build holds the lock: a running build would keep writing to the deleted file.
+  const release = takeBuildLock(dbPath);
+  if (release === null) return failure('omc index clear: another build is running.');
+  try {
+    clearIndex(dbPath);
+  } finally {
+    release();
+  }
   return { exitCode: 0, stdout: ['Semantic index cleared.'], stderr: [] };
 }
 
