@@ -30,7 +30,7 @@ const LEAD_GATEWAY = {
   OMC_ACCOUNTS_GUARD: '{}',
 };
 const SECRET_NAMES = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_CUSTOM_HEADERS'];
-const SEEN_NAMES = ['CLAUDE_CODE_SUBPROCESS_ENV_SCRUB', 'OMC_CLAUDE_CONFIG_DIR', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL', 'OMC_PROVIDER', 'OMC_ACCOUNT_POOL'];
+const SEEN_NAMES = ['CLAUDE_CODE_SUBPROCESS_ENV_SCRUB', 'OMC_CLAUDE_CONFIG_DIR', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL', 'OMC_PROVIDER', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT'];
 
 // Fake real `claude`: records argv, the names of interest and the secret values (fake.secrets.json, the only file that may hold a token),
 // then runs a hook-like read of the config directory after the scrub has dropped CLAUDE_CONFIG_DIR, as the real scrub does.
@@ -167,6 +167,36 @@ describe.skipIf(process.platform === 'win32')('provider worker of a Claude role 
     const r = f.run();
     expect(r.status).toBe(2);
     expect(r.stderr).toContain('apiKeyHelper');
+    expect(r.called).toBe(false);
+  });
+
+  it('process transport: the gateway keys of the lead environment stay out of the child, which gets the leased token only', () => {
+    const token = 'oauth-fixture-TOKEN-0123456789';
+    const f = fixture([account('sub', { file: keyFile(token) }, { type: 'oauth-token' })], { enabled: true, transport: 'process' });
+    const r = f.run({ ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state });
+    expect(r.status, r.stderr).toBe(0);
+    const seen = f.seen();
+    expect(seen.env.ANTHROPIC_BASE_URL).toBeNull();
+    expect(seen.env.OMC_ACCOUNT_POOL).toBeNull();
+    expect(seen.env.OMC_ALLOW_LOOPBACK_PROXY_PORT).toBeNull();
+    expect(f.secrets().ANTHROPIC_CUSTOM_HEADERS).toBeNull();
+    expect(f.secrets().CLAUDE_CODE_OAUTH_TOKEN).toBe(token);
+  });
+
+  it.each([
+    ['the user settings.local.json', (f) => join(f.home, '.claude', 'settings.local.json'), { apiKeyHelper: '/bin/true' }, 'apiKeyHelper'],
+    ['the user settings.json env block', (f) => join(f.home, '.claude', 'settings.json'), { env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }, 'env.ANTHROPIC_BASE_URL'],
+    ['the project settings.json env block', (f) => join(f.dir, 'work', '.claude', 'settings.json'), { env: { CLAUDE_CODE_OAUTH_TOKEN: 'oauth-fixture-x' } }, 'env.CLAUDE_CODE_OAUTH_TOKEN'],
+    ['the project settings.local.json', (f) => join(f.dir, 'work', '.claude', 'settings.local.json'), { apiKeyHelper: '/bin/true' }, 'apiKeyHelper'],
+  ])('process transport refuses %s with exit 2 and starts no claude; the message names the file and the field only', (_, locate, content, field) => {
+    const f = fixture([account('sub', { file: keyFile('oauth-fixture-TOKEN-0123456789') }, { type: 'oauth-token' })], { enabled: true, transport: 'process' });
+    const target = locate(f);
+    mkdirSync(join(target, '..'), { recursive: true });
+    writeFileSync(target, JSON.stringify(content));
+    const r = f.run();
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain(field);
+    expect(r.stderr).not.toContain('llm.acme.example');
     expect(r.called).toBe(false);
   });
 

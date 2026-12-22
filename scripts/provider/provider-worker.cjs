@@ -34,7 +34,8 @@ const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
-const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
+const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv, withoutGatewayEnv } = require('./lib/env.cjs');
+const { settingsArgFiles, subscriptionSettingsFiles, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
 const { mask } = require('./lib/redact.cjs');
@@ -103,13 +104,6 @@ const startDirect = () => {
 // --settings goes at the end (before `--` when present): the last value of a repeated option wins, so our settings win over the caller's.
 const withSettings = (args, file) => { const k = args.indexOf('--'); return k < 0 ? [...args, '--settings', file] : [...args.slice(0, k), '--settings', file, ...args.slice(k)]; };
 const withFlag = (args, name, value) => { const k = args.indexOf('--'); return k < 0 ? [...args, name, value] : [...args.slice(0, k), name, value, ...args.slice(k)]; };
-// True when a settings file names an apiKeyHelper. A missing file names none; an unreadable or unparsable one throws.
-const apiKeyHelperSet = (file) => {
-  let text;
-  try { text = readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return false; throw e; }
-  const data = JSON.parse(text);
-  return Boolean(data && typeof data === 'object' && data.apiKeyHelper);
-};
 
 // Mode 1: a nested claude inside a provider process (env of the session inherited, including ANTHROPIC_AUTH_TOKEN with the provider key).
 if (env.OMC_PROVIDER_SETTINGS_FILE) {
@@ -539,9 +533,9 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       const filled = (name) => typeof env[name] === 'string' && env[name].trim() !== '';
       const credential = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].find(filled);
       if (credential) refuse(`${credential} is set in the environment and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
-      let helper;
-      try { helper = apiKeyHelperSet(join(configDir, 'settings.json')); } catch { refuse('the worker settings file cannot be read to check for an apiKeyHelper', RESULT.ABORTED_BAD_CONFIG, 2); }
-      if (helper) refuse('an apiKeyHelper is set in the worker settings and would take precedence over the account token of the process transport', RESULT.ABORTED_BAD_CONFIG, 2);
+      // The settings files of the child (user, local, project and the --settings files of its arguments) must not take the token away.
+      const refusal = subscriptionSettingsRefusal(subscriptionSettingsFiles({ configDir, projectDir: gitCwd, settingsFiles: settingsArgFiles(finalArgs) }));
+      if (refusal) refuse(refusal, RESULT.ABORTED_BAD_CONFIG, 2);
     }
     const taken = takeAccount();
     if (!taken.ok) refuse(taken.message, taken.result, 3);
@@ -550,7 +544,9 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     poolEnv.OMC_ACCOUNTS_STATE_DIR = accountsStateDir;
     poolEnv.OMC_ACCOUNTS_WORKER_ID = accountsWorkerId;
   }
-  const childEnv = childEnvFor(token);
+  // The process transport puts the leased token into the child: the gateway keys of this environment would send it through the gateway (or to
+  // another address), so the child takes none of them.
+  const childEnv = poolTransport === 'process' ? withoutGatewayEnv(childEnvFor(token)) : childEnvFor(token);
   // What the wrapper did not carry from the project files, and how many instruction sections it
   // read: in the start row of a provider role, next to the per-file stderr lines above.
   const notCarried = projectRestrictions ? projectRestrictions.skipped.reduce((n, s) => n + s.rules + s.hooks, 0) : 0;
