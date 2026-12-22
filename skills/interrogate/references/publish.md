@@ -1,11 +1,11 @@
 # Publishing findings as inline review comments
 
 `scripts/pr-inline-review.mjs` turns the findings of one interrogation into one pull request review with `event: COMMENT`.
-It writes only with `--post` and `OMC_PR_INLINE_PUBLISH=1`. Without the switch, `--post` exits with code 2 and calls no `gh`.
+It writes only with `--post`, `--approved <payloadSha256>` from the trial, and `OMC_PR_INLINE_PUBLISH=1`. Without the switch, `--post` exits with code 2 and calls no `gh`.
 
 ## Input
 
-A JSON file with `verdict` (text) and `findings` (a list). Each finding has `severity` (`blocker`, `major` or `minor`) and `claim`.
+A JSON file with `verdict` (text), `reviewedSha` (the commit the review ran at: the HEAD recorded in Phase 1 of the interrogation) and `findings` (a list). Each finding has `severity` (`blocker`, `major` or `minor`) and `claim`.
 The other fields are optional text: `location`, `command`, `actualOutput`, `expectedOutput`, `intendedBehavior`.
 `reviewers` is a name or a list of names. A missing field is left out of the comment.
 
@@ -19,7 +19,11 @@ The other fields are optional text: `location`, `command`, `actualOutput`, `expe
 
 ## Head check
 
-The line numbers are those of the PR head. Before anything is scanned or sent, the script requires that `git rev-parse HEAD` equals the `headRefOid` of the pull request, and that no reviewed file has an uncommitted change. A reviewed file is one in the PR diff or named by a published finding; the change is read with `git diff --name-only HEAD` and `git ls-files --others --exclude-standard`. A difference stops the run with exit code 1 and sends nothing. The message says to push the commits, or to check out the PR head and review it. Trial mode runs the same check.
+The line numbers are those of the PR head. Before anything is scanned or sent, the script requires that `reviewedSha` is present and equals the `headRefOid` of the pull request, that `git rev-parse HEAD` equals `headRefOid`, and that no reviewed file has an uncommitted change. A review of an older commit than the PR head is refused: the head is reviewed again first. A reviewed file is one in the PR diff or named by a published finding; the change is read with `git diff --name-only HEAD` and `git ls-files --others --exclude-standard`. A difference stops the run with exit code 1 and sends nothing. Trial mode runs the same check.
+
+## Approval
+
+The trial prints `payloadSha256`: the SHA-256 of the exact JSON payload that would be sent, `null` when nothing is new. `--post` requires `--approved <payloadSha256>` and recomputes the payload from the same findings file and the current state of the PR. It writes only when the hash matches. A new PR head, edited findings, or a change in which findings are already on the PR changes the payload: the run stops with exit code 1 and sends nothing, and the trial is run again.
 
 ## Outbound gate
 

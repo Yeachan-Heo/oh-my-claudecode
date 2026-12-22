@@ -102,6 +102,7 @@ interface Harness {
   gh: (args: Call) => string;
   git: (args: Call) => string;
   baseReview: string | null;
+  head: string;
   repo: { head: string; tracked: string[]; untracked: string[] };
 }
 
@@ -112,7 +113,7 @@ function setup(options: {
   failPost?: boolean;
 }): Harness {
   const dir = mkdtempSync(join(tmpdir(), 'pr-inline-review-'));
-  writeFileSync(join(dir, 'findings.json'), JSON.stringify({ verdict: 'block', findings: options.findings }));
+  writeFileSync(join(dir, 'findings.json'), JSON.stringify({ verdict: 'block', reviewedSha: SHA, findings: options.findings }));
   // The checkout's own REVIEW.md skips everything: the script must not read it.
   writeFileSync(join(dir, 'REVIEW.md'), '# Review\n\n## Skip\n\n- *\n');
   const harness: Harness = {
@@ -120,6 +121,7 @@ function setup(options: {
     calls: [],
     posted: [],
     baseReview: '# Review\n\n## Skip\n\n- src/gen/\n',
+    head: SHA,
     repo: { head: SHA, tracked: [], untracked: [] },
     git: (args: Call): string => {
       if (args[0] === 'rev-parse') return `${harness.repo.head}\n`;
@@ -130,7 +132,7 @@ function setup(options: {
     gh: (args: Call): string => {
       harness.calls.push(args);
       if (args[0] === 'pr' && args[1] === 'diff') return PATCH;
-      if (args[0] === 'pr' && args[1] === 'view') return JSON.stringify({ headRefOid: SHA, baseRefOid: BASE });
+      if (args[0] === 'pr' && args[1] === 'view') return JSON.stringify({ headRefOid: harness.head, baseRefOid: BASE });
       if (args[0] === 'api' && (args[1] ?? '').includes('/contents/REVIEW.md')) {
         if (harness.baseReview === null) throw new Error('gh: Not Found (HTTP 404)');
         return JSON.stringify({ content: Buffer.from(harness.baseReview).toString('base64'), encoding: 'base64' });
@@ -210,6 +212,13 @@ const DELETIONS = [
 
 function writes(harness: Harness): Call[] {
   return harness.calls.filter((call) => call.includes('--method'));
+}
+
+// The trial of the same harness, and the --approved argument that carries its payloadSha256.
+async function approve(harness: Harness, options: { scan?: typeof scanText } = {}): Promise<string[]> {
+  const trial = await run(harness, [], options);
+  expect(trial.code, trial.stderr).toBe(0);
+  return ['--approved', (JSON.parse(trial.stdout) as { payloadSha256: string }).payloadSha256];
 }
 
 describe('pr-inline-review: payload in trial mode', () => {
@@ -309,6 +318,7 @@ describe('pr-inline-review: payload in trial mode', () => {
       join(root, 'findings.json'),
       JSON.stringify({
         verdict: 'block',
+        reviewedSha: SHA,
         findings: [
           { ...BLOCKER, location: `${root}/src/a.ts:12` },
           { ...OFF_DIFF, location: `${root}/src/a.ts:40` },
@@ -376,9 +386,10 @@ describe('pr-inline-review: publication switch', () => {
     expect(harness.calls).toEqual([]);
   });
 
-  it('with the switch on, --post sends one review to pulls/N/reviews', async () => {
+  it('with the switch on, --post sends the approved payload to pulls/N/reviews', async () => {
     const harness = track(setup({ findings: [BLOCKER] }));
-    const result = await run(harness, ['--post'], { env: ENABLED });
+    const approved = await approve(harness);
+    const result = await run(harness, ['--post', ...approved], { env: ENABLED });
     expect(result.code, result.stderr).toBe(0);
     expect(writes(harness)).toHaveLength(1);
     expect(writes(harness)[0].join(' ')).toContain('repos/o/r/pulls/7/reviews');
@@ -415,7 +426,8 @@ describe('pr-inline-review: outbound gate', () => {
   it('a claim with a 40-character commit SHA and no hit goes through', async () => {
     const claim = `Commit ${SHA} changes the parser`;
     const harness = track(setup({ findings: [{ ...BLOCKER, claim }] }));
-    const result = await run(harness, ['--post'], { env: ENABLED, scan: () => [] });
+    const approved = await approve(harness, { scan: () => [] });
+    const result = await run(harness, ['--post', ...approved], { env: ENABLED, scan: () => [] });
     expect(result.code, result.stderr).toBe(0);
     expect(harness.posted).toHaveLength(1);
   });
@@ -491,7 +503,7 @@ describe('pr-inline-review: default outbound gate wiring', () => {
 
   it('the header gate refuses a token in the verdict', async () => {
     const harness = track(setup({ findings: [BLOCKER] }));
-    writeFileSync(join(harness.dir, 'findings.json'), JSON.stringify({ verdict: `block ${GHP}`, findings: [BLOCKER] }));
+    writeFileSync(join(harness.dir, 'findings.json'), JSON.stringify({ verdict: `block ${GHP}`, reviewedSha: SHA, findings: [BLOCKER] }));
     const result = await runDefault(harness, ['--post']);
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('the review header, field verdict');
@@ -500,7 +512,9 @@ describe('pr-inline-review: default outbound gate wiring', () => {
 
   it('clean text passes the real gate, and an org marker in the Claude config directory refuses it', async () => {
     const clean = track(setup({ findings: [BLOCKER, OFF_DIFF, NO_LINE] }));
-    const passed = await runDefault(clean, ['--post']);
+    const trial = await runDefault(clean, []);
+    const approved = (JSON.parse(trial.stdout) as { payloadSha256: string }).payloadSha256;
+    const passed = await runDefault(clean, ['--post', '--approved', approved]);
     expect(passed.code, passed.stderr).toBe(0);
     expect(writes(clean)).toHaveLength(1);
 
@@ -553,7 +567,8 @@ describe('pr-inline-review: PR head and reviewed files', () => {
     const harness = track(setup({ findings: [BLOCKER] }));
     harness.repo.tracked = ['README.md'];
     harness.repo.untracked = ['notes/scratch.txt'];
-    const result = await run(harness, ['--post'], { env: ENABLED });
+    const approved = await approve(harness);
+    const result = await run(harness, ['--post', ...approved], { env: ENABLED });
     expect(result.code, result.stderr).toBe(0);
     expect(writes(harness)).toHaveLength(1);
   });
@@ -585,6 +600,7 @@ describe('pr-inline-review: working-tree paths', () => {
       join(harness.dir, 'findings.json'),
       JSON.stringify({
         verdict: 'block',
+        reviewedSha: SHA,
         findings: [
           { ...BLOCKER, location: `${native}\\src\\a.ts:12` },
           { ...OFF_DIFF, location: `${native}\\src\\a.ts:40` },
@@ -616,6 +632,7 @@ describe('pr-inline-review: working-tree paths', () => {
       join(harness.dir, 'findings.json'),
       JSON.stringify({
         verdict: 'block',
+        reviewedSha: SHA,
         findings: [{ ...BLOCKER, command: `node ${harness.dir}/repro.mjs`, actualOutput: `at ${native}\\src\\a.ts:12` }],
       }),
     );
@@ -636,7 +653,8 @@ describe('pr-inline-review: de-duplication', () => {
       path: 'src/a.ts',
     };
     const harness = track(setup({ findings: [BLOCKER], comments: [existing] }));
-    const result = await run(harness, ['--post'], { env: ENABLED });
+    const approved = await approve(harness);
+    const result = await run(harness, ['--post', ...approved], { env: ENABLED });
     expect(result.code, result.stderr).toBe(0);
     const report = JSON.parse(result.stdout) as { persistent: number; new: number };
     expect(report).toMatchObject({ persistent: 1, new: 0 });
@@ -654,10 +672,127 @@ describe('pr-inline-review: de-duplication', () => {
 describe('pr-inline-review: failed write', () => {
   it('a failed write reports an unknown write state and is not retried', async () => {
     const harness = track(setup({ findings: [BLOCKER], failPost: true }));
-    const result = await run(harness, ['--post'], { env: ENABLED });
+    const approved = await approve(harness);
+    const result = await run(harness, ['--post', ...approved], { env: ENABLED });
     expect(result.code).toBe(1);
     expect(result.stderr).toContain('write state unknown');
     expect(writes(harness)).toHaveLength(1);
+  });
+});
+
+describe('pr-inline-review: reviewed commit and approved payload', () => {
+  const PUSHED = 'b'.repeat(40);
+
+  it('findings reviewed at an older commit than the PR head stop trial and post alike, even after an approved trial', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    const approved = await approve(harness);
+    harness.head = PUSHED;
+    harness.repo.head = PUSHED;
+    const trial = await run(harness, []);
+    expect(trial.code).toBe(1);
+    expect(trial.stdout).toBe('');
+    expect(trial.stderr).toContain('findings were reviewed at 0123456, the PR head is bbbbbbb');
+    const post = await run(harness, ['--post', ...approved], { env: ENABLED });
+    expect(post.code).toBe(1);
+    expect(post.stderr).toContain('were reviewed at 0123456');
+    expect(writes(harness)).toEqual([]);
+  });
+
+  it('a findings file without reviewedSha is refused before any diff or write, in trial and post alike', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    writeFileSync(join(harness.dir, 'findings.json'), JSON.stringify({ verdict: 'block', findings: [BLOCKER] }));
+    const trial = await run(harness, []);
+    expect(trial.code).toBe(1);
+    expect(trial.stdout).toBe('');
+    expect(trial.stderr).toContain('has no reviewedSha');
+    expect(harness.calls.filter((call) => call[0] === 'api' || call[1] === 'diff')).toEqual([]);
+    const post = await run(harness, ['--post', '--approved', 'a'.repeat(64)], { env: ENABLED });
+    expect(post.code).toBe(1);
+    expect(writes(harness)).toEqual([]);
+  });
+
+  it('a commit pushed after the trial, with the findings re-recorded at it, still fails the approved payload', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    const approved = await approve(harness);
+    harness.head = PUSHED;
+    harness.repo.head = PUSHED;
+    writeFileSync(join(harness.dir, 'findings.json'), JSON.stringify({ verdict: 'block', reviewedSha: PUSHED, findings: [BLOCKER] }));
+    const post = await run(harness, ['--post', ...approved], { env: ENABLED });
+    expect(post.code).toBe(1);
+    expect(post.stderr).toContain('differs from the approved trial');
+    expect(writes(harness)).toEqual([]);
+  });
+
+  it('findings edited after the trial change the payload, so --post with the trial hash is refused', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    const approved = await approve(harness);
+    writeFileSync(
+      join(harness.dir, 'findings.json'),
+      JSON.stringify({ verdict: 'block', reviewedSha: SHA, findings: [{ ...BLOCKER, claim: 'Crash on empty input, reworded' }] }),
+    );
+    const post = await run(harness, ['--post', ...approved], { env: ENABLED });
+    expect(post.code).toBe(1);
+    expect(post.stderr).toContain('differs from the approved trial');
+    expect(writes(harness)).toEqual([]);
+  });
+
+  it('--post with the approved hash sends exactly the trial payload', async () => {
+    const harness = track(setup({ findings: [BLOCKER, OFF_DIFF] }));
+    const trial = await run(harness, []);
+    const report = JSON.parse(trial.stdout) as { payloadSha256: string; payload: unknown };
+    expect(report.payloadSha256).toMatch(/^[0-9a-f]{64}$/);
+    const post = await run(harness, ['--post', '--approved', report.payloadSha256], { env: ENABLED });
+    expect(post.code, post.stderr).toBe(0);
+    expect(harness.posted).toEqual([report.payload]);
+  });
+
+  it('--post without --approved sends nothing', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    const result = await run(harness, ['--post'], { env: ENABLED });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('--approved is missing');
+    expect(writes(harness)).toEqual([]);
+  });
+
+  it('a malformed --approved is a usage error and sends nothing', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    const result = await run(harness, ['--post', '--approved', 'not-a-hash'], { env: ENABLED });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('--approved needs');
+    expect(writes(harness)).toEqual([]);
+  });
+});
+
+describe('pr-inline-review: one-word working-tree root', () => {
+  it('a root such as /app is cut only where a whole path starts; a path that merely contains the word keeps it', async () => {
+    const harness = track(setup({ findings: [] }));
+    writeFileSync(
+      join(harness.dir, 'findings.json'),
+      JSON.stringify({
+        verdict: 'block',
+        reviewedSha: SHA,
+        findings: [
+          { ...BLOCKER, command: 'cat src/app/page.tsx', expectedOutput: 'curl localhost:3000/api/app/users', actualOutput: 'read /app/src/a.ts' },
+        ],
+      }),
+    );
+    const out: string[] = [];
+    const code = await runInlineReview([join(harness.dir, 'findings.json'), '--pr', '7', '--repo', 'o/r'], {
+      cwd: '/app',
+      env: {},
+      gh: harness.gh,
+      git: harness.git,
+      scanText: () => [],
+      loadConfig: () => ({ orgMarkers: [], allowPrivateDocUrls: [], privatePaths: [] }),
+      out: (text: string) => out.push(text),
+      err: () => {},
+    });
+    expect(code).toBe(0);
+    const report = JSON.parse(out.join('')) as { payload: { comments: { body: string }[] } };
+    const body = report.payload.comments[0].body;
+    expect(body).toContain('Reproduction: `cat src/app/page.tsx`');
+    expect(body).toContain('Expected: curl localhost:3000/api/app/users');
+    expect(body).toContain('Actual: read src/a.ts');
   });
 });
 

@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 
 // Publishes interrogate findings as one inline pull request review. Trial by default: prints the payload and writes
-// nothing. `--post` writes only with OMC_PR_INLINE_PUBLISH=1. Every text that would be sent passes the outbound gate
-// (scripts/lib/public-boundary.mjs, the same rules as `omc public-check`) before its fingerprint marker is added.
+// nothing. `--post` writes only with OMC_PR_INLINE_PUBLISH=1 and the payloadSha256 that the trial printed (`--approved`).
+// The findings name the commit they were reviewed at (`reviewedSha`), which must be the PR head.
+// Every text that would be sent passes the outbound gate (scripts/lib/public-boundary.mjs, the same rules as
+// `omc public-check`) before its fingerprint marker is added.
 // Inline placement and the Skip section follow claude-octopus adapters/factory/commands/octo-review.md (MIT).
 //
 // Exit codes: 0 done (trial, posted, or nothing new to post), 1 refused or failed (usage, gate, read, write),
@@ -26,7 +28,7 @@ const MARKER = /<!-- omc-interrogate:([0-9a-f]{16}) -->/g;
 const GLOB_TOKEN = /\*|\?|\[[^\]]+\]|[^*?[]+|\[/g;
 const SEVERITIES = new Set(['blocker', 'major', 'minor']);
 const GH_MAX_BUFFER = 64 * 1024 * 1024;
-const USAGE = 'usage: pr-inline-review.mjs <findings.json> --pr N [--repo O/R] [--post]';
+const USAGE = 'usage: pr-inline-review.mjs <findings.json> --pr N [--repo O/R] [--post --approved SHA256]';
 
 // `path:line` or `path:start-end`; anything else (or a reversed range) has no line.
 export function parseLocation(location) {
@@ -168,12 +170,13 @@ export function loadScanConfig({ cwd, env = process.env }) {
 }
 
 function parseArgs(argv) {
-  const result = { file: null, pr: null, repo: null, post: false };
+  const result = { file: null, pr: null, repo: null, post: false, approved: null };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--post') result.post = true;
     else if (arg === '--pr') result.pr = argv[(index += 1)] ?? '';
     else if (arg === '--repo') result.repo = argv[(index += 1)] ?? '';
+    else if (arg === '--approved') result.approved = argv[(index += 1)] ?? '';
     else if (arg.startsWith('--')) throw new Error(`unknown option ${arg}`);
     else if (result.file === null) result.file = arg;
     else throw new Error('one findings file is expected');
@@ -181,6 +184,9 @@ function parseArgs(argv) {
   if (result.file === null) throw new Error(USAGE);
   if (!/^[1-9][0-9]*$/.test(result.pr ?? '')) throw new Error('--pr needs a pull request number');
   if (result.repo !== null && !/^[^/\s]+\/[^/\s]+$/.test(result.repo)) throw new Error('--repo needs O/R');
+  if (result.approved !== null && !/^[0-9a-f]{64}$/.test(result.approved)) {
+    throw new Error('--approved needs the payloadSha256 that the trial printed');
+  }
   return result;
 }
 
@@ -200,6 +206,7 @@ function readFindings(path) {
   }
   return {
     verdict: typeof parsed.verdict === 'string' ? parsed.verdict : 'not recorded',
+    reviewedSha: typeof parsed.reviewedSha === 'string' ? parsed.reviewedSha.trim() || null : null,
     findings: parsed.findings.map(validateFinding),
   };
 }
@@ -310,11 +317,12 @@ function relativeToRoot(cwd, path) {
 }
 
 // Free text (a command, an output) loses the working-tree prefix, which may be written with either separator.
+// Only a whole path is cut: the prefix may not follow a word, dot or dash, so a one-word root such as /app leaves src/app/ alone.
 function stripRoot(text, cwd) {
   const root = rootPrefix(cwd);
   if (root.length <= 1) return text;
   const body = root.slice(0, -1).split('/').map(escapeRegExp).join('[\\\\/]');
-  return text.replace(new RegExp(`${body}[\\\\/]`, process.platform === 'win32' ? 'gi' : 'g'), '');
+  return text.replace(new RegExp(`(?<![\\w.-])${body}[\\\\/]`, process.platform === 'win32' ? 'gi' : 'g'), '');
 }
 
 function escapeRegExp(text) {
@@ -358,13 +366,25 @@ function assertReviewedTree(git, headRefOid, reviewed) {
   }
 }
 
+// The findings name the commit they were reviewed at. Publishing on any other PR head would put comments on the lines of another tree.
+function assertReviewedCommit(reviewedSha, headRefOid) {
+  if (reviewedSha === null) {
+    throw new Error('the findings file has no reviewedSha; record the HEAD of the review in it; nothing was sent');
+  }
+  if (reviewedSha.toLowerCase() !== headRefOid.toLowerCase()) {
+    throw new Error(
+      `findings were reviewed at ${reviewedSha.slice(0, 7)}, the PR head is ${headRefOid.slice(0, 7)}; review the PR head again; nothing was sent`,
+    );
+  }
+}
+
 // A repo-relative location with its line or range, as the review names it.
 function formatLocation({ path, start, end }) {
   return end === undefined ? `${path}:${start}` : `${path}:${start}-${end}`;
 }
 
 /**
- * Builds the review for the findings of one interrogate run and, with --post and OMC_PR_INLINE_PUBLISH=1, writes it.
+ * Builds the review for the findings of one interrogate run and, with --post, --approved and OMC_PR_INLINE_PUBLISH=1, writes it.
  *
  * @param {string[]} argv
  * @param {{ cwd?: string, env?: Record<string, string | undefined>, gh?: (args: string[]) => string, git?: (args: string[]) => string,
@@ -394,7 +414,7 @@ export async function runInlineReview(argv, options = {}) {
   }
 
   try {
-    const { verdict, findings } = readFindings(resolve(cwd, args.file));
+    const { verdict, reviewedSha, findings } = readFindings(resolve(cwd, args.file));
     let config;
     try {
       config = options.loadConfig ? options.loadConfig() : loadScanConfig({ cwd, env });
@@ -404,6 +424,7 @@ export async function runInlineReview(argv, options = {}) {
     const repoArgs = args.repo === null ? [] : ['-R', args.repo];
     const repoPath = args.repo === null ? 'repos/{owner}/{repo}' : `repos/${args.repo}`;
     const head = JSON.parse(gh(['pr', 'view', args.pr, ...repoArgs, '--json', 'headRefOid,baseRefOid']));
+    assertReviewedCommit(reviewedSha, head.headRefOid);
     const lines = commentableLines(gh(['pr', 'diff', args.pr, ...repoArgs]));
     const patterns = skipPatterns(baseReviewText(gh, repoPath, head.baseRefOid));
     const known = markersIn([
@@ -491,9 +512,14 @@ export async function runInlineReview(argv, options = {}) {
             body: [header, ...(summaryItems.length > 0 ? ['', 'Findings without an inline comment:', ...summaryItems] : [])].join('\n'),
             comments,
           };
+    const payloadSha256 = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
     if (!args.post) {
-      out(`${JSON.stringify({ mode: 'trial', new: fresh, persistent, omitted, duplicates, payload }, null, 2)}\n`);
+      out(`${JSON.stringify({ mode: 'trial', new: fresh, persistent, omitted, duplicates, payloadSha256, payload }, null, 2)}\n`);
       return 0;
+    }
+    if (args.approved !== payloadSha256) {
+      err('pr-inline-review: the payload differs from the approved trial, or --approved is missing; run the trial again and pass its payloadSha256; nothing was sent\n');
+      return 1;
     }
     if (fresh === 0) {
       out(`${JSON.stringify({ mode: 'post', new: 0, persistent, omitted, duplicates, posted: false }, null, 2)}\n`);
