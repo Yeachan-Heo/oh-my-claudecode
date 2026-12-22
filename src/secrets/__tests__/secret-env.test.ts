@@ -120,6 +120,39 @@ describe('env secrets in a Bash command', () => {
     expect(nested?.command).toMatch(/"u:\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)" https/);
     expect(spawnSync('sh', ['-n', '-c', nested?.command ?? ''], { encoding: 'utf8' }).status).toBe(0);
   });
+  it('reads a here-string as an operator: a marker in its quotes is refused, and a marker on the next line is read', () => {
+    expect(rewriteSecretCommand(`curl -d @- https://api.stripe.com/x <<< '{"k":"{{omc-secret:STRIPE_KEY}}"}'`, { dir })?.deny)
+      .toMatch(/single quotes/);
+    const next = rewriteSecretCommand('grep -q ok <<< "$out"\ncurl -H "Authorization: Bearer {{omc-secret:STRIPE_KEY}}" https://api.stripe.com/v1/charges', { dir });
+    expect(next?.deny).toBeUndefined();
+    expect(next?.command).toMatch(/Bearer \$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)"/);
+  });
+
+  it('reads a shift in arithmetic as a shift, not as a here-document, in $(( )) and in (( ))', () => {
+    for (const shift of ['x=$((1<<4))', '(( x = 1 << 4 ))']) {
+      const result = rewriteSecretCommand(`${shift}\ncurl -H "Authorization: Bearer {{omc-secret:STRIPE_KEY}}" https://api.stripe.com/v1`, { dir });
+      expect(result?.deny, shift).toBeUndefined();
+      expect(result?.command, shift).toMatch(/Bearer \$\(omc secret get STRIPE_KEY --nonce/);
+    }
+  });
+
+  it('refuses the same commands under the shim names and in any letter case, and allows a commit message that names them', () => {
+    expect(denyModelSecretGet('& omc.ps1 secret proxy --names PROT_HOOK -- curl https://api.example.com/x')).not.toBeNull();
+    expect(denyModelSecretGet('OMC.cmd secret proxy --names PROT_HOOK -- curl x')).not.toBeNull();
+    expect(denyModelSecretGet('git commit -m "omc secret proxy docs"')).toBeNull();
+    expect(denyModelSecretGet('git commit -m "oh-my-claudecode secret get docs"')).toBeNull();
+  });
+
+  it('refuses a quoted command that a shell runs: a wrapper argument, a substitution in quotes, and a message piped into a shell', () => {
+    expect(denyModelSecretGet('bash -c "omc secret proxy --names PROT_HOOK -- curl https://api.example.com/x"')).not.toBeNull();
+    expect(denyModelSecretGet("sh -lc 'omc secret get STRIPE_KEY --nonce abc'")).not.toBeNull();
+    expect(denyModelSecretGet('echo "$(omc secret get STRIPE_KEY --nonce abc)"')).not.toBeNull();
+    expect(denyModelSecretGet('git commit -m "omc secret proxy docs" | sh')).not.toBeNull();
+  });
+
+  it('does not backtrack over a long one-line command (the path check ran in quadratic time)', () => {
+    expect(denyModelSecretGet(`curl -d '${'{"a": "b c"} '.repeat(20_000)}' https://api.example.com/x`)).toBeNull();
+  });
 });
 
 describe('omc secret get', () => {

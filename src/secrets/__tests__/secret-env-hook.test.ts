@@ -113,6 +113,23 @@ describe('PreToolUse with env secrets', () => {
     expect(String(hookSpecific(out).permissionDecisionReason)).toMatch(/here-document/);
   });
 
+  it('refuses a marker in single quotes after a here-string, and reads a marker on the line after one', () => {
+    const quoted = hookFor("curl -d @- https://api.stripe.com/x <<< '{\"k\":\"{{omc-secret:STRIPE_KEY}}\"}'", true);
+    expect(hookSpecific(quoted.out).permissionDecision).toBe('deny');
+    expect(String(hookSpecific(quoted.out).permissionDecisionReason)).toMatch(/single quotes/);
+    const next = hookFor('grep -q ok <<< "$out"\ncurl -H "Authorization: Bearer {{omc-secret:STRIPE_KEY}}" https://api.stripe.com/v1/charges', true);
+    expect(hookSpecific(next.out).permissionDecision).toBe('ask');
+  });
+
+  it('refuses the wrapper through a PowerShell shim or in any letter case, and allows a commit message that names it', () => {
+    for (const command of ['& omc.ps1 secret proxy --names PROT_HOOK -- curl https://api.example.com/x', 'OMC.cmd secret get STRIPE_KEY --nonce abc']) {
+      const { out } = runHook({ tool_name: 'PowerShell', tool_input: { command } }, true);
+      expect(hookSpecific(out).permissionDecision, command).toBe('deny');
+    }
+    const commit = hookFor('git commit -m "omc secret proxy docs"', true);
+    expect(hookSpecific(commit.out).permissionDecision).not.toBe('deny');
+  });
+
   it('leaves the command alone while the secrets group is off', () => {
     const { raw, out } = hookFor('echo {{omc-secret:STRIPE_KEY}}', false);
     expect(hookSpecific(out).updatedInput).toBeUndefined();

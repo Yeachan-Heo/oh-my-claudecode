@@ -14,12 +14,15 @@ import { issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
 const MARKER = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}/g;
 const MARKER_START = /\{\{omc-secret:/;
 const MARKER_STARTS = /\{\{omc-secret:/g;
-// The package's binaries (its bin names, and the path of its bridge/cli.cjs). The command is read without its quotes, so the words
-// may be quoted and a path may hold spaces inside its quotes.
-const OMC_BINARY = String.raw`(?:[^\n;&|]*?[\\/])?(?:omc-cli|oh-my-claudecode|omc)(?:\.(?:cmd|exe|js|cjs))?|(?:[^\n;&|]*?[\\/])?cli\.cjs`;
+// The package's binaries: its bin names, and the path of its bridge/cli.cjs. The lookbehind of MODEL_HOOK_ONLY accepts a slash or a
+// backslash before the name, so a path needs no prefix of its own. Windows names are read without case; a shim may be a .ps1 file.
+const OMC_BINARY = String.raw`(?:omc-cli|oh-my-claudecode|omc)(?:\.(?:cmd|exe|js|cjs|ps1))?|cli\.cjs`;
 // The commands only the hook writes: the nonce read (`omc secret get`) and the wrapper of a protected marker (`omc secret proxy`
 // with its command). `omc secret proxy doctor` is the person's diagnostic and stays allowed.
-const MODEL_HOOK_ONLY = new RegExp(String.raw`(?<![\w.-])(?:${OMC_BINARY})\s+secret\s+(?:get\b|proxy\b(?!\s+doctor\b))`);
+const MODEL_HOOK_ONLY = new RegExp(String.raw`(?<![\w.-])(?:${OMC_BINARY})\s+secret\s+(?:get\b|proxy\b(?!\s+doctor\b))`, 'i');
+// A message flag: the quoted text after it is plain text, not a command (see commandWords).
+const PLAIN_TEXT_BEFORE = /(?:^|\s)(?:-m|-am|--message|--body|--title)\s*$/;
+const PIPE_AFTER = /\s*\|/y;
 // The host of an http(s) URL: without scheme, userinfo, port or path.
 const URL_HOST = /\bhttps?:\/\/(?:[^/\s"'`<>?#@]*@)?([^/\s"'`<>?#:]+)/gi;
 // A shell command that names the secrets directory, its store or its CA: `.omc/secrets`, `$OMC_HOME/secrets`, `secrets/store.json`.
@@ -45,7 +48,7 @@ export function hasSecretMarker(command) {
 
 /** The refusal for a command the model wrote with `omc secret get` or `omc secret proxy` (not `doctor`), or null. */
 export function denyModelSecretGet(command) {
-  if (typeof command !== 'string' || !MODEL_HOOK_ONLY.test(command.replace(/["'`]/g, ''))) return null;
+  if (typeof command !== 'string' || !MODEL_HOOK_ONLY.test(commandWords(command))) return null;
   return '[SECRETS] omc secret get and omc secret proxy are run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead.';
 }
 
@@ -67,6 +70,17 @@ function shellContexts(command) {
   const contexts = new Array(n);
   const frames = [{ kind: 'top', quote: 'bare', parens: 0 }];
   const heredocs = [];
+  // `$(` opens a command substitution and `$((` an arithmetic expansion, whose << is a shift and not a here-document.
+  const openSubstitution = (at, label) => {
+    contexts[at + 1] = label;
+    if (command[at + 2] === '(') {
+      contexts[at + 2] = label;
+      frames.push({ kind: 'arith', quote: 'bare', parens: 0 });
+      return at + 3;
+    }
+    frames.push({ kind: 'sub', quote: 'bare', parens: 0 });
+    return at + 2;
+  };
   let i = 0;
   while (i < n) {
     const frame = frames[frames.length - 1];
@@ -86,12 +100,12 @@ function shellContexts(command) {
     } else if (frame.quote === 'double') {
       if (ch === '"') {
         frame.quote = 'bare';
+        i += 1;
       } else if (ch === '$' && command[i + 1] === '(') {
-        contexts[i + 1] = label;
-        frames.push({ kind: 'sub', quote: 'bare', parens: 0 });
+        i = openSubstitution(i, label);
+      } else {
         i += 1;
       }
-      i += 1;
     } else if (ch === "'") {
       frame.quote = 'single';
       i += 1;
@@ -99,8 +113,11 @@ function shellContexts(command) {
       frame.quote = 'double';
       i += 1;
     } else if (ch === '$' && command[i + 1] === '(') {
+      i = openSubstitution(i, label);
+    } else if (ch === '(' && command[i + 1] === '(') {
+      // A bare (( ... )) is an arithmetic command, where << is a shift.
       contexts[i + 1] = label;
-      frames.push({ kind: 'sub', quote: 'bare', parens: 0 });
+      frames.push({ kind: 'arith', quote: 'bare', parens: 0 });
       i += 2;
     } else if (ch === '(') {
       frame.parens += 1;
@@ -108,13 +125,25 @@ function shellContexts(command) {
     } else if (ch === ')') {
       if (frame.parens > 0) frame.parens -= 1;
       else if (frame.kind === 'sub') frames.pop();
+      else if (frame.kind === 'arith') {
+        // The closing )) of an arithmetic expansion or command. A lone ) closes a bare subshell that began with ((.
+        frames.pop();
+        if (command[i + 1] === ')') {
+          contexts[i + 1] = label;
+          i += 1;
+        }
+      }
       i += 1;
     } else if (ch === '#' && (i === 0 || /[\s;&|()<>]/.test(command[i - 1]))) {
       let end = command.indexOf('\n', i);
       if (end === -1) end = n;
       contexts.fill('comment', i, end);
       i = end;
-    } else if (ch === '<' && command[i + 1] === '<' && command[i + 2] !== '<') {
+    } else if (ch === '<' && command[i + 1] === '<' && command[i + 2] === '<') {
+      // A here-string: the word after the operator is read by the quoting branches, not as a here-document.
+      contexts.fill(label, i, i + 3);
+      i += 3;
+    } else if (ch === '<' && command[i + 1] === '<' && frame.kind !== 'arith') {
       HEREDOC_START.lastIndex = i;
       const start = HEREDOC_START.exec(command);
       if (start) {
@@ -194,6 +223,33 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
   });
   if (protectedNames.length === 0) return { command: replaced };
   return { command: `omc secret proxy --names ${protectedNames.join(',')} -- bash -c ${shellQuote(replaced)}` };
+}
+
+// The words a shell runs, for the check of a model command. Quotes are removed. A quoted run is blanked when it is plain text: the
+// message of a commit (-m, --message, --body, --title) that no pipe takes. Every other quoted run stays, so `bash -c "omc secret
+// proxy ..."` and a substitution inside quotes are refused like the bare command. The command is read without its quotes, so a
+// quoted word ("omc") and a path with spaces inside its quotes still match.
+function commandWords(command) {
+  const contexts = shellContexts(command);
+  let words = '';
+  let i = 0;
+  while (i < command.length) {
+    const context = contexts[i];
+    if (context !== 'single' && context !== 'double') {
+      words += command[i] === '"' || command[i] === "'" ? '' : command[i];
+      i += 1;
+      continue;
+    }
+    let end = i + 1;
+    while (end < command.length && contexts[end] === context) end += 1;
+    const body = command.slice(i, end).replace(/["']$/, '');
+    const before = command.slice(Math.max(0, i - 64), i).replace(/["']$/, '');
+    PIPE_AFTER.lastIndex = end;
+    const plainText = /\s/.test(body) && PLAIN_TEXT_BEFORE.test(before) && !PIPE_AFTER.test(command);
+    words += plainText ? ' ' : command.slice(i, end).replace(/["']/g, '');
+    i = end;
+  }
+  return words;
 }
 
 // An absolute path of a tool argument: `~` expanded, relative paths taken from the session directory, symbolic links followed.
