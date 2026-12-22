@@ -417,6 +417,26 @@ describe('owner-goals request ledger: decisions across windows, roots and record
     expect(batch.sessions.find((item) => item.session === 'clr')?.opening).toBe('Build the request cards for My Work');
   });
 
+  it('leaves out a long prompt an agent wrote that opens as a role assignment, as the export does', () => {
+    const repos = setup();
+    transcriptOf('w1', repos.A, 1, [
+      `You are the reviewer for the request cards. Read the diff of the branch, check each acceptance point against the code, and report the verdict with file and line for every finding. ${'Keep the report short. '.repeat(12)}`,
+    ]);
+
+    const batch = JSON.parse(run(['grouping-input', '--days', '14']).stdout) as { sessions: Array<{ session: string }> };
+
+    expect(batch.sessions.map((item) => item.session)).toEqual(['s1', 's2']);
+  });
+
+  it('refuses --days on apply, which takes the decisions of any grouping window', () => {
+    setup();
+
+    const refused = run(['apply', '-', '--days', '30'], { decisions: [] }, true);
+
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain('--days goes with grouping-input only');
+  });
+
   it('drops a request from title-input once it has a title', () => {
     setup();
     run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1', 's2'], title: 'Live request cards for My Work' }] });

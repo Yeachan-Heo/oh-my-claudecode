@@ -3,33 +3,26 @@
 // (what the provenance check removed, for audit) and, with --since, new-owner-prompts.md. Claude Code transcripts and Codex interactive
 // sessions are read. Ported from the owner-goals export of claude-mem (see lib/owner-prompts.mjs). Secrets are masked before writing.
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { appendFileSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
-import { listTranscripts, readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
+import { listTranscripts } from '../../../scripts/lib/transcript-reader.mjs';
 import {
-  CODEX_INJECTED_PREFIXES,
+  DAY_MS,
   MAXIMUM_PROMPT_CHARACTERS,
   agentWrittenPrompts,
-  isOwnerTyped,
   localMinute,
-  normalizeText,
-  ownerTextOf,
-  stripMemoryTags,
+  provenanceStartOf,
+  readOwnerTranscripts,
 } from './lib/owner-prompts.mjs';
 
 hardenWindowsExeSearch();
 
-const DAY_MS = 86_400_000;
-// Agent text written this many days before the window can still be the source of a prompt inside it.
-const PROVENANCE_DAYS = 9;
 const SINCE_PATTERN = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-// Codex sources a person starts a session from. Other sources (exec, subagents, MCP servers) write their prompts as an agent does.
-const CODEX_INTERACTIVE_SOURCES = ['cli', 'vscode'];
 
 export function parseOptions(argv) {
   const { values } = parseArgs({
@@ -68,105 +61,10 @@ export function windowOf(options, now) {
   return { lower, upper, label: `${options.start} to ${options.end}` };
 }
 
-// Tool inputs and function arguments are stored as JSON text; provenance compares the text the owner would have seen.
-const unescapeJsonText = (text) => text.replace(/\\n/g, '\n').replace(/\\"/g, '"');
-
-function parseLine(line) {
-  try {
-    return JSON.parse(line);
-  } catch {
-    return null;
-  }
-}
-
-// One Codex session: its owner prompts when it is interactive, and the text its agent wrote (every session counts for provenance).
-function readCodexSession(file) {
-  const lines = readFileSync(file, 'utf-8').split('\n').filter((line) => line.trim());
-  const meta = parseLine(lines[0] ?? '')?.payload ?? {};
-  const interactive = CODEX_INTERACTIVE_SOURCES.includes(meta.source) && meta.originator !== 'codex_exec';
-  const records = lines.slice(1).map(parseLine).filter((record) => record && record.timestamp);
-  // The owner's messages are the user_message events when the session has them. The response items carry the same messages beside injected
-  // context (instructions, environment, shell commands, skills), so they are read only from a session without the events.
-  const hasEvents = records.some((record) => record.type === 'event_msg' && record.payload?.type === 'user_message');
-  const prompts = [];
-  const chunks = [];
-  const addPrompt = (epoch, text) => {
-    const kept = stripMemoryTags(text);
-    if (!interactive || !kept || CODEX_INJECTED_PREFIXES.some((prefix) => kept.startsWith(prefix))) return;
-    prompts.push({ epoch, tool: 'codex', project: basename(meta.cwd || '?'), session: String(meta.id ?? basename(file, '.jsonl')), text: kept });
-  };
-  for (const record of records) {
-    const epoch = Date.parse(record.timestamp);
-    const payload = record.payload ?? {};
-    if (record.type === 'event_msg') {
-      if (payload.type === 'user_message') addPrompt(epoch, typeof payload.message === 'string' ? payload.message : '');
-    } else if (record.type === 'response_item') {
-      if (payload.role === 'user') {
-        if (!hasEvents) {
-          addPrompt(epoch, (Array.isArray(payload.content) ? payload.content : [])
-            .filter((block) => block && block.type === 'input_text' && typeof block.text === 'string')
-            .map((block) => block.text)
-            .join('\n'));
-        }
-      } else if (payload.type === 'message' && payload.role === 'assistant') {
-        const text = (Array.isArray(payload.content) ? payload.content : []).map((block) => (block && block.text) || '').join(' ');
-        chunks.push({ epoch, text: normalizeText(text) });
-      } else if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
-        const text = String(payload.arguments || payload.input || '');
-        chunks.push({ epoch, text: normalizeText(unescapeJsonText(text)) });
-      }
-    }
-  }
-  return { prompts, chunks };
-}
-
-// One Claude Code transcript: the owner-typed user entries, and the text of its assistant records (text blocks and tool inputs) joined per
-// record, so a fingerprint that spans blocks of one record is found.
-async function readClaudeTranscript(file) {
-  const { entries } = await readTranscript(file, { dedupeUserPrompts: true, withInput: true });
-  const prompts = [];
-  const records = new Map();
-  const project = basename(dirname(file));
-  for (const entry of entries) {
-    const epoch = Date.parse(entry.ts ?? '');
-    if (!Number.isFinite(epoch)) continue;
-    if (entry.kind === 'user' && isOwnerTyped(entry)) {
-      const text = stripMemoryTags(ownerTextOf(entry.text ?? '') ?? '');
-      if (text) prompts.push({ epoch, tool: 'claude', project, session: entry.sessionId ?? basename(file, '.jsonl'), text });
-    } else if (entry.role === 'assistant' && (entry.kind === 'text' || entry.kind === 'tool_use')) {
-      const piece = entry.kind === 'text' ? entry.text ?? '' : unescapeJsonText(entry.input ?? '');
-      const record = records.get(entry.ts) ?? { epoch, parts: [] };
-      record.parts.push(piece);
-      records.set(entry.ts, record);
-    }
-  }
-  const chunks = [...records.values()].map((record) => ({ epoch: record.epoch, text: normalizeText(record.parts.join(' ')) }));
-  return { prompts, chunks };
-}
-
-// Every transcript in the provenance window: prompts inside the window, and agent text for the provenance check. Agent text older than the
-// provenance days before the window is dropped here, as it cannot be the source of a prompt inside the window.
-export async function collectPrompts(options, window) {
-  const provenanceStart = window.lower - PROVENANCE_DAYS * DAY_MS;
-  const files = await listTranscripts({ since: provenanceStart, includeSubagents: true });
-  const prompts = [];
-  const seen = new Set();
-  const chunks = [];
-  for (const item of files) {
-    const part = item.source === 'codex'
-      ? readCodexSession(item.file)
-      : await readClaudeTranscript(item.file);
-    for (const prompt of part.prompts) {
-      // A forked or branched session copies its earlier turns, with the same timestamps, into a transcript of its own: one copy counts.
-      const key = `${prompt.tool}\u0000${prompt.epoch}\u0000${prompt.text}`;
-      if (prompt.epoch >= window.lower && prompt.epoch < window.upper && !seen.has(key)) {
-        seen.add(key);
-        prompts.push(prompt);
-      }
-    }
-    for (const chunk of part.chunks) if (chunk.epoch >= provenanceStart) chunks.push(chunk);
-  }
-  return { prompts: prompts.sort((a, b) => a.epoch - b.epoch), chunks };
+// Every transcript in the provenance window: prompts inside the window, and agent text for the provenance check (see readOwnerTranscripts).
+export async function collectPrompts(window) {
+  const files = await listTranscripts({ since: provenanceStartOf(window.lower), includeSubagents: true });
+  return readOwnerTranscripts(files, window);
 }
 
 // The prompt as it is written: trimmed when it is very long, then with secrets masked.
@@ -225,7 +123,7 @@ export async function main(argv) {
   const window = windowOf(options, Date.now());
   mkdirSync(options.out, { recursive: true });
   keepOutOfGit(options.out);
-  const { prompts, chunks } = await collectPrompts(options, window);
+  const { prompts, chunks } = await collectPrompts(window);
   const { owner, excluded, fresh } = sectionsOf(prompts, chunks, options.since);
   writeOutput(options.out, 'owner-prompts.md', render(`Owner prompts (typed by the owner, not written by an agent), ${window.label}`, owner));
   writeOutput(options.out, 'excluded-agent-written-prompts.md', render('Excluded: prompts an agent wrote first (audit file)', excluded));

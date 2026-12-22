@@ -6,12 +6,12 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isOwnerTyped, stripMemoryTags } from './lib/owner-prompts.mjs';
+import { DAY_MS, agentWrittenPrompts, provenanceStartOf, readOwnerTranscripts } from './lib/owner-prompts.mjs';
 import { projectRootOf, readJsonIfExists, storeDir, writeAtomic } from './lib/store.mjs';
-import { listTranscripts, readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
+import { listTranscripts } from '../../../scripts/lib/transcript-reader.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 
@@ -40,10 +40,6 @@ const existingDirOf = (cwd) => {
   return dir;
 };
 const rootOf = (cwd) => (cwd ? projectRootOf(existingDirOf(cwd)) : null);
-// Records the host or another agent writes as user entries: command output and command records (such as /clear), interrupts, task and
-// teammate messages. They are not the owner's words, so they never open a session or give it a title.
-const NOT_OWNER_PREFIXES = ['<command-name>', '<command-message>', '<local-command-stdout>', '<local-command-stderr>', '[Request interrupted by user', '<task-notification>', '<teammate-message', '<cross-session-message', 'Another Claude session sent a message:'];
-const isNotOwnerText = (text) => NOT_OWNER_PREFIXES.some((prefix) => text.trimStart().startsWith(prefix));
 
 // Percent bands of the source: 0 not started; 10 to 30 exploring or planning; 40 to 70 building; 80 to 95 in review or awaiting release;
 // 100 shipped only.
@@ -54,24 +50,26 @@ export function percentAllowed(percent) {
 const readLedger = () => readJsonIfExists(join(storeDir(), 'requests.json'), { schema: 1, requests: [], decisions: {} });
 const writeLedger = (ledger) => writeAtomic(join(storeDir(), 'requests.json'), `${JSON.stringify(ledger, null, 2)}\n`);
 
-// The owner's sessions of the window that have at least one owner prompt, each with its opening prompt. Oldest first.
+// The owner's sessions of the window that have at least one owner prompt, each with its opening prompt. Oldest first. The prompts are read and
+// checked as the export reads them: a prompt an agent wrote first is not the owner's, and host or command records give no owner text.
 export async function sessionsOf(days) {
+  const lower = Date.now() - days * DAY_MS;
+  const files = await listTranscripts({ since: provenanceStartOf(lower), codexDir: null, includeSubagents: true });
+  const { prompts, chunks } = await readOwnerTranscripts(files, { lower, upper: Infinity });
+  const written = agentWrittenPrompts(prompts, chunks);
   const sessions = new Map();
-  for (const item of await listTranscripts({ days, codexDir: null })) {
-    const { entries } = await readTranscript(item.file, { dedupeUserPrompts: true });
-    const prompts = entries
-      .filter((entry) => isOwnerTyped(entry) && entry.text && !isNotOwnerText(entry.text))
-      .map((entry) => ({ at: entry.ts ?? '', text: maskSecrets(stripMemoryTags(entry.text)) }))
-      .filter((prompt) => prompt.text)
-      .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
-    if (prompts.length === 0) continue;
-    const session = entries.find((entry) => entry.sessionId)?.sessionId ?? basename(item.file, '.jsonl');
-    const cwd = entries.find((entry) => entry.cwd)?.cwd ?? null;
-    const previous = sessions.get(session);
-    if (previous && Date.parse(previous.firstAt) <= Date.parse(prompts[0].at)) continue;
-    sessions.set(session, { session, cwd, projectRoot: rootOf(cwd), firstAt: prompts[0].at, opening: prompts[0].text });
+  // The prompts are sorted oldest first, so the first owner prompt of a session is its opening.
+  for (const prompt of prompts) {
+    if (written.has(prompt) || sessions.has(prompt.session)) continue;
+    sessions.set(prompt.session, {
+      session: prompt.session,
+      cwd: prompt.cwd,
+      projectRoot: rootOf(prompt.cwd),
+      firstAt: new Date(prompt.epoch).toISOString(),
+      opening: maskSecrets(prompt.text),
+    });
   }
-  return [...sessions.values()].sort((a, b) => Date.parse(a.firstAt) - Date.parse(b.firstAt));
+  return [...sessions.values()];
 }
 
 const sessionView = (item) => ({ session: item.session, firstAt: item.firstAt, opening: item.opening.slice(0, 600), cwd: item.cwd, projectRoot: item.projectRoot });
@@ -278,6 +276,7 @@ const readJsonStdin = () => JSON.parse(readStdin());
 export async function run(argv) {
   const { positionals, values } = parseArgs({ args: argv, allowPositionals: true, strict: true, options: { days: { type: 'string' } } });
   const [command, argument] = positionals;
+  if (values.days !== undefined && command !== 'grouping-input') throw new Error('--days goes with grouping-input only');
   const days = values.days === undefined ? DEFAULT_DAYS : Number(values.days);
   if (!Number.isInteger(days) || days < 1) throw new Error('--days takes a whole number of days, 1 or more');
   switch (command) {
