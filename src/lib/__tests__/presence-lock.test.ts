@@ -72,7 +72,7 @@ describe("screen lock probe", () => {
     expect(spawnSync).toHaveBeenCalledTimes(1);
   });
 
-  it("reports locked with no lock time: IdleSinceHint is the last idle change, not the lock", () => {
+  it("reports locked from LockedHint alone: IdleSinceHint is the last idle change, not the lock start", () => {
     loginctl("LockedHint=yes\nIdleSinceHint=1699999000123456\n");
     expect(readScreenLock("linux")).toStrictEqual({ state: "locked" });
   });
@@ -100,7 +100,7 @@ describe("screen lock probe", () => {
 
   it("reads the macOS lock flag from ioreg, without a lock time", () => {
     spawnSync.mockReturnValue(ok('  "CGSSessionScreenIsLocked" = Yes\n'));
-    expect(readScreenLock("darwin")).toEqual({ state: "locked", lockedSinceMs: undefined });
+    expect(readScreenLock("darwin")).toEqual({ state: "locked" });
     expect(spawnSync.mock.calls[0][0]).toBe("ioreg");
   });
 
@@ -126,9 +126,23 @@ describe("screen lock probe", () => {
   });
 
   // The default sensor reads the platform's own probe, so this runs only where the linux probe is the one in use.
-  it.runIf(process.platform === "linux")("handoff gate sends at once while locked, since loginctl gives no lock time", () => {
+  it.runIf(process.platform === "linux")("handoff gate sends at once while locked, whatever IdleSinceHint says", () => {
     loginctl(`LockedHint=yes\nIdleSinceHint=${(clock - 30_000) * 1000}\n`);
     const env = { OMC_FAKE_CHAT_HANDOFF_IDLE_SECONDS: "60" };
-    expect(handoffAllows("fake-chat", undefined, env, clock)).toBe(true);
+    expect(handoffAllows("fake-chat", undefined, env)).toBe(true);
+  });
+
+  it("sends on Linux with no graphical session, where the screen state is unknown and not unlocked", () => {
+    // Over SSH or on a tty there is no display session and no XDG_SESSION_ID, so loginctl is asked for no session.
+    loginctl("LockedHint=no\n", "\n");
+    const sensor = { screenLock: () => readScreenLock("linux"), presenceCommandOk: () => false };
+    const env = { OMC_FAKE_CHAT_HANDOFF_IDLE_SECONDS: "60" };
+    expect(handoffAllows("fake-chat", sensor, env)).toBe(true);
+    expect(spawnSync).toHaveBeenCalledTimes(1);
+
+    // The same LockedHint=no on a desktop session is unlocked, so the gate holds. The cached unknown answer expires first.
+    loginctl("LockedHint=no\n");
+    vi.setSystemTime(new Date(clock + 6_000));
+    expect(handoffAllows("fake-chat", sensor, env)).toBe(false);
   });
 });

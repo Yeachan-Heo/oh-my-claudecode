@@ -295,7 +295,7 @@ export async function presenceHint(options: PresenceHintOptions): Promise<string
   return line;
 }
 
-// The chat handoff gate asks two questions: is the screen locked, and since when. The user's own command is asked separately.
+// The chat handoff gate asks whether the screen is locked. The user's own command is asked separately.
 const COMMAND_TIMEOUT_MS = 5000;
 /** The lock probes are quick local calls; a hung one must not hold a hook for long. */
 const LOCK_PROBE_TIMEOUT_MS = 1000;
@@ -306,8 +306,6 @@ export type ScreenState = "locked" | "unlocked" | "unknown";
 
 export interface ScreenLockReading {
   state: ScreenState;
-  /** Epoch milliseconds when the system says the current lock began; undefined when it does not say. */
-  lockedSinceMs?: number;
 }
 
 let lockCache: { platform: NodeJS.Platform; at: number; reading: ScreenLockReading } | undefined;
@@ -342,22 +340,21 @@ function probeLinux(): ScreenLockReading {
   if (output === undefined) return { state: "unknown" };
   if (/^LockedHint=no$/m.test(output)) return { state: "unlocked" };
   if (!/^LockedHint=yes$/m.test(output)) return { state: "unknown" };
-  // loginctl gives no lock start here: IdleSinceHint is the last change of idleness, not the lock. A locked screen
-  // therefore has no lockedSinceMs, and the handoff gate sends at once.
+  // LockedHint is the whole answer. IdleSinceHint is not read: it is the last change of idleness, not the lock start.
   return { state: "locked" };
 }
 
 function probeDarwin(): ScreenLockReading {
   const output = commandOutput("ioreg", ["-n", "Root", "-d1"], LOCK_PROBE_TIMEOUT_MS);
   if (output === undefined) return { state: "unknown" };
-  // ioreg does not give the lock time, so the handoff gate sends while the screen is locked.
+  // ioreg gives the lock flag only.
   return { state: output.includes("CGSSessionScreenIsLocked") ? "locked" : "unlocked" };
 }
 
 /**
- * Screen state for the handoff gate. Linux: loginctl LockedHint of the session, which gives no lock time.
- * macOS: ioreg lists CGSSessionScreenIsLocked while the screen is locked; it gives no lock time. Other platforms and
- * probes that fail report `unknown`. The answer is reused for LOCK_CACHE_MS.
+ * Screen state for the handoff gate. Linux: loginctl LockedHint of the session. macOS: ioreg lists
+ * CGSSessionScreenIsLocked while the screen is locked. Other platforms and probes that fail report `unknown`. The
+ * answer is reused for LOCK_CACHE_MS.
  */
 export function readScreenLock(platform: NodeJS.Platform = process.platform): ScreenLockReading {
   const now = Date.now();

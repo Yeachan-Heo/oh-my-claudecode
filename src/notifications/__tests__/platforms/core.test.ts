@@ -123,14 +123,14 @@ describe("dispatch to chat adapters", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it("holds the adapter while its handoff gate sees the screen unlocked, and sends once locked long enough", async () => {
+  it("holds the adapter while its handoff gate sees the screen unlocked, and sends once locked", async () => {
     process.env.OMC_DISPATCH_FAKE = "1";
     process.env.OMC_DISPATCH_FAKE_HANDOFF_IDLE_SECONDS = "60";
     screen.reading = { state: "unlocked" };
     await dispatchNotifications(config, "session-start", payload);
     expect(send).not.toHaveBeenCalled();
 
-    screen.reading = { state: "locked", lockedSinceMs: Date.now() - 120_000 };
+    screen.reading = { state: "locked" };
     await dispatchNotifications(config, "session-start", payload);
     expect(send).toHaveBeenCalledTimes(1);
   });

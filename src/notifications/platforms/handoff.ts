@@ -1,16 +1,15 @@
 /**
  * Handoff gate of a chat adapter. Without handoff settings the adapter forwards every notification. With them,
- * a notification goes out when the presence command exits 0, or while the screen is locked. A lock whose start the
- * system reports holds the notification until idleSeconds have passed since that start. A screen state the system
- * cannot read, and a lock whose start the system does not report, never hold a notification. The settings come from
- * OMC_<ID>_HANDOFF_IDLE_SECONDS and OMC_<ID>_HANDOFF_PRESENCE_CMD.
+ * a notification goes out when the presence command exits 0, and otherwise while the screen is locked or its state is
+ * unknown; it is held only while the screen is unlocked. The gate is switched on by a whole number in
+ * OMC_<ID>_HANDOFF_IDLE_SECONDS. That value is not read: the system gives no lock start to count from. The presence
+ * command comes from OMC_<ID>_HANDOFF_PRESENCE_CMD.
  */
 
 import { platformSwitchName } from "./registry.js";
 import { presenceCommandOk, readScreenLock, type ScreenLockReading } from "../../lib/presence.js";
 
 export interface HandoffSettings {
-  idleSeconds: number;
   presenceCmd?: string;
 }
 
@@ -27,29 +26,24 @@ export const defaultPresenceSensor: PresenceSensor = {
 /** Handoff settings of a platform, or undefined when handoff is not configured (forward only). */
 export function handoffSettings(platform: string, env: NodeJS.ProcessEnv = process.env): HandoffSettings | undefined {
   const prefix = platformSwitchName(platform);
+  // The switch is set by a whole number; the number itself is not used.
   const raw = env[`${prefix}_HANDOFF_IDLE_SECONDS`];
   if (raw === undefined || !/^\d+$/.test(raw.trim())) return undefined;
   const presenceCmd = env[`${prefix}_HANDOFF_PRESENCE_CMD`]?.trim();
-  return { idleSeconds: Number(raw.trim()), presenceCmd: presenceCmd ? presenceCmd : undefined };
+  return { presenceCmd: presenceCmd ? presenceCmd : undefined };
 }
 
 /**
  * Whether a notification for the platform goes out now. Settings absent: always. Presence command exit 0: always.
- * Screen unlocked: never. Screen locked: at once when the system reports no lock time (Linux, macOS), otherwise once
- * the lock has lasted idleSeconds by the system's clock. Screen state unknown: always.
+ * Screen unlocked: never. Screen locked or state unknown: always.
  */
 export function handoffAllows(
   platform: string,
   sensor: PresenceSensor = defaultPresenceSensor,
   env: NodeJS.ProcessEnv = process.env,
-  now: number = Date.now(),
 ): boolean {
   const settings = handoffSettings(platform, env);
   if (settings === undefined) return true;
   if (settings.presenceCmd !== undefined && sensor.presenceCommandOk(settings.presenceCmd)) return true;
-
-  const screen = sensor.screenLock();
-  if (screen.state === "unlocked") return false;
-  if (screen.state === "unknown" || screen.lockedSinceMs === undefined) return true;
-  return now - screen.lockedSinceMs >= settings.idleSeconds * 1000;
+  return sensor.screenLock().state !== "unlocked";
 }
