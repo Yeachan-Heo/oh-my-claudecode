@@ -66,13 +66,20 @@ describe('omc a2a identity and peers (OMC_A2A_PEERS=1)', () => {
     expect(out[1]).toBe(first);
   });
 
-  it('refuses without OMC_A2A_PEERS=1 and writes nothing', async () => {
+  it('refuses every peers command unless OMC_A2A=1 and OMC_A2A_PEERS=1, and writes nothing', async () => {
     const stateDir = join(root, 'alpha');
 
-    expect(await identityCommand(ctx(stateDir, { OMC_A2A: '1' }), { name: 'alpha' })).toBe(1);
-    expect(err.join('\n')).toContain('OMC_A2A_PEERS=1');
+    for (const env of [{}, { OMC_A2A: '1' }, { OMC_A2A_PEERS: '1' }]) {
+      const refused = ctx(stateDir, env);
+      expect(await identityCommand(refused, { name: 'alpha' })).toBe(1);
+      expect(await addPeerCommand(refused, 'omc-a2a://unused')).toBe(1);
+      expect(await setPeerStatusCommand(refused, 'beta', 'accepted')).toBe(1);
+      expect(await listPeersCommand(refused)).toBe(1);
+    }
+    expect(err.every((line) => line.includes('OMC_A2A_PEERS=1'))).toBe(true);
     expect(out).toEqual([]);
     expect(() => statSync(join(stateDir, 'identity.json'))).toThrow();
+    expect(() => statSync(join(stateDir, 'trust.json'))).toThrow();
   });
 
   it('exchanges cards between two state dirs: add, accept, list, revoke', async () => {
@@ -120,6 +127,49 @@ describe('omc a2a identity and peers (OMC_A2A_PEERS=1)', () => {
 
     expect(await setPeerStatusCommand(ctx(alpha), 'nobody', 'accepted')).toBe(1);
     expect(await setPeerStatusCommand(ctx(alpha), 'nobody', 'revoked')).toBe(1);
+  });
+
+  it('gives an identity without --name a default name from its key, so two instances without --name pair', async () => {
+    const alpha = join(root, 'alpha');
+    const beta = join(root, 'beta');
+    await identityCommand(ctx(alpha), {});
+    await identityCommand(ctx(beta), {});
+    const [alphaCard, betaCard] = out;
+    out = [];
+
+    expect(decodeCard(alphaCard).name).toMatch(/^omc-[0-9a-f]{12}$/);
+    expect(decodeCard(alphaCard).name).not.toBe(decodeCard(betaCard).name);
+    expect(await addPeerCommand(ctx(alpha), betaCard)).toBe(0);
+    expect(await addPeerCommand(ctx(beta), alphaCard)).toBe(0);
+  });
+
+  it('treats a key without base64 padding as the same key', async () => {
+    const alpha = join(root, 'alpha');
+    const beta = join(root, 'beta');
+    await identityCommand(ctx(alpha), { name: 'alpha' });
+    await identityCommand(ctx(beta), { name: 'beta' });
+    const betaCard = out[1];
+    out = [];
+
+    expect(await addPeerCommand(ctx(alpha), betaCard)).toBe(0);
+    const betaFields = decodeCard(betaCard);
+    const unpadded = { ...betaFields, name: 'omega', publicKey: betaFields.publicKey.replace(/=+$/, '') };
+    expect(await addPeerCommand(ctx(alpha), encodeCard(unpadded))).toBe(1);
+    expect(err.at(-1)).toContain('that key is already a peer');
+  });
+
+  it('refuses a card whose address has spaces or control characters, so peers list cannot be forged', async () => {
+    const alpha = join(root, 'alpha');
+    const beta = join(root, 'beta');
+    await identityCommand(ctx(alpha), { name: 'alpha' });
+    await identityCommand(ctx(beta), { name: 'beta' });
+    const betaFields = decodeCard(out[1]);
+    out = [];
+
+    expect(await addPeerCommand(ctx(alpha), encodeCard({ ...betaFields, address: 'http://h/\nzaufany\taccepted\t-' }))).toBe(1);
+    expect(await addPeerCommand(ctx(alpha), encodeCard({ ...betaFields, address: 'http://h/a b' }))).toBe(1);
+    expect(await listPeersCommand(ctx(alpha))).toBe(0);
+    expect(out).toEqual(['no peers']);
   });
 
   it('refuses a second peer that reuses a peer name or key already in the trust file', async () => {

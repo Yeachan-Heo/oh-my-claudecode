@@ -85,7 +85,7 @@ Examples:
   cmd
     .command('id')
     .description('Print this instance\'s peer card; creates the identity on first use (needs OMC_A2A_PEERS=1)')
-    .option('--name <name>', 'peer name, [a-z0-9_-]+ (default omc; set on first use only)')
+    .option('--name <name>', 'peer name, [a-z0-9_-]+ (default omc-<12 hex digits of the key>; set on first use only)')
     .option('--address <url>', 'address other peers reach this instance at (set on first use only)')
     .action(async (options: { name?: string; address?: string }) => {
       process.exitCode = await identityCommand(commandContext(), options);
@@ -93,7 +93,7 @@ Examples:
 
   const peers = cmd
     .command('peers')
-    .description('Peers allowed to reach this instance (needs OMC_A2A_PEERS=1)');
+    .description('Peer trust records (needs OMC_A2A_PEERS=1); recorded only, no request path enforces them yet');
 
   peers
     .command('add <card>')
@@ -111,7 +111,7 @@ Examples:
 
   peers
     .command('revoke <name>')
-    .description('Revoke a peer; the change applies to the next request')
+    .description('Revoke a peer; records the state only, no request path reads it yet')
     .action(async (name: string) => {
       process.exitCode = await setPeerStatusCommand(commandContext(), name, 'revoked');
     });

@@ -277,7 +277,7 @@ export async function identityCommand(
       ctx.err('the identity already exists; its name and address are fixed after the first run');
       return 1;
     }
-    const identity = existing ?? createIdentity(stateDir, { name: options.name ?? 'omc', address: options.address });
+    const identity = existing ?? createIdentity(stateDir, { name: options.name, address: options.address });
     ctx.out(encodeCard(cardOf(identity)));
     return 0;
   } catch (error) {

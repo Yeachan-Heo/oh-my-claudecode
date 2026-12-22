@@ -8,7 +8,7 @@
  * 0600) and never enters a card.
  */
 
-import { createPublicKey, generateKeyPairSync } from 'crypto';
+import { createHash, createPublicKey, generateKeyPairSync } from 'crypto';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { z } from 'zod';
@@ -21,7 +21,7 @@ const nameSchema = z.string().regex(/^[a-z0-9_-]+$/, 'name must match [a-z0-9_-]
 const cardSchema = z
   .object({
     name: nameSchema,
-    address: z.string().url().optional(),
+    address: z.string().url().regex(/^[\x21-\x7e]+$/, 'address must not contain spaces or control characters').optional(),
     publicKey: z.string().min(1),
   })
   .strict();
@@ -54,13 +54,20 @@ export function trustFile(stateDir: string): string {
   return join(stateDir, 'trust.json');
 }
 
-function isEd25519PublicKey(publicKey: string): boolean {
+/** The key in canonical base64 SPKI form, or undefined when it is not an ed25519 public key. */
+function canonicalEd25519PublicKey(publicKey: string): string | undefined {
   try {
     const key = createPublicKey({ key: Buffer.from(publicKey, 'base64'), format: 'der', type: 'spki' });
-    return key.asymmetricKeyType === 'ed25519';
+    if (key.asymmetricKeyType !== 'ed25519') return undefined;
+    return key.export({ type: 'spki', format: 'der' }).toString('base64');
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+/** A default identity name from the key, so two instances without --name never share one. */
+export function defaultIdentityName(publicKey: string): string {
+  return `omc-${createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('hex').slice(0, 12)}`;
 }
 
 /** Encodes the public fields of an identity or peer as `omc-a2a://<base64 JSON>`. */
@@ -80,8 +87,9 @@ export function decodeCard(text: string): PeerCard {
   }
   const parsed = cardSchema.safeParse(json);
   if (!parsed.success) throw new Error('the card has a missing, unknown or invalid field');
-  if (!isEd25519PublicKey(parsed.data.publicKey)) throw new Error('the card public key is not an ed25519 key');
-  return parsed.data;
+  const publicKey = canonicalEd25519PublicKey(parsed.data.publicKey);
+  if (publicKey === undefined) throw new Error('the card public key is not an ed25519 key');
+  return { ...parsed.data, publicKey };
 }
 
 export function cardOf(identity: Identity): PeerCard {
@@ -94,12 +102,13 @@ export function readIdentity(stateDir: string): Identity | undefined {
   return identitySchema.parse(JSON.parse(readFileSync(file, 'utf8')));
 }
 
-export function createIdentity(stateDir: string, fields: { name: string; address?: string }): Identity {
+export function createIdentity(stateDir: string, fields: { name?: string; address?: string }): Identity {
   const pair = generateKeyPairSync('ed25519');
+  const publicKey = pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
   const identity = identitySchema.parse({
-    name: fields.name,
+    name: fields.name ?? defaultIdentityName(publicKey),
     address: fields.address,
-    publicKey: pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+    publicKey,
     privateKey: pair.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
   });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
