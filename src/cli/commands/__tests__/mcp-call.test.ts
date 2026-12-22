@@ -128,7 +128,7 @@ describe('omc mcp servers, tools and call', () => {
       expect(await run(['tools', 'stub', '--json'])).toBe(0);
 
       const tools = loggedJson() as Array<{ name: string }>;
-      expect(tools.map((tool) => tool.name)).toEqual(['echo']);
+      expect(tools.map((tool) => tool.name)).toEqual(['echo', 'shape', 'fail']);
     });
 
     it('exits 2 without OMC_MCP_CALL=1 and never starts the server', async () => {
@@ -174,6 +174,19 @@ describe('omc mcp servers, tools and call', () => {
       expect(await run(['call', 'stub', 'echo', '--args', '{"text":"from args"}', '--json'])).toBe(0);
 
       expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'from args' }] });
+    });
+
+    it('keeps the JSON type of a key=value argument and passes plain text as a string', async () => {
+      expect(await run(['call', 'stub', 'shape', 'n=3', 'b=true', 'o={"a":1}', 's=text', '--json'])).toBe(0);
+
+      const result = loggedJson() as { content: Array<{ text: string }> };
+      expect(JSON.parse(result.content[0].text)).toEqual({ n: 3, b: true, o: { a: 1 }, s: 'text' });
+    });
+
+    it('exits 1 and prints the result when the tool reports isError', async () => {
+      expect(await run(['call', 'stub', 'fail', '--json'])).toBe(1);
+
+      expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'tool failed' }], isError: true });
     });
 
     it('exits 2 when one key is given both in --args and as key=value', async () => {
