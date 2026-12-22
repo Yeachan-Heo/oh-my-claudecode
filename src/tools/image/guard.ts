@@ -26,8 +26,9 @@ export const PROVIDER_OVERSIZED_MESSAGE = 'Provider image response exceeded the 
  * provider echoes back does not reach the model.
  */
 export function redactProviderText(text: string, apiKey: string | undefined): string {
-  const masked = redactTokens(text, { keyShapes: true });
-  return apiKey ? masked.split(apiKey).join('[redacted]') : masked;
+  // The literal key goes first: the shape masks stop at a dot, so they would leave the tail of a key that has one.
+  const literal = apiKey ? text.split(apiKey).join('[redacted]') : text;
+  return redactTokens(literal, { keyShapes: true });
 }
 
 /** Cuts provider prose to PROVIDER_TEXT_MAX_CHARS, keeping its head and its tail, with a marker in the middle. */

@@ -2,7 +2,7 @@
  * Text that comes back from an image provider: masked, cut to 4096 characters and framed as untrusted data.
  */
 import { describe, expect, it } from 'vitest';
-import { cutProviderText, frameProviderText } from '../guard.js';
+import { cutProviderText, frameProviderText, redactProviderText } from '../guard.js';
 
 const KEY = 'img-test-key-0123456789abcdef';
 
@@ -19,6 +19,15 @@ describe('cutProviderText', () => {
     expect(cut.startsWith('HEAD')).toBe(true);
     expect(cut.endsWith('TAIL')).toBe(true);
     expect(cut).toContain('…');
+  });
+});
+
+describe('redactProviderText', () => {
+  it('masks the literal key before the key shapes, so the tail of a key with a dot is not left', () => {
+    const gatewayKey = 'sk-abcdefgh12.s3cretTail';
+    const redacted = redactProviderText(`bad key ${gatewayKey} rejected`, gatewayKey);
+    expect(redacted).not.toContain('s3cretTail');
+    expect(redacted).toContain('[redacted]');
   });
 });
 
