@@ -38,7 +38,7 @@ export function mtimeOf(filePath: string): number {
 
 // Blocks the host writes into user records. They are not words the user typed. A block runs to its closing tag, or to the end
 // of the text when it is cut short.
-const HOST_BLOCK = /<(task-notification|teammate-message|agent-message|system-reminder|local-command-stdout|bash-stdout)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/g;
+const HOST_BLOCK = /<(task-notification|teammate-message|agent-message|system-reminder|local-command-stdout|local-command-stderr|local-command-caveat|bash-stdout|bash-stderr)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/g;
 
 // What the user typed in a user record: host blocks and interrupt notices are cut out, the arguments of a command stay.
 function stripHostText(text: string): string {

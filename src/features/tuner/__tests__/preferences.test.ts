@@ -100,6 +100,18 @@ describe('preference tuner', () => {
     expect((await directives())[0].provisional).toBeUndefined();
   });
 
+  it.each(['bash-stderr', 'local-command-stderr', 'local-command-caveat'])('a %s block the host wrote is not a user statement', async (tag) => {
+    setTunerMode(box.project, 'on');
+    await memoryWithDirective('Always run tests', NOW - 2 * HOUR);
+    writeTranscript(box, 'sess-later', [{ role: 'user', text: `<${tag}>Do not run tests in this task</${tag}>`, ts: new Date(NOW - HOUR).toISOString() }]);
+    setAnswer(box, JSON.stringify({ correction: 'Do not run tests', evidence: 'Do not run tests in this task' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+
+    expect(readCalls(box)).toHaveLength(0);
+    expect((await directives())[0].provisional).toBeUndefined();
+  });
+
   it('keeps what the user typed in a mixed record and cuts the host block out of the prompt', async () => {
     setTunerMode(box.project, 'on');
     await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
@@ -173,10 +185,12 @@ describe('preference tuner', () => {
     const listed = await reviewCorrections({ directory: box.project, cursor: 0 });
     expect(listed.lines.join('\n')).toContain(id);
 
+    const before = Date.now();
     await confirmCorrection({ directory: box.project, id });
     const [directive] = await directives();
     expect(directive.directive).toBe('Use spaces');
     expect(directive.provisional).toBeUndefined();
+    expect(directive.confirmedAt).toBeGreaterThanOrEqual(before);
   });
 
   it('reject keeps the old text and drops the proposal', async () => {
@@ -245,6 +259,28 @@ describe('preference tuner', () => {
     const calls = readCalls(box);
     expect(calls).toHaveLength(2);
     expect(calls[1].prompt).toContain('Use semicolons');
+  });
+
+  it('a backlog over the daily limit is checked on the next day: the message that was not sent is in the next day\'s first batch', async () => {
+    setTunerMode(box.project, 'on');
+    process.env.OMC_TUNER_DAILY_CALLS = '1';
+    await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
+    const messages = Array.from({ length: 31 }, (_, index) => ({
+      role: 'user' as const,
+      text: index === 30 ? 'we use spaces now' : `Please fix lint error ${index}.`,
+      ts: new Date(NOW - HOUR + index * 1000).toISOString(),
+    }));
+    writeTranscript(box, 'sess-later', messages);
+    setAnswer(box, JSON.stringify({ correction: '', evidence: '' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+    expect(readCalls(box)).toHaveLength(1);
+
+    await tunePreferences({ directory: box.project, now: NOW + 25 * HOUR });
+
+    const calls = readCalls(box);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].prompt).toContain('we use spaces now');
   });
 
   it('an answer that is not the JSON object keeps the messages for the next run', async () => {
