@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * PreToolUse guard for the computer-use tools of the qwen-cua-driver MCP server (opt-in OMC_COMPUTER=1). It denies two calls:
- * launch_app of a terminal or a password manager, and type_text whose text holds a credential by its form. The reason never
+ * launch_app of a terminal or a password manager, and a text-typing tool whose text holds a credential by its form. The reason never
  * repeats the text. Any error allows the call.
  */
 import { pathToFileURL } from 'node:url';
@@ -9,12 +9,24 @@ import { readStdin } from './lib/stdin.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 
-// Matched as a substring of the application name in lower case: terminals and password managers.
+// Matched as a substring of the lower-case application name: terminals and password managers with long names.
 export const DENIED_APPS = [
-  'terminal', 'konsole', 'xterm', 'kitty', 'alacritty', 'tilix', 'terminator', 'wezterm', 'iterm', 'powershell', 'cmd.exe',
-  'bitwarden', 'keepass', '1password', 'lastpass', 'dashlane', 'enpass',
+  'terminal', 'konsole', 'xterm', 'kitty', 'alacritty', 'tilix', 'terminator', 'wezterm', 'iterm', 'powershell', 'ghostty', 'ptyxis',
+  'urxvt', 'org.gnome.console', 'bitwarden', 'keepass', '1password', 'lastpass', 'dashlane', 'enpass',
 ];
+// Short names: matched only as the whole program name (the last part of the path, without a .exe suffix), so 'foot' does not deny
+// 'footage'.
+export const DENIED_PROGRAMS = ['cmd', 'pwsh', 'foot', 'kgx'];
 const APP_FIELDS = ['name', 'launch_path', 'bundle_id'];
+// The driver tools that type text, and the fields that hold the text.
+const TEXT_TOOLS = /(?:type_text|type_text_chars|set_value)$/;
+const TEXT_FIELDS = ['text', 'value'];
+
+const programName = (value) => value.trim().split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+const isDeniedApp = (value) => {
+  const lower = value.toLowerCase();
+  return DENIED_APPS.some(app => lower.includes(app)) || DENIED_PROGRAMS.includes(programName(value));
+};
 
 /** Returns the reason to deny the call, or null when the call is allowed. */
 export function computerGuardReason(data) {
@@ -25,14 +37,17 @@ export function computerGuardReason(data) {
   if (/launch_app$/.test(toolName)) {
     for (const field of APP_FIELDS) {
       const value = input[field];
-      if (typeof value === 'string' && DENIED_APPS.some(app => value.toLowerCase().includes(app))) {
+      if (typeof value === 'string' && isDeniedApp(value)) {
         return 'OMC computer guard: launching a terminal or a password manager is not allowed.';
       }
     }
   }
 
-  if (/type_text$/.test(toolName) && typeof input.text === 'string' && maskHighConfidenceSecrets(input.text) !== input.text) {
-    return 'OMC computer guard: the text looks like a credential, so it was not typed.';
+  if (TEXT_TOOLS.test(toolName)) {
+    const typed = TEXT_FIELDS.map(field => input[field]).filter(value => typeof value === 'string');
+    if (typed.some(value => maskHighConfidenceSecrets(value) !== value)) {
+      return 'OMC computer guard: the text looks like a credential, so it was not typed.';
+    }
   }
   return null;
 }
