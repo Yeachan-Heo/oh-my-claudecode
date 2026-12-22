@@ -100,7 +100,7 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
     expect(entries).toMatchObject([{ kind: 'verify-pr', ref: '7', verdict: 'unit-test-verified', sha: origin.headSha }]);
 
     const gate = JSON.parse(readFileSync(join(roundDir, 'boundary-gate.json'), 'utf8')) as { name: string };
-    stopRound(roundDir, join(root, 'omc'));
+    stopRound(roundDir);
     expect(readDockerCalls(binDir).at(-1)?.args).toEqual(['rm', '-f', gate.name]);
     expect(readFileSync(join(roundDir, 'logs', head.logFile), 'utf8')).toContain('exit 1');
   });
