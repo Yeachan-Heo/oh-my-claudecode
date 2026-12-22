@@ -914,6 +914,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SUBAGENT_REPORT_STRICT",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_STOP_GATE",
       "class": "public"
     },
@@ -963,6 +967,10 @@
     },
     {
       "name": "OMC_TEAM_LEADER_NUDGE_COOLDOWN_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS",
       "class": "internal"
     },
     {
