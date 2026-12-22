@@ -30,6 +30,8 @@ export const VOICE_REPLY_WINDOW_MS = 10 * 60_000;
 
 const FFMPEG_TIMEOUT_MS = 60_000;
 const HTTP_TIMEOUT_MS = 10_000;
+/** Longest a whole Telegram GET may take, however slowly its bytes arrive. A voice message of at most two minutes is far below it. */
+export const TELEGRAM_TOTAL_TIMEOUT_MS = 60_000;
 
 /**
  * True when the incoming voice message that opened the window was delivered to `sessionId` at most
@@ -76,9 +78,21 @@ export function runFfmpeg(args: string[], env: NodeJS.ProcessEnv = process.env):
   });
 }
 
-/** GET on api.telegram.org over IPv4, the response body capped at `maxBytes`. */
+/**
+ * GET on api.telegram.org over IPv4, the response body capped at `maxBytes`. Rejects when the response is cut off after
+ * its headers (no 'end' follows that), and when the whole request passes TELEGRAM_TOTAL_TIMEOUT_MS.
+ */
 function telegramGet(path: string, maxBytes: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let total: ReturnType<typeof setTimeout> | undefined;
+    const finish = (error: Error | null, body?: Buffer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(total);
+      if (error) reject(error);
+      else resolve(body ?? Buffer.alloc(0));
+    };
     const req = httpsRequest(
       { hostname: "api.telegram.org", path, method: "GET", family: 4, timeout: HTTP_TIMEOUT_MS },
       (res) => {
@@ -88,21 +102,29 @@ function telegramGet(path: string, maxBytes: number): Promise<Buffer> {
           size += chunk.length;
           if (size > maxBytes) {
             req.destroy();
-            reject(new Error("file is larger than 20 MB"));
+            finish(new Error("file is larger than 20 MB"));
             return;
           }
           chunks.push(chunk);
         });
+        // A cut-off response reports 'aborted' or 'error' on the response, not on the request, and never 'end'.
+        res.on("aborted", () => finish(new Error("Telegram response was cut off")));
+        res.on("error", () => finish(new Error("Telegram response failed")));
+        res.on("close", () => finish(new Error("Telegram response was cut off")));
         res.on("end", () => {
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) resolve(Buffer.concat(chunks));
-          else reject(new Error(`Telegram answered HTTP ${res.statusCode}`));
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) finish(null, Buffer.concat(chunks));
+          else finish(new Error(`Telegram answered HTTP ${res.statusCode}`));
         });
       },
     );
-    req.on("error", reject);
+    total = setTimeout(() => {
+      req.destroy();
+      finish(new Error(`Telegram request passed the time limit of ${TELEGRAM_TOTAL_TIMEOUT_MS} ms`));
+    }, TELEGRAM_TOTAL_TIMEOUT_MS);
+    req.on("error", (error) => finish(error));
     req.on("timeout", () => {
       req.destroy();
-      reject(new Error("Request timeout"));
+      finish(new Error("Request timeout"));
     });
     req.end();
   });
