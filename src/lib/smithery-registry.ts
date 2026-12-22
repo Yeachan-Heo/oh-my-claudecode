@@ -239,21 +239,30 @@ function getInputType(propertyType: string | undefined): SmitheryInputType {
   return 'string';
 }
 
-// Key names of credentials that do not end in a credential word (private_key_pem, database_url, dsn, ...); the
-// shared suffix list in features/backup covers the rest.
+// Key names of credentials that do not end in a credential word (private_key_pem, database_url, ...); the
+// shared suffix list in features/backup covers the rest. `dsn` is matched as a word, see hasDsnWord.
 const SENSITIVE_INPUT_KEY =
-  /(api[_-]?key|token|secret|password|passwd|passphrase|private[_-]?key|access[_-]?key|credential|authorization|cookie|connection[_-]?string|dsn|database[_-]?url)/i;
+  /(api[_-]?key|token|secret|password|passwd|passphrase|private[_-]?key|access[_-]?key|credential|authorization|cookie|connection[_-]?string|database[_-]?url)/i;
+
+// Names ending in `key` that hold no credential; the shared suffix list would otherwise mark them as secrets.
+const NON_SECRET_KEY_NAME = /^(sort|primary|public|partition)[-_]?key$/i;
+
+/** True when `dsn` is a word of the key name: `dsn`, `SENTRY_DSN`, `sentryDsn`, but not `fieldsName` or `boardsNamespace`. */
+function hasDsnWord(key: string): boolean {
+  return key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[^A-Za-z0-9]+/).some((word) => word.toLowerCase() === 'dsn');
+}
 
 function isSensitiveInput(key: string, format: string | undefined): boolean {
   if (format?.toLowerCase() === 'password') return true;
-  return SENSITIVE_INPUT_KEY.test(key) || SECRET_KEY_SUFFIX.test(key);
+  if (NON_SECRET_KEY_NAME.test(key)) return false;
+  return SENSITIVE_INPUT_KEY.test(key) || hasDsnWord(key) || SECRET_KEY_SUFFIX.test(key);
 }
 
-/** True for a URL value whose userinfo has a user and a password, `scheme://user:password@host`. Such a value is a secret under any key. */
+/** True for a URL value whose userinfo has a password, with or without a user name: `scheme://user:password@host` or `scheme://:password@host`. Such a value is a secret under any key. */
 export function hasUrlPassword(value: string): boolean {
   try {
     const url = new URL(value);
-    return url.username !== '' && url.password !== '';
+    return url.password !== '';
   } catch {
     return false;
   }
@@ -544,10 +553,8 @@ export async function searchSmitheryRegistry(
   // Details are read in batches, in sorted order, and the search stops once `limit` results exist.
   const results: SmitherySearchResult[] = [];
   const failures: SmitheryRegistryError[] = [];
-  let attempted = 0;
   for (let start = 0; start < uniqueEntries.length && results.length < limit; start += DETAIL_BATCH_SIZE) {
     const batch = uniqueEntries.slice(start, start + DETAIL_BATCH_SIZE);
-    attempted += batch.length;
     const settled = await Promise.all(
       batch.map(async (entry): Promise<SmitherySearchResult | null> => {
         try {
@@ -571,9 +578,9 @@ export async function searchSmitheryRegistry(
     }
   }
 
-  // Every detail read failed and nothing matched: the search itself failed, so an empty list would wrongly read as no match.
+  // Nothing matched and at least one detail read failed: the search is not known to be empty, so the failure is reported.
   const [firstFailure] = failures;
-  if (results.length === 0 && firstFailure && failures.length === attempted) {
+  if (results.length === 0 && firstFailure) {
     throw firstFailure;
   }
 

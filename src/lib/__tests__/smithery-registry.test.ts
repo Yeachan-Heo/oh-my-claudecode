@@ -220,6 +220,16 @@ describe('smithery registry search', () => {
     expect(onDetailError).toHaveBeenCalledWith('acme/demo', 'bad [2Jhost');
   });
 
+  it('fails a search with no match when one detail read failed, even beside a server that is simply missing', async () => {
+    const onDetailError = vi.fn();
+    stubRegistryEntries([entry('demo', 2), entry('other', 1)], (path) => (
+      path === 'acme/demo' ? new Response('', { status: 429 }) : new Response('', { status: 404 })
+    ));
+
+    await expect(searchSmitheryRegistry('acme', { onDetailError })).rejects.toBeInstanceOf(SmitheryRegistryError);
+    expect(onDetailError).toHaveBeenCalledWith('acme/demo', expect.any(String));
+  });
+
   it('reports a detail body that is not JSON to onDetailError', async () => {
     const onDetailError = vi.fn();
     stubRegistryEntries([entry('demo', 1)], () => new Response('<html>', { status: 200 }));
@@ -323,12 +333,19 @@ describe('smithery server configuration', () => {
     'authorization',
     'cookie',
     'dsn',
+    'sentryDsn',
     'databaseUrl',
     'connectionString',
   ])('treats the input %s as sensitive', (key) => {
     const [input] = getSchemaInputs({ properties: { [key]: { type: 'string' } } });
 
     expect(input?.sensitive).toBe(true);
+  });
+
+  it.each(['sortKey', 'primaryKey', 'publicKey', 'partitionKey', 'fieldsName', 'boardsNamespace'])('keeps the input %s visible', (key) => {
+    const [input] = getSchemaInputs({ properties: { [key]: { type: 'string' } } });
+
+    expect(input?.sensitive).toBe(false);
   });
 
   it('keeps an ordinary input visible', () => {
@@ -339,6 +356,7 @@ describe('smithery server configuration', () => {
 
   it('recognizes a URL value whose userinfo holds a password', () => {
     expect(hasUrlPassword('postgres://admin:haslo@db/x')).toBe(true);
+    expect(hasUrlPassword('redis://:haslo@db:6379')).toBe(true);
     expect(hasUrlPassword('https://mcp.example.com/mcp')).toBe(false);
     expect(hasUrlPassword('https://token@mcp.example.com/mcp')).toBe(false);
     expect(hasUrlPassword('not a url')).toBe(false);
