@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { appendCoordinatorEvent } from '../../scripts/lib/coordinator-events.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
-import { getOmcRoot, getWorktreeRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, getProjectOmcDir, getWorktreeRoot } from '../lib/worktree-paths.js';
 import { CoordinatorError } from './envelope.js';
 import { readAllEvents } from './events.js';
 import { entryOf } from './turns.js';
@@ -22,13 +22,21 @@ function sessionCwd(key: string, fallback: string): string {
   return typeof reported?.cwd === 'string' ? reported.cwd : fallback;
 }
 
+/**
+ * OMC root (the directory holding artifacts and plans) of a session that runs in `dir`. In a repository it is the OMC root of
+ * the worktree; outside one the directory is its own root, so another checkout's artifacts are never read in its place.
+ */
+export function omcRootOf(dir: string): string {
+  const worktree = getWorktreeRoot(dir);
+  return worktree ? getOmcRoot(worktree) : getProjectOmcDir(dir);
+}
+
 function rootOf(key: string, fallback: string): string {
   const dir = sessionCwd(key, fallback);
   if (dir === '' || !existsSync(dir) || !statSync(dir).isDirectory()) {
     throw new CoordinatorError('cwd_not_found', 'the directory of the session is not there, so its artifacts cannot be read');
   }
-  // Outside a repository the directory is its own root: the repository of the server is never read in its place.
-  return getOmcRoot(getWorktreeRoot(dir) ?? dir);
+  return omcRootOf(dir);
 }
 
 function walk(root: string, relativeDir: string, out: Array<{ path: string; bytes: number }>): void {
