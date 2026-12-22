@@ -46,7 +46,7 @@ async function main() {
       rows,
       reference: eventsDbPath(omcRoot),
     });
-    if (context && isNewBridgeContext({ omcRoot, sessionId: payload.session_id, context })) {
+    if (context && isNewBridgeContext({ omcRoot, sessionId: payload.session_id, agentId: payload.agent_id, context })) {
       console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } }));
     }
   } catch {

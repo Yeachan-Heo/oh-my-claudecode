@@ -227,6 +227,22 @@ describe('memory bridge as a process', () => {
     expect(runBridge(payload)).toContain('second observation');
     expect(runBridge({ ...payload, session_id: 'sess-b' })).toContain('first observation');
   });
+
+  it('keeps a record per subagent: a subagent gets the index although the main thread already got it', async () => {
+    const omcRoot = await resolveOmcStateRoot(dir);
+    const db = openEvents(omcRoot)!;
+    try {
+      insertObservation(db, 's1', 1000, { type: 'decision', title: 'shared observation', narrative: 'n', files: 'x', concepts: 'x' });
+    } finally {
+      closeEvents(db);
+    }
+    const payload = { session_id: 'sess-c', cwd: dir, tool_name: 'Read', tool_input: { file_path: join(config, 'projects', '-x', 'memory', 'MEMORY.md') } };
+
+    expect(runBridge(payload)).toContain('shared observation');
+    expect(runBridge({ ...payload, agent_id: 'agent-1' })).toContain('shared observation');
+    expect(runBridge({ ...payload, agent_id: 'agent-1' })).toBe('');
+    expect(runBridge(payload)).toBe('');
+  });
 });
 
 describe('documentation of the observation variables', () => {
