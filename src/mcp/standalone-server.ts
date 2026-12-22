@@ -44,7 +44,6 @@ import {
 } from './session-resources.js';
 import {
   callStandaloneTool,
-  interruptPythonTask,
   listStandaloneTools,
   pythonTaskContext,
   standaloneCapabilities,
@@ -254,7 +253,7 @@ async function main() {
       ...(instructions ? { instructions } : {}),
       toolListChanged: sshGroupEnabled || announcesListChanges,
       listTools: () => listStandaloneTools(serverTools),
-      callTool: (name, args) => callStandaloneTool(serverTools, name, args),
+      callTool: (name, args, signal) => callStandaloneTool(serverTools, name, args, { signal }),
       ...(sessionResources
         ? {
             sessionResources: {
@@ -266,7 +265,6 @@ async function main() {
       tasks: {
         stateDir: getGlobalOmcStatePath('mcp-tasks'),
         taskContext: pythonTaskContext,
-        interrupt: (context) => interruptPythonTask(serverTools, context),
       },
     });
     if (sshGroupEnabled) {

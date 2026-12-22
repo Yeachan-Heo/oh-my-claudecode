@@ -1,5 +1,5 @@
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
@@ -20,11 +20,10 @@ import { FileTaskStore } from '../sdk2/task-store.js';
 import { serveSdk2, type Sdk2ServerOptions } from '../sdk2/server.js';
 import {
   callStandaloneTool,
-  interruptPythonTask,
   listStandaloneTools,
   pythonTaskContext,
 } from '../standalone-handlers.js';
-import { buildAllTools, type ToolDef } from '../tool-registry.js';
+import { buildAllTools } from '../tool-registry.js';
 
 const MODERN_REVISION = '2026-07-28';
 const INSTRUCTIONS = 'Test instructions: ssh tools are opt-in.';
@@ -42,7 +41,7 @@ afterEach(() => {
 });
 
 function tempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'omc-sdk2-'));
+  const dir = mkdtempSync(join(homedir(), '.omc-sdk2-test-'));
   cleanup.push(dir);
   return dir;
 }
@@ -185,26 +184,33 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
     expect(discovered.result.instructions).toBe(INSTRUCTIONS);
   });
 
-  it('answers a 2026-07-28 python execute with a task that completes with its result', async () => {
+  it('answers a 2026-07-28 python execute with a task before the work finishes, and completes with its result', async () => {
     const stateDir = tempDir();
+    let release: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      release = () => resolve();
+    });
     const pipes = serve(
       serverOptions({
-        callTool: async () => ({ content: [{ type: 'text', text: '7' }], isError: false }),
-        tasks: { stateDir, taskContext: pythonTaskContext, interrupt: async () => undefined },
+        callTool: async () => {
+          await released;
+          return { content: [{ type: 'text', text: '7' }], isError: false };
+        },
+        tasks: { stateDir, taskContext: pythonTaskContext },
       }),
     );
     const client = new ModernClient(pipes);
 
-    const started = Date.now();
     const created = await client.request('tools/call', {
       name: 'python_repl',
       arguments: { action: 'execute', researchSessionID: 's1', code: 'import time; time.sleep(2); print(7)' },
       _meta: envelope(TASKS_CAPABILITY),
     });
-    expect(Date.now() - started).toBeLessThan(500);
+    // The work is still held by its callTool, so the task came back before the work finished.
     expect(created.result.resultType).toBe('task');
     const taskId: string = created.result.taskId;
     expect(taskId.length).toBeGreaterThan(0);
+    release();
 
     const finished = await until(
       () => client.request('tasks/get', { taskId, _meta: envelope(TASKS_CAPABILITY) }),
@@ -214,32 +220,33 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
     expect(finished.result.result.content[0].text).toBe('7');
   });
 
-  it('stops a running task with tasks/cancel and keeps the session usable', async () => {
+  it('stops a running task with tasks/cancel: the work sees its signal aborted and the task reads cancelled', async () => {
     const stateDir = tempDir();
-    const interrupts: Record<string, unknown>[] = [];
-    let stopped: () => void = () => undefined;
-    const interrupted = new Promise<void>((resolve) => {
-      stopped = () => resolve();
+    let started: () => void = () => undefined;
+    const running = new Promise<void>((resolve) => {
+      started = () => resolve();
     });
+    let aborted = false;
     const pipes = serve(
       serverOptions({
-        callTool: async (_name, args) => {
-          const action = (args as { action?: string }).action;
-          if (action === 'execute') {
-            await interrupted;
-            return { content: [{ type: 'text', text: 'stopped' }], isError: true };
+        callTool: (_name, args, signal) => {
+          const { action, code } = args as { action?: string; code?: string };
+          if (action !== 'execute' || code !== 'while True: pass') {
+            return Promise.resolve({ content: [{ type: 'text', text: `ran ${action}` }], isError: false });
           }
-          return { content: [{ type: 'text', text: `ran ${action}` }], isError: false };
+          started();
+          return new Promise((resolve) => {
+            signal?.addEventListener(
+              'abort',
+              () => {
+                aborted = true;
+                resolve({ content: [{ type: 'text', text: 'stopped' }], isError: true });
+              },
+              { once: true },
+            );
+          });
         },
-        tasks: {
-          stateDir,
-          taskContext: pythonTaskContext,
-          interrupt: async (context) => {
-            interrupts.push(context);
-            stopped();
-            return undefined;
-          },
-        },
+        tasks: { stateDir, taskContext: pythonTaskContext },
       }),
     );
     const client = new ModernClient(pipes);
@@ -249,15 +256,15 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
       _meta: envelope(TASKS_CAPABILITY),
     });
     const taskId: string = created.result.taskId;
+    await running;
 
     const cancelled = await client.request('tasks/cancel', { taskId, _meta: envelope(TASKS_CAPABILITY) });
     expect(cancelled.result.resultType).toBe('complete');
     const state = await client.request('tasks/get', { taskId, _meta: envelope(TASKS_CAPABILITY) });
     expect(state.result.status).toBe('cancelled');
-    await interrupted;
-    expect(interrupts).toEqual([{ tool: 'python_repl', researchSessionID: 's1' }]);
+    expect(aborted).toBe(true);
 
-    // A task that has completed is not interrupted by a later tasks/cancel.
+    // A completed task keeps its result when tasks/cancel arrives later.
     const done = await client.request('tools/call', {
       name: 'python_repl',
       arguments: { action: 'execute', researchSessionID: 's1', code: 'print(1)' },
@@ -269,7 +276,8 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
       (response) => response.result?.status === 'completed',
     );
     await client.request('tasks/cancel', { taskId: doneId, _meta: envelope(TASKS_CAPABILITY) });
-    expect(interrupts).toHaveLength(1);
+    const kept = await client.request('tasks/get', { taskId: doneId, _meta: envelope(TASKS_CAPABILITY) });
+    expect(kept.result.status).toBe('completed');
 
     const next = await client.request('tools/call', {
       name: 'python_repl',
@@ -284,7 +292,7 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
     const legacy = serve(
       serverOptions({
         callTool: async () => ({ content: [{ type: 'text', text: '7' }], isError: false }),
-        tasks: { stateDir, taskContext: pythonTaskContext, interrupt: async () => undefined },
+        tasks: { stateDir, taskContext: pythonTaskContext },
       }),
     );
     const client = new Client({ name: 'legacy-test-client', version: '1.0.0' });
@@ -325,23 +333,6 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
     const store = new FileTaskStore({ dir: tempDir() });
     expect(await store.get('../outside')).toBeUndefined();
     expect(await store.cancel('a/b')).toBe(false);
-  });
-
-  it('sends the python interrupt action for the session of the cancelled task', async () => {
-    const calls: unknown[] = [];
-    const tools = [
-      {
-        name: 'python_repl',
-        description: 'test double',
-        schema: {},
-        handler: async (args: unknown) => {
-          calls.push(args);
-          return { content: [{ type: 'text' as const, text: 'interrupted' }] };
-        },
-      },
-    ] as unknown as ToolDef[];
-    await interruptPythonTask(tools, { tool: 'python_repl', researchSessionID: 's1' });
-    expect(calls).toEqual([{ action: 'interrupt', researchSessionID: 's1' }]);
   });
 
   it('settles a task whose pid is the pid of the new server as failed', async () => {

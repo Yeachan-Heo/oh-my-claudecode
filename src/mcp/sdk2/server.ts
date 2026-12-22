@@ -15,14 +15,12 @@ import { SessionResourceError } from '../session-resources.js';
 import type { StandaloneToolResult } from '../standalone-handlers.js';
 import { FileTaskStore } from './task-store.js';
 
-/** The task policy: which calls run as tasks, and how to stop the work of a cancelled one. */
+/** The task policy: which calls run as tasks. The work of a cancelled task receives an aborted signal. */
 export interface Sdk2TaskPolicy {
   /** Directory of the task files. */
   stateDir: string;
   /** The task context of a call that runs as a task, or undefined for a plain call. */
   taskContext(name: string, args: unknown): Record<string, unknown> | undefined;
-  /** Stops the work of a cancelled task. */
-  interrupt(context: Record<string, unknown>): Promise<unknown>;
 }
 
 export interface Sdk2SessionResources {
@@ -36,7 +34,7 @@ export interface Sdk2ServerOptions {
   instructions?: string;
   toolListChanged: boolean;
   listTools(): { tools: unknown[] };
-  callTool(name: string, args: unknown): Promise<StandaloneToolResult>;
+  callTool(name: string, args: unknown, signal?: AbortSignal): Promise<StandaloneToolResult>;
   sessionResources?: Sdk2SessionResources;
   tasks?: Sdk2TaskPolicy;
 }
@@ -54,12 +52,7 @@ const anySchemas = {
 
 export function createSdk2Server(options: Sdk2ServerOptions): McpServer {
   const policy = options.tasks;
-  const store = policy
-    ? new FileTaskStore({
-        dir: policy.stateDir,
-        onCancel: (context) => policy.interrupt(context),
-      })
-    : undefined;
+  const store = policy ? new FileTaskStore({ dir: policy.stateDir }) : undefined;
   const tasks = store ? new TasksExtension(store) : undefined;
 
   const mcp = new McpServer(
@@ -83,7 +76,7 @@ export function createSdk2Server(options: Sdk2ServerOptions): McpServer {
       const context = policy.taskContext(name, args);
       if (context !== undefined) {
         const task = await tasks.create(ctx, { context });
-        store.run(task.taskId, async () => options.callTool(name, args));
+        store.run(task.taskId, (signal) => options.callTool(name, args, signal));
         return task;
       }
     }

@@ -19,7 +19,12 @@ export function listStandaloneTools(tools: ToolDef[]): { tools: ReturnType<typeo
 }
 
 /** Runs one enabled tool. An unknown name, or a tool that throws, is an error result rather than a protocol error. */
-export async function callStandaloneTool(tools: ToolDef[], name: string, args: unknown): Promise<StandaloneToolResult> {
+export async function callStandaloneTool(
+  tools: ToolDef[],
+  name: string,
+  args: unknown,
+  options: { signal?: AbortSignal } = {},
+): Promise<StandaloneToolResult> {
   const tool = getEnabledTools(undefined, tools).find((candidate) => candidate.name === name);
   if (!tool) {
     return {
@@ -29,7 +34,7 @@ export async function callStandaloneTool(tools: ToolDef[], name: string, args: u
   }
 
   try {
-    const result = await tool.handler((args ?? {}) as unknown);
+    const result = await tool.handler((args ?? {}) as unknown, options);
     return {
       content: result.content,
       isError: result.isError ?? false,
@@ -52,17 +57,6 @@ export function pythonTaskContext(name: string, args: unknown): Record<string, u
   const { action, researchSessionID } = args as { action?: unknown; researchSessionID?: unknown };
   if (action !== 'execute' || typeof researchSessionID !== 'string' || researchSessionID.length === 0) return undefined;
   return { tool: name, researchSessionID };
-}
-
-/** The `interrupt` call that stops the python work of a cancelled task, in the session the task ran in. */
-export async function interruptPythonTask(
-  tools: ToolDef[],
-  context: Record<string, unknown>,
-): Promise<StandaloneToolResult> {
-  return callStandaloneTool(tools, PYTHON_TOOL_NAME, {
-    action: 'interrupt',
-    researchSessionID: context.researchSessionID,
-  });
 }
 
 /** Declared capabilities. `tools.listChanged` when the tool list can change while the server runs. */

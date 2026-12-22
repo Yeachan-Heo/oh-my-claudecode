@@ -4,7 +4,7 @@
 2.x. The switch is off by default; without it the server runs on `@modelcontextprotocol/sdk` 1.x as before.
 The team server and the channel servers stay on SDK 1.x.
 
-## Probe S1: package contents (static, nothing installed)
+## Package contents (static check, nothing installed)
 
 Method: `npm view @modelcontextprotocol/server` and `npm pack` of `@modelcontextprotocol/server@2.6.0` and
 `@modelcontextprotocol/core@2.6.0` into a temporary directory with a temporary `HOME`. The tarballs were unpacked and read.
@@ -20,22 +20,17 @@ Nothing was installed or built.
 | Stdio entry | `@modelcontextprotocol/server/stdio` exports `serveStdio` and `StdioServerTransport` |
 | zod | the SDK needs `zod/v4`; OMC keeps `zod ^3.23.8`, so zod 4.6.7 is installed nested under the two SDK 2.x packages |
 
-Outcome: the opening result holds. The SDK packs and has `TasksExtension`, so tasks go through the SDK. The task store
+Result: the SDK packs and has `TasksExtension`, so tasks go through the SDK. The task store
 is ours: `src/mcp/sdk2/task-store.ts` implements the SDK's `TaskStore` interface on JSON files.
 
-Not checked here: the esbuild bundle (`scripts/build-mcp-server.mjs`, target `node18`) and the lockfile install. Both are
-checked by the `omc-pliki` run. The SDK 2.x module is loaded with a dynamic import only when `OMC_MCP_SDK=2` is set, so
+Not checked for this change: the esbuild bundle (`scripts/build-mcp-server.mjs`, target `node18`) and the lockfile
+install. The SDK 2.x module is loaded with a dynamic import only when `OMC_MCP_SDK=2` is set, so
 the default bundle path does not load it.
 
-## Probe S2: live host (owner)
+## Live host
 
-Not run. It needs an interactive Claude Code session of 2.1.304 or later, signed in. The script
-`scripts/probe-mcp-sdk2-live.mjs` covers the local part (tools list and a plain python call over stdio) and prints the
-manual steps.
-
-Expected in the live session with `OMC_MCP_SDK=2`: a `python_repl` execute of `time.sleep(5)` shows `1 MCP task` in the
-footer and the line `MCP task ... completed`. If the host returns a plain result instead, keep the switch and record the
-Claude Code version here.
+Not checked: this change has not been run in a live Claude Code session with `OMC_MCP_SDK=2`. The local part is in
+`scripts/probe-mcp-sdk2-live.mjs`: the tools list and a plain python call over stdio.
 
 ## Behaviour with the switch on
 
@@ -50,7 +45,10 @@ Claude Code version here.
 - A `python_repl` `execute` with a `researchSessionID`, from a client that declares the
   `io.modelcontextprotocol/tasks` extension in its 2026-07-28 envelope, returns a task at once. Its state is in
   `<OMC state>/mcp-tasks/<taskId>.json`, written atomically. `tasks/get` returns the result when the work completes.
-- `tasks/cancel` sends the python `interrupt` action for the task's session. The session stays usable.
+- `tasks/cancel` aborts the task's work. A python `execute` that is still queued for its session's lock, or whose bridge
+  is still starting, runs no code. A running `execute` is stopped by stopping its session's bridge: the bridge serves one
+  request at a time and cannot be interrupted while it runs code. The session's variables are lost and its next call starts
+  a new bridge. Other tasks of the same session are not interrupted.
 - A task still working when its server process has gone is settled as `failed` with the message
   `Server restarted while the task was running` when the next server starts. A task whose recorded process now starts
   at another time (Linux) is treated the same way.

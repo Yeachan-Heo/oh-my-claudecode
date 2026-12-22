@@ -5,10 +5,12 @@
  */
 import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, PROTOCOL_VERSION_META_KEY } from '@modelcontextprotocol/server';
+import { TASKS_EXTENSION_ID } from '@modelcontextprotocol/server/ext/tasks';
 import { ServerClient } from '../../__tests__/helpers/standalone-client.js';
 import { notifySshHostsChanged, onSshHostsChanged } from '../../lib/ssh-hosts.js';
 import { buildListToolsResponse, type ToolDef } from '../tool-registry.js';
@@ -155,4 +157,68 @@ describe('onSshHostsChanged', () => {
     unsubscribeAfter();
     errors.mockRestore();
   });
+});
+
+describe('standalone server on the SDK 2.x path (OMC_MCP_SDK=2)', () => {
+  let root: string;
+  let repo: string;
+  let client: ServerClient | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(homedir(), '.omc-sdk2-standalone-'));
+    repo = join(root, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+  });
+
+  afterEach(() => {
+    client?.close();
+    client = undefined;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('answers a 2026-07-28 client with discovery, session resources and a python execute as a task', async () => {
+    const server = new ServerClient(
+      {
+        OMC_MCP_SDK: '2',
+        OMC_SESSION_RESOURCES: '1',
+        OMC_HOME: join(root, 'omc-home'),
+        HOME: root,
+        CLAUDE_CONFIG_DIR: join(root, 'claude'),
+      },
+      repo,
+    );
+    client = server;
+    const envelope = (extensions?: Record<string, unknown>): Record<string, unknown> => ({
+      [PROTOCOL_VERSION_META_KEY]: '2026-07-28',
+      [CLIENT_CAPABILITIES_META_KEY]: extensions ? { extensions } : {},
+      [CLIENT_INFO_META_KEY]: { name: 'standalone-test-client', version: '1.0.0' },
+    });
+    // Each request carries its own envelope; the reply is read by id.
+    const call = async (id: number, method: string, params: Record<string, unknown>) => {
+      server.send({ id, method, params });
+      return (await server.waitFor((message) => message.id === id)) as unknown as {
+        result?: any;
+        error?: unknown;
+      };
+    };
+
+    const discovered = await call(1, 'server/discover', { _meta: envelope() });
+    expect(discovered.result?.capabilities).toHaveProperty('resources');
+
+    const resources = await call(2, 'resources/list', { _meta: envelope() });
+    expect(resources.result?.resources).toEqual([]);
+
+    const tasksExtension = { [TASKS_EXTENSION_ID]: {} };
+    const created = await call(3, 'tools/call', {
+      name: 'python_repl',
+      arguments: { action: 'execute', researchSessionID: 'standalone-task', code: 'print(7)' },
+      _meta: envelope(tasksExtension),
+    });
+    expect(created.result?.resultType).toBe('task');
+
+    // Cancel the task, so the bridge it may start is stopped with this test.
+    const cancelled = await call(4, 'tasks/cancel', { taskId: created.result.taskId, _meta: envelope(tasksExtension) });
+    expect(cancelled.result?.resultType).toBe('complete');
+  }, 150_000);
 });
