@@ -242,6 +242,13 @@ expect_eq "hooks escalate" ci_or_agent_config "$(path_rule hooks/hooks.json)"
 expect_eq "skills escalate" ci_or_agent_config "$(path_rule skills/x/SKILL.md)"
 expect_eq "nested agent config escalates" ci_or_agent_config "$(path_rule pkg/.claude/commands/x.md)"
 expect_eq "nested CI workflow escalates" ci_or_agent_config "$(path_rule pkg/.github/workflows/ci.yml)"
+expect_eq "nested OMC state dir escalates" ci_or_agent_config "$(path_rule pkg/.omc/state.json)"
+expect_eq "nested husky hook escalates" ci_or_agent_config "$(path_rule pkg/.husky/pre-commit)"
+expect_eq "nested plugin manifest escalates" ci_or_agent_config "$(path_rule pkg/.claude-plugin/plugin.json)"
+expect_eq "root plugin commands escalate" ci_or_agent_config "$(path_rule commands/evil.md)"
+expect_eq "commands directory of the CLI source does not escalate" "" "$(path_rule src/cli/commands/x.ts)"
+expect_eq "commands prefix does not escalate" "" "$(path_rule src/commandsX/a.ts)"
+expect_eq "github in a file name does not escalate" "" "$(path_rule docs/github.md)"
 expect_eq "PR with more files than gh lists escalates" files_truncated \
     "$(escalations '{"changedFiles":150,"files":[{"path":"src/a.ts"}]}' 0)"
 expect_eq "PR whose file list is complete does not escalate" "" \
@@ -543,6 +550,22 @@ check "auto without the probe: worktree created" test -d "$WT"
 check "auto without the probe: session records host with the note" \
     jq -e '.executionBoundary.backend == "host" and (.executionBoundary.note | contains("sandbox probe not confirmed"))' "$WT/.psm-session.json"
 check_not "auto without the probe: claude starts without sandbox settings" grep -q -F -- '--settings' "$TMUX_LOG"
+check "auto without the probe: host review keeps the node_modules link as before" test -L "$WT/node_modules"
+
+# auto, external PR with verify-pr exec: sandboxed container review, so the host node_modules is not linked.
+new_case auto-external
+write_pr true '[{"path":"src/app.ts"}]'
+run_review OMC_PSM_REVIEW_SANDBOX=auto OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=CONTRIBUTOR OMC_HAS_EXEC=1
+expect_eq "auto external: psm review succeeds" 0 "$RC"
+check "auto external: session records container" jq -e '.executionBoundary.backend == "container"' "$(find_worktree)/.psm-session.json"
+check_not "auto external: node_modules is not linked" test -e "$(find_worktree)/node_modules"
+
+# auto, collaborator PR without escalation: cc-sandbox review, the trusted PR keeps the node_modules link.
+new_case auto-collaborator
+run_review OMC_PSM_REVIEW_SANDBOX=auto OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER
+expect_eq "auto collaborator: psm review succeeds" 0 "$RC"
+check "auto collaborator: session records cc-sandbox" jq -e '.executionBoundary.backend == "cc-sandbox"' "$(find_worktree)/.psm-session.json"
+check "auto collaborator: node_modules is linked" test -L "$(find_worktree)/node_modules"
 
 # PSM_SKIP_PERMISSIONS with an external PR under required: refused, no worktree.
 new_case skip-permissions

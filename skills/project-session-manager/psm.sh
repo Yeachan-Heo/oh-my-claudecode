@@ -278,7 +278,9 @@ cmd_review() {
     if [[ "$review_trust" != "collaborator" || -n "$review_escalations" ]]; then
         review_dont_ask=1
     fi
-    if [[ "$review_dont_ask" == "1" && ( "$review_mode" == "required" || "$review_mode" == "tiered" ) ]]; then
+    # A restricted review in a sandboxed backend never gets the host node_modules: PR code must not reach host dependencies.
+    # A host review (auto without the probe) runs unsandboxed and keeps the link as before.
+    if [[ "$review_dont_ask" == "1" && "$review_backend" != "host" ]]; then
         review_skip_deps=1
     fi
 

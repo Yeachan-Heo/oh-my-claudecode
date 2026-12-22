@@ -63,11 +63,13 @@ psm_review_path_rule() {
 }
 
 # Agent and CI config paths. The caller matches them case-insensitively.
+# A directory named .claude, .github, .claude-plugin, .husky or .omc counts at any depth (a path segment, not a prefix).
+# commands/ counts only at the root: it is the plugin command directory. src/cli/commands/ is not.
 _psm_review_is_config_path() {
     local path="$1"
     local base="${path##*/}"
     case "$path" in
-        .github/*|.claude/*|.claude-plugin/*|.omc/*|hooks/*|agents/*|skills/*|templates/*|*/.github/*|*/.claude/*|*/.claude-plugin/*|.husky/*|.gitmodules|.gitattributes)
+        .github/*|.claude/*|.claude-plugin/*|.omc/*|.husky/*|commands/*|hooks/*|agents/*|skills/*|templates/*|*/.github/*|*/.claude/*|*/.claude-plugin/*|*/.omc/*|*/.husky/*|.gitmodules|.gitattributes)
             return 0
             ;;
     esac
