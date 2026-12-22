@@ -26,7 +26,7 @@ import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
 import { sqliteTools } from './sqlite-tools.js';
 import { telegramTools } from './telegram-tools.js';
-import { sshTools } from './ssh-tools.js';
+import { sqliteTools } from './sqlite-tools.js';
 import { documentTools } from './document-tools.js';
 import { getCustomTools } from './custom/state.js';
 import { customToolsReloadTool } from './custom/reload-tool.js';
@@ -41,22 +41,25 @@ export type OptInEnv = Record<string, string | undefined>;
 
 /** One short line per opt-in group, shown in the server instructions while the group is enabled. */
 const GROUP_INSTRUCTIONS: Record<string, string> = {
-  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite databases, read-only.',
-  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders Mermaid diagrams to text.',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip files.',
-  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list and conflict_resolve handle merge conflicts.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, pull requests and diffs.',
+  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads databases, read-only.',
+  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid draws diagrams as text.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zip files.',
+  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, conflict_resolve for merge conflicts.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs, diffs.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a file to a chat.',
-  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph answers questions about the code index.',
-  [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
-  [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
-  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
-  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
+  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries the code index.',
+  [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect: memory server.',
+  [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_exec, research_complete, research_ledger.',
+  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs commands on registered hosts.',
+  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image, make_gif: images and GIFs.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits one JSON, YAML or Markdown value.',
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, from a local database.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts an external coding agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list and _delete publish files.',
+  [TOOL_CATEGORIES.CUSTOM]: 'custom: user-defined tools in custom tool directories.',
+  [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read reads docx, xlsx, pptx text.',
+  [TOOL_CATEGORIES.INFO]: 'info: omc_info reports the harness state.',
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch edits files; apply_patch_undo reverts it.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read and text_edit handle files in any text encoding.',
 };
@@ -124,15 +127,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
-      : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(sqliteTools as unknown as ToolDef[], TOOL_CATEGORIES.SQLITE)
-      : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
-      : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)
