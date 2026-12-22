@@ -16,6 +16,7 @@ const QUESTION = {
   created_at: '2026-12-18T00:00:00.000Z',
 };
 const EVENT = { seq: 1, event_id: 'e1', created_at: '2026-12-18T00:00:00.000Z', type: 'turn_completed', last_assistant_message: 'done here' };
+const PERMISSION = { request_id: 'p1', tool_name: 'Bash', tool_input: { command: 'ls' } };
 
 interface FakeCall {
   name: string;
@@ -38,7 +39,7 @@ function fakeBackend(sessions: unknown[] = [SESSION_ROW]): FakeBackend {
       case 'list_questions':
         return okResult(name, { questions: [QUESTION], gates: true });
       case 'list_permission_requests':
-        return okResult(name, { requests: [], gates: true });
+        return okResult(name, { requests: [PERMISSION], gates: true });
       case 'send_prompt':
         return okResult(name, { key: 's1', turn_id: 2, id: 's1', forked: false });
       case 'start_session':
@@ -278,11 +279,12 @@ describe('hub read API', () => {
   });
 
   it('lists the open questions and permission requests of the registered sessions', async () => {
-    const { port } = await start({}, { secret: SECRET });
+    const { port, backend } = await start({}, { secret: SECRET });
     const questions = await send(port, 'GET', '/api/questions', auth);
     expect(JSON.parse(questions.body).questions).toEqual([{ ...QUESTION, session: 's1' }]);
     const permissions = await send(port, 'GET', '/api/permissions', auth);
-    expect(JSON.parse(permissions.body).requests).toEqual([]);
+    expect(JSON.parse(permissions.body)).toEqual({ requests: [{ ...PERMISSION, session: 's1' }], errors: [] });
+    expect(backend.count('list_permission_requests')).toBe(1);
   });
 
   it('asks the coordinator only about registered sessions, and lists no error for a session it does not manage', async () => {
@@ -383,6 +385,23 @@ describe('hub mutations', () => {
       expect(JSON.parse(reply.body).error.code).toBe('prompt_not_allowed');
     }
     expect(backend.count('send_prompt')).toBe(0);
+  });
+
+  it('refuses a change without the secret or with a wrong one on every change route, and calls no coordinator tool', async () => {
+    const { port, backend } = await start({ OMC_COORDINATOR_MCP_MUTATIONS: '1' }, { secret: SECRET });
+    const changes: Array<[string, unknown]> = [
+      ['/api/sessions', { cwd: '/work/projekt', prompt: 'go' }],
+      ['/api/sessions/s1/prompt', { prompt: 'hello' }],
+      ['/api/sessions/s1/stop', {}],
+      ['/api/questions/q1/answer', { answers: { 'Pick one?': 'B' } }],
+      ['/api/permissions/p1/decision', { decision: 'allow' }],
+    ];
+    for (const headers of [{}, { authorization: `Bearer ${SECRET.slice(0, -1)}` }]) {
+      for (const [path, body] of changes) {
+        expect((await send(port, 'POST', path, headers, body)).status).toBe(401);
+      }
+    }
+    expect(backend.calls).toEqual([]);
   });
 
   it('refuses a body that is not JSON with 415', async () => {
