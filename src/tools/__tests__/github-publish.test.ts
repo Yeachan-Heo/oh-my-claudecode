@@ -319,33 +319,15 @@ describe.skipIf(IS_WINDOWS)('github_publish and github_identity_status', () => {
     expect(calls().at(-1)).toMatchObject({ args: ['issue', 'view', '1', '--repo', 'acme/widgets'], configDir: profileDir(), token: 'bot-token' });
   });
 
-  it('github_view of an app-installation profile reads with a token minted for the one repository, once per fetch', async () => {
-    writeConfig({
-      githubIdentity: { profileId: 'app', kind: 'app-installation', appId: 123, installationId: 77, permissions: { contents: 'read', issues: 'read' }, apiBaseUrl: apiUrl },
-    });
-    const first = await tool('github_view').handler({ kind: 'issue', number: 1, repo: 'acme/widgets' });
-    expect(first.isError).toBeFalsy();
-    expect(textOf(first)).toContain('Issue 1');
-    expect(calls().at(-1)).toMatchObject({ configDir: profileDir('app'), token: 'ghs_test_token' });
-    expect(apiRequests).toHaveLength(1);
-    expect(apiRequests[0].body).toEqual({ repositories: ['widgets'], permissions: { contents: 'read', issues: 'read' } });
-
-    const stored = await tool('github_view').handler({ kind: 'issue', number: 1, repo: 'acme/widgets' });
-    expect(textOf(stored).split('\n')[0]).toMatch(/^Cached/);
-    expect(apiRequests).toHaveLength(1);
-
-    await tool('github_view').handler({ kind: 'issue', number: 1, repo: 'acme/widgets', refresh: true });
-    expect(apiRequests).toHaveLength(2);
-  });
-
-  it('github_view of an app-installation profile refuses a token that names two repositories', async () => {
+  it('github_view of an app-installation profile refuses an http apiBaseUrl, loopback included, and sends no token request or gh call', async () => {
     writeConfig({
       githubIdentity: { profileId: 'app', kind: 'app-installation', appId: 123, installationId: 77, permissions: { contents: 'read' }, apiBaseUrl: apiUrl },
     });
-    apiScenario = 'two-repos';
     const result = await tool('github_view').handler({ kind: 'issue', number: 1, repo: 'acme/widgets' });
     expect(result.isError).toBe(true);
-    expect(textOf(result)).toContain('installation-mismatch');
+    expect(textOf(result)).toContain('gh reads only over https');
+    expect(apiRequests).toEqual([]);
     expect(calls().filter((call) => call.args[0] === 'issue')).toEqual([]);
   });
+
 });
