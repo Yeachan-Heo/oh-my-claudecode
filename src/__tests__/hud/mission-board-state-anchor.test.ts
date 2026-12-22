@@ -16,15 +16,19 @@ import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 
 const SESSION = 'sess-anchor';
 
-function addTeam(root: string, teamName: string): void {
+function addTeam(
+  root: string,
+  teamName: string,
+  { task = `Task of ${teamName}`, createdAt = '2026-10-29T18:00:00.000Z' }: { task?: string; createdAt?: string } = {},
+): void {
   const teamRoot = join(root, '.omc', 'state', 'team', teamName);
   mkdirSync(join(teamRoot, 'tasks'), { recursive: true });
   writeFileSync(
     join(teamRoot, 'config.json'),
     JSON.stringify({
       name: teamName,
-      task: `Task of ${teamName}`,
-      created_at: '2026-10-29T18:00:00.000Z',
+      task,
+      created_at: createdAt,
       workers: [{ name: 'worker-1', role: 'executor', assigned_tasks: ['1'] }],
     }),
   );
@@ -90,5 +94,25 @@ describe('mission board state anchor for git subdirectories', () => {
     addTeam(subdir, 'beta');
     const ids = readMissionBoardView(subdir, undefined, SESSION).missions.map((mission) => mission.id);
     expect(ids).toContain('team:beta');
+  });
+
+  // The same team name at the git root and in a subdirectory is one mission: the entry with the newer updatedAt wins.
+  const OLDER = '2026-10-29T18:00:00.000Z';
+  const NEWER = '2026-10-30T18:00:00.000Z';
+  const sameNameTeam = (directory: string) =>
+    readMissionBoardView(directory, undefined, SESSION)
+      .missions.filter((mission) => mission.id === 'team:gamma')
+      .map((mission) => ({ objective: mission.objective, updatedAt: mission.updatedAt }));
+
+  it('keeps the git root copy when it is the newer one, read from the subdirectory', () => {
+    addTeam(repo, 'gamma', { task: 'Root copy', createdAt: NEWER });
+    addTeam(subdir, 'gamma', { task: 'Subdirectory copy', createdAt: OLDER });
+    expect(sameNameTeam(subdir)).toEqual([{ objective: 'Root copy', updatedAt: NEWER }]);
+  });
+
+  it('keeps the subdirectory copy when it is the newer one, read from the subdirectory', () => {
+    addTeam(repo, 'gamma', { task: 'Root copy', createdAt: OLDER });
+    addTeam(subdir, 'gamma', { task: 'Subdirectory copy', createdAt: NEWER });
+    expect(sameNameTeam(subdir)).toEqual([{ objective: 'Subdirectory copy', updatedAt: NEWER }]);
   });
 });
