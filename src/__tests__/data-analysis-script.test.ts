@@ -262,25 +262,6 @@ describe('data-analysis skill text', () => {
     expect(skill).toContain('"${OMC_PLUGIN_ROOT:-}/skills/data-analysis"');
     expect(skill).toContain('python3 "$H/scripts/quick_query.py"');
     expect(skill).not.toContain('{skill_dir}');
-
-    // A compacted marketplace install leaves ${CLAUDE_SKILL_DIR} unsubstituted; the documented lookup must still find
-    // the script through CLAUDE_PLUGIN_ROOT, and the script found there must run.
-    const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_PLUGIN_ROOT: resolve(SKILL_DIR, '..', '..'), OMC_PLUGIN_ROOT: '' };
-    delete env.CLAUDE_SKILL_DIR;
-    const lookup =
-      'for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/data-analysis" "${OMC_PLUGIN_ROOT:-}/skills/data-analysis"; do [ -f "$H/scripts/quick_query.py" ] && break; H=; done; [ -n "$H" ] || exit 1; printf %s "$H"';
-    const found = spawnSync('bash', ['-c', lookup], { encoding: 'utf8', env });
-    expect(found.status, found.stderr).toBe(0);
-    expect(found.stdout).toBe(SKILL_DIR);
-
-    logCount += 1;
-    const log = join(root, `log-${logCount}.txt`);
-    const result = spawnSync('python3', [join(found.stdout, 'scripts', 'quick_query.py'), dataFile('d.csv'), 'SELECT count(*) FROM t'], {
-      encoding: 'utf8',
-      env: { ...env, PYTHONPATH: fakeDir, QUERY_LOG: log },
-    });
-    expect(result.status, result.stderr).toBe(0);
-    expect(lastLine(result.stdout)).toMatch(/^rows=2 elapsed_ms=\d+$/);
   });
 
   it.skipIf(!hasPython3 || process.platform === 'win32')('executes the documented lookup and query with CLAUDE_SKILL_DIR unset', () => {
