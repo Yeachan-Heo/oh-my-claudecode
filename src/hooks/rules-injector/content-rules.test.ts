@@ -129,6 +129,17 @@ describe('loadContentRule', () => {
     }
   });
 
+  it('skips a file whose when map does not parse, with the invalid-field reason', () => {
+    process.env.OMC_CONTENT_RULES_WHEN = '1';
+    try {
+      write(join(cwd, '.omc', 'rules', 'bad-when.md'), '---\nwhen: lines\naction: remind\n---\nbody');
+      const [file] = collectContentRuleFiles(cwd);
+      expect(loadContentRule(file)).toEqual({ skip: 'invalid-field' });
+    } finally {
+      delete process.env.OMC_CONTENT_RULES_WHEN;
+    }
+  });
+
   it('returns null for a file without a condition (a path rule)', () => {
     write(join(cwd, '.omc', 'rules', 'path.md'), '---\nglobs: "*.ts"\n---\nbody');
     expect(loadContentRule(collectContentRuleFiles(cwd)[0])).toBeNull();
