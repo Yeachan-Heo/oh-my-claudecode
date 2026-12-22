@@ -157,7 +157,8 @@ describe("GitHub channel: inbound", () => {
     freshActivity();
 
     expect(await pollGithubOnce(options)).toEqual([]);
-    expect(fx.ghCalls().filter((call) => call.includes(COMMENTS))).toHaveLength(2);
+    // Reads only: the reply POST to the same path is not a read of the comments.
+    expect(fx.ghCalls().filter((call) => call.includes(`${COMMENTS}?since=`))).toHaveLength(2);
     expect(fx.claudeCalls()).toHaveLength(1);
   });
 
@@ -202,6 +203,25 @@ describe("GitHub channel: inbound", () => {
 
     expect(decisions).toMatchObject([{ outcome: "skipped", reason: "no_sender", key: "acme/app#issue:13:assign:9004" }]);
     expect(fx.claudeCalls()).toEqual([]);
+  });
+
+  it("records a skip for an assignment or review request that the bot's own account made, instead of dropping it", async () => {
+    fx.setFixture("notifications", [githubThread("2", "assign", 13), githubThread("4", "review_requested", 14, "pulls")]);
+    fx.setFixture("repos/acme/app/issues/13/timeline", [{ ...assignedEvent(9005, "alice", "2026-12-19T00:00:00Z"), assigner: undefined, actor: { login: "omcbot", type: "Bot" } }]);
+    fx.setFixture("repos/acme/app/issues/14/timeline", [reviewRequestedEvent(503, "omcbot", "2026-12-19T00:00:00Z")]);
+
+    const decisions = await pollGithubOnce(options);
+
+    expect(decisions).toMatchObject([
+      { outcome: "skipped", reason: "own_account", key: "acme/app#issue:13:assign:9005" },
+      { outcome: "skipped", reason: "own_account", key: "acme/app#pr:14:review_requested:503" },
+    ]);
+    expect(fx.claudeCalls()).toEqual([]);
+    expect(fx.ghCalls()).toContain("api --method PATCH notifications/threads/2");
+    expect(JSON.parse(readFileSync(join(pollDir(), "poll.json"), "utf-8")).seen).toEqual([
+      "acme/app#issue:13:assign:9005",
+      "acme/app#pr:14:review_requested:503",
+    ]);
   });
 
   it("answers a review request by the account that made it, not by the author of the pull request", async () => {
@@ -424,7 +444,8 @@ describe("GitHub channel: replies and failures", () => {
     await expect(poll).rejects.toThrow("the channel was stopped");
     expect(fx.posts()).toEqual([]);
     expect(fx.ghCalls().some((call) => call.includes("PATCH"))).toBe(false);
-    expect(JSON.parse(readFileSync(join(pollDir(), "poll.json"), "utf-8")).seen).toEqual([]);
+    // The bot's own comment (101) is decided before claude runs for 102, and its key is saved; 102 stays undecided.
+    expect(JSON.parse(readFileSync(join(pollDir(), "poll.json"), "utf-8")).seen).toEqual([`${ROUTE}:comment:101`]);
   });
 
   it("answers a comment written while a run was in progress, on the next poll", async () => {

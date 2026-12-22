@@ -57,7 +57,7 @@ export type ChannelDecision =
       routeKey: string;
       key: string;
       outcome: "skipped";
-      reason: "machine_author" | "not_addressed" | "sender_not_allowed" | "no_request_event" | "no_sender";
+      reason: "machine_author" | "not_addressed" | "sender_not_allowed" | "no_request_event" | "no_sender" | "own_account";
     }
   | { routeKey: string; key: string; outcome: "send_unknown"; error?: string }
   /** A reply or error comment for this request is already on record: an earlier poll posted it and stopped before saving the key. */
@@ -126,8 +126,8 @@ interface Request extends Target {
   text: string;
   /** The request names the bot, or is an assignment or review request by itself */
   explicit: boolean;
-  /** Set when the request cannot be answered and is only recorded: the reason */
-  skip: "no_request_event" | "no_sender" | null;
+  /** Set when the request cannot be answered and is only recorded: the reason. `own_account`: the bot's account made the request */
+  skip: "no_request_event" | "no_sender" | "own_account" | null;
 }
 
 interface PollState {
@@ -334,6 +334,20 @@ function laneRequests(options: GithubChannelOptions, target: Target, thread: Thr
   if (requester === null) {
     return [{ ...target, key: `${prefix}${event.id}`, sender: "", senderType: "", text: "", explicit: true, skip: "no_sender" }];
   }
+  // The bot's own account made the request: it is recorded as skipped, not answered, and is not read further.
+  if (requester.login.toLowerCase() === bot) {
+    return [
+      {
+        ...target,
+        key: `${prefix}${event.id}`,
+        sender: requester.login,
+        senderType: requester.type,
+        text: "",
+        explicit: true,
+        skip: "own_account",
+      },
+    ];
+  }
   const issue = ghJson<Issue>(options, `repos/${target.repo}/issues/${target.number}`);
   return [
     {
@@ -475,8 +489,9 @@ async function pollLocked(options: GithubChannelOptions, dir: string): Promise<C
   const decisions: ChannelDecision[] = [];
 
   const decideAndRecord = async (request: Request): Promise<void> => {
-    // The bot's own comments are never requests.
-    if (seen.has(request.key) || request.sender.toLowerCase() === account) return;
+    if (seen.has(request.key)) return;
+    // The bot's own comments are never requests. A lane request its own account made is not dropped: it is decided as skipped.
+    if (request.sender.toLowerCase() === account && request.skip === null) return;
     throwIfStopped(options);
     decisions.push(await decide(options, claims, sessionsFile, request));
     seen.add(request.key);
