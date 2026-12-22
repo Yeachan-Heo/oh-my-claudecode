@@ -133,6 +133,35 @@ describe('a live Slack source after its history read', () => {
     await run;
   });
 
+  it('stores a thread window under its thread, and leaves the channel top where it was', () => {
+    const saved: SlackProgress[] = [];
+    const root = '1734516000.000100';
+    const { fetch } = slackApi({});
+    const source = new SlackSource({
+      token: BOT_TOKEN,
+      channels: [{ id: 'C1', name: 'general' }],
+      windowStart: 0,
+      pollMs: 5,
+      progress: {},
+      saveProgress: progress => saved.push(progress),
+      fetch,
+      log: () => {},
+    });
+    source.markStored({
+      key: JSON.stringify(['C1', root]),
+      chatId: 'C1',
+      chatName: 'general',
+      thread: root,
+      direct: false,
+      conversation: 1,
+      openedAt: 1_734_516_060_000,
+      lines: [{ id: 'r1', ts: 1_734_516_060_000, author: 'U2', kind: 'message', text: 'Reply' }],
+    });
+    const stored = saved[saved.length - 1];
+    expect(stored.C1.top).toBeUndefined();
+    expect(stored.C1.threads[root]).toBeDefined();
+  });
+
   it('keeps the progress below a message whose window was never stored', async () => {
     const saved: SlackProgress[] = [];
     const events: ChatEvent[] = [];
@@ -294,6 +323,27 @@ describe('Slack threads', () => {
     expect((await collect(input)).map(event => event.text)).toEqual(['Thread', 'Reply']);
     expect(await collect(input)).toEqual([]);
     expect(calls.filter(call => call.startsWith('conversations.replies'))).toHaveLength(1);
+  });
+
+  it('reads a thread again when its latest reply moved, and delivers only the new reply', async () => {
+    const root = { ts: '1734516000.000100', thread_ts: '1734516000.000100', reply_count: 1, latest_reply: '1734516060.000100', user: 'U1', text: 'Thread' };
+    const reply = { ts: '1734516060.000100', thread_ts: root.ts, user: 'U2', text: 'Reply' };
+    const later = { ts: '1734516600.000100', thread_ts: root.ts, user: 'U3', text: 'Later reply' };
+    let current = { ...root };
+    let replies: unknown[] = [root, reply];
+    const { fetch, calls } = slackApi({
+      'conversations.history': () => ({ body: { ok: true, messages: [current] } }),
+      'conversations.replies': () => ({ body: { ok: true, messages: replies } }),
+    });
+    const progress: SlackProgress = {};
+    const input = { token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 1_734_510_000_000, fetch, progress };
+    expect((await collect(input)).map(event => event.text)).toEqual(['Thread', 'Reply']);
+    expect(await collect(input)).toEqual([]);
+
+    current = { ...root, reply_count: 2, latest_reply: later.ts };
+    replies = [root, reply, later];
+    expect((await collect(input)).map(event => event.text)).toEqual(['Later reply']);
+    expect(calls.filter(call => call.startsWith('conversations.replies'))).toHaveLength(2);
   });
 
   it('reads the replies of a thread whose root is a bot message, and not the root', async () => {
