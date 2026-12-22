@@ -47,7 +47,7 @@ describe('isToolGroupEnabled', () => {
 
 describe('group names', () => {
   it('has nineteen opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact and memory-directives, homeassistant, voice.
+    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, memory-directives, artifact, homeassistant and voice.
     expect(OPT_IN_GROUPS).toHaveLength(19);
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
@@ -56,6 +56,7 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('voice');
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');
+    expect(OPT_IN_GROUPS).toContain('memory-directives');
     expect(OPT_IN_GROUPS).toContain('homeassistant');
     for (const group of OPT_IN_GROUPS) {
       expect(Object.values(TOOL_CATEGORIES)).toContain(group);
