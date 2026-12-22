@@ -9,6 +9,7 @@ import { memoryImportFromCommand } from '../../../cli/commands/memory-bundle.js'
 import { encodeProjectPath } from '../../../utils/encode-project-path.js';
 import { readAllPages } from '../../../hooks/wiki/storage.js';
 import { startWatchRootsInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
+import { sessionStartLaunchArgs } from './session-start-launch.js';
 import { watchRootsFromEnv } from '../claude-auto.js';
 import { storeImported } from '../imported.js';
 import { tempDir, writeText } from './test-helpers.js';
@@ -104,6 +105,14 @@ describe('omc memory import --from claude-auto and watch roots', () => {
     const [, argv, options] = spawned[0] as [string, string[], { env: Record<string, string> }];
     expect(argv.slice(1)).toEqual(['memory', 'import', '--from', 'watch', '--project', project]);
     expect(options.env.OMC_HOOK_BACKGROUND_CHILD).toBe('1');
+  });
+
+  it('starts the watch import from session start with OMC_MEMORY_WATCH_IMPORT=1 and the roots set', async () => {
+    const argv = await sessionStartLaunchArgs(
+      { cwd: project, session_id: 'watch-hook' },
+      { OMC_MEMORY_WATCH_IMPORT: '1', OMC_MEMORY_WATCH_ROOTS: tempDir('omc-watch-session-') },
+    );
+    expect(argv).toEqual(['memory', 'import', '--from', 'watch', '--project', project]);
   });
 
   it('reads two watch roots separated by a comma', async () => {

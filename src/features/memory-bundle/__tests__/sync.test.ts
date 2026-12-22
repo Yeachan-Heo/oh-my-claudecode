@@ -4,11 +4,21 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { memorySyncCommand } from '../../../cli/commands/memory-bundle.js';
+import { memoryExportCommand, memoryImportCommand, memorySyncCommand } from '../../../cli/commands/memory-bundle.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { readAllPages, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { note, tempDir, writeProjectMemory } from './test-helpers.js';
+
+/** The skill files of a project under its two skill folders, as paths from the project root. */
+function skillFiles(project: string): string[] {
+  return ['.omc/skills', '.agents/skills']
+    .flatMap((folder) => {
+      const dir = join(project, folder);
+      return existsSync(dir) ? readdirSync(dir, { recursive: true }).filter((name) => name.endsWith('.md')).map((name) => `${folder}/${name}`) : [];
+    })
+    .sort();
+}
 
 function page(filename: string, content: string, updated: string) {
   return {
@@ -36,6 +46,27 @@ describe('omc memory sync', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('keeps skills in their folders through an import and three sync rounds, also for two skills with one id', async () => {
+    const a = tempDir('omc-sync-skills-a-');
+    const b = tempDir('omc-sync-skills-b-');
+    writeText(join(a, '.omc', 'skills', 'deploy', 'SKILL.md'), '# deploy\n');
+    writeText(join(a, '.agents', 'skills', 'deploy', 'SKILL.md'), '# deploy from agents\n');
+    const expected = skillFiles(a);
+    expect(expected).toHaveLength(2);
+
+    const bundle = join(tempDir('omc-sync-skills-bundle-'), 'B');
+    expect(await memoryExportCommand({ project: a, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: a })).toBe(0);
+    expect(skillFiles(a)).toEqual(expected);
+
+    for (let round = 0; round < 3; round++) {
+      expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+      expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    }
+    expect(skillFiles(a)).toEqual(expected);
+    expect(skillFiles(b)).toEqual(expected);
   });
 
   it('carries a note from device A to device B, and a second sync on both changes nothing', async () => {

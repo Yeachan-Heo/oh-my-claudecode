@@ -62,11 +62,12 @@ export interface MemoryExportOptions {
 export async function memoryExportCommand(options: MemoryExportOptions): Promise<number> {
   try {
     if (options.out === undefined && options.jsonFile === undefined) throw new Error('give --out <dir> or --json-file <file>');
-    // An export into a bundle folder keeps that folder's bundle id, so the journal of the imports of its earlier export still applies.
+    // An export keeps the bundle id of the folder or JSON file it writes over, so the journal of the imports of its earlier export applies.
     const out = options.out === undefined ? undefined : resolve(options.out);
-    const existing = out !== undefined && existsSync(out) ? readBundleDir(out) : new Map<string, string>();
+    const target = out ?? (options.jsonFile === undefined ? undefined : resolve(options.jsonFile));
+    const existing = target !== undefined && existsSync(target) ? readBundleTarget(target) : new Map<string, string>();
     const priorId = bundleIdOf(existing);
-    if (existing.size > 0 && priorId === null) throw new Error(`${out} holds files that are not a memory bundle; give an empty folder`);
+    if (existing.size > 0 && priorId === null) throw new Error(`${target} holds files that are not a memory bundle; give an empty folder or a new file`);
     const bundleId = priorId ?? randomUUID();
     const skipped: string[] = [];
     const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId, skipped });

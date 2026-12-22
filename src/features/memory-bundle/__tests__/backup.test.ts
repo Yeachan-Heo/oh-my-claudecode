@@ -1,10 +1,8 @@
 /**
  * Sub-step b: memory snapshots (retention, verification, restore, status and the session-start launch).
  */
-import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryBackupListCommand, memoryBackupRunCommand, memoryBackupStatusCommand, memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
 import { parseBackup } from '../../backup/format.js';
@@ -12,6 +10,7 @@ import { writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { startMemoryBackupInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
 import { eventsDbPath } from '../../../../scripts/lib/observation-store.mjs';
+import { sessionStartLaunchArgs } from './session-start-launch.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
 const HOUR = 60 * 60 * 1000;
@@ -122,7 +121,6 @@ describe('omc memory backup', () => {
     expect(spawned).toHaveLength(0);
   });
 
-  const SESSION_START = join(fileURLToPath(new URL('../../../../', import.meta.url)), 'scripts', 'session-start.mjs');
   const snapshotFiles = () => (existsSync(snapshotDir()) ? readdirSync(snapshotDir()).filter((name) => name.endsWith('.ndjson')) : []);
   const newestSnapshotName = () => snapshotFiles().filter((name) => !name.startsWith('pre-restore')).sort().at(-1)!.replace(/\.ndjson$/, '');
 
@@ -172,23 +170,11 @@ describe('omc memory backup', () => {
     expect(await memoryBackupStatusCommand({ project, env, now: at(60) })).toBe(1);
   });
 
-  it('starts the snapshot from session start in a subdirectory into the project root', async () => {
+  it('starts the snapshot from session start in a subdirectory with the project root as --project', async () => {
     const sub = join(project, 'pkg', 'app');
     mkdirSync(sub, { recursive: true });
-    const home = tempDir('omc-backup-home-');
-    execFileSync(process.execPath, [SESSION_START], {
-      input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'backup-hook', cwd: sub }),
-      encoding: 'utf8',
-      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, OMC_NOTIFY: '0', OMC_MEMORY_BACKUP: '1' },
-      timeout: 20000,
-    });
-    // The snapshot is written by a detached child of the omc CLI, so the test waits for it.
-    const deadline = Date.now() + 30_000;
-    while (snapshotFiles().length === 0) {
-      if (Date.now() > deadline) throw new Error('the session-start snapshot was not written to the project root');
-      await new Promise((done) => setTimeout(done, 200));
-    }
-    expect(snapshotFiles()).toHaveLength(1);
+    const argv = await sessionStartLaunchArgs({ cwd: sub, session_id: 'backup-hook' }, { OMC_MEMORY_BACKUP: '1' });
+    expect(argv).toEqual(['memory', 'backup', 'run', '--if-due', '--project', project]);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 });

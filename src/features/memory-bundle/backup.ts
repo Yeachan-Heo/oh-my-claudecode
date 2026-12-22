@@ -15,6 +15,7 @@ import { getWikiDir } from '../../hooks/wiki/storage.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { getOmcRoot, getProjectIdentifier, getWorktreeNotepadPath, getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
+// @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { withStateFileLockAtPathSync } from '../../../scripts/lib/state-lock.mjs';
 import { skillsDirOf } from './collect.js';
 

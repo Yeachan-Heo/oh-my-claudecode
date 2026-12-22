@@ -6,9 +6,8 @@
  * from its masked text, so the same element has the same id on every device and in every import.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { join, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
 import { directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
@@ -24,9 +23,11 @@ import {
   summaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
+import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
 import { type BundleElement, KIND_DIR, refreshBundleIndex, renderConcept, sha256 } from './bundle.js';
 
-const { maskSpecific } = createRequire(import.meta.url)('../../../scripts/provider/lib/redact.cjs') as {
+// Loaded through provider-lib: a relative require from this file names the wrong folder in bridge/cli.cjs, where import.meta.url points.
+const { maskSpecific } = providerLib('redact.cjs') as {
   maskSpecific: (text: string) => string;
 };
 
@@ -114,16 +115,45 @@ export function skillsDirOf(projectRoot: string): string {
   return join(projectRoot, OmcPaths.SKILLS);
 }
 
-/** The file of the skill with this id. Throws when the id would place it outside the skills folder. */
-export function skillPathOf(projectRoot: string, id: string): string {
-  const dir = resolve(skillsDirOf(projectRoot));
-  const path = resolve(dir, `${id}.md`);
-  if (!path.startsWith(`${dir}${sep}`)) throw new Error(`skill id "${id}" points outside the skills folder`);
-  return path;
+/**
+ * The path segments of a skill location from a bundle: a skill folder, then the file inside it, for example `.omc/skills/deploy/SKILL.md`.
+ * Throws for anything else, so an import never writes outside the skill folders.
+ */
+export function skillSegmentsOf(location: unknown): string[] {
+  const root = SKILL_ROOTS.find((candidate) => typeof location === 'string' && location.startsWith(`${candidate}/`));
+  if (typeof location !== 'string' || root === undefined) throw new Error(`skill location ${JSON.stringify(location)} is not in a skill folder`);
+  const inside = location.slice(root.length + 1).split('/');
+  const unsafe = inside.some((part) => part === '' || part === '.' || part === '..' || part.includes('\\'));
+  if (unsafe || !inside[inside.length - 1].endsWith('.md')) throw new Error(`skill location ${JSON.stringify(location)} points outside its skill folder`);
+  return [...root.split('/'), ...inside];
 }
 
-/** The skill folders the learner reads under the project root, in its order. */
-const SKILL_ROOTS = [OmcPaths.SKILLS, join('.agents', 'skills')];
+function lstatOrNull(path: string) {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The file a skill location names under the project root. Throws when a path component on the way is a symbolic link, so a write
+ * cannot leave the skill folder.
+ */
+export function skillPathOf(projectRoot: string, location: unknown): string {
+  const segments = skillSegmentsOf(location);
+  let current = projectRoot;
+  for (const segment of segments) {
+    current = join(current, segment);
+    const stat = lstatOrNull(current);
+    if (stat?.isSymbolicLink()) throw new Error(`skill location ${JSON.stringify(location)} goes through a symbolic link`);
+    if (stat === null) break;
+  }
+  return join(projectRoot, ...segments);
+}
+
+/** The skill folders the learner reads under the project root, in its order. Bundle locations always use `/`. */
+const SKILL_ROOTS = [OmcPaths.SKILLS, '.agents/skills'];
 /** How deep the skill folders are searched; the learner's MAX_RECURSION_DEPTH. */
 const SKILL_DEPTH = 10;
 
@@ -139,8 +169,8 @@ function skillIdOf(relativePath: string): string {
  * The skill files the learner finds under the project root: `.md` files at any depth of the skill folders, read as the learner reads them.
  * A symbolic link named like a skill is not followed; it is added to `skipped`, with the other entries the bundle cannot carry.
  */
-function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: string; path: string }> {
-  const found: Array<{ id: string; path: string }> = [];
+function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: string; path: string; location: string }> {
+  const found: Array<{ id: string; path: string; location: string }> = [];
   for (const rel of SKILL_ROOTS) {
     const root = join(projectRoot, rel);
     const walk = (dir: string, depth: number): void => {
@@ -155,7 +185,7 @@ function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: 
         } else if (entry.isFile() && entry.name.endsWith('.md')) {
           const id = skillIdOf(relative(root, path));
           if (id === '') skipped.push(`${path}: no bundle id`);
-          else found.push({ id, path });
+          else found.push({ id, path, location: `${rel}/${relative(root, path).split(sep).join('/')}` });
         }
       }
     };
@@ -165,12 +195,12 @@ function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: 
 }
 
 function skillElements(projectRoot: string, skipped: string[]): BundleElement[] {
-  return projectSkillFiles(projectRoot, skipped).map(({ id, path }) => ({
+  return projectSkillFiles(projectRoot, skipped).map(({ id, path, location }) => ({
     kind: 'skill',
     id,
     updated: fileTime(path),
     body: readFileSync(path, 'utf8'),
-    meta: {},
+    meta: { location },
   }));
 }
 

@@ -5,6 +5,7 @@ import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSy
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memoryLintCommand } from '../../../cli/commands/memory-bundle.js';
+import { skillPathOf } from '../collect.js';
 import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { deletePage, readAllPages, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
@@ -127,6 +128,33 @@ describe('omc memory export, lint and import', () => {
     logged.length = 0;
     expect(await memoryImportCommand(bundle, { project: empty })).toBe(0);
     expect(logged.join('\n')).toContain('written 0, unchanged 6');
+  });
+
+  it('prunes after a second JSON export of one bundle, which keeps the bundle id of the file', async () => {
+    await fixtureProject(src);
+    const file = join(tempDir('omc-bundle-json-'), 'B.json');
+    expect(await memoryExportCommand({ project: src, jsonFile: file })).toBe(0);
+    const dest = tempDir('omc-bundle-json-prune-');
+    expect(await memoryImportCommand(file, { project: dest })).toBe(0);
+
+    const memory = (await loadProjectMemory(src))!;
+    await saveProjectMemory(src, { ...memory, customNotes: memory.customNotes.filter((entry) => entry.content !== 'Run npm test before a commit') });
+    expect(await memoryExportCommand({ project: src, jsonFile: file })).toBe(0);
+    logged.length = 0;
+    expect(await memoryImportCommand(file, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 1');
+    expect((await loadProjectMemory(dest))?.customNotes).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a skill location outside the skill folders or through a symbolic link', () => {
+    const outside = tempDir('omc-bundle-outside-');
+    writeText(join(src, '.omc', 'skills', 'review.md'), '# review\n');
+    symlinkSync(outside, join(src, '.omc', 'skills', 'linked'));
+    expect(() => skillPathOf(src, '.omc/skills/../../escape.md')).toThrow('points outside its skill folder');
+    expect(() => skillPathOf(src, '.omc/skills/notes.txt')).toThrow('points outside its skill folder');
+    expect(() => skillPathOf(src, 'skills/review.md')).toThrow('is not in a skill folder');
+    expect(() => skillPathOf(src, '.omc/skills/linked/escape.md')).toThrow('goes through a symbolic link');
+    expect(skillPathOf(src, '.omc/skills/review.md')).toBe(join(src, '.omc', 'skills', 'review.md'));
   });
 
   it('prunes an element that left the source between two exports of one folder, and refuses an incomplete or edited bundle', async () => {
@@ -328,8 +356,9 @@ describe('omc memory export, lint and import', () => {
 
     const dest = tempDir('omc-bundle-skills-');
     expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
-    expect(existsSync(join(dest, '.omc', 'skills', 'deploy--SKILL.md'))).toBe(true);
-    expect(existsSync(join(dest, '.omc', 'skills', 'lint.md'))).toBe(true);
+    expect(existsSync(join(dest, '.omc', 'skills', 'deploy', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(dest, '.agents', 'skills', 'lint.md'))).toBe(true);
+    expect(existsSync(join(dest, '.omc', 'skills', 'deploy--SKILL.md'))).toBe(false);
   });
 
   it.skipIf(process.platform === 'win32')('reports a symbolic link named like a skill as skipped and leaves it out of the bundle', async () => {

@@ -30,6 +30,7 @@ import {
   maskBundleText,
   noteElementId,
   skillPathOf,
+  skillSegmentsOf,
 } from './collect.js';
 import { lintBundle, type LintResult } from './lint.js';
 
@@ -73,6 +74,8 @@ interface JournalEntry {
   kind: string;
   id: string;
   sha: string;
+  /** The skill location of a skill entry: the file a prune removes. */
+  location?: string;
 }
 
 /** The journal of the imports into this project, by bundle id. */
@@ -250,7 +253,7 @@ function importFileElements(projectRoot: string, elements: BundleElement[], dryR
   const outcome = new Map<string, Outcome>();
   for (const element of elements) {
     const key = keyOf(element);
-    const target = element.kind === 'notepad' ? getWorktreeNotepadPath(projectRoot) : skillPathOf(projectRoot, element.id);
+    const target = element.kind === 'notepad' ? getWorktreeNotepadPath(projectRoot) : skillPathOf(projectRoot, element.meta.location);
     const live = existsSync(target) ? maskBundleText(readFileSync(target, 'utf8')) : null;
     if (live === element.body) {
       outcome.set(key, 'unchanged');
@@ -371,7 +374,7 @@ async function removeStaleElements(projectRoot: string, stale: JournalEntry[]): 
   for (const entry of removable) {
     if (entry.kind === 'wiki' && deletePage(projectRoot, `${entry.id}.md`)) removed++;
     if (entry.kind === 'skill') {
-      const target = skillPathOf(projectRoot, entry.id);
+      const target = skillPathOf(projectRoot, entry.location);
       if (existsSync(target)) {
         unlinkSync(target);
         removed++;
@@ -398,6 +401,7 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   let elements: BundleElement[];
   try {
     elements = elementsOf(files);
+    for (const element of elements) if (element.kind === 'skill') skillSegmentsOf(element.meta.location);
   } catch (error) {
     return { ...empty, code: 2, refused: `bundle unreadable: ${(error as Error).message}` };
   }
@@ -431,7 +435,12 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
     const key = keyOf(element);
     const how = outcome.get(key);
     if (how === 'created' || (how !== undefined && owned.has(key))) {
-      owned.set(key, { kind: element.kind, id: element.id, sha: sha256(element.body) });
+      owned.set(key, {
+        kind: element.kind,
+        id: element.id,
+        sha: sha256(element.body),
+        ...(element.kind === 'skill' ? { location: String(element.meta.location) } : {}),
+      });
     }
   }
 
