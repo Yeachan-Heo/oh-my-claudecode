@@ -24,6 +24,9 @@ import type {
 
 const DESCRIPTOR_HASH_PATTERN = /^[a-f0-9]{64}$/;
 const PROJECTION_FILE_NAME = "projection.json";
+// The name `atomicWriteFileSync` gives the hard link it keeps to the prior snapshot (src/lib/atomic-write.ts).
+const ROLLBACK_LINK_PATTERN =
+  /^projection\.json\.rollback\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** Closed error surface for projection snapshot failures. */
 export class ProjectionStoreError extends Error {
@@ -134,6 +137,30 @@ export function sameSnapshotBinding(left: SnapshotBinding, right: SnapshotBindin
   );
 }
 
+/**
+ * A publication killed after its rollback link was made and before its rename leaves that link next to
+ * `projection.json`, so the snapshot's inode has nlink 2 and `assertPrivateRegularFile` refuses it. The owner
+ * removes only such a link: a generated rollback name in this run directory whose inode is the snapshot's own.
+ * A foreign hard link under any other name is kept and still refused on read.
+ */
+function removeOrphanedRollbackLinks(runDir: RunDirHandle): void {
+  try {
+    withContainedOperations(runDir, (operations) => {
+      const names = operations.readDir().filter((name) => ROLLBACK_LINK_PATTERN.test(name));
+      if (names.length === 0) return;
+      const snapshot = operations.lstat(PROJECTION_FILE_NAME);
+      if (!snapshot.isFile()) return;
+      for (const name of names) {
+        const link = operations.lstat(name);
+        if (link.dev === snapshot.dev && link.ino === snapshot.ino) operations.unlink(name);
+      }
+    });
+  } catch (error) {
+    // No run directory or snapshot yet: nothing can be orphaned.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
 /** Load/save surface over one run's `<run_id>/projection.json`. */
 export class FileProjectionStore implements ProjectionStore {
   private readonly runsRoot: string;
@@ -214,6 +241,7 @@ export class FileProjectionStore implements ProjectionStore {
   async load(): Promise<ProjectionSnapshotEnvelope | null> {
     const runDir = this.runDir();
     const filePath = join(runDir.path, PROJECTION_FILE_NAME);
+    removeOrphanedRollbackLinks(runDir);
     let content: string;
     try {
       content = readContainedFileNoFollow(runDir, PROJECTION_FILE_NAME);

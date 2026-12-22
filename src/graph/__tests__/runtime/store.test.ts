@@ -4,12 +4,17 @@
  * Covers round-trip fidelity, missing-file null, fail-closed corruption,
  * descriptor binding (AC-3), and idempotent resave.
  */
+import { randomUUID } from "crypto";
 import {
+  existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync, realpathSync,
+  readdirSync,
   renameSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "fs";
@@ -205,5 +210,30 @@ describe("FileProjectionStore", () => {
       oldEnvelope,
     );
     await expect(store.load()).resolves.toEqual(oldEnvelope);
+  });
+
+  it("resumes a snapshot whose publication was killed between its rollback link and the rename", async () => {
+    const store = new FileProjectionStore(runsRoot, "run-1");
+    const saved = makeEnvelope({ epoch: 2, saved_at_seq: 4 });
+    await store.save(saved);
+    const runDir = join(runsRoot, "run-1");
+    // The state a SIGKILL leaves: the prior snapshot is linked to its rollback name, then the process dies before rename.
+    linkSync(join(runDir, "projection.json"), join(runDir, `projection.json.rollback.${randomUUID()}`));
+    expect(statSync(join(runDir, "projection.json")).nlink).toBe(2);
+
+    await expect(store.load()).resolves.toEqual(saved);
+    expect(readdirSync(runDir).filter((name) => name.includes(".rollback."))).toEqual([]);
+    expect(statSync(join(runDir, "projection.json")).nlink).toBe(1);
+  });
+
+  it("keeps refusing a foreign hard link to the snapshot", async () => {
+    const store = new FileProjectionStore(runsRoot, "run-1");
+    await store.save(makeEnvelope());
+    const runDir = join(runsRoot, "run-1");
+    linkSync(join(runDir, "projection.json"), join(runDir, "foreign.json"));
+
+    await expect(store.load()).rejects.toThrow("not a private regular file");
+    expect(existsSync(join(runDir, "foreign.json"))).toBe(true);
+    expect(statSync(join(runDir, "projection.json")).nlink).toBe(2);
   });
 });
