@@ -1,12 +1,13 @@
 /**
  * The Notion sink against a fake Notion API served by node:http: the schema check and property creation, the dedupe by Export Key,
- * retries and stops by status, the 100-block batches, the length caps, and the token kept out of the log.
+ * retries and stops by status, the 100-block batches with an archive when a batch fails, the length caps, the database id from a URL,
+ * and the token kept out of the log and the result.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createNotionSink, NOTION_BLOCK_BATCH, NOTION_MAX_PROPERTY_CHARS } from '../notion.js';
-import type { PublishEntry } from '../queue.js';
+import { createNotionSink, NOTION_BLOCK_BATCH, NOTION_MAX_PROPERTY_CHARS, normalizeNotionDatabaseId } from '../notion.js';
+import { projectSegment, type PublishEntry } from '../queue.js';
 
 const TOKEN = 'ntn_secret_token_for_the_test';
 const DATABASE = '0123456789abcdef0123456789abcdef';
@@ -35,6 +36,7 @@ function defaultResponder(request: Recorded): { status: number; body?: unknown }
   if (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`) return { status: 200, body: { results: [] } };
   if (request.method === 'POST' && request.path === '/v1/pages') return { status: 200, body: { id: 'page-1' } };
   if (request.method === 'PATCH' && request.path.startsWith('/v1/blocks/')) return { status: 200, body: { results: [] } };
+  if (request.method === 'GET' && request.path.startsWith('/v1/blocks/')) return { status: 200, body: { results: [{ id: 'block-1' }], has_more: false } };
   return { status: 200, body: {} };
 }
 
@@ -112,12 +114,51 @@ describe('notion sink', () => {
     expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(1);
   });
 
+  it('keys the page by source, project and entry, and filters the lookup on that key', async () => {
+    const expected = `source-1:${projectSegment('/work/demo')}:auth.md`;
+    expect(await sinkFor().publish(entry())).toEqual({ kind: 'done' });
+    const query = requests.find(request => request.path === `/v1/databases/${DATABASE}/query`);
+    expect(query?.body).toMatchObject({ filter: { property: 'Export Key', rich_text: { equals: expected } } });
+    const page = writes().find(request => request.path === '/v1/pages')?.body as { properties: Record<string, { rich_text?: Array<{ text: { content: string } }> }> };
+    expect(page.properties['Export Key'].rich_text?.[0].text.content).toBe(expected);
+  });
+
   it('does not create a second page for the same key', async () => {
     responder = request => (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`)
       ? { status: 200, body: { results: [{ id: 'existing' }] } }
       : defaultResponder(request);
     expect(await sinkFor().publish(entry())).toEqual({ kind: 'done' });
     expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(0);
+  });
+
+  it('does not call a page done when it holds only some of its blocks, and archives it for a retry', async () => {
+    responder = request => {
+      if (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`) return { status: 200, body: { results: [{ id: 'partial' }] } };
+      if (request.method === 'GET' && request.path === '/v1/blocks/partial/children?page_size=100') {
+        return { status: 200, body: { results: Array.from({ length: 100 }, (_, index) => ({ id: `b${index}` })), has_more: false } };
+      }
+      return defaultResponder(request);
+    };
+    const body = Array.from({ length: 150 }, (_, index) => `line ${index}`).join('\n');
+    expect(await sinkFor().publish(entry({ body }))).toMatchObject({ kind: 'retry' });
+    expect(writes().find(request => request.path === '/v1/pages/partial')?.body).toEqual({ archived: true });
+    expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(0);
+  });
+
+  it('counts the blocks of a page through every page of its children', async () => {
+    responder = request => {
+      if (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`) return { status: 200, body: { results: [{ id: 'whole' }] } };
+      if (request.method === 'GET' && request.path === '/v1/blocks/whole/children?page_size=100') {
+        return { status: 200, body: { results: Array.from({ length: 100 }, (_, index) => ({ id: `a${index}` })), has_more: true, next_cursor: 'cursor-2' } };
+      }
+      if (request.method === 'GET' && request.path === '/v1/blocks/whole/children?page_size=100&start_cursor=cursor-2') {
+        return { status: 200, body: { results: Array.from({ length: 50 }, (_, index) => ({ id: `c${index}` })), has_more: false } };
+      }
+      return defaultResponder(request);
+    };
+    const body = Array.from({ length: 150 }, (_, index) => `line ${index}`).join('\n');
+    expect(await sinkFor().publish(entry({ body }))).toEqual({ kind: 'done' });
+    expect(writes()).toHaveLength(0);
   });
 
   it('reports a 429 as a retry that carries the Retry-After hint', async () => {
@@ -136,6 +177,22 @@ describe('notion sink', () => {
     expect(result).toMatchObject({ kind: 'stop' });
   });
 
+  it('stops the sink on a 400 from the lookup and writes no page', async () => {
+    responder = request => (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`)
+      ? { status: 400, body: { code: 'validation_error' } }
+      : defaultResponder(request);
+    expect(await sinkFor().publish(entry())).toMatchObject({ kind: 'stop' });
+    expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(0);
+  });
+
+  it('stops the sink when the database has no Export Key and the property cannot be added', async () => {
+    responder = request => (request.method === 'GET' && request.path === `/v1/databases/${DATABASE}`)
+      ? { status: 200, body: { properties: { ...FULL_SCHEMA, 'Export Key': undefined } } }
+      : defaultResponder(request);
+    expect(await sinkFor({ autoCreate: false }).publish(entry())).toMatchObject({ kind: 'stop' });
+    expect(writes().filter(request => request.path === '/v1/pages')).toHaveLength(0);
+  });
+
   it('writes 250 blocks in 3 requests: the page with 100, then 100 and 50', async () => {
     const body = Array.from({ length: 250 }, (_, index) => `line ${index}`).join('\n');
     expect(await sinkFor().publish(entry({ body }))).toEqual({ kind: 'done' });
@@ -147,6 +204,16 @@ describe('notion sink', () => {
     expect((contentWrites[2].body as { children: unknown[] }).children).toHaveLength(50);
   });
 
+  it('archives the page and asks for a retry when a block batch keeps failing', async () => {
+    responder = request => (request.method === 'PATCH' && request.path.startsWith('/v1/blocks/'))
+      ? { status: 500, body: {} }
+      : defaultResponder(request);
+    const body = Array.from({ length: 150 }, (_, index) => `line ${index}`).join('\n');
+    expect(await sinkFor().publish(entry({ body }))).toMatchObject({ kind: 'retry' });
+    const archived = writes().find(request => request.path === '/v1/pages/page-1');
+    expect(archived?.body).toEqual({ archived: true });
+  });
+
   it('cuts a property over 200,000 characters to 200,000', async () => {
     expect(await sinkFor().publish(entry({ sources: ['x'.repeat(250_000)] }))).toEqual({ kind: 'done' });
     const page = writes().find(request => request.path === '/v1/pages')?.body as { properties: Record<string, { rich_text?: Array<{ text: { content: string } }> }> };
@@ -155,10 +222,22 @@ describe('notion sink', () => {
     expect(length).toBe(NOTION_MAX_PROPERTY_CHARS);
   });
 
-  it('keeps the token out of the log', async () => {
+  it('keeps the token out of the log and out of the result', async () => {
     responder = () => ({ status: 401, body: { code: 'unauthorized' } });
-    await sinkFor().publish(entry());
-    const logged = vi.mocked(console.error).mock.calls.flat().join(' ');
-    expect(logged).not.toContain(TOKEN);
+    const result = await sinkFor().publish(entry());
+    expect(result).toMatchObject({ kind: 'stop', reason: expect.any(String) });
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+    expect(vi.mocked(console.error).mock.calls.flat().join(' ')).not.toContain(TOKEN);
+  });
+});
+
+describe('normalizeNotionDatabaseId', () => {
+  it('reads the id from a database URL whose title comes before it', () => {
+    expect(normalizeNotionDatabaseId(`https://www.notion.so/team/Team-Database-${DATABASE}?v=abc`)).toBe(DATABASE);
+  });
+
+  it('reads a dashed id and a bare id', () => {
+    expect(normalizeNotionDatabaseId('01234567-89ab-cdef-0123-456789abcdef')).toBe(DATABASE);
+    expect(normalizeNotionDatabaseId(DATABASE)).toBe(DATABASE);
   });
 });

@@ -224,12 +224,31 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
     }));
   }
 
-  async function findPage(exportKey: string): Promise<boolean> {
+  /** The id of the page that holds the export key, or null. */
+  async function findPage(exportKey: string): Promise<string | null> {
     const result = await request('POST', `/databases/${options.databaseId}/query`, {
       filter: { property: EXPORT_KEY, rich_text: { equals: exportKey } },
       page_size: 1,
-    }) as { results?: unknown[] };
-    return (result.results?.length ?? 0) > 0;
+    }) as { results?: Array<{ id?: unknown }> };
+    const id = result.results?.[0]?.id;
+    return typeof id === 'string' ? id : null;
+  }
+
+  /** The blocks of a page, counted through every page of its children. */
+  async function countBlocks(pageId: string): Promise<number> {
+    let count = 0;
+    let cursor: string | undefined;
+    do {
+      const start = cursor === undefined ? '' : `&start_cursor=${encodeURIComponent(cursor)}`;
+      const page = await request('GET', `/blocks/${pageId}/children?page_size=${NOTION_BLOCK_BATCH}${start}`) as {
+        results?: unknown[];
+        has_more?: boolean;
+        next_cursor?: unknown;
+      };
+      count += page.results?.length ?? 0;
+      cursor = page.has_more === true && typeof page.next_cursor === 'string' ? page.next_cursor : undefined;
+    } while (cursor !== undefined);
+    return count;
   }
 
   /** One block batch, retried in place on 429 and 5xx with the Retry-After hint or a doubling wait. */
@@ -272,18 +291,25 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
     async publish(entry: PublishEntry): Promise<PublishResult> {
       const exportKey = `${options.sourceId}:${projectSegment(entry.project)}:${entry.key}`;
       let current: Schema;
+      let existing: string | null;
       try {
         current = await loadSchema();
         if (!current.writable.has(EXPORT_KEY)) {
           return { kind: 'stop', reason: 'the Notion database has no writable Export Key property' };
         }
-        if (await findPage(exportKey)) return { kind: 'done' };
+        existing = await findPage(exportKey);
       } catch (error) {
         return notionFailure(error, true);
       }
       try {
-        await createPage(entry, exportKey, current);
-        return { kind: 'done' };
+        if (existing === null) {
+          await createPage(entry, exportKey, current);
+          return { kind: 'done' };
+        }
+        if (await countBlocks(existing) === blocksOf(entry.body).length) return { kind: 'done' };
+        // An earlier attempt died between its requests and left a page with only some blocks: archive it, so the retry creates it whole.
+        await request('PATCH', `/pages/${existing}`, { archived: true });
+        return { kind: 'retry', reason: `Notion page ${exportKey} held only some of its blocks; it is archived for a retry` };
       } catch (error) {
         return notionFailure(error, false);
       }
