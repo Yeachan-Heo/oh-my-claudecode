@@ -123,6 +123,7 @@
     "zod": "^3.23.8"
   },
   "optionalDependencies": {
+    "maxmind": "^5.1.1",
     "pdf-lib": "1.17.1"
   },
   "devDependencies": {
@@ -141,9 +142,6 @@
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.53.0",
     "vitest": "^4.1.11"
-  },
-  "optionalDependencies": {
-    "maxmind": "^5.1.1"
   },
   "engines": {
     "node": "20.x || 22.x || 23.x || 24.x || 25.x || 26.x"
