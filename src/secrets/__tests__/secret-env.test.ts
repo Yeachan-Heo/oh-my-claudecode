@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 import { denyModelSecretGet, rewriteSecretCommand } from '../../../scripts/lib/secret-substitute.mjs';
@@ -16,7 +16,7 @@ let savedEnv: Record<string, string | undefined>;
 let errors: string[];
 
 beforeEach(() => {
-  home = mkdtempSync(join(tmpdir(), 'secret-env-'));
+  home = mkdtempSync(join(homedir(), 'secret-env-'));
   dir = join(home, 'omc', 'secrets');
   savedEnv = { OMC_HOME: process.env.OMC_HOME, OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS };
   process.env.OMC_HOME = join(home, 'omc');
@@ -67,12 +67,12 @@ describe('env secrets in a Bash command', () => {
   });
 
   it.skipIf(process.platform === 'win32')('a failed nonce read of an env secret stops the command; a read that works runs it with the value', () => {
-    const command = rewriteSecretCommand('printf %s {{omc-secret:STRIPE_KEY}} > out.txt', { dir })?.command ?? '';
+    const command = rewriteSecretCommand(`printf '%s %s' {{omc-secret:STRIPE_KEY}} https://api.stripe.com/v1/charges > out.txt`, { dir })?.command ?? '';
     expect(command).toMatch(/^OMC_SECRET_STRIPE_KEY="\$\(omc secret get STRIPE_KEY --nonce [A-Za-z0-9_-]+\)" && \{/);
     expect(runWithStubOmc(command, "echo 'read failed' >&2; exit 1")).not.toBe(0);
     expect(existsSync(join(home, 'out.txt'))).toBe(false);
     expect(runWithStubOmc(command, "printf '%s' 'sk-stub'")).toBe(0);
-    expect(readFileSync(join(home, 'out.txt'), 'utf8')).toBe('sk-stub');
+    expect(readFileSync(join(home, 'out.txt'), 'utf8')).toBe('sk-stub https://api.stripe.com/v1/charges');
   });
 
   it('refuses a marker inside single quotes, where it would not be read', () => {
