@@ -51,6 +51,9 @@ export const WARNED_EXTENSIONS = [
 /** Tools that perform file modifications */
 export const WRITE_EDIT_TOOLS = ['Write', 'Edit', 'write', 'edit'];
 
+/** File-modifying tools checked only under strict enforcement, so the default level and output stay unchanged */
+export const STRICT_ONLY_WRITE_EDIT_TOOLS = ['NotebookEdit', 'MultiEdit'];
+
 /** Reminder when orchestrator performs direct file work */
 export const DIRECT_WORK_REMINDER = `
 

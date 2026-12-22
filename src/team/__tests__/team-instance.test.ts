@@ -437,6 +437,26 @@ describe('team instance reservation and cleanup contract', () => {
     expect(existsSync(newer.state_root)).toBe(true);
   });
 
+  it('reports split-brain config and manifest identities as state corruption', async () => {
+    const binding = createTeamInstanceBinding({ teamName: 'split-brain', cwd, instanceId: id('1') });
+    mkdirSync(binding.state_root, { recursive: true });
+    writeFileSync(join(binding.state_root, 'config.json'), JSON.stringify({
+      name: binding.team_name,
+      instance_id: id('1'),
+      leader_cwd: binding.cwd,
+      team_state_root: binding.state_root,
+    }));
+    writeFileSync(join(binding.state_root, 'manifest.json'), JSON.stringify({
+      name: binding.team_name,
+      instance_id: id('2'),
+      leader_cwd: binding.cwd,
+      team_state_root: binding.state_root,
+    }));
+
+    await expect(reserveTeamInstance({ teamName: 'split-brain', cwd, instanceId: id('3') }))
+      .rejects.toMatchObject({ code: 'team_instance_state_corrupt' });
+  });
+
   it('keeps pending reservations releasable only while their root is empty', async () => {
     const binding = await reserveTeamInstance({ teamName: 'pending-team', cwd, instanceId: id('8') });
     mkdirSync(teamStateRoot(cwd, binding.team_name), { recursive: true });

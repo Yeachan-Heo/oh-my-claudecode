@@ -46,9 +46,10 @@ function omcLearnedDir() {
 // The compat name of a learned source file, mirroring omcLearnedCompatName in src/utils/user-skill-compat.ts. The
 // learner exposes a skill as `<claude>/skills/<name>/SKILL.md`, either a symlink or a file copy.
 function learnedSkillName(path) {
-  const learned = omcLearnedDir();
-  if (dirname(path) === learned && path.endsWith('.md')) return basename(path, '.md');
-  if (basename(path) === SKILL_FILENAME && dirname(dirname(path)) === learned) return basename(dirname(path));
+  // Usage keys can hold the real path, so a symlinked config directory is compared both ways.
+  const learned = [omcLearnedDir(), canonicalPath(omcLearnedDir())];
+  if (learned.includes(dirname(path)) && path.endsWith('.md')) return basename(path, '.md');
+  if (basename(path) === SKILL_FILENAME && learned.includes(dirname(dirname(path)))) return basename(dirname(path));
   return null;
 }
 
@@ -137,8 +138,8 @@ export function skillCuratorLockDeny(toolName, toolInput, cwd, env = process.env
   const raw = PATH_FIELDS.map((field) => toolInput?.[field]).find((value) => typeof value === 'string' && value.trim() !== '');
   if (!raw) return null;
   const target = resolve(cwd || process.cwd(), raw);
-  // The learner exposes a skill through a symlink under ~/.claude/skills, so both the target and each locked key are
-  // compared by their real path.
+  // The learner exposes a skill under ~/.claude/skills as a symlink or a copy. Symlinks compare by real path; a copy
+  // entry is mapped back to a locked usage key by its compatibility skill name.
   const real = canonicalPath(target);
   const { usage, unreadable } = readUsage(env);
   if (unreadable) {
