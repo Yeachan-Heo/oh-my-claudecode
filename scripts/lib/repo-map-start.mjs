@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { cleanHostText } from './context-text-sanitize.mjs';
+import { maskSecrets } from './jev-mask.mjs';
 import { BYTES_PER_TOKEN, CACHE_VERSION, DEFAULT_BUDGET_TOKENS } from './repo-map-config.mjs';
 import { orderByRank, recentGitFiles, renderBody } from './repo-map-core.mjs';
 
@@ -45,7 +46,7 @@ function freshFiles(directory, cache) {
     }
     files.push({
       rel: cleanHostText(rel, PATH_CHARS),
-      defs: entry.defs.map((def) => ({ ...def, signature: cleanHostText(def.signature, SIGNATURE_CHARS) })),
+      defs: entry.defs.map((def) => ({ ...def, signature: cleanHostText(maskSecrets(def.signature), SIGNATURE_CHARS) })),
       refs: entry.refs,
     });
   }

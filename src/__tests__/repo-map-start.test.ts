@@ -296,6 +296,18 @@ describe('repo map block from the cache', () => {
     expect(block).not.toContain('edited.ts');
   }, 20_000);
 
+  it('masks a secret in a signature before the block is built', async () => {
+    const token = `ghp_${'a'.repeat(36)}`;
+    const { workspace, stateRoot } = await mapped({
+      'config.ts': `export const API_TOKEN = "${token}";\n`,
+    });
+
+    const block = repoMapStartBlock(workspace, stateRoot)?.full ?? '';
+
+    expect(block).toContain('API_TOKEN');
+    expect(block).not.toContain(token);
+  }, 20_000);
+
   it('lists the file that other files use before one nothing uses', async () => {
     // a_unused.ts sorts first by path, so only the rank puts z_core.ts ahead of it.
     const { workspace, stateRoot } = await mapped({
