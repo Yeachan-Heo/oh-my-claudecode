@@ -595,19 +595,6 @@ export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string |
   return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
 }
 
-// The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
-// a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
-// variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
-// not an account key.
-const ACCOUNT_SESSION_ENV_ALLOWLIST = [
-  'ANTHROPIC_CUSTOM_HEADERS',
-  'OMC_ACCOUNT_POOL',
-  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
-  'OMC_ACCOUNTS_STATE_DIR',
-  'OMC_ACCOUNTS_PROFILE',
-  'OMC_ACCOUNTS_GUARD',
-] as const;
-
 export function getWorkerEnv(
   teamName: string,
   workerName: string,
