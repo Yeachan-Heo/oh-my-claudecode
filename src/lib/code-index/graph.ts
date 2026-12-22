@@ -216,13 +216,17 @@ function bestOverlappingDef(db: Database, path: string, startLine: number, endLi
   return best;
 }
 
-/** Whether `inner` lies wholly inside [startLine, endLine] and `outer` strictly encloses it. */
+/**
+ * Whether `inner` lies wholly inside [startLine, endLine], `outer` strictly encloses it, and `outer` does not lie wholly
+ * inside [startLine, endLine] too. A chunk holding a whole class with its methods gives the class, not a method.
+ */
 function insideEnclosed(inner: ChunkRow, outer: ChunkRow, startLine: number, endLine: number): boolean {
   const enclosed =
     outer.startLine <= inner.startLine &&
     inner.endLine <= outer.endLine &&
     (outer.startLine < inner.startLine || inner.endLine < outer.endLine);
-  return enclosed && inner.startLine >= startLine && inner.endLine <= endLine;
+  const within = (def: ChunkRow): boolean => def.startLine >= startLine && def.endLine <= endLine;
+  return enclosed && within(inner) && !within(outer);
 }
 
 /** A path as the index stores it: no leading `./`, forward slashes. */

@@ -82,6 +82,31 @@ function definitionSites(defs: ChunkRow[]): Set<string> {
   return new Set(defs.map((def) => `${def.path}:${def.startLine}`));
 }
 
+/**
+ * The references in the bodies of `defs` that may be calls. The name on a definition's own line is that definition, so one
+ * occurrence of `name` on each definition line is left out, and a call written on that line stays. With one definition,
+ * every occurrence of `name` is left out, recursion included.
+ */
+function callRefsOf(db: Database, name: string, defs: ChunkRow[]): RefRow[] {
+  const sites = definitionSites(defs);
+  const leftOut = new Set<string>();
+  const calls: RefRow[] = [];
+  for (const def of defs) {
+    for (const ref of refsInRange(db, def.path, def.startLine, def.endLine)) {
+      if (ref.name === name) {
+        if (defs.length === 1) continue;
+        const site = `${ref.path}:${ref.line}`;
+        if (sites.has(site) && !leftOut.has(site)) {
+          leftOut.add(site);
+          continue;
+        }
+      }
+      calls.push(ref);
+    }
+  }
+  return calls;
+}
+
 /** The Markdown heading above a line (the line itself included), or null. */
 function headingAbove(root: string, path: string, line: number): string | null {
   let lines: string[];
@@ -134,16 +159,11 @@ export function callersOf(root: string, db: Database, name: string): GraphAnswer
 /** The definitions that the body of a definition named `name` refers to by name. */
 export function calleesOf(db: Database, name: string): GraphAnswer<{ callees: GraphNode[]; ambiguous: boolean }> {
   const defs = defsNamed(db, name);
-  const defSites = definitionSites(defs);
   const nodes = new Map<string, GraphNode>();
-  for (const def of defs) {
-    for (const ref of refsInRange(db, def.path, def.startLine, def.endLine)) {
-      // The name on a definition's own line is that definition, not a call. With one definition, so is any recursion.
-      if (ref.name === name && (defs.length === 1 || defSites.has(`${ref.path}:${ref.line}`))) continue;
-      for (const target of defsNamed(db, ref.name)) {
-        const node = nodeOfDef(target);
-        nodes.set(nodeKey(node), node);
-      }
+  for (const ref of callRefsOf(db, name, defs)) {
+    for (const target of defsNamed(db, ref.name)) {
+      const node = nodeOfDef(target);
+      nodes.set(nodeKey(node), node);
     }
   }
   return {
@@ -433,14 +453,9 @@ export function diagramOf(db: Database, name: string, depth: number): string {
     frontier = next;
   }
   const defs = defsNamed(db, name);
-  const defSites = definitionSites(defs);
-  for (const def of defs) {
-    for (const ref of refsInRange(db, def.path, def.startLine, def.endLine)) {
-      // The name on a definition's own line is that definition, not a call. With one definition, so is any recursion.
-      if (ref.name === name && (defs.length === 1 || defSites.has(`${ref.path}:${ref.line}`))) continue;
-      for (const target of defsNamed(db, ref.name)) {
-        if (target.name !== null) addEdge(calleeEdges, name, target.name);
-      }
+  for (const ref of callRefsOf(db, name, defs)) {
+    for (const target of defsNamed(db, ref.name)) {
+      if (target.name !== null) addEdge(calleeEdges, name, target.name);
     }
   }
 

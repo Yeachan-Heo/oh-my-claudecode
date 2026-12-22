@@ -152,6 +152,20 @@ describe('regressions of review round 2', () => {
     }
   });
 
+  it('a semantic chunk holding a whole small class with its methods names the class, not a method', async () => {
+    const { repo, repoDb } = await indexedRepo({
+      'src/small.ts': 'export class Queue {\n  push(x: number): void {\n    void x;\n  }\n\n  pop(): number {\n    return 1;\n  }\n}\n',
+    });
+    try {
+      const fake = async (): Promise<SemanticSearchResult> =>
+        ({ state: 'ok', hits: [{ path: 'src/small.ts', startLine: 1, endLine: 9, score: 0.9 }] }) as SemanticSearchResult;
+      const answer = await searchCode(repo, repoDb, { query: 'queue', mode: 'semantic', limit: 5 }, { searchSemantic: fake });
+      expect(answer.data[0]).toMatchObject({ path: 'src/small.ts', name: 'Queue', line: 1, endLine: 9 });
+    } finally {
+      repoDb.close();
+    }
+  });
+
   it('a semantic chunk names the function it overlaps most, not a constant after it that the chunk holds whole', async () => {
     const { repo, repoDb } = await indexedRepo({
       'src/limits.ts': 'export function total(): number {\n  let sum = 0;\n  sum += 1;\n  sum += 2;\n  return sum;\n}\nexport const LIMIT = 5;\n',
@@ -181,6 +195,19 @@ describe('regressions of review round 2', () => {
     try {
       expect(calleesOf(repoDb, 'remove').data.callees).toEqual([]);
       expect(diagramOf(repoDb, 'remove', 1)).not.toContain('-->');
+    } finally {
+      repoDb.close();
+    }
+  });
+
+  it('code_callees keeps a call written on the line of a definition with two definitions', async () => {
+    const { repo, repoDb } = await indexedRepo({
+      'src/store.ts': 'export class Store {\n  remove(id: string): void {\n    void id;\n  }\n}\n',
+      'src/service.ts': 'export class Service {\n  remove(id: string): void { new Store().remove(id); }\n}\n',
+    });
+    try {
+      const callees = calleesOf(repoDb, 'remove').data.callees;
+      expect(callees).toContainEqual(expect.objectContaining({ path: 'src/store.ts', name: 'remove' }));
     } finally {
       repoDb.close();
     }
