@@ -8572,6 +8572,7 @@ export async function startTeamV2(
             ...(assignment.role ? { role: assignment.role } : {}),
             ...(outputFile ? { output_file: outputFile } : {}),
             stateRoot: teamStateRoot(leaderCwd, sanitized),
+            ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
           },
           promptArgs,
         );

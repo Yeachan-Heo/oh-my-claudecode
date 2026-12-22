@@ -88,7 +88,8 @@ export async function doctorTeamRoutingCommand(options: { json?: boolean }): Pro
 
   const probes = [...providers].map(probeProvider);
   const missing = probes.filter((p) => !p.found);
-  const permissionLines = [...permissionPostureLines(mode, providers), ...readRoleLines()];
+  // The read roles run the restricted surface only under guarded; bypass and probe launch them without it.
+  const permissionLines = [...permissionPostureLines(mode, providers), ...(mode === 'guarded' ? readRoleLines() : [])];
 
   if (options.json) {
     console.log(

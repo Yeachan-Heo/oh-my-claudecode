@@ -120,10 +120,11 @@ function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv
   const readOnly = request.role !== undefined && readOnlyAgentRoles().has(request.role);
   if (request.agentType === 'codex') {
     // A read role keeps its MCP servers, web search and native subagents out (the restricted surface).
-    const restrict = readOnly && restrictedSurfaceEnabled(env, true) ? codexRestrictArgs({ env, cwd: request.cwd }).args : [];
+    const restricted = readOnly && restrictedSurfaceEnabled(env, true) ? codexRestrictArgs({ env, cwd: request.cwd }) : undefined;
+    for (const note of restricted?.skipped ?? []) logPermissionNote(request, note);
     return {
       mode: 'profile',
-      flags: ['-s', 'workspace-write', '-a', 'never', ...addDir, ...restrict],
+      flags: ['-s', 'workspace-write', '-a', 'never', ...addDir, ...(restricted?.args ?? [])],
       reason: 'guarded codex worker: workspace-write, approval never asked',
     };
   }
@@ -187,7 +188,7 @@ type ProbeOutcome =
 function probeProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): WorkerPermission {
   const outcome = request.agentType === 'claude' ? probeClaudeSettings(request) : probeCodexConfig(env);
   if (outcome.status === 'unreadable') {
-    logUnreadablePolicy(request, outcome.reason);
+    logPermissionNote(request, outcome.reason);
     return {
       mode: 'native',
       flags: nativeFlags(request, env),
@@ -262,7 +263,8 @@ function probeCodexConfig(env: NodeJS.ProcessEnv): ProbeOutcome {
   return { status: 'unconfigured' };
 }
 
-function logUnreadablePolicy(request: WorkerPermissionRequest, reason: string): void {
+/** Appends a permission note (an unreadable policy, or a Codex server that a read role cannot switch off) to the state root log. */
+function logPermissionNote(request: WorkerPermissionRequest, reason: string): void {
   if (!request.stateRoot) return;
   mkdirSync(request.stateRoot, { recursive: true });
   appendFileSync(join(request.stateRoot, PERMISSION_PROBE_LOG), `${new Date().toISOString()} ${request.agentType} ${reason.slice(0, 200)}\n`);
