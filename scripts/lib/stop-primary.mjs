@@ -70,7 +70,8 @@ export function combineStopOutputs(results) {
   const [winner, ...deferred] = blocks;
   const winnerReason = typeof winner.output.reason === 'string' ? winner.output.reason : '';
   const reason = [winnerReason, deferredLine(deferred.map((block) => block.source))].join('\n');
+  // The winner's own fields stay, such as hookSpecificOutput, which can carry an instruction without a reason.
   return systemMessages.length > 0
-    ? { decision: 'block', reason, systemMessage: systemMessages.join('\n') }
-    : { decision: 'block', reason };
+    ? { ...winner.output, reason, systemMessage: systemMessages.join('\n') }
+    : { ...winner.output, reason };
 }

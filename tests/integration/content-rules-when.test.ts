@@ -33,6 +33,7 @@ let endpoint = '';
 let judgeStatus = 200;
 let judgeAnswers: Record<string, unknown> = {};
 let judgeRequests: string[] = [];
+let judgeDelayMs = 0;
 
 beforeAll(async () => {
   tmp = mkdtempSync(join(tmpdir(), 'content-rules-when-'));
@@ -46,7 +47,7 @@ beforeAll(async () => {
   server = createServer((req, res) => {
     void collectBody(req).then((body) => {
       judgeRequests.push(body);
-      answerJudge(res);
+      setTimeout(() => answerJudge(res), judgeDelayMs);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -93,6 +94,7 @@ function resetRules(): void {
   judgeStatus = 200;
   judgeAnswers = {};
   judgeRequests = [];
+  judgeDelayMs = 0;
 }
 
 function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
@@ -294,6 +296,19 @@ describe('content rules, call conditions (when) on tool output', () => {
     expect(await postAdditionalContext('ls', CLEAN_OUTPUT, { OMC_STATE_DIR: undefined })).not.toContain('The active goal is the parser.');
   });
 
+  it('sends the intent of the last user message to a judge rule whose when has no intent key', async () => {
+    writeRule('.omc/rules/intent-judge.md', [
+      'on: tool-output',
+      'classifier.risky: { type: noul, question: "Is this risky?" }',
+      'when: { "noul.risky": ">=0.7" }',
+    ].join('\n'), 'Judge rule with intent.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const transcript = writeTranscript('judge-intent.jsonl', [userText('Please fix the login bug'), assistantBash('a', 'ls')]);
+    const context = await postAdditionalContext('ls', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint }, { transcript_path: transcript });
+    expect(context).toContain('Judge rule with intent.');
+    expect(judgeRequests.join('\n')).toContain('Please fix the login bug');
+  }, 60000);
+
   it('logs an invalid when value as invalid-when and never fires the rule', async () => {
     writeRule('.omc/rules/bad-when.md', ['on: tool-output', 'when: { lines: "many" }'].join('\n'), 'Never shown.');
     expect(await postAdditionalContext('make', ERROR_OUTPUT)).not.toContain('Never shown.');
@@ -382,6 +397,34 @@ describe('content rules, judges (classifier) on tool output', () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     expect(judgeRequests.some((body) => body.includes(QUESTION))).toBe(true);
+  }, 60000);
+
+  it('asks one judge per hook call: a second judge rule waits for no answer once the first one has waited', async () => {
+    writeRule('.omc/rules/a-risky.md', RISKY_RULE, 'Risky rule text.');
+    writeRule('.omc/rules/b-other.md', [
+      'on: tool-output',
+      'classifier.other: { type: noul, question: "Is this a second check?" }',
+      'when: { "noul.other": ">=0.7" }',
+    ].join('\n'), 'Other rule text.');
+    judgeAnswers = {
+      risky: { type: 'noul', noul: 0.9, confidence: 0.9 },
+      other: { type: 'noul', noul: 0.9, confidence: 0.9 },
+    };
+    judgeDelayMs = 300;
+    const context = await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint });
+    expect(judgeRequests).toHaveLength(1);
+    expect(context.includes('Risky rule text.') !== context.includes('Other rule text.')).toBe(true);
+    expect(contentRows().some((row) => row.reason === 'judge-error' && row.detail === 'budget')).toBe(true);
+  }, 60000);
+
+  it('asks the judge no more once a once-rule has fired', async () => {
+    writeRule('.omc/rules/risky.md', RISKY_RULE, 'Confirm the target before touching production.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const env = { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint };
+    expect(await postAdditionalContext('echo hello', CLEAN_OUTPUT, env)).toContain('Confirm the target before touching production.');
+    expect(judgeRequests).toHaveLength(1);
+    expect(await postAdditionalContext('echo hello', CLEAN_OUTPUT, env)).not.toContain('Confirm the target before touching production.');
+    expect(judgeRequests).toHaveLength(1);
   }, 60000);
 
   it('does not fire and logs judge-error when the judge answers with HTTP 500', async () => {

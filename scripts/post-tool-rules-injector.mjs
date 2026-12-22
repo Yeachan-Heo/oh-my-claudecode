@@ -24,7 +24,7 @@
 
 import { isAbsolute, join, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { readFileSync, statSync } from 'fs';
+import { readFileSync, statSync, accessSync, constants as fsConstants } from 'fs';
 import { readStdin } from './lib/stdin.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { scanConflictLines } from './lib/conflict-scan.mjs';
@@ -107,6 +107,19 @@ function conflictHintFor({ toolName, filePath }, offset, displayPath) {
   return `Merge conflict markers: ${blocks.length} ${word} in ${shown}, at ${ranges}${more}. ${next}`;
 }
 
+// A subagent writes its own transcript, <session>/subagents/agent-<agent_id>.jsonl, while transcript_path names the main session's
+// transcript. The subagent's file is checked when it can be read; otherwise the main transcript is checked, as before.
+function historyPathOf(transcriptPath, sessionId, agentId) {
+  if (!agentId) return transcriptPath;
+  const file = join(dirname(transcriptPath), sessionId, 'subagents', `agent-${agentId}.jsonl`);
+  try {
+    accessSync(file, fsConstants.R_OK);
+    return file;
+  } catch {
+    return transcriptPath;
+  }
+}
+
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the rules file text read from disk is cleaned before it is
 // injected. The header of each rule names its file and says which glob made it apply, so the paths of the rule files and
 // the matching globs are identifiers: they are written exactly, and the text around them is cleaned (see
@@ -114,12 +127,13 @@ function conflictHintFor({ toolName, filePath }, offset, displayPath) {
 // Stage the cache update until the combined handler has finished directory I/O.
 // A stored rule counts as injected only while its block is in the transcript after the last compact_boundary. A stored
 // rule whose block is gone is removed from the store, so the injector writes it again. Runs before the injector reads the store.
-function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath) {
+function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agentId) {
   if (!ruleStore || typeof hook.getRulesForFile !== 'function') return;
   const rules = hook.getRulesForFile(filePath);
   if (rules.length === 0) return;
   const stored = ruleStore.load(sessionId);
   let changed = false;
+  const history = historyPathOf(transcriptPath, sessionId, agentId);
   for (const rule of rules) {
     const hash = ruleStore.hash(rule.content);
     if (!stored.contentHashes.has(hash) && !stored.realPaths.has(rule.realPath)) continue;
@@ -127,8 +141,8 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath) {
     // first, then the header alone, so a rule whose text differs from the file still counts as delivered.
     const header = `[Rule: ${rule.relativePath}]\n[Match: ${rule.matchReason}]`;
     const block = `${header}\n${rule.content}`;
-    if (historyHasContext(transcriptPath, block, { hookEvent: 'PostToolUse' })) continue;
-    if (historyHasContext(transcriptPath, header, { hookEvent: 'PostToolUse' })) continue;
+    if (historyHasContext(history, block, { hookEvent: 'PostToolUse' })) continue;
+    if (historyHasContext(history, header, { hookEvent: 'PostToolUse' })) continue;
     stored.contentHashes.delete(hash);
     stored.realPaths.delete(rule.realPath);
     changed = true;
@@ -136,7 +150,7 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath) {
   if (changed) ruleStore.save(sessionId, stored);
 }
 
-async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptPath }, maxChars) {
+async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptPath, agentId }, maxChars) {
   if (!createRulesInjectorHook) return null;
 
   // createRulesInjectorHook uses cwd only for relative-path resolution.
@@ -146,7 +160,7 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptP
   const hook = createRulesInjectorHook(cwd);
   if (transcriptPath && hook.isTrackedTool(toolName) && isContextDedupEnabled()) {
     // A failed check leaves the store as it is, which is the behaviour without the switch.
-    try { forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath); } catch { /* store unchanged */ }
+    try { forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agentId); } catch { /* store unchanged */ }
   }
   const sanitize = await loadContextText();
   // Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true): the whole rules text is framed after it is cleaned.
@@ -227,7 +241,8 @@ async function main() {
     // Resolve relative paths against the shell CWD
     const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
     const transcriptPath = data.transcript_path || data.transcriptPath || '';
-    const args = { toolName, filePath, sessionId, cwd, transcriptPath };
+    const agentId = typeof data.agent_id === 'string' ? data.agent_id : '';
+    const args = { toolName, filePath, sessionId, cwd, transcriptPath, agentId };
 
     // Unchanged-file read placeholder (OMC_READ_DEDUP=1, lib/read-dedup.mjs): remember what this agent read, forget what it wrote.
     if (readDedupEnabled()) {
