@@ -28,6 +28,21 @@ Find what is actually wrong, ranked by severity, with enough detail to act on.
 - **Simplification** — code that could be deleted or collapsed
 - **Coverage** — behavior that ships untested
 
+## Rounds
+This section applies only when `omc review rounds status --pr <n>` prints a line starting with `PR <n>: round`. It prints `disabled` while `OMC_REVIEW_ROUNDS` is not 1, and a review without a pull request number cannot use it. When it does not apply, skip this section: the two-axis pass below stands as written.
+
+1. Classify before choosing a pass. Save the diff from the repository root with `git diff <base>...HEAD > <file>`, then run `omc review rounds classify --diff <file>`. `docs-nav` means one reviewer and one independent verification instead of the two axes; `full` means the two axes below.
+2. Call `report_findings` with `head` set to the pull request head SHA and `profile` set to the classify result. Then run `omc review rounds record --pr <n> --artifact <review-id> --src-lines <n>` once for this review; `--src-lines` counts changed source lines, tests excluded. A review already recorded (same head, same findings) is refused and starts no round. A review of a new head, or with different findings, is a new round.
+3. Publish only `publish`. List `deferred` with its tags. Add `approachNote`, when present, as an advisory paragraph and name it in the verdict line. The round's `verdict` is counted from `publish` alone: a deferred blocking finding does not block.
+4. For `omc review submit`, pass `--round` from `omc review rounds status --pr <n> --json`. The round's verdict is published when the saved review still matches the recorded round. The status JSON lists each round with `publish`, `deferred` and `verdict`. A clean `docs-nav` review is COMMENT, never APPROVE.
+5. After fixes, push the new head and review it again: that review is a new round with its own verdict. Outcomes reported on the same head do not change the recorded verdict.
+
+Axes, set only on CRITICAL and HIGH findings and only when the evidence settles them:
+- `direction`: `certifies-falsely` means the code reports a success that is not true; `fails-closed` means the code refuses or stops where it should go on.
+- `baseline`: `regression` means behavior that worked before now breaks; `new-surface` means behavior that had no prior version is added.
+
+At the critical floor, a blocking finding (HIGH confidence, not fixed) marked `fails-closed` and `new-surface` is deferred, not published.
+
 ## Two axes, run apart
 
 A substantial diff is reviewed as two parallel sub-agent passes, reported separately — never merged or cross-ranked, because a change can pass one axis and fail the other (standards-conforming but wrong behavior; faithful but convention-breaking):
@@ -48,13 +63,6 @@ Only when the invocation includes `--units`, and only for a change too large for
 - "No findings" is a valid result when the work is sound.
 - Advisory by default — review informs, it does not gate. Hard gates (release,
   security, destructive operations) stay separate and fail closed.
-
-## Rounds
-Only when `omc review rounds status --pr <n>` does not print `disabled` (needs `OMC_REVIEW_ROUNDS=1`):
-1. After `report_findings`, run `omc review rounds record --pr <n> --artifact <review-id> --src-lines <n>`; `--src-lines` counts changed source lines, tests excluded.
-2. Publish only `publish`. List `deferred` with its tags. Add `approachNote`, when present, as an advisory paragraph and name it in the verdict line.
-3. For `omc review submit`, take `round` from `omc review rounds status --pr <n> --json`.
-4. When `omc review rounds classify --diff <file>` prints `docs-nav`, run one reviewer and one independent verification instead of two axes. A clean result is COMMENT, never APPROVE.
 
 ## Output
 - Findings, most-severe first, each with file, line, and concrete failure scenario
