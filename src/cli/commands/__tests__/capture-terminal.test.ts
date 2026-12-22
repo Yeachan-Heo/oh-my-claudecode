@@ -122,6 +122,34 @@ describe('captureTerminalCommand --from-file', () => {
     expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Authorization header is required for this call');
   });
 
+  it('drops the charset escape ESC ( that tput sgr0 writes, from every evidence file', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, '\x1b[31mred text\x1b[0m\x1b(B\x1b[m\nplain line\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('(B');
+    }
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).not.toContain('\x1b');
+    expect(readFileSync(join(out, 'terminal-ansi.txt'), 'utf8')).toContain('\x1b[31m');
+  });
+
+  it('masks a bare Bot token that has no Authorization word before it', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'Bot NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrSt\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('AbCdEfGhIjKlMnOpQrSt');
+    }
+  });
+
   it('masks a quoted Authorization header value in every evidence file', async () => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');

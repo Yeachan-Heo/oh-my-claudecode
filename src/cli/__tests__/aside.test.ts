@@ -80,6 +80,12 @@ describe('omc aside', () => {
     });
   });
 
+  it('passes the binary exit code through, so a failed exec is not reported as success', () => {
+    writeExecutable(join(ws.localBin, 'aside'), 'exit 7');
+    const result = runOmc(['aside', 'exec', 'x'], { home: ws.home, path: '/usr/bin:/bin' });
+    expect(result.status).toBe(7);
+  }, 60_000);
+
   it('finds the binary on PATH when no candidate under HOME holds it', () => {
     const pathDir = join(ws.root, 'path-bin');
     const bin = writeArgvAside(join(pathDir, 'aside'), ws.marker);

@@ -91,7 +91,7 @@ omc capture-terminal --from-file <ansi-text-file> --out <dir>
 `--pane` reads a tmux, cmux, or herdr pane. `--from-file` reads ANSI text saved earlier. The command writes:
 - `terminal.txt` - readable plain text;
 - `terminal-ansi.txt` - text with ANSI SGR color and style sequences kept for replay and review. When the multiplexer gives plain text only, or when secret masking changed the text, this file equals `terminal.txt` (`ansi` is then `false`);
-- `terminal.html` - the ANSI styles rendered as HTML for browser review;
+- `terminal.html` - the ANSI styles rendered as HTML for browser review. It shows only colours, bold and reverse video; underline, italic and dim codes are not rendered there, so read them in `terminal-ansi.txt`;
 - `metadata.json` - `cols`, `rows`, `capturedAt`, `command`, `source` (`live` or `fixture`), and `ansi`.
 
 Add `terminal.png` from the styled rendering when image evidence helps. Reject flattened text evidence when the change depends on color, emphasis, cursor state, layout, wrapping, or other ANSI behavior.

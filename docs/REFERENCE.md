@@ -492,7 +492,7 @@ This is a TypeScript monorepo using:
 
 ### Star Request at Session Start (opt-in)
 
-Off by default. When on, one line asks you to star oh-my-claudecode on GitHub. It is shown at most once per install, only at a top-level session start (not for subagents or team workers). The GitHub check runs in a background child, so session start never waits for it. The line appears at a session start after that check has found the repository unstarred, so the first session after turning it on may show nothing. The check needs a logged-in `gh` CLI; without one the line never appears. The check is repeated every 30 days until the repository is starred or the request was shown.
+Off by default. When on, one line asks you to star oh-my-claudecode on GitHub. It is shown at most once per install, only at a top-level session start (not for subagents or team workers). The GitHub check runs in a background child, so session start never waits for it. The line appears at a session start after that check has found the repository unstarred, so the first session after turning it on may show nothing. The check needs a logged-in `gh` CLI; without one the line never appears. The check is repeated every 30 days until the repository is starred or the request was shown. An unknown result (no `gh`, no login, no network) is checked again after a day.
 
 ```bash
 omc config-star-reminder on
@@ -758,13 +758,15 @@ omc session import --discover codex|claude
 
 ```bash
 omc aside [exec] <prompt>
-omc aside account|mcp|repl [args]
+omc aside account [flags]
+omc aside mcp
+omc aside repl
 ```
 
 - A thin wrapper around the external Aside CLI, which must already be installed (`~/.local/bin/aside`, the macOS app path, or `PATH`). OMC does not download or install it.
 - `exec` (and a bare prompt) stops after 570 seconds: SIGTERM, then SIGKILL after 5 seconds, exit code 124.
 - `disableExternalLLM` refuses `exec`, prompts, `repl` and `mcp`.
-- `account`, `mcp`, `repl` and `help` are subcommands only when the words after them are flags or none. Other words make the whole argv a prompt (`omc aside help me refactor` is a prompt). For an argv that starts with one of those words, use `omc aside exec <args>`.
+- `account` and `help` are subcommands when the words after them are flags or none. `mcp` and `repl` take no words: with any word or flag after them the wrapper exits 2 with a usage message. Other words make the whole argv a prompt (`omc aside help me refactor` is a prompt). For an argv that starts with one of those words, use `omc aside exec <args>`.
 
 ### `omc capture-terminal`
 

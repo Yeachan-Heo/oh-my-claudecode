@@ -47,7 +47,7 @@ const TOKEN_SHAPED_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: 
 // Bearer rule is not run in prose mode; a caller that also runs maskSecrets still has `bearer <8+ chars>` masked anywhere
 // (see features/session-import/redact.ts).
 const PROSE_SCHEME_RULE: readonly [pattern: RegExp, replacement: string] = [
-  /(authorization["']?\s*[:=]\s*["']?(?:bearer|bot)\s+)\S+/gi,
+  /(authorization["']?\]?\s*[:=,]\s*["']?(?:bearer|bot)\s+)\S+/gi,
   '$1****',
 ];
 const PROSE_TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = TOKEN_RULES.flatMap((rule) =>

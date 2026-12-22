@@ -9,3 +9,8 @@ aider (https://github.com/Aider-AI/aider), Apache License 2.0
 hermes-agent (https://github.com/NousResearch/hermes-agent), MIT License
   The agent-quality skill (skills/agent-quality/SKILL.md) is adapted from the
   troubleshooting guide in hermes-agent, rewritten for Claude Code and OMC commands.
+
+gajae-code (https://github.com/Yeachan-Heo/gajae-code), MIT License
+  The ui-design-qa skill (skills/ui-design-qa/SKILL.md) is adapted from
+  docs/ui-design-visual-qa.md in gajae-code. Copyright 2025-2026 Yeachan-Heo and
+  Gajae Code Contributors.

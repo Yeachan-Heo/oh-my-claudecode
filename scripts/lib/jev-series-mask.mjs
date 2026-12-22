@@ -299,7 +299,8 @@ function maskSecrets(text) {
     .replace(/(?<![A-Za-z0-9])((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g, '$1***')
     // These keys are also found behind `_` and behind an escape that ends in a letter or a digit (`\t`, `\u0009`, `%20`), where `\b` sees no start.
     .replace(/(?:(?<![A-Za-z0-9])|(?<=\\(?:[bfnrtv]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|%[0-9A-Fa-f]{2}))(gsk_|xai-)[A-Za-z0-9_-]{8,}/g, '$1***')
-    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\(?:[bfnrtv]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|%[0-9A-Fa-f]{2}))(AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, '$1***')
+    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\(?:[bfnrtv]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|%[0-9A-Fa-f]{2}))(AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, '$1***')
+    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\(?:[bfnrtv]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|%[0-9A-Fa-f]{2}))(AIza)[0-9A-Za-z_-]{35}/g, '$1***')
     .replace(/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (match) => (match.includes('.') ? 'eyJ***' : match))
     .replace(/(\b(?=[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?))[A-Za-z0-9_]+\b["'\]]*\s*[=:]\s*["']?)(?!\\+[\r\n\u0085\u2028\u2029])[^\s"'&;|)]+/gi, '$1***')
     .replace(/((?:api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret)["']?\s*[:=]\s*["']?)(?!\\+[\r\n\u0085\u2028\u2029])[^\s"'&;|,}]+/gi, '$1***')

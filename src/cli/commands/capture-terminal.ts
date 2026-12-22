@@ -252,7 +252,7 @@ function writeEvidence(out: string, capture: TerminalCapture): void {
 }
 
 /** The escape sequences stripAnsi removes: they are not text for the masking. */
-const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/;
+const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-~])/;
 
 /** The only escape sequences the masked ANSI evidence keeps: SGR colour and style codes. */
 const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
@@ -264,7 +264,7 @@ const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
  * text that masking sees and could carry a credential into the ANSI evidence.
  */
 function maskTerminalText(text: string): string {
-  return maskSecrets(redactTokens(text, { prose: true }));
+  return maskSecrets(redactTokens(text, { tokenShapedAuthorization: true }));
 }
 
 function maskAnsiText(ansi: string): string {

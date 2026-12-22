@@ -12,6 +12,14 @@ const AWS_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
 const GITHUB_TOKEN = `ghp_${'0123456789abcdefghijklmnopqrstuvwxyz'}`;
 
 describe('maskHighConfidenceSecrets: shapes it masks', () => {
+  it('masks the AWS key ids ABIA and ACCA and the Google key AIza', () => {
+    for (const key of ['ABIAIOSFODNN7EXAMPLE', 'ACCAIOSFODNN7EXAMPLE', `AIza${'Ab1-_'.repeat(7)}`]) {
+      const masked = maskHighConfidenceSecrets(`key ${key} end`);
+      expect(masked).not.toContain(key);
+      expect(masked).toContain(' end');
+    }
+  });
+
   it('masks the value of an environment assignment whose name ends in KEY', () => {
     expect(AWS_SECRET).toHaveLength(40);
     const masked = maskHighConfidenceSecrets(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}\nok`);
