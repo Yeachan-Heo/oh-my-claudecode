@@ -745,7 +745,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
           baseUrl: 'https://llm.acme.example/v1',
           apiKey: { env: 'OMC_TEST_MOA_KEY' },
           models: { opus: { id: 'plain' }, sonnet: { id: 'plain' }, haiku: { id: 'plain' } },
-          moa: { presets: { duo: { reference_models: [{ profile: 'other' }], aggregator: { model: 'agg' } } } },
+          moa: { presets: { duo: { reference_models: [{ model: 'chat-model', profile: 'other' }], aggregator: { model: 'agg' } } } },
         },
         other: { baseUrl: 'https://llm.other.example/v1', apiKey: { env: 'OMC_TEST_MOA_KEY' }, models: { opus: chat, sonnet: chat, haiku: chat } },
       },
