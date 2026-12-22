@@ -212,4 +212,41 @@ describe('egress proxy', () => {
     });
     expect(error.code).toBe('ECONNREFUSED');
   });
+
+  it('delivers the queued tail to a client that reads late, before it closes the client', async () => {
+    const total = 8 * 1024 * 1024;
+    const sockets = new Set<Socket>();
+    const upstream = createServer((socket) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+      socket.end(Buffer.alloc(total, 'x'));
+    });
+    localServers.push({ server: upstream, sockets });
+    await new Promise<void>((done) => upstream.listen(0, '127.0.0.1', () => done()));
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    proxy = await startEgressProxy({
+      port: 0,
+      resolve: async () => [{ address: '127.0.0.1', family: 4 }],
+      isAllowedAddress: () => true,
+      dial: () => dialLoopback(upstreamPort),
+    });
+
+    const { status, socket } = await connectVia(proxy.port, 'example.test:443');
+    expect(status).toBe(200);
+    socket.pause();
+    await new Promise((done) => setTimeout(done, 300));
+
+    let received = 0;
+    await new Promise<void>((done) => {
+      socket.on('data', (chunk: Buffer) => {
+        received += chunk.length;
+      });
+      socket.once('end', done);
+      socket.once('close', done);
+      socket.resume();
+    });
+    socket.destroy();
+
+    expect(received).toBe(total);
+  }, 30_000);
 });

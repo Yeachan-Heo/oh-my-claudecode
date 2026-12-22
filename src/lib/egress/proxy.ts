@@ -77,7 +77,11 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
     client.pipe(upstream);
     upstream.pipe(client);
     client.once('close', () => upstream.destroy());
-    upstream.once('close', () => client.destroy());
+    // A clean close can leave bytes queued for the client, so it ends the client instead of destroying it.
+    upstream.once('close', (hadError) => {
+      if (hadError) client.destroy();
+      else if (!client.destroyed && !client.writableEnded) client.end();
+    });
   };
 
   const server = createServer(answerPlainRequest);
@@ -193,6 +197,9 @@ function dialDirect(address: string, port: number): Promise<Socket> {
   });
 }
 
+/** The error class and code only. The message can carry a host name or an address, so it is never logged. */
 function errorLabel(error: unknown): string {
-  return error instanceof Error ? `${error.name}:${error.message}` : `Error:${String(error)}`;
+  if (!(error instanceof Error)) return 'Error';
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === undefined ? error.name : `${error.name}:${code}`;
 }

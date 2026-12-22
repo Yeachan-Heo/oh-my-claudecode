@@ -40,11 +40,21 @@ function installFake(name: string, body: string): void {
   chmodSync(join(bin, name), 0o755);
 }
 
-/** A fake ssh that runs the remote script it gets as its last argument, with a recording kill in front of it. */
-function remoteShim(): string {
+/**
+ * A fake ssh that runs the remote script it gets as its last argument, with a recording kill in front of it. With
+ * onlyBin, the script sees only the fakes in bin, so any tool that is not faked there is missing.
+ */
+function remoteShim(options: { onlyBin?: boolean } = {}): string {
+  const path = options.onlyBin ? bin : `${bin}:$PATH`;
   return `for arg; do script=$arg; done
 printf '%s\\n' "$script" > "${root}/remote.sh"
-PATH="${bin}:$PATH" KILLS="${kills}" sh -c 'kill() { printf "kill %s\\n" "$*" >> "$KILLS"; }; . "$1"' sh "${root}/remote.sh"`;
+PATH="${path}" KILLS="${kills}" /bin/sh -c 'kill() { printf "kill %s\\n" "$*" >> "$KILLS"; }; . "$1"' sh "${root}/remote.sh"`;
+}
+
+/** A fake ss that reports port 18080 busy until a kill has been recorded, then reports it free. */
+function ssBody(): string {
+  return `[ -s "${kills}" ] && exit 0
+echo 'LISTEN 0 128 127.0.0.1:18080 0.0.0.0:*'`;
 }
 
 function lines(path: string): string[] {
@@ -150,11 +160,8 @@ esac`,
   });
 
   it('ends a stale sshd listener of the same user and reports it', async () => {
-    installFake(
-      'lsof',
-      `case " $* " in *" -a "*) exit 1 ;; esac
-echo 4242`,
-    );
+    installFake('ss', ssBody());
+    installFake('lsof', 'echo 4242');
     installFake('ps', 'case "$*" in *comm=*) echo sshd-session ;; *) id -u ;; esac');
     installFake('ssh', remoteShim());
 
@@ -166,11 +173,8 @@ echo 4242`,
   });
 
   it('refuses to end a listener that is not sshd and logs exit code 65', async () => {
-    installFake(
-      'lsof',
-      `case " $* " in *" -a "*) exit 1 ;; esac
-echo 4242`,
-    );
+    installFake('ss', ssBody());
+    installFake('lsof', 'echo 4242');
     installFake('ps', 'case "$*" in *comm=*) echo nginx ;; *) id -u ;; esac');
     installFake('ssh', remoteShim());
 
@@ -178,6 +182,74 @@ echo 4242`,
 
     expect(code).toBe(65);
     expect(logs.some((line) => line.startsWith('stale_listener_cleanup_failed:exit=65:'))).toBe(true);
+    expect(existsSync(kills)).toBe(false);
+  });
+
+  it('retries the holder lookup with sudo -n when the account cannot see it, then ends the holder', async () => {
+    installFake('ss', ssBody());
+    installFake('lsof', 'if [ -z "$SUDO_MARK" ]; then exit 1; fi\necho 4242');
+    installFake('sudo', `[ "$1" = -n ] && shift
+echo "$*" >> "${root}/sudo"
+export SUDO_MARK=1
+exec "$@"`);
+    installFake('ps', 'case "$*" in *comm=*) echo sshd-session ;; *) id -u ;; esac');
+    installFake('ssh', remoteShim());
+
+    const code = await cleanupStaleRemoteListener(config({ cleanupStaleListener: true }), (line) => logs.push(line));
+
+    expect(code).toBe(0);
+    expect(lines(join(root, 'sudo'))).toEqual(['lsof -t -nP -iTCP@127.0.0.1:18080 -sTCP:LISTEN']);
+    expect(logs).toContain('stale_listener_cleanup:terminated:4242');
+    expect(lines(kills)).toEqual(['kill -TERM 4242']);
+  });
+
+  it('reports busy-pid-unknown with a hint, not none, when even sudo -n cannot see the holder', async () => {
+    installFake('ss', ssBody());
+    installFake('lsof', 'exit 1');
+    installFake('sudo', `echo "$*" >> "${root}/sudo"
+exit 1`);
+    installFake('ssh', remoteShim());
+
+    const code = await cleanupStaleRemoteListener(config({ cleanupStaleListener: true }), (line) => logs.push(line));
+
+    expect(code).toBe(67);
+    expect(lines(join(root, 'sudo'))).toEqual(['-n lsof -t -nP -iTCP@127.0.0.1:18080 -sTCP:LISTEN']);
+    expect(logs.some((line) => line.startsWith('stale_listener_cleanup_failed:exit=67:busy-pid-unknown:'))).toBe(true);
+    expect(logs.some((line) => line.includes('hint=') && line.includes('sudo ss -tlnp'))).toBe(true);
+    expect(logs).not.toContain('stale_listener_cleanup:none');
+    expect(existsSync(kills)).toBe(false);
+  });
+
+  it('exits with code 68 and a message when lsof is not installed on the remote host', async () => {
+    installFake('ss', ssBody());
+    installFake('ssh', remoteShim({ onlyBin: true }));
+
+    const code = await cleanupStaleRemoteListener(config({ cleanupStaleListener: true }), (line) => logs.push(line));
+
+    expect(code).toBe(68);
+    expect(logs.some((line) => line.startsWith('stale_listener_cleanup_failed:exit=68:lsof_missing:'))).toBe(true);
+    expect(existsSync(kills)).toBe(false);
+  });
+
+  it('exits with code 69 when neither ss nor nc can check the port', async () => {
+    installFake('ssh', remoteShim({ onlyBin: true }));
+
+    const code = await cleanupStaleRemoteListener(config({ cleanupStaleListener: true }), (line) => logs.push(line));
+
+    expect(code).toBe(69);
+    expect(logs.some((line) => line.startsWith('stale_listener_cleanup_failed:exit=69:port_check_unavailable:'))).toBe(true);
+  });
+
+  it('refuses a holder that belongs to another uid with code 64, and ends nothing', async () => {
+    installFake('ss', ssBody());
+    installFake('lsof', 'echo 4242');
+    installFake('ps', 'case "$*" in *comm=*) echo sshd-session ;; *) echo $(( $(id -u) + 1 )) ;; esac');
+    installFake('ssh', remoteShim());
+
+    const code = await cleanupStaleRemoteListener(config({ cleanupStaleListener: true }), (line) => logs.push(line));
+
+    expect(code).toBe(64);
+    expect(logs.some((line) => line.startsWith('stale_listener_cleanup_failed:exit=64:'))).toBe(true);
     expect(existsSync(kills)).toBe(false);
   });
 });
