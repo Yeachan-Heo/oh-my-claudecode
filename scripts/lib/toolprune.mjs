@@ -9,7 +9,7 @@
  * Every function here reads and writes files only; the hook and the CLI decide when to call them.
  */
 
-import { mkdirSync, lstatSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
+import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -207,14 +207,12 @@ function readSettings(projectDir) {
   return { ok: true, settings, deny };
 }
 
-// The deny rules this module added in the project: the record under the state root, and the candidate rules of the record that an
-// older version left in the project (legacyRecordPath). A broken record is refused, because it would not know which rules are its own.
+// The deny rules this module added in the project, as the record under the state root lists them. A broken record is refused,
+// because it would not know which rules are its own.
 function readOwned(projectDir) {
-  const current = readRecordFile(toolPruneRecordPath(projectDir));
-  const legacy = legacyRecordPath(projectDir);
-  const older = legacy ? readRecordFile(legacy) : [];
-  if (current === null || older === null) return { ok: false, message: 'the tool pruning record is not readable; nothing was changed' };
-  return { ok: true, tools: [...new Set([...current, ...older.filter(isCandidate)])], legacy };
+  const tools = readRecordFile(toolPruneRecordPath(projectDir));
+  if (tools === null) return { ok: false, message: 'the tool pruning record is not readable; nothing was changed' };
+  return { ok: true, tools };
 }
 
 // The tools that one record file lists: [] when there is no file, null when the file is not a record.
@@ -229,26 +227,13 @@ function readRecordFile(path) {
   return null;
 }
 
-// The record that versions before the state root wrote: <project>/.omc/state/toolprune.json. It is read only as a plain file inside
-// plain directories, so a link on the way is never read, and it is removed only in that case too.
-function legacyRecordPath(projectDir) {
-  const omc = join(projectDir, '.omc');
-  const state = join(omc, 'state');
-  const file = join(state, 'toolprune.json');
-  try {
-    return lstatSync(omc).isDirectory() && lstatSync(state).isDirectory() && lstatSync(file).isFile() ? file : null;
-  } catch {
-    return null; // a missing part of the path: there is no older record
-  }
-}
-
-// Only the names this module can write count from an older record: any other entry in it belongs to someone else and stays.
+// The candidate names. restore lists the ones that the settings deny when there is no record at all. Such a rule may be the user's
+// own, so restore never removes a rule that the record does not name.
 const isCandidate = (rule) => TOOLPRUNE_CANDIDATES.includes(rule);
 
-// Forgets the record under the state root and the older record in the project, once their rules are restored.
-function forgetRecords(projectDir, legacy) {
+// Forgets the record under the state root, once its rules are restored.
+function forgetRecord(projectDir) {
   rmSync(toolPruneRecordPath(projectDir), { force: true });
-  if (legacy) rmSync(legacy, { force: true });
 }
 
 /**
@@ -263,14 +248,11 @@ export function applyTools(projectDir, tools) {
     if (!current.ok) return current;
     const existing = new Set(current.deny);
     const added = [...new Set(tools)].filter((tool) => !existing.has(tool));
-    if (added.length === 0 && !owned.legacy) return { ok: true, added };
-    if (added.length > 0) {
-      const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
-      writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
-    }
+    if (added.length === 0) return { ok: true, added };
+    const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
+    writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
     const ownTools = [...new Set([...owned.tools, ...added])];
     writeFileAtomic(toolPruneRecordPath(projectDir), `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
-    if (owned.legacy) rmSync(owned.legacy, { force: true });
     return { ok: true, added };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
@@ -287,7 +269,7 @@ export function restoreTools(projectDir) {
     if (!owned.ok) return owned;
     if (owned.tools.length === 0) {
       const settings = readSettings(projectDir);
-      forgetRecords(projectDir, owned.legacy);
+      forgetRecord(projectDir);
       return { ok: true, removed: [], unrecorded: settings.ok ? settings.deny.filter(isCandidate) : [] };
     }
     const current = readSettings(projectDir);
@@ -298,7 +280,7 @@ export function restoreTools(projectDir) {
       const settings = { ...current.settings, permissions: { ...current.settings.permissions, deny } };
       writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
     }
-    forgetRecords(projectDir, owned.legacy);
+    forgetRecord(projectDir);
     return { ok: true, removed, unrecorded: [] };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
