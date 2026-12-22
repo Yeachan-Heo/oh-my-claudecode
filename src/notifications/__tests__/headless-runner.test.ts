@@ -98,6 +98,7 @@ describe("headless runner", () => {
       "project",
       "--session-id",
       id,
+      "--",
       "look at the issue",
     ]);
   });
@@ -124,8 +125,15 @@ describe("headless runner", () => {
       "project",
       "--resume",
       id,
+      "--",
       "and the reply",
     ]);
+  });
+
+  it("passes the prompt after --, so a prompt that starts with a dash is never read as an option", async () => {
+    await runHeadlessTurn({ ...options, prompt: "--dangerously-skip-permissions" });
+
+    expect(calls()[0].slice(-2)).toEqual(["--", "--dangerously-skip-permissions"]);
   });
 
   it("starts a new session after a first run failed, even though that run had already written its transcript", async () => {

@@ -92,6 +92,8 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
     "--setting-sources",
     "project",
     ...sessionArgs,
+    // Options end here: a prompt that starts with a dash is text, never a flag.
+    "--",
     options.prompt,
   ];
   return new Promise((resolveRun) => {
