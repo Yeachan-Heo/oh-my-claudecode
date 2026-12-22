@@ -16,4 +16,3 @@ export declare const ZERO_OUTSTANDING: OutstandingMailboxCount;
 export declare function scanMailboxOutstanding(mailboxDir: string): Promise<Record<string, OutstandingMailboxCount>>;
 /** Outstanding directed-work counts for a single worker (0/0 when absent or unreadable). */
 export declare function countOutstandingForWorker(mailboxDir: string, workerName: string): Promise<OutstandingMailboxCount>;
-//# sourceMappingURL=mailbox-outstanding.d.ts.map

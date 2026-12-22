@@ -46,6 +46,8 @@ export interface HookInput {
     toolOutput?: unknown;
     /** Working directory */
     directory?: string;
+    /** agent_id of the subagent that made this tool call; absent in the main thread */
+    agent_id?: string;
 }
 /**
  * Output format for Claude Code hooks (to stdout)
@@ -53,6 +55,8 @@ export interface HookInput {
 export interface HookOutput {
     /** Whether to continue with the operation */
     continue: boolean;
+    /** 'block' sends `reason` back to a subagent, which keeps working (SubagentStop) */
+    decision?: "block";
     /** Optional message to inject into context */
     message?: string;
     /** Reason for blocking (when continue=false) */
@@ -140,4 +144,3 @@ export declare function main(): Promise<void>;
  */
 export declare function isSameEntryRealpath(entryUrl: string | undefined, moduleUrl: string): boolean;
 export {};
-//# sourceMappingURL=bridge.d.ts.map

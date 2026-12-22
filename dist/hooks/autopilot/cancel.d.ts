@@ -49,4 +49,3 @@ export declare function resumeAutopilot(directory: string, sessionId?: string): 
  * Format cancel message for display
  */
 export declare function formatCancelMessage(result: CancelResult): string;
-//# sourceMappingURL=cancel.d.ts.map

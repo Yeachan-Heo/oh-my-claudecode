@@ -27,4 +27,3 @@ export function renderEffort(level) {
             return cyan(label);
     }
 }
-//# sourceMappingURL=effort.js.map

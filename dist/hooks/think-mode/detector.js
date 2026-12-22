@@ -188,12 +188,16 @@ const CODE_BLOCK_PATTERN = /```[\s\S]*?```/g;
 const INLINE_CODE_PATTERN = /`[^`]+`/g;
 /**
  * Remove code blocks from text to avoid false positive keyword detection.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function removeCodeBlocks(text) {
     return text.replace(CODE_BLOCK_PATTERN, '').replace(INLINE_CODE_PATTERN, '');
 }
 /**
  * Detect if text contains a think keyword (excluding code blocks).
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function detectThinkKeyword(text) {
     const textWithoutCode = removeCodeBlocks(text);
@@ -201,6 +205,8 @@ export function detectThinkKeyword(text) {
 }
 /**
  * Extract text content from message parts.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function extractPromptText(parts) {
     return parts
@@ -210,9 +216,10 @@ export function extractPromptText(parts) {
 }
 /**
  * Check if the text contains the ultrathink keyword specifically.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function detectUltrathinkKeyword(text) {
     const textWithoutCode = removeCodeBlocks(text);
     return ULTRATHINK_PATTERN.test(textWithoutCode);
 }
-//# sourceMappingURL=detector.js.map

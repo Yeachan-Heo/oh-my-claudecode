@@ -22,4 +22,20 @@ export declare function buildReleaseNoteEntriesFromPullRequests(pullRequests: Re
 export declare function categorizeReleaseNoteEntries(entries: ReleaseNoteEntry[]): Map<string, ReleaseNoteEntry[]>;
 export declare function generateChangelog(version: string, categories: Map<string, ReleaseNoteEntry[]>, prCount: number): string;
 export declare function generateReleaseBody(version: string, changelog: string, contributors: string[], prevTag: string, repoUrl?: string): string;
-//# sourceMappingURL=release-generation.d.ts.map
+/**
+ * Stamps `## Unreleased: <title>` headings in the MIGRATION guide with the release version.
+ * Table-of-contents labels and `#unreleased-…` anchors in the same text follow; `anchors`
+ * lists every old and new anchor so other files can follow too.
+ */
+export declare function stampUnreleasedMigrationHeadings(content: string, version: string): {
+    content: string;
+    anchors: Array<{
+        from: string;
+        to: string;
+    }>;
+};
+/** Rewrites `MIGRATION.md#<from>)` links in another file (e.g. docs/REFERENCE.md) to the stamped anchors. */
+export declare function rewriteMigrationLinks(reference: string, anchors: ReadonlyArray<{
+    from: string;
+    to: string;
+}>): string;

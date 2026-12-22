@@ -36,4 +36,3 @@ export const criticAgent = {
     defaultModel: 'opus',
     metadata: CRITIC_PROMPT_METADATA,
 };
-//# sourceMappingURL=critic.js.map

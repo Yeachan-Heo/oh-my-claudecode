@@ -39,4 +39,3 @@ export declare function idleOutcome(sealed: SealedGraphDescriptor, projection: G
  * exit); only normal termination releases it — stale reap covers crashes.
  */
 export declare function runGraph(sealed: SealedGraphDescriptor, options: RunOptions): Promise<RunResult>;
-//# sourceMappingURL=runner.d.ts.map

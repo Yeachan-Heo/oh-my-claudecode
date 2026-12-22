@@ -16,4 +16,3 @@ import { Command } from 'commander';
  *   omc lookout scan [--brief <text|@file>] [--json] [--strict] [--repo <dir>]
  */
 export declare function lookoutCommand(): Command;
-//# sourceMappingURL=lookout.d.ts.map

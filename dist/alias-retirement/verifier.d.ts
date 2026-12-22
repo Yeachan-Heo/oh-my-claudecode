@@ -92,4 +92,3 @@ export declare function summarizeReceipts(receipts: AliasRetirementReceipt[]): {
     allExtended: boolean;
     anyEligible: boolean;
 };
-//# sourceMappingURL=verifier.d.ts.map

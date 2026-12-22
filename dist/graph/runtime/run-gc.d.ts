@@ -91,4 +91,3 @@ export { quarantineRun, removeRun, removeTree, type ScannedRun } from "./run-gc-
 export { repairTornTail, type RepairInterlock } from "./run-gc-repair.js";
 export { runGc, type GcResult, type GcRunOptions } from "./run-gc-pass.js";
 export { formatText, runGraphGc, type GraphGcArgs } from "./run-gc-cli.js";
-//# sourceMappingURL=run-gc.d.ts.map

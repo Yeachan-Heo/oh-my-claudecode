@@ -39,4 +39,3 @@ export async function configureTmuxClipboardForSessionAsync(sessionName, opts) {
         await tmuxExecAsync(['set-option', '-at', sessionName, 'terminal-features', `,${UNIVERSAL_CLIPBOARD_FEATURE}`], opts);
     }
 }
-//# sourceMappingURL=tmux-clipboard.js.map

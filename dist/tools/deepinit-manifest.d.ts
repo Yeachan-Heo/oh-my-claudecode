@@ -85,4 +85,3 @@ export declare function loadManifest(manifestPath: string): DeepInitManifest | n
 export declare function computeDiff(previous: Readonly<Record<string, DirectoryEntry>> | null, current: Readonly<Record<string, DirectoryEntry>>): DiffResult;
 export declare const deepinitManifestTool: ToolDefinition<typeof deepinitManifestSchema>;
 export {};
-//# sourceMappingURL=deepinit-manifest.d.ts.map

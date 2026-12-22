@@ -243,7 +243,7 @@ If ALL plans rejected, log and skip to Step 9.
 
 ### Step 7 — Execute
 
-For each approved plan, spawn `oh-my-claudecode:executor`(model=opus) in parallel.
+For each approved plan, spawn `oh-my-claudecode:executor`(model=opus) in parallel. The `verification: parent` marker is not used here: each executor owns its worktree and runs its own validate.sh and benchmark.
 
 **Before spawning**, create worktree:
 ```

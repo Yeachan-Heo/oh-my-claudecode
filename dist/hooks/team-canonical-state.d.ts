@@ -19,4 +19,3 @@ export interface CanonicalTeamStateCandidate {
  */
 export declare function readCanonicalTeamStateCandidate(directory: string, sessionId?: string): CanonicalTeamStateCandidate | null;
 export declare function canonicalTeamStateIsTerminal(candidate: CanonicalTeamStateCandidate | null): boolean;
-//# sourceMappingURL=team-canonical-state.d.ts.map

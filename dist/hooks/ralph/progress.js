@@ -406,4 +406,3 @@ export function getProgressContext(directory) {
     }
     return [patterns, learnings, recent].filter(Boolean).join('\n');
 }
-//# sourceMappingURL=progress.js.map

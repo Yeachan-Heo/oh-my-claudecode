@@ -227,4 +227,3 @@ function appendMapDecisionPointer(ref, closed, gh) {
     writeFileSync(file, next, 'utf8');
     gh(['issue', 'edit', String(ref.number), '--repo', ref.repo, '--body-file', file]);
 }
-//# sourceMappingURL=map-run.js.map

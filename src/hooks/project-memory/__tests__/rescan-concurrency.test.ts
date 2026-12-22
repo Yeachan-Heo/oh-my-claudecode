@@ -40,6 +40,25 @@ vi.mock("../detector.js", () => ({
   }),
 }));
 
+// Runs once before the next loadProjectMemory call, so a test can move time past a
+// deadline between the locked reload starting and its read.
+const loadGate = vi.hoisted(() => ({
+  beforeLoad: null as (() => Promise<void>) | null,
+}));
+
+vi.mock("../storage.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../storage.js")>();
+  return {
+    ...actual,
+    loadProjectMemory: vi.fn(async (projectRoot: string) => {
+      const beforeLoad = loadGate.beforeLoad;
+      loadGate.beforeLoad = null;
+      await beforeLoad?.();
+      return actual.loadProjectMemory(projectRoot);
+    }),
+  };
+});
+
 const {
   registerProjectMemoryContext,
   clearProjectMemorySession,
@@ -74,6 +93,19 @@ function makeMemory(projectRoot: string, overrides: Partial<ProjectMemory> = {})
     userDirectives: [],
     ...overrides,
   };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Resolves with the promise's value, or "timed out" if it has not settled within ms.
+function within<T>(promise: Promise<T>, ms: number): Promise<T | "timed out"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<"timed out">((resolve) => {
+    timer = setTimeout(() => resolve("timed out"), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 describe("Project Memory rescan concurrency", () => {
@@ -296,5 +328,88 @@ describe("Project Memory rescan concurrency", () => {
     expect(
       final?.customNotes.some((note) => note.content === noteContent),
     ).toBe(true);
+  });
+
+  it("registerProjectMemoryContext neither saves nor waits on the lock when the deadline expires during detection", async () => {
+    const sessionId = "rescan-race-1";
+    const seeded = makeMemory(tempDir, { lastScanned: Date.now() - CACHE_EXPIRY_MS - 60_000 });
+    await saveProjectMemory(tempDir, seeded);
+
+    const deadline = Date.now() + 1_000;
+    detectorGate.detected = makeMemory(tempDir, {
+      build: {
+        buildCommand: "pnpm build:late",
+        testCommand: "pnpm test:late",
+        lintCommand: null,
+        devCommand: null,
+        scripts: { build: "late" },
+      },
+    });
+
+    // Hold the memory lock for the whole call. A registration that reached the lock
+    // after the deadline would block on it and miss the timeout below.
+    let lockEntered!: () => void;
+    const lockAcquired = new Promise<void>((resolve) => {
+      lockEntered = resolve;
+    });
+    let releaseLock!: () => void;
+    const lockReleased = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const holder = withProjectMemoryLock(tempDir, async () => {
+      lockEntered();
+      await lockReleased;
+    });
+    await lockAcquired;
+
+    const detectionEntered = new Promise<void>((resolve) => {
+      detectorGate.entered = resolve;
+    });
+    const registered = registerProjectMemoryContext(sessionId, tempDir, deadline);
+    await detectionEntered;
+
+    await sleep(deadline - Date.now() + 20);
+    detectorGate.release?.();
+
+    const outcome = await within(registered, 500);
+    releaseLock();
+    await holder;
+    expect(outcome).toBe(false);
+    expect(await registered).toBe(false);
+
+    expect(await loadProjectMemory(tempDir)).toEqual(seeded);
+    expect(await within(withProjectMemoryLock(tempDir, () => "lock taken"), 1_000)).toBe("lock taken");
+  });
+
+  it("registerProjectMemoryContext does not save and releases the lock when the deadline expires during the locked reload", async () => {
+    const sessionId = "rescan-race-2";
+    const seeded = makeMemory(tempDir, { lastScanned: Date.now() - CACHE_EXPIRY_MS - 60_000 });
+    await saveProjectMemory(tempDir, seeded);
+
+    const deadline = Date.now() + 1_000;
+    detectorGate.detected = makeMemory(tempDir, {
+      build: {
+        buildCommand: "pnpm build:late",
+        testCommand: "pnpm test:late",
+        lintCommand: null,
+        devCommand: null,
+        scripts: { build: "late" },
+      },
+    });
+
+    const detectionEntered = new Promise<void>((resolve) => {
+      detectorGate.entered = resolve;
+    });
+    const registered = registerProjectMemoryContext(sessionId, tempDir, deadline);
+    await detectionEntered;
+
+    // The next load is the locked reload's read. Let the deadline pass before it runs.
+    loadGate.beforeLoad = () => sleep(deadline - Date.now() + 20);
+    detectorGate.release?.();
+
+    expect(await within(registered, 5_000)).toBe(false);
+
+    expect(await loadProjectMemory(tempDir)).toEqual(seeded);
+    expect(await within(withProjectMemoryLock(tempDir, () => "lock taken"), 1_000)).toBe("lock taken");
   });
 });

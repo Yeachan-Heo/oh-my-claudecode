@@ -9,4 +9,3 @@
 import type { PromptSsotManifest } from './types.js';
 export declare const PROMPT_SSOT_MANIFEST: PromptSsotManifest;
 export declare function getProjectionSpec(id: string): import("./types.js").ProjectionSpec | undefined;
-//# sourceMappingURL=manifest.d.ts.map

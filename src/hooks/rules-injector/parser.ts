@@ -7,7 +7,13 @@
  * Ported from oh-my-opencode's rules-injector hook.
  */
 
-import type { RuleMetadata, RuleFrontmatterResult } from './types.js';
+import type {
+  ContentRuleAction,
+  ContentRuleEvent,
+  ContentRuleRepeat,
+  RuleMetadata,
+  RuleFrontmatterResult,
+} from './types.js';
 import { stripLeadingUtf8Bom } from '../../utils/frontmatter.js';
 
 /**
@@ -72,12 +78,99 @@ function parseYamlContent(yamlContent: string): RuleMetadata {
       metadata.globs = mergeGlobs(metadata.globs, value);
       i += consumed;
       continue;
+    } else if (key === 'condition') {
+      const { value, consumed, invalid } = parseConditionValue(rawValue, lines, i);
+      metadata.condition = value;
+      if (invalid) markInvalid(metadata, key);
+      i += consumed;
+      continue;
+    } else if (key === 'tools') {
+      const { value, consumed } = parseArrayOrStringValue(rawValue, lines, i);
+      metadata.tools = Array.isArray(value) ? value : [value];
+      i += consumed;
+      continue;
+    } else if (key === 'conditionFlags') {
+      const flags = parseStringValue(rawValue);
+      if (/^[ims]*$/.test(flags)) metadata.conditionFlags = flags;
+      else markInvalid(metadata, key);
+    } else if (key === 'on') {
+      const on = parseStringValue(rawValue);
+      if (isOneOf(on, CONTENT_RULE_EVENTS)) metadata.on = on;
+      else markInvalid(metadata, key);
+    } else if (key === 'action') {
+      const action = parseStringValue(rawValue);
+      if (isOneOf(action, CONTENT_RULE_ACTIONS)) metadata.action = action;
+      else markInvalid(metadata, key);
+    } else if (key === 'repeat') {
+      const repeat = parseStringValue(rawValue);
+      if (isOneOf(repeat, CONTENT_RULE_REPEATS)) metadata.repeat = repeat;
+      else markInvalid(metadata, key);
     }
 
     i++;
   }
 
   return metadata;
+}
+
+const CONTENT_RULE_EVENTS: readonly ContentRuleEvent[] = ['tool-input', 'tool-output', 'final-text'];
+const CONTENT_RULE_ACTIONS: readonly ContentRuleAction[] = ['deny', 'remind'];
+const CONTENT_RULE_REPEATS: readonly ContentRuleRepeat[] = ['once', 'always'];
+
+function isOneOf<T extends string>(value: string, allowed: readonly T[]): value is T {
+  return (allowed as readonly string[]).includes(value);
+}
+
+function markInvalid(metadata: RuleMetadata, key: string): void {
+  metadata.invalidFields = [...(metadata.invalidFields ?? []), key];
+}
+
+/**
+ * Value of a `condition` field. A list is written as `- pattern` lines under the key. A pattern is taken literally when it
+ * is unquoted or single-quoted; a double-quoted pattern unescapes only \\ and \" (so `"rm\\s+-rf"` is `rm\s+-rf`).
+ * A pattern is never split on commas, and a ` #` inside quotes stays part of it.
+ * `invalid` is set for an unquoted value that is a YAML flow collection (`[...]`, `{...}`) or a block scalar indicator (`|`,
+ * `>`): such a value is not a pattern, and the rule is skipped, so the author has to quote the pattern.
+ */
+function parseConditionValue(
+  rawValue: string,
+  lines: string[],
+  currentIndex: number
+): { value: string | string[]; consumed: number; invalid: boolean } {
+  if (rawValue) {
+    const value = rawValue.trim();
+    const quoted = value.startsWith('"') || value.startsWith("'");
+    const invalid = !quoted && (/^[[{]/.test(value) || /^[|>][-+]?$/.test(value));
+    return { value: parseConditionPattern(rawValue), consumed: 1, invalid };
+  }
+
+  const items: string[] = [];
+  let consumed = 1;
+  for (let j = currentIndex + 1; j < lines.length; j++) {
+    const arrayMatch = lines[j].match(/^\s*-\s*(.*)$/);
+    if (arrayMatch) {
+      const pattern = parseConditionPattern(stripTrailingComment(arrayMatch[1]));
+      if (pattern) items.push(pattern);
+      consumed++;
+    } else if (lines[j].trim() === '' || lines[j].trim().startsWith('#')) {
+      // Skip empty and comment lines within the list
+      consumed++;
+    } else {
+      break;
+    }
+  }
+  return { value: items.length > 0 ? items : '', consumed, invalid: false };
+}
+
+function parseConditionPattern(rawValue: string): string {
+  const value = rawValue.trim();
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    return value.slice(1, -1).replace(/\\([\\"])/g, '$1');
+  }
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+    return value.slice(1, -1);
+  }
+  return value;
 }
 
 /**
@@ -160,8 +253,8 @@ function parseArrayOrStringValue(
           arrayItems.push(itemValue);
         }
         consumed++;
-      } else if (nextLine.trim() === '') {
-        // Skip empty lines within array
+      } else if (nextLine.trim() === '' || nextLine.trim().startsWith('#')) {
+        // Skip empty and comment lines within array
         consumed++;
       } else {
         // Not an array item, stop
@@ -174,7 +267,16 @@ function parseArrayOrStringValue(
     }
   }
 
-  // Case 3: Comma-separated patterns in single string
+  // Case 3: Comma-separated patterns in single string. A quote closed and followed by a comma starts a list of quoted
+  // items ("a", "b" or "a", b): it is split first, so the outer quotes are not stripped from the whole value. A single
+  // quoted string such as 'docs/what's-new.md, src/*.ts' has no quote followed by a comma and keeps the old handling.
+  if (/^(["'])[\s\S]*?\1\s*,/.test(rawValue)) {
+    const items = splitOutsideBraces(rawValue, true)
+      .map((s) => parseStringValue(s.trim()))
+      .filter((s) => s.length > 0);
+    return { value: items, consumed: 1 };
+  }
+
   const stringValue = parseStringValue(rawValue);
   if (stringValue.includes(',')) {
     const items = splitOutsideBraces(stringValue)

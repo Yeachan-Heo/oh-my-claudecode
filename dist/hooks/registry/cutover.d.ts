@@ -62,4 +62,3 @@ export declare function readDispatchTelemetryTail(limit?: number, worktreeRoot?:
 export declare function clearDispatchTelemetryForTests(worktreeRoot?: string): void;
 /** Map bridge HookType to its HookEvent family for cutover gating. */
 export declare function hookEventForType(hookType: string): HookEvent | null;
-//# sourceMappingURL=cutover.d.ts.map

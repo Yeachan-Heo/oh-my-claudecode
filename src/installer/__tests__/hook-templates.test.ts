@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { readdirSync } from 'fs';
@@ -11,6 +11,14 @@ import { copyHookLibDir } from '../../__tests__/helpers/hook-lib.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const packageRoot = join(__dirname, '..', '..', '..');
+
+// Hooks with no project in their payload write state relative to cwd.
+let hookProject: string;
+beforeAll(() => {
+  hookProject = mkdtempSync(join(tmpdir(), 'omc-hook-project-'));
+  return () => rmSync(hookProject, { recursive: true, force: true });
+});
+
 const provisionedTemplatePaths = new Map<string, string>();
 function provisionedTemplatePath(scriptPath: string): string {
   if (!scriptPath.includes('/templates/hooks/')) return scriptPath;
@@ -37,7 +45,7 @@ const STALE_PIPELINE_SNIPPETS = [
 function runKeywordHook(scriptPath: string, prompt: string) {
   return JSON.parse(
     execFileSync('node', [provisionedTemplatePath(scriptPath)], {
-      cwd: packageRoot,
+      cwd: hookProject,
       input: JSON.stringify({ prompt }),
       encoding: 'utf-8',
     }),
@@ -46,7 +54,7 @@ function runKeywordHook(scriptPath: string, prompt: string) {
 
 function runPersistentModeHook(scriptPath: string, payload: Record<string, unknown>) {
   const output = execFileSync('node', [provisionedTemplatePath(scriptPath)], {
-    cwd: packageRoot,
+    cwd: hookProject,
     input: JSON.stringify(payload),
     encoding: 'utf-8',
   }).trim();
@@ -68,7 +76,7 @@ function runPreToolPayload(
 ) {
   return JSON.parse(
     execFileSync('node', [provisionedTemplatePath(scriptPath)], {
-      cwd: packageRoot,
+      cwd: hookProject,
       input: JSON.stringify(payload),
       encoding: 'utf-8',
       env: { ...process.env, ...env },
@@ -82,7 +90,7 @@ function runPreToolPayloadRaw(
   env: Record<string, string | undefined> = {},
 ): string {
   return execFileSync('node', [provisionedTemplatePath(scriptPath)], {
-    cwd: packageRoot,
+    cwd: hookProject,
     input: JSON.stringify(payload),
     encoding: 'utf-8',
     env: { ...process.env, ...env },
@@ -1130,11 +1138,15 @@ describe('pre-tool-use packaged artifacts', () => {
   it('resolves bundled skills and installed agents from the standalone config layout', () => {
     const sourceHookPath = join(packageRoot, 'templates', 'hooks', 'pre-tool-use.mjs');
     const sourceConfigHelperPath = join(packageRoot, 'scripts', 'lib', 'config-dir.mjs');
+    const sourceCacheOccupancyHelperPath = join(packageRoot, 'scripts', 'lib', 'cache-occupancy.mjs');
     const sourceStdinHelperPath = join(packageRoot, 'scripts', 'lib', 'stdin.mjs');
     const sourceStateRootHelperPath = join(packageRoot, 'scripts', 'lib', 'state-root.mjs');
     const sourceSkillEntitlementsPath = join(packageRoot, 'scripts', 'lib', 'skill-entitlements.mjs');
     const sourceUtf8BomHelperPath = join(packageRoot, 'scripts', 'lib', 'utf8-bom.mjs');
     const sourceWindowsSearchHelperPath = join(packageRoot, 'scripts', 'lib', 'windows-search.mjs');
+    const sourceEffectGuardPath = join(packageRoot, 'scripts', 'lib', 'effect-guard.mjs');
+    const sourceEffectAcceptPath = join(packageRoot, 'scripts', 'lib', 'effect-accept.mjs');
+    const sourceRegularFilePath = join(packageRoot, 'scripts', 'lib', 'regular-file.mjs');
     const configDir = mkdtempSync(join(tmpdir(), 'pre-tool-installed-layout-'));
     const fakeHome = mkdtempSync(join(tmpdir(), 'pre-tool-installed-home-'));
     const installedHookDir = join(configDir, 'hooks');
@@ -1146,11 +1158,15 @@ describe('pre-tool-use packaged artifacts', () => {
     copyFileSync(sourceHookPath, installedHookPath);
     mkdirSync(join(installedHookDir, 'lib'), { recursive: true });
     copyFileSync(sourceConfigHelperPath, join(installedHookDir, 'lib', 'config-dir.mjs'));
+    copyFileSync(sourceCacheOccupancyHelperPath, join(installedHookDir, 'lib', 'cache-occupancy.mjs'));
     copyFileSync(sourceStdinHelperPath, join(installedHookDir, 'lib', 'stdin.mjs'));
     copyFileSync(sourceStateRootHelperPath, join(installedHookDir, 'lib', 'state-root.mjs'));
     copyFileSync(sourceSkillEntitlementsPath, join(installedHookDir, 'lib', 'skill-entitlements.mjs'));
     copyFileSync(sourceUtf8BomHelperPath, join(installedHookDir, 'lib', 'utf8-bom.mjs'));
     copyFileSync(sourceWindowsSearchHelperPath, join(installedHookDir, 'lib', 'windows-search.mjs'));
+    copyFileSync(sourceEffectGuardPath, join(installedHookDir, 'lib', 'effect-guard.mjs'));
+    copyFileSync(sourceEffectAcceptPath, join(installedHookDir, 'lib', 'effect-accept.mjs'));
+    copyFileSync(sourceRegularFilePath, join(installedHookDir, 'lib', 'regular-file.mjs'));
     mkdirSync(installedSkillsDir, { recursive: true });
     writeFileSync(join(installedSkillsDir, 'SKILL.md'), '---\nname: ai-slop-cleaner\n---\nBundled skill.\n');
     mkdirSync(installedAgentsDir, { recursive: true });

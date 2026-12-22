@@ -225,4 +225,3 @@ export function validatePathSegment(segment, name) {
         throw new Error(`${name} has trailing dot or space: ${segment}`);
     }
 }
-//# sourceMappingURL=paths.js.map

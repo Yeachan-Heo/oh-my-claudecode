@@ -13,4 +13,3 @@ export interface LegacyGuideVariant {
     finalLine: string;
 }
 export declare const LEGACY_CLAUDE_MD_VARIANTS: readonly LegacyGuideVariant[];
-//# sourceMappingURL=legacy-claude-md-corpus.d.ts.map

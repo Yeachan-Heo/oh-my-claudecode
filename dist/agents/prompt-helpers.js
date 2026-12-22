@@ -192,4 +192,3 @@ export function buildPromptWithSystemContext(userPrompt, fileContext, systemProm
     parts.push(userPrompt);
     return parts.join('\n\n');
 }
-//# sourceMappingURL=prompt-helpers.js.map

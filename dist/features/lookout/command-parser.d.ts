@@ -17,4 +17,3 @@ export declare function findExecutableIndex(tokens: CommandToken[], executable: 
 export declare function addMatch(hits: CollectedMatch[], snippet: string, index: number): void;
 export declare function collectForceOps(line: string, depth?: number): CollectedMatch[];
 export declare function collectProtectedPushDests(line: string, depth?: number): CollectedMatch[];
-//# sourceMappingURL=command-parser.d.ts.map

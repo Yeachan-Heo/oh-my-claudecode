@@ -28,4 +28,3 @@ export interface ValidationResult {
  * 3. Top-level key count
  */
 export declare function validatePayload(payload: unknown, limits?: Partial<PayloadLimits>): ValidationResult;
-//# sourceMappingURL=payload-limits.d.ts.map

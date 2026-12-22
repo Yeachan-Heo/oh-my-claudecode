@@ -46,6 +46,15 @@ Jumping into code without understanding requirements leads to rework, scope cree
 - **Goal workflow doc target:** for user-facing comparisons, keep examples aligned with `docs/shared/mode-selection-guide.md#goal-oriented-workflow-selection` and `docs/REFERENCE.md#goal-workflow-ux-goal-ralph-team-ultragoal`.
   </Execution_Policy>
 
+<Escalation_And_Stop_Conditions>
+
+- Stop interviewing when requirements are clear enough to plan -- do not over-interview
+- In consensus mode, stop after 5 Planner/Architect/Critic iterations and present the best version. Do NOT clear ralplan state here — the user may still select "Request changes" in the subsequent step. State is cleared only on the user's final choice (approval/rejection) or when outputting the plan in non-interactive mode.
+- Consensus mode without `--interactive` outputs the final plan marked `pending approval` and stops; with `--interactive`, requires explicit user approval before any implementation begins. **Always** call `state_clear(mode="ralplan", session_id=<current_session_id>)` before stopping.
+- If the user says "just do it" or "skip planning" without explicitly naming an execution path, treat it as a request to end planning: output the current plan/spec/proposal as `pending approval` and ask for explicit execution approval via the structured approval UI. Do NOT invoke `Skill("oh-my-claudecode:ralph")`, mutate files, delegate implementation, commit, push, or open a PR from the planning module until that approval exists.
+- Escalate to the user when there are irreconcilable trade-offs that require a business decision
+  </Escalation_And_Stop_Conditions>
+
 <Steps>
 
 ### Mode Selection
@@ -84,12 +93,24 @@ Jumping into code without understanding requirements leads to rework, scope cree
 
 **State lifecycle**: The persistent-mode stop hook uses `ralplan-state.json` to enforce continuation during the consensus loop. The skill **MUST** manage this state:
 
-- **On entry**: Call `state_write(mode="ralplan", active=true, session_id=<current_session_id>)` before step 1
+- **On entry**: Call `state_write(mode="ralplan", active=true, session_id=<current_session_id>)` before step 1. If `OMC_RALPLAN_INTENT=1` (check with `printenv OMC_RALPLAN_INTENT`), pass `current_phase="intent"` in this call and run the Intent stage below.
+- **Before iteration 1** (only when `OMC_RALPLAN_INTENT=1`): after the intent fields below are written and every blocking open question is answered, call `state_write(mode="ralplan", current_phase="planning", session_id=<current_session_id>)`. The `intent` phase is a working phase: a Stop in it blocks like any other working phase, and session restore names it. The state tool refuses `current_phase="intent"` without the switch.
 - **On handoff to execution** (approval → ralph/team): Call `state_write(mode="ralplan", active=false, session_id=<current_session_id>)`. Do NOT use `state_clear` here — `state_clear` writes a 30-second cancel signal that disables stop-hook enforcement for ALL modes, leaving the newly launched execution mode unprotected.
 - **On true terminal exit** (rejection, non-interactive plan output, error/abort): Call `state_clear(mode="ralplan", session_id=<current_session_id>)` — no execution mode follows, so the cancel signal window is harmless.
 - Do NOT clear during intermediate steps like Critic approval or max-iteration presentation, as the user may still select "Request changes".
 
 Without cleanup, the stop hook blocks all subsequent stops with `[RALPLAN - CONSENSUS PLANNING]` reinforcement messages even after the consensus workflow has finished. Always pass `session_id` to avoid clearing other concurrent sessions' state.
+
+**Intent stage** (opt-in: only when `OMC_RALPLAN_INTENT=1`; without it, skip this stage and write no `intent` phase). Before iteration 1, while the phase is `intent`, the Planner creates the plan artifact `.omc/plans/ralplan-<slug>.md` first, with an `## Intent` heading, and writes these five fields under it:
+- **User goal**: what the user wants, in the planner's own words.
+- **Out of scope**: what this plan will not change.
+- **Success criterion**: the observable result that shows the goal is met.
+- **Assumptions**: facts taken as true without evidence.
+- **Open questions**: what the user must answer; mark each one that blocks planning.
+
+If any open question is marked blocking, ask the user with `AskUserQuestion` and wait for the answers before the phase moves to `planning`. Do not plan against an unanswered blocking question.
+
+The orchestrator copies the `## Intent` block verbatim into the Architect and Critic prompts of every iteration, next to the plan snapshot.
 
 1. **Planner** creates initial plan and a compact **RALPLAN-DR summary** before any Architect review. The summary **MUST** include:
    - **Principles** (3-5)
@@ -106,19 +127,27 @@ Without cleanup, the stop hook blocks all subsequent stops with `[RALPLAN - CONS
 4. **Critic** evaluates against quality criteria using `Task(subagent_type="oh-my-claudecode:critic", ...)`. Critic **MUST** verify principle-option consistency, fair alternative exploration, risk mitigation clarity, testable acceptance criteria, and concrete verification steps. Critic **MUST** explicitly reject shallow alternatives, driver contradictions, vague risks, or weak verification. In deliberate mode, Critic **MUST** reject missing/weak pre-mortem or missing/weak expanded test plan. Critic MUST evaluate the same fixed plan snapshot independently, as a separate, individually awaited Task call; Critic MUST NOT consume or receive the Architect review.
 
    > **Independent parallel-or-sequential reviews of one fixed plan snapshot (context-dependent).** Architect and Critic each review the same fixed plan snapshot produced by Planner in step 1, and neither review mutates it. Architect output MUST NOT be passed to Critic. **When both Architect and Critic use Claude agents (default), they MAY run in parallel as background subagents.** **When either Architect or Critic uses an external provider (e.g., `--architect codex`, `--critic codex`), they MUST run sequentially as separate, individually awaited Task calls — never in parallel — to prevent sibling cascade failures from rate-limit errors.** Critic MUST NOT consume or receive the Architect review. Architect and Critic results MUST be combined only by Planner during revision or improvement synthesis, and only after both reviews have completed.
-5. **Re-review loop** (max 5 iterations): If Critic rejects, execute this closed loop:
+5. **Re-review loop** (max 5 iterations): If Critic returns a non-`APPROVE` verdict (`ITERATE` or `REJECT`) or Architect returns `architectStatus: BLOCK`, execute this closed loop:
    a. Collect all rejection feedback from Architect + Critic (Planner-only synthesis: Architect and Critic results MUST be combined only by Planner, and only after both reviews have completed).
    b. Pass feedback to Planner to produce a revised plan
    c. **Return to Step 3** — Architect reviews the revised plan
    d. **Return to Step 4** — Critic evaluates the revised plan
-   e. Repeat until Critic approves OR max 5 iterations reached
-   f. If max iterations reached without approval, present the best version to user via `AskUserQuestion` with note that expert consensus was not reached
+   e. Repeat until Critic approves and Architect does not return `BLOCK`, OR max 5 iterations reached
+   f. If max iterations reached without meeting step 7, present the best version to user via `AskUserQuestion` with note that expert consensus was not reached
+
+   From round 2 (every iteration after the first), include these four rules verbatim in the Architect and Critic prompts:
+   - review only the delta and the disposition of prior findings; do not re-litigate ground already approved.
+   - a new blocker on previously reviewed ground needs a sentence saying why this was not visible in the prior round; without that sentence it is a non-blocking caveat.
+   - once every blocker from the prior round is resolved, the verdict must not worsen (for example `ITERATE` to `REJECT`) unless a new blocker carries that sentence.
+   - carryover blockers (raised earlier and still unresolved) block in every round.
+
+   When Planner synthesizes the reviews, it applies the second and third rules itself: a new blocker without the sentence is recorded as a caveat and does not reopen the loop, and the verdict is checked against the third and fourth rules before the next round starts.
 6. **Apply improvements**: When reviewers approve with improvement suggestions, merge all accepted improvements into the plan file before proceeding. Final consensus output **MUST** include an **ADR** section with: **Decision**, **Drivers**, **Alternatives considered**, **Why chosen**, **Consequences**, **Follow-ups**. Specifically:
    a. Collect all improvement suggestions from Architect and Critic responses
    b. Deduplicate and categorize the suggestions
    c. Update the plan file in `.omc/plans/` with the accepted improvements (add missing details, refine steps, strengthen acceptance criteria, ADR updates, etc.)
    d. Note which improvements were applied in a brief changelog section at the end of the plan
-7. On Critic approval (with improvements applied): mark the plan status as `pending approval` unless explicit execution approval has already been captured. _(--interactive only)_ If running with `--interactive`, use `AskUserQuestion` to present the plan with these options:
+7. On Critic approval without an Architect `BLOCK` (with improvements applied): mark the plan status as `pending approval` unless explicit execution approval has already been captured. _(--interactive only)_ If running with `--interactive`, use `AskUserQuestion` to present the plan with these options:
    - **Approve execution via team** (Recommended) — explicit opt-in to proceed via coordinated parallel team agents (`/team`). Team is the canonical orchestration surface since v4.1.7.
    - **Approve execution via ralph** — explicit opt-in to proceed via Ralph persistence with verification
    - **Compact then return for execution approval** — explicit opt-in to compact the context window first (recommended when context is large after planning), then stop at the saved pending-approval plan and ask again before launching execution
@@ -224,15 +253,6 @@ Why bad: Decision fatigue. Present one option with trade-offs, get reaction, the
 </Bad>
 </Examples>
 
-<Escalation_And_Stop_Conditions>
-
-- Stop interviewing when requirements are clear enough to plan -- do not over-interview
-- In consensus mode, stop after 5 Planner/Architect/Critic iterations and present the best version. Do NOT clear ralplan state here — the user may still select "Request changes" in the subsequent step. State is cleared only on the user's final choice (approval/rejection) or when outputting the plan in non-interactive mode.
-- Consensus mode without `--interactive` outputs the final plan marked `pending approval` and stops; with `--interactive`, requires explicit user approval before any implementation begins. **Always** call `state_clear(mode="ralplan", session_id=<current_session_id>)` before stopping.
-- If the user says "just do it" or "skip planning" without explicitly naming an execution path, treat it as a request to end planning: output the current plan/spec/proposal as `pending approval` and ask for explicit execution approval via the structured approval UI. Do NOT invoke `Skill("oh-my-claudecode:ralph")`, mutate files, delegate implementation, commit, push, or open a PR from the planning module until that approval exists.
-- Escalate to the user when there are irreconcilable trade-offs that require a business decision
-  </Escalation_And_Stop_Conditions>
-
 <Final_Checklist>
 
 - [ ] Plan has testable acceptance criteria (90%+ concrete)
@@ -294,3 +314,12 @@ Before asking any interview question, classify it:
 
 The separate `/planner`, `/ralplan`, and `/review` skills have been merged into `/plan`. All workflows (interview, direct, consensus, review) are available through `/plan`.
 </Advanced>
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `../map/playbooks/index.json` relative to this skill directory.
+- `--playbook multi-phase-plan`: read `../map/playbooks/multi-phase-plan.md` (native owner `plan`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->

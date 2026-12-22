@@ -722,4 +722,3 @@ export function resolveLiveData(content) {
     }
     return result.join("\n");
 }
-//# sourceMappingURL=live-data.js.map

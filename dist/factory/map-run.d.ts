@@ -71,4 +71,3 @@ export interface FinalizeOptions {
  * never closed.
  */
 export declare function finalizeMapRun(ref: MapRef, stories: readonly MapStory[], prd: PRD, options?: FinalizeOptions): ActionOutcome[];
-//# sourceMappingURL=map-run.d.ts.map

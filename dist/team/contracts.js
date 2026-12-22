@@ -29,4 +29,3 @@ export const TEAM_EVENT_TYPES = [
     'team_leader_nudge',
 ];
 export const TEAM_TASK_APPROVAL_STATUSES = ['pending', 'approved', 'rejected'];
-//# sourceMappingURL=contracts.js.map

@@ -63,4 +63,3 @@ export function isCloseoutSatisfied(record, criteriaRevision) {
         && isDeslopStatus(record.deslop)
         && record.criteriaRevision === criteriaRevision;
 }
-//# sourceMappingURL=closeout.js.map

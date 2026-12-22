@@ -11,10 +11,11 @@
 import { createHash } from 'crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'child_process';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, readdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, readSync, realpathSync, readdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { resolve, normalize, relative, sep, join, isAbsolute, basename, dirname } from 'path';
 import { pathToFileURL } from 'url';
+import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 /**
@@ -32,19 +33,9 @@ export const WORKSPACE_MARKER = '.omc-workspace';
 export const OmcPaths = {
     ROOT: '.omc',
     STATE: '.omc/state',
-    SESSIONS: '.omc/state/sessions',
     PLANS: '.omc/plans',
-    RESEARCH: '.omc/research',
-    NOTEPAD: '.omc/notepad.md',
-    PROJECT_MEMORY: '.omc/project-memory.json',
-    DRAFTS: '.omc/drafts',
-    NOTEPADS: '.omc/notepads',
     LOGS: '.omc/logs',
-    SCIENTIST: '.omc/scientist',
-    AUTOPILOT: '.omc/autopilot',
     SKILLS: '.omc/skills',
-    SHARED_MEMORY: '.omc/state/shared-memory',
-    DEEPINIT_MANIFEST: '.omc/deepinit-manifest.json',
 };
 /**
  * LRU cache for worktree root lookups to avoid repeated git subprocess calls.
@@ -96,9 +87,11 @@ const workspaceCacheMap = new Map();
  *
  * Walking stops at the home directory to prevent accidentally treating a
  * stray marker in $HOME or above as a workspace anchor.
+ *
+ * @param env - The environment OMC_DISABLE_MULTIREPO is read from (default: the process environment)
  */
-export function findWorkspaceRoot(startDir) {
-    if (process.env.OMC_DISABLE_MULTIREPO === '1')
+export function findWorkspaceRoot(startDir, env = process.env) {
+    if (env.OMC_DISABLE_MULTIREPO === '1')
         return null;
     const effectiveStart = startDir || process.cwd();
     let current;
@@ -152,7 +145,7 @@ export function findWorkspaceRoot(startDir) {
  */
 export function readWorkspaceMarkerConfig(workspaceRoot) {
     try {
-        const raw = readFileSync(join(workspaceRoot, WORKSPACE_MARKER), 'utf-8').trim();
+        const raw = readRegularFile(join(workspaceRoot, WORKSPACE_MARKER)).trim();
         if (!raw)
             return {};
         const parsed = JSON.parse(raw);
@@ -347,10 +340,10 @@ function resolveNonGitFallbackRoot() {
  * Legacy cwd-local `.omc/` trees are never adopted implicitly; callers must
  * use the explicit migration surface to copy owner-matched session state.
  */
-export function resolveNonGitStateAnchor(startDir) {
+export function resolveNonGitStateAnchor(startDir, env = process.env) {
     try {
         const current = resolve(startDir || process.cwd());
-        const workspaceRoot = findWorkspaceRoot(current);
+        const workspaceRoot = findWorkspaceRoot(current, env);
         if (workspaceRoot && !isSensitiveStateLocation(workspaceRoot))
             return workspaceRoot;
         if (isSensitiveStateLocation(current))
@@ -366,10 +359,10 @@ export function resolveNonGitStateAnchor(startDir) {
  * Explicit git-backed directories retain the historical literal contract;
  * non-git directories use the stable non-git anchor.
  */
-function resolveStateAnchorRoot(worktreeRoot) {
+function resolveStateAnchorRoot(worktreeRoot, env = process.env) {
     if (worktreeRoot)
         return resolveSuperprojectRoot(worktreeRoot) || worktreeRoot;
-    return getWorktreeRoot() || resolveNonGitStateAnchor();
+    return getWorktreeRoot() || resolveNonGitStateAnchor(undefined, env);
 }
 const worktreePathRenderScope = new AsyncLocalStorage();
 const projectIdentifierOperationScope = new AsyncLocalStorage();
@@ -664,7 +657,7 @@ function readGitMarker(path) {
     try {
         if (!lstatSync(path).isFile())
             return null;
-        descriptor = openSync(path, 'r');
+        descriptor = openRegularFile(path);
         const buffer = Buffer.alloc(MAX_GIT_MARKER_BYTES);
         const bytesRead = readSync(descriptor, buffer, 0, buffer.length, 0);
         return buffer.toString('utf8', 0, bytesRead);
@@ -956,7 +949,7 @@ function discoverCentralizedDirFromSettings() {
     catch { /* ignore */ }
     for (const p of candidates) {
         try {
-            const raw = readFileSync(p, 'utf-8');
+            const raw = readRegularFile(p);
             const parsed = JSON.parse(raw);
             const env = parsed?.env;
             const val = env?.OMC_STATE_DIR;
@@ -1076,9 +1069,10 @@ export function clearDualDirWarnings() {
  * Example: `my-project-a1b2c3d4e5f6g7h8`
  *
  * @param worktreeRoot - Optional worktree root path
+ * @param env - The environment OMC_DISABLE_MULTIREPO is read from (default: the process environment)
  * @returns A stable project identifier string
  */
-export function getProjectIdentifier(worktreeRoot) {
+export function getProjectIdentifier(worktreeRoot, env = process.env) {
     // NOTE: intentionally does NOT apply the submodule→superproject climb. The
     // project identifier is a state *identity* (used for OMC_STATE_DIR centralized
     // dirs, which never live inside the working tree), and a submodule must keep
@@ -1105,7 +1099,7 @@ export function getProjectIdentifier(worktreeRoot) {
     }
     // Workspace marker can supply a stable, user-controlled identifier.
     // This wins over git remote so multi-repo workspaces have one consistent ID.
-    const workspaceRoot = findWorkspaceRoot(root);
+    const workspaceRoot = findWorkspaceRoot(root, env);
     if (workspaceRoot) {
         const cfg = readWorkspaceMarkerConfig(workspaceRoot);
         if (cfg.id && typeof cfg.id === 'string' && cfg.id.trim()) {
@@ -1192,10 +1186,13 @@ export function getProjectIdentifier(worktreeRoot) {
  * survives worktree deletion.
  *
  * @param worktreeRoot - Optional worktree root
+ * @param env - The environment OMC_STATE_DIR and OMC_DISABLE_MULTIREPO are read from (default: the process environment)
+ * @param warn - Receives the notice that the legacy and the centralized state directory both exist (default: console.warn).
+ *   The Jev commands pass a sink that checks the notice against the API key before it is printed.
  * @returns Absolute path to the omc root directory
  */
-export function getOmcRoot(worktreeRoot) {
-    const customDir = process.env.OMC_STATE_DIR;
+export function getOmcRoot(worktreeRoot, env = process.env, warn = console.warn) {
+    const customDir = env.OMC_STATE_DIR;
     if (customDir) {
         // Centralized state lives at $OMC_STATE_DIR/{projectId} — outside the
         // working tree — so the #3349 stray-`.omc`-in-submodule problem does not
@@ -1204,16 +1201,16 @@ export function getOmcRoot(worktreeRoot) {
         // an explicit worktreeRoot keeps its own centralized id rather than merging
         // into the parent project's (preserves submodule identity).
         const root = worktreeRoot || getGitTopLevel() || process.cwd();
-        const workspaceRoot = findWorkspaceRoot(root);
+        const workspaceRoot = findWorkspaceRoot(root, env);
         const gitTopLevel = getGitTopLevel(root);
-        const projectId = !gitTopLevel && !workspaceRoot ? 'non-git' : getProjectIdentifier(root);
+        const projectId = !gitTopLevel && !workspaceRoot ? 'non-git' : getProjectIdentifier(root, env);
         const centralizedPath = join(customDir, projectId);
         // Log notice if both legacy .omc/ and new centralized dir exist
         const legacyPath = join(root, OmcPaths.ROOT);
         const warningKey = `${legacyPath}:${centralizedPath}`;
         if (!dualDirWarnings.has(warningKey) && existsSync(legacyPath) && existsSync(centralizedPath)) {
             dualDirWarnings.add(warningKey);
-            console.warn(`[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. ` +
+            warn(`[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. ` +
                 `Using centralized dir. Consider migrating data from the legacy dir and removing it.`);
         }
         return centralizedPath;
@@ -1221,7 +1218,7 @@ export function getOmcRoot(worktreeRoot) {
     // Workspace marker overrides git root resolution. This enables multi-repo
     // workspaces where the parent dir is not itself a git repo: all sub-repos
     // share the same .omc/ at the marker location.
-    const workspaceAnchor = findWorkspaceRoot(worktreeRoot);
+    const workspaceAnchor = findWorkspaceRoot(worktreeRoot, env);
     if (workspaceAnchor && !isSensitiveStateLocation(workspaceAnchor)) {
         // Symmetric diagnostic: the legacy branch was previously silent.
         // If a centralized sibling already exists (best-effort discovery via
@@ -1243,7 +1240,7 @@ export function getOmcRoot(worktreeRoot) {
                 const warningKeyW = `${legacyPathW}:${centralizedPathW}`;
                 if (!dualDirWarnings.has(warningKeyW) && existsSync(legacyPathW) && existsSync(centralizedPathW)) {
                     dualDirWarnings.add(warningKeyW);
-                    console.warn(`[omc] Both legacy state dir (${legacyPathW}) and centralized state dir (${centralizedPathW}) exist. ` +
+                    warn(`[omc] Both legacy state dir (${legacyPathW}) and centralized state dir (${centralizedPathW}) exist. ` +
                         `Using legacy dir (OMC_STATE_DIR not set in this process). Set OMC_STATE_DIR via settings.json env to use centralized dir consistently.`);
                 }
             }
@@ -1251,9 +1248,9 @@ export function getOmcRoot(worktreeRoot) {
         catch { /* best-effort diagnostic only — never break resolution */ }
         return join(workspaceAnchor, OmcPaths.ROOT);
     }
-    const root = resolveStateAnchorRoot(worktreeRoot);
+    const root = resolveStateAnchorRoot(worktreeRoot, env);
     if (!getGitTopLevel(root)) {
-        return join(resolveNonGitStateAnchor(root), OmcPaths.ROOT);
+        return join(resolveNonGitStateAnchor(root, env), OmcPaths.ROOT);
     }
     // Symmetric diagnostic for git-anchored projects: the legacy branch was
     // previously silent. If a centralized sibling already exists (discoverable
@@ -1262,18 +1259,29 @@ export function getOmcRoot(worktreeRoot) {
         const legacyPath = join(root, OmcPaths.ROOT);
         const discoveredCentral = discoverCentralizedDirFromSettings();
         if (discoveredCentral) {
-            const projectId = getProjectIdentifier(root);
+            const projectId = getProjectIdentifier(root, env);
             const centralizedPath = join(discoveredCentral, projectId);
             const warningKey = `${legacyPath}:${centralizedPath}`;
             if (!dualDirWarnings.has(warningKey) && existsSync(legacyPath) && existsSync(centralizedPath)) {
                 dualDirWarnings.add(warningKey);
-                console.warn(`[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. ` +
+                warn(`[omc] Both legacy state dir (${legacyPath}) and centralized state dir (${centralizedPath}) exist. ` +
                     `Using legacy dir (OMC_STATE_DIR not set in this process). Set OMC_STATE_DIR via settings.json env to use centralized dir consistently.`);
             }
         }
     }
     catch { /* best-effort diagnostic only */ }
     return join(root, OmcPaths.ROOT);
+}
+/**
+ * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
+ *
+ * For data that belongs to the project directory itself, such as cron scripts
+ * the user writes into the project. Unlike getOmcRoot(), it never follows
+ * OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never
+ * falls back to the home directory for a non-git project.
+ */
+export function getProjectOmcDir(dir) {
+    return join(dir, OmcPaths.ROOT);
 }
 /**
  * Resolve a relative path under .omc/ to an absolute path.
@@ -1344,70 +1352,19 @@ export function getWorktreeNotepadPath(worktreeRoot) {
 }
 /**
  * Get the absolute path to the project memory file.
+ *
+ * A directory outside git with no workspace marker has no repository to key
+ * on. Its memory goes to a per-directory file, so directories that share the
+ * non-git state anchor do not read each other's notes.
  */
 export function getWorktreeProjectMemoryPath(worktreeRoot) {
-    return join(getOmcRoot(worktreeRoot), 'project-memory.json');
-}
-/**
- * Resolve a plan file path.
- * @param planName - Plan name (without .md extension)
- */
-export function resolvePlanPath(planName, worktreeRoot) {
-    validatePath(planName);
-    return join(getOmcRoot(worktreeRoot), 'plans', `${planName}.md`);
-}
-/**
- * Resolve a research directory path.
- * @param name - Research folder name
- */
-export function resolveResearchPath(name, worktreeRoot) {
-    validatePath(name);
-    return join(getOmcRoot(worktreeRoot), 'research', name);
-}
-/**
- * Resolve the logs directory path.
- */
-export function resolveLogsPath(worktreeRoot) {
-    return join(getOmcRoot(worktreeRoot), 'logs');
-}
-/**
- * Resolve a wisdom/plan-scoped notepad directory path.
- * @param planName - Plan name for the scoped notepad
- */
-export function resolveWisdomPath(planName, worktreeRoot) {
-    validatePath(planName);
-    return join(getOmcRoot(worktreeRoot), 'notepads', planName);
-}
-/**
- * Check if an absolute path is under the .omc directory.
- * @param absolutePath - Absolute path to check
- */
-export function isPathUnderOmc(absolutePath, worktreeRoot) {
-    const omcRoot = getOmcRoot(worktreeRoot);
-    const normalizedPath = normalize(absolutePath);
-    const normalizedOmc = normalize(omcRoot);
-    return normalizedPath.startsWith(normalizedOmc + sep) || normalizedPath === normalizedOmc;
-}
-/**
- * Ensure all standard .omc subdirectories exist.
- */
-export function ensureAllOmcDirs(worktreeRoot) {
-    const omcRoot = getOmcRoot(worktreeRoot);
-    const subdirs = ['', 'state', 'plans', 'research', 'logs', 'notepads', 'drafts'];
-    for (const subdir of subdirs) {
-        const fullPath = subdir ? join(omcRoot, subdir) : omcRoot;
-        if (!existsSync(fullPath)) {
-            try {
-                mkdirSync(fullPath, { recursive: true });
-            }
-            catch (err) {
-                // On Windows, concurrent hooks can race past the existsSync check and
-                // throw EEXIST. Safe to ignore — see atomic-write.ts:ensureDirSync.
-                if (err.code !== "EEXIST")
-                    throw err;
-            }
-        }
+    if (worktreeRoot && !getGitTopLevel(worktreeRoot) && !findWorkspaceRoot(worktreeRoot)) {
+        const realRoot = canonicalizeExistingPath(worktreeRoot) ?? resolve(worktreeRoot);
+        const hash = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
+        const name = basename(realRoot).replace(/[^a-zA-Z0-9_-]/g, '_') || 'root';
+        return join(getOmcRoot(worktreeRoot), 'project-memory', `${name}-${hash}.json`);
     }
+    return join(getOmcRoot(worktreeRoot), 'project-memory.json');
 }
 /**
  * Clear the worktree cache (useful for testing).
@@ -2159,4 +2116,3 @@ export function validateWorkingDirectoryOrLinkedWorktree(workingDirectory) {
     }
     return resolution.root;
 }
-//# sourceMappingURL=worktree-paths.js.map

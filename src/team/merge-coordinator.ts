@@ -94,6 +94,19 @@ export interface MergeResult {
 }
 
 /**
+ * Conflicting paths in one `git merge-tree --write-tree` CONFLICT line. Each
+ * conflict kind words the path differently; content and add/add conflicts
+ * use "Merge conflict in <path>". A pattern captures every path left in the tree.
+ */
+const CONFLICT_PATH_RES = [
+  /^CONFLICT \([^)]*\): Merge conflict in (.+)$/,
+  /^CONFLICT \(modify\/delete\): (.+?) deleted in /,
+  /^CONFLICT \(file\/directory\): directory in the way of (.+?) from /,
+  /^CONFLICT \(rename\/delete\): .+? renamed to (.+?) in /,
+  /^CONFLICT \(rename\/rename\): .+? renamed to (.+?) in .+? and to (.+?) in /,
+];
+
+/**
  * Check for merge conflicts between a worker branch and the base branch.
  * Does NOT actually merge — uses `git merge-tree --write-tree` (Git 2.38+)
  * for non-destructive three-way merge simulation.
@@ -150,8 +163,14 @@ export function checkMergeConflicts(
 function parseMergeConflicts(stdout: string): string[] {
   const conflicts: string[] = [];
   for (const line of stdout.split('\n')) {
-    const match = line.match(/^CONFLICT\s.*?:\s+.*?\s+in\s+(.+)$/);
-    if (match) conflicts.push(match[1].trim());
+    const match = CONFLICT_PATH_RES.map((re) => line.match(re)).find((m) => m);
+    if (match) {
+      conflicts.push(...match.slice(1).map((path) => path.trim()));
+    } else {
+      // Conflict kinds without a pattern keep the previous parse.
+      const legacy = line.match(/^CONFLICT\s.*?:\s+.*?\s+in\s+(.+)$/);
+      if (legacy) conflicts.push(legacy[1].trim());
+    }
   }
   return conflicts.length > 0 ? conflicts : ['(merge-tree reported conflicts)'];
 }
@@ -262,7 +281,7 @@ export async function mergeWorkerBranchDuringDrain(
 /**
  * Merge a worker's branch back to the base branch.
  * Uses --no-ff to preserve merge history.
- * On failure, always aborts to prevent leaving repo dirty.
+ * On failure, aborts the merge this call started to prevent leaving repo dirty.
  * A pinned merge returns undefined when it can no longer use the checked snapshot.
  */
 export function mergeWorkerBranch(workerBranch: string, baseBranch: string, repoRoot: string): MergeResult;
@@ -282,6 +301,7 @@ export function mergeWorkerBranch(
   const args = mergeArgs(workerBranch, baseBranch, workerTip);
 
   const workerName = workerBranch.split('/').pop() || workerBranch;
+  let mergeStarted = false;
 
   try {
     // Abort if working tree has uncommitted changes to tracked files to prevent clobbering.
@@ -292,6 +312,20 @@ export function mergeWorkerBranch(
       });
     } catch {
       throw new Error('Working tree has uncommitted changes — commit or stash before merging');
+    }
+
+    // A merge the user has in progress is not ours: refuse before checkout, which clears MERGE_HEAD,
+    // and never let the abort below discard it.
+    let userMergeInProgress = true;
+    try {
+      execFileSync('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], {
+        cwd: repoRoot, stdio: 'pipe', windowsHide: true
+      });
+    } catch {
+      userMergeInProgress = false;
+    }
+    if (userMergeInProgress) {
+      throw new Error('A merge is already in progress: conclude or abort it before merging');
     }
 
     // Ensure we're on the base branch
@@ -312,6 +346,7 @@ export function mergeWorkerBranch(
     }
 
     // Attempt merge
+    mergeStarted = true;
     execFileSync('git', args, {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true
     });
@@ -329,10 +364,12 @@ export function mergeWorkerBranch(
       mergeCommit,
     };
   } catch (_err) {
-    // Abort the failed merge
-    try {
-      execFileSync('git', ['merge', '--abort'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
-    } catch { /* may not be in merge state */ }
+    // Abort only a merge this call started; a refusal before it must not touch a merge the user has in progress
+    if (mergeStarted) {
+      try {
+        execFileSync('git', ['merge', '--abort'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
+      } catch { /* may not be in merge state */ }
+    }
 
     // Try to detect conflicting files
     const conflicts = checkMergeConflicts(workerTip, target?.leaderSha ?? baseBranch, repoRoot);

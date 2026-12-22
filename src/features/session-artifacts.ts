@@ -47,7 +47,7 @@ function fileSessionId(name: string, replay: boolean): string | undefined {
   }
 }
 
-function isProjectStateRoot(projectRoot: string, root: string): boolean {
+export function isProjectStateRoot(projectRoot: string, root: string): boolean {
   // getOmcRoot ignores sensitive workspace anchors only for local storage.
   const workspace = findWorkspaceRoot(projectRoot);
   if (workspace && (process.env.OMC_STATE_DIR || !isSensitiveStateLocation(workspace))) return false;

@@ -12,6 +12,7 @@ import { join, basename, isAbsolute, relative } from 'path';
 import { loadConfig } from '../../config/loader.js';
 import { parseRemoteUrl, getProvider } from '../../providers/index.js';
 import { validateWorktreeRemovalTarget } from '../../lib/worktree-cleanup-safety.js';
+import { preserveDirtyWorktree, preserveMaxBytesFromEnv, preserveModeFromEnv, } from '../../../scripts/lib/preserve-worktree.mjs';
 // Default worktree root directory
 const DEFAULT_WORKTREE_ROOT = join(homedir(), 'Workspace', 'omc-worktrees');
 const PACKAGE_JSON_NAME = 'package.json';
@@ -296,10 +297,29 @@ async function fetchProviderInfo(type, number, provider, owner, repo) {
     const issue = await provider.viewIssue(number, owner, repo);
     return issue ? { title: issue.title } : null;
 }
+function githubReviewRemote(target, remotes) {
+    let prefix = 'https://github.com/';
+    for (const line of remotes.split(/\r?\n/)) {
+        const match = line.match(/^(\S+)\s+(\S+)\s+\(fetch\)(?:\s|$)/);
+        if (!match)
+            continue;
+        const [, name, url] = match;
+        const parsed = parseRemoteUrl(url);
+        if (parsed?.provider !== 'github')
+            continue;
+        if (`${parsed.owner}/${parsed.repo}`.toLowerCase() === target.toLowerCase())
+            return name;
+        // Reuse origin's SSH transport for an unconfigured fork, never its HTTPS credentials.
+        if (name === 'origin') {
+            prefix = url.match(/^(?:git@github\.com:|ssh:\/\/git@github\.com(?::\d+)?\/)/i)?.[0] ?? prefix;
+        }
+    }
+    return `${prefix}${target}.git`;
+}
 /**
  * Create a git worktree
  */
-function createWorktree(repoRoot, worktreePath, branchName, baseBranch) {
+function createWorktree(repoRoot, worktreePath, branchName, baseBranch, review) {
     try {
         // Ensure worktree parent directory exists
         const parentDir = join(worktreePath, '..');
@@ -309,6 +329,32 @@ function createWorktree(repoRoot, worktreePath, branchName, baseBranch) {
         // Check if worktree already exists
         if (existsSync(worktreePath)) {
             return { success: false, error: `Worktree already exists at ${worktreePath}` };
+        }
+        if (review) {
+            const gitOptions = { cwd: repoRoot, stdio: 'pipe', encoding: 'utf-8', windowsHide: true };
+            const remoteOptions = { ...gitOptions, timeout: 30000 };
+            const remote = review.isOrigin ? 'origin'
+                : githubReviewRemote(review.target, execFileSync('git', ['remote', '-v'], gitOptions));
+            const ref = `refs/pull/${review.number}/head`;
+            // Git can also match a branch ending in the requested ref name.
+            const refs = execFileSync('git', ['ls-remote', '--refs', '--', remote, ref], remoteOptions);
+            const head = refs.split(/\r?\n/).map(line => line.split('\t')).find(([, name]) => name === ref)?.[0];
+            if (!head || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(head)) {
+                throw new Error(`Could not resolve ${ref} to a full commit ID`);
+            }
+            execFileSync('git', [
+                'fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--', remote, head,
+            ], remoteOptions);
+            if (execFileSync('git', ['rev-parse', '--verify', `${head}^{commit}`], gitOptions).trim() !== head) {
+                throw new Error(`${ref} does not point to a commit`);
+            }
+            // -b refuses an existing branch, even when it could be fast-forwarded.
+            execFileSync('git', ['worktree', 'add', '-b', branchName, '--', worktreePath, head], gitOptions);
+            const actual = execFileSync('git', ['-C', worktreePath, 'rev-parse', '--verify', 'HEAD'], gitOptions).trim();
+            if (actual !== head) {
+                throw new Error(`Expected worktree HEAD ${head}, got ${actual}`);
+            }
+            return { success: true };
         }
         // Fetch latest from origin
         execFileSync('git', ['fetch', 'origin', baseBranch], {
@@ -337,7 +383,8 @@ function createWorktree(repoRoot, worktreePath, branchName, baseBranch) {
     }
     catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        return { success: false, error: message };
+        const error = review ? `Could not check out GitHub PR #${review.number} from ${review.target}: ${message}` : message;
+        return { success: false, error };
     }
 }
 /**
@@ -366,6 +413,7 @@ export async function teleportCommand(ref, options) {
     let branchName;
     let worktreeDirName;
     let title;
+    let review;
     if (parsed.type === 'feature') {
         // Feature branch
         const safeName = sanitize(parsed.name || 'feature');
@@ -394,9 +442,12 @@ export async function teleportCommand(ref, options) {
             }
             return { success: false, error };
         }
-        // Try to detect if it's a PR or issue
-        const prInfo = await fetchProviderInfo('pr', parsed.number, provider, resolvedOwner, resolvedRepo);
-        const issueInfo = !prInfo
+        // GitLab issues and MRs have independent numbers. Only explicit GitLab refs select a type.
+        const explicitType = parsed.provider === 'gitlab' ? parsed.type : undefined;
+        const prInfo = explicitType === 'issue'
+            ? null
+            : await fetchProviderInfo('pr', parsed.number, provider, resolvedOwner, resolvedRepo);
+        const issueInfo = !prInfo && explicitType !== 'pr'
             ? await fetchProviderInfo('issue', parsed.number, provider, resolvedOwner, resolvedRepo)
             : null;
         const info = prInfo || issueInfo;
@@ -418,8 +469,12 @@ export async function teleportCommand(ref, options) {
             if (!options.json) {
                 console.log(chalk.blue(`Creating PR review worktree: #${parsed.number} - ${title}`));
             }
-            // Fetch the PR branch using provider-specific refspec or head branch
-            if (provider.prRefspec) {
+            if (effectiveProviderName === 'github') {
+                const target = `${resolvedOwner}/${resolvedRepo}`;
+                const isOrigin = currentRepo.provider === 'github' && target.toLowerCase() === `${owner}/${repo}`.toLowerCase();
+                review = { target, isOrigin, number: parsed.number };
+            }
+            else if (provider.prRefspec) {
                 try {
                     const refspec = provider.prRefspec
                         .replace('{number}', String(parsed.number))
@@ -457,7 +512,7 @@ export async function teleportCommand(ref, options) {
         console.log(chalk.gray(`  Path: ${worktreePath}`));
     }
     // Create the worktree
-    const result = createWorktree(repoRoot, worktreePath, branchName, baseBranch);
+    const result = createWorktree(repoRoot, worktreePath, branchName, baseBranch, review);
     if (!result.success) {
         if (!options.json) {
             console.error(chalk.red(`Failed to create worktree: ${result.error}`));
@@ -650,6 +705,20 @@ export async function teleportRemoveCommand(pathOrName, options) {
             expectedRoots: [worktreeRoot],
             mainRepoRoots: [mainRepo],
         });
+        // A forced removal discards the changes of the worktree. With OMC_PRESERVE_DIRTY set, they are first copied into the main repository
+        // (a snapshot outside the worktree), and require refuses the removal when that copy is incomplete.
+        const preserveMode = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
+        let preserved = null;
+        if (options.force && preserveMode !== 'off') {
+            const snapshot = preserveDirtyWorktree(worktreePath, {
+                commonDirOf: mainRepo,
+                maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+            });
+            if (preserveMode === 'require' && !snapshot.snapshotComplete) {
+                throw new Error(`Refusing to remove ${worktreePath}: its snapshot is incomplete (${snapshot.incompleteReasons.join(', ')})`);
+            }
+            preserved = snapshot.path;
+        }
         const args = options.force
             ? ['worktree', 'remove', '--force', worktreePath]
             : ['worktree', 'remove', worktreePath];
@@ -659,10 +728,14 @@ export async function teleportRemoveCommand(pathOrName, options) {
             windowsHide: true,
         });
         if (options.json) {
-            console.log(JSON.stringify({ success: true, removed: worktreePath }));
+            console.log(JSON.stringify(preserveMode === 'off'
+                ? { success: true, removed: worktreePath }
+                : { success: true, removed: worktreePath, preserved }));
         }
         else {
             console.log(chalk.green(`Removed worktree: ${worktreePath}`));
+            if (preserved !== null)
+                console.log(chalk.green(`Preserved changes at: ${preserved}`));
         }
         return 0;
     }
@@ -677,4 +750,3 @@ export async function teleportRemoveCommand(pathOrName, options) {
         return 1;
     }
 }
-//# sourceMappingURL=teleport.js.map

@@ -64,4 +64,3 @@ export function resolveAutopilotPlanPath(config) {
 export function resolveOpenQuestionsPlanPath(config) {
     return resolvePlanOutputPath("open-questions", config);
 }
-//# sourceMappingURL=plan-output.js.map

@@ -22,4 +22,3 @@ export declare function runGraphGc(args: GraphGcArgs, env: NodeJS.ProcessEnv, ou
     remove?: GcRunOptions["remove"];
 }): number;
 export {};
-//# sourceMappingURL=run-gc-cli.d.ts.map

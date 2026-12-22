@@ -39,6 +39,8 @@ export interface JevUsage {
 export interface JevResponse {
     answers: Record<string, JevAnswer>;
     usage?: JevUsage;
+    /** The model that answered, when the response names one (read for the logs, never sent). */
+    model?: string;
 }
 /**
  * Ids of the hook call behind one judgment, written to the Jev logs with
@@ -72,4 +74,3 @@ export interface ResolveResult<T> {
     source: 'twin' | 'jev';
     mode: ResolveMode;
 }
-//# sourceMappingURL=types.d.ts.map

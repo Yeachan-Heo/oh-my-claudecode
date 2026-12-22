@@ -124,4 +124,3 @@ export async function waitForSentinelReadiness(options = {}) {
         attempts,
     };
 }
-//# sourceMappingURL=sentinel-gate.js.map

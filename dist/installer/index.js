@@ -14,7 +14,7 @@ import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { compareVersions } from '../utils/semver-compare.js';
 import { execSync } from 'child_process';
-import { isWindows, getHooksSettingsConfig, } from './hooks.js';
+import { isWindows, HOOKS_SETTINGS_CONFIG_NODE, } from './hooks.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { MIN_NODE_VERSION } from '../utils/node-version.js';
@@ -28,11 +28,13 @@ import { getOmcRoot } from '../lib/worktree-paths.js';
 import { syncOmcLearnedUserSkillsForClaudeCode } from '../utils/user-skill-compat.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { applyExtraDisallowedToolsToMarkdown, getExtraDisallowedTools, isPlainYamlToken } from '../agents/utils.js';
-import { analyzeLegacyClaudeMd, OMC_END_MARKER, OMC_START_MARKER, parseClaudeMdMarkers, removeClaudeMdRanges } from './claude-md-analysis.js';
+import { renderPlaybookSelector } from '../agents/native-guidance.js';
+import { loadPlaybookCatalog } from '../features/builtin-skills/playbooks.js';
 import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-md-transaction.js';
 import { HISTORICAL_AGENT_OWNERSHIP } from './historical-agent-ownership.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
 import { parseHookInvocation } from '../../scripts/lib/hook-command-normalizer.mjs';
+import { buildStatusLineCommand as buildSharedStatusLineCommand, isOmcStatusLine } from '../../scripts/lib/hud-statusline.mjs';
 /** Claude Code configuration directory */
 export const CLAUDE_CONFIG_DIR = getClaudeConfigDir();
 export const AGENTS_DIR = join(CLAUDE_CONFIG_DIR, 'agents');
@@ -45,12 +47,6 @@ export const VERSION_FILE = join(CLAUDE_CONFIG_DIR, '.omc-version.json');
 const OMC_MANAGED_SKILL_MARKER = '.omc-managed';
 const PLUGIN_FULL_SKILL_BODIES_DIR = 'skill-bodies';
 const PLUGIN_COMPACT_SKILL_SHIM_MARKER = '<!-- OMC:COMPACT-PLUGIN-SKILL -->';
-/**
- * Core commands - DISABLED for v3.0+
- * All commands are now plugin-scoped skills managed by Claude Code.
- * The installer no longer copies commands to ~/.claude/commands/
- */
-export const CORE_COMMANDS = [];
 /** Current version */
 export const VERSION = getRuntimePackageVersion();
 const OMC_VERSION_MARKER_PATTERN = /<!-- OMC:VERSION:([^\s]+) -->/;
@@ -186,44 +182,15 @@ function canonicalizeExistingPath(value) {
 function isDefaultClaudeConfigDirPath(configDir) {
     return normalizePath(configDir) === normalizePath(join(homedir(), '.claude'));
 }
-function quoteShellArg(value) {
-    return `"${value.replace(/"/g, '\\"')}"`;
-}
-function buildStatusLineCommand(nodeBin, hudScriptPath, findNodePath, cacheWrapperPath) {
-    if (isWindows()) {
-        return `${quoteShellArg(nodeBin)} ${quoteShellArg(hudScriptPath)}`;
-    }
-    const normalizedHudScriptPath = hudScriptPath.replace(/\\/g, '/');
-    if (cacheWrapperPath) {
-        if (isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR)) {
-            return 'sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud-cache.sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-        }
-        return `sh ${quoteShellArg(cacheWrapperPath.replace(/\\/g, '/'))} ${quoteShellArg(normalizedHudScriptPath)}`;
-    }
-    if (isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR)) {
-        if (findNodePath) {
-            return 'sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/find-node.sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-        }
-        return 'node ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-    }
-    if (findNodePath) {
-        return `sh ${quoteShellArg(findNodePath.replace(/\\/g, '/'))} ${quoteShellArg(normalizedHudScriptPath)}`;
-    }
-    return `node ${quoteShellArg(normalizedHudScriptPath)}`;
-}
-function generatedUserCustomizationHeaderRanges(markers) {
-    const ranges = [];
-    const generatedHeaders = new Set(['<!-- User customizations -->', '<!-- User customizations (recovered from corrupted markers) -->']);
-    for (let index = 1; index < markers.lines.length; index += 1) {
-        const header = markers.lines[index];
-        const separator = markers.lines[index - 1];
-        if (!generatedHeaders.has(header.text) || separator.text !== '')
-            continue;
-        if (markers.managedRanges.some(range => range.end === separator.start)) {
-            ranges.push({ start: separator.start, end: header.eolEnd });
-        }
-    }
-    return ranges;
+export function buildStatusLineCommand(nodeBin, hudScriptPath, findNodePath, cacheWrapperPath) {
+    return buildSharedStatusLineCommand({
+        windows: isWindows(),
+        defaultConfigDir: isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR),
+        nodeBin,
+        hudScriptPath,
+        findNodePath,
+        cacheWrapperPath,
+    });
 }
 /**
  * Read hudEnabled from .omc-config.json without importing auto-update
@@ -244,32 +211,9 @@ export function isHudEnabledInConfig() {
         return true; // default: enabled on parse error
     }
 }
-/**
- * Detect whether a statusLine config belongs to oh-my-claudecode.
- *
- * Checks the command string for known OMC HUD paths so that custom
- * (non-OMC) statusLine configurations are preserved during forced
- * updates/reconciliation.
- *
- * @param statusLine - The statusLine setting object from settings.json
- * @returns true if the statusLine was set by OMC
- */
-export function isOmcStatusLine(statusLine) {
-    if (!statusLine)
-        return false;
-    // Legacy string format (pre-v4.5): "~/.claude/hud/omc-hud.mjs"
-    if (typeof statusLine === 'string') {
-        return statusLine.includes('omc-hud');
-    }
-    // Current object format: { type: "command", command: "node ...omc-hud.mjs" }
-    if (typeof statusLine === 'object') {
-        const sl = statusLine;
-        if (typeof sl.command === 'string') {
-            return sl.command.includes('omc-hud');
-        }
-    }
-    return false;
-}
+// Shared with scripts/hud-setup.mjs. Custom (non-OMC) statusLine configurations
+// stay unchanged during forced updates because isOmcStatusLine() is false for them.
+export { isOmcStatusLine };
 /**
  * Known OMC hook script filenames installed into .claude/hooks/.
  * Must be kept in sync with HOOKS_SETTINGS_CONFIG_NODE command entries.
@@ -286,27 +230,30 @@ const OMC_HOOK_FILENAMES = new Set([
     'stop-continuation.mjs',
     'workflow-drift-guard.mjs',
 ]);
-function listTemplateHookLibFilenames() {
-    const templatesLibDir = join(getPackageDir(), 'templates', 'hooks', 'lib');
-    const filenames = new Set();
-    try {
-        for (const filename of readdirSync(templatesLibDir)) {
-            if (statSync(join(templatesLibDir, filename)).isFile()) {
-                filenames.add(filename);
-            }
-        }
-    }
-    catch {
-        // Missing/unreadable templates are handled by the copy path when setup runs.
-    }
-    return filenames;
-}
+/**
+ * Shared helpers copied from scripts/lib/ into the standalone hooks/lib directory.
+ * state-lock.mjs is not listed: the installer provisions it as a bridge.
+ */
+const STANDALONE_HOOK_LIB_FILES = [
+    'atomic-write.mjs',
+    'bounded-git-timeout.mjs',
+    'cache-occupancy.mjs',
+    'config-dir.mjs',
+    'model-routing-override-message.mjs',
+    'plan-turn-guard.mjs',
+    'precompact-publisher.mjs',
+    'precompact-restore.mjs',
+    'regular-file.mjs',
+    'skill-entitlements.mjs',
+    'state-root.mjs',
+    'stdin.mjs',
+    'utf8-bom.mjs',
+    'windows-search.mjs',
+    'workflow-profile-runtime.mjs',
+    'workflow-stage-prompts.mjs',
+];
 function listStandaloneHookLibPayloadFilenames() {
-    const filenames = listTemplateHookLibFilenames();
-    filenames.add('config-dir.mjs');
-    filenames.add('config-dir.sh');
-    filenames.add('state-lock.mjs');
-    return filenames;
+    return new Set([...STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'state-lock.mjs']);
 }
 const OMC_HOOK_EXTRA_FILENAMES = new Set([
     'find-node.sh',
@@ -333,13 +280,7 @@ function getShippedStandaloneHookPayloadPath(filename, location) {
     if (!listStandaloneHookLibPayloadFilenames().has(filename)) {
         return null;
     }
-    if (filename === 'config-dir.mjs' || filename === 'config-dir.sh') {
-        return join(packageDir, 'scripts', 'lib', filename);
-    }
-    if (filename === 'state-lock.mjs') {
-        return join(packageDir, 'scripts', 'lib', 'state-lock.mjs');
-    }
-    return join(packageDir, 'templates', 'hooks', 'lib', filename);
+    return join(packageDir, 'scripts', 'lib', filename);
 }
 function isShippedStandaloneHookPayload(targetPath, filename, location) {
     const shippedPath = getShippedStandaloneHookPayloadPath(filename, location);
@@ -592,7 +533,10 @@ function pruneLegacyStandaloneHookScripts(log, activeStandaloneOmcHookFilenames 
 }
 function configureInstallerSettings(baseSettings, context) {
     let settings = { ...baseSettings };
-    {
+    if (context.options.skipHooks) {
+        context.log('  Skipping hooks (--skip-hooks)');
+    }
+    else {
         let existingHooks = { ...(settings.hooks || {}) };
         const enabledOmcPlugin = context.runningAsPlugin || isOmcPluginEnabledInSettings(settings);
         const pluginHandlesHooks = context.pluginProvidesHookFiles && enabledOmcPlugin;
@@ -638,7 +582,7 @@ function configureInstallerSettings(baseSettings, context) {
         }
         const shouldConfigureSettingsHooks = (!context.runningAsPlugin || !!context.allowPluginHookRefresh) && !pluginHandlesHooks;
         if (shouldConfigureSettingsHooks) {
-            const desiredHooks = getHooksSettingsConfig().hooks;
+            const desiredHooks = HOOKS_SETTINGS_CONFIG_NODE.hooks;
             for (const [eventType, newOmcGroups] of Object.entries(desiredHooks)) {
                 const currentGroups = existingHooks[eventType] ?? [];
                 existingHooks[eventType] = mergeHookGroups(eventType, currentGroups, newOmcGroups, context.options, context.log, context.result);
@@ -681,10 +625,10 @@ function configureInstallerSettings(baseSettings, context) {
                 chmodSync(findNodeDest, 0o755);
                 chmodSync(cacheWrapperDest, 0o755);
                 chmodSync(configDirHelperDest, 0o755);
-                statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath.replace(/\\/g, '/'), findNodeDest, cacheWrapperDest);
+                statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath, findNodeDest, cacheWrapperDest);
             }
             catch {
-                statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath.replace(/\\/g, '/'));
+                statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath);
             }
         }
         else {
@@ -839,7 +783,6 @@ export function provisionStandaloneStateLockBridge(packageDir, targetPath) {
 function ensureStandaloneHookScripts(log) {
     const packageDir = getPackageDir();
     const templatesDir = join(packageDir, 'templates', 'hooks');
-    const templatesLibDir = join(templatesDir, 'lib');
     const hooksLibDir = join(HOOKS_DIR, 'lib');
     if (!existsSync(HOOKS_DIR)) {
         mkdirSync(HOOKS_DIR, { recursive: true });
@@ -854,37 +797,18 @@ function ensureStandaloneHookScripts(log) {
     // Hook entrypoints import ./lib/*.mjs at module load time. Reconcile the
     // helper payload before replacing entrypoints so an interrupted update cannot
     // leave fresh hooks pointing at a stale or partial hooks/lib directory.
-    if (existsSync(templatesLibDir)) {
-        for (const filename of readdirSync(templatesLibDir)) {
-            const sourcePath = join(templatesLibDir, filename);
-            try {
-                if (!statSync(sourcePath).isFile()) {
-                    continue;
-                }
-                if (filename === 'state-lock.mjs')
-                    continue;
-            }
-            catch {
-                continue;
-            }
-            const targetPath = join(hooksLibDir, filename);
-            // The plugin setup hook links stdin.mjs into a versioned plugin cache that
-            // later disappears; copying through that link fails or mutates the cache.
-            if (lstatSync(targetPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
-                unlinkSync(targetPath);
-            }
-            copyFileSync(sourcePath, targetPath);
-            if (!isWindows()) {
-                chmodSync(targetPath, 0o755);
-            }
+    for (const filename of STANDALONE_HOOK_LIB_FILES) {
+        const sourcePath = join(packageDir, 'scripts', 'lib', filename);
+        const targetPath = join(hooksLibDir, filename);
+        // The plugin setup hook links stdin.mjs into a versioned plugin cache that
+        // later disappears; copying through that link fails or mutates the cache.
+        if (lstatSync(targetPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+            unlinkSync(targetPath);
         }
-    }
-    // config-dir.mjs: canonical source is scripts/lib/, not templates (avoids duplication)
-    const configDirHelperMjs = join(packageDir, 'scripts', 'lib', 'config-dir.mjs');
-    const configDirHelperMjsDest = join(hooksLibDir, 'config-dir.mjs');
-    copyFileSync(configDirHelperMjs, configDirHelperMjsDest);
-    if (!isWindows()) {
-        chmodSync(configDirHelperMjsDest, 0o755);
+        copyFileSync(sourcePath, targetPath);
+        if (!isWindows()) {
+            chmodSync(targetPath, 0o755);
+        }
     }
     if (!isWindows()) {
         const findNodeSrc = join(packageDir, 'scripts', 'find-node.sh');
@@ -1320,6 +1244,7 @@ export function getInstalledOmcPluginRoots() {
 const PLUGIN_SYNC_PAYLOAD = [
     'dist',
     'bridge',
+    'bin',
     'hooks',
     'scripts',
     'skills',
@@ -1340,9 +1265,6 @@ const REQUIRED_PLUGIN_PAYLOAD_FILES = [
     'bridge/claude-md-coordinator.cjs',
     'bridge/cli.cjs',
     'hooks/hooks.json',
-];
-const REQUIRED_PLUGIN_COMMAND_FILES = [
-    'commands/omc-setup.md',
 ];
 function readPluginManifest(root) {
     const manifestPath = join(root, '.claude-plugin', 'plugin.json');
@@ -1388,7 +1310,7 @@ function validatePluginManifestSchema(root, manifest) {
     else if (!directoryHasMarkdownFiles(join(root, normalizePluginRelPath(manifest.commands)))) {
         errors.push(`Missing declared plugin command markdown files in ${normalizePluginRelPath(manifest.commands)}/`);
     }
-    if (!Array.isArray(manifest.skills) || manifest.skills.length === 0) {
+    if (manifest.skills !== undefined && (!Array.isArray(manifest.skills) || manifest.skills.length === 0)) {
         errors.push('Invalid plugin manifest: .claude-plugin/plugin.json skills must be a non-empty array');
     }
     return errors;
@@ -1421,11 +1343,6 @@ function validatePluginSyncPayload(root) {
     for (const relPath of REQUIRED_PLUGIN_PAYLOAD_FILES) {
         if (!isRegularFile(join(root, relPath))) {
             errors.push(`Missing required plugin payload file: ${relPath}`);
-        }
-    }
-    for (const relPath of REQUIRED_PLUGIN_COMMAND_FILES) {
-        if (!isRegularFile(join(root, relPath))) {
-            errors.push(`Missing required plugin command file: ${relPath}`);
         }
     }
     if (!directoryHasMarkdownFiles(join(root, 'commands'))) {
@@ -1674,7 +1591,7 @@ function upsertYamlStringField(frontmatter, key, value) {
     }
     return `${frontmatter.trimEnd()}\n${line}`;
 }
-function renderCompactPluginSkillShim(skillDirName, content) {
+function renderCompactPluginSkillShim(skillDirName, content, selector) {
     const parsed = parseFrontmatter(content);
     let frontmatter = extractFrontmatterBlock(content) ?? `name: ${skillDirName}`;
     const rawDescription = getFrontmatterStringValue(parsed.metadata, 'short_description')
@@ -1684,23 +1601,40 @@ function renderCompactPluginSkillShim(skillDirName, content) {
     const fullBodyRelPath = `../../${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md`;
     frontmatter = upsertYamlStringField(frontmatter, 'description', description);
     frontmatter = upsertYamlStringField(frontmatter, 'omc-full-body', fullBodyRelPath);
-    return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nThe plugin root is the directory containing both \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`. Do not resolve \`${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\` under this shim's \`skills/${skillDirName}/\` directory.\n`;
+    const selectorBlock = selector ? `\n${selector}\n` : '';
+    return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nPlugin root: parent of \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`; not \`skills/${skillDirName}/\`.\n${selectorBlock}`;
 }
+/** Keep the shared bounded selector only for catalog-owning skills. */
+function renderCompactPlaybookSelector(catalog, skillDirName) {
+    if (!catalog)
+        return '';
+    const owner = skillDirName.trim().toLowerCase().replace(/^omc-(plan|review)$/, '$1');
+    return renderPlaybookSelector(owner, catalog);
+}
+/** Manual-only skills (`disable-model-invocation: true`) are not listed to the model, so their shim costs no model context. */
+function isModelInvocableSkill(content) {
+    return parseFrontmatter(content).metadata['disable-model-invocation'] !== 'true';
+}
+/**
+ * `totalBytes` counts every compacted shim; `contextBytes` counts only the shims
+ * of model-invocable skills, which are the ones that enter model context.
+ */
 export function compactPluginSkillPayload(targetRoot) {
     const skillsDir = join(targetRoot, 'skills');
     const fullBodiesDir = join(targetRoot, PLUGIN_FULL_SKILL_BODIES_DIR);
     const errors = [];
     let compacted = 0;
     let totalBytes = 0;
+    let contextBytes = 0;
     if (!existsSync(skillsDir)) {
-        return { compacted, totalBytes, errors };
+        return { compacted, totalBytes, contextBytes, errors };
     }
     try {
         mkdirSync(fullBodiesDir, { recursive: true });
     }
     catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        return { compacted, totalBytes, errors: [`Failed to create ${fullBodiesDir}: ${message}`] };
+        return { compacted, totalBytes, contextBytes, errors: [`Failed to create ${fullBodiesDir}: ${message}`] };
     }
     const skillEntries = (() => {
         try {
@@ -1713,7 +1647,20 @@ export function compactPluginSkillPayload(targetRoot) {
         }
     })();
     if (!skillEntries) {
-        return { compacted, totalBytes, errors };
+        return { compacted, totalBytes, contextBytes, errors };
+    }
+    // Validate an existing catalog once, before rewriting any skills. Payloads
+    // without a catalog still receive compact shims without selectors.
+    let catalog;
+    const catalogPath = join(skillsDir, 'map', 'playbooks', 'index.json');
+    if (existsSync(catalogPath)) {
+        try {
+            catalog = loadPlaybookCatalog(skillsDir);
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            return { compacted, totalBytes, contextBytes, errors: [`Failed to read the bundled playbook catalog at ${catalogPath}: ${message}`] };
+        }
     }
     for (const entry of skillEntries) {
         if (!entry.isDirectory())
@@ -1727,9 +1674,12 @@ export function compactPluginSkillPayload(targetRoot) {
             const archivedSkillDir = join(fullBodiesDir, entry.name);
             rmSync(archivedSkillDir, { recursive: true, force: true });
             cpSync(skillDir, archivedSkillDir, { recursive: true, force: true });
-            const shim = renderCompactPluginSkillShim(entry.name, content);
+            const shim = renderCompactPluginSkillShim(entry.name, content, renderCompactPlaybookSelector(catalog, entry.name));
             writeFileSync(skillPath, shim);
-            totalBytes += Buffer.byteLength(shim, 'utf-8');
+            const shimBytes = Buffer.byteLength(shim, 'utf-8');
+            totalBytes += shimBytes;
+            if (isModelInvocableSkill(content))
+                contextBytes += shimBytes;
             compacted += 1;
         }
         catch (error) {
@@ -1737,7 +1687,7 @@ export function compactPluginSkillPayload(targetRoot) {
             errors.push(`Failed to compact plugin skill ${entry.name}: ${message}`);
         }
     }
-    return { compacted, totalBytes, errors };
+    return { compacted, totalBytes, contextBytes, errors };
 }
 export function copyPluginSyncPayload(sourceRoot, targetRoots) {
     if (targetRoots.length === 0) {
@@ -1927,26 +1877,6 @@ function loadAgentDefinitions() {
     }
     return definitions;
 }
-/**
- * Load command definitions from /commands/*.md files
- *
- * NOTE: The commands/ directory was removed in v4.1.16 (#582).
- * All commands are now plugin-scoped skills. This function returns
- * an empty object for backward compatibility.
- */
-function loadCommandDefinitions() {
-    const commandsDir = join(getPackageDir(), 'commands');
-    if (!existsSync(commandsDir)) {
-        return {};
-    }
-    const definitions = {};
-    for (const file of readdirSync(commandsDir)) {
-        if (file.endsWith('.md')) {
-            definitions[file] = readFileSync(join(commandsDir, file), 'utf-8');
-        }
-    }
-    return definitions;
-}
 function toSafeStandaloneSkillName(name) {
     const normalized = name.trim();
     return CC_NATIVE_COMMANDS.has(normalized.toLowerCase())
@@ -2076,49 +2006,14 @@ export function syncPersistedSetupVersion(options) {
     if (config.setupVersion === normalizedVersion) {
         return false;
     }
+    // Runtime reconciliation can run repeatedly before the next interactive welcome.
+    if (/^v?[2-4](\.|$)/.test(String(config.setupVersion)) ||
+        (config.setupCompleted && (!config.setupVersion || config.setupVersion === 'unknown'))) {
+        config.pendingLegacyMigration = true;
+    }
     mkdirSync(dirname(configPath), { recursive: true });
     writeFileSync(configPath, JSON.stringify({ ...config, setupVersion: normalizedVersion }, null, 2));
     return true;
-}
-/**
- * Merge OMC content into existing CLAUDE.md using markers
- * @param existingContent - Existing CLAUDE.md content (null if file doesn't exist)
- * @param omcContent - New OMC content to inject
- * @returns Merged content with markers
- */
-export function mergeClaudeMd(existingContent, omcContent, version) {
-    const START_MARKER = OMC_START_MARKER;
-    const END_MARKER = OMC_END_MARKER;
-    const USER_CUSTOMIZATIONS = '<!-- User customizations -->';
-    // Idempotency guard: accept the current managed representation as input.
-    let cleanOmcContent = omcContent;
-    const sourceMarkers = parseClaudeMdMarkers(omcContent);
-    if (sourceMarkers.state === 'corrupt' || sourceMarkers.managedRanges.length > 1) {
-        throw new Error('OMC content must contain at most one complete managed block');
-    }
-    if (sourceMarkers.managedRanges.length === 1) {
-        const managed = sourceMarkers.managedRanges[0];
-        cleanOmcContent = omcContent.slice(managed.contentStart, managed.contentEnd).trim();
-    }
-    cleanOmcContent = cleanOmcContent.replace(/<!-- OMC:VERSION:[^\s]*? -->\n?/, '');
-    const versionMarker = version ? `<!-- OMC:VERSION:${version} -->\n` : '';
-    if (!existingContent) {
-        return `${START_MARKER}\n${versionMarker}${cleanOmcContent}\n${END_MARKER}\n`;
-    }
-    const existingMarkers = parseClaudeMdMarkers(existingContent);
-    if (existingMarkers.state === 'corrupt') {
-        throw new Error(`Existing CLAUDE.md has corrupt OMC markers: ${existingMarkers.diagnostics.join(', ')}`);
-    }
-    const legacy = analyzeLegacyClaudeMd(existingContent);
-    const preservedUserContent = removeClaudeMdRanges(existingContent, [
-        ...existingMarkers.managedRanges,
-        ...legacy.exactMatches,
-        ...generatedUserCustomizationHeaderRanges(existingMarkers),
-    ]);
-    if (preservedUserContent.trim().length === 0) {
-        return `${START_MARKER}\n${versionMarker}${cleanOmcContent}\n${END_MARKER}\n`;
-    }
-    return `${START_MARKER}\n${versionMarker}${cleanOmcContent}\n${END_MARKER}\n\n${USER_CUSTOMIZATIONS}\n${preservedUserContent}`;
 }
 /**
  * Install OMC agents, commands, skills, and hooks
@@ -2246,7 +2141,7 @@ export function install(options = {}) {
             if (shouldInstallBundledSkills && !existsSync(SKILLS_DIR)) {
                 mkdirSync(SKILLS_DIR, { recursive: true });
             }
-            if (!existsSync(HOOKS_DIR)) {
+            if (!options.skipHooks && !existsSync(HOOKS_DIR)) {
                 mkdirSync(HOOKS_DIR, { recursive: true });
             }
             // Install agents
@@ -2290,45 +2185,24 @@ export function install(options = {}) {
             // Commands are accessible via the plugin system (${CLAUDE_PLUGIN_ROOT}/commands/)
             // and are managed by Claude Code's skill discovery mechanism.
             log('Skipping slash command installation (all commands are now plugin-scoped skills)');
-            // The command installation loop is disabled - CORE_COMMANDS is empty
-            for (const [filename, content] of Object.entries(loadCommandDefinitions())) {
-                // All commands are skipped - they're managed by the plugin system
-                if (!CORE_COMMANDS.includes(filename)) {
-                    log(`  Skipping ${filename} (plugin-scoped skill)`);
-                    continue;
-                }
-                const filepath = join(COMMANDS_DIR, filename);
-                // Create command directory if needed (only for nested paths like 'ultrawork/skill.md')
-                // Handle both Unix (/) and Windows (\) path separators
-                if (filename.includes('/') || filename.includes('\\')) {
-                    const segments = filename.split(/[/\\]/);
-                    const commandDir = join(COMMANDS_DIR, segments[0]);
-                    if (!existsSync(commandDir)) {
-                        mkdirSync(commandDir, { recursive: true });
-                    }
-                }
-                if (existsSync(filepath) && !options.force) {
-                    log(`  Skipping ${filename} (already exists)`);
-                }
-                else {
-                    writeFileSync(filepath, content);
-                    result.installedCommands.push(filename);
-                    log(`  Installed ${filename}`);
-                }
-            }
             // Standalone installs still need ~/.claude/hooks/* scripts because their
             // settings.json hook entries execute those local paths directly. Plugin installs
             // keep using hooks/hooks.json + scripts/ under CLAUDE_PLUGIN_ROOT.
             // Skip when the plugin already provides hooks AND is enabled to prevent
             // duplicate firing (#2252). If the plugin is disabled, standalone scripts
             // are still needed for settings.json hook entries to work at runtime.
-            if (!(pluginProvidesHookFiles && enabledOmcPlugin)) {
+            if (options.skipHooks) {
+                log('Skipping hook scripts (--skip-hooks)');
+            }
+            else if (!(pluginProvidesHookFiles && enabledOmcPlugin)) {
                 ensureStandaloneHookScripts(log);
             }
             else {
                 log('Skipping standalone hook scripts (plugin-provided hooks are available)');
             }
-            result.hooksConfigured = true; // Will be set properly after consolidated settings.json write
+            if (!options.skipHooks) {
+                result.hooksConfigured = true; // Will be set properly after consolidated settings.json write
+            }
         }
         else {
             log('Skipping agent/command/hook files (managed by plugin system)');
@@ -2425,8 +2299,7 @@ export function install(options = {}) {
                 }
                 // Build the HUD script content (compiled from src/hud/index.ts).
                 // The wrapper body is read by buildHudWrapper() in src/lib/hud-wrapper-template.ts —
-                // the single TS source of truth, mirrored by scripts/lib/hud-wrapper-template.mjs
-                // for scripts/plugin-setup.mjs. Drift enforced by hud-wrapper-template-sync.test.ts.
+                // the single TS source of truth; the plugin path copies the same .txt in scripts/hud-setup.mjs.
                 hudScriptPath = join(HUD_DIR, 'omc-hud.mjs').replace(/\\/g, '/');
                 const hudScript = buildHudWrapper(getPackageDir());
                 writeFileSync(hudScriptPath, hudScript);
@@ -2586,4 +2459,3 @@ export function getInstallInfo() {
         return null;
     }
 }
-//# sourceMappingURL=index.js.map

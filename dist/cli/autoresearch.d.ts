@@ -6,4 +6,3 @@ export interface ParsedAutoresearchArgs {
 }
 export declare function parseAutoresearchArgs(args: readonly string[]): ParsedAutoresearchArgs;
 export declare function autoresearchCommand(args: string[]): Promise<void>;
-//# sourceMappingURL=autoresearch.d.ts.map

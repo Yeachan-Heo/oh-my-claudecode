@@ -13,9 +13,11 @@ vi.mock('../../lib/worktree-paths.js', () => ({
     mkdirSync(sessionDir, { recursive: true });
     return sessionDir;
   },
-  resolveSessionStatePath: (stateName: string, sessionId: string, worktreeRoot?: string) => {
+  resolveSessionStatePaths: (stateName: string, sessionId: string, worktreeRoot?: string) => {
     const normalizedName = stateName.endsWith('-state') ? stateName : `${stateName}-state`;
-    return join(worktreeRoot ?? rootDir, '.omc', 'state', 'sessions', sessionId, `${normalizedName}.json`);
+    return {
+      sessionScoped: join(worktreeRoot ?? rootDir, '.omc', 'state', 'sessions', sessionId, `${normalizedName}.json`),
+    };
   },
 }));
 

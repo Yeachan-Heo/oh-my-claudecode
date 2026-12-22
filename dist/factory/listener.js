@@ -36,14 +36,11 @@ export function routeTrackerEvent(event, whitelist, table = INTAKE_ROUTE_TABLE) 
     if (!repo || !whitelist.includes(repo)) {
         return { kind: 'rejected', status: 403, reason: `repository outside whitelist: ${repo ?? '(missing)'}` };
     }
-    const labels = new Set();
-    if (event.label?.name)
-        labels.add(event.label.name);
-    for (const l of event.issue?.labels ?? [])
-        if (l.name)
-            labels.add(l.name);
-    const labeled = (event.action === 'labeled' || event.action === 'opened') && labels.has(INTAKE_LABEL);
-    if (!labeled)
+    const hasIntakeLabel = event.action === 'labeled'
+        ? event.label?.name === INTAKE_LABEL
+        : event.action === 'opened' &&
+            event.issue?.labels?.some((label) => label.name === INTAKE_LABEL);
+    if (!hasIntakeLabel)
         return { kind: 'discarded', reason: `no ${INTAKE_LABEL} label (action: ${event.action ?? '?'})` };
     const directive = decideNextStage('success', 'intake', table);
     if (!directive)
@@ -306,4 +303,3 @@ async function handleRequest(req, res, config, deps, startedAt) {
 function hasCheckSuite(event) {
     return event.check_suite !== undefined;
 }
-//# sourceMappingURL=listener.js.map

@@ -13,7 +13,9 @@ import { createHash } from 'crypto';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+/** @deprecated no replacement; removal in the next major */
 export const CHECKPOINT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/** @deprecated no replacement; removal in the next major */
 export const CHECKPOINT_MAX_BYTES = 256 * 1024;
 export const RESTORE_CONTEXT_MAX_CHARS = 1200;
 const RESTORE_MARKER_MAX_BYTES = 16 * 1024;
@@ -407,6 +409,7 @@ function isCheckpointRestored(directory, sessionId, checkpointPath) {
         return false;
     }
 }
+/** @deprecated no replacement; removal in the next major */
 export function markCheckpointRestored(directory, sessionId, checkpointPath, checkpointCreatedAt, checkpointMtimeMs, checkpointSha256) {
     if (!isValidSessionId(sessionId))
         return 'invalid_session_id';
@@ -522,6 +525,7 @@ function listCheckpointCandidates(omcRoot, checkpointDir, context) {
 function sortNewestFirst(candidates) {
     return candidates.sort((a, b) => -compareCheckpointOrder({ createdAt: a.checkpoint.created_at, mtimeMs: a.mtimeMs, name: a.name, contentSha256: a.contentSha256 }, { createdAt: b.checkpoint.created_at, mtimeMs: b.mtimeMs, name: b.name, contentSha256: b.contentSha256 }));
 }
+/** @deprecated no replacement; removal in the next major */
 export function findLatestCheckpointForRestore(directory, sessionId) {
     if (!isValidSessionId(sessionId))
         return { ok: false, reason: 'invalid_session_id' };
@@ -580,6 +584,7 @@ export function findLatestCheckpointForRestore(directory, sessionId) {
 function truncate(text, max) {
     return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
+/** @deprecated no replacement; removal in the next major */
 export function formatCheckpointRestoreContext(checkpoint, path) {
     const lines = [
         '[PRECOMPACT CHECKPOINT RESTORED]',
@@ -644,4 +649,3 @@ export function restorePreCompactCheckpoint(directory, sessionId) {
         return null;
     }
 }
-//# sourceMappingURL=restore.js.map

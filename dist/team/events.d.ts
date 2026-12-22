@@ -49,4 +49,3 @@ export declare function emitMonitorDerivedEvents(teamName: string, tasks: Array<
     workerStateByName?: Record<string, string>;
     completedEventTaskIds?: Record<string, boolean>;
 } | null, cwd: string): Promise<void>;
-//# sourceMappingURL=events.d.ts.map

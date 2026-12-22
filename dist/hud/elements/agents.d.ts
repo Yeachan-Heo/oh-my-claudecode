@@ -36,6 +36,10 @@ export declare function renderAgentsCodedWithDuration(agents: ActiveAgent[]): st
  */
 export declare function renderAgentsDetailed(agents: ActiveAgent[]): string | null;
 /**
+ * First characters of an agent id, for display only. Never an address.
+ */
+export declare function shortId(id: string): string;
+/**
  * Render agents with descriptions - most informative format.
  * Shows what each agent is actually doing.
  *
@@ -70,4 +74,3 @@ export declare function renderAgentsMultiLine(agents: ActiveAgent[], maxLines?: 
  * Render agents based on format configuration.
  */
 export declare function renderAgentsByFormat(agents: ActiveAgent[], format: AgentsFormat): string | null;
-//# sourceMappingURL=agents.d.ts.map

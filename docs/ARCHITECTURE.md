@@ -350,7 +350,7 @@ Claude Code provides 11 lifecycle events. OMC registers hooks on these events:
 | `PostToolUseFailure` | After a tool fails | Error recovery handling |
 | `SubagentStart` | Subagent starts | Agent tracking |
 | `SubagentStop` | Subagent stops | Agent tracking |
-| `PreCompact` | Before context compaction | Preserve critical information (modes, TODOs, plan anchors), save project memory; restored post-compact via SessionStart |
+| `PreCompact` | Before context compaction | Preserve critical information (modes, TODOs, plan anchors); restored post-compact via SessionStart |
 | `Stop` | Claude is about to stop | Persistent mode enforcement, code simplification |
 | `SessionEnd` | Session ends | Session data cleanup |
 
@@ -551,7 +551,7 @@ Project memory is a persistent store for project-level knowledge. It survives ac
 **Lifecycle integration:**
 - `SessionStart`: Load project memory and inject into context
 - `PostToolUse`: Extract project knowledge from tool results and save
-- `PreCompact`: Save project memory before context compaction
+- `PreCompact`: Save the state checkpoint before context compaction
 
 ### Session Scope
 

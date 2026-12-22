@@ -211,14 +211,6 @@ export declare function getSubscriptionInfo(): {
  */
 export declare function buildUserAgent(clientVersion?: string): string | undefined;
 /**
- * Build a synthetic UsageApiResponse from the `anthropic-ratelimit-unified-*`
- * response headers of a /v1/messages call. Header utilization is a 0..1 fraction
- * while the usage body (and parseUsageResponse) works in 0..100, so scale by 100.
- * Reset headers are unix epoch seconds. Returns null when neither window is
- * present. Exported for unit testing.
- */
-export declare function rateLimitHeadersToUsage(headers: Record<string, string | string[] | undefined>): UsageApiResponse | null;
-/**
  * Parse API response into RateLimits
  */
 export declare function parseUsageResponse(response: UsageApiResponse, options?: ParseUsageResponseOptions): RateLimits | null;
@@ -264,10 +256,14 @@ export declare function parseKimiResponse(response: KimiUsageResponse): RateLimi
  *   and the header is left off rather than guessed.
  * @param opts.skipWarmCache Skip metadata-only cache hits when credential identity
  *   must be verified before using the returned usage data.
+ * @param opts.refreshExpiredToken Refresh an expired OAuth token and write the
+ *   new token back to the credential store. Only the rate-limit monitor (`omc wait`)
+ *   sets it. The HUD never does: it reports an expired token as `auth` and leaves
+ *   refresh and write-back to Claude Code.
  */
 export declare function getUsage(opts?: {
     clientVersion?: string;
     skipWarmCache?: boolean;
+    refreshExpiredToken?: boolean;
 }): Promise<UsageResult>;
 export {};
-//# sourceMappingURL=usage-api.d.ts.map

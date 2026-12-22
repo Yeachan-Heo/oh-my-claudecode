@@ -49,4 +49,3 @@ export declare function recordContextPruningShadow(args: {
     /** Test hook: injected transport. */
     fetchFn?: typeof fetch;
 }): Promise<ResolveResult<string>>;
-//# sourceMappingURL=jev-shadow.d.ts.map

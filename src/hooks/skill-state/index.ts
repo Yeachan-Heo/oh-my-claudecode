@@ -47,8 +47,7 @@ import {
   writeModeState,
 } from '../../lib/mode-state-io.js';
 import {
-  resolveStatePath,
-  resolveSessionStatePath,
+  resolveSessionStatePaths,
 } from '../../lib/worktree-paths.js';
 import { readTrackingState, getStaleAgents } from '../subagent-tracker/index.js';
 
@@ -163,7 +162,7 @@ export function getSkillProtection(skillName: string, rawSkillName?: string): Sk
   }
   const normalized = skillName.toLowerCase().replace(/^oh-my-claudecode:/, '');
   if (RETIRED_SKILL_NAMES.has(normalized)) return 'none';
-  return SKILL_PROTECTION[normalized] ?? 'none';
+  return Object.hasOwn(SKILL_PROTECTION, normalized) ? SKILL_PROTECTION[normalized] : 'none';
 }
 
 export function getSkillConfig(skillName: string, rawSkillName?: string): SkillStateConfig {
@@ -344,6 +343,9 @@ export function upsertWorkflowSkillSlot(
     ...slotData,
     skill_name: normalized,
   };
+  if (typeof next.parent_skill === 'string') {
+    next.parent_skill = next.parent_skill.toLowerCase().replace(/^oh-my-claudecode:/, '');
+  }
 
   return {
     ...state,
@@ -439,7 +441,8 @@ export function resolveAuthoritativeWorkflowSkill(
 
   const isLiveAncestor = (name: string | null | undefined): boolean => {
     if (!name) return false;
-    const parent = state.active_skills[name];
+    const key = name.toLowerCase().replace(/^oh-my-claudecode:/, '');
+    const parent = Object.hasOwn(state.active_skills, key) ? state.active_skills[key] : undefined;
     return !!parent && !parent.completed_at;
   };
 
@@ -569,7 +572,7 @@ export function writeSkillActiveStateCopies(
   sessionId?: string,
   options?: WriteSkillActiveStateCopiesOptions,
 ): boolean {
-  const rootPath = resolveStatePath('skill-active', directory);
+  const rootPath = resolveSessionStatePaths('skill-active', undefined, directory).legacy;
 
   // Root defaults to the same payload as session. Explicit `null` deletes root.
   const rootState: SkillActiveStateV2 | null =
@@ -587,7 +590,7 @@ export function writeSkillActiveStateCopies(
   const writeSessionState = (): boolean => {
     if (!sessionId) return true;
     if (isEmptyV2(nextState)) {
-      return clearOwnedFile(resolveSessionStatePath(SKILL_ACTIVE_STATE_MODE, sessionId, directory));
+      return clearOwnedFile(resolveSessionStatePaths(SKILL_ACTIVE_STATE_MODE, sessionId, directory).sessionScoped);
     }
     return writeModeState(
       SKILL_ACTIVE_STATE_MODE,
@@ -610,10 +613,12 @@ export function writeSkillActiveStateCopies(
     }
 
     const transaction = withStateFileMutationLock(rootPath, () => {
+      // An unparsable root is treated as absent so the merge rebuilds it; failing
+      // here would leave the session copy already written and the copies diverged.
       let current: Record<string, unknown> | null = null;
       if (existsSync(rootPath)) {
         try { current = JSON.parse(readFileSync(rootPath, 'utf8')) as Record<string, unknown>; }
-        catch { return false; }
+        catch { current = null; }
       }
       const merged = mergeSharedSkillLedger(current, rootState, sessionId);
       if (isEmptyV2(merged)) {
@@ -732,9 +737,14 @@ export function isSkillStateStale(state: SkillActiveState): boolean {
   const startedAt = state.started_at
     ? new Date(state.started_at).getTime()
     : 0;
-  const mostRecent = Math.max(lastChecked, startedAt);
+  // An unparsable timestamp yields NaN; count it as no timestamp so the state
+  // is judged stale instead of never expiring.
+  const mostRecent = Math.max(
+    Number.isFinite(lastChecked) ? lastChecked : 0,
+    Number.isFinite(startedAt) ? startedAt : 0,
+  );
 
-  if (mostRecent === 0) return true;
+  if (mostRecent <= 0) return true;
 
   const age = Date.now() - mostRecent;
   return age > (state.stale_ttl_ms || 5 * 60 * 1000);
@@ -783,7 +793,7 @@ export function checkSkillActiveState(
   }
 
   // Orchestrators are allowed to go idle while delegated work is still active.
-  const trackingState = readTrackingState(directory);
+  const trackingState = readTrackingState(directory, sessionId);
   const staleIds = new Set(getStaleAgents(trackingState).map((a) => a.agent_id));
   const nonStaleRunning = trackingState.agents.filter(
     (a) => a.status === 'running' && !staleIds.has(a.agent_id),

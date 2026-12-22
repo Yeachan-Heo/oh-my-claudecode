@@ -226,6 +226,23 @@ function validateOutgoingContracts(descriptor, nodes, outgoing, issues) {
             }
             continue;
         }
+        if (node.kind === "human-ask") {
+            const fixedEdges = edges.filter((edge) => edge.kind === "fixed");
+            const timeoutEdges = edges.filter((edge) => edge.kind === "conditional" && edge.route === "timeout");
+            if (fixedEdges.length !== 1 ||
+                timeoutEdges.length > 1 ||
+                fixedEdges.length + timeoutEdges.length !== edges.length) {
+                issues.push(`human-ask node ${node.id} must have exactly one fixed outgoing edge and at most one conditional edge with route timeout`);
+            }
+            // Only the scheduler's node-result path arrives a branch token at a join;
+            // an answer or an expiry would create the join activation without a cohort.
+            for (const edge of edges) {
+                if (nodes.get(edge.to)?.kind === "join") {
+                    issues.push(`human-ask node ${node.id} must not point at join ${edge.to}: an answer or expiry would skip the join's branch accounting`);
+                }
+            }
+            continue;
+        }
         if (node.kind === "join") {
             if (edges.length !== 1 || edges[0].kind !== "fixed") {
                 issues.push(`join node ${node.id} must have exactly one fixed outgoing edge`);
@@ -269,6 +286,27 @@ function validateOutgoingContracts(descriptor, nodes, outgoing, issues) {
         }
         if (!nodes.has(edge.to)) {
             issues.push(`edge ${edge.id} references missing target node ${edge.to}`);
+        }
+    }
+}
+/** Field names unique; enum fields list values; publish names filepath fields only. */
+function validateHumanAskNode(node, issues) {
+    const names = duplicates(node.fields.map((field) => field.name));
+    if (names.length > 0) {
+        issues.push(`human-ask node ${node.id} repeats field name(s): ${names.join(", ")}`);
+    }
+    for (const field of node.fields) {
+        if (field.type === "enum" && field.values === undefined) {
+            issues.push(`human-ask node ${node.id} enum field ${field.name} needs values`);
+        }
+        if (field.type !== "enum" && field.values !== undefined) {
+            issues.push(`human-ask node ${node.id} field ${field.name} may list values only when it is an enum`);
+        }
+    }
+    const filepathFields = new Set(node.fields.filter((field) => field.type === "filepath").map((field) => field.name));
+    for (const name of node.publish ?? []) {
+        if (!filepathFields.has(name)) {
+            issues.push(`human-ask node ${node.id} publishes ${name}, which is not a filepath field`);
         }
     }
 }
@@ -425,6 +463,10 @@ function validateEntryEligibility(descriptor, nodes, regions, issues) {
  */
 export function validateGraphDescriptor(descriptor) {
     const issues = [];
+    for (const node of descriptor.nodes) {
+        if (node.kind === "human-ask")
+            validateHumanAskNode(node, issues);
+    }
     const repeatedNodeIds = duplicates(descriptor.nodes.map((node) => node.id));
     if (repeatedNodeIds.length > 0) {
         issues.push(`duplicate node ID(s): ${repeatedNodeIds.join(", ")}`);
@@ -541,7 +583,21 @@ export function parseGraphDescriptor(input) {
         ]);
     }
     const descriptor = validateGraphDescriptor(parseGraphDescriptorShape(input));
+    requireWaitsSwitch(descriptor);
     return deepFreeze(structuredClone(descriptor));
+}
+/**
+ * The switch gates creating a graph with a human-ask node (draft parse and seal). Reading a
+ * stored run does not need it: `omc graph status` and `gc` must classify a suspended run
+ * whatever the shell exports.
+ */
+function requireWaitsSwitch(descriptor) {
+    if (descriptor.nodes.some((node) => node.kind === "human-ask") &&
+        process.env.OMC_GRAPH_WAITS !== "1") {
+        throw new GraphDescriptorValidationError([
+            "human-ask nodes require OMC_GRAPH_WAITS=1",
+        ]);
+    }
 }
 /**
  * Sole draft → scheduler producer: strict parse → validate → compute hash →
@@ -555,6 +611,7 @@ export function sealGraphDescriptor(input) {
         ]);
     }
     const descriptor = validateGraphDescriptor(parseGraphDescriptorShape(input));
+    requireWaitsSwitch(descriptor);
     const sealed = {
         ...structuredClone(descriptor),
         descriptor_hash: computeDescriptorHash(descriptor),
@@ -617,4 +674,3 @@ export function isGraphDescriptor(input) {
         return false;
     }
 }
-//# sourceMappingURL=descriptor.js.map

@@ -523,6 +523,7 @@ export function checkConfigIssues() {
             'agentTiers',
             'setupCompleted',
             'setupVersion',
+            'pendingLegacyMigration',
             'stopHookCallbacks',
             'notifications',
             'notificationProfiles',
@@ -812,4 +813,3 @@ export async function doctorConflictsCommand(options) {
     console.log(formatReport(report, options.json ?? false));
     return report.hasConflicts ? 1 : 0;
 }
-//# sourceMappingURL=doctor-conflicts.js.map

@@ -112,4 +112,3 @@ export function renderSkillPipelineGuidance(skillName, pipeline) {
     }
     return lines.join('\n');
 }
-//# sourceMappingURL=skill-pipeline.js.map

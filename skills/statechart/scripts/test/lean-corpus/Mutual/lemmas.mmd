@@ -1,0 +1,20 @@
+---
+title: "main - lemmas"
+---
+flowchart TD
+  subgraph g0 ["Mutual definitions"]
+    n1["Every even step is reflexive.<br/>even_ge"]
+    n2["Every odd step is reflexive.<br/>odd_ge"]
+  end
+  n0("Combines both mutual theorems.<br/>main")
+  n0 --> n1
+  n0 --> n2
+  subgraph lg ["Legend"]
+    lg0["Theorem"]
+    lg1["Arrows mean uses"]
+  end
+  classDef target fill:#e8f2ff,stroke:#1680f3,stroke-width:2.5px,color:#0d4ea6
+  classDef note fill:#fafafa,stroke:#d4d4d8,stroke-width:1px,color:#52525b
+  class n0 target
+  class lg0 target
+  class lg1 note

@@ -8,9 +8,9 @@
 /** Verbosity levels for notification filtering (ordered most to least verbose) */
 export type VerbosityLevel = "verbose" | "agent" | "session" | "minimal";
 /** Events that can trigger notifications */
-export type NotificationEvent = "session-start" | "session-stop" | "session-end" | "session-idle" | "ask-user-question" | "agent-call" | "approval-request";
+export type NotificationEvent = "session-start" | "session-end" | "session-idle" | "ask-user-question" | "agent-call" | "approval-request" | "compact-start" | "human-ask" | "cron-output";
 /** Supported notification platforms */
-export type NotificationPlatform = "discord" | "discord-bot" | "telegram" | "slack" | "slack-bot" | "webhook";
+export type NotificationPlatform = "discord" | "discord-bot" | "telegram" | "slack" | "slack-bot" | "feishu" | "webhook";
 /** Discord webhook configuration */
 export interface DiscordNotificationConfig {
     enabled: boolean;
@@ -67,6 +67,22 @@ export interface SlackBotNotificationConfig {
     /** Optional mention to prepend to messages */
     mention?: string;
 }
+/** Feishu / Lark bot configuration (app credentials, one group chat; enabled only with OMC_FEISHU=1) */
+export interface FeishuNotificationConfig {
+    enabled: boolean;
+    /** App ID (or env var: OMC_FEISHU_APP_ID) */
+    appId?: string;
+    /** App secret (or env var: OMC_FEISHU_APP_SECRET) */
+    appSecret?: string;
+    /** Group chat ID, oc_... (or env var: OMC_FEISHU_CHAT_ID) */
+    chatId?: string;
+    /** "feishu" (open.feishu.cn) or "lark" (open.larksuite.com); default "feishu" */
+    domain?: "feishu" | "lark";
+    /** Open IDs (ou_...) allowed to inject replies; empty rejects all (or env var: OMC_FEISHU_AUTHORIZED_OPEN_IDS) */
+    authorizedOpenIds?: string[];
+    /** Optional text prepended to messages */
+    mention?: string;
+}
 /** Generic webhook configuration */
 export interface AskUserQuestionOption {
     label: string;
@@ -91,7 +107,7 @@ export interface WebhookNotificationConfig {
     method?: "POST" | "PUT";
 }
 /** Platform config union */
-export type PlatformConfig = DiscordNotificationConfig | DiscordBotNotificationConfig | TelegramNotificationConfig | SlackNotificationConfig | SlackBotNotificationConfig | WebhookNotificationConfig;
+export type PlatformConfig = DiscordNotificationConfig | DiscordBotNotificationConfig | TelegramNotificationConfig | SlackNotificationConfig | SlackBotNotificationConfig | FeishuNotificationConfig | WebhookNotificationConfig;
 /** Per-event notification configuration */
 export interface EventNotificationConfig {
     /** Whether this event triggers notifications */
@@ -102,6 +118,7 @@ export interface EventNotificationConfig {
     telegram?: TelegramNotificationConfig;
     slack?: SlackNotificationConfig;
     "slack-bot"?: SlackBotNotificationConfig;
+    feishu?: FeishuNotificationConfig;
     webhook?: WebhookNotificationConfig;
 }
 /** Top-level notification configuration (stored in .omc-config.json) */
@@ -118,16 +135,21 @@ export interface NotificationConfig {
     telegram?: TelegramNotificationConfig;
     slack?: SlackNotificationConfig;
     "slack-bot"?: SlackBotNotificationConfig;
+    feishu?: FeishuNotificationConfig;
     webhook?: WebhookNotificationConfig;
     /** Per-event configuration */
     events?: {
         "session-start"?: EventNotificationConfig;
+        /** Legacy key: no runtime path emits this event; still read to start the reply listener */
         "session-stop"?: EventNotificationConfig;
         "session-end"?: EventNotificationConfig;
         "session-idle"?: EventNotificationConfig;
         "ask-user-question"?: EventNotificationConfig;
         "agent-call"?: EventNotificationConfig;
         "approval-request"?: EventNotificationConfig;
+        "compact-start"?: EventNotificationConfig;
+        "human-ask"?: EventNotificationConfig;
+        "cron-output"?: EventNotificationConfig;
     };
 }
 /** Payload sent with each notification */
@@ -164,6 +186,8 @@ export interface NotificationPayload {
     iteration?: number;
     /** Max iterations (for stop events) */
     maxIterations?: number;
+    /** Trigger of a compaction (compact-start), as the host reports it */
+    compactTrigger?: "manual" | "auto";
     /** Approval-gate correlation for approval-request events */
     approval?: {
         /** Absolute runs root holding the run directory */
@@ -185,6 +209,8 @@ export interface NotificationPayload {
     agentName?: string;
     /** Agent type for agent-call events (e.g., "oh-my-claudecode:executor") */
     agentType?: string;
+    /** Output of a scheduled cron script (for cron-output events) */
+    cronOutput?: string;
     /** Captured tmux pane content (last N lines) */
     tmuxTail?: string;
     /** Max meaningful lines to display from tmux tail */
@@ -228,55 +254,3 @@ export interface ReplyConfig {
     /** Authorized Slack user IDs (empty = all channel users allowed) */
     authorizedSlackUserIds: string[];
 }
-/** Type of custom integration */
-export type CustomIntegrationType = 'webhook' | 'cli';
-/** Configuration for webhook-based custom integrations */
-export interface WebhookIntegrationConfig {
-    /** Webhook URL (must be HTTPS for production) */
-    url: string;
-    /** HTTP method */
-    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-    /** HTTP headers to include */
-    headers: Record<string, string>;
-    /** Body template with {{variable}} interpolation */
-    bodyTemplate: string;
-    /** Timeout in milliseconds (1000-60000) */
-    timeout: number;
-}
-/** Configuration for CLI-based custom integrations */
-export interface CliIntegrationConfig {
-    /** Command to execute (single executable, no spaces) */
-    command: string;
-    /** Arguments array (supports {{variable}} interpolation) */
-    args: string[];
-    /** Timeout in milliseconds (1000-60000) */
-    timeout: number;
-}
-/** Custom integration definition */
-export interface CustomIntegration {
-    /** Unique identifier for this integration (alphanumeric with hyphens/underscores) */
-    id: string;
-    /** Integration type: webhook or cli */
-    type: CustomIntegrationType;
-    /** Preset name if created from a preset (openclaw, n8n, etc.) */
-    preset?: string;
-    /** Whether this integration is enabled */
-    enabled: boolean;
-    /** Type-specific configuration */
-    config: WebhookIntegrationConfig | CliIntegrationConfig;
-    /** Events that trigger this integration */
-    events: NotificationEvent[];
-}
-/** Custom integrations configuration section */
-export interface CustomIntegrationsConfig {
-    /** Global enable/disable for all custom integrations */
-    enabled: boolean;
-    /** List of custom integrations */
-    integrations: CustomIntegration[];
-}
-/** Extended notification config including custom integrations */
-export interface ExtendedNotificationConfig extends NotificationConfig {
-    /** Custom webhook/CLI integrations (new in notification refactor) */
-    customIntegrations?: CustomIntegrationsConfig;
-}
-//# sourceMappingURL=types.d.ts.map

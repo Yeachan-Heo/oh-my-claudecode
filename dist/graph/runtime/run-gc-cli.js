@@ -74,4 +74,3 @@ export function runGraphGc(args, env, out, err, deps = {}) {
     out.write(args.json ? `${JSON.stringify(result, null, 2)}\n` : `${formatText(result)}\n`);
     return result.summary.failed > 0 || result.summary.repair_failed > 0 ? 1 : 0;
 }
-//# sourceMappingURL=run-gc-cli.js.map

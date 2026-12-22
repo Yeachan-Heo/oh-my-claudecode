@@ -48,4 +48,3 @@ export declare function wakeGateway(gatewayName: string, gatewayConfig: OpenClaw
  * values are shell-escaped before interpolation to prevent injection.
  */
 export declare function wakeCommandGateway(gatewayName: string, gatewayConfig: OpenClawCommandGatewayConfig, variables: Record<string, string | undefined>, payload?: OpenClawPayload): Promise<OpenClawResult>;
-//# sourceMappingURL=dispatcher.d.ts.map

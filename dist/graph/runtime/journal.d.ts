@@ -41,4 +41,3 @@ export declare class FileJournal implements Journal {
     private runDir;
     readAll(): Promise<readonly JournalRecord[]>;
 }
-//# sourceMappingURL=journal.d.ts.map

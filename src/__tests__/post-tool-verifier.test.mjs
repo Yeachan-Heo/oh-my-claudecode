@@ -151,10 +151,10 @@ function writeRalplanStateFixture(tempDir, sessionId, overrides = {}) {
 describe('session statistics keyed by payload ids (plain keys)', () => {
   const IDS = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'];
   // Runs one hook process per tool name, so the later calls read the statistics the earlier ones wrote.
-  const recordCalls = (tempDir, sessionId, tools) => {
+  const recordCalls = (tempDir, sessionId, tools, extraEnv = {}) => {
     const configDir = join(tempDir, '.claude');
     mkdirSync(configDir, { recursive: true });
-    const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir };
+    const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, ...extraEnv };
     for (const toolName of tools) {
       runPostToolVerifier(
         { session_id: sessionId, cwd: tempDir, tool_name: toolName, tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' },
@@ -188,6 +188,46 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
       expect(session.total_calls).toBe(2);
       expect(session.tool_counts['__proto__']).toBe(1);
       expect(session.tool_counts.Read).toBe(1);
+    });
+  });
+
+  it('records the project root (cwd of the hook payload) with the statistics of each session with OMC_TOOLPRUNE=propose', () => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, 'session-in-project', ['Read'], { OMC_TOOLPRUNE: 'propose' });
+      expect(saved.sessions['session-in-project']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
+  it('keeps the project of a session whose later calls ran in a subdirectory after a cd (OMC_TOOLPRUNE=propose)', () => {
+    withTempDir((tempDir) => {
+      const configDir = join(tempDir, '.claude');
+      mkdirSync(join(tempDir, 'src'), { recursive: true });
+      const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, OMC_TOOLPRUNE: 'propose', CLAUDE_PROJECT_DIR: '' };
+      const call = (cwd) => runPostToolVerifier({ session_id: 'session-moved', cwd, tool_name: 'Read', tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' }, env);
+      call(tempDir);
+      call(join(tempDir, 'src'));
+      const saved = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+      expect(saved.sessions['session-moved']).toMatchObject({ project: tempDir, total_calls: 2 });
+    });
+  });
+
+  it('takes the project from CLAUDE_PROJECT_DIR when the hook runs in a subdirectory (OMC_TOOLPRUNE=propose)', () => {
+    withTempDir((tempDir) => {
+      const configDir = join(tempDir, '.claude');
+      const sub = join(tempDir, 'src');
+      mkdirSync(sub, { recursive: true });
+      const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, OMC_TOOLPRUNE: 'propose', CLAUDE_PROJECT_DIR: tempDir };
+      runPostToolVerifier({ session_id: 'session-sub-first', cwd: sub, tool_name: 'Read', tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' }, env);
+      const saved = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+      expect(saved.sessions['session-sub-first']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
+  it('writes no project path into the statistics with OMC_TOOLPRUNE unset', () => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, 'session-no-project', ['Read']);
+      expect(saved.sessions['session-no-project']).toMatchObject({ total_calls: 1 });
+      expect(saved.sessions['session-no-project']).not.toHaveProperty('project');
     });
   });
 
@@ -1521,5 +1561,184 @@ describe('headings inside <remember> notes in the template hook', () => {
 
     expect(pattern('templates/hooks/post-tool-use.mjs')).toBeTruthy();
     expect(pattern('templates/hooks/post-tool-use.mjs')).toBe(pattern('src/hooks/notepad/index.ts'));
+  });
+});
+
+describe('Agent is handled like Task', () => {
+  it.each(['Task', 'Agent'])('%s launched in the background reports the launch', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore', run_in_background: true },
+      tool_response: 'ok',
+      session_id: `agent-bg-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['Task', 'Agent'])('%s output over the analysis limit is clipped', (toolName) => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: `ok:${'x'.repeat(5000)}`,
+        session_id: `agent-clip-${toolName}`,
+        cwd: process.cwd(),
+      },
+      {
+        OMC_AGENT_OUTPUT_ANALYSIS_LIMIT: '300',
+        OMC_AGENT_OUTPUT_SUMMARY_LIMIT: '90',
+      },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Agent result stream clipped');
+  });
+
+  it.each(['Task', 'Agent'])('%s output with a <remember> tag is written to the notepad', (toolName) => {
+    withTempDir((tempDir) => {
+      runPostToolVerifier({
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: '<remember priority>keep this rule</remember><remember>second note</remember>',
+        session_id: `agent-remember-${toolName}`,
+        cwd: tempDir,
+      });
+
+      const [priority, working] = readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8').split('## Working Memory');
+      expect(priority).toContain('## Priority Context');
+      expect(priority).toContain('keep this rule');
+      expect(working).toContain('second note');
+    });
+  });
+
+  it.each(['Task', 'Agent'])('%s near the context threshold gets the preemptive warning', (toolName) => {
+    withTempDir((tempDir) => {
+      const transcriptPath = join(tempDir, 'transcript.jsonl');
+      writeFileSync(
+        transcriptPath,
+        `${JSON.stringify({ message: { usage: { input_tokens: 72, context_window: 100 } } })}\n`,
+      );
+
+      const out = runPostToolVerifier(
+        {
+          cwd: tempDir,
+          transcript_path: transcriptPath,
+          tool_name: toolName,
+          tool_input: {},
+          tool_response: 'ok',
+          session_id: `agent-preemptive-${toolName}`,
+        },
+        {
+          OMC_QUIET: '2',
+          OMC_PREEMPTIVE_COMPACTION_WARNING_PERCENT: '70',
+          OMC_PREEMPTIVE_COMPACTION_CRITICAL_PERCENT: '90',
+        },
+      );
+
+      expect(out.hookSpecificOutput?.additionalContext).toContain('[OMC WARNING] Context at 72%');
+    });
+  });
+
+  it.each(['task', 'agent'])('%s lowercase is handled for background launches', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore', run_in_background: true },
+      tool_response: 'ok',
+      session_id: `agent-lower-bg-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['task', 'agent'])('%s lowercase output over the analysis limit is clipped', (toolName) => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: `ok:${'x'.repeat(5000)}`,
+        session_id: `agent-lower-clip-${toolName}`,
+        cwd: process.cwd(),
+      },
+      {
+        OMC_AGENT_OUTPUT_ANALYSIS_LIMIT: '300',
+        OMC_AGENT_OUTPUT_SUMMARY_LIMIT: '90',
+      },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Agent result stream clipped');
+  });
+
+  it.each(['task', 'agent'])('%s lowercase output with a <remember> tag is written to the notepad', (toolName) => {
+    withTempDir((tempDir) => {
+      runPostToolVerifier({
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: `<remember>lower-${toolName}</remember>`,
+        session_id: `agent-lower-remember-${toolName}`,
+        cwd: tempDir,
+      });
+
+      expect(readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8')).toContain(`lower-${toolName}`);
+    });
+  });
+
+  it.each(['Task', 'Agent'])('%s reports a background launch announced in the tool response', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore' },
+      tool_response: 'Async agent launched successfully\nagentId: a8de3dd',
+      session_id: `agent-announce-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['Task', 'Agent'])('%s structured background response with run_in_background reports the launch', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore', run_in_background: true },
+      tool_response: { status: 'async_launched', content: [{ type: 'text', text: 'ok' }] },
+      session_id: `agent-structured-bg-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['Task', 'Agent'])('%s error output reports delegation failure', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore' },
+      tool_response: 'error: delegation refused',
+      session_id: `agent-fail-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Task delegation failed');
+  });
+
+  it('handles camelCase payload fields and distinct tool_use_id payloads', () => {
+    for (const toolUseId of ['toolu_agent_a', 'toolu_agent_b']) {
+      const out = runPostToolVerifier({
+        toolName: 'Agent',
+        toolInput: { description: 'explore', run_in_background: true },
+        toolOutput: 'ok',
+        sessionId: 'agent-concurrent-ids',
+        tool_use_id: toolUseId,
+      });
+
+      expect(out.hookSpecificOutput?.additionalContext).toContain('Background task launched');
+    }
+  });
+});
+
+describe('Bash tool name is matched without regard to letter case (review finding, issue #20)', () => {
+  it.each(['Bash', 'bash'])('%s failure with a non-zero exit reports the failure reminder', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { command: 'git status' },
+      tool_response: 'Error: Exit code 1\nfatal: not a git repository',
+      session_id: `bash-case-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Command failed. Please investigate the error and fix before continuing.');
   });
 });

@@ -14,9 +14,8 @@ export interface DetectedKeyword {
     position: number;
 }
 /**
- * Priority order for keyword detection. Exported so the shadow judgment
- * points (jev-shadow.ts) can derive their criteria from the same constants
- * the detector emits.
+ * Priority order for keyword detection. The skill-trigger criteria list in the
+ * judgment-point registry is checked against it (points-registry-parity test).
  */
 export declare const KEYWORD_PRIORITY: KeywordType[];
 export declare function isRetiredWorkflowSlashInvocation(text: string): boolean;
@@ -132,6 +131,12 @@ export declare const EXECUTION_GATE_KEYWORDS: Set<KeywordType>;
  */
 export declare function isUnderspecifiedForExecution(text: string): boolean;
 /**
+ * Text the ralplan gate's specificity check reads. Fenced blocks are removed, but
+ * single-backtick spans keep their inner text, so a path or symbol quoted in
+ * inline code still counts as an anchor. Keyword detection uses removeCodeBlocks.
+ */
+export declare function sanitizeForRalplanGate(text: string): string;
+/**
  * Apply the ralplan-first gate (issue #997): if execution keywords are present
  * but the prompt is underspecified, redirect to ralplan.
  *
@@ -143,4 +148,3 @@ export declare function applyRalplanGate(keywords: KeywordType[], text: string):
     gatedKeywords: KeywordType[];
 };
 export {};
-//# sourceMappingURL=index.d.ts.map

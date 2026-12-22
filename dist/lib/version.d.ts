@@ -27,4 +27,3 @@ export declare function getRuntimePackageVersion(): string;
  * never block rendering.
  */
 export declare function isRuntimePackageLocal(): boolean;
-//# sourceMappingURL=version.d.ts.map

@@ -7,7 +7,7 @@
  * Events are appended to: .omc/state/agent-replay-{sessionId}.jsonl
  */
 
-import { existsSync, appendFileSync, readFileSync, mkdirSync, statSync } from 'fs';
+import { existsSync, appendFileSync, readFileSync, mkdirSync, statSync, openSync, readSync, closeSync } from 'fs';
 import { join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 
@@ -20,11 +20,13 @@ export type ReplayEventType =
   | 'file_touch' | 'intervention' | 'error'
   | 'hook_fire' | 'hook_result'
   | 'keyword_detected' | 'skill_activated' | 'skill_invoked'
-  | 'mode_change';
+  | 'mode_change' | 'tool_error';
 
 export interface ReplayEvent {
   /** Seconds since session start */
   t: number;
+  /** Session epoch in ms; written on the first event of a replay file only */
+  epoch_ms?: number;
   /** Agent ID (short) */
   agent: string;
   /** Agent type (without prefix) */
@@ -54,6 +56,10 @@ export interface ReplayEvent {
     worktree_root: string;
     truncated: boolean;
   };
+  /** Token usage of a stopped agent, from its transcript. */
+  tokens?: ReplayTokens;
+  /** Set when the token total is above OMC_SUBAGENT_TOKEN_LIMIT. */
+  token_limit_exceeded?: boolean;
   /** Hook name (e.g., "keyword-detector") */
   hook?: string;
   /** Claude Code event (e.g., "UserPromptSubmit") */
@@ -72,6 +78,12 @@ export interface ReplayEvent {
   context_injected?: boolean;
   /** Injected context size (bytes) */
   context_length?: number;
+  /** Class of a failed tool call (tool_error events, scripts/lib/tool-error-class.mjs) */
+  error_class?: string;
+  /** Subclass of a Bash or PowerShell error from shell-checks (tool_error events) */
+  shell_class?: string;
+  /** Masked, one-line excerpt of the error text (tool_error events) */
+  error_excerpt?: string;
 }
 
 export interface AgentBreakdown {
@@ -92,6 +104,14 @@ export interface ReplaySummary {
   agents_untracked_stops?: number;
   /** Number of agent stops that left a dirty worktree behind (#3663). */
   dirty_worktrees?: number;
+  /** Token total of each agent stop that has a transcript total. */
+  agent_tokens?: Array<{
+    agent: string;
+    agent_type: string;
+    total_tokens: number;
+    partial?: boolean;
+    token_limit_exceeded?: boolean;
+  }>;
   tool_summary: Record<string, { count: number; total_ms: number; avg_ms: number; max_ms: number }>;
   bottlenecks: Array<{ tool: string; agent: string; avg_ms: number }>;
   timeline_range: { start: number; end: number };
@@ -104,6 +124,12 @@ export interface ReplaySummary {
   agent_breakdown?: AgentBreakdown[];
   cycle_count?: number;
   cycle_pattern?: string;
+  /** Failed tool calls of the session (tool_error events), counted per class and per tool. */
+  tool_errors?: {
+    total: number;
+    by_class: Record<string, number>;
+    by_tool: Record<string, number>;
+  };
 }
 
 // ============================================================================
@@ -113,12 +139,21 @@ export interface ReplaySummary {
 const REPLAY_PREFIX = 'agent-replay-';
 const MAX_REPLAY_SIZE_BYTES = 5 * 1024 * 1024; // 5MB per session
 
-// Session start time cache (per session)
+// Session epoch cache (per session, per process). Hooks run in separate processes,
+// so the replay file itself is the durable source (see readSessionEpoch).
 const sessionStartTimes = new Map<string, number>();
 
 // ============================================================================
 // Core Functions
 // ============================================================================
+
+/**
+ * Name of a session's replay log. The id is sanitized to prevent path traversal.
+ */
+export function replayFileName(sessionId: string): string {
+  const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `${REPLAY_PREFIX}${safeId}.jsonl`;
+}
 
 /**
  * Get the replay file path for a session
@@ -128,27 +163,38 @@ export function getReplayFilePath(directory: string, sessionId: string): string 
   if (!existsSync(stateDir)) {
     mkdirSync(stateDir, { recursive: true });
   }
-  // Sanitize sessionId to prevent path traversal
-  const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return join(stateDir, `${REPLAY_PREFIX}${safeId}.jsonl`);
+  return join(stateDir, replayFileName(sessionId));
 }
 
 /**
- * Get or initialize the session start time
+ * Read the session epoch (ms) that the first event of a replay file carries
  */
-function getSessionStartTime(sessionId: string): number {
-  if (!sessionStartTimes.has(sessionId)) {
-    sessionStartTimes.set(sessionId, Date.now());
+function readSessionEpoch(filePath: string): number | undefined {
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const head = Buffer.alloc(64);
+      const bytes = readSync(fd, head, 0, head.length, 0);
+      const match = /^\{"epoch_ms":(\d+)/.exec(head.toString('utf-8', 0, bytes));
+      return match ? Number(match[1]) : undefined;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
   }
-  return sessionStartTimes.get(sessionId)!;
 }
 
 /**
- * Calculate elapsed time in seconds since session start
+ * Get the session epoch (ms): cached in this process, else read from the replay file
  */
-function getElapsedSeconds(sessionId: string): number {
-  const start = getSessionStartTime(sessionId);
-  return Math.round((Date.now() - start) / 100) / 10; // 0.1s precision
+function getSessionStartTime(sessionId: string, filePath: string): number {
+  let start = sessionStartTimes.get(sessionId);
+  if (start === undefined) {
+    start = readSessionEpoch(filePath) ?? Date.now();
+    sessionStartTimes.set(sessionId, start);
+  }
+  return start;
 }
 
 /**
@@ -161,17 +207,23 @@ export function appendReplayEvent(
 ): void {
   try {
     const filePath = getReplayFilePath(directory, sessionId);
+    const isFirstEvent = !existsSync(filePath);
 
     // Check file size limit
-    if (existsSync(filePath)) {
+    if (!isFirstEvent) {
       try {
         const stats = statSync(filePath);
         if (stats.size > MAX_REPLAY_SIZE_BYTES) return;
       } catch { /* continue */ }
     }
 
+    // The first event of a file records the session epoch for later hook processes
+    const epochMs = isFirstEvent ? Date.now() : getSessionStartTime(sessionId, filePath);
+    if (isFirstEvent) sessionStartTimes.set(sessionId, epochMs);
+
     const replayEvent: ReplayEvent = {
-      t: getElapsedSeconds(sessionId),
+      ...(isFirstEvent ? { epoch_ms: epochMs } : {}),
+      t: Math.round((Date.now() - epochMs) / 100) / 10, // 0.1s precision
       ...event,
     };
 
@@ -211,6 +263,17 @@ export function recordAgentStart(
   });
 }
 
+export interface ReplayTokens {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  /** Sum of the four buckets. */
+  total_tokens: number;
+  /** The total is a lower bound. */
+  partial?: boolean;
+}
+
 export interface AgentStopReplayMetadata {
   synthetic?: boolean;
   telemetry_status?: "unmatched_stop";
@@ -223,6 +286,8 @@ export interface AgentStopReplayMetadata {
     worktree_root: string;
     truncated: boolean;
   };
+  tokens?: ReplayTokens;
+  token_limit_exceeded?: boolean;
 }
 
 /**
@@ -247,6 +312,8 @@ export function recordAgentStop(
     telemetry_status: metadata?.telemetry_status,
     reason: metadata?.reason,
     dirty_worktree: metadata?.dirty_worktree,
+    tokens: metadata?.tokens,
+    token_limit_exceeded: metadata?.token_limit_exceeded,
   });
 }
 
@@ -332,29 +399,37 @@ export function readReplayEvents(directory: string, sessionId: string): ReplayEv
  * Detect repeating cycles in an agent type sequence.
  * E.g., [planner, critic, planner, critic] → 2 cycles of "planner/critic"
  * Tries pattern lengths from 2 up to half the sequence length.
+ * Opt-in OMC_REPLAY_CYCLE_RECENT_200=1: search only the last 200 entries and try every start
+ * offset. Every offset costs O(n^3) in total, so the window keeps a long session from stalling the hook.
+ * Default: only patterns that start at the first entry, over the whole sequence (as on dev).
  */
-export function detectCycles(sequence: string[]): { cycles: number; pattern: string } {
+export function detectCycles(fullSequence: string[]): { cycles: number; pattern: string } {
+  const recent = process.env.OMC_REPLAY_CYCLE_RECENT_200 === '1';
+  const sequence = recent ? fullSequence.slice(-200) : fullSequence;
   if (sequence.length < 2) return { cycles: 0, pattern: '' };
 
   // Try pattern lengths from 2 to half the sequence
   for (let patLen = 2; patLen <= Math.floor(sequence.length / 2); patLen++) {
-    const candidate = sequence.slice(0, patLen);
-    let fullCycles = 0;
+    const lastStart = recent ? sequence.length - 2 * patLen : 0;
+    for (let start = 0; start <= lastStart; start++) {
+      const candidate = sequence.slice(start, start + patLen);
+      let fullCycles = 0;
 
-    for (let i = 0; i + patLen <= sequence.length; i += patLen) {
-      const chunk = sequence.slice(i, i + patLen);
-      if (chunk.every((v, idx) => v === candidate[idx])) {
-        fullCycles++;
-      } else {
-        break;
+      for (let i = start; i + patLen <= sequence.length; i += patLen) {
+        const chunk = sequence.slice(i, i + patLen);
+        if (chunk.every((v, idx) => v === candidate[idx])) {
+          fullCycles++;
+        } else {
+          break;
+        }
       }
-    }
 
-    if (fullCycles >= 2) {
-      return {
-        cycles: fullCycles,
-        pattern: candidate.join('/'),
-      };
+      if (fullCycles >= 2) {
+        return {
+          cycles: fullCycles,
+          pattern: candidate.join('/'),
+        };
+      }
     }
   }
 
@@ -374,7 +449,7 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
     agents_spawned: 0,
     agents_completed: 0,
     agents_failed: 0,
-    tool_summary: {},
+    tool_summary: Object.create(null),
     bottlenecks: [],
     timeline_range: { start: 0, end: 0 },
     files_touched: [],
@@ -387,6 +462,12 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
   summary.duration_seconds = summary.timeline_range.end - summary.timeline_range.start;
 
   const filesSet = new Set<string>();
+  // Null-prototype maps: tool and class names come from the replay file and may be e.g. "constructor"
+  const toolErrors = {
+    total: 0,
+    by_class: Object.create(null) as Record<string, number>,
+    by_tool: Object.create(null) as Record<string, number>,
+  };
   const agentToolTimings = new Map<string, Map<string, number[]>>();
   // Track agent types for breakdown and cycle detection
   const agentTypeStats = new Map<string, { count: number; total_ms: number; models: Set<string> }>();
@@ -415,6 +496,15 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
         if (event.dirty_worktree) {
           summary.dirty_worktrees = (summary.dirty_worktrees || 0) + 1;
         }
+        if (event.tokens) {
+          (summary.agent_tokens ??= []).push({
+            agent: event.agent,
+            agent_type: event.agent_type || "unknown",
+            total_tokens: event.tokens.total_tokens,
+            ...(event.tokens.partial ? { partial: true } : {}),
+            ...(event.token_limit_exceeded ? { token_limit_exceeded: true } : {}),
+          });
+        }
         if (event.synthetic || event.telemetry_status === 'unmatched_stop') {
           summary.agents_untracked_stops = (summary.agents_untracked_stops || 0) + 1;
           break;
@@ -433,14 +523,14 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
           }
           const ts = summary.tool_summary[event.tool];
           ts.count++;
-          if (event.duration_ms) {
+          if (typeof event.duration_ms === 'number') {
             ts.total_ms += event.duration_ms;
             ts.max_ms = Math.max(ts.max_ms, event.duration_ms);
             ts.avg_ms = Math.round(ts.total_ms / ts.count);
           }
 
           // Track per-agent tool timings for bottleneck analysis
-          if (event.agent && event.duration_ms) {
+          if (event.agent && typeof event.duration_ms === 'number') {
             if (!agentToolTimings.has(event.agent)) {
               agentToolTimings.set(event.agent, new Map());
             }
@@ -454,6 +544,11 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
         break;
       case 'file_touch':
         if (event.file) filesSet.add(event.file);
+        break;
+      case 'tool_error':
+        toolErrors.total++;
+        if (event.error_class) toolErrors.by_class[event.error_class] = (toolErrors.by_class[event.error_class] ?? 0) + 1;
+        if (event.tool) toolErrors.by_tool[event.tool] = (toolErrors.by_tool[event.tool] ?? 0) + 1;
         break;
       case 'hook_fire':
         if (!summary.hooks_fired) summary.hooks_fired = 0;
@@ -487,6 +582,7 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
   }
 
   summary.files_touched = Array.from(filesSet);
+  if (toolErrors.total > 0) summary.tool_errors = toolErrors;
 
   // Build agent breakdown
   if (agentTypeStats.size > 0) {

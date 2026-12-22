@@ -126,6 +126,48 @@ describe('git-master agent prompt', () => {
   });
 });
 
+// A content test, not a behaviour test: it reads the prompt text and asserts that a dead reference and a contradiction are gone.
+describe('executor and git-master agent prompts: dead reference and contradiction', () => {
+  const executor = read('agents/executor.md');
+
+  test('neither prompt cites the wrapWithPreamble helper, which src/agents/preamble.ts does not define', () => {
+    for (const text of [executor, read('agents/git-master.md')]) {
+      expect(text).not.toContain('wrapWithPreamble');
+      expect(text).not.toContain('src/agents/preamble.ts');
+    }
+  });
+
+  test('executor does not say it works without sub-agents while the same prompt tells it to spawn them', () => {
+    expect(executor).not.toContain('without spawning sub-agents');
+    expect(executor).toContain('spawn a Claude Task agent');
+  });
+
+  test('executor names the task list instead of the TodoWrite tool', () => {
+    expect(executor).not.toContain('TodoWrite');
+    expect(executor).toContain('task list');
+  });
+});
+
+// The marker `verification: parent` is the only trigger that hands the build and the full suite to the parent. Without it the
+// executor verifies as before. Each unconditional verification line carries the exception on the same line.
+describe('executor verification handed to the parent by the verification: parent marker', () => {
+  const executor = read('agents/executor.md');
+
+  test('executor names the marker, the delegated output format and the exact commands it leaves to the parent', () => {
+    expect(executor).toContain('verification: parent');
+    expect(executor).toContain('Verification: delegated to parent');
+    expect(executor).toContain('Do not run the full build or the full test suite.');
+  });
+
+  test('the three unconditional verification lines carry the marker exception on the same line', () => {
+    for (const phrase of ['full verification suite', 'always show fresh build/test output', 'Did I verify with fresh build/test output']) {
+      const lines = executor.split('\n').filter((l) => l.includes(phrase));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('verification: parent');
+    }
+  });
+});
+
 describe('reviewer and architect agent prompts', () => {
   test('architect defines the architectStatus values CLEAR, WATCH and BLOCK', () => {
     const text = read('agents/architect.md');
@@ -303,17 +345,17 @@ describe('omc-doctor skill', () => {
     expect(fix).toContain('`STALE_THRESHOLD_MS` in `src/utils/paths.ts`');
     expect(fix).toContain('it is left in place and reported');
     // The stale-cache section applies the same rule through its reference to the guard of the first section.
-    expect(section(text, 'Fix: Stale Cache')).toContain('the 10-minute freshness rule with its other limits');
+    expect(guideSection(guide, 'fix-stale-cache')).toContain('the 10-minute freshness rule with its other limits');
   });
 
   test('cache fix sections state the no-prune rule and keep pinned versions', () => {
     const outdated = section(text, 'Fix: Outdated Plugin');
-    const stale = section(text, 'Fix: Stale Cache');
+    const stale = guideSection(guide, 'fix-stale-cache');
     expect(outdated).toContain(NO_PRUNE_RULE);
     expect(stale).toContain(NO_PRUNE_RULE);
     expect(outdated).toContain('Diagnostics do not authorize removal or setup changes');
     expect(stale).toContain('Diagnostics do not authorize removal or setup changes');
-    expect(stale).toContain('Everything the **Cache guard** of "Fix: Outdated Plugin" above says applies to the command below unchanged');
+    expect(stale).toContain('Everything the **Cache guard** of "Fix: Outdated Plugin" in the skill says applies to the command of this section unchanged');
     expect(stale).toContain('Move aside only unprotected versions, and report the protected versions kept.');
     expect(outdated).toContain('If every cached version is protected, move nothing and report the protection instead of running the command below.');
     expect(outdated).toContain('installed_plugins.json');
@@ -322,15 +364,16 @@ describe('omc-doctor skill', () => {
 
   test('the cache guard names every protection source and the fail-closed rule once, and the stale-cache section applies it', () => {
     // One place holds the rule: the stale-cache section points at it and lists what it covers.
-    const stale = section(text, 'Fix: Stale Cache');
+    const stale = guideSection(guide, 'fix-stale-cache');
     for (const covered of ['the protection sources', 'the pins in `installed_plugins.json`', 'the `installPath` of other plugins', 'the plugin root variables', 'the occupancy records', 'every link on the way', 'the fail-closed refusals with exit code 1', 'the unreadable and missing cache directories']) expect(stale).toContain(covered);
     const fix = guardOfOutdated();
     expect(fix).toContain('by `version` or by `installPath`');
     expect(fix).toContain('.omc/cache-occupancy/');
     expect(fix).toContain('Paths are compared after resolving symlinks one link at a time, and every link on the way is protected');
     expect(fix).toContain('more than 40 links or a loop counts as unresolvable');
-    expect(fix).toContain('a record is ignored only when its owner is proven gone');
-    expect(fix).toContain('an old date alone never ignores a record, and this command never deletes one');
+    expect(fix).toContain('a local record is ignored only when its owner is proven gone');
+    expect(fix).toContain('is ignored only once its `updatedAt` is more than 30 days old');
+    expect(fix).toContain('an old date alone never ignores a local record, and this command never deletes one');
     expect(fix).toContain('the `installPath` of any other plugin or `OMC_PLUGIN_ROOT` or `CLAUDE_PLUGIN_ROOT` points into it');
     expect(fix).toContain('`OMC_PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT` naming different directories');
     expect(fix).toContain('the two variables are compared after resolving links and by filesystem identity');
@@ -351,11 +394,10 @@ describe('omc-doctor skill', () => {
   });
 
   test('cache fix sections put backups outside plugins/cache and explain why', () => {
-    for (const heading of ['Fix: Outdated Plugin', 'Fix: Stale Cache']) {
-      const fix = section(text, heading);
+    for (const fix of [section(text, 'Fix: Outdated Plugin'), guideSection(guide, 'fix-stale-cache')]) {
       expect(fix).toContain('plugins/backups/oh-my-claudecode/');
       expect(fix).toContain('outside `plugins/cache/`');
-      expect(fix + guide).not.toContain('.bak-');
+      expect(fix).not.toContain('.bak-');
     }
     expect(section(text, 'Fix: Outdated Plugin')).toContain("OMC's stale cache purge can remove any cache");
   });
@@ -363,7 +405,7 @@ describe('omc-doctor skill', () => {
   // The commented calls name no fixed .bak destination: K makes a new one each time (omc-doctor-backup-destination.test.ts
   // runs them twice and pins that no earlier copy is replaced or nested into).
   test('legacy section has no executable rm -rf and keeps the commented K calls of the backup move', () => {
-    const legacy = section(text, 'Fix: Legacy Curl-Installed Content');
+    const legacy = guideSection(guide, 'fix-legacy-curl-content');
     const executableRm = bashBlocks(legacy).filter((l) => l.includes('rm -rf') && !l.trim().startsWith('#'));
     expect(executableRm).toEqual([]);
     const calls = bashBlocks(legacy).filter((l) => /^# K /.test(l.trim()));
@@ -373,7 +415,7 @@ describe('omc-doctor skill', () => {
   });
 
   test('legacy section states the diagnostics, root-move and ownership-record rules', () => {
-    const legacy = section(text, 'Fix: Legacy Curl-Installed Content');
+    const legacy = guideSection(guide, 'fix-legacy-curl-content');
     expect(legacy).toContain('Diagnostics do not authorize deletion or setup changes');
     expect(legacy).toContain('Do not move entire `agents/`, `commands/`, or `skills/` roots');
     expect(legacy).toMatch(/record the exact target, its ownership evidence, and its contents/);
@@ -384,13 +426,28 @@ describe('omc-doctor skill', () => {
   });
 
   test('legacy section does not contradict itself: custom files in agents/ or skills/ are reported, commands/ is moved file by file', () => {
-    const legacy = section(text, 'Fix: Legacy Curl-Installed Content');
+    const legacy = guideSection(guide, 'fix-legacy-curl-content');
     expect(legacy).toContain('with any such file present, report the mixed installation instead of fixing it');
     expect(legacy).toContain('A `commands/` root that also holds a custom (non-OMC) file is not moved as a whole');
     expect(legacy).toContain('into one new backup directory (`K commands <file>...`)');
     expect(legacy).toContain('An `agents/` or `skills/` root that holds a custom file is only reported, as stated above: nothing in it is moved.');
     // The per-file move is no longer stated for every root.
     expect(legacy).not.toMatch(/with any custom \(non-OMC\) file present, move only/);
+  });
+});
+
+// Parallel executors that share one tree get the marker and leave one build and test run to the parent. Skills whose
+// candidates or executors each own a worktree say the marker is not used there.
+describe('verification: parent marker in the parallel execution skills', () => {
+  test.each(['ralph', 'autopilot', 'team'])('%s gives the marker to its parallel executors and runs the build and tests once', (skill) => {
+    const lines = read(`skills/${skill}/SKILL.md`).split('\n');
+    expect(lines.some((l) => l.includes('verification: parent') && /\bonce\b/.test(l))).toBe(true);
+  });
+
+  test.each(['arena', 'self-improve'])('%s says the marker is not used, since each executor owns a worktree', (skill) => {
+    const lines = read(`skills/${skill}/SKILL.md`).split('\n').filter((l) => l.includes('verification: parent'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/not used/);
   });
 });
 

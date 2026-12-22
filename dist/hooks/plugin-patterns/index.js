@@ -46,12 +46,14 @@ const DEFAULT_FORMATTERS = {
 };
 /**
  * Get formatter command for a file extension
+ * @deprecated no replacement; removal in the next major
  */
 export function getFormatter(ext) {
     return DEFAULT_FORMATTERS[ext] || null;
 }
 /**
  * Check if a formatter is available
+ * @deprecated no replacement; removal in the next major
  */
 export function isFormatterAvailable(command) {
     const binary = command.split(' ')[0];
@@ -61,6 +63,7 @@ export function isFormatterAvailable(command) {
 }
 /**
  * Format a file using the appropriate formatter
+ * @deprecated no replacement; removal in the next major
  */
 export function formatFile(filePath) {
     // Validate file path for security
@@ -95,12 +98,14 @@ const DEFAULT_LINTERS = {
 };
 /**
  * Get linter command for a file extension
+ * @deprecated no replacement; removal in the next major
  */
 export function getLinter(ext) {
     return DEFAULT_LINTERS[ext] || null;
 }
 /**
  * Run linter on a file
+ * @deprecated no replacement; removal in the next major
  */
 export function lintFile(filePath) {
     // Validate file path for security
@@ -143,6 +148,7 @@ const DEFAULT_COMMIT_TYPES = [
 const CONVENTIONAL_COMMIT_REGEX = /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9-]+\))?(!)?:\s.+$/;
 /**
  * Validate a commit message against conventional commit format
+ * @deprecated no replacement; removal in the next major
  */
 export function validateCommitMessage(message, config) {
     const errors = [];
@@ -188,6 +194,7 @@ export function validateCommitMessage(message, config) {
 // =============================================================================
 /**
  * Run TypeScript type checking
+ * @deprecated no replacement; removal in the next major
  */
 export function runTypeCheck(directory) {
     const tsconfigPath = join(directory, 'tsconfig.json');
@@ -215,6 +222,7 @@ export function runTypeCheck(directory) {
 // =============================================================================
 /**
  * Detect and run tests for a project
+ * @deprecated no replacement; removal in the next major
  */
 export function runTests(directory) {
     const packageJsonPath = join(directory, 'package.json');
@@ -253,6 +261,7 @@ export function runTests(directory) {
 // =============================================================================
 /**
  * Run project-level lint checks
+ * @deprecated no replacement; removal in the next major
  */
 export function runLint(directory) {
     const packageJsonPath = join(directory, 'package.json');
@@ -283,6 +292,7 @@ export function runLint(directory) {
 }
 /**
  * Run all pre-commit checks
+ * @deprecated no replacement; removal in the next major
  */
 export function runPreCommitChecks(directory, commitMessage) {
     const checks = [];
@@ -325,6 +335,7 @@ export function runPreCommitChecks(directory, commitMessage) {
 // =============================================================================
 /**
  * Generate pre-commit check reminder message
+ * @deprecated no replacement; removal in the next major
  */
 export function getPreCommitReminderMessage(result) {
     if (result.canCommit) {
@@ -348,6 +359,7 @@ Please fix these issues before committing.
 }
 /**
  * Generate auto-format reminder message
+ * @deprecated no replacement; removal in the next major
  */
 export function getAutoFormatMessage(filePath, result) {
     if (result.success) {
@@ -368,4 +380,3 @@ Please check the file manually.
 
 `;
 }
-//# sourceMappingURL=index.js.map

@@ -192,4 +192,3 @@ export declare function getSessionEndStalePrdWarning(directory: string, sessionI
 export declare function reconcileStalePrdForStartup(directory: string, sessionId?: string): {
     warning: string | null;
 };
-//# sourceMappingURL=stale-prd.d.ts.map

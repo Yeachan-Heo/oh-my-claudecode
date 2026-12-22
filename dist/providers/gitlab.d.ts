@@ -11,4 +11,3 @@ export declare class GitLabProvider implements GitProvider {
     checkAuth(): boolean;
     getRequiredCLI(): string | null;
 }
-//# sourceMappingURL=gitlab.d.ts.map

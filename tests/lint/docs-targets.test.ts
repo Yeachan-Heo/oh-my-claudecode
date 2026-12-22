@@ -6,7 +6,11 @@
  *      shipped skill, command or frontmatter alias;
  *  (b) no bare /<name> appears for a name retired in 5.0.0 (list in docs/CLAUDE.md);
  *  (c) every relative link in README.md and docs/**\/*.md points to an existing
- *      file or directory and, for markdown targets, to an existing heading or anchor.
+ *      file or directory and, for markdown targets, to an existing heading or anchor;
+ *  (d) in skills/<name>/**\/*.md and agents/*.md: /oh-my-claudecode:<x> and
+ *      subagent_type="oh-my-claudecode:<x>" name a shipped skill, command, alias or
+ *      agent file (a name is an error only when it exists in neither set);
+ *      Skill("oh-my-claudecode:<x>") names a shipped skill.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -84,8 +88,8 @@ function anchorsOf(absPath: string): Set<string> {
   return anchors;
 }
 
-/** Names a /oh-my-claudecode:<x> reference may resolve to. */
-function shippedNames(): Set<string> {
+/** Names a shipped skill may be invoked by: directory, frontmatter name or alias. */
+function shippedSkillNames(): Set<string> {
   const names = new Set<string>();
   const skillsDir = join(REPO_ROOT, 'skills');
   for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
@@ -100,11 +104,35 @@ function shippedNames(): Set<string> {
       for (const alias of aliases.split(',').map((s) => s.trim()).filter(Boolean)) names.add(alias);
     }
   }
+  return names;
+}
+
+/** Names a /oh-my-claudecode:<x> reference may resolve to. */
+function shippedNames(): Set<string> {
+  const names = shippedSkillNames();
   const commandsDir = join(REPO_ROOT, 'commands');
   for (const file of readdirSync(commandsDir)) {
     if (file.endsWith('.md')) names.add(file.replace(/\.md$/, ''));
   }
   return names;
+}
+
+function referenceProblemsOnLine(
+  line: string,
+  skillNames: Set<string>,
+  knownNames: Set<string>,
+): string[] {
+  const problems: string[] = [];
+  for (const m of line.matchAll(/\/oh-my-claudecode:([a-z0-9][a-z0-9-]*)/g)) {
+    if (!knownNames.has(m[1])) problems.push(`/oh-my-claudecode:${m[1]}`);
+  }
+  for (const m of line.matchAll(/Skill\("oh-my-claudecode:([a-z0-9][a-z0-9-]*)"\)/g)) {
+    if (!skillNames.has(m[1])) problems.push(`Skill("oh-my-claudecode:${m[1]}")`);
+  }
+  for (const m of line.matchAll(/subagent_type="oh-my-claudecode:([a-z0-9][a-z0-9-]*)"/g)) {
+    if (!knownNames.has(m[1])) problems.push(`subagent_type="oh-my-claudecode:${m[1]}"`);
+  }
+  return problems;
 }
 
 /** Names retired in 5.0.0, from the canonical sentence in docs/CLAUDE.md. */
@@ -190,5 +218,43 @@ describe('documentation targets (PR06)', () => {
       });
     }
     expect(problems).toEqual([]);
+  });
+
+  it('(d) skill and agent references resolve (skills/<name>/ and agents/*.md)', () => {
+    const skillNames = shippedSkillNames();
+    const agentDir = join(REPO_ROOT, 'agents');
+    const agentFiles = readdirSync(agentDir).filter((f) => f.endsWith('.md'));
+    const agentNames = new Set(agentFiles.map((f) => f.replace(/\.md$/, '')));
+    const knownNames = new Set([...shippedNames(), ...agentNames]);
+    const skillsDir = join(REPO_ROOT, 'skills');
+    const files = [
+      ...readdirSync(skillsDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .flatMap((entry) => walkMarkdown(join(skillsDir, entry.name))),
+      ...agentFiles.map((f) => join(agentDir, f)),
+    ];
+    const problems: string[] = [];
+    for (const file of files) {
+      readFileSync(file, 'utf8')
+        .split('\n')
+        .forEach((line, i) => {
+          const where = `${relToRoot(file)}:${i + 1}`;
+          for (const problem of referenceProblemsOnLine(line, skillNames, knownNames)) {
+            problems.push(`${where} ${problem}`);
+          }
+        });
+    }
+    expect(problems).toEqual([]);
+  });
+
+  it('(d) Skill() rejects command-only names', () => {
+    const skillNames = shippedSkillNames();
+    const knownNames = shippedNames();
+    expect(knownNames.has('compact'), 'commands/compact.md should be a shipped command').toBe(true);
+    expect(skillNames.has('compact'), 'compact is a command, not a shipped skill').toBe(false);
+    expect(referenceProblemsOnLine('Skill("oh-my-claudecode:compact")', skillNames, knownNames)).toEqual([
+      'Skill("oh-my-claudecode:compact")',
+    ]);
+    expect(referenceProblemsOnLine('Skill("oh-my-claudecode:skillify")', skillNames, knownNames)).toEqual([]);
   });
 });

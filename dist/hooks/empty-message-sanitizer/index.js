@@ -32,6 +32,7 @@ function debugLog(...args) {
 }
 /**
  * Check if a part has non-empty text content
+ * @deprecated no replacement; removal in the next major
  */
 export function hasTextContent(part) {
     if (part.type === 'text') {
@@ -42,6 +43,7 @@ export function hasTextContent(part) {
 }
 /**
  * Check if a part is a tool-related part
+ * @deprecated no replacement; removal in the next major
  */
 export function isToolPart(part) {
     return TOOL_PART_TYPES.has(part.type);
@@ -49,12 +51,14 @@ export function isToolPart(part) {
 /**
  * Check if message parts contain valid content
  * Valid content = non-empty text OR tool parts
+ * @deprecated no replacement; removal in the next major
  */
 export function hasValidContent(parts) {
     return parts.some((part) => hasTextContent(part) || isToolPart(part));
 }
 /**
  * Sanitize a single message to ensure it has valid content
+ * @deprecated no replacement; removal in the next major
  */
 export function sanitizeMessage(message, isLastMessage, placeholderText = PLACEHOLDER_TEXT) {
     const isAssistant = message.info.role === 'assistant';
@@ -122,6 +126,7 @@ export function sanitizeMessage(message, isLastMessage, placeholderText = PLACEH
 }
 /**
  * Sanitize all messages in the input
+ * @deprecated no replacement; removal in the next major
  */
 export function sanitizeMessages(input, config) {
     const { messages } = input;
@@ -148,6 +153,7 @@ export function sanitizeMessages(input, config) {
  *
  * This hook ensures all messages have valid content before being sent to the API.
  * It should be called at the last stage of message processing.
+ * @deprecated no replacement; removal in the next major
  */
 export function createEmptyMessageSanitizerHook(config) {
     debugLog('createEmptyMessageSanitizerHook called', { config });
@@ -168,4 +174,3 @@ export function createEmptyMessageSanitizerHook(config) {
 }
 // Re-export constants
 export { PLACEHOLDER_TEXT, TOOL_PART_TYPES, HOOK_NAME, DEBUG_PREFIX, ERROR_PATTERNS, } from './constants.js';
-//# sourceMappingURL=index.js.map

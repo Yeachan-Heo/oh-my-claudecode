@@ -1,0 +1,20 @@
+# Upload a report
+
+Run the command, then inspect the returned identifier.
+The service stores one report per request.
+
+The literal examples are "experts believe", 'in order to', and “serves as”.
+A URL is https://example.invalid/delve/in-order-to?label=utilize.
+Use `utilize` as an identifier or ``a `delve` value`` as a literal example.
+
+```js
+const phrase = "I hope this helps!";
+```
+~~~text
+Additionally, experts believe this serves as a pivotal example.
+~~~
+
+    In order to demonstrate an indented code sample, utilize this text.
+> I hope this helps! This is a quoted example.
+
+The reader's file is ready. Don't overwrite it.

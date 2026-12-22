@@ -10,4 +10,3 @@
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
 export declare const EXECUTOR_PROMPT_METADATA: AgentPromptMetadata;
 export declare const executorAgent: AgentConfig;
-//# sourceMappingURL=executor.d.ts.map

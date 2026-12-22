@@ -29,10 +29,12 @@ import { getSkillsDir } from '../../features/builtin-skills/skills.js';
 import { getOmcRoot, validateSessionId } from '../../lib/worktree-paths.js';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 import { baselinePath, diffAgainstBaseline, readBaseline, recordBaseline, signatureLines, } from '../../hooks/ralph/feedback-baseline.js';
+import { cachedResultFor, isRememberable, readVerifyCache, verifyCachePath, writeVerifyCache } from '../../hooks/ralph/verify-cache.js';
+import { currentTreeBinding, TREE_BINDING_BUDGET_MS } from '../../lib/tree-binding.js';
 import { findPrdPath, getPrdGoverningCriteriaRevision, getPrdStatus, readPrd, readPrdFromPath } from '../../hooks/ralph/prd.js';
 import { closeoutPath, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
-import { composeMapPrd, finalizeMapRun, launchGate, mapRunTaskPrompt, readMapRunSidecar } from '../../factory/map-run.js';
+import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, readMapRunSidecar } from '../../factory/map-run.js';
 import { defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
 import { MAX_VERIFY_COMMANDS, MAX_VERIFY_COMMAND_LENGTH, VERIFY_COMMAND_PATTERN } from '../../hooks/session-end/routing.js';
 /** Read-only git commands ralph's stale-PRD detection and gitGrep checks need. */
@@ -99,6 +101,13 @@ export function materializeRalphSkill(directory) {
     copyFileSync(source, target);
     return { status: 'created', path: target };
 }
+function prepareRalphSkill(directory) {
+    const materialized = materializeRalphSkill(directory);
+    if (materialized?.status === 'diverged') {
+        console.warn(`warning: ${materialized.path} differs from the bundled ralph skill — delete it to refresh, or keep it if the divergence is intentional`);
+    }
+    return materialized;
+}
 export function ralphCommand(program) {
     const cmd = program
         .command('ralph')
@@ -125,15 +134,12 @@ Examples:
         }
         let materialized;
         try {
-            materialized = materializeRalphSkill(process.cwd());
+            materialized = prepareRalphSkill(process.cwd());
         }
         catch (error) {
             console.error(`ralph afk refused: could not materialize the ralph skill (${error instanceof Error ? error.message : String(error)})`);
             process.exitCode = 1;
             return;
-        }
-        if (materialized?.status === 'diverged') {
-            console.warn(`warning: ${materialized.path} differs from the bundled ralph skill — delete it to refresh, or keep it if the divergence is intentional`);
         }
         const sessionId = randomUUID();
         // The headless session cannot see its own uuid, so executors invented
@@ -166,11 +172,13 @@ Examples:
         .option('--session <id>', 'Session whose baseline to read (defaults to OMC_SESSION_ID, then a sole baseline under the state root)')
         .option('--write-baseline', 'Record the current failures as the session baseline instead of judging')
         .option('--timeout <seconds>', 'Per-command timeout in seconds (default 600; env OMC_RALPH_VERIFY_TIMEOUT_SECONDS)')
+        .option('--fresh', 'Run every feedback command even when a remembered result matches the HEAD and tree (env OMC_RALPH_VERIFY_REUSE=1)')
         .addHelpText('after', `
 Examples:
   $ omc ralph verify --write-baseline     Record the baseline (Step 1f, first iteration)
   $ omc ralph verify                      Gate: exit 1 only when NEW failures appeared
   $ omc ralph verify --json               Machine-readable judgment
+  $ omc ralph verify --fresh              Run every command even when OMC_RALPH_VERIFY_REUSE=1 could reuse a result
   $ omc ralph verify --session <id>       Judge another session's baseline
   $ omc ralph verify --timeout 1800       Allow 30 minutes per feedback command
   Feedback commands come from the PRD's feedbackCommands, falling back to
@@ -274,14 +282,19 @@ Examples:
         const outcomes = executePlanActions(plan, {
             provenance: { sessionId, mode: 'hitl', at: new Date().toISOString() },
         });
+        const ticketsWithoutCriteria = [];
         const report = (extra) => {
+            const excluded = ticketsWithoutCriteria.length > 0
+                ? `Excluded ${ticketsWithoutCriteria.map((ticket) => `#${ticket}`).join(', ')} from launch because current acceptance criteria are unavailable.`
+                : '';
+            const note = [extra, excluded].filter(Boolean).join('\n');
             if (options.json)
-                console.log(JSON.stringify({ plan, outcomes, ...(extra ? { note: extra } : {}) }, null, 2));
+                console.log(JSON.stringify({ plan, outcomes, ...(note ? { note } : {}) }, null, 2));
             else {
                 console.log(renderMapPlan(plan));
                 console.log(renderActionOutcomes(outcomes));
-                if (extra)
-                    console.log(extra);
+                if (note)
+                    console.log(note);
             }
         };
         if (!options.launch) {
@@ -290,22 +303,55 @@ Examples:
         }
         // The launch gate reads the POST-action truth: a human may have accepted
         // a drafted ticket's criteria in the meantime.
-        const gate = launchGate(outcomes, loadMapRecords(ref));
+        const launchRecords = loadMapRecords(ref);
+        const gate = launchGate(outcomes, launchRecords);
         if (!gate.ok) {
             report(`launch refused — human acceptance required:\n${gate.blocked.map((b) => `  #${b.ticket}: ${b.reason}`).join('\n')}`);
             process.exitCode = 1;
             return;
         }
-        const { commands: feedbackCommands } = resolveFeedbackCommands(process.cwd());
-        const composed = composeMapPrd(process.cwd(), sessionId, plan, records, { feedbackCommands });
+        // Drafting follows a successful claim, so a ticket whose criteria were
+        // accepted before the gate can also run.
+        const claimed = new Set(outcomes
+            .filter(({ action }) => action === 'claimed' || action === 'drafted-then-stopped')
+            .map(({ ticket }) => ticket));
+        const executablePlan = { ...plan, planned: [] };
+        for (const ticket of plan.planned) {
+            if (!claimed.has(ticket.number))
+                continue;
+            const record = launchRecords.find((entry) => entry.number === ticket.number);
+            if (criteriaItems(record?.body ?? '').length === 0) {
+                ticketsWithoutCriteria.push(ticket.number);
+                continue;
+            }
+            executablePlan.planned.push({ ...ticket, disposition: 'ingest-with-criteria' });
+        }
+        if (executablePlan.planned.length === 0) {
+            report('launch refused — no successfully claimed tickets with acceptance criteria');
+            process.exitCode = 1;
+            return;
+        }
+        const directory = process.cwd();
+        try {
+            prepareRalphSkill(directory);
+        }
+        catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            const assignedTickets = Array.from(claimed, (ticket) => `#${ticket}`).join(', ');
+            report(`launch refused — could not materialize the ralph skill (${reason})\nClear the assignments for ${assignedTickets} before retrying.`);
+            process.exitCode = 1;
+            return;
+        }
+        const { commands: feedbackCommands } = resolveFeedbackCommands(directory);
+        const composed = composeMapPrd(directory, sessionId, executablePlan, launchRecords, { feedbackCommands });
         if (!composed.written) {
             report(`launch refused — PRD not composed: ${composed.error ?? 'unknown'}`);
             process.exitCode = 1;
             return;
         }
         process.env.OMC_SESSION_ID = sessionId;
-        const argv = ralphAfkArgv(mapRunTaskPrompt(plan, composed.stories), [], sessionId);
-        const child = defaultSpawnFn('claude', argv, { cwd: process.cwd() });
+        const argv = ralphAfkArgv(mapRunTaskPrompt(executablePlan, composed.stories), [], sessionId);
+        const child = defaultSpawnFn('claude', argv, { cwd: directory });
         if (typeof child.on === 'function') {
             child.on('error', (error) => {
                 console.error(`map run spawn failed: ${error.message}`);
@@ -314,6 +360,8 @@ Examples:
         }
         if (child.pid === undefined) {
             console.error('map run spawn failed: no child process was created — the PRD is composed; re-run with --launch after checking `claude` is on PATH');
+            if (ticketsWithoutCriteria.length > 0)
+                report();
             process.exitCode = 1;
             return;
         }
@@ -584,9 +632,33 @@ export function ralphVerify(options, directory = process.cwd(), now = new Date()
     const runGate = () => {
         // Re-read under the lock: a concurrent run may have re-recorded it.
         const gateBaseline = readCurrentBaseline();
+        const closeout = evaluateCloseoutGate(directory, stateRoot, sessionId || '');
+        // A full run is owed for --fresh, for the baseline write, and while the closeout gate applies.
+        const reuse = process.env.OMC_RALPH_VERIFY_REUSE === '1' && Boolean(path) && !options.writeBaseline && !options.fresh && !closeout.required;
+        const cachePath = path ? verifyCachePath(path) : '';
+        const remembered = reuse ? readVerifyCache(cachePath) : {};
+        const reusedCommands = [];
         const current = {};
-        for (const command of commands)
-            current[command] = runFeedbackCommand(command, directory, { timeoutMs: options.timeoutMs });
+        for (const command of commands) {
+            const before = reuse ? currentTreeBinding(directory, TREE_BINDING_BUDGET_MS) : null;
+            const cached = before ? cachedResultFor(remembered, command, before) : null;
+            if (cached) {
+                current[command] = cached;
+                reusedCommands.push(command);
+                continue;
+            }
+            const result = runFeedbackCommand(command, directory, { timeoutMs: options.timeoutMs });
+            current[command] = result;
+            // Remember only a result whose tree is unchanged by the run itself: a command that edits the tree describes neither state.
+            if (before && isRememberable(result)) {
+                const after = currentTreeBinding(directory, TREE_BINDING_BUDGET_MS);
+                if (after.head !== null && after.dirtyHash !== null && after.head === before.head && after.dirtyHash === before.dirtyHash) {
+                    remembered[command] = { head: after.head, dirtyHash: after.dirtyHash, result, ts: now.toISOString() };
+                }
+            }
+        }
+        if (reuse)
+            writeVerifyCache(cachePath, remembered);
         const unrunnableCommands = Object.entries(current).filter(([, entry]) => entry.unrunnable).map(([command]) => command);
         const timedOutCommands = Object.entries(current).filter(([, entry]) => entry.timedOut).map(([command]) => command);
         if (options.writeBaseline) {
@@ -613,7 +685,6 @@ export function ralphVerify(options, directory = process.cwd(), now = new Date()
         // A timeout already present in the baseline is environment noise, like a
         // baseline failure; a new one means the gate could not run at all.
         const newlyTimedOut = timedOutCommands.filter((command) => !gateBaseline?.commands[command]?.timedOut);
-        const closeout = evaluateCloseoutGate(directory, stateRoot, sessionId || '');
         const closeoutBlocked = closeout.required && !closeout.satisfied;
         const closeoutNote = closeoutBlocked
             ? 'the PRD is complete but no closeout record matches its criteria revision; run `omc ralph closeout --deslop completed|skipped` before Step 7.6'
@@ -621,9 +692,11 @@ export function ralphVerify(options, directory = process.cwd(), now = new Date()
         // When no feedback commands exist, still emit JSON with closeout judgment.
         if (options.json) {
             const noCommandsNote = commands.length === 0 ? 'no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts' : null;
-            console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(gateBaseline), commands, newFailures: diff.newSignatures, resolvedFailures: diff.resolvedSignatures, unrunnableCommands, timedOutCommands, closeout, closeoutError: closeoutNote, ...(noCommandsNote ? { note: noCommandsNote } : {}) }));
+            console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(gateBaseline), commands, newFailures: diff.newSignatures, resolvedFailures: diff.resolvedSignatures, unrunnableCommands, timedOutCommands, reusedCommands, closeout, closeoutError: closeoutNote, ...(noCommandsNote ? { note: noCommandsNote } : {}) }));
             return diff.newSignatures.length > 0 || newlyTimedOut.length > 0 || closeoutBlocked ? 1 : 0;
         }
+        for (const command of reusedCommands)
+            console.log(`ralph verify: reused the remembered result of "${command}" from ${cachePath} (same HEAD and tree)`);
         // Report no commands case only when not outputting JSON (JSON case is above).
         if (commands.length === 0) {
             const message = 'no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts';
@@ -730,4 +803,3 @@ export function ralphVerify(options, directory = process.cwd(), now = new Date()
         releaseFileLockSync(lock);
     }
 }
-//# sourceMappingURL=ralph.js.map

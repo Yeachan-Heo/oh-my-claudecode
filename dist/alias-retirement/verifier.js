@@ -123,4 +123,3 @@ export function summarizeReceipts(receipts) {
         anyEligible: eligible.length > 0,
     };
 }
-//# sourceMappingURL=verifier.js.map

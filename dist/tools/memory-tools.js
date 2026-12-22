@@ -6,6 +6,7 @@
 import { z } from 'zod';
 import { getWorktreeProjectMemoryPath, ensureOmcDir, validateWorkingDirectory, } from '../lib/worktree-paths.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock, addCustomNote, addDirective, } from '../hooks/project-memory/index.js';
+import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import { mergeProjectMemory } from '../lib/project-memory-merge.js';
 // ============================================================================
 // project_memory_read - Read project memory
@@ -21,7 +22,7 @@ export const projectMemoryReadTool = {
     handler: async (args) => {
         const { section = 'all', workingDirectory } = args;
         try {
-            const root = validateWorkingDirectory(workingDirectory);
+            const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
             const memory = await loadProjectMemory(root);
             if (!memory) {
                 return {
@@ -83,7 +84,7 @@ export const projectMemoryWriteTool = {
     handler: async (args) => {
         const { memory, merge = false, workingDirectory } = args;
         try {
-            const root = validateWorkingDirectory(workingDirectory);
+            const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
             // Ensure .omc directory exists
             ensureOmcDir('', root);
             await withProjectMemoryLock(root, async () => {
@@ -140,7 +141,7 @@ export const projectMemoryAddNoteTool = {
     handler: async (args) => {
         const { category, content, workingDirectory } = args;
         try {
-            const root = validateWorkingDirectory(workingDirectory);
+            const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
             // Ensure memory exists
             const memory = await loadProjectMemory(root);
             if (!memory) {
@@ -184,7 +185,7 @@ export const projectMemoryAddDirectiveTool = {
     handler: async (args) => {
         const { directive, context = '', priority = 'normal', workingDirectory } = args;
         try {
-            const root = validateWorkingDirectory(workingDirectory);
+            const root = resolveProjectMemoryRoot(validateWorkingDirectory(workingDirectory));
             return await withProjectMemoryLock(root, async () => {
                 // Ensure memory exists
                 const memory = await loadProjectMemory(root);
@@ -232,4 +233,3 @@ export const memoryTools = [
     projectMemoryAddNoteTool,
     projectMemoryAddDirectiveTool,
 ];
-//# sourceMappingURL=memory-tools.js.map

@@ -9,4 +9,3 @@
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
 export declare const EXPLORE_PROMPT_METADATA: AgentPromptMetadata;
 export declare const exploreAgent: AgentConfig;
-//# sourceMappingURL=explore.d.ts.map

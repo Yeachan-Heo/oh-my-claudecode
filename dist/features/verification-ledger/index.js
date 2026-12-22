@@ -5,4 +5,3 @@
  * orch verification ledger (see docs/CREDITS.md).
  */
 export { appendLedgerEntry, defaultLedgerPath, isVerificationVerdict, LEDGER_HEADER, LEDGER_STATE_RELATIVE_PATH, readLedger, renderLedgerCell, renderLedgerRow, VERIFICATION_VERDICTS, } from './ledger.js';
-//# sourceMappingURL=index.js.map

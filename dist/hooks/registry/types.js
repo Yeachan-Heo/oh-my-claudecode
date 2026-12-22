@@ -23,5 +23,5 @@ export const HOOK_EVENTS = [
     'PreCompact',
     'Stop',
     'SessionEnd',
+    'InstructionsLoaded',
 ];
-//# sourceMappingURL=types.js.map

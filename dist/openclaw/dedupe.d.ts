@@ -34,4 +34,3 @@ interface DedupeState {
 export declare function isObsoleteAfterTerminalState(event: OpenClawHookEvent, state: DedupeState, tmuxSession: string, projectPath: string, nowMs: number): boolean;
 export declare function shouldCollapseOpenClawBurst(event: OpenClawHookEvent, signal: OpenClawSignal, context: OpenClawContext, tmuxSession: string | undefined): boolean;
 export {};
-//# sourceMappingURL=dedupe.d.ts.map

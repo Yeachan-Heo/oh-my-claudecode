@@ -21,8 +21,7 @@ const LEGACY_STAGE_KEYS = {
     plan: "ralplan",
     codeReview: "omc-review",
 };
-// Retired skill names documented in docs/MIGRATION.md, src/alias-retirement,
-// and the removed swarm alias note in skills/team/SKILL.md.
+// Retired skill names documented in docs/MIGRATION.md and src/alias-retirement.
 const RETIRED_SKILL_REPLACEMENTS = {
     pipeline: "execute",
     ultraqa: "verify",
@@ -223,4 +222,3 @@ export function getAdvisoryGatesForStage(stage, config = loadConfig()) {
 export function getBlockingGatesForStage(stage, config = loadConfig()) {
     return getGatesForStage(stage, config).filter((gate) => gate.mode === "blocking");
 }
-//# sourceMappingURL=quality-gates.js.map

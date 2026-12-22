@@ -11,4 +11,3 @@ export declare function pathRootForTraversal(path: string): string;
  */
 export declare function isUsableVersionPath(path: string, staleVersionIdentity?: BigIntStats): boolean;
 export declare function isUsableGenericPluginTarget(target: string, staleVersionIdentity: BigIntStats): boolean;
-//# sourceMappingURL=plugin-cache-validation.d.ts.map

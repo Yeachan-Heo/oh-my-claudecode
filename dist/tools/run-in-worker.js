@@ -1,0 +1,51 @@
+/**
+ * Runs a tool task in a worker thread with a time limit. The MCP server runs every handler on one thread, so a task
+ * that does not end would block the server: the limit stops it.
+ */
+import { existsSync } from 'fs';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
+import { Worker } from 'worker_threads';
+/**
+ * The worker script. It is <package root>/bridge/tool-worker.cjs when this module is in the package, or the file next
+ * to this module when it is inside the bundled bridge script. Built by `npm run build:tool-worker`.
+ */
+export function toolWorkerScriptPath() {
+    const moduleDir = typeof __dirname !== 'undefined' ? __dirname : dirname(fileURLToPath(import.meta.url));
+    const candidates = [join(moduleDir, '..', '..', 'bridge', 'tool-worker.cjs'), join(moduleDir, 'tool-worker.cjs')];
+    const found = candidates.find((candidate) => existsSync(candidate));
+    if (!found) {
+        throw new Error('Tool worker script not found (bridge/tool-worker.cjs). Run `npm run build` to build it.');
+    }
+    return found;
+}
+/**
+ * Runs `task` with `payload` in a worker and resolves with its result. A run that is still going after `timeoutMs` is
+ * stopped (the worker is terminated) and the promise rejects; the next call starts a new worker.
+ */
+export async function runInWorker(task, payload, timeoutMs) {
+    const script = toolWorkerScriptPath();
+    return new Promise((resolve, reject) => {
+        const worker = new Worker(script, { workerData: { task, payload } });
+        const timer = setTimeout(() => {
+            void worker.terminate();
+            reject(new Error(`Tool task ${task} timed out after ${timeoutMs} ms`));
+        }, timeoutMs);
+        worker.once('message', (message) => {
+            clearTimeout(timer);
+            void worker.terminate();
+            if (message.ok)
+                resolve(message.value);
+            else
+                reject(new Error(message.error));
+        });
+        worker.once('error', (error) => {
+            clearTimeout(timer);
+            reject(error);
+        });
+        worker.once('exit', (code) => {
+            clearTimeout(timer);
+            reject(new Error(`Tool worker exited with code ${code} before it returned a result`));
+        });
+    });
+}

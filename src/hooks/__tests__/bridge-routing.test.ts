@@ -6,7 +6,7 @@
  * and respects the OMC_SKIP_HOOKS env kill-switch.
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -56,6 +56,23 @@ function writeCanonicalTeamState(tempDir: string, sessionId: string, teamName: s
 
 describe('processHook - Routing Matrix', () => {
   const originalEnv = process.env;
+
+  // Non-project hook inputs fall back to cwd for session state (#5089).
+  beforeAll(() => {
+    const checkout = process.cwd();
+    const project = mkdtempSync(join(tmpdir(), 'bridge-routing-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: project });
+      process.chdir(project);
+    } catch (error) {
+      rmSync(project, { recursive: true, force: true });
+      throw error;
+    }
+    return () => {
+      process.chdir(checkout);
+      rmSync(project, { recursive: true, force: true, maxRetries: 5 });
+    };
+  });
 
   beforeEach(() => {
     process.env = { ...originalEnv };
@@ -486,6 +503,30 @@ Read src/hooks/bridge.ts first.`,
         expect(stopResult.continue).toBe(true);
         expect(stopResult.message).toBeUndefined();
       } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([
+      ['ralph-gate-plain-path', 'ralph fix src/auth.ts'],
+      ['ralph-gate-backtick-path', 'ralph fix `src/auth.ts`'],
+    ])('starts ralph for a short request with a path, with or without backticks (%s)', async (sessionId, prompt) => {
+      // Short prompts count as small tasks and lose ralph unless task-size suppression is off.
+      const configDir = join(process.cwd(), '.claude');
+      const configPath = join(configDir, 'omc.jsonc');
+      const tempDir = mkdtempSync(join(tmpdir(), 'bridge-routing-ralph-gate-'));
+      try {
+        execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(configPath, JSON.stringify({ taskSizeDetection: { suppressHeavyModesForSmallTasks: false } }));
+
+        const result = await processHook('keyword-detector', { sessionId, prompt, directory: tempDir });
+
+        expect(result.message).not.toContain('[RALPLAN GATE]');
+        expect(result.message).toContain('[RALPH MODE ACTIVATED]');
+        expect(existsSync(join(tempDir, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'))).toBe(true);
+      } finally {
+        rmSync(configPath, { force: true });
         rmSync(tempDir, { recursive: true, force: true });
       }
     });
@@ -1413,7 +1454,8 @@ $ ultrawork search the codebase`,
           missionStatePath,
           JSON.stringify({
             missions: [
-              { id: `ralph-${staleSessionId}`, source: 'session' },
+              { id: `session:${staleSessionId}:ralph`, source: 'session' },
+              { id: `session:worker-${staleSessionId}`, source: 'session' },
               { id: 'team-still-owned', source: 'team' },
             ],
           }),
@@ -1437,7 +1479,10 @@ $ ultrawork search the codebase`,
         const missionState = JSON.parse(readFileSync(missionStatePath, 'utf-8')) as {
           missions: Array<{ id: string; source: string }>;
         };
-        expect(missionState.missions).toEqual([{ id: 'team-still-owned', source: 'team' }]);
+        expect(missionState.missions).toEqual([
+          { id: `session:worker-${staleSessionId}`, source: 'session' },
+          { id: 'team-still-owned', source: 'team' },
+        ]);
         expect(existsSync(join(tempDir, '.omc', 'state', 'sessions', currentSessionId, 'session-started.json'))).toBe(true);
         expect(existsSync(legacyRalphStatePath)).toBe(true);
         expect(existsSync(otherLegacyAutopilotStatePath)).toBe(true);
@@ -2443,6 +2488,66 @@ $ ultrawork search the codebase`,
         expect(context).toContain('OMC maintenance completed:');
         expect(context).not.toContain('OMC initialized:');
       } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('subagent stop: the transcript token total is counted on the routed hook input', async () => {
+      const tempDir = mkdtempSync(join(tmpdir(), 'bridge-d102-tokens-'));
+      const previousHome = process.env.HOME;
+      const previousUserProfile = process.env.USERPROFILE;
+      const previousStateDir = process.env.OMC_STATE_DIR;
+      process.env.HOME = tempDir;
+      process.env.USERPROFILE = tempDir;
+      delete process.env.OMC_STATE_DIR;
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const sessionId = 'test-session-d102-tokens';
+        const transcriptPath = join(tempDir, 'agent-transcript.jsonl');
+        writeFileSync(transcriptPath, [
+          JSON.stringify({ type: 'assistant', message: { id: 'msg-a', role: 'assistant', usage: { input_tokens: 400 } } }),
+          JSON.stringify({ type: 'assistant', message: { id: 'msg-b', role: 'assistant', usage: { input_tokens: 200 } } }),
+        ].join('\n') + '\n');
+
+        await processHook('subagent-start', {
+          session_id: sessionId,
+          cwd: tempDir,
+          transcript_path: join(tempDir, 'transcript.jsonl'),
+          permission_mode: 'default',
+          hook_event_name: 'SubagentStart',
+          agent_id: 'agent-d102',
+          agent_type: 'executor',
+          prompt: 'count tokens through the bridge',
+        } as unknown as HookInput);
+
+        const stop = await processHook('subagent-stop', {
+          session_id: sessionId,
+          cwd: tempDir,
+          transcript_path: join(tempDir, 'transcript.jsonl'),
+          permission_mode: 'default',
+          hook_event_name: 'SubagentStop',
+          agent_id: 'agent-d102',
+          agent_type: 'executor',
+          agent_transcript_path: transcriptPath,
+          output: 'done',
+        } as unknown as HookInput);
+        expect(stop.continue).toBe(true);
+
+        flushPendingWrites();
+        const trackingPath = join(getOmcRoot(tempDir), 'state', 'sessions', sessionId, 'subagent-tracking-state.json');
+        const tracking = JSON.parse(readFileSync(trackingPath, 'utf-8')) as {
+          agents: Array<{ agent_id: string; token_usage?: { input_tokens: number } }>;
+        };
+        expect(tracking.agents.find((a) => a.agent_id === 'agent-d102')?.token_usage?.input_tokens).toBe(600);
+      } finally {
+        flushPendingWrites();
+        errorSpy.mockRestore();
+        if (previousHome === undefined) delete process.env.HOME;
+        else process.env.HOME = previousHome;
+        if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = previousUserProfile;
+        if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+        else process.env.OMC_STATE_DIR = previousStateDir;
         rmSync(tempDir, { recursive: true, force: true });
       }
     });

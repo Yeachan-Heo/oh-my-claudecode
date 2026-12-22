@@ -109,4 +109,3 @@ export interface BaselineWriteResult {
 export declare function recordBaseline(path: string, commands: Record<string, CommandBaseline>, now?: Date): BaselineWriteResult;
 /** Backward-compatible wrapper: the boolean says only whether the write succeeded. */
 export declare function writeBaseline(path: string, commands: Record<string, CommandBaseline>, now?: Date): boolean;
-//# sourceMappingURL=feedback-baseline.d.ts.map

@@ -1,7 +1,7 @@
-import { type ToolCategory } from '../constants/index.js';
+import type { ToolCategory } from '../constants/index.js';
 /**
  * Map from user-facing OMC_DISABLE_TOOLS group names to ToolCategory values.
- * Supports both canonical names and common aliases.
+ * Supports both canonical names and common aliases. The map lives in scripts/lib/tool-groups.mjs.
  */
 export declare const DISABLE_TOOLS_GROUP_MAP: Record<string, ToolCategory>;
 /**
@@ -26,4 +26,3 @@ export declare function tagCategory<T extends {
 export declare function filterDisabledTools<T extends {
     category?: ToolCategory;
 }>(tools: T[], envValue?: string): T[];
-//# sourceMappingURL=disable-tools.d.ts.map

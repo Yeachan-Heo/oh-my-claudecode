@@ -103,4 +103,3 @@ export function collectRmTestArtifacts(line, depth = 0) {
     }
     return [...matches, ...collectNestedShellBodies(line, depth)];
 }
-//# sourceMappingURL=test-artifact-parser.js.map

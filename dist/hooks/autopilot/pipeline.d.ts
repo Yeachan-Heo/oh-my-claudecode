@@ -137,4 +137,3 @@ export declare function formatPipelineHUD(tracking: PipelineTracking): string;
  * Check if a state has pipeline tracking (i.e. was initialized via the new pipeline).
  */
 export declare function hasPipelineTracking(state: AutopilotState): boolean;
-//# sourceMappingURL=pipeline.d.ts.map

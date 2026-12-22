@@ -614,6 +614,22 @@ describe('jev-breaker library', () => {
     expect(existsSync(join(settings.dir, 'breaker.json.lock'))).toBe(false);
   }, 30_000);
 
+  it('gives up when the lock is written after the hook deadline: the lock is removed and nothing is written', async () => {
+    const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: join(caseDir, 'breaker') }, ENDPOINT, 'k');
+    // A slow state volume: the lock text is written 600 ms after the start, past the deadline of 300 ms (less the kill margin).
+    const child = await openInChild('slow-lock-write', String((fs) => {
+      const writeFileSync = fs.writeFileSync;
+      fs.writeFileSync = function (file, data, ...rest) {
+        const result = writeFileSync.call(this, file, data, ...rest);
+        if (typeof data === 'string' && data.startsWith('{"token":')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600);
+        return result;
+      };
+    }), 429, { TEST_DEADLINE_IN_MS: '300' });
+    expect(child.opened).toBeNull();
+    expect(existsSync(join(settings.dir, 'breaker.json'))).toBe(false);
+    expect(existsSync(join(settings.dir, 'breaker.json.lock'))).toBe(false);
+  }, 30_000);
+
   it('removes temp files of a killed write after five minutes, not earlier', () => {
     const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: caseDir }, ENDPOINT, 'k');
     mkdirSync(settings.dir, { recursive: true });
@@ -868,6 +884,30 @@ describe('resolveRequest with the shared breaker and limit', () => {
     expect(failure).toMatchObject({ mode: 'degraded', error: { status: 429, kind: 'http-429' }, rpm: { count: 2, limit: 2 } });
     expect(failure.error).not.toHaveProperty('retry_s');
     expect(logRows(foreign)[1]).toMatchObject({ mode: 'degraded', error: { status: 429 }, rpm: { count: 2, limit: 100 } });
+  });
+
+  it('a failed request logs the count of its own admission, not the count when it fails', async () => {
+    const { own } = await inOneMinute(async (dir) => {
+      const own = jevEnv({ OMC_JEV_MAX_RPM: '5', OMC_JEV_BREAKER_DIR: join(dir, 'breaker'), OMC_JEV_LOG_DIR: join(dir, 'log') });
+      let release;
+      const held = new Promise((resolve) => {
+        release = resolve;
+      });
+      let started = 0;
+      const first = resolveRequest(request('model-routing'), own, async () => {
+        started += 1;
+        return held;
+      });
+      while (started < 1) await new Promise((resolve) => setTimeout(resolve, 5));
+      // A second request is admitted while the first one is still in flight: the minute's count moves from 1 to 2.
+      await resolveRequest(request('model-routing'), own, countingFetch(() => okResponse()).fetchFn);
+      release(errorResponse(429));
+      await first;
+      return { own };
+    });
+    const [success, failure] = logRows(own);
+    expect(success).toMatchObject({ mode: 'shadow' });
+    expect(failure).toMatchObject({ mode: 'degraded', error: { status: 429, kind: 'http-429' }, rpm: { count: 1, limit: 5 } });
   });
 
   it('OMC_JEV_MAX_RPM holds back low-priority points first and logs them as cap', async () => {

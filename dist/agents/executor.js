@@ -37,4 +37,3 @@ export const executorAgent = {
     defaultModel: 'sonnet',
     metadata: EXECUTOR_PROMPT_METADATA
 };
-//# sourceMappingURL=executor.js.map

@@ -8,6 +8,7 @@
  * This hook checks all workers' status and if all are idle while
  * tasks remain incomplete, nudges the leader pane to take action.
  */
+/** @deprecated No replacement; removal in the next major. */
 export interface TmuxRunner {
     sendKeys(target: string, text: string, literal?: boolean): Promise<void>;
 }
@@ -24,11 +25,13 @@ interface LeaderStalenessResult {
     nonReportingWorkerCount: number;
     totalWorkerCount: number;
 }
+/** @deprecated No replacement; removal in the next major. */
 export declare function checkLeaderStaleness(params: {
     stateDir: string;
     teamName: string;
     nowMs?: number;
 }): Promise<LeaderStalenessResult>;
+/** @deprecated No replacement; removal in the next major. */
 export declare function maybeNudgeLeader(params: {
     cwd: string;
     stateDir: string;
@@ -39,4 +42,3 @@ export declare function maybeNudgeLeader(params: {
     reason: string;
 }>;
 export {};
-//# sourceMappingURL=team-leader-nudge-hook.d.ts.map

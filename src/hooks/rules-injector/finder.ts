@@ -12,7 +12,7 @@ import {
   realpathSync,
   statSync,
 } from 'fs';
-import { dirname, join, relative } from 'path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import {
   GITHUB_INSTRUCTIONS_PATTERN,
   PROJECT_MARKERS,
@@ -41,19 +41,34 @@ function isValidRuleFile(fileName: string, dir: string): boolean {
   return RULE_EXTENSIONS.some((ext) => fileName.endsWith(ext));
 }
 
+/** The directory a walk up from startPath begins in: startPath itself when it is a directory, otherwise its parent. */
+function walkStart(startPath: string): string {
+  const absolute = resolve(startPath);
+  try {
+    const stat = statSync(absolute);
+    return stat.isDirectory() ? absolute : dirname(absolute);
+  } catch {
+    return dirname(absolute);
+  }
+}
+
+/** True when dir is root or lies inside it. Both paths must be resolved. */
+function isWithin(dir: string, root: string): boolean {
+  const rel = relative(root, dir);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/** Symlinks in rule directories are followed, and bounded by real path, only when OMC_RULES_FOLLOW_SYMLINKS=1. */
+function followsRuleSymlinks(): boolean {
+  return process.env.OMC_RULES_FOLLOW_SYMLINKS === '1';
+}
+
 /**
  * Find project root by walking up from startPath.
  * Checks for PROJECT_MARKERS (.git, package.json, etc.)
  */
 export function findProjectRoot(startPath: string): string | null {
-  let current: string;
-
-  try {
-    const stat = statSync(startPath);
-    current = stat.isDirectory() ? startPath : dirname(startPath);
-  } catch {
-    current = dirname(startPath);
-  }
+  let current = walkStart(startPath);
 
   while (true) {
     for (const marker of PROJECT_MARKERS) {
@@ -72,19 +87,71 @@ export function findProjectRoot(startPath: string): string | null {
 }
 
 /**
- * Recursively find all rule files in a directory.
+ * Find the git root by walking up from startPath: the nearest directory with a `.git` entry (a directory, or a file in a
+ * worktree or submodule). Unlike findProjectRoot it ignores package markers, so a walk does not end in a sub-package.
  */
-function findRuleFilesRecursive(dir: string, results: string[]): void {
+export function findGitRoot(startPath: string): string | null {
+  let current = walkStart(startPath);
+
+  while (true) {
+    if (existsSync(join(current, '.git'))) return current;
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+/**
+ * Recursively find all rule files in a directory.
+ * In a project walk (projectRealRoot set) a symlink is followed only when its real path lies inside the project root, and
+ * a rule directory whose real path lies outside it is not walked at all. Any other link is skipped, so a link in a cloned
+ * project cannot bring a file from outside it into the model context. Without a project root (user rules) the bound is
+ * the real path of the directory the walk started in (walkRealRoot). Unless OMC_RULES_FOLLOW_SYMLINKS=1, a link entry is
+ * skipped and no real-path bound applies; a rule directory that is itself a link is read as on dev.
+ */
+function findRuleFilesRecursive(
+  dir: string,
+  results: string[],
+  projectRealRoot: string | null,
+  walkRealRoot = safeRealpathSync(dir),
+  visited = new Set<string>()
+): void {
   if (!existsSync(dir)) return;
+  const follow = followsRuleSymlinks();
+  if (follow) {
+    // A symlink can lead back to a directory already walked; each real directory is walked once.
+    const realDir = safeRealpathSync(dir);
+    if (visited.has(realDir)) return;
+    // The walk start is not a trusted bound: a rule directory that is itself a link out of the project is skipped.
+    if (projectRealRoot && !isWithin(realDir, projectRealRoot)) return;
+    visited.add(realDir);
+  }
+  const bounds = projectRealRoot ? [projectRealRoot] : [walkRealRoot];
 
   try {
     const entries = readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
       const fullPath = join(dir, entry.name);
+      let isDirectory = entry.isDirectory();
+      let isFile = entry.isFile();
 
-      if (entry.isDirectory()) {
-        findRuleFilesRecursive(fullPath, results);
-      } else if (entry.isFile()) {
+      // A symlink's Dirent is neither a file nor a directory: follow it when its target is within bounds.
+      // A broken link, or a link that points outside bounds, is skipped.
+      if (follow && entry.isSymbolicLink()) {
+        try {
+          const stat = statSync(fullPath);
+          const target = realpathSync(fullPath);
+          if (!bounds.some((bound) => isWithin(target, bound))) continue;
+          isDirectory = stat.isDirectory();
+          isFile = stat.isFile();
+        } catch {
+          continue;
+        }
+      }
+
+      if (isDirectory) {
+        findRuleFilesRecursive(fullPath, results, projectRealRoot, walkRealRoot, visited);
+      } else if (isFile) {
         if (isValidRuleFile(entry.name, dir)) {
           results.push(fullPath);
         }
@@ -151,6 +218,16 @@ export function calculateDistance(
   }
 }
 
+/** Where findRuleFiles searches: the rule subdirectories of each directory, the single-file rules and the user rules. */
+export interface RuleSearchOptions {
+  /** Rule subdirectories searched in each directory from the file up to the project root */
+  subdirs?: [string, string][];
+  /** User-level rule directories */
+  userDirs?: string[];
+  /** Whether the single-file rules of the project root are included */
+  singleFiles?: boolean;
+}
+
 /**
  * Find all rule files for a given context.
  * Searches from currentFile upward to projectRoot for rule directories,
@@ -158,21 +235,30 @@ export function calculateDistance(
  */
 export function findRuleFiles(
   projectRoot: string | null,
-  currentFile: string
+  currentFile: string,
+  options: RuleSearchOptions = {}
 ): RuleFileCandidate[] {
+  const subdirs = options.subdirs ?? PROJECT_RULE_SUBDIRS;
+  const userDirs = options.userDirs ?? [join(getClaudeConfigDir(), 'rules')];
+  const singleFiles = options.singleFiles ?? true;
   const candidates: RuleFileCandidate[] = [];
   const seenRealPaths = new Set<string>();
 
   // Search from current file's directory up to project root
-  let currentDir = dirname(currentFile);
+  const root = projectRoot ? resolve(projectRoot) : null;
+  const realRoot = root ? safeRealpathSync(root) : null;
+  let currentDir = dirname(resolve(currentFile));
   let distance = 0;
 
   while (true) {
+    // A directory outside the project root is never in scope: the walk stops before it.
+    if (root && !isWithin(currentDir, root)) break;
+
     // Search rule directories in current directory
-    for (const [parent, subdir] of PROJECT_RULE_SUBDIRS) {
+    for (const [parent, subdir] of subdirs) {
       const ruleDir = join(currentDir, parent, subdir);
       const files: string[] = [];
-      findRuleFilesRecursive(ruleDir, files);
+      findRuleFilesRecursive(ruleDir, files, realRoot);
 
       for (const filePath of files) {
         const realPath = safeRealpathSync(filePath);
@@ -193,7 +279,7 @@ export function findRuleFiles(
     if (!projectRoot) break;
 
     // Stop at project root or filesystem root
-    if (projectRoot && currentDir === projectRoot) break;
+    if (root && currentDir === root) break;
     const parentDir = dirname(currentDir);
     if (parentDir === currentDir) break;
     currentDir = parentDir;
@@ -201,7 +287,7 @@ export function findRuleFiles(
   }
 
   // Check for single-file rules at project root
-  if (projectRoot) {
+  if (projectRoot && singleFiles) {
     for (const ruleFile of PROJECT_RULE_FILES) {
       const filePath = join(projectRoot, ruleFile);
       if (existsSync(filePath)) {
@@ -227,22 +313,23 @@ export function findRuleFiles(
     }
   }
 
-  // Search user-level rule directory
-  const userRuleDir = join(getClaudeConfigDir(), 'rules');
-  const userFiles: string[] = [];
-  findRuleFilesRecursive(userRuleDir, userFiles);
+  // Search user-level rule directories
+  for (const userRuleDir of userDirs) {
+    const userFiles: string[] = [];
+    findRuleFilesRecursive(userRuleDir, userFiles, null);
 
-  for (const filePath of userFiles) {
-    const realPath = safeRealpathSync(filePath);
-    if (seenRealPaths.has(realPath)) continue;
-    seenRealPaths.add(realPath);
+    for (const filePath of userFiles) {
+      const realPath = safeRealpathSync(filePath);
+      if (seenRealPaths.has(realPath)) continue;
+      seenRealPaths.add(realPath);
 
-    candidates.push({
-      path: filePath,
-      realPath,
-      isGlobal: true,
-      distance: 9999, // Global rules always have max distance
-    });
+      candidates.push({
+        path: filePath,
+        realPath,
+        isGlobal: true,
+        distance: 9999, // Global rules always have max distance
+      });
+    }
   }
 
   // Sort by distance (closest first, then global rules last)

@@ -71,11 +71,15 @@ export declare function normalizeTeamWorktreeMode(value: unknown): TeamWorktreeM
 export declare function ensureWorkerWorktree(teamName: string, workerName: string, repoRoot: string, options?: EnsureWorkerWorktreeOptions): EnsureWorkerWorktreeResult | null;
 /** Legacy creation helper: create or reuse a named-branch worker worktree. */
 export declare function createWorkerWorktree(teamName: string, workerName: string, repoRoot: string, baseBranch?: string): WorktreeInfo;
+interface WorkerRemovalOptions {
+    /** The changes of a dirty worktree are preserved by a snapshot before removal (OMC_PRESERVE_DIRTY). */
+    dirtyPreserved?: boolean;
+}
 /**
  * Dry-run validation for worker worktree removal. This does not restore/remove
  * managed root AGENTS.md and does not delete backup state.
  */
-export declare function checkWorkerWorktreeRemovalSafety(teamName: string, workerName: string, repoRoot: string, worktreePath?: string): void;
+export declare function checkWorkerWorktreeRemovalSafety(teamName: string, workerName: string, repoRoot: string, worktreePath?: string, options?: WorkerRemovalOptions): void;
 /**
  * Prepare a worker worktree for later removal without deleting the worktree.
  *
@@ -85,7 +89,7 @@ export declare function checkWorkerWorktreeRemovalSafety(teamName: string, worke
  * the backup. If any other dirty file exists, the worker pane/config can remain
  * intact with the managed overlay and backup still available for a later retry.
  */
-export declare function prepareWorkerWorktreeForRemoval(teamName: string, workerName: string, repoRoot: string, worktreePath?: string): void;
+export declare function prepareWorkerWorktreeForRemoval(teamName: string, workerName: string, repoRoot: string, worktreePath?: string, options?: WorkerRemovalOptions): void;
 /** Remove a worker's worktree and branch, preserving dirty worktrees and unmerged commits. */
 export declare function removeWorkerWorktree(teamName: string, workerName: string, repoRoot: string): void;
 /** List all worktrees for a team. */
@@ -93,4 +97,4 @@ export declare function listTeamWorktrees(teamName: string, repoRoot: string): W
 export declare function inspectTeamWorktreeCleanupSafety(teamName: string, repoRoot: string): TeamWorktreeCleanupSafety;
 /** Remove all safe worktrees for a team, preserving dirty worktrees and unmerged commits. */
 export declare function cleanupTeamWorktrees(teamName: string, repoRoot: string): CleanupTeamWorktreesResult;
-//# sourceMappingURL=git-worktree.d.ts.map
+export {};

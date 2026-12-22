@@ -41,15 +41,24 @@ export interface MergeResult {
  * Returns list of conflicting file paths, empty if clean.
  */
 export declare function checkMergeConflicts(workerBranch: string, baseBranch: string, repoRoot: string): string[];
+interface PinnedMergeTarget {
+    workerSha: string;
+    leaderSha: string;
+    canMerge: () => boolean;
+}
 /**
  * Merge a worker's branch back to the base branch.
  * Uses --no-ff to preserve merge history.
  * On failure, always aborts to prevent leaving repo dirty.
+ * A pinned merge returns undefined when it can no longer use the checked snapshot.
  */
 export declare function mergeWorkerBranch(workerBranch: string, baseBranch: string, repoRoot: string): MergeResult;
+export declare function mergeWorkerBranch(workerBranch: string, baseBranch: string, repoRoot: string, target: PinnedMergeTarget): MergeResult | undefined;
 /**
  * Merge all completed worker branches for a team.
  * Processes worktrees in order.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function mergeAllWorkerBranches(teamName: string, repoRoot: string, baseBranch?: string): MergeResult[];
-//# sourceMappingURL=merge-coordinator.d.ts.map
+export {};

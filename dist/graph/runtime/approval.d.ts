@@ -20,4 +20,3 @@ export declare function createFixedApprovalGate(decision: Decision): HumanApprov
  */
 export declare function createStdinApprovalGate(input?: NodeJS.ReadableStream): HumanApprovalPrompter;
 export {};
-//# sourceMappingURL=approval.d.ts.map

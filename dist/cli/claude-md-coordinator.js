@@ -90,4 +90,3 @@ function main() {
 }
 if (process.argv[1] && /claude-md-coordinator\.(?:[cm]?js|ts)$/.test(process.argv[1]))
     main();
-//# sourceMappingURL=claude-md-coordinator.js.map

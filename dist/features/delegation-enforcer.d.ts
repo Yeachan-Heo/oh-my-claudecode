@@ -66,4 +66,3 @@ export declare function processPreToolUse(toolName: string, toolInput: unknown):
  * Get model for an agent type (for testing/debugging)
  */
 export declare function getModelForAgent(agentType: string): string;
-//# sourceMappingURL=delegation-enforcer.d.ts.map

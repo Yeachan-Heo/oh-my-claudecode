@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
-import { join } from "path";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { delimiter, join } from "path";
 import { homedir } from "os";
 import {
   recordToolUsage,
@@ -1102,6 +1102,7 @@ describe("subagent-tracker", () => {
       updateTokenUsage(testDir, "token-test", {
         input_tokens: 2000,
         output_tokens: 1000,
+        cache_creation_tokens: 10,
         cost_usd: 0.1,
       });
       flushPendingWrites();
@@ -1111,6 +1112,7 @@ describe("subagent-tracker", () => {
       expect(agent.token_usage).toBeDefined();
       expect(agent.token_usage!.input_tokens).toBe(3000);
       expect(agent.token_usage!.output_tokens).toBe(1500);
+      expect(agent.token_usage!.cache_creation_tokens).toBe(10);
       expect(agent.token_usage!.cost_usd).toBeCloseTo(0.15);
     });
   });
@@ -1891,5 +1893,248 @@ describe("subagent-tracker", () => {
         "ag-concurrent-peer",
       );
     });
+  });
+
+  describe("SubagentStop token accounting", () => {
+    const assistantRow = (id: string, usage: Record<string, number>) =>
+      JSON.stringify({ type: "assistant", message: { id, role: "assistant", usage } });
+
+    const startAgent = (sessionId: string, agentId: string, dir = testDir) => {
+      processSubagentStart({
+        session_id: sessionId,
+        transcript_path: join(dir, "transcript.jsonl"),
+        cwd: dir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStart" as const,
+        agent_id: agentId,
+        agent_type: "oh-my-claudecode:executor",
+        prompt: "count tokens",
+      });
+      flushPendingWrites();
+    };
+
+    const stopInput = (
+      sessionId: string,
+      agentId: string,
+      extra: Record<string, unknown> = {},
+    ) => ({
+      session_id: sessionId,
+      transcript_path: join(testDir, "transcript.jsonl"),
+      cwd: testDir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStop" as const,
+      agent_id: agentId,
+      ...extra,
+    });
+
+    it("sums the transcript usage and keeps the last row of a repeated message.id", () => {
+      const sid = "sess-tok-sum";
+      const transcript = join(testDir, "agent-sum.jsonl");
+      writeFileSync(transcript, [
+        assistantRow("msg-1", { input_tokens: 100 }),
+        assistantRow("msg-2", { input_tokens: 200 }),
+        assistantRow("msg-3", { input_tokens: 300 }),
+        assistantRow("msg-3", { input_tokens: 300 }),
+      ].join("\n") + "\n");
+      startAgent(sid, "ag-tok-sum");
+
+      const output = processSubagentStop(
+        stopInput(sid, "ag-tok-sum", { agent_transcript_path: transcript }),
+      );
+
+      expect(output).toEqual({ continue: true, suppressOutput: true });
+      const agent = readTrackingState(testDir, sid).agents.find((a) => a.agent_id === "ag-tok-sum");
+      expect(agent?.status).toBe("completed");
+      expect(agent?.token_usage?.input_tokens).toBe(600);
+      expect(agent?.token_usage?.output_tokens).toBe(0);
+      expect(agent?.token_usage?.cache_read_tokens).toBe(0);
+      expect(agent?.token_usage?.cache_creation_tokens).toBe(0);
+      expect(agent?.token_usage?.partial).toBeUndefined();
+    });
+
+    it("counts cache creation tokens in their own bucket", () => {
+      const sid = "sess-tok-cache";
+      const transcript = join(testDir, "agent-cache.jsonl");
+      writeFileSync(transcript, assistantRow("msg-c", {
+        input_tokens: 600,
+        cache_creation_input_tokens: 50,
+      }) + "\n");
+      startAgent(sid, "ag-tok-cache");
+
+      processSubagentStop(stopInput(sid, "ag-tok-cache", { agent_transcript_path: transcript }));
+
+      const agent = readTrackingState(testDir, sid).agents.find((a) => a.agent_id === "ag-tok-cache");
+      expect(agent?.token_usage?.input_tokens).toBe(600);
+      expect(agent?.token_usage?.cache_creation_tokens).toBe(50);
+    });
+
+    it("leaves token usage empty and does not throw when the transcript path does not exist", () => {
+      const sid = "sess-tok-missing";
+      startAgent(sid, "ag-tok-missing");
+
+      const output = processSubagentStop(stopInput(sid, "ag-tok-missing", {
+        agent_transcript_path: join(testDir, "no-such-transcript.jsonl"),
+      }));
+
+      expect(output).toEqual({ continue: true, suppressOutput: true });
+      const agent = readTrackingState(testDir, sid).agents.find((a) => a.agent_id === "ag-tok-missing");
+      expect(agent?.status).toBe("completed");
+      expect(agent?.token_usage).toBeUndefined();
+    });
+
+    it("marks a transcript without usage records as partial", () => {
+      const sid = "sess-tok-nousage";
+      const transcript = join(testDir, "agent-nousage.jsonl");
+      writeFileSync(transcript, JSON.stringify({ type: "user", message: { role: "user", content: "hi" } }) + "\n");
+      startAgent(sid, "ag-tok-nousage");
+
+      processSubagentStop(stopInput(sid, "ag-tok-nousage", { agent_transcript_path: transcript }));
+
+      const agent = readTrackingState(testDir, sid).agents.find((a) => a.agent_id === "ag-tok-nousage");
+      expect(agent?.token_usage?.input_tokens).toBe(0);
+      expect(agent?.token_usage?.partial).toBe(true);
+      expect(agent?.token_usage?.partial_reason).toBe("no-usage-records");
+    });
+
+    it("records the four buckets and the total on the replay stop event", () => {
+      const sid = "sess-tok-replay";
+      const transcript = join(testDir, "agent-replay.jsonl");
+      writeFileSync(transcript, [
+        assistantRow("msg-r1", { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 7 }),
+        assistantRow("msg-r2", { input_tokens: 500, cache_creation_input_tokens: 50 }),
+      ].join("\n") + "\n");
+      startAgent(sid, "ag-tok-replay");
+
+      processSubagentStop(stopInput(sid, "ag-tok-replay", { agent_transcript_path: transcript }));
+
+      const stop = readReplayEvents(testDir, sid).find((e) => e.event === "agent_stop");
+      expect(stop?.tokens).toEqual({
+        input_tokens: 600,
+        output_tokens: 20,
+        cache_read_tokens: 7,
+        cache_creation_tokens: 50,
+        total_tokens: 677,
+      });
+    });
+
+    it("flags the agent and the hook output when the total is over OMC_SUBAGENT_TOKEN_LIMIT", () => {
+      const sid = "sess-tok-limit";
+      const transcript = join(testDir, "agent-limit.jsonl");
+      writeFileSync(transcript, assistantRow("msg-l", { input_tokens: 600 }) + "\n");
+      startAgent(sid, "ag-tok-limit");
+      const previous = process.env.OMC_SUBAGENT_TOKEN_LIMIT;
+      process.env.OMC_SUBAGENT_TOKEN_LIMIT = "500";
+      try {
+        const output = processSubagentStop(stopInput(sid, "ag-tok-limit", { agent_transcript_path: transcript }));
+
+        expect(output.systemMessage).toContain("600 tokens");
+        expect(output.systemMessage).toContain("executor");
+        const agent = readTrackingState(testDir, sid).agents.find((a) => a.agent_id === "ag-tok-limit");
+        expect(agent?.token_limit_exceeded).toBe(true);
+        const stop = readReplayEvents(testDir, sid).find((e) => e.event === "agent_stop");
+        expect(stop?.token_limit_exceeded).toBe(true);
+      } finally {
+        if (previous === undefined) delete process.env.OMC_SUBAGENT_TOKEN_LIMIT;
+        else process.env.OMC_SUBAGENT_TOKEN_LIMIT = previous;
+      }
+    });
+
+    it("compares the limit with the four-bucket total, so a total equal to the limit is not over it", () => {
+      const sid = "sess-tok-equal";
+      const transcript = join(testDir, "agent-equal.jsonl");
+      writeFileSync(transcript, assistantRow("msg-e", {
+        input_tokens: 600,
+        cache_creation_input_tokens: 50,
+      }) + "\n");
+      startAgent(sid, "ag-tok-equal");
+      const previous = process.env.OMC_SUBAGENT_TOKEN_LIMIT;
+      process.env.OMC_SUBAGENT_TOKEN_LIMIT = "650";
+      try {
+        const output = processSubagentStop(stopInput(sid, "ag-tok-equal", { agent_transcript_path: transcript }));
+
+        expect(output.systemMessage).toBeUndefined();
+        const agent = readTrackingState(testDir, sid).agents.find((a) => a.agent_id === "ag-tok-equal");
+        expect(agent?.token_limit_exceeded).toBeUndefined();
+      } finally {
+        if (previous === undefined) delete process.env.OMC_SUBAGENT_TOKEN_LIMIT;
+        else process.env.OMC_SUBAGENT_TOKEN_LIMIT = previous;
+      }
+    });
+
+    it("persists the stop as completed with partial tokens when the pre-lock budget is spent", () => {
+      const sid = "sess-tok-clock";
+      const transcript = join(testDir, "agent-clock.jsonl");
+      writeFileSync(transcript, assistantRow("msg-k", { input_tokens: 600 }) + "\n");
+      startAgent(sid, "ag-tok-clock");
+
+      // Every clock reading advances 3500 ms, so the reading that starts the
+      // token stage already sits at the pre-lock deadline (0 ms left).
+      let ticks = 0;
+      const output = processSubagentStop(
+        stopInput(sid, "ag-tok-clock", { agent_transcript_path: transcript }),
+        { now: () => (ticks += 3500) },
+      );
+
+      expect(output).toEqual({ continue: true, suppressOutput: true });
+      const agent = readTrackingState(testDir, sid).agents.find((a) => a.agent_id === "ag-tok-clock");
+      expect(agent?.status).toBe("completed");
+      expect(agent?.token_usage?.partial).toBe(true);
+      expect(agent?.token_usage?.partial_reason).toBe("deadline");
+    });
+
+    it.skipIf(process.platform === "win32")(
+      "persists the stop and returns before the 4500 ms runner limit with a 20 MB transcript and a slow git",
+      () => {
+        const sid = "sess-tok-slow";
+        const transcript = join(testDir, "agent-slow.jsonl");
+        const row = JSON.stringify({ type: "user", message: { role: "user", content: "x".repeat(1000) } }) + "\n";
+        writeFileSync(transcript, row.repeat(21_000)); // > 20 MB
+
+        // A git repository whose `git status` never answers within the budget.
+        // Only that call is slowed: the other git calls of the state-root
+        // resolution run through the real binary. The evidence collector must
+        // give up on its own clock and the token stage must still finish.
+        const repoDir = join(testDir, "repo-slow");
+        mkdirSync(repoDir, { recursive: true });
+        execFileSync("git", ["init", "-q"], { cwd: repoDir });
+        const realGit = (process.env.PATH ?? "")
+          .split(delimiter)
+          .map((dir) => join(dir, "git"))
+          .find((candidate) => existsSync(candidate));
+        const binDir = mkdtempSync(join(testDir, "fake-git-"));
+        writeFileSync(
+          join(binDir, "git"),
+          `#!/bin/sh\ncase "$*" in\n  *status*) exec sleep 10 ;;\n  *) exec "${realGit}" "$@" ;;\nesac\n`,
+        );
+        chmodSync(join(binDir, "git"), 0o755);
+        const previousPath = process.env.PATH;
+        process.env.PATH = `${binDir}${delimiter}${previousPath ?? ""}`;
+        startAgent(sid, "ag-tok-slow", repoDir);
+        try {
+          const startedAt = Date.now();
+          const output = processSubagentStop({
+            ...stopInput(sid, "ag-tok-slow", {
+              agent_transcript_path: transcript,
+              output: "<status>failed</status>",
+            }),
+            cwd: repoDir,
+            transcript_path: join(repoDir, "transcript.jsonl"),
+          });
+          const elapsedMs = Date.now() - startedAt;
+
+          expect(output).toEqual({ continue: true, suppressOutput: true });
+          expect(elapsedMs).toBeLessThan(4500);
+          const agent = readTrackingState(repoDir, sid).agents.find((a) => a.agent_id === "ag-tok-slow");
+          // Abnormal stop keeps its own status; the record is written anyway.
+          expect(agent?.status).toBe("failed");
+          expect(agent?.worktree_evidence?.kind).toBe("git_unavailable");
+          expect(agent?.token_usage?.partial).toBe(true);
+        } finally {
+          if (previousPath === undefined) delete process.env.PATH;
+          else process.env.PATH = previousPath;
+        }
+      },
+      15_000,
+    );
   });
 });

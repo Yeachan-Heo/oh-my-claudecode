@@ -25,6 +25,7 @@ function isContentPartType(type) {
 function isThinkingPartType(type) {
     return THINKING_PART_TYPES.includes(type);
 }
+/** @deprecated no replacement; removal in the next major */
 export function isExtendedThinkingModel(modelID) {
     if (!modelID)
         return false;
@@ -36,17 +37,20 @@ export function isExtendedThinkingModel(modelID) {
         lower.includes("claude-opus-4") ||
         lower.includes("claude-3"));
 }
+/** @deprecated no replacement; removal in the next major */
 export function hasContentParts(parts) {
     if (!parts || parts.length === 0)
         return false;
     return parts.some((part) => isContentPartType(part.type));
 }
+/** @deprecated no replacement; removal in the next major */
 export function startsWithThinkingBlock(parts) {
     if (!parts || parts.length === 0)
         return false;
     const firstPart = parts[0];
     return isThinkingPartType(firstPart.type);
 }
+/** @deprecated no replacement; removal in the next major */
 export function findPreviousThinkingContent(messages, currentIndex) {
     for (let i = currentIndex - 1; i >= 0; i--) {
         const msg = messages[i];
@@ -67,6 +71,7 @@ export function findPreviousThinkingContent(messages, currentIndex) {
     }
     return "";
 }
+/** @deprecated no replacement; removal in the next major */
 export function prependThinkingBlock(message, thinkingContent) {
     if (!message.parts) {
         message.parts = [];
@@ -81,6 +86,7 @@ export function prependThinkingBlock(message, thinkingContent) {
     };
     message.parts.unshift(thinkingPart);
 }
+/** @deprecated no replacement; removal in the next major */
 export function validateMessage(message, messages, index, modelID) {
     if (message.info.role !== "assistant") {
         return { valid: true, fixed: false };
@@ -104,6 +110,7 @@ export function validateMessage(message, messages, index, modelID) {
     }
     return { valid: true, fixed: false };
 }
+/** @deprecated no replacement; removal in the next major */
 export function createThinkingBlockValidatorHook() {
     return {
         "experimental.chat.messages.transform": async (_input, output) => {
@@ -138,6 +145,7 @@ export function createThinkingBlockValidatorHook() {
         },
     };
 }
+/** @deprecated no replacement; removal in the next major */
 export function validateMessages(messages, modelID) {
     const results = [];
     for (let i = 0; i < messages.length; i++) {
@@ -146,6 +154,7 @@ export function validateMessages(messages, modelID) {
     }
     return results;
 }
+/** @deprecated no replacement; removal in the next major */
 export function getValidationStats(results) {
     return {
         total: results.length,
@@ -154,4 +163,3 @@ export function getValidationStats(results) {
         issues: results.filter((r) => !r.valid).length,
     };
 }
-//# sourceMappingURL=index.js.map

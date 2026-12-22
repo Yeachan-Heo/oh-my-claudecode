@@ -9,7 +9,8 @@
 import { existsSync, readFileSync } from 'fs';
 import { createHash } from 'crypto';
 import { join } from 'path';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { resolveProjectMemoryRoot } from '../project-memory/root.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getWikiDir, readIndex, readPage, readAllPages, readLog, listPages, withWikiLock, writePageUnsafe, writeEnvironmentUnsafe, updateIndexUnsafe, appendLogUnsafe, } from './storage.js';
 import { WIKI_SCHEMA_VERSION, DEFAULT_WIKI_CONFIG } from './types.js';
@@ -222,7 +223,7 @@ export function onPreCompact(data) {
  */
 function feedProjectMemory(root) {
     try {
-        const pmPath = join(getOmcRoot(root), 'project-memory.json');
+        const pmPath = getWorktreeProjectMemoryPath(resolveProjectMemoryRoot(root));
         if (!existsSync(pmPath))
             return;
         const pm = JSON.parse(readFileSync(pmPath, 'utf-8'));
@@ -295,4 +296,3 @@ function feedProjectMemory(root) {
         // Silently fail — project-memory feeding is best-effort
     }
 }
-//# sourceMappingURL=session-hooks.js.map

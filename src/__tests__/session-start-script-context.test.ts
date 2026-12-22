@@ -192,9 +192,29 @@ describe('session-start.mjs regression #1386', () => {
     execFileSync('git', ['init', '--quiet', fakeProject], { stdio: 'ignore' });
   });
 
-  afterEach(() => {
-    rmSync(tempDir, { recursive: true, force: true });
-  });
+  afterEach(async () => {
+    // Detached session-start helpers (update-cache refresh, cleanup) may still
+    // write under fakeHome briefly. rmSync's maxRetries only retries the final
+    // rmdir after one recursive pass, so an entry a helper recreates during
+    // that pass keeps the directory non-empty for every retry. Re-run the full
+    // removal until the helpers exit, without masking a persistent error.
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (
+          (code !== 'ENOTEMPTY' && code !== 'EBUSY' && code !== 'EPERM')
+          || Date.now() >= deadline
+        ) {
+          throw error;
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    }
+  }, 20_000);
 
   it('does not restore retired ultrawork state', () => {
     writeFileSync(
@@ -948,6 +968,7 @@ describe('session-start.mjs regression #1386', () => {
         USERPROFILE: fakeHome,
         CLAUDE_PLUGIN_ROOT: '',
         OMC_STATE_DIR: '',
+        OMC_HOOK_BACKGROUND_CHILD: '1',
       },
       timeout: 15000,
     }));
@@ -979,6 +1000,7 @@ describe('session-start.mjs regression #1386', () => {
         USERPROFILE: fakeHome,
         CLAUDE_PLUGIN_ROOT: '',
         OMC_STATE_DIR: customRoot,
+        OMC_HOOK_BACKGROUND_CHILD: '1',
       },
       timeout: 15000,
     }));
@@ -1006,6 +1028,7 @@ describe('session-start.mjs regression #1386', () => {
         CLAUDE_PLUGIN_ROOT: pluginRoot,
         OMC_SESSION_OWNER_PID: String(process.pid),
         OMC_STATE_DIR: '',
+        OMC_HOOK_BACKGROUND_CHILD: '1',
         OMC_TEST_TOOL_FAILURE_STABILIZATION_MS: '0',
         NODE_ENV: 'test',
       },

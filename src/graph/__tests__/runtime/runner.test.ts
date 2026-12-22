@@ -14,15 +14,17 @@ import {
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { canonicalJson, sealGraphDescriptor } from "../../descriptor.js";
 import { isGraphSucceeded } from "../../scheduler.js";
 import { runGraph } from "../../runtime/runner.js";
+import { classifyRunFiles } from "../../runtime/run-state.js";
 import { FileJournal } from "../../runtime/journal.js";
 import { FileProjectionStore } from "../../runtime/store.js";
 import { EXIT_CODES } from "../../runtime/types.js";
 import type {
+  HumanAskPrompter,
   NodeExecutionContext,
   NodeExecutionOutput,
   NodeExecutor,
@@ -37,6 +39,7 @@ import {
   approvalDescriptor,
   executableNode,
   forkJoinDescriptor,
+  humanAskDescriptor,
 } from "../fixtures.js";
 
 const tempDirs: string[] = [];
@@ -636,5 +639,433 @@ describe("runGraph", () => {
       recordsB.some((r) => r.transition.outcome === "join_resolved"),
     ).toBe(true);
     expect(recordsB.some((r) => r.transition.node_id === "term")).toBe(true);
+  });
+});
+
+/** Answers never arrive; the clock jumps past the deadline on the first poll. */
+function expiringPrompter(): { prompter: HumanAskPrompter; clock: { now: number } } {
+  const clock = { now: 0 };
+  const prompter: HumanAskPrompter = {
+    open: (_request, nowMs) => nowMs + 60_000,
+    close: () => undefined,
+    poll: () => {
+      clock.now = 61_000;
+      return null;
+    },
+  };
+  return { prompter, clock };
+}
+
+describe("runGraph human-ask waiting", () => {
+  beforeEach(() => {
+    process.env.OMC_GRAPH_WAITS = "1";
+  });
+  afterEach(() => {
+    delete process.env.OMC_GRAPH_WAITS;
+  });
+
+  it("lets a sibling branch run to its end while a human-ask waits unanswered", async () => {
+    // Arrange: branch A waits on a human-ask; branch B runs b1 then b2.
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor({
+      descriptor_version: 1,
+      run_id: "run-runner-human-ask",
+      revision_id: "rev-runner-human-ask",
+      goal: "a waiting human-ask must not block its sibling branch",
+      nodes: [
+        {
+          id: "ask",
+          kind: "human-ask",
+          title: "Ask",
+          prompt: "Which environment?",
+          fields: [
+            { name: "env", type: "enum", required: true, values: ["staging", "prod"] },
+          ],
+          timeout_ms: 600_000,
+        },
+        executableNode("b1", "command"),
+        executableNode("b2", "command"),
+        executableNode("term", "command"),
+      ],
+      edges: [
+        { id: "e-ask-term", kind: "fixed", from: "ask", to: "term" },
+        { id: "e-b1-b2", kind: "fixed", from: "b1", to: "b2" },
+        { id: "e-b2-term", kind: "fixed", from: "b2", to: "term" },
+      ],
+      entry_node_ids: ["ask", "b1"],
+      concurrency_limit: 2,
+      terminal_verification_node_id: "term",
+    } as GraphDescriptorInput);
+    const executor = allSucceed();
+    let unansweredPolls = 0;
+    const askPrompter: HumanAskPrompter = {
+      open: () => Date.now() + 600_000,
+      close: () => undefined,
+      poll: () => {
+        // The answer only arrives after b2 has run: branch A must not block B.
+        if (!executor.calls.includes("b2")) {
+          unansweredPolls += 1;
+          return null;
+        }
+        return { env: "staging" };
+      },
+    };
+    const { reporter, events } = makeReporter();
+
+    // Act
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      askPollIntervalMs: 1,
+      reporter,
+    });
+
+    // Assert: b2 is committed in the journal before the human answer is.
+    expect(result.terminal).toBe("succeeded");
+    expect(unansweredPolls).toBeGreaterThan(0);
+    const committed = events
+      .filter((event) => event.type === "node_result")
+      .map((event) => event.node_id);
+    expect(committed.indexOf("b2")).toBeGreaterThanOrEqual(0);
+    expect(committed.indexOf("b2")).toBeLessThan(committed.indexOf("ask"));
+  });
+});
+
+describe("runGraph human-ask expiry and suspension", () => {
+  beforeEach(() => {
+    process.env.OMC_GRAPH_WAITS = "1";
+  });
+  afterEach(() => {
+    delete process.env.OMC_GRAPH_WAITS;
+  });
+
+  it("follows the timeout edge with outcome expired when no answer arrives in time", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor());
+    const executor = allSucceed();
+    const { prompter, clock } = expiringPrompter();
+    const { reporter, events } = makeReporter();
+
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: prompter,
+      now: () => clock.now,
+      askPollIntervalMs: 1,
+      reporter,
+    });
+
+    expect(result.terminal).toBe("succeeded");
+    expect(executor.calls).toEqual(["notify_timeout", "term"]);
+    expect(events).toContainEqual({ type: "node_result", node_id: "ask", outcome: "expired" });
+  });
+
+  it("fails the run with exit 1 when the question expires and has no timeout edge", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    const { prompter, clock } = expiringPrompter();
+
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: prompter,
+      now: () => clock.now,
+      askPollIntervalMs: 1,
+    });
+
+    expect(result.terminal).toBe("failed");
+    expect(result.exit_code).toBe(EXIT_CODES.FAILED_TERMINAL);
+  });
+
+  it("suspends with exit 22 while waiting and resumes from the journal once answered", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    let answer: { env: string } | null = null;
+    const askPrompter: HumanAskPrompter = {
+      open: () => Date.now() + 600_000,
+      close: () => undefined,
+      poll: () => answer,
+    };
+
+    const suspended = await runGraph(sealed, {
+      runsRoot,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      suspendWhenBlocked: true,
+    });
+    expect(suspended.terminal).toBe("suspended");
+    expect(suspended.exit_code).toBe(EXIT_CODES.SUSPENDED);
+    expect(suspended.exit_code).toBe(22);
+
+    answer = { env: "staging" };
+    const executor = allSucceed();
+    const resumed = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      suspendWhenBlocked: true,
+    });
+    expect(resumed.terminal).toBe("succeeded");
+    expect(resumed.exit_code).toBe(EXIT_CODES.OK);
+    expect(executor.calls).toEqual(["deploy", "term"]);
+  });
+
+  it("refuses to resume a run whose first step was interrupted: an initial snapshot without the suspension marker has no committed history", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    const askPrompter: HumanAskPrompter = {
+      open: () => Date.now() + 600_000,
+      close: () => undefined,
+      poll: () => null,
+    };
+    const suspended = await runGraph(sealed, {
+      runsRoot,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      suspendWhenBlocked: true,
+    });
+    expect(suspended.terminal).toBe("suspended");
+
+    // An interrupt before the first commit leaves the initial snapshot without the marker that a suspension adds.
+    const snapshotPath = join(runsRoot, sealed.run_id, "projection.json");
+    const snapshot = JSON.parse(readFileSync(snapshotPath, "utf8")) as Record<string, unknown>;
+    delete snapshot.suspended_before_first_commit;
+    writeFileSync(snapshotPath, JSON.stringify(snapshot));
+
+    const executor = allSucceed();
+    const rerun = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: { ...askPrompter, poll: () => ({ env: "staging" }) },
+      suspendWhenBlocked: true,
+    });
+    expect(rerun.terminal).toBe("failed");
+    expect(rerun.exit_code).toBe(EXIT_CODES.CORRUPT_JOURNAL);
+    expect(executor.calls).toEqual([]);
+  });
+
+  it("classifies a suspended human-ask run from its files whatever the shell exports, so status and gc can read it", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    const suspended = await runGraph(sealed, {
+      runsRoot,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: { open: () => Date.now() + 600_000, close: () => undefined, poll: () => null },
+      suspendWhenBlocked: true,
+    });
+    expect(suspended.terminal).toBe("suspended");
+
+    const runDir = join(runsRoot, sealed.run_id);
+    const previous = process.env.OMC_GRAPH_WAITS;
+    delete process.env.OMC_GRAPH_WAITS;
+    try {
+      const classified = classifyRunFiles(sealed.run_id, {
+        descriptor: readFileSync(join(runDir, "descriptor.json"), "utf8"),
+        journal: null,
+        projection: readFileSync(join(runDir, "projection.json"), "utf8"),
+      });
+      expect(classified.state === "unreadable" ? classified.reason : "readable").not.toBe("descriptor-malformed");
+    } finally {
+      if (previous !== undefined) process.env.OMC_GRAPH_WAITS = previous;
+    }
+  });
+
+  it("keeps the suspension marker through a resume that dispatches nothing, so a later rerun still resumes", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    const askPrompter: HumanAskPrompter = {
+      open: () => Date.now() + 600_000,
+      close: () => undefined,
+      poll: () => null,
+    };
+    const suspended = await runGraph(sealed, {
+      runsRoot,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      suspendWhenBlocked: true,
+    });
+    expect(suspended.terminal).toBe("suspended");
+
+    // Resume without the flag while the question is still open, and abort before anything is dispatched.
+    // The abort is the run's own error, so the snapshot written at resume is what is checked here.
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(
+      runGraph(sealed, {
+        runsRoot,
+        executors: [allSucceed()],
+        prompter: { prompt: async () => "approved" },
+        askPrompter,
+        signal: aborted.signal,
+      }),
+    ).rejects.toThrow(/aborted/);
+
+    const snapshot = JSON.parse(readFileSync(join(runsRoot, sealed.run_id, "projection.json"), "utf8")) as Record<string, unknown>;
+    expect(snapshot).toMatchObject({ saved_at_seq: -1, suspended_before_first_commit: true });
+  });
+});
+
+describe("runGraph resumes a human-ask resolution that is already journaled", () => {
+  beforeEach(() => {
+    process.env.OMC_GRAPH_WAITS = "1";
+  });
+  afterEach(() => {
+    delete process.env.OMC_GRAPH_WAITS;
+  });
+
+  /** Answers at once; `opened` counts how often the question is opened. */
+  function answeringPrompter(opened: { count: number }): HumanAskPrompter {
+    return {
+      open: (_request, nowMs) => {
+        opened.count += 1;
+        return nowMs + 600_000;
+      },
+      close: () => undefined,
+      poll: () => ({ env: "staging" }),
+    };
+  }
+
+  /**
+   * Aborts the run as soon as the question's resolution is journaled. The abort
+   * is seen at the top of the next scheduler step, before any node after the
+   * question is dispatched. The owner lock is then released, as a stale reap would.
+   */
+  async function interruptAfterResolution(
+    sealed: ReturnType<typeof sealGraphDescriptor>,
+    runsRoot: string,
+    askPrompter: HumanAskPrompter,
+    now: () => number,
+  ): Promise<void> {
+    const controller = new AbortController();
+    await expect(
+      runGraph(sealed, {
+        runsRoot,
+        executors: [allSucceed()],
+        prompter: { prompt: async () => "approved" },
+        askPrompter,
+        askPollIntervalMs: 1,
+        now,
+        signal: controller.signal,
+        reporter: {
+          onEvent: (event) => {
+            if (event.type === "node_result" && event.node_id === "ask") controller.abort();
+          },
+        },
+      }),
+    ).rejects.toThrow(/aborted/);
+    const journaled = await new FileJournal(runsRoot, sealed.run_id).readAll();
+    expect(journaled.some((record) => record.transition.node_id === "ask")).toBe(true);
+    rmSync(join(runsRoot, sealed.run_id, "owner.lock"), { force: true });
+  }
+
+  async function expectSameProjection(runsRootA: string, runsRootB: string, runId: string): Promise<void> {
+    const snapshotA = await new FileProjectionStore(runsRootA, runId).load();
+    const snapshotB = await new FileProjectionStore(runsRootB, runId).load();
+    expect(snapshotA).not.toBeNull();
+    expect(canonicalJson(snapshotB?.projection)).toBe(canonicalJson(snapshotA?.projection));
+  }
+
+  it("resumes after an answer is journaled: same projection as an uninterrupted run, and the question is not opened again", async () => {
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    const runsRootA = makeRunsRoot();
+    const runsRootB = makeRunsRoot();
+    const uninterrupted = await runGraph(sealed, {
+      runsRoot: runsRootA,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: answeringPrompter({ count: 0 }),
+      askPollIntervalMs: 1,
+    });
+    expect(uninterrupted.terminal).toBe("succeeded");
+
+    const opened = { count: 0 };
+    const askPrompter = answeringPrompter(opened);
+    await interruptAfterResolution(sealed, runsRootB, askPrompter, () => Date.now());
+    const executor = allSucceed();
+    const resumed = await runGraph(sealed, {
+      runsRoot: runsRootB,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      askPollIntervalMs: 1,
+    });
+
+    expect(resumed.terminal).toBe("succeeded");
+    expect(executor.calls).toEqual(["deploy", "term"]);
+    expect(opened.count).toBe(1);
+    await expectSameProjection(runsRootA, runsRootB, sealed.run_id);
+  });
+
+  it("resumes after a timeout is journaled: the timeout branch runs once, and the projection matches an uninterrupted run", async () => {
+    const sealed = sealGraphDescriptor(humanAskDescriptor());
+    const runsRootA = makeRunsRoot();
+    const runsRootB = makeRunsRoot();
+    const expiredA = expiringPrompter();
+    await runGraph(sealed, {
+      runsRoot: runsRootA,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: expiredA.prompter,
+      now: () => expiredA.clock.now,
+      askPollIntervalMs: 1,
+    });
+
+    const expiredB = expiringPrompter();
+    await interruptAfterResolution(sealed, runsRootB, expiredB.prompter, () => expiredB.clock.now);
+    const executor = allSucceed();
+    const resumed = await runGraph(sealed, {
+      runsRoot: runsRootB,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: expiredB.prompter,
+      now: () => expiredB.clock.now,
+      askPollIntervalMs: 1,
+    });
+
+    expect(resumed.terminal).toBe("succeeded");
+    expect(executor.calls).toEqual(["notify_timeout", "term"]);
+    await expectSameProjection(runsRootA, runsRootB, sealed.run_id);
+  });
+
+  it("resumes after a timeout without an edge is journaled: the run stays failed and no node runs", async () => {
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    const runsRootA = makeRunsRoot();
+    const runsRootB = makeRunsRoot();
+    const expiredA = expiringPrompter();
+    await runGraph(sealed, {
+      runsRoot: runsRootA,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: expiredA.prompter,
+      now: () => expiredA.clock.now,
+      askPollIntervalMs: 1,
+    });
+
+    const expiredB = expiringPrompter();
+    await interruptAfterResolution(sealed, runsRootB, expiredB.prompter, () => expiredB.clock.now);
+    const executor = allSucceed();
+    const resumed = await runGraph(sealed, {
+      runsRoot: runsRootB,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: expiredB.prompter,
+      now: () => expiredB.clock.now,
+      askPollIntervalMs: 1,
+    });
+
+    expect(resumed.terminal).toBe("failed");
+    expect(resumed.exit_code).toBe(EXIT_CODES.FAILED_TERMINAL);
+    expect(executor.calls).toEqual([]);
+    await expectSameProjection(runsRootA, runsRootB, sealed.run_id);
   });
 });

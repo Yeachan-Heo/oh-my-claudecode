@@ -20,4 +20,3 @@ export interface TeamLeaderGuidance {
     message: string;
 }
 export declare function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLeaderGuidance;
-//# sourceMappingURL=leader-nudge-guidance.d.ts.map

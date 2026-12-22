@@ -72,4 +72,3 @@ export declare function releaseFileLock(handle: FileLockHandle): void;
  * @throws Error if the lock cannot be acquired
  */
 export declare function withFileLock<T>(lockPath: string, fn: () => T | Promise<T>, opts?: FileLockOptions): Promise<T>;
-//# sourceMappingURL=file-lock.d.ts.map

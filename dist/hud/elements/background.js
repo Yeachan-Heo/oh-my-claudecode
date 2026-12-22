@@ -69,4 +69,3 @@ export function renderBackgroundDetailed(tasks, labels = DEFAULT_HUD_LABELS) {
     const suffix = running.length > 3 ? ',+' + (running.length - 3) : '';
     return `${labels.background}:${color}${running.length}/${MAX_CONCURRENT}${RESET} ${DIM}[${descriptions.join(',')}${suffix}]${RESET}`;
 }
-//# sourceMappingURL=background.js.map

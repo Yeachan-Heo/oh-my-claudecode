@@ -11,7 +11,8 @@ import { existsSync, readFileSync } from 'fs';
 import { createHash } from 'crypto';
 
 import { join } from 'path';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { resolveProjectMemoryRoot } from '../project-memory/root.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import {
   getWikiDir,
@@ -149,26 +150,37 @@ export function commitWikiSessionEndCaptureIntent(
 
       const existingPage = readPage(intent.root, intent.filename);
       if (!pageHasCaptureKey(existingPage, captureKey)) {
-        const dateSlug = intent.capturedAt.split('T')[0] ?? 'unknown-date';
-        writePageUnsafe(intent.root, {
-          filename: intent.filename,
-          frontmatter: {
-            title: `Session Log ${dateSlug}`,
-            tags: ['session-log', 'auto-captured'],
-            created: intent.capturedAt,
-            updated: intent.capturedAt,
-            sources: [intent.sessionId],
-            links: [],
-            category: 'session-log',
-            confidence: 'medium',
-            schemaVersion: WIKI_SCHEMA_VERSION,
-          },
-          content: `\n# Session Log ${dateSlug}\n\nAuto-captured session metadata.\nSession ID: ${intent.sessionId}\n<!-- omc-wiki-capture:${captureKey} -->\n\nReview and promote significant findings to curated wiki pages via \`wiki_ingest\`.\n`,
-        });
+        if (existingPage) {
+          // Same-day capture for the same session: keep the earlier capture and frontmatter.
+          writePageUnsafe(intent.root, {
+            ...existingPage,
+            content: `${existingPage.content}\nSession ID: ${intent.sessionId}\n<!-- omc-wiki-capture:${captureKey} -->\n`,
+          });
+        } else {
+          const dateSlug = intent.capturedAt.split('T')[0] ?? 'unknown-date';
+          writePageUnsafe(intent.root, {
+            filename: intent.filename,
+            frontmatter: {
+              title: `Session Log ${dateSlug}`,
+              tags: ['session-log', 'auto-captured'],
+              created: intent.capturedAt,
+              updated: intent.capturedAt,
+              sources: [intent.sessionId],
+              links: [],
+              category: 'session-log',
+              confidence: 'medium',
+              schemaVersion: WIKI_SCHEMA_VERSION,
+            },
+            content: `\n# Session Log ${dateSlug}\n\nAuto-captured session metadata.\nSession ID: ${intent.sessionId}\n<!-- omc-wiki-capture:${captureKey} -->\n\nReview and promote significant findings to curated wiki pages via \`wiki_ingest\`.\n`,
+          });
+        }
       }
 
       if (!isBeforeDeadline(options.deadlineAt)) return;
       if (!logHasCaptureKey(intent.root, captureKey)) {
+        // The log entry is the last write of a capture, so a commit cut short anywhere
+        // leaves the log missing and the replay refreshes index.md here.
+        updateIndexUnsafe(intent.root);
         appendLogUnsafe(intent.root, {
           timestamp: intent.capturedAt,
           operation: 'ingest',
@@ -277,7 +289,7 @@ export function onPreCompact(data: { cwd?: string }): { additionalContext?: stri
  */
 function feedProjectMemory(root: string): void {
   try {
-    const pmPath = join(getOmcRoot(root), 'project-memory.json');
+    const pmPath = getWorktreeProjectMemoryPath(resolveProjectMemoryRoot(root));
     if (!existsSync(pmPath)) return;
 
     const pm = JSON.parse(readFileSync(pmPath, 'utf-8'));

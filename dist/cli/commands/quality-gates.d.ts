@@ -25,4 +25,3 @@ export declare function buildQualityGatesListReport(stage: QualityGateStage, opt
 export declare function qualityGatesListCommand(stage: QualityGateStage, json?: boolean, options?: QualityGatesListOptions): string;
 export declare function isQualityGateStage(value: string): value is QualityGateStage;
 export {};
-//# sourceMappingURL=quality-gates.d.ts.map

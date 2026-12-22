@@ -84,4 +84,3 @@ export interface RecoverySagaDependencies {
 }
 /** Recovery-only transaction. It intentionally has no general worker scaling behavior. */
 export declare function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySagaDependencies): Promise<RecoverDeadWorkerV2Result>;
-//# sourceMappingURL=recovery-saga.d.ts.map

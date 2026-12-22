@@ -7,6 +7,7 @@
  * Cross-platform support via Node.js-based hook scripts (.mjs).
  * Bash hook scripts were removed in v3.9.0.
  */
+import { isOmcStatusLine } from '../../scripts/lib/hud-statusline.mjs';
 /** Claude Code configuration directory */
 export declare const CLAUDE_CONFIG_DIR: string;
 export declare const AGENTS_DIR: string;
@@ -16,14 +17,9 @@ export declare const HOOKS_DIR: string;
 export declare const HUD_DIR: string;
 export declare const SETTINGS_FILE: string;
 export declare const VERSION_FILE: string;
-/**
- * Core commands - DISABLED for v3.0+
- * All commands are now plugin-scoped skills managed by Claude Code.
- * The installer no longer copies commands to ~/.claude/commands/
- */
-export declare const CORE_COMMANDS: string[];
 /** Current version */
 export declare const VERSION: string;
+export declare function buildStatusLineCommand(nodeBin: string, hudScriptPath: string, findNodePath?: string, cacheWrapperPath?: string): string;
 /** Installation result */
 export interface InstallResult {
     success: boolean;
@@ -45,6 +41,8 @@ export interface InstallOptions {
     verbose?: boolean;
     skipClaudeCheck?: boolean;
     forceHooks?: boolean;
+    /** Leave hooks alone: no hook scripts are written and settings.json hooks are not touched. */
+    skipHooks?: boolean;
     refreshHooksInPlugin?: boolean;
     skipHud?: boolean;
     noPlugin?: boolean;
@@ -65,17 +63,7 @@ export interface InstallOptions {
  * (avoids circular dependency since auto-update imports from installer)
  */
 export declare function isHudEnabledInConfig(): boolean;
-/**
- * Detect whether a statusLine config belongs to oh-my-claudecode.
- *
- * Checks the command string for known OMC HUD paths so that custom
- * (non-OMC) statusLine configurations are preserved during forced
- * updates/reconciliation.
- *
- * @param statusLine - The statusLine setting object from settings.json
- * @returns true if the statusLine was set by OMC
- */
-export declare function isOmcStatusLine(statusLine: unknown): boolean;
+export { isOmcStatusLine };
 /**
  * Detect whether a hook command belongs to oh-my-claudecode.
  *
@@ -176,9 +164,14 @@ export declare function validatePluginCachePayload(root: string): {
     valid: boolean;
     errors: string[];
 };
+/**
+ * `totalBytes` counts every compacted shim; `contextBytes` counts only the shims
+ * of model-invocable skills, which are the ones that enter model context.
+ */
 export declare function compactPluginSkillPayload(targetRoot: string): {
     compacted: number;
     totalBytes: number;
+    contextBytes: number;
     errors: string[];
 };
 export declare function copyPluginSyncPayload(sourceRoot: string, targetRoots: string[]): {
@@ -221,13 +214,6 @@ export declare function syncPersistedSetupVersion(options?: {
     onlyIfConfigured?: boolean;
 }): boolean;
 /**
- * Merge OMC content into existing CLAUDE.md using markers
- * @param existingContent - Existing CLAUDE.md content (null if file doesn't exist)
- * @param omcContent - New OMC content to inject
- * @returns Merged content with markers
- */
-export declare function mergeClaudeMd(existingContent: string | null, omcContent: string, version?: string): string;
-/**
  * Install OMC agents, commands, skills, and hooks
  */
 export declare function install(options?: InstallOptions): InstallResult;
@@ -243,4 +229,3 @@ export declare function getInstallInfo(): {
     installedAt: string;
     method: string;
 } | null;
-//# sourceMappingURL=index.d.ts.map

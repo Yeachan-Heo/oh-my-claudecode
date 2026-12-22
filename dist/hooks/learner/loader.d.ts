@@ -17,4 +17,3 @@ export declare function loadSkillById(skillId: string, projectRoot: string | nul
  * Find skills matching keywords in user message.
  */
 export declare function findMatchingSkills(message: string, projectRoot: string | null, limit?: number): LearnedSkill[];
-//# sourceMappingURL=loader.d.ts.map

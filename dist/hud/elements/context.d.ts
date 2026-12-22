@@ -26,4 +26,3 @@ export declare function renderContext(percent: number, thresholds: HudThresholds
  * Format: ctx:[████░░░░░░]67%
  */
 export declare function renderContextWithBar(percent: number, thresholds: HudThresholds, barWidth?: number, displayScope?: string | null, labels?: Pick<HudLabels, 'context'>): string | null;
-//# sourceMappingURL=context.d.ts.map

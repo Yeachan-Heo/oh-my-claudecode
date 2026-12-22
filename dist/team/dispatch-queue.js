@@ -554,4 +554,3 @@ export async function markDispatchRequestDelivered(teamName, requestId, patch = 
         return current;
     return await transitionDispatchRequest(teamName, requestId, current.status, 'delivered', patch, cwd);
 }
-//# sourceMappingURL=dispatch-queue.js.map

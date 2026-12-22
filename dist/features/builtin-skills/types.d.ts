@@ -68,4 +68,3 @@ export interface SkillRegistry {
     /** Check if a skill exists */
     has(name: string): boolean;
 }
-//# sourceMappingURL=types.d.ts.map

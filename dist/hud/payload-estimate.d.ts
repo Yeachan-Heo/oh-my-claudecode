@@ -24,4 +24,3 @@ export declare function formatPayloadMegabytes(bytes: number): string;
 export declare function formatPayloadEstimateLabel(estimatedBytes: number, limitBytes?: number): string;
 export declare function createPayloadEstimate(estimatedBytes: number, limitBytes?: number): PayloadEstimate | null;
 export declare function estimatePayloadFromTranscriptPath(transcriptPath: string | null | undefined): PayloadEstimate | null;
-//# sourceMappingURL=payload-estimate.d.ts.map

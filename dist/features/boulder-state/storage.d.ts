@@ -55,4 +55,3 @@ export declare function hasBoulder(directory: string): boolean;
  * Get the active plan path from boulder state
  */
 export declare function getActivePlanPath(directory: string): string | null;
-//# sourceMappingURL=storage.d.ts.map

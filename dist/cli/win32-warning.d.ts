@@ -4,4 +4,3 @@
  * If a tmux-compatible binary (e.g. psmux) is on PATH, the warning is skipped.
  */
 export declare function warnIfWin32(): void;
-//# sourceMappingURL=win32-warning.d.ts.map

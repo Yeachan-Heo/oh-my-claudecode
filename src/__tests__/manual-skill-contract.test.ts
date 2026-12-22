@@ -1,0 +1,89 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+const ROOT = join(import.meta.dirname, '..', '..');
+
+// Manually invoked skills (`disable-model-invocation: true`), one per line,
+// sorted by name. `maxBytes` caps the SKILL.md size.
+export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
+  { name: 'actions-audit', maxBytes: 7000 },
+  { name: 'blue-green-deploy', maxBytes: 6000 },
+  { name: 'bot-webhook-ui', maxBytes: 4000 },
+  { name: 'co-change', maxBytes: 6000 },
+  { name: 'compress-file', maxBytes: 6000 },
+  { name: 'data-analysis', maxBytes: 4500 },
+  { name: 'goal-draft', maxBytes: 9500 },
+  { name: 'pr-program', maxBytes: 8192 },
+  { name: 'repo-health', maxBytes: 6000 },
+  { name: 'screenpipe', maxBytes: 4096 },
+];
+
+const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const RELATIVE_LINK = /(?:^|[\s(`'"])((?:references|scripts)\/[\w./-]+)/g;
+
+function linksIn(text: string): string[] {
+  return [...text.matchAll(RELATIVE_LINK)].map((match) => (match[1] ?? '').replace(/\.+$/, ''));
+}
+
+describe('manual skill contract', () => {
+  it('lists skills sorted by name', () => {
+    const names = MANUAL_SKILLS.map((skill) => skill.name);
+    expect(names).toEqual([...names].sort());
+  });
+
+  for (const { name, maxBytes } of MANUAL_SKILLS) {
+    const skillDir = join(ROOT, 'skills', name);
+    const skillPath = join(skillDir, 'SKILL.md');
+    const text = readFileSync(skillPath, 'utf8');
+
+    it(`${name}: declares disable-model-invocation: true`, () => {
+      const frontmatter = text.match(FRONTMATTER)?.[1] ?? '';
+      expect(frontmatter).toMatch(/^disable-model-invocation: true$/m);
+    });
+
+    it(`${name}: every relative references/ and scripts/ link exists`, () => {
+      const missing = linksIn(text).filter((link) => !existsSync(join(skillDir, link)));
+      expect(missing).toEqual([]);
+    });
+
+    it(`${name}: SKILL.md stays below ${maxBytes} bytes`, () => {
+      expect(Buffer.byteLength(text, 'utf8')).toBeLessThan(maxBytes);
+    });
+  }
+
+  it('compress-file is a manual skill, so the contract checks apply to it', () => {
+    expect(MANUAL_SKILLS.map((skill) => skill.name)).toContain('compress-file');
+  });
+
+  it('compress-file is routed from the skill map', () => {
+    expect(readFileSync(join(ROOT, 'skills', 'map', 'SKILL.md'), 'utf8')).toContain('compress-file');
+  });
+});
+
+describe('actions-audit --report-only and decision log', () => {
+  const text = readFileSync(join(ROOT, 'skills', 'actions-audit', 'SKILL.md'), 'utf8');
+
+  it('writes the decision log under the OMC state root, only when the decision file is ignored', () => {
+    expect(text).toContain('.omc/state/actions-audit/decisions.md');
+    expect(text).toContain('git check-ignore -q .omc/state/actions-audit/decisions.md');
+    expect(text).toContain('git add -p <file>');
+    expect(text).not.toContain('git add <file>`');
+    expect(text).not.toContain('.omc/actions-audit/decisions.md');
+  });
+
+  it('skips the unstage and log steps under --report-only', () => {
+    expect(text).toContain('Without `--report-only`, unstage');
+    expect(text).toContain('Without `--report-only`, append');
+  });
+
+  it('rejects under --report-only when an item fails, and names no claude -p consumer', () => {
+    expect(text).toContain('when `--report-only` is set and any item fails');
+    expect(text).not.toContain('claude -p');
+  });
+
+  it('leaves version-controlled project skills under .omc/skills/ staged', () => {
+    expect(text).toContain('except the version-controlled `.omc/skills/`');
+    expect(text).toContain('A version-controlled generated companion that the build verifies stays staged');
+  });
+});

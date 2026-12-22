@@ -8,4 +8,3 @@
  * Usage: node dist/mcp/standalone-server.js
  */
 export {};
-//# sourceMappingURL=standalone-server.d.ts.map

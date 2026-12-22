@@ -79,7 +79,9 @@ function startIdentities(pids) {
   } else if (platform === 'win32') {
     try {
       const script = `Get-Process -Id ${probe.join(',')} -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.StartTime) { '{0} {1}' -f $_.Id, $_.StartTime.ToUniversalTime().Ticks } } catch { } }`;
-      answered(spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', timeout: 3000, windowsHide: true }), (text) => (/^\d+$/.test(text) ? `ticks:${text}` : null));
+      // The absolute path of the system PowerShell: a bare name would be searched in the cwd first (a planted powershell.exe runs with the rights of the caller).
+      const powershell = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      answered(spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', timeout: 3000, windowsHide: true }), (text) => (/^\d+$/.test(text) ? `ticks:${text}` : null));
     } catch { /* no answer: the identities stay unknown */ }
   }
   return ids;
@@ -387,4 +389,4 @@ function holdSlots(dir, limit) {
 }
 
 
-module.exports = { acquireSlot, tryAcquireSlot, releaseSlot, holdSlots, sessionLimit, pauseInForce, readPause, claimPause, startIdentity, startIdentities, namesAnotherLife, POLL_MS, SLOT_MAX_AGE_MS };
+module.exports = { acquireSlot, tryAcquireSlot, releaseSlot, holdSlots, sessionLimit, pauseInForce, readPause, claimPause, startIdentity, startIdentities, namesAnotherLife, underSlotLock, POLL_MS, SLOT_MAX_AGE_MS };

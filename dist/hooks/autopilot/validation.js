@@ -347,4 +347,3 @@ export function formatFileList(files, title, maxFiles = 10) {
     }
     return lines.join('\n');
 }
-//# sourceMappingURL=validation.js.map

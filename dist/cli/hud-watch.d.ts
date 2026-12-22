@@ -15,4 +15,3 @@ export declare function parseHudWatchInterval(value: string): number;
  * condition is observed.
  */
 export declare function runHudWatchLoop(options: HudWatchLoopOptions): Promise<void>;
-//# sourceMappingURL=hud-watch.d.ts.map

@@ -122,4 +122,3 @@ export function formatClaudeGoalReconciliation(reconciliation) {
     const parts = [...reconciliation.errors, ...reconciliation.warnings];
     return parts.join(' ');
 }
-//# sourceMappingURL=claude-goal-snapshot.js.map

@@ -4,4 +4,3 @@ export interface BeadsContextConfig {
     injectInstructions: boolean;
     useMcp: boolean;
 }
-//# sourceMappingURL=types.d.ts.map

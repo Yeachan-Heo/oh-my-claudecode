@@ -76,4 +76,3 @@ export function getPhaseTransitionLog(prev, next) {
 export function isTerminalPhase(phase) {
     return phase === 'completed' || phase === 'failed';
 }
-//# sourceMappingURL=phase-controller.js.map

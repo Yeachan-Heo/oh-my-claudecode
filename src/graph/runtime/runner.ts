@@ -20,6 +20,7 @@ import {
 } from "../descriptor.js";
 import {
   GraphSchedulerError,
+  applyHumanAnswer,
   applyHumanApproval,
   applyNodeResult,
   beginActivationAttempt,
@@ -27,6 +28,7 @@ import {
   isGraphSucceeded,
   listReadyApprovalActivations,
   listReadyExecutableActivations,
+  listReadyHumanAskActivations,
   listReadyJoinActivations,
   resolveJoin,
 } from "../scheduler.js";
@@ -34,6 +36,9 @@ import { atomicWriteFileSync } from "../../lib/atomic-write.js";
 import { resolveRunDirHandle } from "./run-dir.js";
 import type { RunDirHandle } from "./run-dir.js";
 import { computeJournalFingerprint, FileJournal } from "./journal.js";
+import { journalProductLookup } from "./products.js";
+import { evaluateWhen, parseWhenExpression, WHEN_SKIP_SUMMARY } from "../when.js";
+import type { ProductLookup } from "../when.js";
 import { FileOwnershipFence } from "./fence.js";
 import { FileProjectionStore } from "./store.js";
 import {
@@ -43,8 +48,11 @@ import {
 } from "./safe-fs.js";
 
 import { EXIT_CODES, FenceError, JournalCorruptionError } from "./types.js";
+import { STREAM_TAIL_CHARS } from "./executors/command.js";
 import type {
   ApprovalRequest,
+  HumanAskPrompter,
+  HumanAskRequest,
   JournalRecord,
   NodeExecutionContext,
   NodeExecutionOutput,
@@ -54,8 +62,11 @@ import type {
   RuntimeProgressEvent,
 } from "./types.js";
 import type {
+  GraphAgentNode,
+  GraphCommandNode,
   GraphCommittedTransition,
   GraphEdge,
+  GraphHumanAnswer,
   GraphNodeResult,
   GraphSchedulerProjection,
   SchedulerTransitionIdentities,
@@ -65,6 +76,37 @@ import type {
 const DEFAULT_RUNS_ROOT_SEGMENTS = [".omc", "graph-runs"];
 const DESCRIPTOR_FILE_NAME = "descriptor.json";
 const REQUEST_FINGERPRINT_PATTERN = /^[a-f0-9]{64}$/;
+// Output route named on the first non-empty line of a node result (OMC_GRAPH_OUTPUT_ROUTE=on).
+const OUTPUT_ROUTE_LINE = /^[ \t*`]*(?:ROUTE|SCORE):[ \t]*([A-Za-z_]+)(?![A-Za-z0-9_])/;
+// Command summaries are written by executors/command.ts: `...; stdout tail: <text>; stderr tail: <text>`.
+const COMMAND_STDOUT_MARKER = "stdout tail: ";
+const COMMAND_STDERR_MARKER = "; stderr tail: ";
+
+const DEFAULT_ASK_POLL_INTERVAL_MS = 2_000;
+
+/** A human-ask question the runner is waiting on. */
+interface PendingAsk {
+  readonly request: HumanAskRequest;
+  readonly prompter: HumanAskPrompter;
+  readonly deadlineMs: number;
+}
+
+/** Resolves after `ms`; `cancel` clears the timer so a settled race leaves nothing behind. */
+function sleepCancelable(ms: number): {
+  readonly promise: Promise<void>;
+  readonly cancel: () => void;
+} {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const promise = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  return {
+    promise,
+    cancel: () => {
+      if (timer !== undefined) clearTimeout(timer);
+    },
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Deterministic synthetic identity scheme
@@ -95,6 +137,51 @@ function sealedNode(
   nodeId: string,
 ) {
   return descriptor.nodes.find((node) => node.id === nodeId);
+}
+
+// Read on every call; only the exact value "on" enables output routing.
+function outputRouteEnabled(): boolean {
+  return String(process.env.OMC_GRAPH_OUTPUT_ROUTE ?? "").trim() === "on";
+}
+
+// The text a route may come from, or null when the result must not route.
+// Command nodes: stdout only, never stderr, and not when the stdout tail may have lost its head.
+function routeScanText(
+  node: { readonly kind: string } | undefined,
+  output: NodeExecutionOutput,
+): string | null {
+  const summary = output.output_summary ?? "";
+  if (node?.kind !== "command") return summary;
+  const start = summary.indexOf(COMMAND_STDOUT_MARKER);
+  if (start < 0) return null;
+  const body = summary.slice(start + COMMAND_STDOUT_MARKER.length);
+  const end = body.indexOf(COMMAND_STDERR_MARKER);
+  const stdout = end < 0 ? body : body.slice(0, end);
+  return stdout.length >= STREAM_TAIL_CHARS ? null : stdout;
+}
+
+// Sets output.route from the first non-empty ROUTE:/SCORE: line when the switch is on.
+// The named route must be a conditional or back_edge edge of the node; otherwise the output is returned unchanged.
+function outputWithRoute(
+  descriptor: SealedGraphDescriptor,
+  nodeId: string,
+  output: NodeExecutionOutput,
+): NodeExecutionOutput {
+  if (!outputRouteEnabled() || output.route !== undefined || output.outcome !== "succeeded") {
+    return output;
+  }
+  const edges = outgoingEdgesOf(descriptor, nodeId).filter(
+    (edge) => edge.kind === "conditional" || edge.kind === "back_edge",
+  );
+  if (edges.length === 0) return output;
+  const scanned = routeScanText(sealedNode(descriptor, nodeId), output);
+  if (scanned === null) return output;
+  const first = scanned.split("\n").find((line) => line.trim() !== "");
+  if (first === undefined) return output;
+  const match = OUTPUT_ROUTE_LINE.exec(first);
+  if (match === null) return output;
+  const name = match[1].toLowerCase();
+  return edges.some((edge) => edge.route === name) ? { ...output, route: name } : output;
 }
 
 function activationCount(
@@ -148,6 +235,40 @@ function nextCohortId(
 
 function tokenIdFor(cohortId: string, index: number): string {
   return `${cohortId}-tok${index}`;
+}
+
+/**
+ * How a `when` condition gates one attempt. `skip` means the executor is not
+ * called; `unavailable` marks a condition whose product facts could not be read.
+ * A node without a condition always runs.
+ */
+function whenGate(
+  node: GraphAgentNode | GraphCommandNode,
+  lookup: ProductLookup,
+): { readonly skip: boolean; readonly unavailable: boolean } {
+  if (node.when === undefined) {
+    return { skip: false, unavailable: false };
+  }
+  const value = evaluateWhen(parseWhenExpression(node.when), lookup);
+  if (value === "unavailable") {
+    return {
+      skip: (node.on_unavailable ?? "run") === "skip",
+      unavailable: true,
+    };
+  }
+  return { skip: value === 0, unavailable: false };
+}
+
+/** The result of a skipped attempt: a succeeded transition with no evidence. */
+function skippedOutput(
+  node: GraphAgentNode | GraphCommandNode,
+): NodeExecutionOutput {
+  return {
+    outcome: "succeeded",
+    output_summary: WHEN_SKIP_SUMMARY,
+    evidence_refs: [],
+    ...(node.skip_route !== undefined && { route: node.skip_route }),
+  };
 }
 
 function nextActivationIdFor(
@@ -363,6 +484,22 @@ function buildReplayApprovalIdentities(
   return undefined;
 }
 
+/**
+ * Replay identities for human-ask transitions: answered carries the fixed-edge
+ * activation, expired the timeout-edge activation when one was created.
+ */
+function buildReplayAnswerIdentities(
+  transition: GraphCommittedTransition,
+): SchedulerTransitionIdentities | undefined {
+  if (transition.outcome !== "answered" && transition.outcome !== "expired") {
+    return undefined;
+  }
+  const edgeId = transition.selected_edge_ids[0];
+  const createdId = transition.created_activation_ids[0];
+  if (edgeId === undefined || createdId === undefined) return undefined;
+  return { next_activation_ids: { [edgeId]: createdId } };
+}
+
 /** Replay identities for join_resolved transitions. */
 function buildReplayJoinIdentities(
   transition: GraphCommittedTransition,
@@ -436,6 +573,16 @@ function foldOneRecord(
           }),
         },
         identities: buildReplayApprovalIdentities(transition),
+      });
+      break;
+    case "answered":
+    case "expired":
+      applied = applyHumanAnswer(descriptor, projection, {
+        activation_id: transition.activation_id,
+        transition_id: transition.transition_id,
+        answer:
+          transition.outcome === "answered" ? transition.answer : null,
+        identities: buildReplayAnswerIdentities(transition),
       });
       break;
     case "join_resolved":
@@ -566,6 +713,7 @@ export function idleOutcome(
       (activation) => !excluded(activation.activation_id),
     ) ||
     listReadyApprovalActivations(sealed, projection).length > 0 ||
+    listReadyHumanAskActivations(sealed, projection).length > 0 ||
     listReadyJoinActivations(sealed, projection).length > 0;
   return hasWork ? "open" : "failed";
 }
@@ -690,14 +838,32 @@ export async function runGraph(
     // descriptors are the sole exception; their journal is created by the
     // first committed transition below.
     const records = await journal.readAll();
+    let resumesSuspension = false;
     if (!descriptorIsFresh && records.length === 0) {
-      throw new GraphSchedulerError(
-        "transition_fenced",
-        `persisted descriptor for run ${runId} has no committed journal history`,
-      );
+      // The only legitimate empty history is a run that suspended before its
+      // first commit: the runner marks that snapshot (see the suspension below)
+      // and no step has run by then. An interrupted first step leaves the
+      // initial snapshot without the mark, and a snapshot that records commits
+      // means the journal was removed; both are refused.
+      const snapshot = await store.load();
+      resumesSuspension =
+        snapshot !== null &&
+        snapshot.suspended_before_first_commit === true &&
+        snapshot.saved_at_seq === -1 &&
+        canonicalJson(snapshot.projection) ===
+          canonicalJson(initialRunProjection(stored));
+      if (!resumesSuspension) {
+        throw new GraphSchedulerError(
+          "transition_fenced",
+          `persisted descriptor for run ${runId} has no committed journal history`,
+        );
+      }
     }
     let projection = initialRunProjection(stored);
-    if (descriptorIsFresh) {
+    // A resumed run keeps the mark while nothing has been dispatched (a human-ask entry waits without
+    // running anything); it is dropped before the first attempt starts (see below).
+    let markHeld = resumesSuspension;
+    if (descriptorIsFresh || resumesSuspension) {
       await store.save({
         schema_version: 1,
         descriptor_hash: stored.descriptor_hash,
@@ -705,6 +871,7 @@ export async function runGraph(
         revision_id: stored.revision_id,
         epoch,
         saved_at_seq: -1,
+        ...(markHeld ? { suspended_before_first_commit: true as const } : {}),
         projection,
       }, () => fence.assertEpoch(epoch));
     }
@@ -822,19 +989,24 @@ export async function runGraph(
       };
       const transitionId = transitionIdFor(candidate.activation_id, attemptNo);
       const executor = findExecutor(node.id);
+      const gate = whenGate(node, journalProductLookup(runDirHandle));
       emit({
         type: "activation_started",
         node_id: node.id,
         attempt_no: attemptNo,
+        ...(gate.unavailable && { when: "unavailable" as const }),
+        ...(gate.skip && { skipped: true as const }),
       });
+      const skipped = gate.skip ? skippedOutput(node) : undefined;
       const entry: InflightExecution = {
         activationId: candidate.activation_id,
         nodeId: node.id,
         attemptNo,
         attemptId,
         transitionId,
-        promise: Promise.resolve().then(() =>
-          executor.execute(context).then(
+        promise: Promise.resolve()
+          .then(() => skipped ?? executor.execute(context))
+          .then(
             (output) => {
               entry.settled = output;
             },
@@ -842,7 +1014,6 @@ export async function runGraph(
               entry.settled = "threw";
             },
           ),
-        ),
       };
       inflight.push(entry);
       return true;
@@ -860,7 +1031,7 @@ export async function runGraph(
           continue;
         }
         inflight.splice(index, 1);
-        const output =
+        const executorOutput =
           entry.settled === "threw"
             ? ({
                 outcome: "failed",
@@ -868,6 +1039,8 @@ export async function runGraph(
                 evidence_refs: [],
               } satisfies NodeExecutionOutput)
             : entry.settled;
+        // The route is read before either routing path consumes output.route.
+        const output = outputWithRoute(sealed, entry.nodeId, executorOutput);
         entry.settled = undefined;
         const result: GraphNodeResult = {
           outcome: output.outcome,
@@ -1007,10 +1180,137 @@ export async function runGraph(
       await persistTransition(applied.transition);
     };
 
+    const now = options.now ?? (() => Date.now());
+    const askPollIntervalMs = options.askPollIntervalMs ?? DEFAULT_ASK_POLL_INTERVAL_MS;
+    /** Unanswered human-ask questions by activation id. */
+    const pendingAsks = new Map<string, PendingAsk>();
+
+    /** Commits an answer, or the expiry of a question (answer null), then retires the question. */
+    const commitAskResolution = async (
+      activationId: string,
+      pending: PendingAsk,
+      answer: GraphHumanAnswer | null,
+    ): Promise<void> => {
+      const outgoing = outgoingEdgesOf(sealed, pending.request.node_id);
+      const edge =
+        answer !== null
+          ? outgoing.find((candidate) => candidate.kind === "fixed")
+          : outgoing.find(
+              (candidate) =>
+                candidate.kind === "conditional" && candidate.route === "timeout",
+            );
+      const applied = applyHumanAnswer(sealed, projection, {
+        activation_id: activationId,
+        transition_id: transitionIdFor(activationId, 0),
+        answer,
+        identities:
+          edge === undefined
+            ? undefined
+            : {
+                next_activation_ids: {
+                  [edge.id]: nextActivationIdFor(projection, edge.to),
+                },
+              },
+      });
+      projection = applied.projection;
+      emit({
+        type: "node_result",
+        node_id: pending.request.node_id,
+        outcome: applied.transition.outcome,
+      });
+      await persistTransition(applied.transition);
+      pendingAsks.delete(activationId);
+      pending.prompter.close(pending.request);
+    };
+
+    /**
+     * Opens newly ready questions, then commits the first answer or expiry
+     * observed. Never waits: other branches keep dispatching meanwhile.
+     * Returns true when a transition was committed.
+     */
+    const serviceHumanAsks = async (): Promise<boolean> => {
+      const ready = listReadyHumanAskActivations(sealed, projection);
+      const readyIds = new Set(ready.map((activation) => activation.activation_id));
+      for (const activationId of [...pendingAsks.keys()]) {
+        if (!readyIds.has(activationId)) pendingAsks.delete(activationId);
+      }
+      for (const activation of ready) {
+        if (pendingAsks.has(activation.activation_id)) continue;
+        const node = sealed.nodes.find((candidate) => candidate.id === activation.node_id);
+        if (node === undefined || node.kind !== "human-ask") {
+          throw new Error(
+            `ready human-ask activation ${activation.activation_id} is not a human-ask node`,
+          );
+        }
+        const prompter = options.askPrompter;
+        if (prompter === undefined) {
+          throw new Error(`human-ask node ${node.id} requires an askPrompter`);
+        }
+        const request: HumanAskRequest = {
+          run_id: runId,
+          node_id: node.id,
+          activation_id: activation.activation_id,
+          prompt_text: node.prompt,
+          fields: node.fields,
+          publish: node.publish ?? [],
+          timeout_ms: node.timeout_ms,
+        };
+        pendingAsks.set(activation.activation_id, {
+          request,
+          prompter,
+          deadlineMs: prompter.open(request, now()),
+        });
+      }
+      for (const [activationId, pending] of pendingAsks) {
+        const answer = pending.prompter.poll(pending.request);
+        if (answer !== null) {
+          await commitAskResolution(activationId, pending, answer);
+          return true;
+        }
+        if (now() >= pending.deadlineMs) {
+          await commitAskResolution(activationId, pending, null);
+          return true;
+        }
+      }
+      return false;
+    };
+
+    /** Sleeps until an inflight execution settles or the next human-ask poll tick. */
+    const waitForWork = async (): Promise<void> => {
+      const tick = pendingAsks.size > 0 ? sleepCancelable(askPollIntervalMs) : undefined;
+      try {
+        await Promise.race([
+          ...inflight.map((entry) => entry.promise),
+          ...(tick === undefined ? [] : [tick.promise]),
+        ]);
+      } finally {
+        tick?.cancel();
+      }
+    };
+
     while (terminalResult === null) {
       fence.assertEpoch(epoch);
       if (options.signal?.aborted === true) {
         throw new Error("graph run aborted");
+      }
+      if (markHeld && nextSeq > 0) {
+        // A commit has already written the snapshot without the mark.
+        markHeld = false;
+      }
+      if (markHeld && listReadyExecutableActivations(sealed, projection).length > 0) {
+        // The first attempt is about to start, and nothing is committed yet (nextSeq is 0). The mark goes
+        // first, so from here on an interrupted first step is refused on a rerun, exactly as for a run that
+        // was never suspended.
+        await store.save({
+          schema_version: 1,
+          descriptor_hash: stored.descriptor_hash,
+          run_id: stored.run_id,
+          revision_id: stored.revision_id,
+          epoch,
+          saved_at_seq: -1,
+          projection,
+        }, () => fence.assertEpoch(epoch));
+        markHeld = false;
       }
       while (
         inflight.length < concurrencyLimit &&
@@ -1030,11 +1330,39 @@ export async function runGraph(
         await commitJoin();
         continue;
       }
+      if (await serviceHumanAsks()) {
+        continue;
+      }
 
-      // Wait for at least one inflight execution to settle, then drain all
-      // settled entries (several may complete together).
-      if (inflight.length > 0) {
-        await Promise.race(inflight.map((entry) => entry.promise));
+      // Wait for an inflight execution to settle or a human-ask poll tick,
+      // then drain all settled entries (several may complete together).
+      if (inflight.length > 0 || pendingAsks.size > 0) {
+        if (inflight.length === 0 && options.suspendWhenBlocked === true) {
+          if (nextSeq === 0) {
+            // Nothing is committed yet and nothing has run: mark the initial
+            // snapshot so a rerun may resume it (see the empty-history check).
+            await store.save({
+              schema_version: 1,
+              descriptor_hash: stored.descriptor_hash,
+              run_id: stored.run_id,
+              revision_id: stored.revision_id,
+              epoch,
+              saved_at_seq: -1,
+              suspended_before_first_commit: true,
+              projection,
+            }, () => fence.assertEpoch(epoch));
+          }
+          terminalResult = {
+            terminal: "suspended",
+            run_id: runId,
+            descriptor_hash: stored.descriptor_hash,
+            epoch,
+            exit_code: EXIT_CODES.SUSPENDED,
+          };
+          terminalSummary = "waiting for human answers";
+          break;
+        }
+        await waitForWork();
         await drainSettled();
         continue;
       }

@@ -59,4 +59,3 @@ export function registerBeadsContext(sessionId) {
 export function clearBeadsContext(sessionId) {
     contextCollector.removeEntry(sessionId, 'beads', 'beads-instructions');
 }
-//# sourceMappingURL=index.js.map

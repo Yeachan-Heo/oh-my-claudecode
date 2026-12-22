@@ -1,5 +1,5 @@
 import chalk from 'chalk';
-import { generateSessionFrictionReport, } from '../../features/session-friction-report/index.js';
+import { generateSessionFrictionReportWithMatchCount, } from '../../features/session-friction-report/index.js';
 function formatBytes(bytes) {
     if (bytes < 1024)
         return `${bytes} B`;
@@ -17,13 +17,14 @@ function topSignal(session) {
     const signal = session.signals.find((candidate) => candidate.severity !== 'info') ?? session.signals[0];
     return signal ? `${signal.code}: ${signal.message}` : 'no-obvious-friction';
 }
-export function formatSessionFrictionReport(report) {
+export function formatSessionFrictionReport(report, matchingSessions = report.sessions.length) {
     const lines = [
         chalk.blue('Local session friction report'),
         chalk.gray(`Scope: ${report.scope.mode}${report.scope.since ? ` since ${report.scope.since}` : ''}`),
         chalk.gray(report.privacy.summary),
         '',
-        `Sessions: ${report.totals.sessions}`,
+        `Showing ${report.sessions.length} of ${matchingSessions} matching sessions`,
+        'Totals cover only the displayed sessions.',
         `Transcript volume: ${formatBytes(report.totals.transcriptBytes)} across ${report.totals.transcriptLines} local JSON/JSONL entries`,
         `Tool/error signals: ${report.totals.toolCalls} tool events, ${report.totals.errorResults} error/failure markers`,
         `Warnings: ${report.totals.warningSignals}, Critical: ${report.totals.criticalSignals}`,
@@ -47,14 +48,13 @@ export function formatSessionFrictionReport(report) {
     return lines.join('\n');
 }
 export async function sessionFrictionReportCommand(options, logger = console) {
-    const report = await generateSessionFrictionReport({
+    const { report, matchingSessions } = await generateSessionFrictionReportWithMatchCount({
         limit: options.limit,
         sessionId: options.session,
         since: options.since,
         project: options.project,
         workingDirectory: options.workingDirectory,
     });
-    logger.log(options.json ? JSON.stringify(report, null, 2) : formatSessionFrictionReport(report));
+    logger.log(options.json ? JSON.stringify(report, null, 2) : formatSessionFrictionReport(report, matchingSessions));
     return report;
 }
-//# sourceMappingURL=session-friction-report.js.map

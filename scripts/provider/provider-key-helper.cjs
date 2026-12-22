@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 'use strict';
 // apiKeyHelper for provider sessions: prints the provider API key on stdout and nothing else.
-// The key comes from the profile's apiKey source (file, env or command). For tests, the
+// The key comes from the key source of an account of the profile (file, env or command): the first
+// account, or the one named with --account. For tests, the
 // OMC_PROVIDER_API_KEY_FILE variable is read only together with a loopback OMC_PROVIDER_BASE_URL
 // (the pair rule of the profile loader). Errors go to stderr without the key
 // and without any path. Exit codes: 0 key printed, 1 no usable key, 2 bad configuration.
 //
-//   provider-key-helper.cjs --profile <name> [--file <profiles file>]
+//   provider-key-helper.cjs --profile <name> [--file <profiles file>] [--account <id>]
 
 const { spawnSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
-const { loadProfile, testBaseUrl, ProfileError, expandHome } = require('./lib/profile.cjs');
+const { accountsOf, loadProfile, testBaseUrl, ProfileError, expandHome } = require('./lib/profile.cjs');
 
 const COMMAND_TIMEOUT_MS = 10000;
 
@@ -43,10 +44,18 @@ function readSource(source, env) {
   return { error: 'the profile has no key source' };
 }
 
+// The account named with --account, or the first account when the flag is absent.
+function pickAccount(accounts, id) {
+  if (id === undefined) return accounts[0];
+  const found = accounts.find((entry) => entry.id === id);
+  if (!found) throw new ProfileError('config', 'no account of the profile has the given --account id');
+  return found;
+}
+
 function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i++) {
-    if ((argv[i] === '--profile' || argv[i] === '--file') && typeof argv[i + 1] === 'string') {
+    if (['--profile', '--file', '--account'].includes(argv[i]) && typeof argv[i + 1] === 'string') {
       args[argv[i].slice(2)] = argv[i + 1];
       i++;
     } else {
@@ -61,13 +70,15 @@ function main(argv, env) {
   try {
     const args = parseArgs(argv);
     const override = typeof env.OMC_PROVIDER_API_KEY_FILE === 'string' && env.OMC_PROVIDER_API_KEY_FILE.trim() !== '';
+    let accounts;
     if (override) {
       // Test-only key file: allowed only together with a loopback base URL (same pair rule as the profile loader).
       testBaseUrl(env);
-      source = { file: env.OMC_PROVIDER_API_KEY_FILE };
+      accounts = [{ id: 'default', key: { file: env.OMC_PROVIDER_API_KEY_FILE } }];
     } else {
-      source = loadProfile(env, { name: args.profile, file: args.file }).profile.apiKey;
+      accounts = accountsOf(loadProfile(env, { name: args.profile, file: args.file }).profile);
     }
+    source = pickAccount(accounts, args.account).key;
   } catch (error) {
     if (!(error instanceof ProfileError)) throw error;
     process.stderr.write(`provider-key-helper: ${error.message}\n`);

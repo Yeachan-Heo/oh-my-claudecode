@@ -59,4 +59,3 @@ export declare function upsertFeaturedContributorsSection(readmeContent: string,
 export declare function syncFeaturedContributorsReadme(options?: SyncFeaturedContributorsOptions): Promise<SyncFeaturedContributorsResult>;
 export declare function parseCliOptions(args: string[]): CliOptions;
 export declare function runFeaturedContributorsCli(args?: string[]): Promise<void>;
-//# sourceMappingURL=featured-contributors.d.ts.map

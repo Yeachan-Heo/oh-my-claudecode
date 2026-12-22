@@ -10,14 +10,14 @@
  *   await notify('session-start', { sessionId, projectPath, ... });
  */
 export { dispatchNotifications, sendDiscord, sendDiscordBot, sendTelegram, sendSlack, sendSlackBot, sendWebhook, } from "./dispatcher.js";
-export { formatNotification, formatSessionStart, formatSessionStop, formatSessionEnd, formatSessionIdle, formatAskUserQuestion, formatAgentCall, parseTmuxTail, } from "./formatter.js";
+export { formatNotification, formatSessionStart, formatSessionEnd, formatSessionIdle, formatAskUserQuestion, formatAgentCall, parseTmuxTail, } from "./formatter.js";
 export { getCurrentTmuxSession, getCurrentTmuxPaneId, getCurrentHerdrPaneId, getTeamTmuxSessions, getTeamHerdrWorkspaces, formatTmuxInfo, } from "./tmux.js";
 export { getNotificationConfig, isEventEnabled, getEnabledPlatforms, getVerbosity, getTmuxTailLines, isEventAllowedByVerbosity, shouldIncludeTmuxTail, } from "./config.js";
 export { getHookConfig, resolveEventTemplate, resetHookConfigCache, mergeHookConfigIntoNotificationConfig, } from "./hook-config.js";
-export { interpolateTemplate, getDefaultTemplate, validateTemplate, computeTemplateVariables, } from "./template-engine.js";
+export { interpolateTemplate, validateTemplate, computeTemplateVariables, } from "./template-engine.js";
 export { verifySlackSignature, isTimestampValid, validateSlackEnvelope, validateSlackMessage, SlackConnectionStateTracker, } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
-import { getNotificationConfig, isEventEnabled, getVerbosity, getTmuxTailLines, isEventAllowedByVerbosity, shouldIncludeTmuxTail, } from "./config.js";
+import { getNotificationConfig, isEventEnabled, getVerbosity, getTmuxTailLines, isEventAllowedByVerbosity, isCompactionEventSwitchedOn, shouldIncludeTmuxTail, } from "./config.js";
 import { formatNotification } from "./formatter.js";
 import { dispatchNotifications } from "./dispatcher.js";
 import { getCurrentTmuxSession } from "./tmux.js";
@@ -51,7 +51,11 @@ export async function notify(event, data) {
         const verbosity = getVerbosity(config);
         const isExplicitAskUserQuestionEvent = event === "ask-user-question" &&
             config.events?.["ask-user-question"]?.enabled === true;
+        // Compaction notices are off by default; their switch (OMC_NOTIFY_COMPACTION=1 or an explicit event
+        // enable) is user intent, like ask-user-question, and no verbosity level turns them on.
+        const isSwitchedCompactEvent = isCompactionEventSwitchedOn(config, event);
         if (!isExplicitAskUserQuestionEvent &&
+            !isSwitchedCompactEvent &&
             !isEventAllowedByVerbosity(verbosity, event)) {
             return null;
         }
@@ -86,11 +90,13 @@ export async function notify(event, data) {
             replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
             replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
             approval: data.approval,
+            compactTrigger: data.compactTrigger,
+            cronOutput: data.cronOutput,
         };
         // Capture tmux tail for events that benefit from it
         if (shouldIncludeTmuxTail(verbosity) &&
             payload.tmuxPaneId &&
-            (event === "session-idle" || event === "session-end" || event === "session-stop")) {
+            (event === "session-idle" || event === "session-end")) {
             try {
                 const { isHerdrPaneId } = await import("../team/tmux-session.js");
                 const tailLines = getTmuxTailLines(config);
@@ -131,7 +137,7 @@ export async function notify(event, data) {
             const hookConfig = getHookConfig();
             if (hookConfig?.enabled) {
                 const platforms = [
-                    "discord", "discord-bot", "telegram", "slack", "slack-bot", "webhook",
+                    "discord", "discord-bot", "telegram", "slack", "slack-bot", "feishu", "webhook",
                 ];
                 const map = new Map();
                 for (const platform of platforms) {
@@ -150,15 +156,17 @@ export async function notify(event, data) {
         }
         // Dispatch to all enabled platforms
         const result = await dispatchNotifications(config, event, payload, platformMessages);
-        // NEW: Register message IDs for reply correlation
+        // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
+        // a pane: a chat reply to it would otherwise be typed into that shell.
         if (result.anySuccess &&
+            payload.event !== "cron-output" &&
             (payload.tmuxPaneId || payload.event === "approval-request")) {
             try {
                 const { registerMessage } = await import("./session-registry.js");
                 for (const r of result.results) {
                     if (r.success &&
                         r.messageId &&
-                        (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot")) {
+                        (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu")) {
                         registerMessage({
                             platform: r.platform,
                             messageId: r.messageId,
@@ -193,9 +201,3 @@ export async function notify(event, data) {
         return null;
     }
 }
-export { sendCustomWebhook, sendCustomCli, dispatchCustomIntegrations, } from "./dispatcher.js";
-export { getCustomIntegrationsConfig, getCustomIntegrationsForEvent, hasCustomIntegrationsEnabled, detectLegacyOpenClawConfig, migrateLegacyOpenClawConfig, } from "./config.js";
-export { CUSTOM_INTEGRATION_PRESETS, getPresetList, getPreset, isValidPreset, } from "./presets.js";
-export { TEMPLATE_VARIABLES, getVariablesForEvent, getVariableDocumentation, } from "./template-variables.js";
-export { validateCustomIntegration, checkDuplicateIds, sanitizeArgument, } from "./validation.js";
-//# sourceMappingURL=index.js.map

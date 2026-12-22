@@ -151,4 +151,3 @@ export async function getTeamHerdrWorkspaces(teamName) {
         return [];
     }
 }
-//# sourceMappingURL=tmux.js.map

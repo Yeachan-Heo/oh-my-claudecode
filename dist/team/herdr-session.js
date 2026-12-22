@@ -3,7 +3,6 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { createHash } from "node:crypto";
 /**
  * Herdr team runtime backend (issue #3241, Phase 2).
  *
@@ -28,9 +27,7 @@ import { createHash } from "node:crypto";
  * otherwise.
  */
 export const HERDR_TEAM_WORKSPACE_LABEL_PREFIX = "omc-team-";
-const HERDR_AGENT_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
 const HERDR_DEFAULT_EXEC_TIMEOUT_MS = 20_000;
-const HERDR_AGENT_START_TIMEOUT_MS = 60_000;
 const HERDR_SERVER_START_TIMEOUT_MS = 10_000;
 const HERDR_SERVER_POLL_INTERVAL_MS = 250;
 export class HerdrError extends Error {
@@ -227,29 +224,6 @@ export function buildTabCreateArgs(workspaceId, cwd, label, env) {
     args.push("--no-focus");
     return args;
 }
-export function buildAgentStartArgs(name, kind, paneId, agentArgs = [], timeoutMs = HERDR_AGENT_START_TIMEOUT_MS) {
-    const args = [
-        "agent",
-        "start",
-        name,
-        "--kind",
-        kind,
-        "--pane",
-        paneId,
-        "--timeout",
-        String(timeoutMs),
-    ];
-    if (agentArgs.length > 0) {
-        args.push("--", ...agentArgs);
-    }
-    return args;
-}
-export function buildAgentPromptArgs(name, text) {
-    return ["agent", "prompt", name, text];
-}
-export function buildAgentGetArgs(name) {
-    return ["agent", "get", name];
-}
 export function buildPaneReadArgs(paneId, lines) {
     return [
         "pane",
@@ -260,32 +234,6 @@ export function buildPaneReadArgs(paneId, lines) {
         "--lines",
         String(lines),
     ];
-}
-export function buildAgentSendKeysArgs(name, key) {
-    return ["agent", "send-keys", name, key];
-}
-export function buildTabCloseArgs(tabId) {
-    return ["tab", "close", tabId];
-}
-export function buildWorkspaceCloseArgs(workspaceId) {
-    return ["workspace", "close", workspaceId];
-}
-/**
- * Herdr agent names must match /^[a-z][a-z0-9_-]{0,31}$/ and be unique among
- * live agents. Build a deterministic, collision-resistant name:
- * `omx-<team[:10]>-<hash4>-w<index>`.
- */
-export function buildHerdrAgentName(teamName, workerIndex) {
-    const sanitized = teamName
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]/g, "")
-        .slice(0, 10) || "team";
-    const hash = createHash("sha256").update(teamName).digest("hex").slice(0, 4);
-    const name = `omx-${sanitized}-${hash}-w${workerIndex}`;
-    if (!HERDR_AGENT_NAME_PATTERN.test(name)) {
-        throw new HerdrError("invalid_agent_name", `derived agent name is invalid: ${name}`);
-    }
-    return name;
 }
 export function herdrWorkspaceIdFromPaneId(paneId) {
     const separator = paneId.indexOf(":");
@@ -379,25 +327,6 @@ export async function listHerdrAgents(options = {}) {
     const agents = Array.isArray(result?.agents) ? result.agents : [];
     return agents.filter((agent) => typeof agent.pane_id === "string" && agent.pane_id.length > 0);
 }
-/** Readiness probe: the recognized agent occupying the pane, or null. */
-export async function herdrAgentInfo(paneId, options = {}) {
-    const result = await runHerdrResult(["agent", "get", paneId], { env: options.env, execFn: options.execFn });
-    return result?.agent ?? null;
-}
-/** Submit a task to a worker through the semantic agent surface. */
-export async function submitToHerdrWorker(agentName, text, options = {}) {
-    await runHerdr(buildAgentPromptArgs(agentName, text), {
-        env: options.env,
-        execFn: options.execFn,
-    });
-}
-/** Interrupt the agent turn (Ctrl+C equivalent). */
-export async function interruptHerdrWorker(agentName, options = {}) {
-    await runHerdr(buildAgentSendKeysArgs(agentName, "ctrl+c"), {
-        env: options.env,
-        execFn: options.execFn,
-    });
-}
 /**
  * Capture worker output for the shared pane-text classifiers
  * (`paneLooksReady` / `paneHasActiveTask`, src/scripts/tmux-hook-engine).
@@ -427,22 +356,6 @@ export async function isHerdrWorkerAlive(paneId, options = {}) {
 }
 export function buildWorkspacePaneListArgs(workspaceId) {
     return ["pane", "list", "--workspace", workspaceId];
-}
-/**
- * Check if a Herdr workspace exists without requiring a specific pane.
- * Used for workspace-level operations like team resume verification.
- *
- *   - 'exists': the workspace query succeeded (panes list, even if empty)
- *   - 'unavailable': the query failed (server/binary/timeout)
- */
-export async function herdrWorkspaceExists(workspaceId, options = {}) {
-    try {
-        await runHerdrResult(buildWorkspacePaneListArgs(workspaceId), { env: options.env, execFn: options.execFn });
-        return "exists";
-    }
-    catch {
-        return "unavailable";
-    }
 }
 /**
  * Prove a pane still exists inside the configured workspace, without
@@ -483,7 +396,7 @@ export async function teardownHerdrWorker(paneId, options = {}) {
 }
 /** Close the whole team workspace (session teardown). */
 export async function destroyHerdrTeam(workspaceId, options = {}) {
-    await runHerdr(buildWorkspaceCloseArgs(workspaceId), {
+    await runHerdr(["workspace", "close", workspaceId], {
         env: options.env,
         execFn: options.execFn,
     });
@@ -505,4 +418,3 @@ export async function listHerdrTeams(options = {}) {
 export const herdrClosePane = teardownHerdrWorker;
 /** Close the whole team workspace (alias of destroyHerdrTeam). */
 export const herdrCloseWorkspace = destroyHerdrTeam;
-//# sourceMappingURL=herdr-session.js.map

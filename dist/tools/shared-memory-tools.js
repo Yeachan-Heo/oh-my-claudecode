@@ -7,24 +7,16 @@
  * session group or pipeline run.
  *
  * Storage: .omc/state/shared-memory/{namespace}/{key}.json
- * Config gate: agents.sharedMemory.enabled in ~/.claude/.omc-config.json
+ * Config gate: agents.sharedMemory.enabled in ~/.claude/.omc-config.json, applied at tool registration (tool-registry.ts)
  *
  * @see https://github.com/anthropics/oh-my-claudecode/issues/1119
  */
 import { z } from 'zod';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
-import { getClaudeConfigDir } from '../utils/config-dir.js';
-import { isSharedMemoryEnabled, writeEntry, readEntry, listEntries, deleteEntry, cleanupExpired, listNamespaces, } from '../lib/shared-memory.js';
+import { writeEntry, readEntry, listEntries, deleteEntry, cleanupExpired, listNamespaces, } from '../lib/shared-memory.js';
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-const DISABLED_MSG = `Shared memory is disabled. Set agents.sharedMemory.enabled = true in ${getClaudeConfigDir()}/.omc-config.json to enable.`;
-function disabledResponse() {
-    return {
-        content: [{ type: 'text', text: DISABLED_MSG }],
-        isError: true,
-    };
-}
 function errorResponse(msg) {
     return {
         content: [{ type: 'text', text: msg }],
@@ -45,8 +37,6 @@ export const sharedMemoryWriteTool = {
         workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
     },
     handler: async (args) => {
-        if (!isSharedMemoryEnabled())
-            return disabledResponse();
         try {
             const root = validateWorkingDirectory(args.workingDirectory);
             const entry = writeEntry(args.namespace, args.key, args.value, args.ttl, root);
@@ -73,8 +63,6 @@ export const sharedMemoryReadTool = {
         workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
     },
     handler: async (args) => {
-        if (!isSharedMemoryEnabled())
-            return disabledResponse();
         try {
             const root = validateWorkingDirectory(args.workingDirectory);
             const entry = readEntry(args.namespace, args.key, root);
@@ -118,8 +106,6 @@ export const sharedMemoryListTool = {
         workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
     },
     handler: async (args) => {
-        if (!isSharedMemoryEnabled())
-            return disabledResponse();
         try {
             const root = validateWorkingDirectory(args.workingDirectory);
             if (!args.namespace) {
@@ -177,8 +163,6 @@ export const sharedMemoryDeleteTool = {
         workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
     },
     handler: async (args) => {
-        if (!isSharedMemoryEnabled())
-            return disabledResponse();
         try {
             const root = validateWorkingDirectory(args.workingDirectory);
             const deleted = deleteEntry(args.namespace, args.key, root);
@@ -213,8 +197,6 @@ export const sharedMemoryCleanupTool = {
         workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
     },
     handler: async (args) => {
-        if (!isSharedMemoryEnabled())
-            return disabledResponse();
         try {
             const root = validateWorkingDirectory(args.workingDirectory);
             const result = cleanupExpired(args.namespace, root);
@@ -248,4 +230,3 @@ export const sharedMemoryTools = [
     sharedMemoryDeleteTool,
     sharedMemoryCleanupTool,
 ];
-//# sourceMappingURL=shared-memory-tools.js.map

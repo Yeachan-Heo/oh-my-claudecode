@@ -49,4 +49,3 @@ export declare function waitDaemonCommand(action: 'start' | 'stop', options: Wai
  * Detect blocked Claude Code sessions
  */
 export declare function waitDetectCommand(options: WaitDetectOptions): Promise<void>;
-//# sourceMappingURL=wait.d.ts.map

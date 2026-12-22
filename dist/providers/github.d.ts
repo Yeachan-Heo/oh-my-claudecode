@@ -10,4 +10,3 @@ export declare class GitHubProvider implements GitProvider {
     checkAuth(): boolean;
     getRequiredCLI(): string | null;
 }
-//# sourceMappingURL=github.d.ts.map

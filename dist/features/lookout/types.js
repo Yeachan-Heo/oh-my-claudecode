@@ -7,4 +7,3 @@ export class LookoutError extends Error {
         this.name = "LookoutError";
     }
 }
-//# sourceMappingURL=types.js.map

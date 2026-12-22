@@ -1118,4 +1118,3 @@ export async function teamMarkTaskCompleted(teamName, taskId, cwd) {
 }
 // Atomic write re-export for other modules
 export { writeAtomic };
-//# sourceMappingURL=team-ops.js.map

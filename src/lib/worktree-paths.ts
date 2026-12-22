@@ -9,10 +9,10 @@
  * of {worktree}/.omc/. This preserves state across worktree deletions.
  */
 
-import { createHash } from 'crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'child_process';
 import { closeSync, existsSync, lstatSync, mkdirSync, readSync, realpathSync, readdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
+import { createHash } from 'crypto';
 import { homedir, tmpdir } from 'os';
 import { resolve, normalize, relative, sep, join, isAbsolute, basename, dirname } from 'path';
 import { pathToFileURL } from 'url';
@@ -1352,6 +1352,18 @@ export function getOmcRoot(
 }
 
 /**
+ * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
+ *
+ * For data that belongs to the project directory itself, such as cron scripts
+ * the user writes into the project. Unlike getOmcRoot(), it never follows
+ * OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never
+ * falls back to the home directory for a non-git project.
+ */
+export function getProjectOmcDir(dir: string): string {
+  return join(dir, OmcPaths.ROOT);
+}
+
+/**
  * Resolve a relative path under .omc/ to an absolute path.
  * Validates the path is within the omc boundary.
  *
@@ -1427,8 +1439,18 @@ export function getWorktreeNotepadPath(worktreeRoot?: string): string {
 
 /**
  * Get the absolute path to the project memory file.
+ *
+ * A directory outside git with no workspace marker has no repository to key
+ * on. Its memory goes to a per-directory file, so directories that share the
+ * non-git state anchor do not read each other's notes.
  */
 export function getWorktreeProjectMemoryPath(worktreeRoot?: string): string {
+  if (worktreeRoot && !getGitTopLevel(worktreeRoot) && !findWorkspaceRoot(worktreeRoot)) {
+    const realRoot = canonicalizeExistingPath(worktreeRoot) ?? resolve(worktreeRoot);
+    const hash = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
+    const name = basename(realRoot).replace(/[^a-zA-Z0-9_-]/g, '_') || 'root';
+    return join(getOmcRoot(worktreeRoot), 'project-memory', `${name}-${hash}.json`);
+  }
   return join(getOmcRoot(worktreeRoot), 'project-memory.json');
 }
 
@@ -1625,6 +1647,10 @@ export interface ResolveSessionStatePathsOptions {
   migrate?: boolean;
   /** Exact JSON filename for transient state files outside the `*-state.json` naming scheme. */
   fileName?: string;
+  /** Explicit OMC root for cwd-independent session state such as the session guard. */
+  omcRoot?: string;
+  /** Hash a session ID that fails validation instead of throwing (the session guard accepts arbitrary session IDs). */
+  hashInvalidSessionId?: boolean;
 }
 
 /**
@@ -1655,9 +1681,18 @@ export function resolveSessionStatePaths(
   ) {
     throw new Error(`Invalid session state filename: ${fileName}`);
   }
-  const legacy = opts?.fileName
-    ? resolveOmcPath(`state/${fileName}`, worktreeRoot)
-    : resolveStatePath(stateName, worktreeRoot);
+  if (opts?.omcRoot !== undefined && opts.omcRoot.trim() === '') {
+    throw new Error('Invalid omcRoot: must be a non-empty path');
+  }
+  const resolveFor = (relativePath: string): string => {
+    if (opts?.omcRoot === undefined) return resolveOmcPath(relativePath, worktreeRoot);
+    const root = resolve(opts.omcRoot);
+    const fullPath = resolve(root, relativePath);
+    const rel = relative(root, fullPath);
+    if (rel.startsWith('..') || isAbsolute(rel)) throw new Error(`Path escapes omc boundary: ${relativePath}`);
+    return fullPath;
+  };
+  const legacy = resolveFor(`state/${fileName}`);
   if (!sessionId) {
     return {
       sessionScoped: '',
@@ -1666,8 +1701,17 @@ export function resolveSessionStatePaths(
       effectiveWrite: legacy as WritePath,
     };
   }
-  validateSessionId(sessionId);
-  const sessionScoped = resolveOmcPath(`state/sessions/${sessionId}/${fileName}`, worktreeRoot);
+  let resolvedSessionId = sessionId;
+  if (opts?.hashInvalidSessionId) {
+    try {
+      validateSessionId(resolvedSessionId);
+    } catch {
+      resolvedSessionId = createHash('sha256').update(String(resolvedSessionId)).digest('hex');
+    }
+  } else {
+    validateSessionId(resolvedSessionId);
+  }
+  const sessionScoped = resolveFor(`state/sessions/${resolvedSessionId}/${fileName}`);
   // effectiveRead probes session-scoped first; fall back to legacy when the
   // session-scoped file does not yet exist (first-read back-compat).
   const effectiveRead = (existsSync(sessionScoped) ? sessionScoped : legacy) as ReadPath;

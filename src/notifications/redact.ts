@@ -9,6 +9,13 @@
 
 // The regex rules, in the order they run, each with its replacement: the captured head stays visible and the
 // rest of the match becomes ****.
+const BEARER_RULE: readonly [pattern: RegExp, replacement: string] = [/(Bearer\s+)\S+/gi, '$1****'];
+const BOT_RULE: readonly [pattern: RegExp, replacement: string] = [/(Bot\s+)\S+/gi, '$1****'];
+// The same words with a value of token shape only: at least 20 characters of a token alphabet after the word, which must
+// start at a word boundary, so "Slack bot handler" and "robot arm" stay as they are.
+const TOKEN_BEARER_RULE: readonly [pattern: RegExp, replacement: string] = [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi, '$1****'];
+const TOKEN_BOT_RULE: readonly [pattern: RegExp, replacement: string] = [/(\bBot\s+)[A-Za-z0-9._~+/=-]{20,}/gi, '$1****'];
+
 const TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = [
   // Slack tokens: xoxb-..., xapp-..., xoxp-..., xoxa-...
   [/\b(xox[bpae]-)[A-Za-z0-9-]+/g, '$1****'],
@@ -18,8 +25,8 @@ const TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]
   // Telegram bot tokens standalone: 123456789:AAHfoo-bar_Baz
   [/\b(\d{8,12}):[A-Za-z0-9_-]{20,}\b/g, '$1:****'],
   // Bearer/Bot authorization values in error strings
-  [/(Bearer\s+)\S+/gi, '$1****'],
-  [/(Bot\s+)\S+/gi, '$1****'],
+  BEARER_RULE,
+  BOT_RULE,
   // Anthropic API keys: sk-ant-api...
   [/\b(sk-ant-api)[A-Za-z0-9_-]+/g, '$1****'],
   // GitHub tokens: ghp_, gho_, ghs_, github_pat_
@@ -30,6 +37,10 @@ const TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]
   // AWS access key IDs: AKIA... and the temporary ASIA...
   [/\b(AKIA|ASIA)[A-Z0-9]{16}\b/g, '$1****'],
 ];
+
+const TOKEN_SHAPED_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = TOKEN_RULES.map((rule) =>
+  rule === BEARER_RULE ? TOKEN_BEARER_RULE : rule === BOT_RULE ? TOKEN_BOT_RULE : rule,
+);
 
 const MASK = '****';
 
@@ -50,25 +61,28 @@ type MaskRange = [start: number, end: number, mask: string];
  * - Slack user/workspace tokens: xoxp-..., xoxa-...
  * - Telegram bot tokens in URL paths: /bot123456:ABC.../method
  * - Telegram bot tokens standalone: 123456789:AAF-abc123...
- * - Bearer and Bot authorization values
+ * - Bearer and Bot authorization values: any word after them, or with tokenShapedAuthorization only a token-shaped value
  * - With OMC_REDACT_KEY_SHAPES=1 (opt-in): key shapes and NAME=value assignments
- *   (see keyShapeRanges)
+ *   (see keyShapeRanges). `options.keyShapes` sets it for one call (true or false) instead of the switch.
  *
  * Without the switch the regex rules run one after the other on the text, as they always did. With it, the
  * rules and the key-shape scan all look at the ORIGINAL text: a rule that has masked a part of it cannot
  * take the name, the quote or the separator of an assignment away from the scan (`ghp_PASSWORD=canary` is
  * an assignment whatever the `ghp_` rule does to its name). Every range they find is masked in one pass.
  */
-export function redactTokens(input: string): string {
-  if (!keyShapesEnabled()) {
-    return TOKEN_RULES.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
+export function redactTokens(input: string, options: { keyShapes?: boolean; tokenShapedAuthorization?: boolean } = {}): string {
+  // The Bearer and Bot rules mask any word after the word "bot" or "bearer", ordinary prose included. A caller whose text
+  // is prose as well as error strings (mission text) passes tokenShapedAuthorization: only a token-shaped value is masked.
+  const rules = options.tokenShapedAuthorization ? TOKEN_SHAPED_RULES : TOKEN_RULES;
+  if (!(options.keyShapes ?? keyShapesEnabled())) {
+    return rules.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
   }
   const ranges: MaskRange[] = [];
   // The rules run one after the other, each on what the one before left, as without the switch. The text
   // keeps its length (a masked part becomes `*` characters, which no rule treats differently from ****), so
   // the position of every match is a position in the original input.
   let text = input;
-  for (const [pattern, replacement] of TOKEN_RULES) {
+  for (const [pattern, replacement] of rules) {
     text = text.replace(pattern, (match: string, head: string, offset: number) => {
       const kept = replacement.replace('$1', () => head).length - MASK.length; // what stays visible of the match
       ranges.push([offset + kept, offset + match.length, MASK]);
@@ -163,13 +177,23 @@ interface KeyShapeTables {
 }
 
 function isSkippable(c: string | undefined): boolean {
-  return c === '"' || c === "'" || c === '[' || c === ']';
+  return c === '"' || c === "'" || c === '[' || c === ']' || c === '\\';
+}
+
+/** The longest run of backslashes read as the escapes of a quote inside a JSON string (`\"`, `\\"`, ...). */
+const JSON_ESCAPE_MAX = 8;
+
+/** How many backslashes stand before a quote at `from` (0 when a quote does not follow them, or the run is too long). */
+function jsonQuoteDepth(input: string, from: number): number {
+  let k = from;
+  while (k < input.length && input[k] === '\\' && k - from < JSON_ESCAPE_MAX) k++;
+  return k > from && input[k] === '"' ? k - from : 0;
 }
 
 /**
- * The positions of the separators (`=` or `:`) that can belong to the NAME that ends at `from`. Quotes, `]` and
- * `[index]` parts of any length may stand between the name and the separator, and spaces and tabs may stand
- * anywhere between those parts (`NAME ["a"] ["b"] = x`). A `[` is read both ways: as the start of an index,
+ * The positions of the separators (`=` or `:`) that can belong to the NAME that ends at `from`. Quotes, backslashes
+ * (the escaped quote of a JSON string), `]` and `[index]` parts of any length may stand between the name and the
+ * separator, and spaces and tabs may stand anywhere between those parts (`NAME ["a"] ["b"] = x`). A `[` is read both ways: as the start of an index,
  * which is jumped over up to the next `]`, and as an ordinary character, so that an index that swallows the
  * separator (`PASSWORD[=x ]`) cannot hide it. A `[` followed by a quoted key is also read as an index that
  * ends at the first `]` after the closing quote, so a `]` inside the key (`CREDENTIALS["a]b"]=x`) does not end
@@ -268,7 +292,10 @@ function valueEnds(input: string, quote: string, escapes: boolean = quote === '"
  *   quotes and `[index]` parts between it, and the spaces and tabs around them, have no length limit (see
  *   separatorsAfter).
  *   A quoted value runs to the matching quote on the same line, or to the end of the line when the quote is
- *   missing (a truncated preview); see valueEnds for escapes and for where a bare value ends.
+ *   missing (a truncated preview); see valueEnds for escapes and for where a bare value ends. Blanks and the rest
+ *   of an operator (`:=`, `=>`, `==`) after the separator are skipped, and a value in a JSON string (`\"value\"`,
+ *   or `\\"value\\"` nested one level deeper, up to JSON_ESCAPE_MAX backslashes) ends before the backslashes of its
+ *   closing quote.
  *
  * Every word boundary is examined on its own, by all three rules, so that nothing a rule has already matched
  * can hide a later one: a value can contain the name of another assignment (a quote that opens the next value
@@ -289,12 +316,18 @@ function keyShapeRanges(input: string): MaskRange[] {
     if (nameEnd >= 0) {
       for (const separator of separatorsAfter(input, nameEnd, tables)) {
         let valueStart = separator + 1;
-        while (valueStart < n && (input[valueStart] === ' ' || input[valueStart] === '\t')) valueStart++;
+        while (valueStart < n && ' \t=:>'.includes(input[valueStart])) valueStart++; // blanks, and the rest of an operator (:=, =>, ==)
         const quote = input[valueStart] === '"' || input[valueStart] === "'" ? input[valueStart] : '';
+        const depth = quote ? 0 : jsonQuoteDepth(input, valueStart); // a value inside a JSON string: \"value\", \\"value\\"
+        const jsonQuote = depth > 0;
         if (quote) valueStart++;
-        let table = tables.ends.get(quote);
-        if (!table) tables.ends.set(quote, (table = valueEnds(input, quote)));
-        if (table[valueStart] > valueStart) ranges.push([valueStart, table[valueStart], MASK]);
+        else if (jsonQuote) valueStart += depth + 1;
+        const key = jsonQuote ? '\\"' : quote;
+        let table = tables.ends.get(key);
+        if (!table) tables.ends.set(key, (table = jsonQuote ? valueEnds(input, '"', false) : valueEnds(input, quote)));
+        let end = table[valueStart];
+        while (jsonQuote && end > valueStart && input[end - 1] === '\\') end--; // the backslashes of the closing quote stay visible
+        if (end > valueStart) ranges.push([valueStart, end, MASK]);
       }
     }
     if (i >= keySkipUntil) {

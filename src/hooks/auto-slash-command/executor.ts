@@ -26,8 +26,9 @@ import { parseFrontmatter, parseFrontmatterAliases, stripOptionalQuotes } from '
 import { rewriteOmcCliInvocations } from '../../utils/omc-cli-rendering.js';
 import { parseSkillPipelineMetadata, renderSkillPipelineGuidance } from '../../utils/skill-pipeline.js';
 import { renderSkillResourcesGuidance } from '../../utils/skill-resources.js';
-import { renderSkillRuntimeGuidance } from '../../features/builtin-skills/runtime-guidance.js';
-import { getSkillsDir, renderBundledSkillBody } from '../../features/builtin-skills/skills.js';
+import { hasInvocationFlag, renderSkillRuntimeGuidance, selectSkillInvocationMode } from '../../features/builtin-skills/runtime-guidance.js';
+import { getSkillsDir, readBundledSkillBody, renderBundledSkillBody } from '../../features/builtin-skills/skills.js';
+import { selectSkillPlaybook } from '../../features/builtin-skills/playbooks.js';
 
 /** Claude config directory */
 const CLAUDE_CONFIG_DIR = getClaudeConfigDir();
@@ -121,7 +122,7 @@ function discoverCommandsFromDir(
   return commands;
 }
 
-function discoverSkillsFromDir(skillsDir: string): CommandInfo[] {
+function discoverSkillsFromDir(skillsDir: string, bundled = false): CommandInfo[] {
   if (!existsSync(skillsDir)) {
     return [];
   }
@@ -175,8 +176,9 @@ function discoverSkillsFromDir(skillsDir: string): CommandInfo[] {
             name: commandName,
             path: skillPath,
             metadata,
-            content: body,
+            content: bundled ? readBundledSkillBody(skillPath, fm, body) : body,
             scope: 'skill',
+            bundled: bundled ? true : undefined,
           });
         }
       } catch {
@@ -209,7 +211,7 @@ export function discoverAllCommands(): CommandInfo[] {
   const projectOmcSkills = discoverSkillsFromDir(projectOmcSkillsDir);
   const projectAgentSkills = discoverSkillsFromDir(projectAgentSkillsDir);
   const userSkills = discoverSkillsFromDir(userSkillsDir);
-  const builtinSkills = discoverSkillsFromDir(getSkillsDir());
+  const builtinSkills = discoverSkillsFromDir(getSkillsDir(), true);
 
   // Priority: project commands > user commands > project Claude Code skills > project OMC skills > project compatibility skills > user skills > builtin skills
   const prioritized = [
@@ -262,11 +264,6 @@ function validateLiveDataArguments(args: string): string | null {
   return null;
 }
 
-function hasInvocationFlag(args: string, flag: string): boolean {
-  const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(^|\\s)${escaped}(?=\\s|$)`).test(args);
-}
-
 function stripInvocationFlag(args: string, flag: string): string {
   const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return args
@@ -300,6 +297,13 @@ function renderDeepInterviewAutoresearchGuidance(args: string): string {
  * Format command template with metadata header
  */
 function formatCommandTemplate(cmd: CommandInfo, args: string): string {
+  const canonicalName = cmd.metadata.aliasOf ?? cmd.metadata.name;
+  const selectedPlaybook = cmd.bundled
+    ? selectSkillPlaybook(canonicalName, args, getSkillsDir())
+    : undefined;
+  const selectedMode = cmd.scope === 'skill'
+    ? selectSkillInvocationMode(cmd.metadata.name, args)
+    : undefined;
   const sections: string[] = [];
   const isDeepInterviewAutoresearch = cmd.scope === 'skill'
     && cmd.metadata.name.toLowerCase() === 'deep-interview'
@@ -371,9 +375,22 @@ function formatCommandTemplate(cmd: CommandInfo, args: string): string {
     : '';
   const invocationGuidance = isDeepInterviewAutoresearch
     ? renderDeepInterviewAutoresearchGuidance(args)
+    : selectedMode
+      ? [
+        `<selected-mode skill="${cmd.metadata.name.toLowerCase()}" mode="${selectedMode}" />`,
+        `Follow the \`${selectedMode}\` mode defined in this skill body, not the ordinary default mode.`,
+        'Preserve the requested scope, permissions, and any --review restriction. This bounded quality pass does not activate a stateful workflow.',
+      ].join('\n')
+      : '';
+  const playbookGuidance = selectedPlaybook
+    ? [
+      `<selected-playbook id="${selectedPlaybook.id}" owner="${selectedPlaybook.owner}" resource="${selectedPlaybook.resource}" />`,
+      'Use this selected recipe as additional instructions. Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.',
+      selectedPlaybook.instructions.trim(),
+    ].join('\n\n')
     : '';
   sections.push(
-    [injectedContent.trim(), invocationGuidance, runtimeGuidance, pipelineGuidance, resourceGuidance]
+    [injectedContent.trim(), invocationGuidance, playbookGuidance, runtimeGuidance, pipelineGuidance, resourceGuidance]
       .filter((section) => section.trim().length > 0)
       .join('\n\n')
   );

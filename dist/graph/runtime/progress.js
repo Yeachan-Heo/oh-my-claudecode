@@ -11,6 +11,8 @@ const OUTCOME_TAGS = {
     failed: "fail",
     approved: "approved",
     denied: "denied",
+    answered: "answered",
+    expired: "expired",
     join_resolved: "join",
 };
 /** Renders one progress event as its exact ASCII line. Pure. */
@@ -40,4 +42,3 @@ export function createAsciiProgressReporter(out) {
         },
     };
 }
-//# sourceMappingURL=progress.js.map

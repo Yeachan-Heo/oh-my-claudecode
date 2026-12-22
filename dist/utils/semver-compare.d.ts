@@ -22,4 +22,3 @@
  * is ignored, as is build metadata.
  */
 export declare function compareVersions(a: string, b: string): number;
-//# sourceMappingURL=semver-compare.d.ts.map

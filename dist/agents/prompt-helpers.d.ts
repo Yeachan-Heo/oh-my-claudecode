@@ -71,4 +71,3 @@ export declare function inlineSuccessBlocks(metadataText: string, wrappedRespons
  */
 export declare function sanitizePromptContent(content: string | undefined | null, maxLength?: number): string;
 export declare function buildPromptWithSystemContext(userPrompt: string, fileContext: string | undefined, systemPrompt: string | undefined): string;
-//# sourceMappingURL=prompt-helpers.d.ts.map

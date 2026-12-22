@@ -66,25 +66,6 @@ export function formatSessionStart(payload) {
     return lines.join("\n");
 }
 /**
- * Format session-stop notification message.
- * Sent when persistent mode blocks a stop (mode is still active).
- */
-export function formatSessionStop(payload) {
-    const lines = [`# Session Continuing`, ""];
-    if (payload.activeMode) {
-        lines.push(`**Mode:** ${payload.activeMode}`);
-    }
-    if (payload.iteration != null && payload.maxIterations != null) {
-        lines.push(`**Iteration:** ${payload.iteration}/${payload.maxIterations}`);
-    }
-    if (payload.incompleteTasks != null && payload.incompleteTasks > 0) {
-        lines.push(`**Incomplete tasks:** ${payload.incompleteTasks}`);
-    }
-    lines.push("");
-    lines.push(buildFooter(payload, true));
-    return lines.join("\n");
-}
-/**
  * Format session-end notification message.
  * Full summary with duration, agents, modes, and context.
  */
@@ -379,6 +360,18 @@ export function formatApprovalRequest(payload) {
     return lines.join("\n");
 }
 /**
+ * Format compact-start notification message.
+ * Sent when the host starts a context compaction (PreCompact).
+ */
+export function formatCompactStart(payload) {
+    const trigger = payload.compactTrigger ? ` (trigger: ${payload.compactTrigger})` : "";
+    const lines = [`# Context compaction started${trigger}`, ""];
+    lines.push("Context compaction is running; the session will continue afterwards.");
+    lines.push("");
+    lines.push(buildFooter(payload, true));
+    return lines.join("\n");
+}
+/**
  * Format ask-user-question notification message.
  * Notifies the user that Claude is waiting for input.
  */
@@ -412,6 +405,25 @@ export function formatAskUserQuestion(payload) {
     return lines.join("\n");
 }
 /**
+ * Wraps arbitrary text in a code block. Plain text such as script output or a
+ * human question is not Markdown: a single `_` or `*` makes Telegram's Markdown
+ * mode reject the whole message; a run of three backticks inside the text would
+ * close the block, so it is neutralised.
+ */
+export function fenceText(text) {
+    return ["```", text.replace(/`{3,}/g, (run) => "'".repeat(run.length)), "```"].join("\n");
+}
+/**
+ * Format the output of a scheduled cron script.
+ * The job name is the session id without its `cron:` prefix. The output, which
+ * also carries a failure alert, is fenced as code.
+ */
+export function formatCronOutput(payload) {
+    const job = payload.sessionId.replace(/^cron:/, "");
+    const lines = [`**cron ${job}**`, "", fenceText(payload.cronOutput ?? ""), "", buildFooter(payload, true)];
+    return lines.join("\n");
+}
+/**
  * Format notification message based on event type.
  * Returns a markdown-formatted string suitable for Discord/Telegram.
  */
@@ -419,8 +431,6 @@ export function formatNotification(payload) {
     switch (payload.event) {
         case "session-start":
             return formatSessionStart(payload);
-        case "session-stop":
-            return formatSessionStop(payload);
         case "session-end":
             return formatSessionEnd(payload);
         case "session-idle":
@@ -429,10 +439,13 @@ export function formatNotification(payload) {
             return formatAskUserQuestion(payload);
         case "approval-request":
             return formatApprovalRequest(payload);
+        case "compact-start":
+            return formatCompactStart(payload);
         case "agent-call":
             return formatAgentCall(payload);
+        case "cron-output":
+            return formatCronOutput(payload);
         default:
             return payload.message || `Event: ${payload.event}`;
     }
 }
-//# sourceMappingURL=formatter.js.map

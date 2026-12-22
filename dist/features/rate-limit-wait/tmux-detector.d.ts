@@ -137,4 +137,3 @@ export declare const panelQuotaTmux: {
     providerRunning: (pane: TmuxPane) => boolean | null;
     providerIdentity: (pane: TmuxPane) => string | null;
 };
-//# sourceMappingURL=tmux-detector.d.ts.map

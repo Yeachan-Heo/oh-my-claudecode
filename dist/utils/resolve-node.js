@@ -113,4 +113,3 @@ export function pickLatestVersion(versions) {
         .filter(v => /^v?\d/.test(v))
         .sort((a, b) => compareVersions(b, a))[0];
 }
-//# sourceMappingURL=resolve-node.js.map

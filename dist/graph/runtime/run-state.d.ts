@@ -52,4 +52,3 @@ export type RunClassification = {
  * epochs must only be non-decreasing. Never throws for the content of a file.
  */
 export declare function classifyRunFiles(runId: string, files: RunFileTexts, epochCeiling?: number): RunClassification;
-//# sourceMappingURL=run-state.d.ts.map

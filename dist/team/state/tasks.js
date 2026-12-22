@@ -3,10 +3,22 @@ import { join } from 'path';
 import { lstat, readFile, readdir } from 'fs/promises';
 import { TASK_ID_SAFE_PATTERN } from '../contracts.js';
 import { createSwallowedErrorLogger } from '../../lib/swallowed-error.js';
+import { taskRecoveryClaimTokenHash } from '../task-recovery-checkpoint.js';
 const logEventAppendFailure = createSwallowedErrorLogger('team.state.tasks transitionTaskStatus appendTeamEvent failed');
 const logCompletionMarkerFailure = createSwallowedErrorLogger('team.state.tasks transitionTaskStatus completion marker failed');
 /** Lease window granted by claim, renewal, and recovery adoption. */
 export const TASK_CLAIM_LEASE_MS = 15 * 60 * 1000;
+/** Upper bound for OMC_TEAM_TASK_LEASE_MS. */
+const TASK_LEASE_CAP_MS = 4 * 60 * 60 * 1000;
+/**
+ * Lease window for claim, renewal, and recovery adoption. OMC_TEAM_TASK_LEASE_MS
+ * overrides the default; values that are not a positive number fall back to
+ * TASK_CLAIM_LEASE_MS, and larger values are capped at 4 h.
+ */
+export function taskLeaseMs() {
+    const ms = Number(String(process.env.OMC_TEAM_TASK_LEASE_MS ?? '').trim());
+    return Number.isFinite(ms) && ms > 0 ? Math.min(ms, TASK_LEASE_CAP_MS) : TASK_CLAIM_LEASE_MS;
+}
 /**
  * `depends_on` is the canonical dependency field, while `blocked_by` is kept
  * for compatibility with older task producers. Once both fields are present
@@ -154,7 +166,7 @@ export async function claimTask(taskId, workerName, expectedVersion, deps) {
             claim: {
                 owner: workerName,
                 token: claimToken,
-                leased_until: new Date(Date.now() + TASK_CLAIM_LEASE_MS).toISOString(),
+                leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
                 ...(deps.launchAttemptId ? { launch_attempt_id: deps.launchAttemptId } : {}),
             },
             version: v.version + 1,
@@ -192,6 +204,23 @@ function requiresDelegationComplianceEvidence(task) {
     const plan = task.delegation;
     return !!plan && (plan.mode === 'auto' || plan.mode === 'required' || plan.required_parallel_probe === true);
 }
+/**
+ * An `ESCALATE: <lane>` marker counts only on the first non-empty line of the
+ * terminal text; a later marker line does not escalate the task.
+ */
+function extractEscalationLane(text) {
+    if (typeof text !== 'string')
+        return null;
+    for (const line of text.split(/\r?\n/)) {
+        if (line.trim() === '')
+            continue;
+        const match = /^\s*ESCALATE:\s*(.+)$/.exec(line);
+        return match && match[1].trim()
+            ? { lane: match[1].trim(), source: 'terminal_result', recorded_at: new Date().toISOString() }
+            : null;
+    }
+    return null;
+}
 function hasValidLease(claim) {
     if (!claim || typeof claim.owner !== 'string' || claim.owner.trim() === ''
         || typeof claim.token !== 'string' || claim.token.trim() === ''
@@ -227,6 +256,11 @@ export async function transitionTaskStatus(taskId, from, to, claimToken, termina
         if (to === 'completed' && requiresDelegationComplianceEvidence(v) && !delegationCompliance) {
             return { ok: false, error: 'missing_delegation_compliance_evidence' };
         }
+        const escalation = to === 'completed'
+            ? extractEscalationLane(terminalData?.result)
+            : to === 'failed'
+                ? extractEscalationLane(terminalData?.error)
+                : undefined;
         const updated = {
             ...v,
             status: to,
@@ -234,6 +268,7 @@ export async function transitionTaskStatus(taskId, from, to, claimToken, termina
             result: to === 'completed' ? normalizedResult : undefined,
             error: to === 'failed' ? normalizedError : undefined,
             delegation_compliance: to === 'completed' ? delegationCompliance ?? v.delegation_compliance : v.delegation_compliance,
+            ...(escalation !== undefined ? { escalation: escalation ?? undefined } : {}),
             claim: undefined,
             version: v.version + 1,
             ...(terminalData && 'metadata' in terminalData && terminalData.metadata
@@ -337,7 +372,7 @@ export async function renewTaskClaim(taskId, claimToken, workerName, deps) {
             ...v,
             claim: {
                 ...v.claim,
-                leased_until: new Date(Date.now() + TASK_CLAIM_LEASE_MS).toISOString(),
+                leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
             },
         };
         await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
@@ -500,7 +535,13 @@ export async function requeueRecoveredTask(input, deps) {
         if (!selected.ok)
             return { ok: false, error: checkpointError(selected.error) };
         const createdAt = new Date().toISOString();
-        const next = { schema_version: 1, recovery_id: input.recoveryId, request_id: input.requestId, task_id: task.id, old_task_version: task.version, old_owner: task.owner, old_claim_token: task.claim.token, old_claim_leased_until: task.claim.leased_until, continuation_sequence: selected.checkpoint.sequence, checkpoint_path: selected.path, checkpoint_hash: selected.checkpoint.resume_payload_hash, replacement_worker: input.replacementWorker, replacement_generation: input.replacementGeneration, adoption_token_hash: input.adoptionTokenHash, created_at: createdAt };
+        // A checkpoint of an earlier claim was selected through the task's adoption; adopting this requeue
+        // replaces that adoption record, so the sidecar keeps it, bound to the checkpoint's own claim identity.
+        const adoption = task.recovery_adoption;
+        const adoptedFrom = adoption && (selected.checkpoint.claim_token !== task.claim.token || selected.checkpoint.task_version !== task.version)
+            ? { recovery_id: adoption.recovery_id, continuation_sequence: adoption.continuation_sequence, checkpoint_path: adoption.checkpoint_path, checkpoint_hash: adoption.checkpoint_hash, claim_token_hash: taskRecoveryClaimTokenHash(selected.checkpoint.claim_token), task_version: selected.checkpoint.task_version }
+            : undefined;
+        const next = { schema_version: 1, recovery_id: input.recoveryId, request_id: input.requestId, task_id: task.id, old_task_version: task.version, old_owner: task.owner, old_claim_token: task.claim.token, old_claim_leased_until: task.claim.leased_until, continuation_sequence: selected.checkpoint.sequence, checkpoint_path: selected.path, checkpoint_hash: selected.checkpoint.resume_payload_hash, replacement_worker: input.replacementWorker, replacement_generation: input.replacementGeneration, adoption_token_hash: input.adoptionTokenHash, created_at: createdAt, ...(adoptedFrom ? { adopted_from: adoptedFrom } : {}) };
         await deps.writeRecoverySidecar(deps.teamName, input.recoveryId, input.taskId, next, deps.cwd);
         const reservation = reservationFromSidecar(next);
         const updated = { ...task, status: 'pending', owner: undefined, claim: undefined, version: task.version + 1, recovery_reservation: reservation };
@@ -546,7 +587,7 @@ export async function adoptRecoveryReservations(taskIds, workerName, proof, deps
             const updated = { ...task, status: 'in_progress', owner: workerName, claim: {
                     owner: workerName,
                     token: claimToken,
-                    leased_until: new Date(Date.now() + TASK_CLAIM_LEASE_MS).toISOString(),
+                    leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
                     ...(deps.launchAttemptId ? { launch_attempt_id: deps.launchAttemptId } : {}),
                 }, version: task.version + 1, recovery_reservation: undefined, recovery_adoption: { recovery_id: reservation.recovery_id, request_id: reservation.request_id, continuation_sequence: reservation.continuation_sequence, checkpoint_path: reservation.checkpoint_path, checkpoint_hash: reservation.checkpoint_hash, replacement_worker: workerName, replacement_generation: reservation.replacement_generation, adopted_at: adoptedAt } };
             await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
@@ -559,4 +600,3 @@ export async function adoptRecoveryReservations(taskIds, workerName, proof, deps
     }
     return results;
 }
-//# sourceMappingURL=tasks.js.map

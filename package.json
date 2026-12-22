@@ -1,6 +1,6 @@
 {
   "name": "oh-my-claude-sisyphus",
-  "version": "5.8.9",
+  "version": "5.29.1",
   "description": "Multi-agent orchestration system for Claude Code - Inspired by oh-my-opencode",
   "type": "module",
   "main": "dist/index.js",
@@ -32,7 +32,6 @@
     "bridge",
     "bridge/mcp-server.cjs",
     "bridge/team-mcp.cjs",
-    "bridge/team.js",
     "bridge/claude-md-coordinator.cjs",
     "bridge/cli.cjs",
     "bridge/runtime-cli.cjs",
@@ -46,6 +45,7 @@
     "!skills/statechart/scripts/test/**",
     "templates",
     "docs",
+    "!docs/jev/evidence/**",
     ".claude-plugin",
     ".mcp.json",
     "README.md",
@@ -55,15 +55,18 @@
   "scripts": {
     "prompt-ssot:build": "tsx scripts/build-prompt-ssot.ts",
     "prompt-ssot:check": "tsx scripts/build-prompt-ssot.ts --check",
+    "native-guidance:build": "tsx scripts/build-native-guidance.ts",
+    "native-guidance:check": "tsx scripts/build-native-guidance.ts --check",
     "prompt-ssot:measure": "tsx scripts/measure-prompt-ssot.ts",
     "jev-points:build": "node scripts/build-jev-points-docs.mjs",
     "jev-points:check": "node scripts/build-jev-points-docs.mjs --check",
-    "build": "npm run build:contained-fs && node scripts/generate-skill-entitlements.mjs --verify && tsc -p tsconfig.build.json && node scripts/build-workflow-stage-prompts.mjs && node scripts/build-skill-bridge.mjs && node scripts/build-mcp-server.mjs && npm run generate:prompt-projections && npm run build:claude-md-coordinator && npm run build:runtime-cli && npm run build:team-server && npm run build:cli",
+    "build": "npm run build:contained-fs && node scripts/generate-skill-entitlements.mjs --verify && node scripts/build-runtime-record-schemas.mjs && tsc -p tsconfig.build.json && node scripts/build-workflow-stage-prompts.mjs && node scripts/build-skill-bridge.mjs && node scripts/build-mcp-server.mjs && node scripts/build-lsp-daemon.mjs && npm run build:tool-worker && npm run generate:prompt-projections && npm run build:claude-md-coordinator && npm run build:runtime-cli && npm run build:team-server && npm run build:cli",
     "build:bridge": "node scripts/build-skill-bridge.mjs",
     "build:claude-md-coordinator": "node scripts/build-claude-md-coordinator.mjs",
     "build:cli": "node scripts/build-cli.mjs",
     "build:runtime-cli": "node scripts/build-runtime-cli.mjs",
     "build:team-server": "node scripts/build-team-server.mjs",
+    "build:tool-worker": "node scripts/build-tool-worker.mjs",
     "plugin:shipping:verify": "node scripts/plugin-shipping-surface.mjs verify",
     "plugin:shipping:check-pr": "node scripts/plugin-shipping-surface.mjs check-pr",
     "plugin:shipping:stage": "node scripts/plugin-shipping-surface.mjs stage",
@@ -76,6 +79,9 @@
     "bench:prompts:compare": "tsx benchmarks/run-all.ts --compare",
     "test:ui": "vitest --ui --exclude \"tests/perf/**\"",
     "test:run": "vitest run --exclude \"tests/perf/**\"",
+    "check:native-fusion": "node scripts/check-native-capabilities.mjs",
+    "test:native-fusion": "node --import tsx --test tests/native-fusion/capabilities.test.mjs tests/native-fusion/quality-audit.test.mjs tests/native-fusion/host-routing.test.ts tests/native-fusion/playbooks.test.mts tests/native-fusion/playbook-host.test.mts tests/native-fusion/native-guidance.test.mts tests/native-fusion/watch-pr.test.mts tests/native-fusion/watch-pr-capture.test.mts tests/native-fusion/watch-pr-integration.test.mts tests/native-fusion/lean-backend.test.mts tests/native-fusion/lean-host.test.mts",
+    "test:native-resync": "node --test tests/native-resync/upstream-resync.test.mjs",
     "test:coverage": "vitest run --coverage --exclude \"tests/perf/**\"",
     "prepack": "npm run build",
     "lint": "eslint src",
@@ -95,6 +101,7 @@
     "verify:skill-entitlements": "node scripts/generate-skill-entitlements.mjs --verify",
     "generate:prompt-projections": "node scripts/generate-prompt-projections.mjs",
     "verify:prompt-projections": "node scripts/generate-prompt-projections.mjs --verify",
+    "eval:plugin": "npm run build && claude plugin eval .",
     "build:contained-fs": "node scripts/build-contained-fs.mjs",
     "postinstall": "node scripts/postinstall-contained-fs.mjs"
   },
@@ -108,9 +115,11 @@
     "chalk": "^5.3.0",
     "commander": "^12.1.0",
     "jsonc-parser": "^3.3.1",
+    "markdown-it": "^15.0.3",
     "safe-regex": "^2.1.1",
     "tsx": "^4.19.2",
     "vscode-languageserver-protocol": "^3.17.5",
+    "yaml": "^2.9.1",
     "zod": "^3.23.8"
   },
   "devDependencies": {
@@ -120,6 +129,7 @@
     "@typescript-eslint/eslint-plugin": "^8.18.2",
     "@typescript-eslint/parser": "^8.18.2",
     "@vitest/ui": "^4.1.11",
+    "beautiful-mermaid": "^1.1.3",
     "concurrently": "^9.2.1",
     "esbuild": "^0.27.2",
     "eslint": "^9.17.0",
@@ -128,6 +138,9 @@
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.53.0",
     "vitest": "^4.1.11"
+  },
+  "optionalDependencies": {
+    "maxmind": "^5.1.1"
   },
   "engines": {
     "node": "20.x || 22.x || 23.x || 24.x || 25.x || 26.x"

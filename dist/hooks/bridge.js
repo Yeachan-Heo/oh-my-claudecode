@@ -15,7 +15,7 @@
 import { fileURLToPath, pathToFileURL } from "url";
 import { existsSync, readFileSync, readdirSync, realpathSync, rmdirSync, } from "fs";
 import { dirname, join } from "path";
-import { resolveToWorktreeRoot, getOmcRoot, getSessionStateDir as resolveSessionStateDir, listSessionIds, resolveStatePath, resolveSessionStatePath, } from "../lib/worktree-paths.js";
+import { resolveToWorktreeRoot, getOmcRoot, getSessionStateDir as resolveSessionStateDir, listSessionIds, resolveSessionStatePaths, validateSessionId, } from "../lib/worktree-paths.js";
 import { canClearStateForSession, clearStateFileLockedIf, readModeState, readModeStateWithMeta, writeModeState, writeStateFileLockedCreateIf, writeStateFileLockedIf, } from "../lib/mode-state-io.js";
 import { SESSION_END_MODE_STATE_FILES } from "../lib/mode-names.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
@@ -23,7 +23,7 @@ import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
 import { dispatchNotificationInBackground } from "./background-notifications.js";
 import { readCanonicalTeamStateCandidate } from "./team-canonical-state.js";
 // Hot-path imports: needed on every/most hook invocations (keyword-detector, pre/post-tool-use)
-import { removeCodeBlocks, getAllKeywordsWithSizeCheck, applyRalplanGate, sanitizeForKeywordDetection, NON_LATIN_SCRIPT_PATTERN, parseExplicitWorkflowSlashInvocation, isRetiredWorkflowSlashInvocation, } from "./keyword-detector/index.js";
+import { removeCodeBlocks, getAllKeywordsWithSizeCheck, applyRalplanGate, sanitizeForRalplanGate, sanitizeForKeywordDetection, NON_LATIN_SCRIPT_PATTERN, parseExplicitWorkflowSlashInvocation, isRetiredWorkflowSlashInvocation, } from "./keyword-detector/index.js";
 import { recordIntentShadow, recordSkillTriggerShadow, } from "./keyword-detector/jev-shadow.js";
 import { recordTaskSizeShadow } from "./task-size-detector/jev-shadow.js";
 import { processOrchestratorPreTool, processOrchestratorPostTool, } from "./omc-orchestrator/index.js";
@@ -36,7 +36,7 @@ import { resolveAutopilotPlanPath, resolveOpenQuestionsPlanPath, } from "../conf
 import { formatAutopilotRuntimeInsight } from "./autopilot/runtime-insight.js";
 import { writeSkillActiveState, isCanonicalWorkflowSkill, upsertWorkflowSkillSlot, markWorkflowSkillCompleted, pruneExpiredWorkflowSkillTombstones, readSkillActiveStateNormalized, writeSkillActiveStateCopies, } from "./skill-state/index.js";
 import { resolveWorkflowInputWithWarning } from "../workflow/alias-resolver.js";
-import { ULTRATHINK_MESSAGE, SEARCH_MESSAGE, ANALYZE_MESSAGE, TDD_MESSAGE, CODE_REVIEW_MESSAGE, SECURITY_REVIEW_MESSAGE, RALPH_MESSAGE, PROMPT_TRANSLATION_MESSAGE, } from "../installer/hooks.js";
+import { SEARCH_MESSAGE, ANALYZE_MESSAGE, TDD_MESSAGE, CODE_REVIEW_MESSAGE, SECURITY_REVIEW_MESSAGE, RALPH_MESSAGE, PROMPT_TRANSLATION_MESSAGE, } from "../installer/hooks.js";
 // Agent dashboard is used in pre/post-tool-use hot path
 import { getAgentDashboard } from "./subagent-tracker/index.js";
 // Session replay recordFileTouch is used in pre-tool-use hot path
@@ -227,7 +227,8 @@ function cleanupSessionModeStateFiles(directory, sessionId) {
     for (const { file, mode } of SESSION_END_MODE_STATE_FILES) {
         let filePath;
         try {
-            filePath = resolveSessionStatePath(mode, sessionId, directory);
+            validateSessionId(sessionId);
+            filePath = resolveSessionStatePaths(mode, sessionId, directory).sessionScoped;
         }
         catch {
             continue;
@@ -244,7 +245,7 @@ function cleanupSessionModeStateFiles(directory, sessionId) {
 }
 function cleanupMissionStateForSession(directory, sessionId) {
     try {
-        const missionStatePath = resolveStatePath("mission-state", directory);
+        const missionStatePath = resolveSessionStatePaths("mission-state", undefined, directory).legacy;
         writeStateFileLockedIf(missionStatePath, (current) => {
             if (!canClearStateForSession(current, sessionId) || !Array.isArray(current.missions)) {
                 return false;
@@ -387,10 +388,10 @@ function getSessionStateDir(directory, sessionId) {
     if (sessionId && SAFE_SESSION_ID_PATTERN.test(sessionId)) {
         return resolveSessionStateDir(sessionId, directory);
     }
-    return dirname(resolveStatePath("session-state", directory));
+    return dirname(resolveSessionStatePaths("session-state", undefined, directory).legacy);
 }
 function getStateDir(directory) {
-    return dirname(resolveStatePath("team", directory));
+    return dirname(resolveSessionStatePaths("team", undefined, directory).legacy);
 }
 function getScheduledWakeupStatePath(directory, sessionId) {
     return join(getSessionStateDir(directory, sessionId), "scheduled-wakeup-state.json");
@@ -443,8 +444,8 @@ function getModeStatePaths(directory, modeName, sessionId) {
         ? sessionId
         : undefined;
     return [
-        safeSessionId ? resolveSessionStatePath(modeName, safeSessionId, directory) : null,
-        resolveStatePath(modeName, directory),
+        safeSessionId ? resolveSessionStatePaths(modeName, safeSessionId, directory).sessionScoped : null,
+        resolveSessionStatePaths(modeName, undefined, directory).legacy,
     ].filter((statePath) => Boolean(statePath));
 }
 function updateModeAwaitingConfirmation(directory, modeName, sessionId, awaitingConfirmation) {
@@ -703,7 +704,7 @@ function getTeamStageForEnforcement(state) {
 function readTeamStopBreakerCount(directory, sessionId) {
     const breakerPath = sessionId
         ? join(getSessionStateDir(directory, sessionId), "team-stop-breaker.json")
-        : join(dirname(resolveStatePath("team", directory)), "team-stop-breaker.json");
+        : join(dirname(resolveSessionStatePaths("team", undefined, directory).legacy), "team-stop-breaker.json");
     try {
         if (!existsSync(breakerPath)) {
             return 0;
@@ -729,7 +730,7 @@ function readTeamStopBreakerCount(directory, sessionId) {
 function writeTeamStopBreakerCount(directory, sessionId, count) {
     const breakerPath = sessionId
         ? join(getSessionStateDir(directory, sessionId), "team-stop-breaker.json")
-        : join(dirname(resolveStatePath("team", directory)), "team-stop-breaker.json");
+        : join(dirname(resolveSessionStatePaths("team", undefined, directory).legacy), "team-stop-breaker.json");
     const safeCount = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
     if (safeCount === 0) {
         try {
@@ -995,7 +996,7 @@ function tombstoneWorkflowSlot(directory, skillName, sessionId) {
 }
 function resolveStatePathSafe(stateName, directory) {
     try {
-        return resolveStatePath(stateName, directory);
+        return resolveSessionStatePaths(stateName, undefined, directory).legacy;
     }
     catch {
         return "";
@@ -1003,7 +1004,7 @@ function resolveStatePathSafe(stateName, directory) {
 }
 function resolveSessionStatePathSafe(stateName, sessionId, directory) {
     try {
-        return resolveSessionStatePath(stateName, sessionId, directory);
+        return resolveSessionStatePaths(stateName, sessionId, directory).sessionScoped;
     }
     catch {
         return "";
@@ -1145,7 +1146,7 @@ async function processKeywordDetector(input) {
         ...sizeCheckResult.keywords,
         ...sizeCheckResult.suppressedKeywords,
     ];
-    const gateResult = applyRalplanGate(fullKeywords, cleanedText);
+    const gateResult = applyRalplanGate(fullKeywords, sanitizeForRalplanGate(promptText));
     let keywords;
     if (gateResult.gateApplied) {
         // Gate fired: redirect to ralplan (task-size suppression is moot — we're planning, not executing)
@@ -1245,9 +1246,6 @@ async function processKeywordDetector(input) {
                 messages.push(RALPH_MESSAGE);
                 break;
             }
-            case "ultrathink":
-                messages.push(ULTRATHINK_MESSAGE);
-                break;
             case "deepsearch":
                 messages.push(SEARCH_MESSAGE);
                 break;
@@ -1281,7 +1279,7 @@ async function processKeywordDetector(input) {
             case "gemini":
             case "cursor":
             case "antigravity": {
-                const teamStartCommand = formatOmcCliInvocation(`team start --agent ${keywordType} --count N --task "<task from user message>"`);
+                const teamStartCommand = formatOmcCliInvocation(`team N:${keywordType} --task "<task from user message>"`);
                 messages.push(`[MAGIC KEYWORD: team]\n` +
                     `User intent: delegate to ${keywordType} CLI workers via ${formatOmcCliInvocation('team')}.\n` +
                     `Agent type: ${keywordType}. Parse N from user message (default 1).\n` +
@@ -2400,7 +2398,7 @@ async function processHookImpl(hookType, rawInput) {
                 if (!validateHookInput(input, requiredKeysForHook("subagent-stop"), "subagent-stop")) {
                     return { continue: true };
                 }
-                const { processSubagentStop } = await import("./subagent-tracker/index.js");
+                const { handleSubagentStop } = await import("./subagent-tracker/index.js");
                 // Reconstruct snake_case fields from normalized camelCase input.
                 // Same normalization mismatch as subagent-start: cwd→directory, session_id→sessionId.
                 const normalizedStop = input;
@@ -2411,14 +2409,19 @@ async function processHookImpl(hookType, rawInput) {
                     agent_id: normalizedStop.agent_id,
                     agent_type: normalizedStop.agent_type,
                     transcript_path: normalizedStop.transcript_path,
+                    agent_transcript_path: normalizedStop.agent_transcript_path,
                     permission_mode: normalizedStop.permission_mode,
                     hook_event_name: "SubagentStop",
                     output: normalizedStop.output,
                     success: normalizedStop.success,
+                    stop_hook_active: normalizedStop.stop_hook_active,
+                    last_assistant_message: normalizedStop.last_assistant_message,
                 };
+                // The background-job and agent_yield holds need the owned jobs and the yield flag, which only the script route
+                // (scripts/subagent-tracker.mjs) passes to handleSubagentStop. This route holds report criteria only.
                 // recordAgentStop is already called inside processSubagentStop,
                 // so we don't call it here to avoid duplicate session replay entries.
-                return processSubagentStop(stopInput);
+                return handleSubagentStop(stopInput);
             }
             case "pre-compact": {
                 if (!validateHookInput(input, requiredKeysForHook("pre-compact"), "pre-compact")) {
@@ -2619,6 +2622,10 @@ export function isSameEntryRealpath(entryUrl, moduleUrl) {
     }
 }
 function isMainModule() {
+    // src/cli/index.ts already dispatches --hook and calls main(); no second run.
+    if (globalThis[Symbol.for("omc.hookViaCli")]) {
+        return false;
+    }
     try {
         // First check: must have --hook=<type> argument, otherwise this is not a hook invocation
         const hasHookArg = process.argv.slice(2).some((a) => a.startsWith("--hook="));
@@ -2639,4 +2646,3 @@ if (isMainModule()) {
         process.exit(1);
     });
 }
-//# sourceMappingURL=bridge.js.map

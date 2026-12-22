@@ -84,4 +84,3 @@ export function validateSkillMetadata(metadata) {
         score,
     };
 }
-//# sourceMappingURL=validator.js.map

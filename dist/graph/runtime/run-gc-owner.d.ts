@@ -20,4 +20,3 @@ export interface AnchoredRun {
     assertNamed(): void;
 }
 export declare function withRunDirectory<T>(runDir: string, expected: FileIdentity, operationsFor: OperationsFor, action: (run: AnchoredRun) => T, checkAfter?: boolean): T;
-//# sourceMappingURL=run-gc-owner.d.ts.map

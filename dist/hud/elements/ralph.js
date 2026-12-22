@@ -34,4 +34,3 @@ export function renderRalph(state, thresholds, labels = DEFAULT_HUD_LABELS) {
     }
     return `${labels.ralph}:${color}${iteration}/${maxIterations}${RESET}`;
 }
-//# sourceMappingURL=ralph.js.map

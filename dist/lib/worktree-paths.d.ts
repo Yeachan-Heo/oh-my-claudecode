@@ -23,19 +23,9 @@ export declare const WORKSPACE_MARKER = ".omc-workspace";
 export declare const OmcPaths: {
     readonly ROOT: ".omc";
     readonly STATE: ".omc/state";
-    readonly SESSIONS: ".omc/state/sessions";
     readonly PLANS: ".omc/plans";
-    readonly RESEARCH: ".omc/research";
-    readonly NOTEPAD: ".omc/notepad.md";
-    readonly PROJECT_MEMORY: ".omc/project-memory.json";
-    readonly DRAFTS: ".omc/drafts";
-    readonly NOTEPADS: ".omc/notepads";
     readonly LOGS: ".omc/logs";
-    readonly SCIENTIST: ".omc/scientist";
-    readonly AUTOPILOT: ".omc/autopilot";
     readonly SKILLS: ".omc/skills";
-    readonly SHARED_MEMORY: ".omc/state/shared-memory";
-    readonly DEEPINIT_MANIFEST: ".omc/deepinit-manifest.json";
 };
 interface WorkspaceMarkerConfig {
     id?: string;
@@ -47,8 +37,10 @@ interface WorkspaceMarkerConfig {
  *
  * Walking stops at the home directory to prevent accidentally treating a
  * stray marker in $HOME or above as a workspace anchor.
+ *
+ * @param env - The environment OMC_DISABLE_MULTIREPO is read from (default: the process environment)
  */
-export declare function findWorkspaceRoot(startDir?: string): string | null;
+export declare function findWorkspaceRoot(startDir?: string, env?: NodeJS.ProcessEnv): string | null;
 /**
  * Read optional workspace marker config (id override). Returns {} when the
  * marker is empty or unparseable — callers should not throw on config errors.
@@ -61,7 +53,7 @@ export declare function isSensitiveStateLocation(dir: string): boolean;
  * Legacy cwd-local `.omc/` trees are never adopted implicitly; callers must
  * use the explicit migration surface to copy owner-matched session state.
  */
-export declare function resolveNonGitStateAnchor(startDir?: string): string;
+export declare function resolveNonGitStateAnchor(startDir?: string, env?: NodeJS.ProcessEnv): string;
 /**
  * Get the literal git toplevel for a directory: `git rev-parse --show-toplevel`
  * with NO submodule→superproject climb. Returns null if not in a git repository.
@@ -162,9 +154,10 @@ export declare function clearDualDirWarnings(): void;
  * Example: `my-project-a1b2c3d4e5f6g7h8`
  *
  * @param worktreeRoot - Optional worktree root path
+ * @param env - The environment OMC_DISABLE_MULTIREPO is read from (default: the process environment)
  * @returns A stable project identifier string
  */
-export declare function getProjectIdentifier(worktreeRoot?: string): string;
+export declare function getProjectIdentifier(worktreeRoot?: string, env?: NodeJS.ProcessEnv): string;
 /**
  * Get the .omc root directory path.
  *
@@ -173,9 +166,21 @@ export declare function getProjectIdentifier(worktreeRoot?: string): string;
  * survives worktree deletion.
  *
  * @param worktreeRoot - Optional worktree root
+ * @param env - The environment OMC_STATE_DIR and OMC_DISABLE_MULTIREPO are read from (default: the process environment)
+ * @param warn - Receives the notice that the legacy and the centralized state directory both exist (default: console.warn).
+ *   The Jev commands pass a sink that checks the notice against the API key before it is printed.
  * @returns Absolute path to the omc root directory
  */
-export declare function getOmcRoot(worktreeRoot?: string): string;
+export declare function getOmcRoot(worktreeRoot?: string, env?: NodeJS.ProcessEnv, warn?: (message: string) => void): string;
+/**
+ * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
+ *
+ * For data that belongs to the project directory itself, such as cron scripts
+ * the user writes into the project. Unlike getOmcRoot(), it never follows
+ * OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never
+ * falls back to the home directory for a non-git project.
+ */
+export declare function getProjectOmcDir(dir: string): string;
 /**
  * Resolve a relative path under .omc/ to an absolute path.
  * Validates the path is within the omc boundary.
@@ -215,36 +220,12 @@ export declare function ensureOmcDir(relativePath: string, worktreeRoot?: string
 export declare function getWorktreeNotepadPath(worktreeRoot?: string): string;
 /**
  * Get the absolute path to the project memory file.
+ *
+ * A directory outside git with no workspace marker has no repository to key
+ * on. Its memory goes to a per-directory file, so directories that share the
+ * non-git state anchor do not read each other's notes.
  */
 export declare function getWorktreeProjectMemoryPath(worktreeRoot?: string): string;
-/**
- * Resolve a plan file path.
- * @param planName - Plan name (without .md extension)
- */
-export declare function resolvePlanPath(planName: string, worktreeRoot?: string): string;
-/**
- * Resolve a research directory path.
- * @param name - Research folder name
- */
-export declare function resolveResearchPath(name: string, worktreeRoot?: string): string;
-/**
- * Resolve the logs directory path.
- */
-export declare function resolveLogsPath(worktreeRoot?: string): string;
-/**
- * Resolve a wisdom/plan-scoped notepad directory path.
- * @param planName - Plan name for the scoped notepad
- */
-export declare function resolveWisdomPath(planName: string, worktreeRoot?: string): string;
-/**
- * Check if an absolute path is under the .omc directory.
- * @param absolutePath - Absolute path to check
- */
-export declare function isPathUnderOmc(absolutePath: string, worktreeRoot?: string): boolean;
-/**
- * Ensure all standard .omc subdirectories exist.
- */
-export declare function ensureAllOmcDirs(worktreeRoot?: string): void;
 /**
  * Clear the worktree cache (useful for testing).
  */
@@ -517,4 +498,3 @@ export declare function resolveWorkingDirectoryOrLinkedWorktree(workingDirectory
  */
 export declare function validateWorkingDirectoryOrLinkedWorktree(workingDirectory?: string): string;
 export {};
-//# sourceMappingURL=worktree-paths.d.ts.map

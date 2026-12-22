@@ -31,4 +31,3 @@ export declare function writeCloseout(path: string, record: Omit<RalphCloseout, 
  * A record written before a criteria amendment must not satisfy the gate.
  */
 export declare function isCloseoutSatisfied(record: RalphCloseout | null, criteriaRevision: string): boolean;
-//# sourceMappingURL=closeout.d.ts.map

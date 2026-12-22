@@ -12,7 +12,7 @@
  */
 import type { FailMode, RiskClass } from '../../workflow/registry.js';
 /** Lifecycle events present in hooks/hooks.json (the installed registration). */
-export declare const HOOK_EVENTS: readonly ["UserPromptSubmit", "SessionStart", "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop", "PreCompact", "Stop", "SessionEnd"];
+export declare const HOOK_EVENTS: readonly ["UserPromptSubmit", "SessionStart", "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop", "PreCompact", "Stop", "SessionEnd", "InstructionsLoaded"];
 export type HookEvent = (typeof HOOK_EVENTS)[number];
 /**
  * One declarative hook registration. `order` is the execution order within
@@ -96,4 +96,3 @@ export interface ShadowComparisonRecord {
     errorClass?: string;
     recordedAt: string;
 }
-//# sourceMappingURL=types.d.ts.map

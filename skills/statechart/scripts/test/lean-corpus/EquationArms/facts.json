@@ -1,0 +1,475 @@
+{
+  "format": 1,
+  "lean": "v4.34.1",
+  "file": "EquationArms.lean",
+  "module": "EquationArms",
+  "target": "EquationArms.main",
+  "targetSpan": {
+    "line": 3,
+    "column": 0,
+    "endLine": 7,
+    "endColumn": 9
+  },
+  "axioms": [
+    "propext",
+    "Quot.sound"
+  ],
+  "decls": [
+    {
+      "name": "EquationArms.main",
+      "userName": "EquationArms.main",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "EquationArms",
+      "line": 3,
+      "statement": "∀ (n : Nat), n + 0 = n",
+      "group": [
+        "EquationArms.main"
+      ],
+      "uses": [
+        "Eq",
+        "Nat",
+        "instAddNat",
+        "instHAdd",
+        "instOfNatNat",
+        "HAdd.hAdd",
+        "Nat.brecOn",
+        "OfNat.ofNat",
+        "EquationArms.main._f"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "EquationArms.main._f",
+      "userName": "EquationArms.main._f",
+      "kind": "def",
+      "visible": false,
+      "isUserDef": false,
+      "module": "EquationArms",
+      "statement": "",
+      "group": [
+        "EquationArms.main._f"
+      ],
+      "uses": [
+        "Eq",
+        "Nat",
+        "Not",
+        "PProd",
+        "Unit",
+        "instAddNat",
+        "instDecidableEqNat",
+        "instHAdd",
+        "instOfNatNat",
+        "Decidable.byContradiction",
+        "Eq.refl",
+        "HAdd.hAdd",
+        "Nat.below",
+        "Nat.succ",
+        "OfNat.ofNat",
+        "EquationArms.main._proof_1",
+        "EquationArms.main.match_1"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "EquationArms.main._proof_1",
+      "userName": "EquationArms.main._proof_1",
+      "kind": "theorem",
+      "visible": false,
+      "isUserDef": false,
+      "module": "EquationArms",
+      "statement": "",
+      "group": [
+        "EquationArms.main._proof_1"
+      ],
+      "uses": [
+        "Bool",
+        "Eq",
+        "False",
+        "Int",
+        "Nat",
+        "Not",
+        "id",
+        "instAddNat",
+        "instDecidableEqBool",
+        "instHAdd",
+        "instHSub",
+        "instLTNat",
+        "instNatCastInt",
+        "instOfNat",
+        "instOfNatNat",
+        "le_of_le_of_eq",
+        "of_decide_eq_true",
+        "Bool.true",
+        "Decidable.decide",
+        "Eq.refl",
+        "Eq.symm",
+        "Eq.trans",
+        "GT.gt",
+        "HAdd.hAdd",
+        "HSub.hSub",
+        "Int.add_one_le_of_lt",
+        "Int.instAdd",
+        "Int.instLEInt",
+        "Int.instNegInt",
+        "Int.instSub",
+        "Int.natCast_add",
+        "Int.sub_nonneg_of_le",
+        "LT.lt",
+        "List.cons",
+        "List.nil",
+        "Nat.cast",
+        "Nat.lt_or_gt_of_ne",
+        "Neg.neg",
+        "OfNat.ofNat",
+        "Option.none",
+        "Option.some",
+        "Or.elim",
+        "Lean.Omega.LinearCombo",
+        "Lean.Omega.tidy_sat",
+        "Lean.Omega.Coeffs.ofList",
+        "Lean.Omega.Constraint.addInequality_sat",
+        "Lean.Omega.Constraint.isImpossible",
+        "Lean.Omega.Constraint.mk",
+        "Lean.Omega.Constraint.not_sat'_of_isImpossible",
+        "Lean.Omega.Int.add_congr",
+        "Lean.Omega.Int.ofNat_lt_of_lt",
+        "Lean.Omega.Int.sub_congr",
+        "Lean.Omega.LinearCombo.add_eval",
+        "Lean.Omega.LinearCombo.coordinate",
+        "Lean.Omega.LinearCombo.coordinate_eval_0",
+        "Lean.Omega.LinearCombo.eval",
+        "Lean.Omega.LinearCombo.instAdd",
+        "Lean.Omega.LinearCombo.instSub",
+        "Lean.Omega.LinearCombo.mk",
+        "Lean.Omega.LinearCombo.sub_eval"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "EquationArms.main.match_1",
+      "userName": "EquationArms.main.match_1",
+      "kind": "def",
+      "visible": false,
+      "isUserDef": false,
+      "module": "EquationArms",
+      "statement": "",
+      "group": [
+        "EquationArms.main.match_1"
+      ],
+      "uses": [
+        "Nat",
+        "Unit",
+        "instOfNatNat",
+        "Nat.casesOn",
+        "Nat.succ",
+        "OfNat.ofNat",
+        "Unit.unit"
+      ],
+      "sorries": []
+    }
+  ],
+  "outside": [
+    {
+      "name": "Decidable.byContradiction",
+      "kind": "theorem",
+      "home": "Init.Core",
+      "axioms": []
+    },
+    {
+      "name": "le_of_le_of_eq",
+      "kind": "theorem",
+      "home": "Init.Core",
+      "axioms": []
+    },
+    {
+      "name": "of_decide_eq_true",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Eq.symm",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Eq.trans",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Int.add_one_le_of_lt",
+      "kind": "theorem",
+      "home": "Init.Data.Int.Order",
+      "axioms": []
+    },
+    {
+      "name": "Int.natCast_add",
+      "kind": "theorem",
+      "home": "Init.Data.Int.Lemmas",
+      "axioms": []
+    },
+    {
+      "name": "Int.sub_nonneg_of_le",
+      "kind": "theorem",
+      "home": "Init.Data.Int.Order",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Nat.lt_or_gt_of_ne",
+      "kind": "theorem",
+      "home": "Init.Data.Nat.Basic",
+      "axioms": []
+    },
+    {
+      "name": "Or.elim",
+      "kind": "theorem",
+      "home": "Init.Prelude",
+      "axioms": []
+    },
+    {
+      "name": "Lean.Omega.tidy_sat",
+      "kind": "theorem",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Constraint.addInequality_sat",
+      "kind": "theorem",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Constraint.isImpossible",
+      "kind": "def",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Constraint.not_sat'_of_isImpossible",
+      "kind": "theorem",
+      "home": "Init.Omega.Constraint",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Int.add_congr",
+      "kind": "theorem",
+      "home": "Init.Omega.Int",
+      "axioms": []
+    },
+    {
+      "name": "Lean.Omega.Int.ofNat_lt_of_lt",
+      "kind": "theorem",
+      "home": "Init.Omega.Int",
+      "axioms": [
+        "propext"
+      ]
+    },
+    {
+      "name": "Lean.Omega.Int.sub_congr",
+      "kind": "theorem",
+      "home": "Init.Omega.Int",
+      "axioms": []
+    },
+    {
+      "name": "Lean.Omega.LinearCombo.add_eval",
+      "kind": "theorem",
+      "home": "Init.Omega.LinearCombo",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    {
+      "name": "Lean.Omega.LinearCombo.coordinate_eval_0",
+      "kind": "theorem",
+      "home": "Init.Omega.LinearCombo",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    {
+      "name": "Lean.Omega.LinearCombo.sub_eval",
+      "kind": "theorem",
+      "home": "Init.Omega.LinearCombo",
+      "axioms": [
+        "propext",
+        "Quot.sound"
+      ]
+    }
+  ],
+  "script": {
+    "bodyText": "| 0 => by rfl\n  | k + 1 => by\n    have ih := main k\n    omega",
+    "roots": [
+      {
+        "goal": 0,
+        "where": "body"
+      },
+      {
+        "goal": 1,
+        "where": "body"
+      }
+    ],
+    "goals": [
+      {
+        "id": 0,
+        "hyps": [],
+        "target": "0 + 0 = 0",
+        "final": "assigned",
+        "closedBy": "proof"
+      },
+      {
+        "id": 1,
+        "hyps": [
+          0
+        ],
+        "target": "k + 1 + 0 = k + 1",
+        "final": "assigned",
+        "closedBy": "proof"
+      },
+      {
+        "id": 2,
+        "hyps": [
+          0,
+          1
+        ],
+        "target": "k + 1 + 0 = k + 1",
+        "final": "assigned",
+        "closedBy": "proof"
+      }
+    ],
+    "hyps": [
+      {
+        "name": "k",
+        "type": "Nat"
+      },
+      {
+        "name": "ih",
+        "type": "k + 0 = k"
+      }
+    ],
+    "steps": [
+      {
+        "id": 0,
+        "kind": "Lean.Parser.Tactic.tacticRfl",
+        "text": "rfl",
+        "span": {
+          "line": 4,
+          "column": 12,
+          "endLine": 4,
+          "endColumn": 15
+        },
+        "names": []
+      },
+      {
+        "id": 1,
+        "kind": "Lean.Parser.Tactic.tacticHave__",
+        "text": "have ih := main k",
+        "span": {
+          "line": 6,
+          "column": 4,
+          "endLine": 6,
+          "endColumn": 21
+        },
+        "names": [
+          "EquationArms.main"
+        ]
+      },
+      {
+        "id": 2,
+        "kind": "Lean.Parser.Tactic.omega",
+        "text": "omega",
+        "span": {
+          "line": 7,
+          "column": 4,
+          "endLine": 7,
+          "endColumn": 9
+        },
+        "names": [
+          "Decidable.byContradiction",
+          "EquationArms.main._proof_1"
+        ]
+      }
+    ],
+    "events": [
+      {
+        "step": 0,
+        "before": [
+          0
+        ],
+        "after": [],
+        "assigned": [
+          0
+        ],
+        "declared": [],
+        "reach": [
+          [
+            0,
+            []
+          ]
+        ],
+        "children": []
+      },
+      {
+        "step": 1,
+        "before": [
+          1
+        ],
+        "after": [
+          2
+        ],
+        "assigned": [
+          1
+        ],
+        "declared": [
+          2
+        ],
+        "reach": [
+          [
+            1,
+            [
+              2
+            ]
+          ]
+        ],
+        "children": []
+      },
+      {
+        "step": 2,
+        "before": [
+          2
+        ],
+        "after": [],
+        "assigned": [
+          2
+        ],
+        "declared": [],
+        "reach": [
+          [
+            2,
+            []
+          ]
+        ],
+        "children": []
+      }
+    ],
+    "partial": false
+  },
+  "messages": []
+}

@@ -10,11 +10,42 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+// Only a machine without the better-sqlite3 binding may see the activation skip below.
+const SQLITE_MISSING = (() => {
+  try {
+    createRequire(import.meta.url)("better-sqlite3");
+    return false;
+  } catch {
+    return true;
+  }
+})();
+
+// Polling utility to wait for a condition to be true (same helper as jev-task-size-prefix.test.ts)
+async function waitFor(
+  condition: () => void,
+  options: { timeout?: number; interval?: number } = {},
+): Promise<void> {
+  const { timeout = 5000, interval = 50 } = options;
+  const startTime = Date.now();
+
+  while (Date.now() - startTime < timeout) {
+    try {
+      condition();
+      return;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, interval));
+    }
+  }
+
+  condition();
+}
+
 const SUPPRESSED = { continue: true, suppressOutput: true };
 const RALPH_INVOCATION = "[MAGIC KEYWORD: RALPH]";
 // Prompts some tests below expect to lose ralph; the control test checks that
@@ -33,15 +64,20 @@ const PROMPTS_WITH_RALPH = [
 /**
  * The heavy mode survived the task-size step: its skill invocation is in the
  * context, or its state activation ran and failed. Activation runs only for
- * modes that are still resolved, and on machines without the better-sqlite3
- * binding the file-lock fallback can fail under load ("No ralph state was
- * activated."), which says nothing about the task-size rules under test.
+ * modes that are still resolved. A failed activation ("No ralph state was
+ * activated.") says nothing about the task-size rules under test, but only
+ * where the better-sqlite3 binding is missing; with the binding installed the
+ * skip is a failure, so the persisted-state assertions cannot be skipped silently.
  */
 function expectModeKept(context: string, mode: string) {
   const name = mode.toUpperCase();
   const invoked = context.includes(`[MAGIC KEYWORD: ${name}]`) ||
     new RegExp(`\\[MAGIC KEYWORDS DETECTED: [^\\]]*\\b${name}\\b`).test(context);
-  expect(invoked || context.includes(`No ${mode} state was activated.`), context.slice(0, 300)).toBe(true);
+  const skipped = context.includes(`No ${mode} state was activated.`);
+  expect(invoked || skipped, context.slice(0, 300)).toBe(true);
+  if (!invoked) {
+    expect(SQLITE_MISSING, "activation failed although better-sqlite3 loads").toBe(true);
+  }
 }
 
 function runKeywordDetector(input: Record<string, unknown>, env: NodeJS.ProcessEnv, cwd: string) {
@@ -121,7 +157,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_SLASH_ANYWHERE", () => {
 
   afterEach(async () => {
     await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
-    rmSync(cwd, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 60, retryDelay: 250 });
   });
 
   async function run(prompt: string, extraEnv: NodeJS.ProcessEnv = {}) {
@@ -304,6 +340,10 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_SLASH_ANYWHERE", () => {
         OMC_JEV_TASK_SIZE_SLASH_ANYWHERE: "1",
         OMC_JEV: jev,
       }));
+      if (jev === "task-size") {
+        // The shadow resolver is detached: wait for its line before the workspace is removed.
+        await waitFor(() => expect(taskSizeModes()).toEqual(["shadow"]), { timeout: 10000, interval: 50 });
+      }
     });
   });
 

@@ -1,10 +1,11 @@
 ---
 name: technical-writing
-description: "One layered standard for shipping prose — docs, RFCs, readmes, PR descriptions, commit messages: outcome first, one meaning one home, checkable statements, no filler. Composes with minimal-prose-discipline."
+description: "Write docs, RFCs, readmes, PR descriptions, and commit messages with one layered standard. Outcome first, one meaning one home, checkable statements, no filler. Use --unslop for AI writing patterns. Composes with minimal-prose-discipline."
 aliases: []
 metadata:
   credits:
     layered-writing-standard: pstack
+    unslop: pstack
     author: Lauren Tan
     url: "https://github.com/cursor/plugins/tree/main/pstack"
     port: pstack-claude
@@ -16,6 +17,21 @@ metadata:
 
 Prose that ships — docs, RFCs, readmes, PR descriptions, commit messages —
 follows one standard so readers can navigate any of them the same way.
+
+## Unslop mode (`--unslop`)
+
+Use `/oh-my-claudecode:technical-writing <target> --unslop` to edit AI writing patterns while preserving meaning, factual claims, safety rules, the intended tone and source attribution. Read [the stable upstream rule list and scanner limits](references/unslop.md) before editing. Scope the pass to the caller's text, not unrelated files. Apply the standard below as well as the numbered rules; code, URLs and literal quoted examples are not prose to rewrite.
+
+For candidate phrase matches, run the read-only, stdlib-only checker from the OMC product root, using an explicit text path or `-` for stdin.
+
+```sh
+node scripts/quality-audit.mjs --unslop article.md
+node scripts/quality-audit.mjs --help
+```
+
+For an installed plugin, resolve the checker at `../../scripts/quality-audit.mjs` relative to this skill directory and pass the audited text's explicit path. No pstack installation, external model, new agent or network request is needed. This mode is loaded instructions plus a local checker, not a scheduler.
+
+The JSON emits stable upstream numeric `ruleId` values and 1-based line/column locations for a narrow phrase subset. Exit 0 means no candidates in that subset, 1 means candidates need human review, and 2 means invalid input/invocation. A match is not a semantic error, and zero matches is not a complete writing audit; `semanticAuditComplete` is always false. The checker never edits. Inspect each candidate, apply meaning-preserving edits only in scope, then have a separate reviewer compare meaning/tone and review the remaining non-mechanical rules. Report changed files, rule IDs addressed, verification and unsupported cases. Never claim the scanner judged metaphor, voice, relevance or factual correctness.
 
 ## The standard
 
@@ -29,7 +45,7 @@ follows one standard so readers can navigate any of them the same way.
 4. **Layered structure.** Summary, then detail, then edge cases — each layer
    readable alone, each deeper layer skippable.
 5. **No filler.** No restating the obvious, no throat-clearing, no AI tells
-   (`ai-slop-cleaner` territory; this skill composes with it).
+   (use this skill's native `--unslop` mode).
 
 ## Cut every word that does no work
 

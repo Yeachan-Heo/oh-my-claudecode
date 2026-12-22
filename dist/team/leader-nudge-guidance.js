@@ -41,4 +41,3 @@ export function deriveTeamLeaderGuidance(input) {
         message: 'Workers still appear active. Keep checking team status before intervening.',
     };
 }
-//# sourceMappingURL=leader-nudge-guidance.js.map

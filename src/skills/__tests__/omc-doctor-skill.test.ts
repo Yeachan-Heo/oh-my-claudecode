@@ -142,7 +142,7 @@ describe('omc-doctor helper files ship with the plugin, plain and compacted', ()
   });
 
   it('every block reaches its helper through the same candidate roots, in the same order', () => {
-    const sourcing = bashBlocks().flatMap((block) => block.split('\n')).filter((line) => line.startsWith('for H in '));
+    const sourcing = bashBlocks(skillAndGuide).flatMap((block) => block.split('\n')).filter((line) => line.startsWith('for H in '));
     expect(sourcing.length).toBeGreaterThan(10);
     for (const line of sourcing) expect(line.startsWith(`for H in ${CANDIDATES}; do`)).toBe(true);
   });
@@ -190,7 +190,7 @@ describe('omc-doctor helper files ship with the plugin, plain and compacted', ()
         { label: 'read, plugin root bogus, OMC_PLUGIN_ROOT set', skill: null, plugin: '/nonexistent-omc-root', omc: ROOT },
         { label: 'read, no plugin roots', skill: null, plugin: null, omc: null },
       ];
-      const runtimeBlocks = bashBlocks().filter((block) => block.includes('node --version') && block.includes('/config-dir.sh'));
+      const runtimeBlocks = bashBlocks(skillAndGuide).filter((block) => block.includes('node --version') && block.includes('/config-dir.sh'));
       expect(runtimeBlocks).toHaveLength(1);
       const checks = [
         { command: 'claude-md-optout', block: blockOf('claude-md-optout') },
@@ -223,7 +223,7 @@ describe('omc-doctor helper files ship with the plugin, plain and compacted', ()
   }, 120_000);
 
   it.skipIf(process.platform === 'win32')('runtime prerequisites reports missing Node and checks the config dir when Node is not on PATH and no plugin roots are set', () => {
-    const runtime = bashBlocks().find((block) => block.includes('node --version') && block.includes('/config-dir.sh'));
+    const runtime = bashBlocks(skillAndGuide).find((block) => block.includes('node --version') && block.includes('/config-dir.sh'));
     expect(runtime).toBeDefined();
     const work = mkdtempSync(join(tmpdir(), 'omc-doctor-nonode-'));
     try {

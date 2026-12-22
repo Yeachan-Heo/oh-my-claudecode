@@ -76,4 +76,3 @@ export declare function pauseCommitCadence(ctx: WorkerCadenceContext): Promise<v
  * Used by the orchestrator after rebase conflict resolution.
  */
 export declare function resumeCommitCadence(ctx: WorkerCadenceContext): Promise<void>;
-//# sourceMappingURL=worker-commit-cadence.d.ts.map

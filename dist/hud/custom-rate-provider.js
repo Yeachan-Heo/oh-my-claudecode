@@ -207,4 +207,3 @@ export async function executeCustomProvider(config) {
         return { buckets: [], stale: false, error: 'command failed' };
     }
 }
-//# sourceMappingURL=custom-rate-provider.js.map

@@ -151,6 +151,22 @@ export function parseMentionAllowedMentions(mention) {
     return {};
 }
 /**
+ * Parse Feishu / Lark open IDs (ou_...) from a comma-separated environment variable.
+ * Returns an empty array when nothing valid is listed; an empty list rejects every sender.
+ */
+function parseFeishuOpenIds(envValue) {
+    if (!envValue)
+        return [];
+    return envValue
+        .split(",")
+        .map((id) => id.trim())
+        .filter((id) => /^ou_[A-Za-z0-9]+$/.test(id));
+}
+/** Feishu domain from OMC_FEISHU_DOMAIN: "lark" selects open.larksuite.com, anything else open.feishu.cn. */
+function parseFeishuDomain(envValue) {
+    return envValue?.trim() === "lark" ? "lark" : "feishu";
+}
+/**
  * Build notification config from environment variables.
  * This enables zero-config notification setup - just set env vars in .zshrc.
  */
@@ -214,6 +230,21 @@ export function buildConfigFromEnv() {
             botToken: slackBotToken,
             channelId: slackBotChannel,
             mention: validateSlackMention(process.env.OMC_SLACK_MENTION),
+        };
+        hasAnyPlatform = true;
+    }
+    // Feishu / Lark (app credentials + group chat). The switch is OMC_FEISHU=1, checked by isPlatformActivated.
+    const feishuAppId = process.env.OMC_FEISHU_APP_ID;
+    const feishuAppSecret = process.env.OMC_FEISHU_APP_SECRET;
+    const feishuChatId = process.env.OMC_FEISHU_CHAT_ID;
+    if (process.env.OMC_FEISHU === "1" && feishuAppId && feishuAppSecret && feishuChatId) {
+        config.feishu = {
+            enabled: true,
+            appId: feishuAppId,
+            appSecret: feishuAppSecret,
+            chatId: feishuChatId,
+            domain: parseFeishuDomain(process.env.OMC_FEISHU_DOMAIN),
+            authorizedOpenIds: parseFeishuOpenIds(process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS),
         };
         hasAnyPlatform = true;
     }
@@ -294,6 +325,10 @@ function mergeEnvIntoFileConfig(fileConfig, envConfig) {
             mention: validateSlackMention(merged.slack.mention),
         };
     }
+    // Feishu: env supplies the whole block when the file has none
+    if (!merged.feishu && envConfig.feishu) {
+        merged.feishu = envConfig.feishu;
+    }
     // Merge slack-bot
     if (!merged["slack-bot"] && envConfig["slack-bot"]) {
         merged["slack-bot"] = envConfig["slack-bot"];
@@ -373,13 +408,18 @@ const VALID_VERBOSITY_LEVELS = new Set([
 /** Session events allowed at minimal/session verbosity */
 const SESSION_EVENTS = new Set([
     "session-start",
-    "session-stop",
     "session-end",
     "session-idle",
     // Approval requests gate a blocked pipeline; like ask-user-question they
     // must never be silently dropped by a coarse verbosity setting.
     "approval-request",
+    // An open question waits for a person's answer; like approval requests it is never dropped by verbosity.
+    "human-ask",
+    // A scheduled script's output is the reason the job exists; never dropped by verbosity.
+    "cron-output",
 ]);
+/** Compaction events: switched on by isCompactionEventSwitchedOn, never by a verbosity level */
+const COMPACTION_EVENTS = new Set(["compact-start"]);
 /**
  * Get the effective verbosity level.
  *
@@ -417,12 +457,15 @@ export function getTmuxTailLines(config) {
  * Check if an event is allowed by the given verbosity level.
  *
  * Level matrix:
- * - minimal: session-start, session-stop, session-end, session-idle
+ * - minimal: session-start, session-end, session-idle
  * - session: same as minimal (tmux tail handled separately)
  * - agent:   session events + agent-call
- * - verbose: all events
+ * - verbose: all events except compaction events
+ * - compaction events at every level: only when isCompactionEventSwitchedOn is true
  */
 export function isEventAllowedByVerbosity(verbosity, event) {
+    if (COMPACTION_EVENTS.has(event))
+        return false;
     switch (verbosity) {
         case "verbose":
             return true;
@@ -434,6 +477,16 @@ export function isEventAllowedByVerbosity(verbosity, event) {
         default:
             return SESSION_EVENTS.has(event);
     }
+}
+/**
+ * Whether a compaction notice is switched on: OMC_NOTIFY_COMPACTION=1, or events.<event>.enabled in the
+ * notification config. Off by default. Hooks call this before they spawn the notification child, so with
+ * the switch off nothing is spawned.
+ */
+export function isCompactionEventSwitchedOn(config, event) {
+    if (!COMPACTION_EVENTS.has(event) || !config?.enabled)
+        return false;
+    return process.env.OMC_NOTIFY_COMPACTION === "1" || config.events?.[event]?.enabled === true;
 }
 /**
  * Check if tmux tail content should be included at the given verbosity level.
@@ -509,6 +562,8 @@ function isPlatformActivated(platform) {
         return process.env.OMC_DISCORD === "1";
     if (platform === "slack" || platform === "slack-bot")
         return process.env.OMC_SLACK === "1";
+    if (platform === "feishu")
+        return process.env.OMC_FEISHU === "1";
     if (platform === "webhook")
         return process.env.OMC_WEBHOOK === "1";
     return false;
@@ -530,6 +585,7 @@ export function isEventEnabled(config, event) {
             (isPlatformActivated("telegram") && config.telegram?.enabled) ||
             (isPlatformActivated("slack") && config.slack?.enabled) ||
             (isPlatformActivated("slack-bot") && config["slack-bot"]?.enabled) ||
+            (isPlatformActivated("feishu") && config.feishu?.enabled) ||
             (isPlatformActivated("webhook") && config.webhook?.enabled));
     }
     // Check event-specific platform overrides
@@ -538,6 +594,7 @@ export function isEventEnabled(config, event) {
         (isPlatformActivated("telegram") && eventConfig.telegram?.enabled) ||
         (isPlatformActivated("slack") && eventConfig.slack?.enabled) ||
         (isPlatformActivated("slack-bot") && eventConfig["slack-bot"]?.enabled) ||
+        (isPlatformActivated("feishu") && eventConfig.feishu?.enabled) ||
         (isPlatformActivated("webhook") && eventConfig.webhook?.enabled)) {
         return true;
     }
@@ -547,6 +604,7 @@ export function isEventEnabled(config, event) {
         (isPlatformActivated("telegram") && config.telegram?.enabled) ||
         (isPlatformActivated("slack") && config.slack?.enabled) ||
         (isPlatformActivated("slack-bot") && config["slack-bot"]?.enabled) ||
+        (isPlatformActivated("feishu") && config.feishu?.enabled) ||
         (isPlatformActivated("webhook") && config.webhook?.enabled));
 }
 /**
@@ -586,6 +644,7 @@ export function getEnabledPlatforms(config, event) {
     checkPlatform("telegram");
     checkPlatform("slack");
     checkPlatform("slack-bot");
+    checkPlatform("feishu");
     checkPlatform("webhook");
     return platforms;
 }
@@ -593,6 +652,7 @@ export function getEnabledPlatforms(config, event) {
  * Events checked when resolving reply-capable platform config.
  * Order matters for deterministic fallback when only event-level config exists.
  */
+// "session-stop" is a legacy config key only: it is read here, never emitted.
 const REPLY_PLATFORM_EVENTS = [
     "session-start",
     "ask-user-question",
@@ -634,7 +694,16 @@ export function getReplyListenerPlatformConfig(config) {
     const telegramConfig = getEnabledReplyPlatformConfig(config, "telegram");
     const discordBotConfig = getEnabledReplyPlatformConfig(config, "discord-bot");
     const slackBotConfig = getEnabledReplyPlatformConfig(config, "slack-bot");
+    // Feishu is replied to only with OMC_FEISHU=1 (the same switch as sending)
+    const feishuConfig = isPlatformActivated("feishu")
+        ? getEnabledReplyPlatformConfig(config, "feishu")
+        : undefined;
     return {
+        feishuAppId: feishuConfig?.appId,
+        feishuAppSecret: feishuConfig?.appSecret,
+        feishuChatId: feishuConfig?.chatId,
+        feishuDomain: feishuConfig?.domain,
+        authorizedFeishuOpenIds: feishuConfig?.authorizedOpenIds,
         telegramBotToken: telegramConfig?.botToken || config.telegram?.botToken,
         telegramChatId: telegramConfig?.chatId || config.telegram?.chatId,
         discordBotToken: discordBotConfig?.botToken || config["discord-bot"]?.botToken,
@@ -743,7 +812,9 @@ export function getReplyConfig() {
     const hasDiscordBot = !!getEnabledReplyPlatformConfig(notifConfig, "discord-bot");
     const hasTelegram = !!getEnabledReplyPlatformConfig(notifConfig, "telegram");
     const hasSlackBot = !!getEnabledReplyPlatformConfig(notifConfig, "slack-bot");
-    if (!hasDiscordBot && !hasTelegram && !hasSlackBot)
+    const hasFeishu = isPlatformActivated("feishu") &&
+        !!getEnabledReplyPlatformConfig(notifConfig, "feishu");
+    if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu)
         return null;
     // Read reply-specific config
     const raw = readRawConfig();
@@ -772,128 +843,3 @@ export function getReplyConfig() {
         authorizedSlackUserIds,
     };
 }
-import { validateCustomIntegration, checkDuplicateIds } from "./validation.js";
-const LEGACY_OPENCLAW_CONFIG = join(getClaudeConfigDir(), "omc_config.openclaw.json");
-/**
- * Detect if legacy OpenClaw configuration exists.
- */
-export function detectLegacyOpenClawConfig() {
-    return existsSync(LEGACY_OPENCLAW_CONFIG);
-}
-/**
- * Read and migrate legacy OpenClaw config to new custom integration format.
- */
-export function migrateLegacyOpenClawConfig() {
-    if (!existsSync(LEGACY_OPENCLAW_CONFIG))
-        return null;
-    try {
-        const legacy = JSON.parse(readFileSync(LEGACY_OPENCLAW_CONFIG, "utf-8"));
-        // Get first gateway (legacy format supported multiple, we take the first)
-        const gateways = legacy.gateways;
-        if (!gateways || Object.keys(gateways).length === 0)
-            return null;
-        const gateway = Object.values(gateways)[0];
-        const gatewayName = Object.keys(gateways)[0];
-        // Get enabled hooks as events
-        const hooks = legacy.hooks;
-        const events = [];
-        if (hooks) {
-            for (const [hookName, hookConfig] of Object.entries(hooks)) {
-                if (hookConfig?.enabled) {
-                    // Normalize hook name to event name
-                    const eventName = hookName.replace(/([A-Z])/g, '-$1').toLowerCase();
-                    events.push(eventName);
-                }
-            }
-        }
-        const integration = {
-            id: `migrated-${gatewayName}`,
-            type: "webhook",
-            preset: "openclaw",
-            enabled: legacy.enabled !== false,
-            config: {
-                url: gateway.url || "",
-                method: gateway.method || "POST",
-                headers: gateway.headers || { "Content-Type": "application/json" },
-                bodyTemplate: JSON.stringify({
-                    event: "{{event}}",
-                    instruction: "Session {{sessionId}} {{event}}",
-                    timestamp: "{{timestamp}}",
-                    context: {
-                        projectPath: "{{projectPath}}",
-                        projectName: "{{projectName}}",
-                        sessionId: "{{sessionId}}"
-                    }
-                }, null, 2),
-                timeout: gateway.timeout || 10000,
-            },
-            events: events,
-        };
-        return integration;
-    }
-    catch {
-        return null;
-    }
-}
-/**
- * Read custom integrations configuration from .omc-config.json.
- */
-export function getCustomIntegrationsConfig() {
-    const raw = readRawConfig();
-    if (!raw)
-        return null;
-    const customIntegrations = raw.customIntegrations;
-    if (!customIntegrations || typeof customIntegrations !== 'object' || Array.isArray(customIntegrations))
-        return null;
-    if (customIntegrations.integrations !== undefined && !Array.isArray(customIntegrations.integrations))
-        return null;
-    // Validate and filter out invalid integrations
-    const validIntegrations = [];
-    for (const rawIntegration of customIntegrations.integrations || []) {
-        let integration = rawIntegration;
-        if (integration && typeof integration === 'object' && !Array.isArray(integration) &&
-            integration.config && typeof integration.config === 'object' && !Array.isArray(integration.config) &&
-            integration.config.timeout === undefined && ['webhook', 'cli'].includes(integration.type)) {
-            // Preserve omitted-timeout compatibility with the documented setup defaults.
-            integration = { ...integration, config: { ...integration.config,
-                    timeout: integration.type === 'webhook' ? 10000 : 5000 } };
-        }
-        const result = validateCustomIntegration(integration);
-        if (result.valid) {
-            validIntegrations.push(integration);
-        }
-        else {
-            console.warn(`[notifications] Invalid custom integration "${typeof integration?.id === 'string' ? integration.id : 'unknown'}": ${result.errors.join(", ")}`);
-        }
-    }
-    // Check for duplicate IDs
-    const duplicates = checkDuplicateIds(validIntegrations);
-    if (duplicates.length > 0) {
-        console.warn(`[notifications] Duplicate custom integration IDs found: ${duplicates.join(", ")}`);
-    }
-    return {
-        enabled: customIntegrations.enabled !== false,
-        integrations: validIntegrations,
-    };
-}
-/**
- * Get all custom integrations enabled for a specific event.
- */
-export function getCustomIntegrationsForEvent(event) {
-    const config = getCustomIntegrationsConfig();
-    if (!config?.enabled)
-        return [];
-    return config.integrations.filter((i) => i.enabled && i.events.includes(event));
-}
-/**
- * Check if custom integrations are enabled (globally or for a specific event).
- */
-export function hasCustomIntegrationsEnabled(event) {
-    const config = getCustomIntegrationsConfig();
-    if (!config?.enabled)
-        return false;
-    if (!event)
-        return config.integrations.some((i) => i.enabled);
-    return config.integrations.some((i) => i.enabled && i.events.includes(event));
-}
-//# sourceMappingURL=config.js.map

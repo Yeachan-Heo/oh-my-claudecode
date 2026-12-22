@@ -35,4 +35,3 @@ export declare function teleportRemoveCommand(pathOrName: string, options: {
     force?: boolean;
     json?: boolean;
 }): Promise<number>;
-//# sourceMappingURL=teleport.d.ts.map

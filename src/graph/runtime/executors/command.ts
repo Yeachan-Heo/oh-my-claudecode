@@ -27,7 +27,7 @@ import type { GraphCommandNode, GraphEvidenceReference } from "../../types.js";
 import { buildCommandEnv, idempotencyKeyFor } from "./authority.js";
 
 /** Per-stream captured output cap; the TAIL is kept. */
-const STREAM_TAIL_CHARS = 2000;
+export const STREAM_TAIL_CHARS = 2000;
 
 /** Grace period after the first kill before escalating to a hard kill. */
 const KILL_ESCALATION_MS = 5000;

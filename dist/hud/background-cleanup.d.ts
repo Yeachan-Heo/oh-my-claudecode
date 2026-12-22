@@ -25,4 +25,3 @@ export declare function detectOrphanedTasks(directory?: string, sessionId?: stri
  * @returns Number of tasks marked
  */
 export declare function markOrphanedTasksAsStale(directory?: string, sessionId?: string): Promise<number>;
-//# sourceMappingURL=background-cleanup.d.ts.map

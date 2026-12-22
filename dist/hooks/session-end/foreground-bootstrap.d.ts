@@ -19,4 +19,3 @@ export interface SessionEndBootstrapResult {
  */
 export declare function publishSessionEndBootstrap(input: SessionEndBootstrapInput): Promise<SessionEndBootstrapResult>;
 export default publishSessionEndBootstrap;
-//# sourceMappingURL=foreground-bootstrap.d.ts.map

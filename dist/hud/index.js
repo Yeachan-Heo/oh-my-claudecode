@@ -8,8 +8,9 @@
 import { hardenWindowsExeSearch } from "../utils/windows-search.js";
 import { readStdin, writeStdinCache, readStdinCache, getContextPercent, getModelId, getEffortLevel, getModelName, getRateLimitsFromStdin, stabilizeContextPercent, } from "./stdin.js";
 import { parseTranscript } from "./transcript.js";
-import { readHudState, readHudConfig, getRunningTasks, writeHudState, initializeHUDState, } from "./state.js";
-import { readRalphStateForHud, readPrdStateForHud, readAutopilotStateForHud, } from "./omc-state.js";
+import { hudTodos } from "../lib/task-list-read.js";
+import { readHudState, readHudConfig, readHudConfigWithSettings, getRunningTasks, writeHudState, initializeHUDState, } from "./state.js";
+import { readRalphStateForHud, readPrdStateForHud, readAutopilotStateForHud, readJevStateForHud, } from "./omc-state.js";
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
 import { render } from "./render.js";
@@ -21,7 +22,7 @@ import { getRuntimePackageVersion } from "../lib/version.js";
 import { compareVersions } from "../features/auto-update.js";
 import { resolveOmcUpdateState } from "./elements/update-hint.js";
 import { OMC_HUD_UNBUILT_VERSION_ENV } from "../lib/env-vars.js";
-import { resolveToWorktreeRoot, resolveTranscriptPath, withWorktreePathRenderScope, } from "../lib/worktree-paths.js";
+import { resolveSessionStatePaths, resolveToWorktreeRoot, resolveTranscriptPath, withWorktreePathRenderScope, } from "../lib/worktree-paths.js";
 import { writeFileSync, mkdirSync, existsSync, readFileSync } from "fs";
 import { access, readFile } from "fs/promises";
 import { join, basename, dirname } from "path";
@@ -38,6 +39,18 @@ function extractSessionIdFromPath(transcriptPath) {
         return null;
     const match = transcriptPath.match(/([0-9a-f-]{36})(?:\.jsonl)?$/i);
     return match ? match[1] : null;
+}
+/**
+ * Checkpoint of the transcript call counts, session scoped when the session is
+ * known. Without a usable path the counts are rebuilt on every render.
+ */
+function getCallCountStatePath(cwd, sessionId) {
+    try {
+        return resolveSessionStatePaths("hud-call-counts", sessionId ?? undefined, cwd, { fileName: "hud-call-counts.json" }).effectiveWrite;
+    }
+    catch {
+        return undefined;
+    }
 }
 // The two sources round reset times differently (e.g. 17:59:59.924Z vs 18:00:00Z).
 const SAME_WINDOW_TOLERANCE_MS = 60 * 1000;
@@ -238,7 +251,8 @@ async function mainImpl(watchMode = false, skipInit = false) {
         const cwd = resolveToWorktreeRoot(stdin.cwd || undefined);
         // Read configuration (before transcript parsing so we can use staleTaskThresholdMinutes)
         // Clone to avoid mutating shared DEFAULT_HUD_CONFIG when applying runtime width detection
-        const config = { ...readHudConfig() };
+        const { config: loadedConfig, settings } = readHudConfigWithSettings();
+        const config = { ...loadedConfig };
         // Auto-detect terminal width if not explicitly configured (#1726)
         // Prefer live TTY columns (responds to resize) over static COLUMNS env var
         if (config.maxWidth === undefined) {
@@ -254,11 +268,14 @@ async function mainImpl(watchMode = false, skipInit = false) {
         }
         // Resolve worktree-mismatched transcript paths (issue #1094)
         const resolvedTranscriptPath = resolveTranscriptPath(stdin.transcript_path, cwd);
+        const currentSessionId = extractSessionIdFromPath(resolvedTranscriptPath ?? stdin.transcript_path ?? "");
         // Parse transcript for agents and todos
         const transcriptData = await parseTranscript(resolvedTranscriptPath, {
             staleTaskThresholdMinutes: config.staleTaskThresholdMinutes,
+            callCountStatePath: getCallCountStatePath(cwd, currentSessionId),
         });
-        const currentSessionId = extractSessionIdFromPath(resolvedTranscriptPath ?? stdin.transcript_path ?? "");
+        // Todos fall back to the agent's task list when the transcript has none (opt-in: OMC_TASK_LIST=1)
+        const todos = await hudTodos(transcriptData.todos, cwd, currentSessionId, settings);
         // Initialize HUD state (cleanup stale/orphaned tasks)
         // Must happen after cwd resolution so cleanup targets the correct project directory
         if (!skipInit) {
@@ -376,6 +393,7 @@ async function mainImpl(watchMode = false, skipInit = false) {
         const missionBoard = missionBoardEnabled
             ? await refreshMissionBoardState(cwd, config.missionBoard, currentSessionId ?? undefined)
             : null;
+        const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings) : null;
         const contextPercent = getContextPercent(stdin);
         const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
         // Read subscription info for enterprise detection (best-effort).
@@ -396,11 +414,10 @@ async function mainImpl(watchMode = false, skipInit = false) {
             modelId: getModelId(stdin),
             effortLevel: getEffortLevel(stdin),
             ralph,
-            ultrawork: null,
             prd,
             autopilot,
             activeAgents: transcriptData.agents.filter((a) => a.status === "running"),
-            todos: transcriptData.todos,
+            todos,
             backgroundTasks: getRunningTasks(hudState),
             cwd,
             missionBoard,
@@ -435,7 +452,9 @@ async function mainImpl(watchMode = false, skipInit = false) {
                 : null,
             sessionSummary,
             lastToolName: transcriptData.lastToolName,
+            jevState,
             payloadEstimate,
+            sessionId: stdin.session_id,
         };
         // Debug: log data if OMC_DEBUG is set
         if (process.env.OMC_DEBUG) {
@@ -513,4 +532,3 @@ function main(watchMode = false, skipInit = false) {
 export { main };
 // Auto-run (unconditional so dynamic import() via omc-hud.mjs wrapper works correctly)
 main();
-//# sourceMappingURL=index.js.map

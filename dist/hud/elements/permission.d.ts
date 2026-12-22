@@ -10,4 +10,3 @@ import type { PendingPermission } from '../types.js';
  * Format: APPROVE? edit:filename.ts
  */
 export declare function renderPermission(pending: PendingPermission | null): string | null;
-//# sourceMappingURL=permission.d.ts.map

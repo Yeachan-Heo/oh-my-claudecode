@@ -17,6 +17,8 @@ const DEFAULT_TASK_TTL_MS = 30 * 60 * 1000;
 const BACKGROUND_TASKS_DIR = join(getClaudeConfigDir(), '.omc', 'background-tasks');
 /**
  * Manages background tasks for the OMC system.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export class BackgroundManager {
     tasks = new Map();
@@ -456,6 +458,8 @@ export class BackgroundManager {
 let instance;
 /**
  * Get the singleton background manager instance
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function getBackgroundManager(config) {
     if (!instance) {
@@ -465,6 +469,8 @@ export function getBackgroundManager(config) {
 }
 /**
  * Reset the singleton (for testing)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function resetBackgroundManager() {
     if (instance) {
@@ -472,4 +478,3 @@ export function resetBackgroundManager() {
         instance = undefined;
     }
 }
-//# sourceMappingURL=manager.js.map

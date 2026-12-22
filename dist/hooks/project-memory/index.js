@@ -35,7 +35,7 @@ function applyRescanMerge(detected, existing) {
  */
 const sessionCaches = new Map();
 const MAX_SESSIONS = 100;
-export async function registerProjectMemoryContext(sessionId, workingDirectory) {
+export async function registerProjectMemoryContext(sessionId, workingDirectory, deadline = Infinity) {
     const projectRoot = findProjectRoot(workingDirectory);
     if (!projectRoot) {
         return false;
@@ -58,20 +58,30 @@ export async function registerProjectMemoryContext(sessionId, workingDirectory) 
     try {
         let memory = await loadProjectMemory(projectRoot);
         if (!memory || shouldRescan(memory)) {
+            if (Date.now() >= deadline)
+                return false;
             const existing = memory;
             const detected = await detectProjectEnvironment(projectRoot);
+            if (Date.now() >= deadline)
+                return false;
             // Detection is slow, so a locked writer (addCustomNote,
             // learnFromToolOutput) may persist user data after the read above.
             // Re-read the latest state and publish under the same lock those
             // writers use, instead of overwriting their writes with the stale
             // snapshot.
             memory = await withProjectMemoryLock(projectRoot, async () => {
+                if (Date.now() >= deadline)
+                    return null;
                 const latest = await loadProjectMemory(projectRoot);
+                if (Date.now() >= deadline)
+                    return null;
                 const base = latest ?? existing;
                 const merged = base ? applyRescanMerge(detected, base) : detected;
                 await saveProjectMemory(projectRoot, merged);
                 return merged;
             });
+            if (!memory)
+                return false;
         }
         const content = formatContextSummary(memory, {
             workingDirectory: path.relative(projectRoot, workingDirectory),
@@ -136,4 +146,3 @@ export { mapDirectoryStructure, updateDirectoryAccess, } from "./directory-mappe
 export { trackAccess, getTopHotPaths, decayHotPaths, } from "./hot-path-tracker.js";
 export { detectDirectivesFromMessage, addDirective, formatDirectivesForContext, } from "./directive-detector.js";
 export * from "./types.js";
-//# sourceMappingURL=index.js.map

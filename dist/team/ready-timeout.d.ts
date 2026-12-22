@@ -16,4 +16,3 @@ export declare function resolveStartupReadyTimeoutMs(env: NodeJS.ProcessEnv): nu
  * One-line note on what the variable was set to and the wait the caller used.
  */
 export declare function describeStartupReadyTimeout(env: NodeJS.ProcessEnv, effectiveMs: number): string;
-//# sourceMappingURL=ready-timeout.d.ts.map

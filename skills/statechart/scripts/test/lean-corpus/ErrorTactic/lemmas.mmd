@@ -1,0 +1,15 @@
+---
+title: "main - lemmas"
+---
+flowchart TD
+  n0("main<br/>Failing step")
+  subgraph lg ["Legend"]
+    lg0["Theorem"]
+    lg1["Failing step"]
+  end
+  classDef target fill:#e8f2ff,stroke:#1680f3,stroke-width:2.5px,color:#0d4ea6
+  classDef error fill:#ffecee,stroke:#e72e3b,stroke-width:2.5px,color:#cd2834
+  class n0 target
+  class n0 error
+  class lg0 target
+  class lg1 error

@@ -121,6 +121,7 @@ function formatCommentMessage(comments) {
 }
 /**
  * Check content for comments
+ * @deprecated no replacement; removal in the next major
  */
 export function checkForComments(filePath, content, oldString, newString, edits) {
     let allComments = [];
@@ -165,6 +166,7 @@ const pendingCalls = new Map();
  *
  * This hook checks for comments in Write/Edit operations and injects
  * a message prompting Claude to justify or remove unnecessary comments.
+ * @deprecated no replacement; removal in the next major
  */
 export function createCommentCheckerHook(config) {
     debugLog('createCommentCheckerHook called', { config });
@@ -280,4 +282,3 @@ export function createCommentCheckerHook(config) {
 export { applyFilters } from './filters.js';
 // Re-export constants
 export { BDD_KEYWORDS, TYPE_CHECKER_PREFIXES, HOOK_MESSAGE_HEADER, LINE_COMMENT_PATTERNS, EXTENSION_TO_LANGUAGE, } from './constants.js';
-//# sourceMappingURL=index.js.map

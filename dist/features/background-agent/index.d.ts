@@ -9,4 +9,3 @@
 export * from './types.js';
 export { BackgroundManager, getBackgroundManager, resetBackgroundManager } from './manager.js';
 export { ConcurrencyManager } from './concurrency.js';
-//# sourceMappingURL=index.d.ts.map

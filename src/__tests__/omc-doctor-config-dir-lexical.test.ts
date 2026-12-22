@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { addCache, bashBlocks, CACHE_VERSIONS, CLAUDE_MD_VERSION, commands, configDirBlocks, configDirCode, configDirLine, configDirLineOf, configDirScript, locatorLine, PLUGIN_ID, runBlock, runCommand, runnable, SCRIPT, skillText, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
+import { addCache, bashBlocks, CACHE_VERSIONS, CLAUDE_MD_VERSION, commands, configDirBlocks, configDirCode, configDirLine, configDirLineOf, configDirScript, locatorLine, PLUGIN_ID, runBlock, runCommand, runnable, SCRIPT, skillAndGuide, skillText, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 // @ts-expect-error Standalone runtime source is intentionally JavaScript-only.
 import { getClaudeConfigDir } from '../../scripts/lib/config-dir.mjs';
 
@@ -387,7 +387,7 @@ describe.skipIf(!posix)('omc-doctor: a deleted working directory is named, not s
 // `$C` is never outside the block that sets it, and the skill says to run a block whole.
 describe('omc-doctor: no shell line uses $C outside the block that sets it', () => {
   test('every line of the skill that uses $C sits in a shell block that sets it first', () => {
-    const lines = skillText.split('\n');
+    const lines = skillAndGuide.split('\n');
     let fence: { open: boolean; kind: string; lines: string[] } = { open: false, kind: '', lines: [] };
     const orphans: string[] = [];
     let uses = 0;
@@ -410,9 +410,9 @@ describe('omc-doctor: no shell line uses $C outside the block that sets it', () 
   });
 
   test('every shell block that uses the directory sets C first, and the skill says to run a block whole', () => {
-    expect(blocks).toHaveLength(5);
+    expect(blocks).toHaveLength(6);
     const standard = blocks.filter((block) => block.split('\n').includes(configDirLine));
-    expect(standard).toHaveLength(4);
+    expect(standard).toHaveLength(5);
     for (const block of standard) expect(block.split('\n')[0]).toBe(configDirLine);
     const runtime = blocks.find((block) => !standard.includes(block));
     expect(runtime?.split('\n')[0]).toBe('node --version || echo "Node for Ralph: MISSING"');
@@ -426,10 +426,11 @@ describe('omc-doctor: no shell line uses $C outside the block that sets it', () 
   test('every line of the skill that uses $S sits in a shell block that sets it first, with the same locator line', () => {
     expect(locatorLine).not.toBe('');
     const users = bashBlocks().filter((block) => /\$\{?S\b/.test(block.replace(locatorLine, '')));
-    // Eight blocks use $S: seven run the eight commands (Step 1 and the npm line share one), and the Guide block prints a section.
-    expect(users).toHaveLength(8);
+    // Nine blocks use $S: seven run the eight commands (Step 1 and the npm line share one), the Guide block prints a section,
+    // and the CLAUDE.md fix runs the coordinator script.
+    expect(users).toHaveLength(9);
     // Eleven calls: the eight commands, the call of the Guide block and the check of each of the two cache repair blocks that the guide can be printed.
-    expect(skillText.match(/^node "\$S" /gm)).toHaveLength(11);
+    expect(skillAndGuide.match(/^node "\$S" /gm)).toHaveLength(11);
     for (const block of users) {
       const lines = block.split('\n');
       const set = lines.indexOf(locatorLine);
@@ -438,7 +439,7 @@ describe('omc-doctor: no shell line uses $C outside the block that sets it', () 
       expect(firstUse).toBeGreaterThan(set);
     }
     // No fenced block outside the shell blocks, and no prose line, runs the script.
-    const outside = skillText.replace(/```bash\n[\s\S]*?\n```/g, '');
+    const outside = skillAndGuide.replace(/```bash\n[\s\S]*?\n```/g, '');
     expect(outside).not.toMatch(/^node "\$S"/m);
   });
 });

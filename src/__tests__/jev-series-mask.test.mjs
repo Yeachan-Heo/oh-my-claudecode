@@ -77,6 +77,8 @@ describe('series mask: flags, headers, addresses and token shapes', () => {
     ['a password in an address', 'git clone https://user:plainwordvalue@host/repo', 'git clone https://user:***@host/repo', undefined],
     ['an authorization header', 'curl -H "Authorization: Basic plainwordvalue"', 'curl -H "Authorization: Basic ***"', undefined],
     ['a cookie header', 'curl -H "Cookie: sid=plainwordvalue"', 'curl -H "Cookie: ***"', undefined],
+    ['a quoted authorization name with no colon after the quote', 'Authorization": "Basic plainwordvalue"', 'Authorization": "Basic ***"', undefined],
+    ['a quoted cookie name with no colon after the quote', 'Cookie": "sid=plainwordvalue"', 'Cookie": "***"', undefined],
     ['a bearer value', 'use bearer plainwordvalue here', 'use bearer *** here', undefined],
     ['curl -u', 'curl -u admin:plainwordvalue host', 'curl -u admin:*** host', undefined],
     ['a long password flag', 'tool --client-secret plainwordvalue run', 'tool --client-secret *** run', undefined],
@@ -201,5 +203,92 @@ describe('series mask: the check of what is left and long texts', () => {
   it('replaces a line that holds two values behind secret words with one line', () => {
     const text = 'first\nsecret key value Qw7e8R9t0y then secret value Ab3cD4eF2\nlast';
     expect(fileText(text)).toBe('first\n*** [line with a possible secret replaced]\nlast');
+  });
+});
+
+describe('series mask: a password in an address with an empty user or a slash in the password', () => {
+  it.each([
+    ['a password with an empty user', 'redis://:plainwordvalue@127.0.0.1:6379/0', 'redis://:***@127.0.0.1:6379/0'],
+    ['a password with an empty user over https', 'https://:plainwordvalue@example.com/x', 'https://:***@example.com/x'],
+    ['a password with an empty user over socks5', 'socks5://:plainwordvalue@127.0.0.1:1080', 'socks5://:***@127.0.0.1:1080'],
+    ['a password with a slash inside', 'https://ada:plain/wordvalue@example.com', 'https://ada:***@example.com'],
+  ])('%s', (_, text, asked) => {
+    expect(cleanForJevLong(text)).toBe(asked);
+    expect(fileText(text)).toBe(asked);
+  });
+});
+
+describe('series mask: a lone backslash after a name is no value', () => {
+  it.each([
+    ['a line continuation after an assignment', 'API_TOKEN=\\\nplainwordvalue', 'API_TOKEN=\\\n***'],
+    ['a CRLF line continuation after an assignment', 'API_KEY=\\\r\nplainwordvalue', 'API_KEY=\\\r\n***'],
+  ])('%s', (_, text, asked) => {
+    expect(cleanForJevLong(text)).toBe(asked);
+    expect(fileText(text)).toBe(asked);
+  });
+});
+
+describe('series mask: a URL password longer than 1024 characters, or with a quote or a backtick in it', () => {
+  it('masks a password of 1100 characters: the rule has no length limit', () => {
+    const text = `https://ada:${'x'.repeat(1100)}@example.com`;
+    expect(cleanForJevLong(text)).toBe('https://ada:***@example.com');
+    expect(fileText(text)).toBe('https://ada:***@example.com');
+  });
+
+  it.each([
+    ['a quote', 'https://ada:pla"inword@example.com', 'https://ada:***@example.com'],
+    ['a backtick', 'https://ada:pla`inword@example.com', 'https://ada:***@example.com'],
+  ])('masks a password with %s inside, as the dev rule does', (_, text, asked) => {
+    expect(cleanForJevLong(text)).toBe(asked);
+  });
+});
+
+describe('series mask: a quote or a backtick after a slash in a URL password is part of the password', () => {
+  it.each([
+    ['a quote', 'https://ada:Ab3/x"Secret9@db.local/app', 'https://ada:***@db.local/app'],
+    ['a backtick', 'https://ada:Ab3/x`Secret9@db.local/app', 'https://ada:***@db.local/app'],
+  ])('masks the password up to its @ with %s after the slash', (_, text, asked) => {
+    expect(cleanForJevLong(text)).toBe(asked);
+  });
+});
+
+describe('series mask: a BEGIN line with many words, and a key block on one line', () => {
+  it('does not overflow the stack on a BEGIN line with 5 million words', () => {
+    const text = '-----BEGIN ' + 'A '.repeat(5_000_000);
+    expect(() => cleanForJevLong(text)).not.toThrow();
+    expect(() => fileText(text)).not.toThrow();
+  }, 300_000);
+
+  it('masks the body of a key block whose header type is long or unknown', () => {
+    for (const type of ['Q'.repeat(65) + ' ', 'FROBNITZ ', 'A-B-'.repeat(100) + 'C ']) {
+      const text = `x\n-----BEGIN ${type}PRIVATE KEY-----\nhunter2zz\n-----END ${type}PRIVATE KEY-----\ny`;
+      expect(cleanForJevLong(text)).not.toContain('hunter2zz');
+      expect(fileText(text)).not.toContain('hunter2zz');
+    }
+  });
+
+  it('masks the body of a key block whose header and END line are on one line, with 4 hyphens', () => {
+    expect(cleanForJevLong('----BEGIN RSA PRIVATE KEY---- HUNTER2 ----END RSA PRIVATE KEY----')).not.toContain('HUNTER2');
+  });
+});
+
+describe('series mask: an @ inside the password and a long line of URL starts', () => {
+  it('masks a password up to the final @ when the password holds an @', () => {
+    expect(cleanForJevLong('https://ada:pa@ss@example.com')).toBe('https://ada:***@example.com');
+    expect(fileText('https://ada:pa@ss@example.com')).toBe('https://ada:***@example.com');
+  });
+
+  it('reads a long line of BEGIN starts without a key in linear time (a timing bound of 3 s)', () => {
+    const text = '-----BEGIN '.repeat(13000);
+    const started = Date.now();
+    cleanForJevLong(text);
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('reads a long line of URL starts without an @ in linear time (a timing bound of 3 s)', () => {
+    const text = '//a:'.repeat(37500);
+    const started = Date.now();
+    cleanForJevLong(text);
+    expect(Date.now() - started).toBeLessThan(3000);
   });
 });

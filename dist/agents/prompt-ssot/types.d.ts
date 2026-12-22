@@ -74,4 +74,3 @@ export interface ComposedProjection {
     /** Full serialized file text including the metadata header. */
     fileText: string;
 }
-//# sourceMappingURL=types.d.ts.map

@@ -9,4 +9,3 @@
 import type { PipelineStageAdapter } from '../pipeline-types.js';
 export declare const QA_COMPLETION_SIGNAL = "PIPELINE_QA_COMPLETE";
 export declare const qaAdapter: PipelineStageAdapter;
-//# sourceMappingURL=qa-adapter.d.ts.map

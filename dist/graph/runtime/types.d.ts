@@ -6,7 +6,7 @@
  * descriptor and pure scheduler contracts in `src/graph/*` remain
  * authoritative and are consumed verbatim (ADR 03570 boundary).
  */
-import type { GraphApprovalDecision, GraphCommittedTransition, GraphNode, GraphNodeKind, GraphSchedulerProjection, SealedGraphDescriptor, GraphEvidenceReference } from "../types.js";
+import type { GraphApprovalDecision, GraphCommittedTransition, GraphHumanAnswer, GraphHumanAskField, GraphNode, GraphNodeKind, GraphSchedulerProjection, SealedGraphDescriptor, GraphEvidenceReference } from "../types.js";
 /**
  * Node kinds dispatched to a NodeExecutor. human-approval and join nodes are
  * runner-driven pure transitions (applyHumanApproval / resolveJoin), never
@@ -106,6 +106,12 @@ export interface ProjectionSnapshotEnvelope {
     readonly epoch: number;
     /** seq of the last journal record reflected in this snapshot. */
     readonly saved_at_seq: number;
+    /**
+     * Set only on the initial snapshot (seq -1) of a run that suspended with
+     * nothing committed: the one state in which a run may resume without
+     * journal history. Absent once the run has resumed or committed.
+     */
+    readonly suspended_before_first_commit?: true;
     readonly projection: GraphSchedulerProjection;
 }
 /** Load/save surface over `<runsRoot>/<run_id>/projection.json`. */
@@ -158,6 +164,26 @@ export interface ApprovalRequest {
 export interface HumanApprovalPrompter {
     prompt(request: ApprovalRequest): Promise<GraphApprovalDecision["decision"]>;
 }
+/** One question awaiting an answer from a person (human-ask node). */
+export interface HumanAskRequest {
+    readonly run_id: string;
+    readonly node_id: string;
+    readonly activation_id: string;
+    readonly prompt_text: string;
+    readonly fields: readonly GraphHumanAskField[];
+    readonly publish: readonly string[];
+    readonly timeout_ms: number;
+}
+/**
+ * Human-ask gate. Never blocks the runner: `open` registers the question once
+ * and returns its deadline (epoch ms); `poll` returns a validated answer or null
+ * while the question is unanswered; `close` retires the question after commit.
+ */
+export interface HumanAskPrompter {
+    open(request: HumanAskRequest, nowMs: number): number;
+    poll(request: HumanAskRequest): GraphHumanAnswer | null;
+    close(request: HumanAskRequest): void;
+}
 /** Consumes progress events; progress.ts renders ASCII, tests collect events. */
 export interface ProgressReporter {
     onEvent(event: RuntimeProgressEvent): void;
@@ -178,10 +204,10 @@ export type RuntimeProgressEvent = {
 } | {
     readonly type: "node_result";
     readonly node_id: string;
-    readonly outcome: "succeeded" | "failed" | "approved" | "denied" | "join_resolved";
+    readonly outcome: "succeeded" | "failed" | "approved" | "denied" | "answered" | "expired" | "join_resolved";
 } | {
     readonly type: "run_ended";
-    readonly terminal: "succeeded" | "failed";
+    readonly terminal: "succeeded" | "failed" | "suspended";
     readonly summary: string;
 };
 /** Injectable I/O + collaborators for the runner (tests pass fakes). */
@@ -190,12 +216,23 @@ export interface RunOptions {
     readonly runsRoot?: string;
     readonly executors: readonly NodeExecutor[];
     readonly prompter: HumanApprovalPrompter;
+    /** Required only when the descriptor has human-ask nodes. */
+    readonly askPrompter?: HumanAskPrompter;
     readonly reporter?: ProgressReporter;
     readonly signal?: AbortSignal;
+    /** Clock for human-ask deadlines (default Date.now). */
+    readonly now?: () => number;
+    /** Poll cadence for unanswered human-ask questions (default 2000ms). */
+    readonly askPollIntervalMs?: number;
+    /**
+     * Return exit code 22 as soon as nothing is in flight and only human-ask
+     * questions wait; a later run with the same run_id resumes from the journal.
+     */
+    readonly suspendWhenBlocked?: boolean;
 }
 /** Terminal result of a completed graph run. */
 export interface RunResult {
-    readonly terminal: "succeeded" | "failed";
+    readonly terminal: "succeeded" | "failed" | "suspended";
     readonly run_id: string;
     readonly descriptor_hash: string;
     readonly epoch: number;
@@ -211,6 +248,6 @@ export declare const EXIT_CODES: {
     readonly FENCED_OUT: 19;
     readonly CORRUPT_JOURNAL: 20;
     readonly DESCRIPTOR_MISMATCH: 21;
+    readonly SUSPENDED: 22;
 };
 export type ExitCode = (typeof EXIT_CODES)[keyof typeof EXIT_CODES];
-//# sourceMappingURL=types.d.ts.map

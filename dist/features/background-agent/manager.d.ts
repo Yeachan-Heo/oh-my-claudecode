@@ -10,6 +10,8 @@
 import type { BackgroundTask, BackgroundTaskStatus, BackgroundTaskConfig, LaunchInput, ResumeInput, TaskProgress } from './types.js';
 /**
  * Manages background tasks for the OMC system.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare class BackgroundManager {
     private tasks;
@@ -130,10 +132,13 @@ export declare class BackgroundManager {
 }
 /**
  * Get the singleton background manager instance
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function getBackgroundManager(config?: BackgroundTaskConfig): BackgroundManager;
 /**
  * Reset the singleton (for testing)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function resetBackgroundManager(): void;
-//# sourceMappingURL=manager.d.ts.map

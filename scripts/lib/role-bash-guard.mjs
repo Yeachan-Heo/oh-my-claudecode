@@ -1,0 +1,333 @@
+// Bash guard for the agent roles that must not change files (OMC_ROLE_BASH_GUARD, read by pre-tool-enforcer.mjs).
+//
+// A role maps to a profile: 'readonly' lets a command through only when every simple command of it is on the read-only list
+// with options that do not write or run anything, and 'verify' refuses the commands that write, move, delete or change
+// permissions (and the writes outside /tmp, .omc and /dev/null) but lets the test runners and scripts run. The profile
+// 'verify' is weaker than 'readonly' by design; the limits are listed in docs/HOOKS.md.
+//
+// Exports: evaluateRoleBash(command, profile) and evaluateRoleToolCall(profile, toolName, toolInput) -> { ok, reason };
+// roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile, omitted);
+// parseRoleBashRoles(text); ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES.
+
+import process from 'node:process';
+import { splitSimpleCommands } from './bash-segments.mjs';
+import { devUnwrap, parseGetopt, perlInPlaceFiles, sedInPlaceFiles } from './dev-guard.mjs';
+import { longOption } from './shell-wrappers.mjs';
+
+export const ROLE_BASH_GUARD_MODES = ['off', 'shadow', 'deny'];
+export const ROLE_BASH_GUARD_PROFILES = ['readonly', 'verify'];
+export const DEFAULT_ROLE_BASH_GUARD_ROLES = [
+  ...['analyst', 'architect', 'code-reviewer', 'critic', 'document-specialist', 'explore', 'security-reviewer'].map((r) => `oh-my-claudecode:${r}=readonly`),
+  ...['verifier', 'scientist'].map((r) => `oh-my-claudecode:${r}=verify`),
+].join(',');
+
+const MAX_DEPTH = 3; // nested bash -c, sh -c, zsh -c and eval texts the verify profile reads; deeper refuses
+
+const refuse = (reason) => ({ ok: false, reason });
+const ALLOW = Object.freeze({ ok: true, reason: null });
+
+// The read-only commands. A rule: shorts (letters that are forbidden in any short option word, clustered or not), longs (forbidden long
+// options, also as a unique prefix), words (forbidden words, compared whole: find's options with one dash), operands (the most
+// operands the command takes).
+const READONLY_COMMANDS = new Map([
+  ['grep', {}], ['egrep', {}], ['fgrep', {}],
+  ['rg', { longs: ['--pre', '--pre-glob', '--hostname-bin'] }],
+  ['ls', {}], ['pwd', {}], ['wc', {}], ['du', {}],
+  ['file', { shorts: 'C', longs: ['--compile'] }],
+  ['stat', {}],
+  ['tree', { shorts: 'o', longs: ['--output'] }],
+  ['cat', {}], ['head', {}], ['tail', {}],
+  ['find', { words: ['-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls'] }],
+  ['sort', { shorts: 'o', longs: ['--output', '--compress-program'] }],
+  ['uniq', { operands: 1 }],
+  ['cut', {}], ['jq', {}], ['cd', {}], ['echo', {}], ['test', {}], ['[', {}], ['true', {}],
+  ['basename', {}], ['dirname', {}], ['realpath', {}], ['which', {}],
+  ['date', { shorts: 's', longs: ['--set'] }],
+  ['git', {}], // the subcommand and its options are read by gitArgv
+]);
+
+// The commands that xargs may run: xargs appends the words of its input, so only commands that write and run nothing are listed.
+const XARGS_COMMANDS = new Map(
+  ['grep', 'egrep', 'fgrep', 'wc', 'ls', 'cat', 'head', 'tail', 'stat', 'du', 'cut', 'basename', 'dirname', 'realpath'].map((n) => [n, READONLY_COMMANDS.get(n)]),
+);
+
+const GIT_READONLY_SUBCOMMANDS = new Set(['status', 'log', 'show', 'diff', 'blame', 'rev-parse', 'ls-files', 'grep', 'describe', 'cat-file', 'merge-base', 'shortlog']);
+const GIT_GLOBAL_FORBIDDEN_LONGS = ['--config-env', '--exec-path', '--git-dir', '--work-tree'];
+const GIT_SUB_FORBIDDEN_LONGS = ['--output', '--ext-diff', '--textconv', '--no-index', '--open-files-in-pager'];
+
+// The read-only redirections: the descriptor duplication 2>&1 and the sinks to /dev/null.
+const READONLY_REDIRECTS = [
+  { operator: '>&', fd: '2', target: '1' },
+  { operator: '>', fd: '2', target: '/dev/null' },
+  { operator: '>', fd: null, target: '/dev/null' },
+  { operator: '>', fd: '1', target: '/dev/null' },
+  { operator: '&>', fd: null, target: '/dev/null' },
+];
+
+// The read-only sentence without the commands in omitted (those that OMC_BASH_INTERCEPT refuses): the refusal must not name them as allowed.
+const readonlyAllowedSummary = (omitted) => `read-only commands (${[...READONLY_COMMANDS.keys()].filter((name) => !omitted.has(name)).join(', ')}), xargs with those commands, omc state read/list-active/get-status, git ${[...GIT_READONLY_SUBCOMMANDS].join(', ')}`;
+export const VERIFY_ALLOWED_SUMMARY = 'tests, builds and scripts; file writes only to /tmp/, .omc/ and /dev/null';
+
+const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
+
+// The command word as the shell runs it: a bare name, or a path under /bin or /usr/bin (a file with the same name elsewhere is not the command).
+const commandPathAllowed = (raw) => !raw.includes('/') || /^\/(?:usr\/)?bin\/[^/]+$/.test(raw);
+
+// Options of one command, read as getopt reads them: a forbidden letter anywhere in a cluster or glued to a value counts.
+function optionsAllowed(rule, args) {
+  if (rule.words && args.some((a) => rule.words.includes(a))) return refuse(`forbidden option ${args.find((a) => rule.words.includes(a))}`);
+  const { shorts, longs, operands } = parseGetopt(args);
+  const letter = shorts.find((c) => rule.shorts?.includes(c));
+  if (letter !== undefined) return refuse(`forbidden option -${letter}`);
+  const long = longs.find((l) => longOption(rule.longs ?? [], l) !== undefined);
+  if (long !== undefined) return refuse(`forbidden option ${long}`);
+  if (rule.operands !== undefined && operands.length > rule.operands) return refuse('too many operands');
+  return ALLOW;
+}
+
+// A directory that git -C may enter: the current one or a relative path that stays under it. The shell expands a brace, a glob or a
+// leading ~ before git reads the value (`-C{/etc,.}` becomes `-C/etc -C.`), so those are refused too, and so are $ and backtick.
+const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !dir.startsWith('~') && !/[$`{}*?[\]]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
+
+function gitArgv(args) {
+  let i = 0;
+  while (i < args.length && args[i].startsWith('-')) {
+    const a = args[i];
+    if (a === '-C') {
+      if (args[i + 1] === undefined || !gitDirAllowed(args[i + 1])) return refuse('git -C outside the working directory');
+      i += 2;
+      continue;
+    }
+    if (a.startsWith('-C')) {
+      if (!gitDirAllowed(a.slice(2))) return refuse('git -C outside the working directory');
+      i++;
+      continue;
+    }
+    if (a.startsWith('-c')) return refuse('git -c sets configuration for the command');
+    const name = a.split('=')[0];
+    if (name.startsWith('--') && longOption(GIT_GLOBAL_FORBIDDEN_LONGS, name) !== undefined) return refuse(`git ${name}`);
+    i++;
+  }
+  const sub = args[i];
+  if (sub === undefined) return refuse('git without a subcommand');
+  if (!GIT_READONLY_SUBCOMMANDS.has(sub)) return refuse(`git ${sub} is not read-only`);
+  const { shorts, longs } = parseGetopt(args.slice(i + 1));
+  if (shorts.includes('O')) return refuse(`git ${sub} -O`);
+  const long = longs.find((l) => longOption(GIT_SUB_FORBIDDEN_LONGS, l) !== undefined);
+  if (long !== undefined) return refuse(`git ${sub} ${long}`);
+  return ALLOW;
+}
+
+// omc state read, list-active and get-status (the CLI of this plugin, as an executable name or as node with its script).
+function omcStateCommand(words) {
+  let k = 0;
+  if (words[0] === 'node' || words[0] === 'nodejs') {
+    if (!/(^|[/\\])oh-my-claudecode\.js$/.test(words[1] ?? '')) return false;
+    k = 2;
+  } else if (!['omc', 'oh-my-claudecode', 'oh-my-claudecode.js', 'gjc'].includes(words[0])) {
+    return false;
+  } else {
+    k = 1;
+  }
+  return words[k] === 'state' && ['read', 'list-active', 'get-status'].includes(words[k + 1]);
+}
+
+// xargs [-0] [-r] [-n N] [-P N] COMMAND ...: the options that feed the command from the input only; -I, -i and --replace are refused.
+function xargsArgv(args) {
+  let i = 0;
+  while (i < args.length && args[i].startsWith('-')) {
+    const a = args[i];
+    if (a === '-0' || a === '-r') { i++; continue; }
+    if (a === '-n' || a === '-P') {
+      if (!/^\d+$/.test(args[i + 1] ?? '')) return refuse(`xargs ${a} needs a number`);
+      i += 2;
+      continue;
+    }
+    if (/^-[nP]\d+$/.test(a)) { i++; continue; }
+    return refuse(`xargs option ${a}`);
+  }
+  if (i >= args.length) return refuse('xargs without a command');
+  return readonlyArgv(args.slice(i), XARGS_COMMANDS, false);
+}
+
+// One simple command (its words, without redirections and assignments) against the command table.
+function readonlyArgv(words, table, top) {
+  if (words.length === 0) return refuse('no command');
+  if (top && commandName(words[0]) === 'xargs') return xargsArgv(words.slice(1));
+  if (top && omcStateCommand(words)) return ALLOW;
+  const unwrapped = devUnwrap(words);
+  if (!unwrapped) return refuse(`${words[0]} runs nothing`);
+  if (unwrapped.xargs) return refuse('xargs behind a wrapper');
+  const rule = table.get(unwrapped.name);
+  if (rule === undefined) return refuse(`${unwrapped.name} is not read-only`);
+  const raw = words[words.length - 1 - unwrapped.args.length];
+  if (!commandPathAllowed(raw)) return refuse(`${raw} is not a command of the system path`);
+  if (unwrapped.name === 'git') return gitArgv(unwrapped.args);
+  return optionsAllowed(rule, unwrapped.args);
+}
+
+function readonlySegment(segment) {
+  if (segment.operatorBefore === '&') return refuse('background job (&)');
+  if (segment.assignments.length > 0) return refuse('assignment before the command');
+  for (const r of segment.redirects) {
+    if (!READONLY_REDIRECTS.some((a) => a.operator === r.operator && a.fd === r.fd && a.target === r.target)) {
+      return refuse(`redirection ${r.operator}${r.target}`);
+    }
+  }
+  return readonlyArgv(segment.words, READONLY_COMMANDS, true);
+}
+
+function evaluateReadonly(command) {
+  const split = splitSimpleCommands(command);
+  if (!split.ok) return refuse(split.reason);
+  for (const segment of split.segments) {
+    const verdict = readonlySegment(segment);
+    if (!verdict.ok) return verdict;
+  }
+  return ALLOW;
+}
+
+// The verify profile: the commands that write, move, delete or change permissions are refused, and so are the redirections that
+// write outside /tmp, .omc and /dev/null. A wrapper is unwrapped first, and the text of a shell -c or of eval is read again the same way.
+const VERIFY_DENIED_COMMANDS = new Set(['rm', 'mv', 'cp', 'dd', 'truncate', 'chmod', 'chown', 'ln']);
+const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'ash', 'mksh', 'rbash', 'yash']);
+const HEREDOC_INTERPRETERS = new Set(['python', 'python3', 'node']); // the only commands that may read a here-document: their input is code, as their -c is
+const WRITE_OPERATORS = new Set(['>', '>>', '>|', '&>', '&>>', '<>']);
+const WRITABLE_PREFIXES = ['/tmp/', '.omc/'];
+
+// A redirection or a tee operand that may write: /dev/null, or a path under one of the writable prefixes with no expansion and no '..'.
+function writeTargetAllowed(target) {
+  if (target === '/dev/null') return true;
+  const prefix = WRITABLE_PREFIXES.find((p) => target.startsWith(p));
+  if (prefix === undefined) return false;
+  const rest = target.slice(prefix.length);
+  return rest !== '' && !/[$`]/.test(rest) && !/(^|\/)\.\.(\/|$)/.test(rest);
+}
+
+function verifyRedirect(r) {
+  if (WRITE_OPERATORS.has(r.operator)) return writeTargetAllowed(r.target) ? ALLOW : refuse(`write to ${r.target}`);
+  if (r.operator === '>&' && !/^(\d+|-)$/.test(r.target) && !writeTargetAllowed(r.target)) return refuse(`write to ${r.target}`);
+  return ALLOW;
+}
+
+// The text of a shell -c (any option cluster with c; the next word is the text), or undefined when the shell runs a file or nothing.
+function shellText(args) {
+  const i = args.findIndex((a) => /^-[A-Za-z]*c[A-Za-z]*$/.test(a));
+  return i === -1 ? undefined : (args[i + 1] ?? '');
+}
+
+function verifySegment(segment, depth) {
+  for (const r of segment.redirects) {
+    const verdict = verifyRedirect(r);
+    if (!verdict.ok) return verdict;
+  }
+  if (segment.words.length === 0) return ALLOW;
+  const unwrapped = devUnwrap(segment.words);
+  if (!unwrapped) return ALLOW;
+  const { name, args } = unwrapped;
+  if (segment.redirects.some((r) => r.operator === '<<' || r.operator === '<<-') && !HEREDOC_INTERPRETERS.has(name)) {
+    return refuse(`${name} reads a here-document`);
+  }
+  if (name === 'eval') return evaluateVerify(args.join(' '), depth + 1);
+  if (SHELL_NAMES.has(name)) {
+    const text = shellText(args);
+    if (text !== undefined) return evaluateVerify(text, depth + 1);
+    // a shell with no script file reads its script from the input, which the guard does not read
+    return parseGetopt(args).operands.length > 0 ? ALLOW : refuse(`${name} reads its script from its input`);
+  }
+  if (VERIFY_DENIED_COMMANDS.has(name)) return refuse(`${name} changes files`);
+  if (name === 'tee') {
+    const target = parseGetopt(args).operands.find((o) => !writeTargetAllowed(o));
+    return target === undefined ? ALLOW : refuse(`tee to ${target}`);
+  }
+  if (name === 'sed' && sedInPlaceFiles(args).length > 0) return refuse('sed -i changes files');
+  if (name === 'perl' && perlInPlaceFiles(args).length > 0) return refuse('perl -i changes files');
+  if (name === 'find') return optionsAllowed(READONLY_COMMANDS.get('find'), args);
+  if (name === 'git') return gitArgv(args);
+  return ALLOW;
+}
+
+function evaluateVerify(command, depth) {
+  if (depth > MAX_DEPTH) return refuse('shell text nested deeper than 3 levels');
+  const split = splitSimpleCommands(command, { heredocStdin: true });
+  if (!split.ok) return refuse(split.reason);
+  for (const segment of split.segments) {
+    const verdict = verifySegment(segment, depth);
+    if (!verdict.ok) return verdict;
+  }
+  return ALLOW;
+}
+
+// The verdict on a command text under a profile: { ok: true } or { ok: false, reason }.
+export function evaluateRoleBash(command, profile) {
+  if (profile === 'readonly') return evaluateReadonly(command);
+  if (profile === 'verify') return evaluateVerify(command, 0);
+  return refuse(`unknown profile ${profile}`);
+}
+
+// OMC_ROLE_BASH_GUARD_ROLES: "agentType=profile,..."; entries with another profile name are skipped.
+export function parseRoleBashRoles(text) {
+  const roles = new Map();
+  for (const entry of String(text ?? '').split(',')) {
+    const [name, profile] = entry.split('=').map((part) => part.trim());
+    if (name && ROLE_BASH_GUARD_PROFILES.includes(profile)) roles.set(name, profile);
+  }
+  return roles;
+}
+
+// OMC_ROLE_BASH_GUARD: off (default; any other value too), shadow (rows only), deny (refuses).
+export function roleBashGuardMode(env = process.env) {
+  const value = String(env.OMC_ROLE_BASH_GUARD ?? '').trim();
+  return ROLE_BASH_GUARD_MODES.includes(value) ? value : 'off';
+}
+
+// The role map in force: OMC_ROLE_BASH_GUARD_ROLES when it is set, else the default map.
+export function roleBashGuardRoles(env = process.env) {
+  const text = String(env.OMC_ROLE_BASH_GUARD_ROLES ?? '').trim();
+  return parseRoleBashRoles(text === '' ? DEFAULT_ROLE_BASH_GUARD_ROLES : text);
+}
+
+// The binary tools that change the Ghidra project or run code: the read-only profile refuses them, whatever their arguments.
+const BINARY_WRITE_TOOL = /(^|__)binary_(edit|script)$/;
+// The LSP tools that write source files: lsp_replace_symbol always, lsp_rename only with apply true.
+const LSP_REPLACE_TOOL = /(^|__)lsp_replace_symbol$/;
+const LSP_RENAME_TOOL = /(^|__)lsp_rename$/;
+// The oc_path tool writes the file on set unless dryRun is true (a missing dryRun writes).
+const OC_PATH_TOOL = /(^|__)oc_path$/;
+
+// Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers it refuses.
+export function roleGuardsTool(profile, toolName) {
+  if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell') return true;
+  return profile === 'readonly' && (
+    toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
+    || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
+    || OC_PATH_TOOL.test(toolName)
+  );
+}
+
+// The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is refused
+// in both profiles, because its text is not read. The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
+// the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
+// and oc_path set unless dryRun is true.
+export function evaluateRoleToolCall(profile, toolName, toolInput) {
+  if (toolName === 'Bash' || toolName === 'Monitor') {
+    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
+  }
+  if (toolName === 'PowerShell') return refuse('PowerShell commands are not read by the role guard');
+  if (profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
+  if (profile === 'readonly' && /(^|__)ast_grep_replace$/.test(toolName) && toolInput?.dryRun === false) {
+    return refuse('ast_grep_replace with dryRun false writes files');
+  }
+  if (profile === 'readonly' && BINARY_WRITE_TOOL.test(toolName)) return refuse(`${toolName} changes the binary project or runs code`);
+  if (profile === 'readonly' && LSP_REPLACE_TOOL.test(toolName)) return refuse(`${toolName} writes source files`);
+  if (profile === 'readonly' && LSP_RENAME_TOOL.test(toolName) && toolInput?.apply === true) {
+    return refuse(`${toolName} with apply true writes source files`);
+  }
+  if (profile === 'readonly' && OC_PATH_TOOL.test(toolName) && toolInput?.action === 'set' && toolInput?.dryRun !== true) {
+    return refuse(`${toolName} set writes the file unless dryRun is true`);
+  }
+  return ALLOW;
+}
+
+// The sentence that names what the profile allows, in a refusal. omitted: the command names left out of the read-only list.
+export const roleBashAllowedSummary = (profile, omitted = new Set()) => (profile === 'readonly' ? readonlyAllowedSummary(omitted) : VERIFY_ALLOWED_SUMMARY);

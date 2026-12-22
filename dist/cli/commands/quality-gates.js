@@ -53,4 +53,3 @@ export function qualityGatesListCommand(stage, json = false, options = {}) {
 export function isQualityGateStage(value) {
     return QUALITY_GATE_STAGES.some((stage) => stage === value);
 }
-//# sourceMappingURL=quality-gates.js.map

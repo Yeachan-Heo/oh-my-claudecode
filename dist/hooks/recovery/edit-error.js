@@ -7,6 +7,7 @@
 import { EDIT_ERROR_PATTERNS, EDIT_ERROR_REMINDER, } from './constants.js';
 /**
  * Check if an output contains an edit error pattern
+ * @deprecated no replacement; removal in the next major
  */
 export function detectEditError(output) {
     const outputLower = output.toLowerCase();
@@ -23,6 +24,7 @@ export function injectEditErrorRecovery(output) {
 }
 /**
  * Handle edit error recovery
+ * @deprecated no replacement; removal in the next major
  */
 export function handleEditErrorRecovery(toolName, output) {
     if (toolName.toLowerCase() !== 'edit') {
@@ -46,6 +48,7 @@ export function handleEditErrorRecovery(toolName, output) {
 }
 /**
  * Process edit tool output and inject recovery if needed.
+ * @deprecated no replacement; removal in the next major
  */
 export function processEditOutput(toolName, output) {
     if (toolName.toLowerCase() !== 'edit') {
@@ -53,4 +56,3 @@ export function processEditOutput(toolName, output) {
     }
     return injectEditErrorRecovery(output);
 }
-//# sourceMappingURL=edit-error.js.map

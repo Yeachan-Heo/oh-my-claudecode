@@ -67,7 +67,11 @@ export interface ScaleDownOptions {
  * current work (or force kills), then removes tmux panes and updates config.
  */
 export declare function scaleDownOwned(teamName: string, cwd: string, options?: ScaleDownOptions, env?: NodeJS.ProcessEnv): Promise<ScaleDownResult | ScaleError>;
-/** Public scale facade; the owned algorithm applies the recovery exclusion under its existing lock. */
+/**
+ * Public scale facade; the owned algorithm applies the recovery exclusion under its existing lock.
+ *
+ * @deprecated No replacement; removal in the next major.
+ */
 export declare function scaleUp(teamName: string, count: number, agentType: string, tasks: Array<{
     subject: string;
     description: string;
@@ -75,7 +79,10 @@ export declare function scaleUp(teamName: string, count: number, agentType: stri
     blocked_by?: string[];
     role?: string;
 }>, cwd: string, env?: NodeJS.ProcessEnv): Promise<ScaleUpResult | ScaleError>;
-/** Public scale-down facade; force and drain behavior are delegated unchanged. */
+/**
+ * Public scale-down facade; force and drain behavior are delegated unchanged.
+ *
+ * @deprecated No replacement; removal in the next major.
+ */
 export declare function scaleDown(teamName: string, cwd: string, options?: ScaleDownOptions, env?: NodeJS.ProcessEnv): Promise<ScaleDownResult | ScaleError>;
 export declare function resolveWorkerReadyTimeoutMs(env: NodeJS.ProcessEnv): number;
-//# sourceMappingURL=scaling.d.ts.map

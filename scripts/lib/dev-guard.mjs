@@ -4,8 +4,9 @@
 // recreates a path under /dev: a deleted or replaced /dev/null breaks the whole machine. Redirects to /dev/null, /dev/zero, /dev/full,
 // /dev/random, /dev/urandom, /dev/stdout, /dev/stderr, /dev/tty, /dev/fd/N, /dev/tcp/... and /dev/udp/..., reads from /dev and /dev as
 // the source of cp, install and ln stay allowed (/dev/stdin, other terminals and serial ports are refused: a write can reach something real).
-// It reads the tokens of tokenizeBash. A text the tokenizer cannot read to its end (a nest past MAX_NESTING, an ambiguous arithmetic end, or an
-// ambiguous here-document delimiter), and a nested shell text that it cannot read to its end, is refused whole, as the git guard refuses it. An unquoted ${...} with a '<(' or '>(' in it is one of these ambiguous ends, labelled as the arithmetic one. A redirection operator that a backslash-newline splits is refused with the delimiter label. Every function is fail-open at the call site: the hook catches anything thrown.
+// It reads the tokens of tokenizeBash. A text the tokenizer cannot read to its end (a nest past MAX_NESTING, an ambiguous arithmetic end,
+// an ambiguous here-document delimiter, or a nested here-document whose body was not read), and a nested shell text that it cannot read to
+// its end, is refused whole, as the git guard refuses it. An unquoted ${...} with a '<(' or '>(' in it is one of these ambiguous ends, labelled as the arithmetic one. A redirection operator that a backslash-newline splits is refused with the delimiter label. Every function is fail-open at the call site: the hook catches anything thrown.
 //
 // Recognized: every simple command of a list (; && || | |& & newline), ( ) { } $( ) ` ` <( ), bash -c and sh -c (any shell, -lc too),
 // eval with literal arguments, a script given to a shell as here-document or here-string, ssh with a remote command, and the
@@ -31,7 +32,8 @@
 
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { posix } from 'node:path';
-import { tokenizeBash } from './shell-checks.mjs'; // import cycle: tokenizeBash is only called at run time, never while the modules load
+import { tokenizeBash } from './shell-parse.mjs';
+import { envSplitText } from './shell-options.mjs';
 import { DEV_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
 
 export const DEV_GUARD_CLASS = 'dev-path';
@@ -216,14 +218,10 @@ const DEV_LEADING = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 'whil
 const baseName = (value) => String(value).replace(/\/+$/, '').split('/').pop();
 const isAssignment = (value) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(value);
 
-// The text of env -S as the shell parser should read it: env turns a backslash and underscore into a separator of arguments (inside quotes
-// the blank stays in its argument, which the parser keeps in one word as well, so the quotes need no tracking).
-const envSplitText = (text) => text.replace(/\\(.)/gs, (pair, c) => (c === '_' ? ' ' : pair));
-
 // [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace }, or null when nothing is left.
 // xargs: the command is fed by a pipe; replace: the replace string of xargs -I, -i or --replace. env -S TEXT is a command line of its own: it
 // comes back as eval with TEXT followed by the remaining arguments, but when TEXT starts with an option or with time (a program to env) its words go through env's options again.
-function devUnwrap(values, keywords = new Set()) { // keywords: indexes of the words that are a plain unquoted time at the start of a pipeline
+export function devUnwrap(values, keywords = new Set()) { // keywords: indexes of the words that are a plain unquoted time at the start of a pipeline
   let at = 0;
   let keyword = true; // still at the start of the command, where time is the keyword of the shell (only -p and -- follow it)
   let xargs = false;
@@ -285,7 +283,7 @@ function devUnwrap(values, keywords = new Set()) { // keywords: indexes of the w
   }
 }
 
-function sedInPlaceFiles(args) {
+export function sedInPlaceFiles(args) {
   let inPlace = false;
   let scripted = false;
   let literal = false;
@@ -311,7 +309,7 @@ function sedInPlaceFiles(args) {
   return inPlace ? (scripted ? operands : operands.slice(1)) : [];
 }
 
-function perlInPlaceFiles(args) {
+export function perlInPlaceFiles(args) {
   let inPlace = false;
   let scripted = false;
   let literal = false;
@@ -335,7 +333,7 @@ function perlInPlaceFiles(args) {
 // (each pair is [option, value, index of the word that holds the option]; shortValue: letters; longValue: names or a predicate; shortAttached: letters with an optional argument, which is only ever attached, so
 // the rest of the cluster after them is their value and not further options). Under- or over-consuming a value only matters when it hides or
 // shows a /dev path.
-function parseGetopt(args, shortValue = '', longValue = [], shortAttached = '') {
+export function parseGetopt(args, shortValue = '', longValue = [], shortAttached = '') {
   const shorts = [];
   const longs = [];
   const operands = [];
@@ -861,13 +859,17 @@ export function findDevPathChange(tokenized) {
 }
 
 // The label of a text the tokenizer cannot read to its end, the labels of the git guard: a nest past MAX_NESTING, or an arithmetic end that bash
-// may read two ways or cannot end, or a here-document delimiter whose ANSI-C escapes do not decode (what: '<<'). Such a text is refused
-// whole: the part the tokenizer did not read may hold a write under /dev. A redirection operator that a backslash-newline splits is refused with the delimiter label.
+// may read two ways or cannot end, or a here-document delimiter whose ANSI-C escapes do not decode (what: '<<'), or a nested here-document
+// body the tokenizer did not read. Such a text is refused whole: the part the tokenizer did not read may hold a write under /dev. A redirection
+// operator that a backslash-newline splits is refused with the delimiter label.
 function unreadLabel(parsed) {
   const e = parsed.errors.find((x) => x.kind === 'too-deep' || x.kind === 'ambiguous');
-  if (!e) return null;
-  if (e.kind === 'too-deep') return 'nest too deep to inspect';
-  return e.what === '<<' ? 'ambiguous here-document delimiter to inspect' : 'ambiguous arithmetic end to inspect';
+  if (e) {
+    if (e.kind === 'too-deep') return 'nest too deep to inspect';
+    return e.what === '<<' ? 'ambiguous here-document delimiter to inspect' : 'ambiguous arithmetic end to inspect';
+  }
+  if (parsed.heredocs.some((h) => h.unread)) return 'unread nested here-document body to inspect';
+  return null;
 }
 
 function unreadReason(label) {

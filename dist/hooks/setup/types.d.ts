@@ -22,4 +22,3 @@ export interface HookOutput {
         additionalContext: string;
     };
 }
-//# sourceMappingURL=types.d.ts.map

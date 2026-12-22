@@ -22,13 +22,14 @@ import { checkPanelQuotaStatus, checkRateLimitStatus, formatRateLimitStatus, isR
 import { isTmuxAvailable, scanForBlockedPanes, revalidateBlockedPanes, sendResumeSequence, formatBlockedPanesSummary, isHerdrDetectorEnabled, scanForBlockedHerdrPanes, revalidateBlockedHerdrPanes, sendHerdrResumeSequence, panelQuotaTmux, } from './tmux-detector.js';
 import { runDaemonPanelQuotaPass } from './panel-quota-wait.js';
 import { isHerdrPaneId } from '../../team/tmux-session.js';
+import { DEFAULT_POLL_INTERVAL_SECONDS, } from './types.js';
 import { isProcessAlive } from '../../platform/index.js';
 import { createInitialState, getUsageProfileHash, scopeStateToCurrentUsageProfile, shouldResumeBlockedPanesOnStatusChange, } from './daemon-state.js';
 // ESM compatibility: __filename is not available in ES modules
 const __filename = fileURLToPath(import.meta.url);
 /** Default configuration */
 const DEFAULT_CONFIG = {
-    pollIntervalMs: 60 * 1000, // 1 minute
+    pollIntervalMs: DEFAULT_POLL_INTERVAL_SECONDS * 1000,
     paneLinesToCapture: 15,
     verbose: false,
     stateFilePath: getGlobalOmcStatePath('rate-limit-daemon.json'),
@@ -758,4 +759,3 @@ export async function pollLoopWithConfigFile(configPath) {
     catch { /* ignore cleanup errors */ }
     await pollLoop(config);
 }
-//# sourceMappingURL=daemon.js.map

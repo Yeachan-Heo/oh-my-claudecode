@@ -10,4 +10,3 @@
 export { ContextCollector, contextCollector } from './collector.js';
 // Injector functions
 export { injectPendingContext, injectContextIntoText, createContextInjectorHook, } from './injector.js';
-//# sourceMappingURL=index.js.map

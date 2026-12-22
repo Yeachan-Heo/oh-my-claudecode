@@ -88,7 +88,7 @@ interface LockFileSnapshot {
 // ============================================================================
 
 export interface SessionMapping {
-  platform: "discord-bot" | "telegram" | "slack-bot";
+  platform: "discord-bot" | "telegram" | "slack-bot" | "feishu";
   messageId: string;
   sessionId: string;
   tmuxPaneId: string;
@@ -339,6 +339,13 @@ export function registerMessage(mapping: SessionMapping): boolean {
       candidate.tmuxPaneId === mapping.tmuxPaneId,
     );
     if (existing) return true;
+
+    // The first write creates the primary file, and reads stop at the first
+    // existing path. Carry legacy mappings over, or they would disappear.
+    if (!existsSync(getRegistryPath())) {
+      rewriteRegistryUnsafe([...readAllMappingsUnsafe(), mapping]);
+      return true;
+    }
 
     const line = JSON.stringify(mapping) + '\n';
     const fd = openSync(

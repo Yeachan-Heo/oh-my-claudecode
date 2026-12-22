@@ -6,4 +6,3 @@
  * Adapted from oh-my-opencode's preemptive-compaction hook.
  */
 export {};
-//# sourceMappingURL=types.js.map

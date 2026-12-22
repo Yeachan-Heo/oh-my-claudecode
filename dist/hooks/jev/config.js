@@ -1,11 +1,17 @@
 /**
  * Jev config: env contract per issue-3669 "Implementation Decisions".
  *
- * - TYPESAFE_API_KEY: authenticates Jev calls (necessary but not sufficient)
+ * - TYPESAFE_API_KEY: authenticates Jev calls (necessary but not sufficient).
+ *   Not needed, and never sent, when OMC_JEV_ENDPOINT is a literal loopback
+ *   address (127.0.0.1 or [::1]); `localhost` counts as a remote address
  * - OMC_JEV=off: master switch, disables every point even with a key
  * - OMC_JEV=<point[,point...]>: explicit per-point opt-in; only these points
- *   run. Unset = no points enabled — a key alone sends nothing anywhere
+ *   (and the points of OMC_JEV_PROFILE) run. Unset = no points enabled unless OMC_JEV_PROFILE is set — a key alone sends nothing anywhere
  *   (zero egress by default, per the owner's data-egress review of #4058)
+ * - OMC_JEV_PROFILE=evidenced|all-shadow: opts a set of points in, in shadow
+ *   (profilePoints in scripts/lib/jev-points.mjs). The OMC_JEV entries decide the
+ *   points they name, so they come after it. An unknown name adds no points.
+ *   A key or a literal loopback endpoint is still required. No profile enables active.
  * - OMC_JEV_TIMEOUT_MS: per-call timeout, default 2000 (measured single-question
  *   round-trips are 465-605 ms, so a sub-second default degrades every call)
  * - OMC_JEV_MAX_REQUESTS: per-process request cap (0/absent = unlimited)
@@ -24,7 +30,11 @@
  *   ignore OMC_JEV_EXCERPT_CHARS; set the point's own variable to change them.
  * - OMC_JEV_ENDPOINT: address of the Jev API (default JEV_DEFAULT_ENDPOINT);
  *   base URL overlay for stub servers and tests. TYPESAFE_API_KEY is sent as
- *   a bearer token.
+ *   a bearer token, except to a literal loopback address (no key is sent there).
+ * - OMC_JEV_MODEL: model named in the request body, default the `jev-latest`
+ *   alias. Surrounding whitespace is trimmed; absent or empty asks for the
+ *   default. Pin a version instead of the alias when a threshold is tuned to
+ *   one version.
  * - OMC_JEV_LOG_DIR: directory of the Jev logs, default state/jev under the
  *   state root; the hook scripts write their own logs there too
  * - OMC_JEV_LOG_MAX_MB: size limit in MiB of each Jev log file; a larger
@@ -51,7 +61,10 @@
  * naming the point). Unknown point names are ignored.
  */
 import { join } from 'node:path';
+import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from '../../../scripts/lib/jev-points.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
+import { JEV_MODEL } from './client.js';
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 const DEFAULT_TIMEOUT_MS = 2000;
 const DEFAULT_EXCERPT_CHARS = 200;
@@ -63,11 +76,12 @@ export const ACTIVATED_POINTS = new Set();
 /**
  * Points that `all` and `all:active` never enable: they send more than the
  * bounded excerpts of the other points (`compaction` sends tool results and
- * user messages from the conversation), so each needs its own entry in
- * OMC_JEV. Mirror of NAMED_ONLY_POINTS in scripts/jev-resolve.mjs.
+ * user messages from the conversation), or are asked outside the hooks' own
+ * judgment path (`delegation` of a coordinator session, `session-routing` of
+ * scripts/jev-session.mjs), so each needs its own entry in OMC_JEV.
  */
-export const NAMED_ONLY_POINTS = new Set(['compaction']);
-export function parseJevConfig(env = process.env) {
+export const NAMED_ONLY_POINTS = new Set(REGISTRY_NAMED_ONLY_POINTS);
+export function parseJevCore(env = process.env) {
     const raw = env.OMC_JEV?.trim();
     const masterOff = raw === 'off';
     const points = new Set();
@@ -76,6 +90,12 @@ export function parseJevConfig(env = process.env) {
     const shadowPoints = new Set();
     let allPoints = false;
     let activateAll = false;
+    // The profile opts its points in, in shadow, before the OMC_JEV entries: an entry naming one of them decides it.
+    const profile = env.OMC_JEV_PROFILE?.trim() || null;
+    const profileNames = profile === null ? undefined : profilePoints(profile);
+    if (!masterOff)
+        for (const name of profileNames ?? [])
+            points.add(name);
     if (raw && raw !== 'off') {
         for (const entry of raw.split(',')) {
             const token = entry.trim();
@@ -83,6 +103,8 @@ export function parseJevConfig(env = process.env) {
                 continue;
             const colon = token.lastIndexOf(':');
             const name = colon === -1 ? token : token.slice(0, colon);
+            if (name === 'intent')
+                continue;
             const isActive = colon !== -1 && token.slice(colon + 1) === 'active';
             const isOff = colon !== -1 && token.slice(colon + 1).trim().toLowerCase() === 'off';
             const isShadow = colon !== -1 && token.slice(colon + 1) === 'shadow';
@@ -117,13 +139,6 @@ export function parseJevConfig(env = process.env) {
             }
         }
     }
-    const pointExcerptChars = {};
-    for (const [key, value] of Object.entries(env)) {
-        const match = /^OMC_JEV_EXCERPT_CHARS_([A-Z0-9_]+)$/.exec(key);
-        const parsed = match ? positiveInt(value, 0) : 0;
-        if (match && parsed > 0)
-            pointExcerptChars[match[1]] = parsed;
-    }
     return {
         apiKey: env.TYPESAFE_API_KEY || null,
         masterOff,
@@ -133,12 +148,32 @@ export function parseJevConfig(env = process.env) {
         offPoints,
         shadowPoints,
         activateAll,
+        profile,
+        profileKnown: profileNames !== undefined,
+        endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
+    };
+}
+/**
+ * The whole configuration of the hooks and of `omc jev status`; the log directory defaults to the project's state.
+ * `warn` receives the notice that the legacy and the centralized state directory both exist (getOmcRoot). Hooks keep the
+ * default; the Jev commands pass a sink that checks the notice against the API key.
+ */
+export function parseJevConfig(env = process.env, warn) {
+    const pointExcerptChars = {};
+    for (const [key, value] of Object.entries(env)) {
+        const match = /^OMC_JEV_EXCERPT_CHARS_([A-Z0-9_]+)$/.exec(key);
+        const parsed = match ? positiveInt(value, 0) : 0;
+        if (match && parsed > 0)
+            pointExcerptChars[match[1]] = parsed;
+    }
+    return {
+        ...parseJevCore(env),
         timeoutMs: positiveInt(env.OMC_JEV_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, MAX_TIMER_DELAY_MS),
         maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
         excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
         pointExcerptChars,
-        endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
-        logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(), 'state', 'jev'),
+        model: (env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL,
+        logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
         logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
         logContext: isJevLogContextEnabled(env),
     };
@@ -155,18 +190,10 @@ export function parseJevConfig(env = process.env) {
  * characters). task-size, skill-trigger and intent judge the user's prompt and
  * learner-extraction the assistant message; a 200-character cut keeps only
  * the opening of either. learner-extraction uses the same 2000 characters as
- * loop-continuation. Mirror of POINT_DEFAULT_EXCERPT_CHARS in scripts/jev-resolve.mjs
- * and DEFAULT_EXCERPT_CHARS in hooks/jev-compaction.mjs.
+ * loop-continuation. The values are the registry's (scripts/lib/jev-points.mjs), which
+ * hooks/jev-compaction.mjs and scripts/jev-resolve.mjs read as well.
  */
-export const POINT_DEFAULT_EXCERPT_CHARS = {
-    'model-routing': 12000,
-    'task-size': 4000,
-    'skill-trigger': 1000,
-    intent: 1000,
-    'learner-extraction': 2000,
-    'loop-continuation': 2000,
-    compaction: 4000,
-};
+export const POINT_DEFAULT_EXCERPT_CHARS = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 /**
  * Excerpt limit for one point: its own variable, else the point's default
  * (POINT_DEFAULT_EXCERPT_CHARS: model-routing, task-size, skill-trigger, intent, learner-extraction, loop-continuation, compaction), else OMC_JEV_EXCERPT_CHARS.
@@ -196,9 +223,12 @@ export function isJevLogContextEnabled(env = process.env) {
 export function isJevStateOmitIdsEnabled(env = process.env) {
     return ['1', 'true'].includes(String(env.OMC_JEV_STATE_OMIT_IDS ?? '').trim().toLowerCase());
 }
-/** Master gate: is Jev enabled at all, independent of per-point state? */
+/**
+ * Master gate: is Jev enabled at all, independent of per-point state? A key
+ * enables it, and so does a literal loopback endpoint, which needs no key.
+ */
 export function isJevEnabled(config) {
-    return config.apiKey !== null && !config.masterOff;
+    return (config.apiKey !== null || isLoopbackJevEndpoint(config.endpoint)) && !config.masterOff;
 }
 /**
  * Tri-state for one point: off | shadow | active.
@@ -209,7 +239,8 @@ export function isJevEnabled(config) {
 export function pointState(point, config, activated = ACTIVATED_POINTS) {
     if (!isJevEnabled(config))
         return 'off';
-    if (config.offPoints.has(point))
+    // Retired (#5039): `all` must not switch it on either.
+    if (point === 'intent' || config.offPoints.has(point))
         return 'off';
     const namedOnly = NAMED_ONLY_POINTS.has(point);
     if ((namedOnly || !config.allPoints) && !config.points.has(point))
@@ -233,7 +264,8 @@ export function boundExcerpts(value, max) {
         return value.map((item) => boundExcerpts(item, max));
     }
     if (value !== null && typeof value === 'object') {
-        const out = {};
+        // State keys are data: no prototype, so a key such as __proto__ stays an entry of its own.
+        const out = Object.create(null);
         for (const [key, val] of Object.entries(value)) {
             out[key] = boundExcerpts(val, max);
         }
@@ -247,4 +279,3 @@ function positiveInt(raw, fallback, max = Number.MAX_SAFE_INTEGER) {
     const parsed = Number(raw);
     return Number.isSafeInteger(parsed) && parsed <= max ? parsed : fallback;
 }
-//# sourceMappingURL=config.js.map

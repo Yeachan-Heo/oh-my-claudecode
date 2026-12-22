@@ -102,6 +102,8 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(p.rescue).toEqual({ mode: 'off', threshold: 2, advisorLimit: 2 });
     expect(p.guard.blockedCommands).toContain('provider-worker');
     expect(p.guard.blockedCommands).toContain('provider-slot-hold');
+    // The local service command stops the model server of every worker of the profile: a worker must not run it.
+    expect(p.guard.blockedCommands).toContain('provider-local-service');
   });
 
   it('tuned non-default values are fixtures: a profile with them loads and keeps them', () => {
@@ -130,7 +132,7 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(profile.testBaseUrl({ OMC_PROVIDER_BASE_URL: 'http://127.0.0.1:9', OMC_PROVIDER_API_KEY_FILE: '/fixture/k' })).toBe('http://127.0.0.1:9');
     const loaded = profile.loadProfile({ ...env, OMC_PROVIDER_BASE_URL: 'http://localhost:9', OMC_PROVIDER_API_KEY_FILE: '/fixture/k' });
     expect(loaded.profile.baseUrl).toBe('http://localhost:9');
-    expect(loaded.profile.apiKey).toEqual({ file: '/fixture/k' });
+    expect(profile.accountsOf(loaded.profile)).toEqual([{ id: 'default', label: 'default', type: 'api-key', key: { file: '/fixture/k' } }]);
   });
 
   it('a profile base URL without a loopback restriction is accepted from the file', () => {
@@ -201,7 +203,7 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
   it('expands ~ in path fields', () => {
     const { env } = writeProfile(join(tmp.dir, 'tilde'), { apiKey: { file: '~/fixture-key' }, stateDir: '~/fixture-state' });
     const loaded = profile.loadProfile(env);
-    expect(loaded.profile.apiKey.file).toBe(join(homedir(), 'fixture-key'));
+    expect(profile.accountsOf(loaded.profile)[0].key.file).toBe(join(homedir(), 'fixture-key'));
     expect(loaded.profile.stateDir).toBe(join(homedir(), 'fixture-state'));
   });
 
@@ -249,5 +251,38 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(errorOf(() => profile.loadProfile(env)).unconfigured).toBe(true);
     expect(existsSync(join(home, '.config'))).toBe(false);
     expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('provider profile: the batch block', () => {
+  let tmp;
+  beforeAll(() => {
+    tmp = makeTmp('provider-profile-batch-');
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+
+  it('defaults the batch block to nulls when the profile has none', () => {
+    const { env } = writeProfile(join(tmp.dir, 'none'));
+    expect(profile.loadProfile(env).profile.batch).toEqual({ baseUrl: null, wireApi: null, apiKeyEnv: null });
+  });
+
+  it('refuses a plain http batch.baseUrl for a remote host, since the key is sent there, and names the field', () => {
+    const { env } = writeProfile(join(tmp.dir, 'remote'), { batch: { baseUrl: 'http://proxy.example', wireApi: 'anthropic-batches' } });
+    expect(codeOf(() => profile.loadProfile(env))).toMatchObject({ code: 'bad_field', exit: 2 });
+    expect(errorOf(() => profile.loadProfile(env)).message).toContain('batch.baseUrl');
+  });
+
+  it('accepts an http batch.baseUrl for a loopback host', () => {
+    const { env } = writeProfile(join(tmp.dir, 'loopback'), { batch: { baseUrl: 'http://127.0.0.1:8080', wireApi: 'anthropic-batches' } });
+    expect(profile.loadProfile(env).profile.batch.baseUrl).toBe('http://127.0.0.1:8080');
+  });
+
+  it('refuses a non-string batch.wireApi and an empty batch.apiKeyEnv', () => {
+    const numeric = writeProfile(join(tmp.dir, 'wire-number'), { batch: { wireApi: 3 } });
+    expect(codeOf(() => profile.loadProfile(numeric.env))).toMatchObject({ code: 'bad_field', exit: 2 });
+    const empty = writeProfile(join(tmp.dir, 'key-empty'), { batch: { apiKeyEnv: '' } });
+    expect(codeOf(() => profile.loadProfile(empty.env))).toMatchObject({ code: 'bad_field', exit: 2 });
   });
 });

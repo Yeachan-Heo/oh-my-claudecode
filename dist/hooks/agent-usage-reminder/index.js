@@ -15,6 +15,7 @@ import { TARGET_TOOLS, AGENT_TOOLS, REMINDER_MESSAGE } from './constants.js';
 // Re-export types and utilities
 export { loadAgentUsageState, saveAgentUsageState, clearAgentUsageState } from './storage.js';
 export { TARGET_TOOLS, AGENT_TOOLS, REMINDER_MESSAGE } from './constants.js';
+/** @deprecated no replacement; removal in the next major */
 export function createAgentUsageReminderHook() {
     const sessionStates = new Map();
     function getOrCreateState(sessionID) {
@@ -86,4 +87,3 @@ export function createAgentUsageReminderHook() {
         event: eventHandler,
     };
 }
-//# sourceMappingURL=index.js.map

@@ -146,4 +146,3 @@ export function expandCommands(commands) {
         .map(({ name, args }) => expandCommand(name, args))
         .filter((c) => c !== null);
 }
-//# sourceMappingURL=index.js.map

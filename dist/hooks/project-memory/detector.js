@@ -69,7 +69,7 @@ async function detectTechStack(projectRoot) {
         }
     }
     // Prioritize lockfile-based package managers over generic ones
-    const lockfileManagers = ['pnpm', 'yarn', 'cargo', 'poetry', 'pipenv', 'bundler', 'composer', 'go'];
+    const lockfileManagers = ['pnpm', 'yarn', 'bun', 'cargo', 'poetry', 'pipenv', 'bundler', 'composer', 'go'];
     const lockfileMatch = packageManagerHints.find(pm => lockfileManagers.includes(pm));
     packageManager = lockfileMatch || packageManagerHints[0] || null;
     // Detect frameworks from package.json
@@ -123,23 +123,25 @@ async function detectBuildInfo(projectRoot) {
             else if (await fileExists(path.join(projectRoot, 'yarn.lock'))) {
                 pm = 'yarn';
             }
-            else if (await fileExists(path.join(projectRoot, 'bun.lockb'))) {
+            else if (await fileExists(path.join(projectRoot, 'bun.lock')) ||
+                await fileExists(path.join(projectRoot, 'bun.lockb'))) {
                 pm = 'bun';
             }
             // Store all scripts
             Object.assign(scripts, pkgScripts);
-            // Extract common commands
+            // Bun's built-in build and test commands take precedence over package scripts.
+            const run = pm === 'bun' || pm === 'npm' ? `${pm} run` : pm;
             if (pkgScripts.build) {
-                buildCommand = `${pm} ${pm === 'npm' ? 'run ' : ''}build`;
+                buildCommand = `${run} build`;
             }
             if (pkgScripts.test) {
-                testCommand = `${pm} test`;
+                testCommand = pm === 'npm' ? 'npm test' : `${run} test`;
             }
             if (pkgScripts.lint) {
-                lintCommand = `${pm} ${pm === 'npm' ? 'run ' : ''}lint`;
+                lintCommand = `${run} lint`;
             }
             if (pkgScripts.dev || pkgScripts.start) {
-                devCommand = `${pm} ${pm === 'npm' ? 'run ' : ''}${pkgScripts.dev ? 'dev' : 'start'}`;
+                devCommand = `${run} ${pkgScripts.dev ? 'dev' : 'start'}`;
             }
         }
         catch (_error) {
@@ -507,4 +509,3 @@ async function detectGitBranch(projectRoot) {
     }
     return null;
 }
-//# sourceMappingURL=detector.js.map

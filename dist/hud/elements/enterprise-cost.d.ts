@@ -13,4 +13,3 @@ import type { RateLimits } from '../types.js';
  * Returns null when enterpriseSpentUsd is undefined (API error / no data).
  */
 export declare function renderEnterpriseCost(limits: RateLimits | null | undefined, stale?: boolean): string | null;
-//# sourceMappingURL=enterprise-cost.d.ts.map

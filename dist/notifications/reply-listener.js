@@ -1,7 +1,7 @@
 /**
  * Reply Listener Daemon
  *
- * Background daemon that polls Discord and Telegram for replies to notification messages,
+ * Background daemon that polls Discord, Telegram and Feishu/Lark for replies to notification messages,
  * listens for Slack messages via Socket Mode, sanitizes input, verifies the target pane,
  * and injects reply text via sendToPane().
  *
@@ -34,6 +34,7 @@ import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 import { parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import { getProcessStartIdentity, isProcessAlive, isProcessIdentityLive, terminateOwnedProcessTree, } from "../platform/index.js";
+import { FeishuApiError, getTenantToken, invalidateTenantToken, listMessages, sendText as sendFeishuText, } from "./feishu.js";
 import { validateSlackMessage, } from "./slack-socket.js";
 // ESM compatibility: __filename is not available in ES modules
 const __filename = fileURLToPath(import.meta.url);
@@ -980,9 +981,189 @@ async function pollTelegram(config, state, rateLimiter) {
         log(`Telegram polling error: ${state.lastError}`);
     }
 }
-// ============================================================================
-// Main Daemon Loop
-// ============================================================================
+/**
+ * Poll the Feishu or Lark group for replies and inject them.
+ *
+ * A reply is taken only from an authorized open_id, only when it mentions the bot, and only when it replies
+ * to a message the session registry maps to a pane (platform "feishu"). The first run sets the cursor to now
+ * and injects nothing from history.
+ *
+ * @internal Exported for testing only.
+ */
+export async function pollFeishu(config, state, rateLimiter) {
+    const { feishuAppId, feishuAppSecret, feishuChatId } = config;
+    if (!feishuAppId || !feishuAppSecret || !feishuChatId) {
+        return;
+    }
+    // Fail-closed: with no authorized sender nothing is read
+    if ((config.authorizedFeishuOpenIds ?? []).length === 0) {
+        return;
+    }
+    const target = {
+        appId: feishuAppId,
+        appSecret: feishuAppSecret,
+        chatId: feishuChatId,
+        domain: config.feishuDomain ?? "feishu",
+    };
+    try {
+        const cursorMs = state.feishuLastCreateTimeMs;
+        if (cursorMs == null) {
+            state.feishuLastCreateTimeMs = Date.now();
+            state.feishuLastMessageIds = [];
+            writeDaemonState(state);
+            return;
+        }
+        const messages = await fetchFeishuMessages(target, Math.floor(cursorMs / 1000));
+        let cursor = cursorMs;
+        let seenIds = state.feishuLastMessageIds ?? [];
+        for (const msg of messages) {
+            const createMs = Number(msg.create_time);
+            if (!Number.isFinite(createMs))
+                continue;
+            if (createMs < cursor || (createMs === cursor && seenIds.includes(msg.message_id)))
+                continue;
+            // AT-MOST-ONCE: the cursor is saved before the message is acted on
+            if (createMs > cursor) {
+                cursor = createMs;
+                seenIds = [msg.message_id];
+            }
+            else {
+                seenIds = [...seenIds, msg.message_id];
+            }
+            state.feishuLastCreateTimeMs = cursor;
+            state.feishuLastMessageIds = seenIds;
+            writeDaemonState(state);
+            await handleFeishuMessage(msg, config, target, state, rateLimiter);
+        }
+    }
+    catch (error) {
+        state.errors++;
+        state.lastError = redactTokens(error instanceof Error ? error.message : String(error));
+        log(`Feishu polling error: ${state.lastError}`);
+    }
+}
+/**
+ * Read the chat history from startTimeSec (seconds), oldest first, following the pages. When Feishu rejects the
+ * token the token is fetched again and the read is repeated once; a second rejection is an error.
+ */
+async function fetchFeishuMessages(target, startTimeSec) {
+    const readAll = async () => {
+        const token = await getTenantToken({
+            fetch,
+            appId: target.appId,
+            appSecret: target.appSecret,
+            domain: target.domain,
+            now: Date.now(),
+        });
+        const messages = [];
+        let pageToken;
+        do {
+            const page = await listMessages({
+                domain: target.domain,
+                chatId: target.chatId,
+                startTimeSec,
+                pageToken,
+                token,
+            });
+            messages.push(...page.items);
+            pageToken = page.hasMore ? page.pageToken : undefined;
+        } while (pageToken);
+        return messages;
+    };
+    try {
+        return await readAll();
+    }
+    catch (error) {
+        if (!(error instanceof FeishuApiError) || !error.invalidToken)
+            throw error;
+        invalidateTenantToken(target.appId, target.domain);
+        return readAll();
+    }
+}
+/** Confirmation text sent to the Feishu chat after a reply was injected */
+const FEISHU_INJECTED_CONFIRMATION = "Injected into Claude Code session.";
+/** The text of a Feishu text message without the `@_user_N` placeholders of mentions; null when it is not text. */
+function parseFeishuText(content) {
+    if (!content)
+        return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(content);
+    }
+    catch {
+        return null;
+    }
+    const text = parsed?.text;
+    if (typeof text !== "string")
+        return null;
+    return text.replace(/@_user_\d+/g, "").trim();
+}
+async function handleFeishuMessage(msg, config, target, state, rateLimiter) {
+    const senderId = msg.sender?.id;
+    if (!senderId || !(config.authorizedFeishuOpenIds ?? []).includes(senderId)) {
+        return;
+    }
+    // Only messages that mention the bot are taken (see pollFeishu)
+    if (!Array.isArray(msg.mentions) || msg.mentions.length === 0) {
+        return;
+    }
+    // Filter: a reply to a message the registry maps to a pane
+    if (msg.msg_type !== "text" || !msg.parent_id) {
+        return;
+    }
+    const mapping = lookupByMessageId("feishu", msg.parent_id);
+    if (!mapping) {
+        return;
+    }
+    const text = parseFeishuText(msg.body?.content);
+    if (!text) {
+        return;
+    }
+    // Approval-gate replies resolve the gate instead of injecting a pane
+    if (mapping.approvalRef) {
+        const decision = handleApprovalReply(mapping.approvalRef, text, "feishu");
+        if (decision === null) {
+            log(`Feishu reply on approval message ${msg.parent_id} was not a decision; ignored`);
+        }
+        return;
+    }
+    if (!rateLimiter.canProceed()) {
+        log(`WARN: Rate limit exceeded, dropping Feishu message ${msg.message_id}`);
+        state.errors++;
+        return;
+    }
+    // The envelope names the sender, the chat and the send time; injectReply applies sanitizeReplyInput
+    const sentAt = new Date(Number(msg.create_time)).toISOString();
+    const envelope = `[Feishu | ${senderId} | ${msg.chat_id} | ${sentAt}] ${text}`;
+    const success = await injectReply(mapping.tmuxPaneId, envelope, "feishu", config, mapping);
+    if (!success) {
+        state.errors++;
+        return;
+    }
+    state.messagesInjected++;
+    // Confirmation (non-critical, one attempt)
+    try {
+        const token = await getTenantToken({
+            fetch,
+            appId: target.appId,
+            appSecret: target.appSecret,
+            domain: target.domain,
+            now: Date.now(),
+        });
+        await sendFeishuText({
+            domain: target.domain,
+            chatId: target.chatId,
+            text: FEISHU_INJECTED_CONFIRMATION,
+            token,
+        });
+    }
+    catch (e) {
+        if (e instanceof FeishuApiError && e.invalidToken) {
+            invalidateTenantToken(target.appId, target.domain);
+        }
+        log(`WARN: Failed to send Feishu confirmation: ${redactTokens(e instanceof Error ? e.message : String(e))}`);
+    }
+}
 /** Prune stale registry entries every hour */
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 /**
@@ -1129,6 +1310,7 @@ async function pollLoop() {
             // Poll platforms sequentially (shared state, avoid race conditions)
             await pollDiscord(config, state, rateLimiter);
             await pollTelegram(config, state, rateLimiter);
+            await pollFeishu(config, state, rateLimiter);
             // Periodic prune (every hour)
             if (Date.now() - lastPruneAt > PRUNE_INTERVAL_MS) {
                 try {
@@ -1454,4 +1636,3 @@ export { SlackConnectionStateTracker } from "./slack-socket.js";
 export { RateLimiter };
 // Export pollLoop for use by the daemon subprocess
 export { pollLoop };
-//# sourceMappingURL=reply-listener.js.map

@@ -5,7 +5,6 @@
  * - Exa: AI-powered web search
  * - Context7: Official documentation lookup
  * - Playwright: Browser automation
- * - Filesystem: Sandboxed file system access
  * - Memory: Persistent knowledge graph
  */
 /**
@@ -37,16 +36,6 @@ export function createPlaywrightServer() {
     return {
         command: 'npx',
         args: ['-y', '@playwright/mcp@latest']
-    };
-}
-/**
- * Filesystem MCP Server - Extended file operations
- * Provides additional file system capabilities
- */
-export function createFilesystemServer(allowedPaths) {
-    return {
-        command: 'npx',
-        args: ['-y', '@modelcontextprotocol/server-filesystem', ...allowedPaths]
     };
 }
 /**
@@ -87,4 +76,3 @@ export function toSdkMcpFormat(servers) {
     }
     return result;
 }
-//# sourceMappingURL=servers.js.map

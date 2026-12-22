@@ -33,4 +33,3 @@ export declare function tokenize(text: string): string[];
  * @returns Matching pages with snippets, sorted by relevance
  */
 export declare function queryWiki(root: string, queryText: string, options?: WikiQueryOptions): WikiQueryMatch[];
-//# sourceMappingURL=query.d.ts.map

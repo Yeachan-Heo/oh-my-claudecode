@@ -1,0 +1,17 @@
+---
+title: "main - proof"
+---
+flowchart TD
+  b0("score c = 1")
+  b1("×3 (red, green, blue)<br/>────────<br/>Proven")
+  b0 -->|"red, green, blue"| b1
+  subgraph lg ["Legend"]
+    lg0["Theorem"]
+    lg1["Folded branches (same steps)"]
+  end
+  classDef goalRoot fill:#e8f2ff,stroke:#1680f3,stroke-width:2px,color:#0d4ea6
+  classDef folded fill:#f3ecff,stroke:#8b5cf6,stroke-width:1.5px,color:#5b21b6
+  class b0 goalRoot
+  class b1 folded
+  class lg0 goalRoot
+  class lg1 folded

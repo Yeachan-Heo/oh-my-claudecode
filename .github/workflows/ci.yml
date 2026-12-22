@@ -30,7 +30,9 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # Nothing here loads better-sqlite3. On Node 20 `npm ci` spends about a minute on it (12.10+ ships no
+          # Node 20 prebuild); the Node 20 test and build jobs keep that install path tested.
+          node-version: '24'
           cache: 'npm'
 
       - name: Install dependencies
@@ -132,6 +134,7 @@ jobs:
           src/hooks/project-memory/__tests__/hot-path-tracker.test.ts
           src/hooks/rules-injector/finder-github-instructions.test.ts
           src/__tests__/windows-prompt-hook-runner.test.ts
+          src/__tests__/provider/advisor.test.mjs
           src/__tests__/run-cjs-generic-timeout.test.ts
           src/__tests__/run-cjs-windows-stdio-contract.test.ts
           src/__tests__/release-boundary.test.ts
@@ -150,6 +153,41 @@ jobs:
           npx vitest run --fileParallelism=false
           src/lib/__tests__/atomic-write.test.ts
           -t "legacy.*lock"
+
+  native-fusion:
+    name: Native fusion (Node ${{ matrix.node }}, ${{ matrix.os }})
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+        node: ['20', '24']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check native capability coverage
+        run: npm run check:native-fusion
+
+      - name: Check native guidance projections
+        run: npm run native-guidance:check
+
+      - name: Run deterministic native Node tests
+        run: npm run test:native-fusion
+
+      - name: Run offline native resync tests
+        run: npm run test:native-resync
 
   better-sqlite3-node26:
     name: better-sqlite3 Node 26 (${{ matrix.os }})
@@ -346,7 +384,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # Same as the lint job: the gate only loads @ast-grep/napi, never better-sqlite3.
+          node-version: '24'
           cache: 'npm'
 
       - name: Install dependencies

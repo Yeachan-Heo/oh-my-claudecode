@@ -98,4 +98,3 @@ export declare function isMatchingRecoveryFinal(outcome: RecoveryDurableOutcome 
 /** Final records take precedence, then the newest immutable phase. */
 export declare function readRecoveryOutcome(cwd: string, requestId: string): RecoveryDurableOutcome | null;
 export declare function readRecoveryResult(cwd: string, requestId: string): RecoverDeadWorkerV2Result | null;
-//# sourceMappingURL=recovery-request-store.d.ts.map

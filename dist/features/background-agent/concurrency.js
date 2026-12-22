@@ -8,6 +8,8 @@
 /**
  * Manages concurrency limits for background tasks.
  * Provides acquire/release semantics with queueing.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export class ConcurrencyManager {
     config;
@@ -118,4 +120,3 @@ export class ConcurrencyManager {
         this.queues.clear();
     }
 }
-//# sourceMappingURL=concurrency.js.map

@@ -1,13 +1,14 @@
 import { execFileSync } from 'child_process';
-import { createReadStream } from 'fs';
-import { dirname, join, normalize, resolve } from 'path';
+import { createReadStream, lstatSync, readdirSync, realpathSync } from 'fs';
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
 import {
+  probeGitTopLevel,
   resolveToWorktreeRoot,
   validateSessionId,
   validateWorkingDirectory,
 } from '../../lib/worktree-paths.js';
-import { listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
+import { isProjectStateRoot, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
@@ -112,6 +113,125 @@ function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots:
   }
 
   return targets.concat(listSessionArtifacts(projectRoot));
+}
+
+function pathKey(value: string): string {
+  const normalized = normalize(value).replace(/\\/g, '/');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function isConfinedPath(filePath: string, boundary: string): boolean {
+  try {
+    const rel = relative(boundary, realpathSync(filePath));
+    return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
+  } catch {
+    return false;
+  }
+}
+
+function workspaceProjectMatcher(projectRoot: string): (projectPath: string | undefined) => boolean {
+  const ownership = new Map<string, boolean>();
+  return (projectPath) => {
+    if (!projectPath || !isAbsolute(projectPath)) return false;
+    try {
+      const canonical = realpathSync(projectPath);
+      const key = pathKey(canonical);
+      if (ownership.has(key)) return ownership.get(key)!;
+      const probe = isConfinedPath(canonical, projectRoot) && lstatSync(canonical).isDirectory()
+        ? probeGitTopLevel(canonical)
+        : undefined;
+      const owned = probe?.status === 'ok' && pathKey(realpathSync(probe.root)) === pathKey(projectRoot);
+      ownership.set(key, owned);
+      return owned;
+    } catch {
+      return false;
+    }
+  };
+}
+
+function listConfinedJsonFiles(rootDir: string, recursive = true): string[] {
+  const files: string[] = [];
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    try {
+      if (!isConfinedPath(current, rootDir) || !lstatSync(current).isDirectory()) continue;
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        const filePath = join(current, entry.name);
+        if (entry.isDirectory() && recursive) {
+          stack.push(filePath);
+        } else if (entry.isFile() && /\.jsonl?$/.test(entry.name) && isConfinedPath(filePath, rootDir)) {
+          files.push(filePath);
+        }
+      }
+    } catch {
+      continue;
+    }
+  }
+  return files;
+}
+
+interface WorkspaceTarget extends SessionTarget {
+  workspaceBoundary: string;
+}
+
+interface WorkspaceScope {
+  root: string;
+  transcriptRoots: string[];
+  ownsProject: (projectPath: string | undefined) => boolean;
+}
+
+function resolveWorkspaceScope(workingDirectory?: string): WorkspaceScope {
+  const probe = probeGitTopLevel(process.cwd());
+  if (probe.status !== 'ok') {
+    throw new Error('Workspace-only search requires a known Git worktree');
+  }
+  const root = realpathSync(probe.root);
+  const ownsProject = workspaceProjectMatcher(root);
+  const literalDirectory = resolve(workingDirectory ?? process.cwd());
+  if (!ownsProject(literalDirectory)) {
+    throw new Error('Workspace-only workingDirectory must belong to the active Git worktree');
+  }
+  return {
+    root,
+    transcriptRoots: [root, literalDirectory].filter((value, index, roots) =>
+      roots.findIndex(candidate => pathKey(candidate) === pathKey(value)) === index),
+    ownsProject,
+  };
+}
+
+function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: string[]): WorkspaceTarget[] {
+  const targets: WorkspaceTarget[] = [];
+  try {
+    const claudeDir = realpathSync(getClaudeConfigDir());
+    for (const root of transcriptProjectRoots) {
+      const encodedDir = join(claudeDir, 'projects', encodeProjectPath(root));
+      for (const filePath of listConfinedJsonFiles(encodedDir)) {
+        targets.push({ filePath, sourceType: 'project-transcript', workspaceBoundary: encodedDir });
+      }
+    }
+  } catch {
+    // Missing configuration has no transcripts, and never triggers legacy discovery.
+  }
+
+  // Shared state, including HOME .omc, requires explicit ownership in each entry.
+  const stateRoot = join(projectRoot, '.omc');
+  const artifactProject = isProjectStateRoot(projectRoot, stateRoot) ? projectRoot : undefined;
+  for (const sourceType of ['omc-session-summary', 'omc-session-replay'] as const) {
+    const replay = sourceType === 'omc-session-replay';
+    const dir = join(stateRoot, replay ? 'state' : 'sessions');
+    for (const filePath of listConfinedJsonFiles(dir, false)) {
+      const id = (replay ? /^agent-replay-(.+)\.jsonl$/ : /^(.+)\.json$/).exec(basename(filePath))?.[1];
+      if (!id) continue;
+      try {
+        validateSessionId(id);
+      } catch {
+        continue;
+      }
+      targets.push({ filePath, sourceType, fileSessionId: id, artifactProject, workspaceBoundary: dir });
+    }
+  }
+  return targets;
 }
 
 function buildAllProjectTargets(): SessionTarget[] {
@@ -374,7 +494,7 @@ function createMatchRetainer(limit: number): MatchRetainer {
 }
 
 async function collectMatchesFromFile(
-  target: SessionFile,
+  target: SessionFile & Partial<WorkspaceTarget>,
   options: {
     query: string;
     caseSensitive: boolean;
@@ -383,14 +503,17 @@ async function collectMatchesFromFile(
     sessionId?: string;
     projectFilter?: string;
     projectRoots?: string[];
+    workspace?: WorkspaceScope;
     onMatch: (match: SessionHistoryMatch) => void;
   },
 ): Promise<void> {
+  if (options.workspace && (!target.workspaceBoundary || !isConfinedPath(target.filePath, target.workspaceBoundary))) return;
   if (target.sourceType === 'omc-session-summary' && target.filePath.endsWith('.json')) {
     try {
       const payload = JSON.parse(await import('fs/promises').then((fs) => fs.readFile(target.filePath, 'utf-8')));
       const entry = buildSearchableEntry(payload as Record<string, unknown>, target);
       if (!entry) return;
+      if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) return;
       if (options.sessionId && entry.sessionId !== options.sessionId) return;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) return;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) return;
@@ -437,6 +560,7 @@ async function collectMatchesFromFile(
 
       const entry = buildSearchableEntry(parsed, target);
       if (!entry) continue;
+      if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) continue;
       if (options.sessionId && entry.sessionId !== options.sessionId) continue;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) continue;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) continue;
@@ -476,6 +600,13 @@ export async function searchSessionHistory(
     throw new Error('Query cannot be empty');
   }
 
+  if (rawOptions.workspaceOnly !== undefined && typeof rawOptions.workspaceOnly !== 'boolean') {
+    throw new Error('workspaceOnly must be a boolean');
+  }
+  if (rawOptions.workspaceOnly && rawOptions.project !== undefined && rawOptions.project !== 'current') {
+    throw new Error('Workspace-only search cannot be combined with a project selector other than current');
+  }
+
   if (rawOptions.sessionId) {
     validateSessionId(rawOptions.sessionId);
   }
@@ -484,25 +615,28 @@ export async function searchSessionHistory(
   const contextChars = Math.max(20, rawOptions.contextChars ?? DEFAULT_CONTEXT_CHARS);
   const caseSensitive = rawOptions.caseSensitive ?? false;
   const sinceEpoch = parseSinceSpec(rawOptions.since);
-  const workingDirectory = validateWorkingDirectory(rawOptions.workingDirectory);
-  const currentProjectRoot = resolveToWorktreeRoot(workingDirectory);
-  const scopeMode = buildScopeMode(rawOptions.project);
+  const workspace = rawOptions.workspaceOnly ? resolveWorkspaceScope(rawOptions.workingDirectory) : undefined;
+  const workingDirectory = workspace?.root ?? validateWorkingDirectory(rawOptions.workingDirectory);
+  const currentProjectRoot = workspace?.root ?? resolveToWorktreeRoot(workingDirectory);
+  const scopeMode = workspace ? 'workspace' : buildScopeMode(rawOptions.project);
   const projectFilter = scopeMode === 'project' ? rawOptions.project : undefined;
   const literalWorkingDirectory = rawOptions.workingDirectory ? resolve(rawOptions.workingDirectory) : workingDirectory;
 
-  const currentProjectRoots = [currentProjectRoot, literalWorkingDirectory]
+  const currentProjectRoots = workspace ? [workspace.root] : [currentProjectRoot, literalWorkingDirectory]
     .concat(getMainRepoRoot(currentProjectRoot) ?? [])
     .concat(getClaudeWorktreeParent(currentProjectRoot) ?? [])
     .filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index);
 
   const transcriptProjectRoots = currentProjectRoots.filter((root) => isWithinProject(root, [currentProjectRoot]));
 
-  const candidates = scopeMode === 'all'
-    ? buildAllProjectTargets()
-    : [
-      ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
-      ...(scopeMode === 'project' ? buildAllProjectTargets() : []),
-    ];
+  const candidates = workspace
+    ? buildWorkspaceTargets(workspace.root, workspace.transcriptRoots)
+    : scopeMode === 'all'
+      ? buildAllProjectTargets()
+      : [
+        ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
+        ...(scopeMode === 'project' ? buildAllProjectTargets() : []),
+      ];
   const targets = uniqueSortedTargets(candidates);
 
   const matchRetainer = createMatchRetainer(limit);
@@ -515,6 +649,7 @@ export async function searchSessionHistory(
       sessionId: rawOptions.sessionId,
       projectFilter,
       projectRoots: scopeMode === 'current' ? currentProjectRoots : undefined,
+      workspace,
       onMatch: matchRetainer.add,
     });
   }

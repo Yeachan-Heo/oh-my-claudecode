@@ -7,10 +7,12 @@
  */
 /**
  * Default threshold ratio to trigger warning (85%)
+ * @deprecated no replacement; removal in the next major
  */
 export const DEFAULT_THRESHOLD = 0.85;
 /**
  * Critical threshold ratio (95%)
+ * @deprecated no replacement; removal in the next major
  */
 export const CRITICAL_THRESHOLD = 0.95;
 /**
@@ -19,10 +21,12 @@ export const CRITICAL_THRESHOLD = 0.95;
 export const MIN_TOKENS_FOR_COMPACTION = 50_000;
 /**
  * Cooldown period between compaction warnings (1 minute)
+ * @deprecated no replacement; removal in the next major
  */
 export const COMPACTION_COOLDOWN_MS = 60_000;
 /**
  * Maximum warnings per session before stopping
+ * @deprecated no replacement; removal in the next major
  */
 export const MAX_WARNINGS = 3;
 /**
@@ -34,10 +38,12 @@ export const CLAUDE_DEFAULT_CONTEXT_LIMIT = process.env.ANTHROPIC_1M_CONTEXT ===
     : 200_000;
 /**
  * Average characters per token estimate
+ * @deprecated no replacement; removal in the next major
  */
 export const CHARS_PER_TOKEN = 4;
 /**
  * Warning message when context usage is high
+ * @deprecated no replacement; removal in the next major
  */
 export const CONTEXT_WARNING_MESSAGE = `CONTEXT WINDOW WARNING - APPROACHING LIMIT
 
@@ -62,6 +68,7 @@ Action recommended: Use /compact when convenient.
 `;
 /**
  * Critical warning message when context is almost full
+ * @deprecated no replacement; removal in the next major
  */
 export const CONTEXT_CRITICAL_MESSAGE = `CRITICAL: CONTEXT WINDOW ALMOST FULL
 
@@ -87,4 +94,3 @@ Action required: Run /compact now.
  * Message when compaction was successful
  */
 export const COMPACTION_SUCCESS_MESSAGE = `Context compacted successfully. Session can continue normally.`;
-//# sourceMappingURL=constants.js.map

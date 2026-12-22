@@ -5,12 +5,15 @@
  *
  * Ported from oh-my-opencode's agent-usage-reminder hook.
  */
-import { join } from 'path';
-import { homedir } from 'os';
-/** Storage directory for agent usage reminder state */
-export const OMC_STORAGE_DIR = join(homedir(), '.omc');
-export const AGENT_USAGE_REMINDER_STORAGE = join(OMC_STORAGE_DIR, 'agent-usage-reminder');
-/** All tool names normalized to lowercase for case-insensitive matching */
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
+/** Get storage directory path for agent usage reminder state */
+export function getAgentUsageReminderStoragePath() {
+    return getGlobalOmcStatePath('agent-usage-reminder');
+}
+/**
+ * All tool names normalized to lowercase for case-insensitive matching
+ * @deprecated no replacement; removal in the next major
+ */
 export const TARGET_TOOLS = new Set([
     'grep',
     'safe_grep',
@@ -22,13 +25,19 @@ export const TARGET_TOOLS = new Set([
     'websearch_web_search_exa',
     'context7_get-library-docs',
 ]);
-/** Agent tools that indicate agent usage */
+/**
+ * Agent tools that indicate agent usage
+ * @deprecated no replacement; removal in the next major
+ */
 export const AGENT_TOOLS = new Set([
     'task',
     'call_omo_agent',
     'omc_task',
 ]);
-/** Reminder message shown to users */
+/**
+ * Reminder message shown to users
+ * @deprecated no replacement; removal in the next major
+ */
 export const REMINDER_MESSAGE = `
 [Agent Usage Reminder]
 
@@ -54,4 +63,3 @@ WHY:
 
 ALWAYS prefer: Multiple parallel Task calls > Direct tool calls
 `;
-//# sourceMappingURL=constants.js.map

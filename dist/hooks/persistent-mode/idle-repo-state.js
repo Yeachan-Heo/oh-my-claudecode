@@ -80,4 +80,3 @@ export function getIdleNotificationRepoState(directory) {
             failingRunIds.length === 0,
     };
 }
-//# sourceMappingURL=idle-repo-state.js.map

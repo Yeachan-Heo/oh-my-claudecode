@@ -8,15 +8,70 @@
  * 5. Capture hook IDs for marker-only applied rows
  */
 
-import { afterEach, beforeEach, describe, it, expect } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, it, expect } from "vitest";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+
+// A Jev stub endpoint: it keeps the request bodies, so a test reads the task that the hook sends to Jev.
+const jevRequests: string[] = [];
+const jevStub = createServer((req, res) => {
+  let body = "";
+  req.setEncoding("utf8");
+  req.on("data", (chunk: string) => {
+    body += chunk;
+  });
+  req.on("end", () => {
+    jevRequests.push(body);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ answers: { unknown: { type: "noul", noul: 0 } } }));
+  });
+});
+let jevEndpoint = "";
+
+beforeAll(async () => {
+  await new Promise<void>((resolve) => jevStub.listen(0, "127.0.0.1", resolve));
+  jevEndpoint = `http://127.0.0.1:${(jevStub.address() as { port: number }).port}`;
+});
+
+afterAll(async () => {
+  await new Promise<void>((resolve) => jevStub.close(() => resolve()));
+});
+
+/** The task of the Jev request that the hook sends for one Agent call with `prompt`. The run must send exactly one such request. */
+async function taskSentFor(prompt: string, env: NodeJS.ProcessEnv, cwd: string): Promise<string> {
+  const before = jevRequests.length;
+  const result = await runEnforcer(
+    {
+      tool_name: "Agent",
+      tool_input: { subagent_type: "executor", description: "Check", prompt, model: "sonnet" },
+      session_id: "test-session",
+      tool_use_id: "test-tool",
+      cwd,
+    },
+    {
+      ...env,
+      TYPESAFE_API_KEY: "stub",
+      OMC_JEV: "model-routing:active",
+      OMC_JEV_ENDPOINT: jevEndpoint,
+      OMC_JEV_TIMEOUT_MS: "10000",
+      OMC_JEV_LOG_DIR: join(cwd, "jev"),
+      OMC_STATE_DIR: join(cwd, "state"),
+    },
+    cwd,
+  );
+  expect(result.exitCode).toBe(0);
+  const requests = jevRequests.slice(before).map((body) => JSON.parse(body) as { questions?: Record<string, unknown>; state: { task: string } });
+  const routing = requests.filter((body) => body.questions && ("model-tier" in body.questions || "effort" in body.questions));
+  expect(routing).toHaveLength(1);
+  return routing[0].state.task;
+}
 
 // Helper to run pre-tool-enforcer.mjs subprocess
 async function runEnforcer(
@@ -150,42 +205,18 @@ describe("PR #5078 Codex Review Findings", () => {
       const env = {
         ...process.env,
         OMC_JEV_POINTER_EXPAND: "1",
-        OMC_JEV_POINTER_EXPAND_DIRS: tmpDir,
-        TYPESAFE_API_KEY: "stub",
+        OMC_JEV_POINTER_EXPAND_DIRS: realpathSync(tmpDir),
       };
 
-      // Test 1: Reference to .bak should not expand brief.md
-      const inputBak = {
-        tool_name: "Task",
-        tool_input: {
-          subagent_type: "test",
-          prompt: `Please check ${briefMdBak}`,
-        },
-        session_id: "test-session",
-        tool_use_id: "test-tool",
-      };
+      // A reference to brief.md.bak is no reference to brief.md: the task is the prompt and no file is read
+      const bakPrompt = `Please check ${briefMdBak}`;
+      expect(await taskSentFor(bakPrompt, env, tmpDir)).toBe(bakPrompt);
 
-      const resultBak = await runEnforcer(inputBak, env, tmpDir);
-      expect(resultBak.exitCode).toBe(0);
-      // Pointer expansion happens in memory; check that brief.md content is NOT in the prompt
-      // If .bak is not matched as an expansion pattern, brief.md shouldn't be expanded either
-      expect(resultBak.stderr).not.toContain("ACTUAL CONTENT OF BRIEF.MD");
-
-      // Test 2: Reference to allowed.md SHOULD expand
-      const inputAllowed = {
-        tool_name: "Task",
-        tool_input: {
-          subagent_type: "test",
-          prompt: `Please check ${allowedMd}`,
-        },
-        session_id: "test-session",
-        tool_use_id: "test-tool",
-      };
-
-      const resultAllowed = await runEnforcer(inputAllowed, env, tmpDir);
-      expect(resultAllowed.exitCode).toBe(0);
-      // The enforcer should complete successfully for a valid expansion
-      // (actual prompt expansion is tested through Jev telemetry, not stdout)
+      // A reference to a file under the allowed directory is expanded
+      const allowedPrompt = `Please check ${allowedMd}`;
+      expect(await taskSentFor(allowedPrompt, env, tmpDir)).toBe(
+        `${allowedPrompt}\n\n[source file: ${realpathSync(allowedMd)}, head of file]\nALLOWED FILE`,
+      );
     });
   });
 
@@ -195,34 +226,19 @@ describe("PR #5078 Codex Review Findings", () => {
       const testFile = join(tmpDir, "test-root.md");
       writeFileSync(testFile, "ROOT TEST CONTENT", "utf8");
 
-      const env = {
-        ...process.env,
-        OMC_JEV_POINTER_EXPAND: "1",
-        // Allow expansion from root directory - the problematic case
-        OMC_JEV_POINTER_EXPAND_DIRS: "/",
-        TYPESAFE_API_KEY: "stub",
-      };
+      const prompt = `Check ${testFile}`;
 
-      // A file under / should work with proper containment logic
-      const input = {
-        tool_name: "Task",
-        tool_input: {
-          subagent_type: "test",
-          // Use the temp directory path under /
-          prompt: `Check ${testFile}`,
-        },
-        session_id: "test-session",
-        tool_use_id: "test-tool",
-      };
+      // The filesystem root as the allowed directory allows every file under it (the root-safe check of isPathInDirectory)
+      const rootEnv = { ...process.env, OMC_JEV_POINTER_EXPAND: "1", OMC_JEV_POINTER_EXPAND_DIRS: "/" };
+      expect(await taskSentFor(prompt, rootEnv, tmpDir)).toBe(
+        `${prompt}\n\n[source file: ${realpathSync(testFile)}, head of file]\nROOT TEST CONTENT`,
+      );
 
-      // With proper root-safe containment check, this should complete successfully
-      // The root-safe check is: if (directory === sep) return canonicalPath.startsWith(sep);
-      const result = await runEnforcer(input, env, tmpDir);
-      
-      // UNCONDITIONAL: Must exit successfully with no interactive prompt
-      expect(result.exitCode).toBe(0);
-      // Result should be valid JSON with either state or other output
-      expect(result.stdout).toBeTruthy();
+      // A directory that is not the root does not allow a file outside it
+      const elsewhere = join(tmpDir, "elsewhere");
+      mkdirSync(elsewhere);
+      const otherEnv = { ...process.env, OMC_JEV_POINTER_EXPAND: "1", OMC_JEV_POINTER_EXPAND_DIRS: realpathSync(elsewhere) };
+      expect(await taskSentFor(prompt, otherEnv, tmpDir)).toBe(prompt);
     });
   });
 

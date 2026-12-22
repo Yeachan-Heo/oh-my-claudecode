@@ -1,0 +1,139 @@
+{
+  "format": 1,
+  "lean": "v4.34.1",
+  "file": "CustomAxiom.lean",
+  "module": "CustomAxiom",
+  "target": "CustomAxiom.main",
+  "targetSpan": {
+    "line": 7,
+    "column": 0,
+    "endLine": 8,
+    "endColumn": 16
+  },
+  "axioms": [
+    "CustomAxiom.oracle"
+  ],
+  "decls": [
+    {
+      "name": "CustomAxiom.main",
+      "userName": "CustomAxiom.main",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "CustomAxiom",
+      "line": 7,
+      "statement": "∀ (n : Nat), n = n",
+      "group": [
+        "CustomAxiom.main"
+      ],
+      "uses": [
+        "Eq",
+        "Nat",
+        "CustomAxiom.helper"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "CustomAxiom.helper",
+      "userName": "CustomAxiom.helper",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "CustomAxiom",
+      "line": 5,
+      "statement": "∀ (n : Nat), n = n",
+      "group": [
+        "CustomAxiom.helper"
+      ],
+      "uses": [
+        "Eq",
+        "Nat",
+        "CustomAxiom.oracle"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "CustomAxiom.oracle",
+      "userName": "CustomAxiom.oracle",
+      "kind": "axiom",
+      "visible": true,
+      "isUserDef": false,
+      "module": "CustomAxiom",
+      "line": 3,
+      "statement": "∀ (n : Nat), n = n",
+      "group": [
+        "CustomAxiom.oracle"
+      ],
+      "uses": [
+        "Eq",
+        "Nat"
+      ],
+      "sorries": []
+    }
+  ],
+  "outside": [],
+  "script": {
+    "bodyText": ":= by\n  exact helper n",
+    "roots": [
+      {
+        "goal": 0,
+        "where": "body"
+      }
+    ],
+    "goals": [
+      {
+        "id": 0,
+        "hyps": [
+          0
+        ],
+        "target": "n = n",
+        "final": "assigned",
+        "closedBy": "proof"
+      }
+    ],
+    "hyps": [
+      {
+        "name": "n",
+        "type": "Nat"
+      }
+    ],
+    "steps": [
+      {
+        "id": 0,
+        "kind": "Lean.Parser.Tactic.exact",
+        "text": "exact helper n",
+        "span": {
+          "line": 8,
+          "column": 2,
+          "endLine": 8,
+          "endColumn": 16
+        },
+        "names": [
+          "CustomAxiom.helper"
+        ]
+      }
+    ],
+    "events": [
+      {
+        "step": 0,
+        "before": [
+          0
+        ],
+        "after": [],
+        "assigned": [
+          0
+        ],
+        "declared": [],
+        "reach": [
+          [
+            0,
+            []
+          ]
+        ],
+        "children": []
+      }
+    ],
+    "partial": false
+  },
+  "messages": []
+}

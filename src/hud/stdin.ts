@@ -23,9 +23,10 @@ const TRANSIENT_CONTEXT_PERCENT_TOLERANCE = 3;
 /**
  * Session-id environment variables consulted in priority order.
  * Claude Code populates `CLAUDE_SESSION_ID` first; `CLAUDECODE_SESSION_ID`
- * is a legacy / compatibility alias for the same value.
+ * is a legacy / compatibility alias for the same value. `CLAUDE_CODE_SESSION_ID`
+ * is the one the host sets in the processes of Bash commands.
  */
-const SESSION_ID_ENV_VARS = ['CLAUDE_SESSION_ID', 'CLAUDECODE_SESSION_ID'] as const;
+const SESSION_ID_ENV_VARS = ['CLAUDE_SESSION_ID', 'CLAUDECODE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID'] as const;
 const HUD_STDIN_CACHE_STATE_NAME = 'hud-stdin-cache';
 const HUD_STDIN_CACHE_FILE_NAME = 'hud-stdin-cache.json';
 

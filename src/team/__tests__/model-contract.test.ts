@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { spawnSync } from 'child_process';
+import { realpathSync } from 'fs';
 import {
   getContract,
   buildLaunchArgs,
@@ -29,6 +30,14 @@ vi.mock('child_process', async (importOriginal) => {
   return {
     ...actual,
     spawnSync: vi.fn(actual.spawnSync),
+  };
+});
+
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return {
+    ...actual,
+    realpathSync: vi.fn(actual.realpathSync),
   };
 });
 
@@ -112,6 +121,22 @@ describe('model-contract', () => {
       mockSpawnSync.mockRestore();
     });
 
+    it('resolveCliBinaryPath rejects a PATH entry that symlinks into /tmp', () => {
+      const mockSpawnSync = vi.mocked(spawnSync);
+      const mockRealpath = vi.mocked(realpathSync);
+      // Trusted-looking PATH entry whose link target sits in /tmp; realpath is mocked so no files are created.
+      mockSpawnSync.mockReturnValue({ status: 0, stdout: '/usr/local/bin/claude\n', stderr: '', pid: 0, output: [], signal: null });
+      mockRealpath.mockReturnValueOnce('/tmp/omc-untrusted-target/claude' as any);
+      try {
+        clearResolvedPathCache();
+        expect(() => resolveCliBinaryPath('claude')).toThrow('untrusted location');
+      } finally {
+        clearResolvedPathCache();
+        mockSpawnSync.mockRestore();
+        mockRealpath.mockRestore();
+      }
+    });
+
     it('validateCliBinaryPath returns compatibility result object', () => {
       const mockSpawnSync = vi.mocked(spawnSync);
       mockSpawnSync.mockReturnValue({ status: 0, stdout: '/usr/local/bin/claude\n', stderr: '', pid: 0, output: [], signal: null });
@@ -135,6 +160,8 @@ describe('model-contract', () => {
 
     it('exposes compatibility test internals for path policy', () => {
       expect(_testInternals.UNTRUSTED_PATH_PATTERNS.some(p => p.test('/tmp/evil'))).toBe(true);
+      expect(_testInternals.UNTRUSTED_PATH_PATTERNS.some(p => p.test('/private/tmp/evil'))).toBe(true);
+      expect(_testInternals.UNTRUSTED_PATH_PATTERNS.some(p => p.test('/private/var/tmp/evil'))).toBe(true);
       expect(_testInternals.UNTRUSTED_PATH_PATTERNS.some(p => p.test('/usr/local/bin/claude'))).toBe(false);
       const prefixes = _testInternals.getTrustedPrefixes();
       expect(prefixes).toContain('/usr/local/bin');
@@ -694,6 +721,55 @@ describe('model-contract', () => {
       expect(buildWorkerArgv('codex', { teamName: 'my-team', workerName: 'worker-1', cwd: '/tmp' })[0]).toBe('/usr/local/bin/codex');
       mockSpawnSync.mockRestore();
     });
+
+    it('rejects a resolvedBinaryPath under an untrusted location when OMC_WORKER_DESCRIPTOR_TRUST_CHECK=1', () => {
+      vi.stubEnv('OMC_WORKER_DESCRIPTOR_TRUST_CHECK', '1');
+      try {
+        expect(() => buildWorkerArgv('claude', {
+          teamName: 'my-team', workerName: 'worker-1', cwd: '/repo', resolvedBinaryPath: '/tmp/evil/claude',
+        })).toThrow('untrusted location');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('accepts a resolvedBinaryPath under an untrusted location when OMC_WORKER_DESCRIPTOR_TRUST_CHECK is off (default)', () => {
+      vi.stubEnv('OMC_WORKER_DESCRIPTOR_TRUST_CHECK', '');
+      try {
+        expect(buildWorkerArgv('codex', {
+          teamName: 'my-team', workerName: 'worker-1', cwd: '/repo', resolvedBinaryPath: '/tmp/evil/codex',
+        })[0]).toBe('/tmp/evil/codex');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('rejects a PATH lookup that resolves into an untrusted location', () => {
+      const mockSpawnSync = vi.mocked(spawnSync);
+      mockSpawnSync.mockReturnValueOnce({ status: 0, stdout: '/tmp/evil/codex\n', stderr: '', pid: 0, output: [], signal: null } as any);
+
+      expect(() => buildWorkerArgv('codex', { teamName: 'my-team', workerName: 'worker-1', cwd: '/repo' })).toThrow('untrusted location');
+      mockSpawnSync.mockRestore();
+    });
+
+    it('selects the PATHEXT candidate over an npm extensionless shim on win32', () => {
+      const mockSpawnSync = vi.mocked(spawnSync);
+      const restorePlatform = setProcessPlatform('win32');
+      vi.stubEnv('PATHEXT', '.COM;.EXE;.BAT;.CMD');
+      mockSpawnSync.mockReturnValueOnce({
+        status: 0,
+        stdout: 'C:\\Users\\dev\\AppData\\Roaming\\npm\\codex\r\nC:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd\r\n',
+        stderr: '', pid: 0, output: [], signal: null,
+      } as any);
+      try {
+        expect(buildWorkerArgv('codex', { teamName: 'my-team', workerName: 'worker-1', cwd: 'C:\\repo' })[0])
+          .toBe('C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd');
+      } finally {
+        vi.unstubAllEnvs();
+        restorePlatform();
+        mockSpawnSync.mockRestore();
+      }
+    });
   });
 
   describe('parseCliOutput', () => {
@@ -832,6 +908,23 @@ describe('model-contract', () => {
       vi.stubEnv('CLAUDE_CODE_BEDROCK_SONNET_MODEL', 'us.anthropic.claude-sonnet-4-6-v1:0');
       vi.stubEnv('OMC_MODEL_MEDIUM', 'us.anthropic.claude-sonnet-4-5-20250929-v1:0');
       expect(resolveClaudeWorkerModel()).toBeUndefined();
+      vi.unstubAllEnvs();
+    });
+
+    it('detects Bedrock and Vertex from the env argument, not process.env', () => {
+      vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '');
+      vi.stubEnv('CLAUDE_CODE_USE_VERTEX', '');
+      expect(resolveClaudeWorkerModel({ CLAUDE_CODE_USE_BEDROCK: '1', ANTHROPIC_MODEL: 'us.anthropic.claude-sonnet-4-6-v1' }))
+        .toBe('us.anthropic.claude-sonnet-4-6-v1');
+      expect(resolveClaudeWorkerModel({ CLAUDE_CODE_USE_VERTEX: '1', ANTHROPIC_MODEL: 'vertex_ai/claude-sonnet-4-6@20250514' }))
+        .toBe('vertex_ai/claude-sonnet-4-6@20250514');
+      vi.unstubAllEnvs();
+    });
+
+    it('ignores Bedrock set only in process.env when the env argument is standard', () => {
+      vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '1');
+      vi.stubEnv('CLAUDE_CODE_USE_VERTEX', '');
+      expect(resolveClaudeWorkerModel({ ANTHROPIC_MODEL: 'sonnet' })).toBeUndefined();
       vi.unstubAllEnvs();
     });
 
@@ -989,6 +1082,27 @@ describe('model-contract', () => {
       expect(() => validateWorkerLaunchDescriptor(value)).toThrow();
     });
 
+    it('rejects a persisted descriptor whose binary is under an untrusted location when OMC_WORKER_DESCRIPTOR_TRUST_CHECK=1', () => {
+      vi.stubEnv('OMC_WORKER_DESCRIPTOR_TRUST_CHECK', '1');
+      try {
+        for (const binary of ['/tmp/evil/claude', '/private/tmp/evil/claude']) {
+          expect(() => validateWorkerLaunchDescriptor({ schema_version: 1, provider: 'claude', model: null, binary, args: [] })).toThrow('untrusted location');
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('accepts a persisted descriptor whose binary is under an untrusted location when OMC_WORKER_DESCRIPTOR_TRUST_CHECK is off (default)', () => {
+      vi.stubEnv('OMC_WORKER_DESCRIPTOR_TRUST_CHECK', '');
+      try {
+        const validated = validateWorkerLaunchDescriptor({ schema_version: 1, provider: 'codex', model: null, binary: '/tmp/evil/codex', args: [] });
+        expect(validated.binary).toBe('/tmp/evil/codex');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('returns a defensive argv copy', () => {
       const source = { schema_version: 1 as const, provider: 'codex' as const, model: null,
         binary: '/usr/bin/codex', args: ['--flag'] };
@@ -1006,6 +1120,78 @@ describe('model-contract', () => {
         args: ['--yolo', '--model', 'composer-2.5', '--trust', '--force'],
       });
       expect(validated.args).toEqual(['--force', '--trust', '--model', 'composer-2.5']);
+    });
+
+    it('preserves an attested binary identity through validation', () => {
+      const attestation = {
+        status: 'attested' as const,
+        path: '/usr/local/bin/codex',
+        realpath: '/usr/local/lib/node_modules/@openai/codex/bin/codex.js',
+        dev: '66305',
+        ino: '1234567',
+        uid: 1000,
+        mode: 0o755,
+        size: '2048',
+        mtimeNs: '1766220000000000000',
+        chain: [
+          { path: '/usr', dev: '66305', ino: '1' },
+          { path: '/usr/local/bin', dev: '66305', ino: '2' },
+        ],
+      };
+      const validated = validateWorkerLaunchDescriptor({
+        schema_version: 1,
+        provider: 'codex',
+        model: null,
+        binary: '/usr/local/bin/codex',
+        args: [],
+        binary_attestation: attestation,
+      });
+      expect(validated.binary_attestation).toEqual(attestation);
+    });
+
+    it('preserves a skipped_platform attestation through validation', () => {
+      const validated = validateWorkerLaunchDescriptor({
+        schema_version: 1,
+        provider: 'codex',
+        model: null,
+        binary: 'C:\\bin\\codex.exe',
+        args: [],
+        binary_attestation: { status: 'skipped_platform' },
+      });
+      expect(validated.binary_attestation).toEqual({ status: 'skipped_platform' });
+    });
+
+    it('rejects a malformed attestation', () => {
+      expect(() => validateWorkerLaunchDescriptor({
+        schema_version: 1,
+        provider: 'codex',
+        model: null,
+        binary: '/usr/local/bin/codex',
+        args: [],
+        binary_attestation: { status: 'attested', path: '/usr/local/bin/codex' },
+      })).toThrow('Invalid worker launch descriptor');
+    });
+
+    it('rejects an attestation with a malformed chain entry', () => {
+      expect(() => validateWorkerLaunchDescriptor({
+        schema_version: 1,
+        provider: 'codex',
+        model: null,
+        binary: '/usr/local/bin/codex',
+        args: [],
+        binary_attestation: {
+          status: 'attested',
+          path: '/usr/local/bin/codex',
+          realpath: '/usr/local/bin/codex',
+          dev: '66305',
+          ino: '1234567',
+          uid: 1000,
+          mode: 0o755,
+          size: '2048',
+          mtimeNs: '1766220000000000000',
+          chain: [{ path: '/usr/local/bin', dev: '66305' }],
+        },
+      })).toThrow('Invalid worker launch descriptor');
     });
   });
 

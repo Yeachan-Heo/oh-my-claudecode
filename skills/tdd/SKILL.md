@@ -23,6 +23,16 @@ One test → one implementation → repeat:
 - A bug fix starts with the failing test that reproduces it — reproduction before theory, the debugger's rule.
 - When proposing a seam, say in one line what it catches and what it lets through — a seam choice nobody can price is a guess, not a decision.
 
+## When a conventional test is impractical
+
+At an approved seam, when a conventional test would need broad harness
+setup, slow end-to-end infrastructure, or production-only state, use the
+closest already-permitted executable check instead — a targeted script,
+manual reproduction command, snapshot comparison, log assertion, or focused
+integration check. Report honestly that failing-before evidence is missing
+or only partial. Do not bypass launch C2 approval, relax assertions or
+timeouts, or build expensive infrastructure for a small fix.
+
 ## When no seam fits
 
 If the behavior cannot be tested at any approved seam, stop and say so: report the missing seam as a finding (it feeds `architecture-survey` and `refit`) rather than inventing a seam or testing through internals.

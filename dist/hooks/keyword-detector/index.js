@@ -7,10 +7,9 @@
  * Ported from oh-my-opencode's keyword-detector hook.
  */
 import { classifyTaskSize, isHeavyMode, } from '../task-size-detector/index.js';
-// The Latin aliases need a command (see findActionableAutopilotAliasMatch); the
-// creation phrases and the Korean and Japanese aliases keep the generic check.
-const AUTOPILOT_ALIAS_PATTERN = /\b(autopilot|auto[\s-]?pilot|fullsend|full\s+auto)\b/i;
-const AUTOPILOT_OTHER_PATTERN = /\b(?:build|create|make)\s+me\s+(?:an?\s+)?(?:app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b|\bi\s+want\s+an?\s+(?:app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b|(오토파일럿)|(オートパイロット)/i;
+// Creation phrases use the same command gate as explicit Latin mode names.
+const AUTOPILOT_ALIAS_PATTERN = /\b(autopilot|auto[\s-]?pilot|fullsend|full\s+auto)\b|\b(?:(?:build|create|make)\s+me\s+(?:an?\s+)?|i\s+want\s+an?\s+)(?:app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b/i;
+const AUTOPILOT_OTHER_PATTERN = /(오토파일럿)|(オートパイロット)/i;
 /**
  * Keyword patterns for each mode
  */
@@ -59,9 +58,8 @@ const KEYWORD_SKIP_PREDICATES = {
     'deep-interview': (text) => OUROBOROS_BRAND_AT_START.test(text),
 };
 /**
- * Priority order for keyword detection. Exported so the shadow judgment
- * points (jev-shadow.ts) can derive their criteria from the same constants
- * the detector emits.
+ * Priority order for keyword detection. The skill-trigger criteria list in the
+ * judgment-point registry is checked against it (points-registry-parity test).
  */
 export const KEYWORD_PRIORITY = [
     'cancel', 'ralph', 'autopilot', 'team',
@@ -142,7 +140,7 @@ export function removeCodeBlocks(text) {
     return result;
 }
 const PASTED_MAGIC_KEYWORD_HEADER_PATTERN = /^\s*\[MAGIC KEYWORDS?(?: DETECTED)?:.*$/i;
-const ROLE_BOUNDARY_PATTERN = /^<\s*\/?\s*(system|human|assistant|user|tool_use|tool_result)\b[^>]*>/i;
+const ROLE_BOUNDARY_PATTERN = /^<\s*(?:\/\s*)?(system|human|assistant|user|tool_use|tool_result)\b[^>]*>/i;
 const SKILL_TRANSCRIPT_LINE_PATTERN = /^\s*Skill:\s+oh-my-(?:claudecode|codex):/i;
 const USER_REQUEST_LINE_PATTERN = /^\s*User request(?:\s*\([^)]*\))?:\s*$/i;
 const SHELL_TRANSCRIPT_LINE_PATTERN = /^\s*[$%❯]\s+/;
@@ -274,14 +272,27 @@ const PATH_SEGMENT_CHARS = '[\\w.\\-\\u3000-\\u9FFF\\uAC00-\\uD7AF\\u0400-\\u04F
  * outcome for every path input — no detector/bundle divergence. Bare slash-commands
  * like `/ralph` lack an internal slash so they are not stripped here (and are
  * detected pre-sanitization via parseExplicitWorkflowSlashInvocation anyway).
+ *
+ * The ideographic space U+3000 is both whitespace and a segment character, so a
+ * U+3000 that follows another start character is not accepted as the start
+ * character itself: that start never wins, and trying it on every character of a
+ * long run of them would scan the rest of the run again each time.
  */
 /* eslint-disable no-misleading-character-class -- Same script ranges as NON_LATIN_SCRIPT_PATTERN: intentional range set, not grapheme clusters */
-const FILE_PATH_PATTERN = new RegExp('(^|[\\s"\'`(])(?:\\/)?(?:' +
+const FILE_PATH_PATTERN = new RegExp('(^|(?!(?<=[\\s"\'`(])\\u3000)[\\s"\'`(])(?:\\/)?(?:' +
     PATH_SEGMENT_CHARS +
     '+\\/)+(?:' +
     PATH_SEGMENT_CHARS +
     '*\\.\\w+|[\\w.\\-]+)', 'gm');
 /* eslint-enable no-misleading-character-class */
+/**
+ * Replacer for the line-anchored patterns that open with `\s*`. Such a pattern
+ * rescans one run of blank lines from every line start, which takes quadratic or
+ * cubic time on long runs. The block quote and table patterns make everything after
+ * that whitespace optional: a line start that leads to no match consumes the run
+ * once and gets it back unchanged. The text they remove is the same as before.
+ */
+const keepUnlessMatched = (run, matched) => matched === undefined ? run : '';
 /**
 * Sanitize text for keyword detection by removing structural noise.
  * Strips XML tags, URLs, file paths, and code blocks.
@@ -293,13 +304,13 @@ export function sanitizeForKeywordDetection(text) {
     // Keep optional closing-tag attributes on one line and stop at adjacent tags.
     result = result.replace(/<(\w[\w-]*)[\s>][\s\S]*?<\/\1(?:[ \t][^<>\r\n]*)?>/g, '');
     // Remove self-closing XML tags
-    result = result.replace(/<\w[\w-]*(?:\s[^>]*)?\s*\/>/g, '');
+    result = result.replace(/<\w[\w-]*(?:\s[^>]*)?\/>/g, '');
     // Remove URLs
     result = result.replace(/https?:\/\/\S+/g, '');
     // Remove block quotes and markdown table rows - they are typically reference content
-    result = result.replace(/^\s*>\s.*$/gm, '');
-    result = result.replace(/^\s*\|(?:[^|\n]*\|){2,}\s*$/gm, '');
-    result = result.replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|){1,}\s*$/gm, '');
+    result = result.replace(/^\s*(>\s.*$)?/gm, keepUnlessMatched);
+    result = result.replace(/^\s*(\|(?:[^|\n]*\|){2,}\s*$)?/gm, keepUnlessMatched);
+    result = result.replace(/^\s*((?:\|\s*)?:?-{3,}:?\s*\|(?:\s*:?-{3,}:?\s*\|)*\s*$)?/gm, keepUnlessMatched);
     // Remove file paths — requires leading / or ./ or multi-segment dir/file.ext.
     // Unicode-aware segments (FILE_PATH_PATTERN) so CJK file names are stripped too.
     result = result.replace(FILE_PATH_PATTERN, '$1');
@@ -330,7 +341,9 @@ const REFERENCE_META_PATTERNS = [
     /(?:เปรียบเทียบ|ต่างกัน|ความต่าง|เอกสาร|บทความ|ไกด์|คู่มือ|เกี่ยวกับ|เหมือน)/u,
 ];
 const REFERENCE_EXPLANATION_PATTERNS = [
-    /(?:^|\n)\s*(?:결론|특징|예시|요약|장점|단점|설명)\s*[:：]/u,
+    // Korean section labels (conclusion, features, example, summary, pros, cons, explanation). Only the
+    // whitespace of the label's own line is skipped: every earlier line break is its own start position.
+    /(?:^|\n)[^\S\n]*(?:\uACB0\uB860|\uD2B9\uC9D5|\uC608\uC2DC|\uC694\uC57D|\uC7A5\uC810|\uB2E8\uC810|\uC124\uBA85)\s*[:\uFF1A]/u,
     /\b(?:summary|conclusion|key\s+points?|example|examples|pros|cons|overview)\s*:/i,
     /[^\n]{1,80}=\s*["“]/,
     /[→⇒]/,
@@ -719,9 +732,14 @@ const AUTOPILOT_MARKDOWN_MARKS = /[*_`#>]+/g;
 const AUTOPILOT_LIST_PREFIX = /^[\s\-+]*(?:\d+[.)]\s+)?/;
 const AUTOPILOT_REFERENCE_LABEL_LINE = /^[ \t]*(?:docs?|documentation|summary|status|logs?|release\s+notes|changelog|readme|examples?|output|result|results|description|title|commit|trigger|triggers|keywords?)[ \t]*:/i;
 // A heading line that is only the label ("## Documentation") also marks what follows as reference text.
-const AUTOPILOT_REFERENCE_HEADING = /^[ \t]*(?:docs?|documentation|summary|status|logs?|release\s+notes|changelog|readme|examples?|output|result|results|description|title|commit|trigger|triggers|keywords?)[ \t]*:?[ \t]*$/i;
+const AUTOPILOT_REFERENCE_HEADING = /^[ \t]*(?:docs?|documentation|summary|status|logs?|release\s+notes|changelog|readme|examples?|output|result|results|description|title|commit|trigger|triggers|keywords?)[ \t]*(?::[ \t]*)?$/i;
 const AUTOPILOT_NOUN_USE_BEFORE = /(?<![\p{L}\d])(?:the|a|an|this|that|these|those|last|previous|our|my|its|your|their)\s+$/iu;
 const AUTOPILOT_COMMIT_LINE_BEFORE = /(?<![\p{L}\d])[0-9a-f]{7,40}\s+$/iu;
+// A creation requirement may open with a conditional or pseudo-cleft introduction ("When you are ready, build ...",
+// "What I need is for you to build ..."). That introduction is declarative, so the question-word test skips it,
+// including behind a Markdown list marker ("- When you are ready, build ...") or an opening quote, bracket or emphasis mark
+// ("Implement this: \"When ready build me ...\"").
+const AUTOPILOT_CREATION_INTRO = /^[ \t]*(?:[-*+>#]+[ \t]+|\d+[.)][ \t]+)?["'“‘([*_`]*(?:(?:when|whenever|once|as\s+soon\s+as|where\s+(?:possible|applicable))\b|what\s+(?:i|we|you)\s+(?:really\s+|most\s+)?(?:need|want|would\s+like|'?d\s+like)\s+is\b)\s*/iu;
 // A line with any non-ASCII letter (Hangul, kana, Han, Thai, Cyrillic, Arabic, Polish diacritics, ...) is not
 // English prose, so the English command grammar cannot judge it and the generic check applies.
 const AUTOPILOT_NON_ENGLISH_LINE = /[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Thai}]|(?![A-Za-z])\p{L}/u;
@@ -760,11 +778,26 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
     // A question never starts the mode: it starts with a question word, or the sentence ends in "?".
     const sentenceHead = /(?:^|[.!?;]\s+)([^.!?;]*)$/.exec(text.slice(Math.max(lineStart, position - 200), position));
     // The clause after a label or an introductory phrase ("Question: Must I ...", "Out of curiosity, should I ...") is what gets classified.
-    const clauseHead = (sentenceHead ? sentenceHead[1] : tail).replace(/^.*[,:\u2014\u2013]\s*/, '');
-    if (AUTOPILOT_QUESTION_START.test(sentenceHead ? sentenceHead[1] : tail) || AUTOPILOT_QUESTION_START.test(clauseHead))
+    const creation = isAutopilotCreationAlias(keywordText);
+    const rawHead = sentenceHead ? sentenceHead[1] : tail;
+    const questionHead = creation ? rawHead.replace(AUTOPILOT_CREATION_INTRO, '') : rawHead;
+    const clauseHead = questionHead.replace(/^.*[,:\u2014\u2013]\s*/, '');
+    // The intro can also follow a colon or an opening quote, so the clause after the colon is checked without it.
+    const questionClause = creation ? clauseHead.replace(AUTOPILOT_CREATION_INTRO, '') : clauseHead;
+    const imperativeDo = creation && /^(?:build|make|create)\b/i.test(keywordText)
+        && /^\s*do\s+(?:me\s+a\s+favou?r\s+and\s+)?$/i.test(clauseHead);
+    if (!imperativeDo && (AUTOPILOT_QUESTION_START.test(questionHead) || AUTOPILOT_QUESTION_START.test(questionClause)))
         return false;
+    // Mask quoted requirements without shifting offsets or hiding a later, unquoted question.
+    // A colon ends the creation phrase's clause: a question after it ("Build me a CLI: should it list files?") asks about the requirement, not the request.
+    const requirement = text.slice(position + keywordLength, lineEnd);
+    const colonBreak = requirement.replace(QUOTED_SPAN_PATTERN, span => 'x'.repeat(span.length)).search(/:(?=\s|$)/);
+    const creationClause = colonBreak === -1 ? requirement : requirement.slice(0, colonBreak);
+    const sentenceSource = creation
+        ? text.slice(0, lineStart) + (text.slice(lineStart, position + keywordLength) + creationClause).replace(QUOTED_SPAN_PATTERN, span => 'x'.repeat(span.length))
+        : text;
     AUTOPILOT_SENTENCE_END.lastIndex = position + keywordLength;
-    const sentenceEnd = AUTOPILOT_SENTENCE_END.exec(text);
+    const sentenceEnd = AUTOPILOT_SENTENCE_END.exec(sentenceSource);
     // "?" inside a quotation or parenthesis that the sentence continues after ("... from "Ready?" to "Go.") is not terminal.
     // A bare "?" followed by a lowercase word ("rename Ready? to Go.") is a literal, not the end of a question.
     const afterEnd = sentenceEnd === null ? '' : text.slice(sentenceEnd.index + sentenceEnd[0].length, lineEnd);
@@ -789,7 +822,7 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
     // "autopilot fix the parser (why it fails)" activates because the keyword is outside the parens.
     // "Please do the following (use autopilot to replace ? with ! in the template)" activates because
     // the parenthesized clause is not a true question (? is an example character, not sentence-final).
-    const sentenceText = text.slice(lineStart, lineEnd).replace(/\s+$/, '');
+    const sentenceText = text.slice(lineStart, lineEnd).trimEnd();
     if (sentenceText.endsWith(')')) {
         const parenStart = sentenceText.lastIndexOf('(');
         if (parenStart >= 0) {
@@ -807,7 +840,8 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
                 // A true question is one that ends with '?' immediately before ')' OR starts with question/auxiliary word.
                 // Note: AUTOPILOT_QUESTION_START already excludes "do use/run/start..." (activation verbs) which are imperatives.
                 const endsWithQuestion = /\?[ \t]*$/.test(parenContent);
-                const startsWithQuestion = AUTOPILOT_QUESTION_START.test('(' + parenContent);
+                const parenHead = creation ? parenContent.replace(AUTOPILOT_CREATION_INTRO, '') : parenContent;
+                const startsWithQuestion = AUTOPILOT_QUESTION_START.test('(' + parenHead);
                 if (endsWithQuestion || startsWithQuestion) {
                     return false; // Reject: keyword is in a true question
                 }
@@ -825,7 +859,7 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
                 || AUTOPILOT_COMMAND_AFTER.test(afterKeyword)
                 || /^[ \t]+(?:this|these|that|it|my|our|everything)(?![\p{L}\d])/iu.test(afterKeyword);
         }
-        return !AUTOPILOT_LEADING_STATUS.test(afterKeyword);
+        return creation || !AUTOPILOT_LEADING_STATUS.test(afterKeyword);
     }
     if (AUTOPILOT_TURN_BEFORE.test(tail) && AUTOPILOT_ON_AFTER.test(afterKeyword))
         return true;
@@ -842,7 +876,12 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
         return (atLineStart && AUTOPILOT_COMMAND_AFTER.test(afterKeyword))
             || hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText);
     }
-    if (AUTOPILOT_NOUN_USE_BEFORE.test(tail) || AUTOPILOT_COMMIT_LINE_BEFORE.test(tail) || AUTOPILOT_LEADING_STATUS.test(afterKeyword))
+    if (AUTOPILOT_NOUN_USE_BEFORE.test(tail) || (!creation && AUTOPILOT_COMMIT_LINE_BEFORE.test(tail)))
+        return false;
+    // Creation requirements aren't mode status. Let isInformationalKeywordContext distinguish quoted tasks from examples.
+    if (creation)
+        return true;
+    if (AUTOPILOT_LEADING_STATUS.test(afterKeyword))
         return false;
     if (AUTOPILOT_COMMAND_AFTER.test(afterKeyword))
         return true;
@@ -878,7 +917,7 @@ function findActionableAutopilotAliasMatch(text, pattern) {
         }
         const afterAlias = text.slice(match.index + keyword.length, match.index + keyword.length + 60);
         const ownLine = /^[ \t]*$/.test(linePrefix)
-            && !AUTOPILOT_REFERENCE_HEADING.test(previousLine.replace(AUTOPILOT_MARKDOWN_MARKS, '').replace(AUTOPILOT_LIST_PREFIX, '').replace(/\s+$/, ''))
+            && !AUTOPILOT_REFERENCE_HEADING.test(previousLine.replace(AUTOPILOT_MARKDOWN_MARKS, '').replace(AUTOPILOT_LIST_PREFIX, '').trimEnd())
             && (AUTOPILOT_COMMAND_AFTER.test(afterAlias) || AUTOPILOT_COLON_VERB.test(afterAlias));
         const from = ownLine ? lineStart : Math.max(0, match.index - AUTOPILOT_CONTEXT_WINDOW);
         const to = ownLine ? lineEnd : match.index + keyword.length + AUTOPILOT_CONTEXT_WINDOW;
@@ -889,7 +928,6 @@ function findActionableAutopilotAliasMatch(text, pattern) {
     return null;
 }
 function findActionableAutopilotMatch(text) {
-    // Only the Latin aliases need a command; the creation phrases and the
     // Korean and Japanese aliases keep the generic check.
     // When both classes match, the earlier (then longer) match wins, as in the combined pattern.
     const alias = findActionableAutopilotAliasMatch(text, AUTOPILOT_ALIAS_PATTERN);
@@ -1027,7 +1065,9 @@ export function getAllKeywords(text) {
  */
 export function getAllKeywordsWithSizeCheck(text, options = {}) {
     const { enabled = true, smallWordLimit = 50, largeWordLimit = 200, suppressHeavyModesForSmallTasks = true, jevTaskSizeResult, } = options;
-    const keywords = getAllKeywords(text);
+    // Claude Code handles ultrathink natively. Keep it out of bridge routing
+    // without changing the raw keyword detection API.
+    const keywords = getAllKeywords(text).filter(keyword => keyword !== 'ultrathink');
     if (!enabled || !suppressHeavyModesForSmallTasks || keywords.length === 0) {
         return { keywords, taskSizeResult: jevTaskSizeResult ?? null, suppressedKeywords: [] };
     }
@@ -1074,6 +1114,7 @@ export const EXECUTION_GATE_KEYWORDS = new Set([
     'ralph',
     'autopilot',
     'team',
+    'ultragoal',
 ]);
 /**
  * Escape hatch prefixes that bypass the ralplan gate.
@@ -1099,14 +1140,14 @@ const WELL_SPECIFIED_SIGNALS = [
     // Bare issue/PR number (#123, #42)
     /(?:^|\s)#\d+\b/,
     // Has numbered steps or bullet list (structured request)
-    /(?:^|\n)\s*(?:\d+[.)]\s|-\s+\S|\*\s+\S)/m,
+    /^[^\S\r\n\u2028\u2029]*(?:\d+[.)]\s|-\s+\S|\*\s+\S)/m,
     // Has acceptance criteria or test spec keywords
     /\b(?:acceptance\s+criteria|test\s+(?:spec|plan|case)|should\s+(?:return|throw|render|display|create|delete|update))\b/i,
     // Has specific error or issue reference
     /\b(?:error:|bug\s*#?\d+|issue\s*#\d+|stack\s*trace|exception|TypeError|ReferenceError|SyntaxError)\b/i,
     // Has a code block with substantial content.
-    // NOTE: In the bridge.ts integration, cleanedText has code blocks pre-stripped by
-    // removeCodeBlocks(), so this regex will not match there. It remains useful for
+    // NOTE: In the bridge.ts integration, the text has code blocks pre-stripped by
+    // sanitizeForRalplanGate(), so this regex will not match there. It remains useful for
     // direct callers of isUnderspecifiedForExecution() that pass raw prompt text.
     /```[\s\S]{20,}?```/,
     // PR or commit reference
@@ -1145,6 +1186,17 @@ export function isUnderspecifiedForExecution(text) {
     return false;
 }
 /**
+ * Text the ralplan gate's specificity check reads. Fenced blocks are removed, but
+ * single-backtick spans keep their inner text, so a path or symbol quoted in
+ * inline code still counts as an anchor. Keyword detection uses removeCodeBlocks.
+ */
+export function sanitizeForRalplanGate(text) {
+    return text
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/~~~[\s\S]*?~~~/g, '')
+        .replace(/`([^`]+)`/g, '$1');
+}
+/**
  * Apply the ralplan-first gate (issue #997): if execution keywords are present
  * but the prompt is underspecified, redirect to ralplan.
  *
@@ -1178,4 +1230,3 @@ export function applyRalplanGate(keywords, text) {
     }
     return { keywords: filtered, gateApplied: true, gatedKeywords: executionKeywords };
 }
-//# sourceMappingURL=index.js.map

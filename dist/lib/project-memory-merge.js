@@ -151,4 +151,3 @@ export function mergeProjectMemory(existing, incoming) {
     merged.lastScanned = incoming.lastScanned ?? existing.lastScanned;
     return merged;
 }
-//# sourceMappingURL=project-memory-merge.js.map

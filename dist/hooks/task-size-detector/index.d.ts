@@ -62,4 +62,3 @@ export declare const HEAVY_MODE_KEYWORDS: Set<string>;
  * Check if a keyword type is a heavy orchestration mode.
  */
 export declare function isHeavyMode(keywordType: string): boolean;
-//# sourceMappingURL=index.d.ts.map

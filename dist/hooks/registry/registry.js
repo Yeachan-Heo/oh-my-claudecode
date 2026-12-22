@@ -130,4 +130,3 @@ export function selectApplicableEntries(registry, event, matcherInput) {
                 e.matcher.split('|').includes(matcherInput))))
         .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
 }
-//# sourceMappingURL=registry.js.map

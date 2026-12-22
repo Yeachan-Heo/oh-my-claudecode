@@ -47,11 +47,15 @@ own lane.
 
 1. State the question and what would count as an answer.
 2. Read the record yourself, in authority order: the commits and PR
-   discussions that introduced the target and each later change, then the
-   linked records and incident sources when that trail is thin. A search
-   that finds nothing is still a finding.
+   discussions that introduced the target and every later target-changing
+   diff with its linked discussion, not only the first explanatory commit,
+   then the linked records and incident sources when that trail is thin.
+   A search that finds nothing is still a finding. Fan out source gathering
+   to a read-only subagent when the history is long
+   (`oh-my-claudecode:explore`); keep synthesis in the lead.
 3. Reconcile: where sources conflict, the more authoritative source wins, and
-   the conflict itself is reported.
+   the conflict itself is reported. List missing or inaccessible records as
+   coverage gaps in the answer.
 4. Write the answer with three labeled tiers — **evidence** (cited),
    **inference** (your reasoning from evidence, marked), **guess** (marked).
    End with the one action the answer most supports, or "no action", and say

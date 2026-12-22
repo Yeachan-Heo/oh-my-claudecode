@@ -34,6 +34,20 @@ Ralplan is a shorthand alias for `/oh-my-claudecode:plan --consensus`. It trigge
 
 Ralplan is a planning module. It may inspect context and draft or update plan/spec/proposal artifacts, but it MUST mark those artifacts as `pending approval` unless the user has explicitly opted into execution in the current turn or via the structured approval UI. Before explicit execution approval, it MUST NOT run mutation-oriented shell commands, edit source files, commit, push, open PRs, invoke execution skills, or delegate implementation tasks.
 
+## Intent stage
+
+Opt-in: the intent stage runs only when `OMC_RALPLAN_INTENT=1` is set (check with `printenv OMC_RALPLAN_INTENT`). Without the switch, skip it: the Plan skill runs its normal flow and writes no `intent` phase.
+
+With the switch on, before the first Planner iteration the Plan skill (which owns the ralplan state) runs the stage: the ralplan phase is `intent` until it is written down. The Planner creates the plan artifact `.omc/plans/ralplan-<slug>.md` first, with an `## Intent` heading, and writes these five fields under it:
+
+- **User goal**: what the user wants, in the planner's own words.
+- **Out of scope**: what this plan will not change.
+- **Success criterion**: the observable result that shows the goal is met.
+- **Assumptions**: facts taken as true without evidence.
+- **Open questions**: what the user must answer; mark each one that blocks planning.
+
+The orchestrator copies the `## Intent` block verbatim into the Architect and Critic prompts of every iteration. A blocking open question is answered by the user (`AskUserQuestion`) before the phase moves to `planning`. The intent stage is planning work: it does not end the consensus loop.
+
 This skill invokes the Plan skill in consensus mode:
 
 ```
@@ -53,14 +67,22 @@ The consensus workflow:
 4. **Critic** evaluates against quality criteria — run only after step 3 completes. Critic must enforce principle-option consistency, fair alternatives, risk mitigation clarity, testable acceptance criteria, and concrete verification steps. In deliberate mode, Critic must reject missing/weak pre-mortem or expanded test plan. Critic MUST evaluate the same fixed plan snapshot independently, as a separate, individually awaited Task call; Critic MUST NOT consume or receive the Architect review.
 
    > **Independent parallel-or-sequential reviews of one fixed plan snapshot (context-dependent).** Architect and Critic each review the same fixed plan snapshot produced by Planner in step 1, and neither review mutates it. Architect output MUST NOT be passed to Critic. **When both Architect and Critic use Claude agents (default), they MAY run in parallel as background subagents.** **When either Architect or Critic uses an external provider (e.g., `--architect codex`, `--critic codex`), they MUST run sequentially as separate, individually awaited Task calls — never in parallel — to prevent sibling cascade failures from rate-limit errors.** Critic MUST NOT consume or receive the Architect review. Architect and Critic results MUST be combined only by Planner during revision or improvement synthesis, and only after both reviews have completed.
-5. **Re-review loop** (max 5 iterations): Any non-`APPROVE` Critic verdict (`ITERATE` or `REJECT`) or blocking quality-gate `VERDICT: BLOCK` MUST run the same full closed loop:
+5. **Re-review loop** (max 5 iterations): Any non-`APPROVE` Critic verdict (`ITERATE` or `REJECT`), Architect `architectStatus: BLOCK`, or blocking quality-gate `VERDICT: BLOCK` MUST run the same full closed loop:
    a. Collect Architect + Critic feedback (Planner-only synthesis: Architect and Critic results MUST be combined only by Planner, and only after both reviews have completed).
    b. Revise the plan with Planner
    c. Return to Architect review
    d. Return to Critic evaluation
-   e. Repeat this loop until Critic returns `APPROVE`, every available blocking gate returns `PASS`, or 5 iterations are reached
-   f. If 5 iterations are reached without `APPROVE`, present the best version to the user
-6. On Critic approval and `PASS` from every available blocking gate, mark the plan `pending approval` unless explicit execution approval has already been captured. `gate_unavailable` is reported but does not block the stage. *(--interactive only)* If `--interactive` is set, use `AskUserQuestion` to present the plan with approval options (Approve execution via team (Recommended) / Approve execution via ralph / Compact then return for execution approval / Request changes / Reject). Final plan must include ADR (Decision, Drivers, Alternatives considered, Why chosen, Consequences, Follow-ups). Otherwise, output the final plan and stop before any mutation or delegation.
+   e. Repeat this loop until Critic returns `APPROVE`, Architect does not return `BLOCK`, and every available blocking gate returns `PASS`, or 5 iterations are reached
+   f. If 5 iterations are reached without meeting step 6, present the best version to the user
+
+   From round 2 (every iteration after the first), include these four rules verbatim in the Architect and Critic prompts:
+   - review only the delta and the disposition of prior findings; do not re-litigate ground already approved.
+   - a new blocker on previously reviewed ground needs a sentence saying why this was not visible in the prior round; without that sentence it is a non-blocking caveat.
+   - once every blocker from the prior round is resolved, the verdict must not worsen (for example `ITERATE` to `REJECT`) unless a new blocker carries that sentence.
+   - carryover blockers (raised earlier and still unresolved) block in every round.
+
+   When Planner synthesizes the reviews, it applies the second and third rules itself: a new blocker without the sentence is recorded as a caveat and does not reopen the loop, and the verdict is checked against the third and fourth rules before the next round starts.
+6. On Critic approval, no Architect `BLOCK`, and `PASS` from every available blocking gate, mark the plan `pending approval` unless explicit execution approval has already been captured. `gate_unavailable` is reported but does not block the stage. *(--interactive only)* If `--interactive` is set, use `AskUserQuestion` to present the plan with approval options (Approve execution via team (Recommended) / Approve execution via ralph / Compact then return for execution approval / Request changes / Reject). Final plan must include ADR (Decision, Drivers, Alternatives considered, Why chosen, Consequences, Follow-ups). Otherwise, output the final plan and stop before any mutation or delegation.
 7. *(--interactive only)* User chooses: Approve (team or ralph), Request changes, or Reject
 8. *(--interactive only)* On approval: invoke `Skill("oh-my-claudecode:team")` for parallel team execution (recommended) or `Skill("oh-my-claudecode:ralph")` for sequential execution -- never implement directly
 

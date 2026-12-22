@@ -146,4 +146,3 @@ export async function wakeCommandGateway(gatewayName, gatewayConfig, variables, 
         };
     }
 }
-//# sourceMappingURL=dispatcher.js.map

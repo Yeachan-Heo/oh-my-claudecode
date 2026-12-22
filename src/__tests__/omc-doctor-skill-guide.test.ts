@@ -30,7 +30,10 @@ const heading = (name: string): string => {
 
 describe('omc-doctor: the skill and its guide point at each other', () => {
   test('the guide file has the sections the skill is written for, and the Guide paragraph lists exactly them', () => {
-    expect(sectionNames).toEqual(['channel-unknown', 'channel-plugin-dir', 'latest-grammar', 'versions-order', 'cache-guard', 'paths-and-locator']);
+    expect(sectionNames).toEqual([
+      'channel-unknown', 'channel-plugin-dir', 'latest-grammar', 'versions-order', 'cache-guard', 'paths-and-locator',
+      'step-7', 'step-8', 'fix-legacy-hooks', 'fix-legacy-script-files', 'fix-stale-cache', 'fix-missing-claude-md', 'fix-legacy-curl-content',
+    ]);
     expect(guideStart).toBeGreaterThan(0);
     expect(guideEnd).toBeGreaterThan(guideStart);
     const listed = [...guideParagraph.split('Print a section')[0].matchAll(/`([a-z][a-z0-9-]*)`/g)].map((match) => match[1]);
@@ -66,7 +69,7 @@ describe('omc-doctor: the skill and its guide point at each other', () => {
       'the `installPath` of any other plugin or `OMC_PLUGIN_ROOT` or `CLAUDE_PLUGIN_ROOT` points into it',
       'or when a running session occupies it',
       '.omc/cache-occupancy/',
-      'an old date alone never ignores a record, and this command never deletes one',
+      'an old date alone never ignores a local record, and this command never deletes one',
       'Every refusal',
       'ends the command with exit code 1, so that it cannot be taken for a success',
       'If every cached version is protected, move nothing and report the protection instead of running the command below.',
@@ -75,8 +78,8 @@ describe('omc-doctor: the skill and its guide point at each other', () => {
     ]) {
       expect({ rule, kept: guard.includes(rule) }).toEqual({ rule, kept: true });
     }
-    const stale = heading('Fix: Stale Cache');
-    for (const rule of ['Diagnostics do not authorize removal or setup changes', 'Do not prune cache versions by age', 'Everything the **Cache guard** of "Fix: Outdated Plugin" above says applies to the command below unchanged', 'Move aside only unprotected versions, and report the protected versions kept.']) {
+    const stale = guideSection('fix-stale-cache');
+    for (const rule of ['Diagnostics do not authorize removal or setup changes', 'Do not prune cache versions by age', 'Everything the **Cache guard** of "Fix: Outdated Plugin" in the skill says applies to the command of this section unchanged', 'Move aside only unprotected versions, and report the protected versions kept.']) {
       expect({ rule, kept: stale.includes(rule) }).toEqual({ rule, kept: true });
     }
   });
@@ -102,11 +105,13 @@ describe('omc-doctor: the skill and its guide point at each other', () => {
   });
 
   test('each cache repair command is preceded by the order to read the cache-guard section, and not to run the command when that fails', () => {
-    for (const [name, command] of [['Fix: Outdated Plugin', commands[0]], ['Fix: Stale Cache', commands[1]]]) {
-      const text = heading(name);
-      const order = 'run the Guide block above with `cache-guard` in place of `SECTION`';
+    const cases: Array<[string, string, string, RegExp, string]> = [
+      ['Fix: Outdated Plugin', heading('Fix: Outdated Plugin'), 'run the Guide block above with `cache-guard` in place of `SECTION`', /do not run the command below/, commands[0]],
+      ['fix-stale-cache', guideSection('fix-stale-cache'), 'print guide section `cache-guard` with the Guide block of the skill', /do not run the command of this section/, commands[1]],
+    ];
+    for (const [name, text, order, stopRule, command] of cases) {
       expect({ name, ordered: text.includes(order) }).toEqual({ name, ordered: true });
-      expect({ name, stops: /do not run the command below/.test(text.slice(text.indexOf(order))) }).toEqual({ name, stops: true });
+      expect({ name, stops: stopRule.test(text.slice(text.indexOf(order))) }).toEqual({ name, stops: true });
       expect(text.indexOf(order), name).toBeLessThan(text.indexOf('```bash'));
       const lines = blockOf(command).split('\n');
       expect(lines[2]).toBe(GUIDE_GUARD);

@@ -77,6 +77,15 @@ export declare const lspRenameTool: ToolDefinition<{
     line: z.ZodNumber;
     character: z.ZodNumber;
     newName: z.ZodString;
+    apply: z.ZodOptional<z.ZodBoolean>;
+}>;
+/**
+ * LSP Replace Symbol Tool - Replace the full range of one named symbol and write the file
+ */
+export declare const lspReplaceSymbolTool: ToolDefinition<{
+    file: z.ZodString;
+    symbol: z.ZodString;
+    new_body: z.ZodString;
 }>;
 /**
  * LSP Code Actions Tool - Get available refactoring and quick-fix actions
@@ -131,6 +140,11 @@ export declare const lspTools: (ToolDefinition<{
     line: z.ZodNumber;
     character: z.ZodNumber;
     newName: z.ZodString;
+    apply: z.ZodOptional<z.ZodBoolean>;
+}> | ToolDefinition<{
+    file: z.ZodString;
+    symbol: z.ZodString;
+    new_body: z.ZodString;
 }> | ToolDefinition<{
     file: z.ZodString;
     startLine: z.ZodNumber;
@@ -148,4 +162,3 @@ export declare const lspTools: (ToolDefinition<{
     directory: z.ZodString;
     strategy: z.ZodOptional<z.ZodEnum<["tsc", "lsp", "auto"]>>;
 }>)[];
-//# sourceMappingURL=lsp-tools.d.ts.map

@@ -49,15 +49,16 @@
 
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'fs';
 import { extname, isAbsolute, join, relative, resolve } from 'path';
+import { globToRegExp } from './glob.mjs';
 
 const STATE_FILENAME = 'read-budget-warnings.json';
 const WARNING_RETENTION_SECONDS = 6 * 3600;
-const DEFAULT_MAX_LINES = 1500;
+export const DEFAULT_MAX_LINES = 1500;
 // Truncating reads observed in practice run ~2.4-2.8 bytes per token, putting
 // the 25,000-token cap around 60-70 KB. 45 KB sits deliberately below that: a
 // false positive costs one bounded re-read, a false negative is a silent
 // partial view that reads like a complete answer.
-const DEFAULT_MAX_BYTES = 45000;
+export const DEFAULT_MAX_BYTES = 45000;
 const DEFAULT_MODE = 'warn-then-deny';
 // Above this size we stop decoding the file to count lines and report bytes.
 const HUGE_FILE_BYTES = 5 * 1024 * 1024;
@@ -114,33 +115,9 @@ function resolveMode(cfg) {
   return mode === 'deny' || mode === 'warn' ? mode : DEFAULT_MODE;
 }
 
-// Minimal glob support: `*` within a segment, `**` across segments. Patterns are
-// matched against both the cwd-relative and the absolute path so a user can write
+// Patterns are matched against both the cwd-relative and the absolute path so a user can write
 // either form in config.
-function globToRegExp(pattern) {
-  let out = '';
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i];
-    if (ch === '*') {
-      if (pattern[i + 1] === '*') {
-        out += '.*';
-        i++;
-        if (pattern[i + 1] === '/') i++;
-      } else {
-        out += '[^/]*';
-      }
-      continue;
-    }
-    if (ch === '?') {
-      out += '[^/]';
-      continue;
-    }
-    out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-  }
-  return new RegExp(`^${out}$`);
-}
-
-function isAllowlisted(cfg, absolutePath, cwd) {
+export function isAllowlisted(cfg, absolutePath, cwd) {
   const patterns = Array.isArray(cfg?.allowPaths) ? cfg.allowPaths : [];
   if (patterns.length === 0) return false;
   const rel = relative(cwd, absolutePath).split('\\').join('/');
@@ -187,10 +164,28 @@ function extractBareCatPath(command) {
   if (typeof command !== 'string') return null;
   const trimmed = command.trim();
   if (!trimmed || /[|><;&`]|\$\(/.test(trimmed)) return null;
-  const match = /^cat\s+(?!-)(\S+)$/.exec(trimmed);
+  const match = /^cat\s+(?!-)(.+)$/.exec(trimmed);
   if (!match) return null;
-  const candidate = match[1].replace(/^['"]|['"]$/g, '');
-  return candidate || null;
+  return parseSingleShellWord(match[1]);
+}
+
+// Exactly one shell word: plain characters, backslash escapes, and single or
+// double quoted runs. Returns the word's value, or null for anything else.
+function parseSingleShellWord(text) {
+  const part = /'([^']*)'|"((?:[^"\\]|\\[\s\S])*)"|\\([\s\S])|([^\s'"\\]+)/y;
+  let value = '';
+  let index = 0;
+  while (index < text.length) {
+    part.lastIndex = index;
+    const match = part.exec(text);
+    if (!match) return null;
+    if (match[1] !== undefined) value += match[1];
+    else if (match[2] !== undefined) value += match[2].replace(/\\([$`"\\\n])/g, '$1');
+    else if (match[3] !== undefined) value += match[3];
+    else value += match[4];
+    index = part.lastIndex;
+  }
+  return value || null;
 }
 
 // A binary has no line count worth computing and none of the remedies apply to
@@ -220,7 +215,7 @@ function looksBinary(absolutePath) {
   }
 }
 
-function countLines(absolutePath, byteSize) {
+export function countLines(absolutePath, byteSize) {
   if (byteSize > HUGE_FILE_BYTES) return Number.POSITIVE_INFINITY;
   const content = readFileSync(absolutePath, 'utf-8');
   if (content === '') return 0;

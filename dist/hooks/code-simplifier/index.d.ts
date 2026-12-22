@@ -72,4 +72,3 @@ export declare function buildSimplifierMessage(files: string[]): string;
  */
 export declare function processCodeSimplifier(cwd: string, stateDir: string): CodeSimplifierHookResult;
 export {};
-//# sourceMappingURL=index.d.ts.map

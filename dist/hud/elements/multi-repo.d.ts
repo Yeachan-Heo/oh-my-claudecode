@@ -42,4 +42,3 @@ export declare function detectMultiRepo(cwd?: string): MultiRepoInfo | null;
  *   multi-repo detected — create .omc-workspace to enable shared state
  */
 export declare function renderMultiRepo(cwd?: string): string | null;
-//# sourceMappingURL=multi-repo.d.ts.map

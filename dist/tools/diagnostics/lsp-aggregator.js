@@ -142,4 +142,3 @@ export async function runLspAggregatedDiagnostics(directory, extensions = ['.ts'
         installHints,
     };
 }
-//# sourceMappingURL=lsp-aggregator.js.map

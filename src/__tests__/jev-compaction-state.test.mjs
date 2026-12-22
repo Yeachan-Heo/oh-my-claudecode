@@ -16,7 +16,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { archiveSegment } from '../../hooks/jev-compaction.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import {
-  afterSessionStart, archiveDays, foldRegistry, MISSING_MESSAGE, pastesDays, recordCompactionState, REGISTRY_CHARS, registryBudgets, registryByWindowOn, registryPath, renderRegistry, sweepArchive,
+  afterSessionStart, archiveDays, bindingPath, foldRegistry, MISSING_MESSAGE, openTasksLine, pastesDays, recordCompactionState, REGISTRY_CHARS, registryBudgets, registryByWindowOn, registryPath, renderRegistry, sweepArchive,
   sweepPastes,
 } from '../../scripts/lib/jev-compaction-state.mjs';
 import * as writers from '../../scripts/lib/context-text-sanitize.mjs';
@@ -24,7 +24,7 @@ import * as writers from '../../scripts/lib/context-text-sanitize.mjs';
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
 const tmp = mkdtempSync(join(tmpdir(), 'jev-compaction-state-'));
-afterAll(() => { try { rmSync(tmp, { recursive: true, force: true }); } catch { /* Windows may hold a file briefly */ } });
+afterAll(() => { try { rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch { /* Windows may hold a file briefly */ } });
 
 let n = 0;
 function setup() {
@@ -97,6 +97,41 @@ describe('jev-compaction-state: registry', () => {
     expect(reg.error).toMatchObject({ tool: 'Bash', text: '3 failed' });
     post(env, sid, 'Bash', { command: 'npm test -- --run --reporter=dot' });
     expect(foldRegistry(sid, undefined, env).error).toBeNull();
+  });
+
+  it('keeps the key of a failed call as a digest: no credential of a URL or command in the marker or the registry', () => {
+    const { env, sid } = setup();
+    const marker = registryPath(sid, undefined, env).replace(/\.jsonl$/, '.open-error.json');
+    const written = () => readFileSync(marker, 'utf8') + readFileSync(registryPath(sid, undefined, env), 'utf8');
+    const url = 'https://user:hunter2@host/x';
+    fail(env, sid, 'WebFetch', { url }, 'timeout');
+    expect(written()).not.toContain('hunter2');
+    post(env, sid, 'WebFetch', { url });
+    expect(foldRegistry(sid, undefined, env).error).toBeNull();
+    fail(env, sid, 'Bash', { command: 'mysql -phunter2zz' }, 'access denied');
+    expect(written()).not.toContain('hunter2zz');
+    post(env, sid, 'Bash', { command: 'mysql -phunter2zz --version' });
+    expect(foldRegistry(sid, undefined, env).error).toBeNull();
+  });
+
+  it('masks secret-looking text of a task by default, in the registry', () => {
+    const { env, sid } = setup();
+    post(env, sid, 'TodoWrite', { todos: [{ content: 'Rotate token=shortsecret', status: 'in_progress' }] });
+    post(env, sid, 'TaskCreate', { subject: 'Store password=hunter3secret' }, { tool_response: { task: { id: '9' } } });
+    expect(readFileSync(registryPath(sid, undefined, env), 'utf8')).not.toMatch(/shortsecret|hunter3secret/);
+    const text = renderRegistry(sid, undefined, env);
+    expect(text).not.toMatch(/shortsecret|hunter3secret/);
+    expect(text).toContain('Open tasks: [in progress] Rotate');
+  });
+
+  it('the open tasks line skips abandoned tasks, in the registry as well', () => {
+    expect(openTasksLine([{ text: 'Alpha', status: 'abandoned' }, { text: 'Beta', status: 'in_progress' }])).toBe('Open tasks: [in progress] Beta');
+    expect(openTasksLine([{ text: 'Alpha', status: 'abandoned' }])).toBeNull();
+    const { env, sid } = setup();
+    post(env, sid, 'TodoWrite', { todos: [{ content: 'Alpha', status: 'abandoned' }, { content: 'Beta', status: 'in_progress' }] });
+    const text = renderRegistry(sid, undefined, env);
+    expect(text).toContain('Open tasks: [in progress] Beta');
+    expect(text).not.toContain('Alpha');
   });
 
   it('keeps separate registries per agent and renders within REGISTRY_CHARS, dropping the oldest files first', () => {
@@ -197,6 +232,38 @@ describe('jev-compaction-state: SessionStart', () => {
     expect(readdirSync(spool)).toEqual([]);
   });
 
+  it('after a Jev compaction that removed calls or merged traces: adds the registry without the task list', () => {
+    for (const record of [{ result: 'jev', cascade_dropped: 3 }, { result: 'jev', cascade_dropped: 0, series: { installed: true } }, { result: 'jev', checkpoint: { installed: true } }]) {
+      const { env, sid, spool, log } = setup();
+      post(env, sid, 'Write', { file_path: '/repo/a.ts' });
+      post(env, sid, 'TodoWrite', { todos: [{ content: 'A', status: 'in_progress' }] });
+      spoolRecord(spool, sid, record);
+      const out = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env);
+      expect(out.context).toMatch(/^\[OMC: work state from before the compaction/);
+      expect(out.context).toContain('/repo/a.ts');
+      expect(out.context).not.toContain('Open tasks');
+      expect(logRows(log)).toHaveLength(1);
+    }
+  });
+
+  it('after a Jev compaction that removed nothing: adds no context', () => {
+    const { env, sid, spool } = setup();
+    post(env, sid, 'Write', { file_path: '/repo/a.ts' });
+    post(env, sid, 'TodoWrite', { todos: [{ content: 'A', status: 'in_progress' }] });
+    spoolRecord(spool, sid, { result: 'jev', cascade_dropped: 0 });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, {}, env)).toEqual({});
+  });
+
+  it('after the built-in summary: adds the registry with the task list', () => {
+    const { env, sid, spool } = setup();
+    post(env, sid, 'Write', { file_path: '/repo/a.ts' });
+    post(env, sid, 'TodoWrite', { todos: [{ content: 'A', status: 'in_progress' }] });
+    spoolRecord(spool, sid, { result: 'fallback' });
+    const { context } = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env);
+    expect(context).toContain('Open tasks: [in progress] A');
+    expect(context).toContain('/repo/a.ts');
+  });
+
   it('after the built-in summary (fallback or shadow): adds the registry as context', () => {
     for (const record of [{ result: 'fallback', reason: 'jev_error' }, { result: 'shadow', mode: 'shadow' }]) {
       const { env, sid, spool, log } = setup();
@@ -207,6 +274,26 @@ describe('jev-compaction-state: SessionStart', () => {
       expect(out.systemMessage).toBeUndefined();
       expect(logRows(log)).toHaveLength(1);
     }
+  });
+
+  it('after a /cut that removed groups: claims its record, adds no context and never reports module_missing', () => {
+    const { env, sid, spool, log } = setup();
+    post(env, sid, 'Write', { file_path: '/repo/a.ts' });
+    const outs = [1, 2, 3].map(() => {
+      spoolRecord(spool, sid, { event: 'cut', result: 'cut', cut_groups: [2], messages_before: 40, messages_after: 30 });
+      return afterSessionStart({ session_id: sid, source: 'compact' }, {}, env);
+    });
+    expect(outs).toEqual([{}, {}, {}]);
+    expect(logRows(log).map((r) => r.event)).toEqual(['cut', 'cut', 'cut']);
+    expect(readdirSync(spool)).toEqual([]);
+  });
+
+  it('a refused /cut compacted nothing: its record is logged but does not explain a compaction', () => {
+    const { env, sid, spool, log } = setup();
+    spoolRecord(spool, sid, { event: 'cut', result: 'skipped', cut_groups: [2] });
+    const out = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env);
+    expect(out.systemMessage).toBeUndefined();
+    expect(logRows(log).map((r) => r.event)).toEqual(['cut', 'module_missing']);
   });
 
   it('without a record: module_missing with the registry; one systemMessage after three within a day', () => {
@@ -229,6 +316,18 @@ describe('jev-compaction-state: SessionStart', () => {
     expect(out.context).toContain('/p/a.ts');
     expect(out.systemMessage).toBeUndefined();
     expect(logRows(log).map((r) => r.event)).toEqual(['session_before_module']);
+  });
+
+  it('a subagent whose own record is missing gets its own registry, and the main loop record is not claimed', () => {
+    const { env, sid, spool, log } = setup();
+    spoolRecord(spool, sid, { result: 'jev' });
+    post(env, sid, 'Write', { file_path: '/sub/x.ts' }, { agent_id: 'abc123' });
+    const sub = afterSessionStart({ session_id: sid, source: 'compact', transcript_path: `/t/${sid}/subagents/agent-abc123.jsonl` }, {}, env);
+    expect(sub.context).toContain('/sub/x.ts');
+    expect(logRows(log).map((r) => r.event)).toEqual(['module_missing']);
+    expect(readdirSync(spool)).toHaveLength(1);
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, {}, env)).toEqual({});
+    expect(logRows(log).at(-1)).toMatchObject({ result: 'jev', agent_id: null });
   });
 
   it('claims the record of the compacting subagent and leaves the main loop\'s fresh record for its own SessionStart', () => {
@@ -551,7 +650,7 @@ describe('jev-compaction-state: hook entry points', () => {
     return { ...env, ...extra };
   }
   function run(script, payload, env) {
-    return execFileSync(NODE, [join(root, 'scripts', script)], { input: JSON.stringify(payload), encoding: 'utf8', env, timeout: 60_000, windowsHide: true });
+    return execFileSync(NODE, [join(root, 'scripts', script)], { cwd: payload.cwd, input: JSON.stringify(payload), encoding: 'utf8', env, timeout: 60_000, windowsHide: true });
   }
   function project() {
     const dir = join(tmp, `hook-${++n}`);
@@ -770,18 +869,17 @@ describe('jev-compaction-state: registry limits by window (OMC_JEV_COMPACT_REGIS
     expect(cut).toHaveLength(150);
   });
 
-  it('writes the task texts as they stand without the switch', () => {
+  it('masks the task texts without the switch too, and cuts them the same way', () => {
     for (const value of [undefined, '', 'off', 'true']) {
       const { env: base, sid } = setup();
       const env = { ...base, [SWITCH]: value };
       withKeys(env, sid);
       post(env, sid, 'TaskCreate', { subject: `${' '.repeat(590)}head${' '.repeat(20)}tail` });
       const events = eventsOf(env, sid);
-      expect(events[0].v.map((x) => x.text).slice(10, 13), String(value)).toEqual(KEYS.map((key) => `rotate ${key}`));
-      expect(events.slice(1, 6).flatMap((e) => (e.t === 'tasks' ? e.v.map((x) => x.text) : [e.text]))).toEqual([
-        `Rotating ${KEYS[1]}`, `step ${KEYS[1]}`, `step ${KEYS[2]}`, `create ${KEYS[1]}`, `describe ${KEYS[2]}`, `update ${KEYS[0]}`,
-      ]);
-      expect(events.at(-1).text).toBe('head tail');
+      expect(events[0].v.map((x) => x.text).slice(10, 13), String(value)).toEqual(['rotate sk-ant-***', 'rotate gsk_***', 'rotate ASIA***']);
+      const texts = events.flatMap((e) => (e.t === 'tasks' ? e.v.map((x) => x.text) : [e.text])).join('\n');
+      for (const key of KEYS) expect(texts, String(value)).not.toContain(key.slice(-16));
+      expect(events.at(-1).text).toBe('head');
     }
   });
 
@@ -822,5 +920,279 @@ describe('jev-compaction-state: registry limits by window (OMC_JEV_COMPACT_REGIS
     spoolRecord(join(home, '.omc', 'state', 'jev', 'compaction-spool'), sid, { result: 'fallback', reason: 'timeout', window: 1_000_000 });
     const out = JSON.parse(run('session-start.mjs', { session_id: sid, cwd, source: 'compact', hook_event_name: 'SessionStart' }).trim().split('\n').pop());
     expect(out.hookSpecificOutput.additionalContext).toContain('[pending] task 030');
+  });
+});
+
+describe('jev-compaction-state: the owner\'s prohibitions come back after a compaction (OMC_JEV_COMPACT_BINDING)', () => {
+  const HEADER = '[OMC: instructions of the user from before the compaction, word for word; a newer message of the user overrides an older one]';
+  const withBinding = (base) => ({ ...base, OMC_JEV_COMPACT_BINDING: 'active' });
+  // The file the module writes before the summary, and the record it wrote with the same ts.
+  const saveBinding = (env, sid, ts, blocks) => {
+    const path = bindingPath(sid, undefined, env);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ ts, blocks }));
+    return path;
+  };
+  const fallbackSpool = (spool, sid, ts) => spoolRecord(spool, sid, { ts, result: 'fallback', reason: 'jev_error', window: 1_000_000 });
+
+  it('puts the saved prohibitions after the registry text of the same compaction and removes the file', () => {
+    const { env: base, sid, spool } = setup();
+    const env = withBinding(base);
+    const ts = new Date().toISOString();
+    fallbackSpool(spool, sid, ts);
+    const path = saveBinding(env, sid, ts, [{ row: 1, text: 'Do not commit to main.' }]);
+    const context = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env).context;
+    expect(context).toContain(`${HEADER}\n- (message 2) Do not commit to main.`);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('uses the file only when its ts is the record\'s, and removes it either way', () => {
+    const { env: base, sid, spool } = setup();
+    const env = withBinding(base);
+    const ts = new Date().toISOString();
+    fallbackSpool(spool, sid, ts);
+    const path = saveBinding(env, sid, new Date(Date.now() - 60_000).toISOString(), [{ row: 1, text: 'Do not commit to main.' }]);
+    const context = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env).context ?? '';
+    expect(context).not.toContain(HEADER);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('gives nothing for a compaction that the module ran itself', () => {
+    const { env: base, sid, spool } = setup();
+    const env = withBinding(base);
+    const ts = new Date().toISOString();
+    spoolRecord(spool, sid, { ts, result: 'jev', window: 1_000_000 });
+    saveBinding(env, sid, ts, [{ row: 1, text: 'Do not commit to main.' }]);
+    const context = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env).context ?? '';
+    expect(context).not.toContain(HEADER);
+  });
+
+  it('keeps the text within 1 500 characters, the newest blocks first and in conversation order', () => {
+    const { env: base, sid, spool } = setup();
+    const env = withBinding(base);
+    const ts = new Date().toISOString();
+    fallbackSpool(spool, sid, ts);
+    const blocks = Array.from({ length: 30 }, (_, k) => ({ row: 2 * k, text: `Never ${String(k).padStart(3, '0')}. ${'w'.repeat(290)}` }));
+    saveBinding(env, sid, ts, blocks);
+    const context = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env).context;
+    const part = context.slice(context.indexOf(HEADER));
+    expect(part.length).toBeLessThanOrEqual(1500);
+    expect(part).toContain('- (message 59) Never 029. ');
+    expect(part).not.toContain('Never 000. ');
+    const numbers = part.split('\n').filter((line) => line.startsWith('- (message ')).map((line) => Number(line.match(/message (\d+)/)[1]));
+    expect(numbers.length).toBeGreaterThan(1);
+    expect(numbers).toEqual([...numbers].sort((a, b) => a - b));
+  });
+
+  it('does nothing without the switch: no text, and the file stays where it is', () => {
+    const { env: base, sid, spool } = setup();
+    const ts = new Date().toISOString();
+    fallbackSpool(spool, sid, ts);
+    const path = saveBinding(base, sid, ts, [{ row: 1, text: 'Do not commit to main.' }]);
+    const context = afterSessionStart({ session_id: sid, source: 'compact' }, {}, base).context ?? '';
+    expect(context).not.toContain(HEADER);
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it('removes a binding file older than seven days at the session startup and keeps a fresh one', () => {
+    const { env: base, sid } = setup();
+    const env = withBinding(base);
+    const old = saveBinding(env, 'sess-old', new Date().toISOString(), [{ row: 1, text: 'Never push.' }]);
+    const fresh = saveBinding(env, 'sess-fresh', new Date().toISOString(), [{ row: 1, text: 'Never push.' }]);
+    const aged = (Date.now() - 8 * 24 * 3600_000) / 1000;
+    utimesSync(old, aged, aged);
+    afterSessionStart({ session_id: sid, source: 'startup' }, {}, env);
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(fresh)).toBe(true);
+  });
+});
+
+describe('jev-compaction-state: the Jev checkpoint restored after a compaction (OMC_JEV_CHECKPOINT=active)', () => {
+  const checkpointOf = (sid, created, extra = {}) => ({
+    created_at: created,
+    session_id: sid,
+    trigger: 'jev',
+    active_modes: {},
+    todo_summary: { pending: 0, in_progress: 0, completed: 0 },
+    wisdom_exported: false,
+    background_jobs: { active: [], recent: [], stats: null },
+    current_work: { last_user_message: 'fix the parser', last_tool_call: { tool: 'Edit', where: '/work/app/parser.ts' }, recent_files: ['/work/app/parser.ts'] },
+    ...extra,
+  });
+  const jevFiles = (dir) => readdirSync(join(dir, 'jev')).filter((n) => /^checkpoint-jev-.+\.json$/.test(n));
+  const writeCheckpoint = (dir, cp) => {
+    mkdirSync(join(dir, 'jev'), { recursive: true });
+    writeFileSync(join(dir, 'jev', `checkpoint-jev-${cp.created_at.replace(/[:.]/g, '-')}.json`), JSON.stringify(cp));
+  };
+
+  it('moves the checkpoint of the session into the omc state and puts its current work in the context, once', () => {
+    const { dir, env: base, sid, spool } = setup();
+    const env = { ...base, OMC_JEV_CHECKPOINT: 'active' };
+    const omcRoot = join(dir, 'omc');
+    mkdirSync(omcRoot, { recursive: true });
+    const created = new Date().toISOString();
+    writeCheckpoint(dir, checkpointOf(sid, created));
+    spoolRecord(spool, sid, { result: 'jev', window: 1_000_000 });
+    const out = afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env);
+    expect(out.context).toContain('Current work at compaction time:');
+    expect(out.context).toContain('- Last user request: fix the parser');
+    expect(out.context).toContain('- Last action: Edit (/work/app/parser.ts)');
+    expect(out.context).toContain('- Recent files: /work/app/parser.ts');
+    expect(jevFiles(dir)).toEqual([]);
+    expect(readdirSync(join(omcRoot, 'state', 'checkpoints'))).toEqual([`checkpoint-${created.replace(/[:.]/g, '-')}-${sid}.json`]);
+    spoolRecord(spool, sid, { result: 'jev', window: 1_000_000 });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
+  });
+
+  it('restores nothing with the switch off: the checkpoint stays where the module wrote it', () => {
+    const { dir, env, sid, spool } = setup();
+    writeCheckpoint(dir, checkpointOf(sid, new Date().toISOString()));
+    spoolRecord(spool, sid, { result: 'jev', window: 1_000_000 });
+    const omcRoot = join(dir, 'omc');
+    mkdirSync(omcRoot, { recursive: true });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
+    expect(jevFiles(dir)).toHaveLength(1);
+  });
+
+  it('leaves the checkpoint of another session alone', () => {
+    const { dir, env: base, sid, spool } = setup();
+    const env = { ...base, OMC_JEV_CHECKPOINT: 'active' };
+    writeCheckpoint(dir, checkpointOf('other-session', new Date().toISOString()));
+    spoolRecord(spool, sid, { result: 'jev', window: 1_000_000 });
+    const omcRoot = join(dir, 'omc');
+    mkdirSync(omcRoot, { recursive: true });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
+    expect(jevFiles(dir)).toHaveLength(1);
+  });
+
+  it('removes a checkpoint older than a day and restores nothing from it', () => {
+    const { dir, env: base, sid, spool } = setup();
+    const env = { ...base, OMC_JEV_CHECKPOINT: 'active' };
+    writeCheckpoint(dir, checkpointOf(sid, new Date(Date.now() - 25 * 3600_000).toISOString()));
+    spoolRecord(spool, sid, { result: 'jev', window: 1_000_000 });
+    const omcRoot = join(dir, 'omc');
+    mkdirSync(omcRoot, { recursive: true });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
+    expect(jevFiles(dir)).toEqual([]);
+  });
+
+  it('keeps the checkpoint when the restore helper does not accept the session id (a.b): nothing is removed before a restore is claimed', () => {
+    const { dir, env: base, spool } = setup();
+    const env = { ...base, OMC_JEV_CHECKPOINT: 'active' };
+    const omcRoot = join(dir, 'omc');
+    mkdirSync(omcRoot, { recursive: true });
+    const sid = 'a.b';
+    writeCheckpoint(dir, checkpointOf(sid, new Date().toISOString()));
+    spoolRecord(spool, 'a_b', { session_id: sid, result: 'jev', window: 1_000_000 });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
+    expect(jevFiles(dir)).toHaveLength(1);
+  });
+
+  it('keeps the checkpoints of two sessions that share a created_at, each restored for its own session', () => {
+    const { dir, env: base, spool } = setup();
+    const env = { ...base, OMC_JEV_CHECKPOINT: 'active' };
+    const omcRoot = join(dir, 'omc');
+    mkdirSync(omcRoot, { recursive: true });
+    const created = new Date().toISOString();
+    writeCheckpoint(dir, checkpointOf('sess-a', created, { current_work: { last_user_message: 'WORK A' } }));
+    spoolRecord(spool, 'sess-a', { result: 'jev', window: 1_000_000 });
+    expect(afterSessionStart({ session_id: 'sess-a', source: 'compact' }, { omcRoot }, env).context).toContain('- Last user request: WORK A');
+    writeCheckpoint(dir, checkpointOf('sess-b', created, { current_work: { last_user_message: 'WORK B' } }));
+    spoolRecord(spool, 'sess-b', { result: 'jev', window: 1_000_000 });
+    expect(afterSessionStart({ session_id: 'sess-b', source: 'compact' }, { omcRoot }, env).context).toContain('- Last user request: WORK B');
+    expect(readdirSync(join(omcRoot, 'state', 'checkpoints'))).toHaveLength(2);
+  });
+});
+
+describe('jev-compaction-state: the task list of OMC_TASK_LIST goes to the registry', () => {
+  const LIST = 'mcp__plugin_oh-my-claudecode_t__task_list';
+  const registryLines = (path) => (existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []);
+  const listRecord = { items: [{ content: 'Alpha', status: 'completed' }, { content: 'Gamma', status: 'in_progress', note: 'Writing it.' }] };
+
+  it('a list record adds one tasks event with the open tasks, and the registry shows them', () => {
+    const { env, sid } = setup();
+    recordCompactionState('post', { session_id: sid, tool_name: LIST, tool_input: { done: [2] } }, env, listRecord);
+    expect(registryLines(registryPath(sid, undefined, env))).toEqual([{ t: 'tasks', v: [{ text: 'Gamma', status: 'in_progress' }] }]);
+    expect(renderRegistry(sid, undefined, env)).toContain('Open tasks: [in progress] Gamma');
+  });
+
+  it('a task_list call without its list record writes nothing about the tasks', () => {
+    const { env, sid } = setup();
+    recordCompactionState('post', { session_id: sid, tool_name: LIST, tool_input: { done: [2] } }, env);
+    expect(existsSync(registryPath(sid, undefined, env))).toBe(false);
+  });
+
+  it('PostToolUse adds the open tasks of a list call with the point, and writes no registry without it', () => {
+    for (const enabled of [true, false]) {
+      const { dir, sid } = setup();
+      const home = join(dir, 'home');
+      mkdirSync(home, { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: dir });
+      const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(k)));
+      const env = { ...base, HOME: home, USERPROFILE: home, OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: join(dir, 'tasks'), OMC_JEV_LOG_DIR: join(dir, 'jev'), ...(enabled ? { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k' } : {}) };
+      const call = (tool_input, tool_use_id) => execFileSync(NODE, [join(root, 'scripts', 'post-tool-verifier.mjs')], {
+        cwd: dir,
+        input: JSON.stringify({ session_id: sid, cwd: dir, hook_event_name: 'PostToolUse', tool_name: LIST, tool_input, tool_use_id, tool_response: { content: [{ type: 'text', text: 'ok' }] } }),
+        encoding: 'utf8',
+        env,
+        timeout: 60_000,
+        windowsHide: true,
+      });
+      call({ items: [{ content: 'Alpha', status: 'completed' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'in_progress', note: 'Writing it.' }] }, 'tu1');
+      const path = registryPath(sid, undefined, env);
+      if (!enabled) {
+        expect(existsSync(path)).toBe(false);
+        continue;
+      }
+      const before = registryLines(path).length;
+      call({ done: [2] }, 'tu2');
+      const lines = registryLines(path);
+      expect(lines).toHaveLength(before + 1);
+      expect(lines.at(-1)).toEqual({ t: 'tasks', v: [{ text: 'Gamma', status: 'in_progress' }] });
+      expect(renderRegistry(sid, undefined, env)).toContain('Open tasks: [in progress] Gamma');
+    }
+  });
+
+  it('PostToolUse of a Write whose result is a structured failure records no changed file and clears no open error', () => {
+    const { dir, sid } = setup();
+    const home = join(dir, 'home');
+    mkdirSync(home, { recursive: true });
+    const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(k)));
+    const env = { ...base, HOME: home, USERPROFILE: home, OMC_JEV_LOG_DIR: join(dir, 'jev'), OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k' };
+    fail(env, sid, 'Write', { file_path: '/p/failed.ts' }, 'EACCES');
+    const write = (file_path, tool_response) => execFileSync(NODE, [join(root, 'scripts', 'post-tool-verifier.mjs')], {
+      cwd: dir,
+      input: JSON.stringify({ session_id: sid, cwd: dir, hook_event_name: 'PostToolUse', tool_name: 'Write', tool_input: { file_path }, tool_response }),
+      encoding: 'utf8',
+      env,
+      timeout: 60_000,
+      windowsHide: true,
+    });
+    write('/p/failed.ts', { error: 'EACCES: permission denied, open /p/failed.ts' });
+    write('/p/ok.ts', 'File created successfully at: /p/ok.ts');
+    const reg = foldRegistry(sid, undefined, env);
+    expect(reg.files).toEqual(['/p/ok.ts']);
+    expect(reg.error).toMatchObject({ tool: 'Write' });
+  });
+});
+
+describe('jev-compaction-state: session ids that contain --', () => {
+  it('does not take the spool record of a session whose id starts with this id and --', () => {
+    const { dir, env, spool } = setup();
+    spoolRecord(spool, 'ab--worker', { result: 'jev', window: 1_000_000 });
+    afterSessionStart({ session_id: 'ab', source: 'compact' }, {}, env);
+    expect(readdirSync(spool)).toHaveLength(1);
+    afterSessionStart({ session_id: 'ab--worker', source: 'compact' }, {}, env);
+    expect(logRows(join(dir, 'jev', 'compaction.jsonl')).filter((r) => r.session_id === 'ab--worker' && r.event === 'compact')).toHaveLength(1);
+  });
+
+  it('keeps the registry and the binding of session ab with agent cd--x apart from session ab--cd with agent x', () => {
+    const { env } = setup();
+    post(env, 'ab', 'Write', { file_path: '/from-ab-agent.txt' }, { agent_id: 'cd--x' });
+    post(env, 'ab--cd', 'Write', { file_path: '/from-other-session.txt' }, { agent_id: 'x' });
+    const registry = readFileSync(registryPath('ab', 'cd--x', env), 'utf8');
+    expect(registry).toContain('/from-ab-agent.txt');
+    expect(registry).not.toContain('/from-other-session.txt');
+    expect(bindingPath('ab', 'cd--x', env)).not.toBe(bindingPath('ab--cd', 'x', env));
   });
 });

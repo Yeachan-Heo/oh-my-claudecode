@@ -53,9 +53,17 @@ anything needing adaptive re-planning mid-run (graphs are deterministic).
 4. Run and relay progress. Exit codes (normative):
    0 succeeded | 1 terminal failed | 19 another writer owns this run (busy)
    20 corrupt/tampered journal (fail-closed) | 21 descriptor drift on resume
+   | 22 suspended: only human-ask questions wait (`--suspend-when-blocked`)
    | 70 runtime crash (unmapped error)
 5. **Resume**: rerunning the same command after a crash replays committed
    transitions and continues. Completed nodes never re-execute.
+6. **Human-ask nodes** (`"kind": "human-ask"`, only with `OMC_GRAPH_WAITS=1`):
+   a question with typed fields waits without blocking sibling branches. Answer
+   it with `omc graph approvals answer <run> <activation> --input answer.json`;
+   an invalid answer is refused with `invalid_request` and the question stays
+   open. The fixed edge takes an answer; an optional conditional edge with route
+   `timeout` takes expiry (no such edge: the run fails). Add `--suspend-when-blocked`
+   to exit 22 while only questions wait, then rerun with the same run id.
 
 ## Descriptor Schema (minimal)
 
@@ -89,10 +97,13 @@ for what built-in executors actually execute today.
 
 - **Edge support**: built-in command/agent executors cover `fixed` edges and
   `fan_out`/`join` pairs. `conditional` and `back_edge` routes are fully
-  supported by the runtime and scheduler contracts but require a custom
-  NodeExecutor that emits `route` on its results — built-in executors never
-  produce routes, so graphs relying on them fail fast with
-  `route_required` rather than guessing.
+  supported by the runtime and scheduler contracts but require a route on the
+  node result: a custom NodeExecutor emits `route`, or with
+  `OMC_GRAPH_OUTPUT_ROUTE=on` the built-in executors take it from a
+  `ROUTE:`/`SCORE:` line of their output (command nodes: stdout only; see the
+  `OMC_GRAPH_OUTPUT_ROUTE` row in docs/HOOKS.md, Graph Run Switches). Without
+  the switch built-in executors never produce routes, so graphs relying on them
+  fail fast with `route_required` rather than guessing.
 - **Crash-recovery guarantee is at-least-once** for command nodes: a crash
   between an external side effect and its journal append re-executes that node
   on resume. For `idempotent` commands, the resolved key is available to the

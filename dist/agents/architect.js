@@ -41,4 +41,3 @@ export const architectAgent = {
     defaultModel: 'opus',
     metadata: ARCHITECT_PROMPT_METADATA
 };
-//# sourceMappingURL=architect.js.map

@@ -18,4 +18,3 @@ export const RALPHTHON_DEFAULTS = {
     skipInterview: false,
 };
 export const PRD_FILENAME = "ralphthon-prd.json";
-//# sourceMappingURL=types.js.map

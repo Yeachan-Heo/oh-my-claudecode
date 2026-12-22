@@ -25,4 +25,3 @@ export declare function resolveNodeBinary(): string;
  * Returns undefined if the list is empty.
  */
 export declare function pickLatestVersion(versions: string[]): string | undefined;
-//# sourceMappingURL=resolve-node.d.ts.map

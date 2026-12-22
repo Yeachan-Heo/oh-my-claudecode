@@ -569,4 +569,3 @@ export function failClosedMissingCoreProducer(directory, sessionId) {
             job.phase = 'ready';
     });
 }
-//# sourceMappingURL=cleanup-manifest.js.map

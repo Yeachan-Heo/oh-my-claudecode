@@ -24,7 +24,7 @@ cpSync(join(root, 'scripts'), join(WORK_ROOT, 'scripts'), { recursive: true });
 copyHookLibDir(join(WORK_ROOT, 'hooks', 'lib'));
 cpSync(join(root, 'templates', 'hooks'), join(WORK_ROOT, 'hooks'), { recursive: true });
 provisionStandaloneStateLockBridge(root, join(WORK_ROOT, 'hooks', 'lib', 'state-lock.mjs'));
-afterAll(() => rmSync(WORK_ROOT, { recursive: true, force: true }));
+afterAll(() => rmSync(WORK_ROOT, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
 const HOOKS = [
   { name: 'plugin hook', path: join(WORK_ROOT, 'scripts', 'keyword-detector.mjs') },
@@ -235,16 +235,21 @@ function differences<T>(corpus: string[], actual: T[], expected: (input: string)
 // functions and patterns on the corpora in a separate process.
 function probeHook(detectorPath: string) {
   const source = readFileSync(detectorPath, 'utf-8');
-  expect(source).toMatch(/\nmain\(\);\n$/);
+  const mainTail = /\nmain\(\)(?:\.then\([^\n]*\))?;\n$/;
+  expect(source).toMatch(mainTail);
   const modulePath = detectorPath.replace(/\.mjs$/, '.probe.mjs');
   writeFileSync(modulePath, source.replace(
-    /\nmain\(\);\n$/,
+    mainTail,
     '\nexport { sanitizeForKeywordDetection, ROLE_BOUNDARY_PATTERN, REFERENCE_EXPLANATION_PATTERNS, AUTOPILOT_REFERENCE_HEADING };\n',
   ));
+  // Pass the corpora by file: reading a non-blocking stdin pipe in the child can raise
+  // EAGAIN (resource temporarily unavailable), which made this probe flaky under load.
+  const inputPath = detectorPath.replace(/\.mjs$/, '.corpus.json');
+  writeFileSync(inputPath, JSON.stringify({ sanitize: SANITIZE_CORPUS, role: ROLE_CORPUS, label: LABEL_CORPUS, heading: HEADING_CORPUS }));
   const probe = `
     import { readFileSync } from 'node:fs';
     const hook = await import(${JSON.stringify(pathToFileURL(modulePath).href)});
-    const corpora = JSON.parse(readFileSync(0, 'utf-8'));
+    const corpora = JSON.parse(readFileSync(${JSON.stringify(inputPath)}, 'utf-8'));
     process.stdout.write(JSON.stringify({
       sanitized: corpora.sanitize.map((input) => hook.sanitizeForKeywordDetection(input)),
       role: corpora.role.map((input) => hook.ROLE_BOUNDARY_PATTERN.exec(input)?.slice(0, 2) ?? null),
@@ -253,7 +258,6 @@ function probeHook(detectorPath: string) {
     }));
   `;
   const run = spawnSync(process.execPath, ['--input-type=module', '-e', probe], {
-    input: JSON.stringify({ sanitize: SANITIZE_CORPUS, role: ROLE_CORPUS, label: LABEL_CORPUS, heading: HEADING_CORPUS }),
     encoding: 'utf-8',
     timeout: 60000,
     maxBuffer: 64 * 1024 * 1024,

@@ -9,7 +9,7 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +23,11 @@ it('loads the external ESM session from the bundled CommonJS CLI for info and te
     for (const dir of ['src', 'scripts', 'agents', 'node_modules']) {
       symlinkSync(join(root, dir), join(cwd, dir), 'junction');
     }
+    // Principles must resolve inside the installed package, not through a symlink.
+    cpSync(join(root, 'skills/principles'), join(cwd, 'skills/principles'), { recursive: true });
     copyFileSync(join(root, 'package.json'), join(cwd, 'package.json'));
+    // Native guidance resolves real paths and requires package-contained resources.
+    cpSync(join(root, 'skills'), join(cwd, 'skills'), { recursive: true });
     const run = (...args: string[]) => execFileSync(process.execPath, args, {
       cwd, encoding: 'utf8', timeout: 30000,
     });

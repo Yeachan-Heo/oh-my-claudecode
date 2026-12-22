@@ -1,7 +1,7 @@
 /**
  * Reply Listener Daemon
  *
- * Background daemon that polls Discord and Telegram for replies to notification messages,
+ * Background daemon that polls Discord, Telegram and Feishu/Lark for replies to notification messages,
  * listens for Slack messages via Socket Mode, sanitizes input, verifies the target pane,
  * and injects reply text via sendToPane().
  *
@@ -17,6 +17,7 @@
  */
 import { type SessionMapping } from "./session-registry.js";
 import type { ReplyConfig } from "./types.js";
+import { type FeishuDomain } from "./feishu.js";
 import { SlackConnectionStateTracker, type SlackValidationResult } from "./slack-socket.js";
 /** Reply listener daemon state */
 export interface ReplyListenerState {
@@ -26,6 +27,10 @@ export interface ReplyListenerState {
     lastPollAt: string | null;
     telegramLastUpdateId: number | null;
     discordLastMessageId: string | null;
+    /** Feishu cursor: create_time (ms) of the newest message handled; null until the first run sets it */
+    feishuLastCreateTimeMs?: number | null;
+    /** Feishu message IDs handled at feishuLastCreateTimeMs (messages in the same millisecond) */
+    feishuLastMessageIds?: string[];
     messagesInjected: number;
     errors: number;
     lastError?: string;
@@ -52,6 +57,13 @@ export interface ReplyListenerDaemonConfig extends ReplyConfig {
     slackSigningSecret?: string;
     /** Authorized Slack user IDs for reply injection (empty = all channel users allowed) */
     authorizedSlackUserIds: string[];
+    /** Feishu / Lark app credentials and group chat (OMC_FEISHU=1 only) */
+    feishuAppId?: string;
+    feishuAppSecret?: string;
+    feishuChatId?: string;
+    feishuDomain?: FeishuDomain;
+    /** Open IDs (ou_...) allowed to inject replies from Feishu/Lark; empty rejects all */
+    authorizedFeishuOpenIds?: string[];
 }
 /** Response from daemon operations */
 export interface DaemonResponse {
@@ -140,6 +152,16 @@ export declare function sendReplyInjectionSteps(paneId: string, steps: ReplyInje
  */
 export declare function injectReplyIntoHerdrPane(paneId: string, text: string, platform: string, config: ReplyListenerDaemonConfig, mapping?: SessionMapping): Promise<boolean>;
 /**
+ * Poll the Feishu or Lark group for replies and inject them.
+ *
+ * A reply is taken only from an authorized open_id, only when it mentions the bot, and only when it replies
+ * to a message the session registry maps to a pane (platform "feishu"). The first run sets the cursor to now
+ * and injects nothing from history.
+ *
+ * @internal Exported for testing only.
+ */
+export declare function pollFeishu(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void>;
+/**
  * Main daemon polling loop
  */
 declare function pollLoop(): Promise<void>;
@@ -190,4 +212,3 @@ export { SlackConnectionStateTracker } from "./slack-socket.js";
 export type { SlackValidationResult } from "./slack-socket.js";
 export { RateLimiter };
 export { pollLoop };
-//# sourceMappingURL=reply-listener.d.ts.map

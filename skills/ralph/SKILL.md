@@ -125,6 +125,16 @@ Rules:
 - If a Claude Code `/goal` is mentioned, treat it as a native session-loop handoff/evidence source only and use the deterministic conflict policies `refuse`, `adopt_existing`, and `artifact_only` rather than non-deterministic warning handling. Ralph remains the OMC loop authority for this run; do not claim `/goal` independently ran tests or read files, and do not treat evaluator success as a substitute for Ralph reviewer verification.
   </Execution_Policy>
 
+<Escalation_And_Stop_Conditions>
+- Stop and report when a fundamental blocker requires user input (missing credentials, unclear requirements, external service down)
+- Stop when the user says "stop", "cancel", or "abort" -- run the terminal closeout in Step 8 before `/oh-my-claudecode:cancel`
+- Continue working when the hook system sends "The boulder never stops" -- this means the iteration continues
+- If the selected reviewer rejects verification, fix the issues and re-verify (do not stop)
+- If the same issue recurs across 3+ iterations, report it as a potential fundamental problem
+- **Budget stop (opt-in, ATTENDED RUNS ONLY)**: when `OMC_RUN_BUDGET_TOKENS` is set, compare session token spend against it at each iteration boundary — the `trace_summary` MCP tool reports token usage. At 90% of budget, finish the current story and stop starting new ones. At 100%, stop with a budget report: state preserved (progress.txt and state files), resumable with a later ralph invocation. Budget exhaustion is a stop condition, not a failure. **Headless caveat (verified live, spec #45):** a session launched with `--setting-sources project,local` (i.e. `omc ralph afk`) does not register the OMC MCP server at all — `trace_summary` does not exist there, so this budget stop CANNOT fire in a headless run. In headless, cost control is task sizing and the afk launcher's own boundaries; do not claim budget enforcement you cannot perform.
+- **Do NOT stop after Step 7 approval.** The boulder continues through 7 → 7.5 → 7.6 → 8 in the same turn as a single chain. Step 7 is a checkpoint inside the loop, not a reporting moment. Treating an architect/critic APPROVED verdict as "time to summarise and wait for user acknowledgment" is a polite-stop anti-pattern — the only reporting moments in Ralph are Step 8 (terminal closeout and successful cancel) or Step 9 (rejection).
+</Escalation_And_Stop_Conditions>
+
 <Steps>
 1. **PRD Setup** (first iteration only):
    a. Check the active PRD file surfaced in the Ralph continuation context. In session-scoped runs this is `.omc/state/sessions/{sessionId}/prd.json`; legacy project-level `prd.json` / `.omc/prd.json` files may be copied there at startup for backward compatibility.
@@ -243,12 +253,12 @@ Why good: Generic criteria replaced with specific, testable criteria.
 Correct parallel delegation:
 ```
 
-Task(subagent_type="oh-my-claudecode:executor", model="haiku", prompt="Add type export for UserConfig")
-Task(subagent_type="oh-my-claudecode:executor", model="sonnet", prompt="Implement the caching layer for API responses")
-Task(subagent_type="oh-my-claudecode:executor", model="opus", prompt="Refactor auth module to support OAuth2 flow")
+Task(subagent_type="oh-my-claudecode:executor", model="haiku", prompt="Add type export for UserConfig. verification: parent")
+Task(subagent_type="oh-my-claudecode:executor", model="sonnet", prompt="Implement the caching layer for API responses. verification: parent")
+Task(subagent_type="oh-my-claudecode:executor", model="opus", prompt="Refactor auth module to support OAuth2 flow. verification: parent")
 
 ```
-Why good: Three independent tasks fired simultaneously at appropriate tiers.
+Why good: Three independent tasks fired simultaneously at appropriate tiers. They share one tree, so each carries `verification: parent`; the parent runs the build and tests once after all three return.
 </Good>
 
 <Good>
@@ -317,16 +327,6 @@ Why good: The falsified criterion stops governing, the measurement is preserved 
 </Good>
 </Examples>
 
-<Escalation_And_Stop_Conditions>
-- Stop and report when a fundamental blocker requires user input (missing credentials, unclear requirements, external service down)
-- Stop when the user says "stop", "cancel", or "abort" -- run the terminal closeout in Step 8 before `/oh-my-claudecode:cancel`
-- Continue working when the hook system sends "The boulder never stops" -- this means the iteration continues
-- If the selected reviewer rejects verification, fix the issues and re-verify (do not stop)
-- If the same issue recurs across 3+ iterations, report it as a potential fundamental problem
-- **Budget stop (opt-in, ATTENDED RUNS ONLY)**: when `OMC_RUN_BUDGET_TOKENS` is set, compare session token spend against it at each iteration boundary — the `trace_summary` MCP tool reports token usage. At 90% of budget, finish the current story and stop starting new ones. At 100%, stop with a budget report: state preserved (progress.txt and state files), resumable with a later ralph invocation. Budget exhaustion is a stop condition, not a failure. **Headless caveat (verified live, spec #45):** a session launched with `--setting-sources project,local` (i.e. `omc ralph afk`) does not register the OMC MCP server at all — `trace_summary` does not exist there, so this budget stop CANNOT fire in a headless run. In headless, cost control is task sizing and the afk launcher's own boundaries; do not claim budget enforcement you cannot perform.
-- **Do NOT stop after Step 7 approval.** The boulder continues through 7 → 7.5 → 7.6 → 8 in the same turn as a single chain. Step 7 is a checkpoint inside the loop, not a reporting moment. Treating an architect/critic APPROVED verdict as "time to summarise and wait for user acknowledgment" is a polite-stop anti-pattern — the only reporting moments in Ralph are Step 8 (terminal closeout and successful cancel) or Step 9 (rejection).
-</Escalation_And_Stop_Conditions>
-
 <Final_Checklist>
 - [ ] All prd.json stories have `passes: true` (no incomplete stories)
 - [ ] Any refuted acceptance criterion was amended through the evidence ledger (original retained), not silently deleted
@@ -369,3 +369,12 @@ Why good: The falsified criterion stops governing, the measurement is preserved 
 Original task:
 {{PROMPT}}
 ```
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `../map/playbooks/index.json` relative to this skill directory.
+- `--playbook autonomous-run`: read `../map/playbooks/autonomous-run.md` (native owner `ralph`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->

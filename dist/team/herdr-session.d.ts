@@ -92,19 +92,7 @@ export declare function ensureHerdrServer(options?: {
 }): Promise<"running" | "started">;
 export declare function buildWorkspaceCreateArgs(cwd: string, label: string): string[];
 export declare function buildTabCreateArgs(workspaceId: string, cwd: string, label: string, env?: Record<string, string>): string[];
-export declare function buildAgentStartArgs(name: string, kind: string, paneId: string, agentArgs?: readonly string[], timeoutMs?: number): string[];
-export declare function buildAgentPromptArgs(name: string, text: string): string[];
-export declare function buildAgentGetArgs(name: string): string[];
 export declare function buildPaneReadArgs(paneId: string, lines: number): string[];
-export declare function buildAgentSendKeysArgs(name: string, key: string): string[];
-export declare function buildTabCloseArgs(tabId: string): string[];
-export declare function buildWorkspaceCloseArgs(workspaceId: string): string[];
-/**
- * Herdr agent names must match /^[a-z][a-z0-9_-]{0,31}$/ and be unique among
- * live agents. Build a deterministic, collision-resistant name:
- * `omx-<team[:10]>-<hash4>-w<index>`.
- */
-export declare function buildHerdrAgentName(teamName: string, workerIndex: number): string;
 export declare function herdrWorkspaceIdFromPaneId(paneId: string): string;
 export declare function herdrWorkspaceIdFromSessionTarget(sessionTarget: string): string;
 /**
@@ -157,21 +145,6 @@ export declare function listHerdrAgents(options?: {
     env?: NodeJS.ProcessEnv;
     execFn?: HerdrExecOptions["execFn"];
 }): Promise<HerdrAgentLikeInfo[]>;
-/** Readiness probe: the recognized agent occupying the pane, or null. */
-export declare function herdrAgentInfo(paneId: string, options?: {
-    env?: NodeJS.ProcessEnv;
-    execFn?: HerdrExecOptions["execFn"];
-}): Promise<HerdrAgentLikeInfo | null>;
-/** Submit a task to a worker through the semantic agent surface. */
-export declare function submitToHerdrWorker(agentName: string, text: string, options?: {
-    env?: NodeJS.ProcessEnv;
-    execFn?: HerdrExecOptions["execFn"];
-}): Promise<void>;
-/** Interrupt the agent turn (Ctrl+C equivalent). */
-export declare function interruptHerdrWorker(agentName: string, options?: {
-    env?: NodeJS.ProcessEnv;
-    execFn?: HerdrExecOptions["execFn"];
-}): Promise<void>;
 /**
  * Capture worker output for the shared pane-text classifiers
  * (`paneLooksReady` / `paneHasActiveTask`, src/scripts/tmux-hook-engine).
@@ -197,18 +170,6 @@ export declare function isHerdrWorkerAlive(paneId: string, options?: {
     execFn?: HerdrExecOptions["execFn"];
 }): Promise<boolean>;
 export declare function buildWorkspacePaneListArgs(workspaceId: string): string[];
-export type HerdrWorkspaceExistence = "exists" | "unavailable";
-/**
- * Check if a Herdr workspace exists without requiring a specific pane.
- * Used for workspace-level operations like team resume verification.
- *
- *   - 'exists': the workspace query succeeded (panes list, even if empty)
- *   - 'unavailable': the query failed (server/binary/timeout)
- */
-export declare function herdrWorkspaceExists(workspaceId: string, options?: {
-    env?: NodeJS.ProcessEnv;
-    execFn?: HerdrExecOptions["execFn"];
-}): Promise<HerdrWorkspaceExistence>;
 export type HerdrPaneMembership = "member" | "foreign" | "unavailable";
 /**
  * Prove a pane still exists inside the configured workspace, without
@@ -264,4 +225,3 @@ export declare const herdrCloseWorkspace: (workspaceId: string, options?: {
     execFn?: HerdrExecOptions["execFn"];
 }) => Promise<void>;
 export {};
-//# sourceMappingURL=herdr-session.d.ts.map

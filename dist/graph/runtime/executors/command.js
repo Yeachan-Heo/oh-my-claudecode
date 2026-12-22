@@ -16,7 +16,7 @@ import { childEnv } from "../../../utils/windows-search.js";
 import { spawn } from "node:child_process";
 import { buildCommandEnv, idempotencyKeyFor } from "./authority.js";
 /** Per-stream captured output cap; the TAIL is kept. */
-const STREAM_TAIL_CHARS = 2000;
+export const STREAM_TAIL_CHARS = 2000;
 /** Grace period after the first kill before escalating to a hard kill. */
 const KILL_ESCALATION_MS = 5000;
 /** How often the signal cleanup checks whether a closed command's process group is gone. */
@@ -312,4 +312,3 @@ export class CommandNodeExecutor {
         return output;
     }
 }
-//# sourceMappingURL=command.js.map

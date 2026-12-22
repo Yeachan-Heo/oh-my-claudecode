@@ -33,4 +33,3 @@ export declare function checkCommands(claims: Record<string, unknown>, policy: F
  * Check that claims.cwd matches the runtime working directory.
  */
 export declare function checkCwdParity(claimsCwd: string, runtimeCwd: string, mode: FactcheckMode, policy: FactcheckPolicy): Mismatch | null;
-//# sourceMappingURL=checks.d.ts.map

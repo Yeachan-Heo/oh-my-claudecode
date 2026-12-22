@@ -9,6 +9,7 @@ import { request as httpsRequest } from "https";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
 import { parseMentionAllowedMentions, validateSlackMention, validateSlackChannel, validateSlackUsername, } from "./config.js";
+import { FeishuApiError, getTenantToken, invalidateTenantToken, sendText as sendFeishuText, } from "./feishu.js";
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
 /** Overall dispatch timeout for all platforms combined. Must be >= SEND_TIMEOUT_MS */
@@ -525,6 +526,48 @@ export async function sendSlackBot(config, payload) {
     }
 }
 /**
+ * Send notification to a Feishu or Lark group chat (IM API, text message).
+ * Returns the new message ID for reply correlation. Failures are not retried.
+ */
+export async function sendFeishu(config, payload) {
+    if (!config.enabled) {
+        return { platform: "feishu", success: false, error: "Not enabled" };
+    }
+    const { appId, appSecret, chatId } = config;
+    if (!appId || !appSecret || !chatId) {
+        return {
+            platform: "feishu",
+            success: false,
+            error: "Missing appId, appSecret or chatId",
+        };
+    }
+    const domain = config.domain ?? "feishu";
+    try {
+        const token = await getTenantToken({
+            fetch,
+            appId,
+            appSecret,
+            domain,
+            now: Date.now(),
+        });
+        const text = config.mention
+            ? `${config.mention} ${payload.message}`
+            : payload.message;
+        const messageId = await sendFeishuText({ domain, chatId, text, token });
+        return { platform: "feishu", success: true, messageId };
+    }
+    catch (error) {
+        if (error instanceof FeishuApiError && error.invalidToken) {
+            invalidateTenantToken(appId, domain);
+        }
+        return {
+            platform: "feishu",
+            success: false,
+            error: error instanceof Error ? error.message : "Unknown error",
+        };
+    }
+}
+/**
  * Send notification via generic webhook (POST JSON).
  */
 export async function sendWebhook(config, payload) {
@@ -647,6 +690,11 @@ export async function dispatchNotifications(config, event, payload, platformMess
     if (slackBotConfig?.enabled) {
         promises.push(sendSlackBot(slackBotConfig, payloadFor("slack-bot")));
     }
+    // Feishu / Lark
+    const feishuConfig = getEffectivePlatformConfig("feishu", config, event);
+    if (feishuConfig?.enabled) {
+        promises.push(sendFeishu(feishuConfig, payloadFor("feishu")));
+    }
     if (promises.length === 0) {
         return { event, results: [], anySuccess: false };
     }
@@ -695,118 +743,3 @@ export async function dispatchNotifications(config, event, payload, platformMess
             clearTimeout(timer);
     }
 }
-// ============================================================================
-// CUSTOM INTEGRATION DISPATCH (Added for Notification Refactor)
-// ============================================================================
-import { execFile } from "child_process";
-import { promisify } from "util";
-import { interpolateTemplate, interpolateJsonTemplate } from "./template-engine.js";
-import { getCustomIntegrationsForEvent } from "./config.js";
-const execFileAsync = promisify(execFile);
-/**
- * Send a webhook notification for a custom integration.
- */
-export async function sendCustomWebhook(integration, payload) {
-    const config = integration.config;
-    try {
-        // Interpolate template variables
-        const url = interpolateTemplate(config.url, payload);
-        // Prepare headers
-        const headers = {};
-        for (const [key, value] of Object.entries(config.headers)) {
-            headers[key] = interpolateTemplate(value, payload);
-        }
-        const contentType = Object.entries(headers).find(([key]) => key.toLowerCase() === "content-type")?.[1] ?? "";
-        const isJsonBody = /^application\/(?:json|[^\s;]+\+json)(?:\s*;|$)/i.test(contentType.trim());
-        const body = isJsonBody
-            ? interpolateJsonTemplate(config.bodyTemplate, payload)
-            : interpolateTemplate(config.bodyTemplate, payload);
-        // Use native fetch (Node.js 18+)
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), config.timeout);
-        try {
-            const response = await fetch(url, {
-                method: config.method,
-                headers,
-                body: config.method !== 'GET' ? body : undefined,
-                signal: controller.signal,
-            });
-            if (!response.ok) {
-                return {
-                    platform: "webhook",
-                    success: false,
-                    error: `HTTP ${response.status}: ${response.statusText}`,
-                };
-            }
-            return {
-                platform: "webhook",
-                success: true,
-            };
-        }
-        finally {
-            clearTimeout(timeout);
-        }
-    }
-    catch (error) {
-        return {
-            platform: "webhook",
-            success: false,
-            error: error instanceof Error ? error.message : String(error),
-        };
-    }
-}
-/**
- * Execute a CLI command for a custom integration.
- * Uses execFile (not shell) for security.
- */
-export async function sendCustomCli(integration, payload) {
-    const config = integration.config;
-    try {
-        // Interpolate template variables into arguments
-        const args = config.args.map((arg) => interpolateTemplate(arg, payload));
-        // Execute using execFile (array args, no shell injection possible)
-        await execFileAsync(config.command, args, {
-            timeout: config.timeout,
-            killSignal: "SIGTERM",
-        });
-        return {
-            platform: "webhook", // Group with webhooks in results
-            success: true,
-        };
-    }
-    catch (error) {
-        return {
-            platform: "webhook",
-            success: false,
-            error: error instanceof Error ? error.message : String(error),
-        };
-    }
-}
-/**
- * Dispatch notifications for custom integrations.
- */
-export async function dispatchCustomIntegrations(event, payload) {
-    const integrations = getCustomIntegrationsForEvent(event);
-    if (integrations.length === 0)
-        return [];
-    const results = [];
-    for (const integration of integrations) {
-        let result;
-        if (integration.type === "webhook") {
-            result = await sendCustomWebhook(integration, payload);
-        }
-        else if (integration.type === "cli") {
-            result = await sendCustomCli(integration, payload);
-        }
-        else {
-            result = {
-                platform: "webhook",
-                success: false,
-                error: `Unknown integration type: ${integration.type}`,
-            };
-        }
-        results.push(result);
-    }
-    return results;
-}
-//# sourceMappingURL=dispatcher.js.map
