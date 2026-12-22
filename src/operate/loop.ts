@@ -18,7 +18,7 @@ import {
   sendToPaneOutcome,
 } from '../features/rate-limit-wait/tmux-detector.js';
 import { classifyPane, observePane } from '../team/pane-readiness.js';
-import { classify, type PaneClass, type PaneObservation } from './classify.js';
+import { classify, hasLiveLimitMenu, screenAsksForInput, type PaneClass, type PaneObservation } from './classify.js';
 import { currentBootId, isOperateStopRequested, operateStateDir, saveOperateState, type OperateState, type OperateStatus } from './state.js';
 import { defaultTmuxSocket, panePid, respawnPane, verifySessionLink, type SessionLink } from './session-link.js';
 import { buildRestartReceipt, writeRestartReceipt } from './receipt.js';
@@ -30,7 +30,7 @@ export const DEFAULT_POLL_MS = 30_000;
 
 /**
  * How long a delivered resume sequence counts. A limit screen that is still shown after this long gets the sequence
- * again; a screen that is gone clears the record at once, so the next limit is answered as well.
+ * again. The record stays when the screen goes: a limit back within this time is not answered again.
  */
 export const RESUME_RETRY_MS = 10 * 60_000;
 
@@ -259,14 +259,16 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
   if (!state.promptSent && !restartsDeadPane) {
     const problem = sendProblem(state, options.omcRoot);
     if (problem !== null) return finish('blocked', problem);
-    // The goal is typed into the pane, so it must not reach a window that waits for an answer or a limit menu: a key there
-    // would answer it. The observation changes no key and sends nothing.
-    const waiting = classify(observe(state, clock.now()));
-    if (waiting === 'awaiting_input') {
+    // The goal is typed into the pane, so it must not reach a window that waits for an answer or a limit: a key there
+    // would answer it. No quiet window has passed at the start, so the question and trust checks read the screen now.
+    // The observation changes no key and sends nothing.
+    const observation = observe(state, clock.now());
+    const waiting = classify(observation);
+    if (waiting === 'awaiting_input' || screenAsksForInput(observation)) {
       return finish('awaiting_input', 'the pane waits for an answer; answer it in the pane, then run omc operate resume');
     }
     if (waiting === 'rate_limited') {
-      return finish('blocked', 'the pane shows a limit menu; the start prompt was not typed in. Run omc operate resume after the limit resets');
+      return finish('blocked', 'the pane shows a limit; the start prompt was not typed in. Run omc operate resume after the limit resets');
     }
     const outcome = sendToPaneOutcome(state.paneId, startPrompt(state.goal), true, socketOf(state));
     state.lastSend = outcome;
@@ -289,8 +291,6 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
     // a pane that shows its shell with nothing in the foreground is a dead session for the restart.
     if (cls !== 'working' && state.restart && providerRunningInPane(state.paneId, socketOf(state)) === false) cls = 'pane_dead';
     state.lastClass = cls;
-    // A limit screen that is gone ends the wait for its resume sequence: the next limit gets its own.
-    if (cls !== 'rate_limited') state.resumeSentAt = null;
     saveOperateState(options.omcRoot, state);
 
     if (cls === 'working') {
@@ -304,16 +304,19 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
     }
 
     if (cls === 'rate_limited') {
-      const problem = sendProblem(state, options.omcRoot);
-      if (problem !== null) return finish('blocked', problem);
-      // The rate-limit daemon of `omc wait` resumes the panes of the default tmux server. Other servers are the loop's own.
-      if (state.tmuxSocket === defaultTmuxSocket() && isDaemonRunning()) {
-        state.resumedBy = 'daemon';
-      } else if (state.resumeSentAt === null || clock.now() - state.resumeSentAt >= RESUME_RETRY_MS) {
-        // Only a delivered sequence is remembered. A failed one is sent again at the next observation.
-        if (sendResumeSequence(state.paneId, socketOf(state))) {
-          state.resumeSentAt = clock.now();
-          state.resumedBy = 'operate';
+      // Only a live menu takes the key 1. Without one the limit is waited out, and no key goes into the pane.
+      if (hasLiveLimitMenu(observation)) {
+        const problem = sendProblem(state, options.omcRoot);
+        if (problem !== null) return finish('blocked', problem);
+        // The rate-limit daemon of `omc wait` resumes the panes of the default tmux server. Other servers are the loop's own.
+        if (state.tmuxSocket === defaultTmuxSocket() && isDaemonRunning()) {
+          state.resumedBy = 'daemon';
+        } else if (state.resumeSentAt === null || clock.now() - state.resumeSentAt >= RESUME_RETRY_MS) {
+          // Only a delivered sequence is remembered. A failed one is sent again at the next observation.
+          if (sendResumeSequence(state.paneId, socketOf(state))) {
+            state.resumeSentAt = clock.now();
+            state.resumedBy = 'operate';
+          }
         }
       }
       saveOperateState(options.omcRoot, state);

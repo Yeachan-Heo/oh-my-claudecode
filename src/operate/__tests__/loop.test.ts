@@ -63,6 +63,13 @@ const IDLE_SCREEN = 'Claude Code\n⏺ Bash(npm test)\n❯ \n';
 // The live limit menu is the first option of the screen: the classifier reads a limit only with it.
 const RATE_LIMIT_SCREEN = "Claude Code\nYou've hit your limit · resets 5pm\n❯ 1. Stop and wait for limit to reset\n";
 const CONFIG = { commands: [{ name: 'unit', run: 'npm test' }], requirePr: false, requireReview: false };
+// The row the provider writes when the usage limit is reached; the screen then has no live menu.
+const USAGE_LIMIT_LINE = JSON.stringify({
+  type: 'assistant',
+  isApiErrorMessage: true,
+  apiError: 'usage_limit_reached',
+  message: { role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: "You've hit your limit · resets 5pm" }] },
+});
 
 interface Frame {
   content: string;
@@ -259,6 +266,21 @@ describe('operate loop with a fake pane', () => {
     expect(done.resumedBy).toBe('daemon');
     expect(sentTexts()).toEqual([]);
     expect(vi.mocked(sendResumeSequence)).not.toHaveBeenCalled();
+  });
+
+  it('a rate limit with the omc wait daemon running on another tmux server is answered by the loop', async () => {
+    vi.mocked(isDaemonRunning).mockReturnValue(true);
+    // The daemon resumes only the default server, so the pane on this other server is the loop's own to answer.
+    const otherSocket = '/tmp/tmux-1000/work';
+    writeMarker(ctx.omcRoot, 'sess-loop', { tmux_pane: '%7', tmux_socket: otherSocket, transcript_path: ctx.transcript });
+    scriptPanes([{ content: RATE_LIMIT_SCREEN }]);
+    const state = newState({ maxIterations: 1 });
+    state.tmuxSocket = otherSocket;
+    saveOperateState(ctx.omcRoot, state);
+    const done = await run(state);
+    expect(done.status).toBe('window_closed');
+    expect(done.resumedBy).toBe('operate');
+    expect(vi.mocked(sendResumeSequence)).toHaveBeenCalledWith('%7', otherSocket);
   });
 
   it('a rate limit without the daemon resumes the pane with sendResumeSequence', async () => {
@@ -531,14 +553,24 @@ describe('limit, resume, restart and lock regressions', () => {
     expect(vi.mocked(sendResumeSequence)).toHaveBeenCalledTimes(1);
   });
 
-  it('a limit screen that is gone clears the record, so the next limit is answered again', async () => {
+  it('a limit screen that is gone keeps the record: a limit back within the retry window is not answered again', async () => {
     scriptPanes([
       { content: RATE_LIMIT_SCREEN },
       { content: 'Claude Code\nworking on the parser\n' },
       { content: RATE_LIMIT_SCREEN },
     ]);
-    await run(newState({ maxIterations: 3 }));
-    expect(vi.mocked(sendResumeSequence)).toHaveBeenCalledTimes(2);
+    const done = await run(newState({ maxIterations: 3 }));
+    expect(vi.mocked(sendResumeSequence)).toHaveBeenCalledTimes(1);
+    expect(done.resumeSentAt).not.toBeNull();
+  });
+
+  it('a usage limit row without a live menu is waited out: no resume key and no repair prompt', async () => {
+    writeTranscript(ctx.transcript, [USAGE_LIMIT_LINE]);
+    scriptPanes([{ content: 'Claude Code\nYou\'ve hit your limit · resets 5pm\n❯ \n' }]);
+    const done = await run(newState({ maxIterations: 2 }));
+    expect(done.status).toBe('window_closed');
+    expect(vi.mocked(sendResumeSequence)).not.toHaveBeenCalled();
+    expect(sentTexts()).toEqual([]);
   });
 
   it('a resume after the window closed sends the sequence again, since the operator asked for it', async () => {
@@ -603,6 +635,19 @@ describe('limit, resume, restart and lock regressions', () => {
     expect(plain.status).toBe('window_closed');
   });
 
+  it('restarts a pane whose claude exited normally while the pane is alive and shows its shell', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    vi.mocked(paneLiveness).mockReturnValue('alive');
+    // Claude is not in the foreground before the respawn (two checks read it); the restarted claude runs after it (default true).
+    vi.mocked(providerRunningInPane).mockReturnValueOnce(false).mockReturnValueOnce(false);
+    scriptPanes([{ content: 'user@host:~/repo$ \n' }]);
+    const done = await run(newState({ maxIterations: 2, restart: true }));
+    expect(done.status).toBe('window_closed');
+    expect(done.repairs.byClass.pane_dead).toBe(1);
+    expect(vi.mocked(tmuxExec).mock.calls.some((call) => call[0].includes('respawn-pane'))).toBe(true);
+    expect(sentTexts()).toEqual([REPAIR_PROMPTS.pane_dead]);
+  });
+
   it('restarts a pane whose claude exited normally, when SessionEnd has removed the marker', async () => {
     writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
     rmSync(join(ctx.omcRoot, 'state', 'sessions', 'sess-loop'), { recursive: true, force: true });
@@ -633,6 +678,14 @@ describe('limit, resume, restart and lock regressions', () => {
     const done = await run(newState({ promptSent: false, maxIterations: 2 }));
     expect(done.status).toBe('blocked');
     expect(done.reason).toContain('limit');
+    expect(done.promptSent).toBe(false);
+    expect(sentTexts()).toEqual([]);
+  });
+
+  it('the start prompt is not typed into a pane that asks a question, though no quiet window has passed', async () => {
+    scriptPanes([{ content: 'Claude Code\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n' }]);
+    const done = await run(newState({ promptSent: false, maxIterations: 2 }));
+    expect(done.status).toBe('awaiting_input');
     expect(done.promptSent).toBe(false);
     expect(sentTexts()).toEqual([]);
   });
