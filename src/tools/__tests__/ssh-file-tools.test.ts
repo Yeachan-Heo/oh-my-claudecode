@@ -82,11 +82,13 @@ beforeEach(() => {
     OMC_SSH_BIN: process.env.OMC_SSH_BIN,
     FAKE_SSH_CALLS: process.env.FAKE_SSH_CALLS,
     FAKE_SSH_MODE: process.env.FAKE_SSH_MODE,
+    FAKE_SSH_REMOTE_PATH: process.env.FAKE_SSH_REMOTE_PATH,
   };
   process.env.OMC_HOME = join(base, 'omc-home');
   process.env.OMC_SSH_BIN = join(bin, 'ssh');
   process.env.FAKE_SSH_CALLS = callsLog;
   delete process.env.FAKE_SSH_MODE;
+  delete process.env.FAKE_SSH_REMOTE_PATH;
   registerHosts([{ name: 'prod', host: 'example.com', root: rootDir }]);
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });
@@ -315,21 +317,21 @@ describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
     mkdirSync(join(rootDir, 'refs'));
     writeFileSync(join(rootDir, 'refs', 'x'), 'needle in ref\n');
     writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
-    // A git on PATH that only records its calls: any run of git in the search leaves the log behind.
+    // A git that only records its calls: any run of git by the remote program leaves the log behind.
+    // It is on the PATH of the remote command only (FAKE_SSH_REMOTE_PATH); local probes in this process do not reach it.
     const gitLog = join(base, 'git-calls.log');
     writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$@" >> '${gitLog}'\nexit 0\n`);
     chmodSync(join(bin, 'git'), 0o755);
-    const savedPath = process.env.PATH;
-    process.env.PATH = `${bin}${delimiter}${savedPath}`;
-    try {
-      const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
-      expect(result.isError).toBeFalsy();
-      expect(result.content[0].text).toContain('app.txt:1: needle here');
-      expect(result.content[0].text).toContain('objects/x:1: needle in object');
-      expect(result.content[0].text).toContain('refs/x:1: needle in ref');
-    } finally {
-      process.env.PATH = savedPath;
-    }
+    process.env.FAKE_SSH_REMOTE_PATH = `${bin}${delimiter}${process.env.PATH}`;
+    // Control: a command run remotely through the fake ssh reaches the stub, so an empty log after the search means no git ran.
+    execFileSync(join(bin, 'ssh'), ['--', 'prod', 'git control']);
+    expect(readFileSync(gitLog, 'utf8')).toBe('control\n');
+    rmSync(gitLog);
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('app.txt:1: needle here');
+    expect(result.content[0].text).toContain('objects/x:1: needle in object');
+    expect(result.content[0].text).toContain('refs/x:1: needle in ref');
     expect(existsSync(gitLog)).toBe(false);
     expect(existsSync(marker)).toBe(false);
   });
