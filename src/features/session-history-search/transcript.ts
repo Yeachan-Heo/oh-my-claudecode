@@ -95,7 +95,7 @@ export function listSessionTranscripts(scope: TranscriptScope): SessionTranscrip
 
 // A session is one <session id>.jsonl directly in the project directory. The subagent transcripts of a session
 // (<session id>/subagents/agent-*.jsonl, read by loadTranscript with their session) are not sessions of their own.
-function isSessionTranscript(file: string): boolean {
+export function isSessionTranscript(file: string): boolean {
   return file.endsWith('.jsonl') && basename(dirname(file)) !== 'subagents' && !basename(file).startsWith('agent-');
 }
 

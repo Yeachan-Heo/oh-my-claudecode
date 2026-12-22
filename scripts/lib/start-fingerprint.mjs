@@ -1,5 +1,5 @@
 // Fingerprint of the SessionStart context. One line per hook run goes to <omc root>/state/start-fingerprints.jsonl: for each
-// section that went out in the run, its marker (the first line when it is a bracketed heading or an opening tag, up to 60
+// section that went out in the run, its marker (the first line when it is a bracketed heading or an opening tag with its attributes (a bare tag takes the heading on the next line), up to 80
 // characters, or the word (unlabelled)), its byte count, its sha256 and its position. No section body is written. The last
 // START_FINGERPRINT_RUNS runs are kept.
 //
@@ -17,21 +17,29 @@ export const START_FINGERPRINT_FILE = 'start-fingerprints.jsonl';
 export const START_FINGERPRINT_RUNS = 50;
 export const STABLE_WINDOW = 5;
 
-const MARKER_PATTERNS = [/^\[[A-Za-z][^\]\n]{0,60}\]/, /^<[A-Za-z][\w-]{0,40}>/];
+const HEADING_PATTERN = /^\[[A-Za-z][^\]\n]{0,60}\]/;
+const OPENING_TAG_PATTERN = /^<[A-Za-z][\w-]{0,40}(?:\s[^<>\n]*)?>/;
+const MARKER_LIMIT = 80;
 
 export function startFingerprintPath(omcRoot) {
   return join(omcRoot, 'state', START_FINGERPRINT_FILE);
 }
 
-// The marker of a section: a heading or an opening tag from its first line, at most 60 characters of it. Anything else is
-// written as a fixed word. The heading itself is stored, so a heading must not carry a secret.
+// The marker of a section, from its first line: a bracketed heading, or an opening tag with its attributes (the tag of
+// `<model-overlay name="...">` or `<session-restore kind="plan">`). A tag that names nothing of its block (a bare
+// `<session-restore>`) takes the heading on the next non-empty line, so two blocks with the same tag get two markers. At most
+// MARKER_LIMIT characters; anything else is written as a fixed word. The heading itself is stored, so a heading must not carry
+// a secret.
 export function sectionMarker(text) {
-  const firstLine = String(text).split('\n', 1)[0].trim();
-  for (const pattern of MARKER_PATTERNS) {
-    const match = pattern.exec(firstLine);
-    if (match) return match[0];
-  }
-  return '(unlabelled)';
+  const lines = String(text).split('\n');
+  const first = lines[0].trim();
+  const heading = HEADING_PATTERN.exec(first);
+  if (heading) return heading[0];
+  const tag = OPENING_TAG_PATTERN.exec(first);
+  if (!tag) return '(unlabelled)';
+  const next = lines.slice(1).map((line) => line.trim()).find((line) => line !== '');
+  const named = next === undefined ? null : HEADING_PATTERN.exec(next);
+  return (named ? `${tag[0]} ${named[0]}` : tag[0]).slice(0, MARKER_LIMIT);
 }
 
 export function sectionHash(text) {
@@ -120,6 +128,12 @@ export function sectionReport(runs) {
       entry.bytes = section.bytes;
       entry.position = section.position;
       entries.set(key, entry);
+    }
+    // A section that was in the run before and is not in this one is a change too: its disappearance counts like a new hash.
+    if (previous) {
+      for (const key of previous.keys()) {
+        if (!current.has(key)) entries.get(key).changed += 1;
+      }
     }
     previous = current;
   }

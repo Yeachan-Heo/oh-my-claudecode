@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -48,10 +48,10 @@ function hookEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
 }
 
 // Runs the hook with exactly these OMC_* values, so a test can see the default (no fingerprint switch set).
-function runHook(extra: Record<string, string>): Record<string, unknown> {
+function runHook(extra: Record<string, string>, dir: string = project): Record<string, unknown> {
   const result = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'session-start.mjs')], {
-    cwd: project,
-    input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: SESSION_ID, cwd: project, source: 'startup' }),
+    cwd: dir,
+    input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: SESSION_ID, cwd: dir, source: 'startup' }),
     encoding: 'utf8',
     env: hookEnv(extra),
     timeout: 30_000,
@@ -166,9 +166,36 @@ describe('start-context fingerprint: recording', () => {
     expect(sectionMarker('plain secret body')).toBe('(unlabelled)');
   });
 
+  it('takes the marker of a tag with its attributes, as session-start.mjs writes the handoff, overlay and plan blocks', () => {
+    expect(sectionMarker('<handoff-context path="/x/handoff.md">Handoff file: /x/handoff.md.</handoff-context>')).toBe('<handoff-context path="/x/handoff.md">');
+    expect(sectionMarker('<model-overlay name="opus">\nmodel text\n</model-overlay>')).toBe('<model-overlay name="opus">');
+    expect(sectionMarker('<session-restore kind="plan">\nPlan file: /p.md\n</session-restore>')).toBe('<session-restore kind="plan">');
+  });
+
+  it('names a bare <session-restore> block by the heading on its next line, so two such blocks get two markers', () => {
+    const pending = '<session-restore>\n\n[PENDING TASKS DETECTED]\n\nYou have 2 incomplete tasks.\n\n</session-restore>\n\n---\n';
+    const planFull = '<session-restore kind="plan">\n\n[PLAN FROM A PREVIOUS SESSION]\n\nbody\n</session-restore>';
+    expect(sectionMarker(pending)).toBe('<session-restore> [PENDING TASKS DETECTED]');
+    expect(sectionMarker(planFull)).toBe('<session-restore kind="plan"> [PLAN FROM A PREVIOUS SESSION]');
+  });
+
   it('writes no file when OMC_START_FINGERPRINT is not set: the recording is off by default', () => {
     runHook({});
     expect(existsSync(startFingerprintPath(omcRoot))).toBe(false);
+  });
+
+  it('records a run outside a workspace under no-workspace:<source> in the non-git state root, and only with the switch on', () => {
+    const outside = join(root, 'outside');
+    const stateDir = join(root, 'omc-state');
+    mkdirSync(join(outside, '.beads'), { recursive: true });
+    const fingerprint = startFingerprintPath(join(stateDir, 'non-git'));
+    runHook({ OMC_STATE_DIR: stateDir, OMC_BEADS_DETECT: '1' }, outside);
+    expect(existsSync(fingerprint)).toBe(false);
+    runHook({ OMC_START_FINGERPRINT: '1', OMC_STATE_DIR: stateDir, OMC_BEADS_DETECT: '1' }, outside);
+    const runs = readStartFingerprintRuns(fingerprint);
+    expect(runs).toHaveLength(1);
+    expect(runs[0].source).toBe('no-workspace:startup');
+    expect(runs[0].sections.length).toBeGreaterThan(0);
   });
 
   it('writes no line when OMC_START_FINGERPRINT=0 turns the recording off', () => {
@@ -186,6 +213,32 @@ describe('start-context fingerprint: recording', () => {
     const runs = readStartFingerprintRuns(file);
     expect(runs).toHaveLength(5);
     expect(() => stableSectionPredicate(runs)('[SECTION]\nbody')).not.toThrow();
+  });
+
+  it('counts a section that vanished from the runs as changed, so it is not reported as stable', () => {
+    const dir = join(root, 'vanish-state');
+    recordStartFingerprint(dir, { sessionId: 'v-0', source: 'startup', sections: ['[KEPT]\na', '[ONCE]\nb'] });
+    for (let index = 1; index < 5; index += 1) {
+      recordStartFingerprint(dir, { sessionId: `v-${index}`, source: 'startup', sections: ['[KEPT]\na'] });
+    }
+    const { sections } = sectionReport(readStartFingerprintRuns(startFingerprintPath(dir)));
+    const once = sections.find((section) => section.marker === '[ONCE]');
+    expect(once?.variable).toBe(true);
+    expect(once?.changed).toBe(1);
+    expect(sections.find((section) => section.marker === '[KEPT]')?.variable).toBe(false);
+  });
+
+  it('keeps the markers of two session-restore blocks when a block with another tag comes before them later', () => {
+    const pending = '<session-restore>\n\n[PENDING TASKS DETECTED]\n\nbody p\n\n</session-restore>';
+    const plan = '<session-restore kind="plan">\n\nPlan file: /p.md\n</session-restore>';
+    const overlay = '<model-overlay name="opus">\nmodel\n</model-overlay>';
+    const dir = join(root, 'order-state');
+    recordStartFingerprint(dir, { sessionId: 'o-0', source: 'startup', sections: [pending, plan] });
+    recordStartFingerprint(dir, { sessionId: 'o-1', source: 'startup', sections: [pending, plan] });
+    recordStartFingerprint(dir, { sessionId: 'o-2', source: 'startup', sections: [overlay, pending, plan] });
+    const { sections } = sectionReport(readStartFingerprintRuns(startFingerprintPath(dir)));
+    expect(sections.filter((section) => section.variable).map((section) => section.marker)).toEqual(['<model-overlay name="opus">']);
+    expect(sections.map((section) => section.marker)).not.toContain('(unlabelled)');
   });
 
   it('reports two sections that share a marker as two rows, so a changing one is not merged into a stable one', () => {
@@ -230,12 +283,33 @@ describe('omc doctor cache: report', () => {
     expect(byId.get('aaaaaaaa-0000-4000-8000-000000000001')?.share).toBeCloseTo(0.9, 6);
     expect(byId.get('aaaaaaaa-0000-4000-8000-000000000002')?.share).toBe(0);
   });
+
+  it('leaves subagent transcripts out of the sessions limit: the newer subagent file is not read as a session', async () => {
+    const dir = join(claudeDir, 'projects', encodeProjectPath(project));
+    const sessionId = 'bbbbbbbb-0000-4000-8000-000000000001';
+    const session = join(dir, `${sessionId}.jsonl`);
+    const subagent = join(dir, sessionId, 'subagents', 'agent-worker.jsonl');
+    mkdirSync(join(dir, sessionId, 'subagents'), { recursive: true });
+    writeFileSync(session, `${JSON.stringify(assistantRow('m4', 9000, 1000))}\n`);
+    writeFileSync(subagent, `${JSON.stringify(assistantRow('m5', 0, 10000))}\n`);
+    utimesSync(session, new Date('2026-12-17T10:00:00Z'), new Date('2026-12-17T10:00:00Z'));
+    utimesSync(subagent, new Date('2026-12-17T11:00:00Z'), new Date('2026-12-17T11:00:00Z'));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(await doctorCacheCommand({ json: true, sessions: 1 }, project)).toBe(0);
+      const report = JSON.parse(String(log.mock.calls.at(-1)?.[0])) as DoctorOutput;
+      expect(report.firstTurns.map((turn) => turn.session)).toEqual([sessionId]);
+      expect(report.firstTurns[0].share).toBeCloseTo(0.9, 6);
+    } finally {
+      log.mockRestore();
+    }
+  });
 });
 
 // Five runs with the notepad alternating, so that its section changes inside the window the stable-first predicate reads.
-function seedAlternatingHistory(extra: Record<string, string> = {}): void {
+function seedAlternatingHistory(extra: Record<string, string> = {}, notes: [string, string] = [NOTE_ONE, NOTE_TWO]): void {
   for (let index = 0; index < 5; index += 1) {
-    writeNotepad(index % 2 === 0 ? NOTE_ONE : NOTE_TWO);
+    writeNotepad(notes[index % 2]);
     runStart(extra);
   }
 }
@@ -248,12 +322,15 @@ describe('OMC_START_STABLE_FIRST: order only', () => {
     expect(on.split('\n').sort()).toEqual(off.split('\n').sort());
   }, 60_000);
 
-  it('keeps the same sections under a budget smaller than their sum, with and without the switch', () => {
-    const budget = { OMC_SESSION_START_CONTEXT_BUDGET: '600' };
-    seedAlternatingHistory(budget);
+  it('keeps the same sections under a budget that cuts the stable tree block, which has the lower priority, with and without the switch', () => {
+    // The notepad (variable, higher priority) takes most of the budget; the tree (stable, lower priority) is what it cuts.
+    // Stable-first must not move the tree ahead of the notepad before the budget selects, so the two sets stay equal.
+    writeFileSync(join(project, 'visible-entry.ts'), 'export {};\n');
+    const budget = { OMC_SESSION_START_CONTEXT_BUDGET: '700', OMC_WORKSPACE_TREE: '1' };
+    seedAlternatingHistory(budget, [`long-one ${'a'.repeat(600)}`, `long-two ${'b'.repeat(600)}`]);
     const off = contextOf(runStart(budget));
     const on = contextOf(runStart({ ...budget, OMC_START_STABLE_FIRST: '1' }));
-    expect(off.length).toBeGreaterThan(0);
+    expect(off).toContain('long-one');
     expect(on.split('\n').sort()).toEqual(off.split('\n').sort());
   }, 60_000);
 
