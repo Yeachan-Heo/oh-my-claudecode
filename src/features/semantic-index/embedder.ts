@@ -154,7 +154,9 @@ async function errorDetail(response: Response): Promise<string> {
   } finally {
     await reader.cancel().catch(() => undefined);
   }
-  if (!finished) text = text.replace(/[A-Za-z0-9_=-]+$/, '');
+  // The partial token is dropped before masking, so a masked secret earlier in the text cannot pull its fragment into the cut.
+  // The class is the union of the token characters of the patterns in scripts/provider/lib/redact.cjs (Bearer has the widest set).
+  if (!finished) text = text.replace(/[A-Za-z0-9._~+/=-]+$/, '');
   return mask(text).slice(0, ERROR_DETAIL_CHARS);
 }
 

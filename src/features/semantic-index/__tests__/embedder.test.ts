@@ -291,6 +291,32 @@ describe('error detail of a failed answer', () => {
       await failing.close();
     }
   });
+
+  it('keeps no part of a dotted key that the read limit cuts in its tail', async () => {
+    // The lead masks to 22 characters, so the key shows in the 200-character detail once its partial token is gone. The key
+    // starts at byte 4050 and the read of 4096 bytes ends 21 bytes into its tail.
+    const key = `0123456789abcdef01234567.${'Zq9-_'.repeat(8)}`;
+    const body = `${'A'.repeat(3900)} ${'B'.repeat(40)} ${'ab '.repeat(36)}${key}${' tail'.repeat(500)}`;
+    const failing = await startErrorServer(400, body);
+    try {
+      const message = await failureMessage(embedTexts(config({ baseUrl: failing.url }), ['some text'], FAST));
+      expect(message).toBe(`${PREFIX}[REDACTED] [REDACTED] ${'ab '.repeat(36)}`);
+    } finally {
+      await failing.close();
+    }
+  });
+
+  it('keeps no part of a Bearer token with dots and slashes that the read limit cuts', async () => {
+    // The lead masks to 22 characters. 'Kx.9/' is the last part of the token that the read of 4096 bytes reaches.
+    const body = `${'A'.repeat(3900)} ${'B'.repeat(40)} ${'ab '.repeat(47)} Bearer Kx.9/Lm+Qz3r${' tail'.repeat(500)}`;
+    const failing = await startErrorServer(400, body);
+    try {
+      const message = await failureMessage(embedTexts(config({ baseUrl: failing.url }), ['some text'], FAST));
+      expect(message).toBe(`${PREFIX}[REDACTED] [REDACTED] ${'ab '.repeat(47)} Bearer `);
+    } finally {
+      await failing.close();
+    }
+  });
 });
 
 describe('semantic index in the bundles', () => {
