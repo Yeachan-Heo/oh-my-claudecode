@@ -1,5 +1,7 @@
 # Script-side judgment channel: subprocess over stdin JSON
 
+> **Note:** Eight judgment points were removed from the registry: `intent`, `loop-continuation`, `skill-trigger`, `context-pruning`, `ralph-verdict`, `task-size`, `slop-warning` and `simplifier-trigger`. Three routing points remain: `model-routing`, `session-routing` and `delegation`. The decision text below is kept as recorded.
+
 Plain-Node hook scripts (workflow-drift-guard, post-tool-verifier) deliberately cannot import TypeScript — they must run before a build. To let them consult the judgment resolver without breaking that invariant, the resolver is invoked through a one-shot child process that reads a JSON request from stdin and writes a JSON result to stdout. Rejected: in-process TS imports (breaks the pre-build invariant); long-lived local daemon (operational surface a hook layer should not own). Latency budget (owner to confirm): detector-type calls 0ms — fire-and-record from the script, never blocking the tool path; the gate-type ceiling is still open. The originally proposed ≤250ms gate budget cannot be met by a real call: measured single-question round-trips against the live API are 465-605ms (#4091), which is why OMC_JEV_TIMEOUT_MS now defaults to 2000ms. A gate that blocks for ≤250ms therefore means "always degrade to the twin on the gate path", which is a product decision, not a tuning constant. Status: the channel is implemented (scripts/jev-resolve.mjs); the gate-type latency budget remains proposed — awaiting the owner decision.
 
 ## Plugin hook reachability (#4120)

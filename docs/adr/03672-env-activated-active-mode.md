@@ -1,5 +1,7 @@
 # Env-activated active mode: one env line enables every judgment point
 
+> **Note:** Eight judgment points were removed from the registry: `intent`, `loop-continuation`, `skill-trigger`, `context-pruning`, `ralph-verdict`, `task-size`, `slop-warning` and `simplifier-trigger`. Three routing points remain: `model-routing`, `session-routing` and `delegation`. The decision text below is kept as recorded.
+
 Judgment points default to shadow, and the only path to active was the compile-time `ACTIVATED_POINTS` set, which is empty in every release — so Jev shipped but never decided anything. Promotion was designed as evidence-driven (shadow collection, jev-eval agreement report, ticket 07 promotion), but evidence cannot exist before someone can run Jev for real, and the compile-time set made that impossible without a code change: Jev was permanently inert.
 
 ## Solution
