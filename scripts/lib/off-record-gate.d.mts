@@ -5,6 +5,12 @@
 /** Whether the off-record switch is on. */
 export function offRecordSwitchOn(env?: Record<string, string | undefined>): boolean;
 
+/** The record command of the prompt's first line ("off", "on", "no-recall", "help"), else null; rest is the prompt text after it. */
+export function parseRecordSwitch(prompt: unknown): { command: "off" | "on" | "no-recall" | "help" | null; rest: string };
+
+/** Whether the first line of the prompt is the no-recall command. */
+export function isNoRecallPrompt(prompt: unknown): boolean;
+
 /** "off" or "on" when the first line of the prompt is the switch command, else undefined. */
 export function offRecordCommand(prompt: unknown): "off" | "on" | undefined;
 
