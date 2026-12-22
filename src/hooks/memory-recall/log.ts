@@ -1,6 +1,6 @@
 /**
- * Append-only logs of the recall hook under .omc/state/memory-recall/: shadow rows (what the on mode would
- * inject) and accepted hints. Both are read by `omc memory recall-log`.
+ * Append-only log of the recall hook under .omc/state/memory-recall/: shadow rows (what the on mode would inject),
+ * read by `omc memory recall-log`.
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
@@ -19,23 +19,12 @@ export interface ShadowRow {
   bytes: number;
 }
 
-export interface WakeRow {
-  ts: string;
-  session_id: string;
-  id: string;
-  sentence: string;
-}
-
 function logDir(root: string): string {
   return join(getOmcRoot(root), 'state', 'memory-recall');
 }
 
 export function shadowPath(root: string): string {
   return join(logDir(root), 'shadow.jsonl');
-}
-
-export function wakesPath(root: string): string {
-  return join(logDir(root), 'wakes.ndjson');
 }
 
 function appendLine(path: string, value: unknown): void {
@@ -45,10 +34,6 @@ function appendLine(path: string, value: unknown): void {
 
 export function appendShadow(root: string, row: ShadowRow): void {
   appendLine(shadowPath(root), row);
-}
-
-export function appendWake(root: string, row: WakeRow): void {
-  appendLine(wakesPath(root), row);
 }
 
 /** The last `count` shadow rows, oldest first. Lines that do not parse are skipped. */

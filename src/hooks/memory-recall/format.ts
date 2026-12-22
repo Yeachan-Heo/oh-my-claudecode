@@ -30,6 +30,7 @@ const CHANGES_BYTES = 600;
 const PRECOMPACT_CHARS = 1500;
 const HINT_CHARS = 200;
 const LABEL_INDEX_CHARS = 4000;
+const CHANGES_HEADER = 'Long-term memories recalled earlier in this conversation have changed since. Prefer their current state.';
 
 /** The first `count` code points of the text. */
 export function cpSlice(text: string, count: number): string {
@@ -48,18 +49,32 @@ function bytesOf(text: string): number {
   return Buffer.byteLength(text, 'utf8');
 }
 
+function recalledLine(item: MemoryItem): string {
+  return cpSlice(`- ${oneLine(item.id)}: ${oneLine(item.text)}`, ITEM_CHARS);
+}
+
+function recalledWrap(lines: string[]): string {
+  return ['<recalled-memory>', ...lines, '</recalled-memory>'].join('\n');
+}
+
+/**
+ * The items that go into the recalled block: at most 3, the block within 1200 bytes. An item that does not fit is left
+ * out, so the caller records only the items returned here as injected.
+ */
+export function recalledItemsFit(items: MemoryItem[]): MemoryItem[] {
+  const kept: MemoryItem[] = [];
+  for (const item of items.slice(0, RECALLED_ITEMS)) {
+    if (bytesOf(recalledWrap([...kept, item].map(recalledLine))) > RECALLED_BYTES) break;
+    kept.push(item);
+  }
+  return kept;
+}
+
 /** The recalled items as a block: at most 3 items, each at most 220 characters with its id, the block within 1200 bytes. */
 export function recalledBlock(items: MemoryItem[]): string {
-  const open = '<recalled-memory>';
-  const close = '</recalled-memory>';
-  const kept: string[] = [];
-  for (const item of items.slice(0, RECALLED_ITEMS)) {
-    const line = cpSlice(`- ${oneLine(item.id)}: ${oneLine(item.text)}`, ITEM_CHARS);
-    if (bytesOf([open, ...kept, line, close].join('\n')) > RECALLED_BYTES) break;
-    kept.push(line);
-  }
+  const kept = recalledItemsFit(items);
   if (kept.length === 0) return '';
-  return [open, ...kept, close].join('\n');
+  return recalledWrap(kept.map(recalledLine));
 }
 
 /** The pointer for items without their text: titles and ids for wiki_read, within 300 bytes. */
@@ -73,37 +88,38 @@ export function pointerBlock(items: PointerItem[]): string {
   return text === 'Pamięć może zawierać:' ? '' : text;
 }
 
-/** The reminder about items that changed or went away since they were recalled, within 600 bytes. */
-export function changesBlock(changes: ChangeItem[]): string {
-  const lines: string[] = [
-    'Long-term memories recalled earlier in this conversation have changed since. Prefer their current state.',
-  ];
+/** The whole reminder block for the changes given, with no budget applied. */
+function renderChanges(changes: ChangeItem[]): string {
   const removed = changes.filter(change => change.removed);
   const updated = changes.filter(change => !change.removed);
   const out: string[] = [];
-  const fits = (next: string[]): boolean => bytesOf([...lines, ...next].join('\n')) <= CHANGES_BYTES;
-
   if (removed.length > 0) {
-    const header = 'No longer in memory (deleted, invalidated, or expired):';
-    const kept: string[] = [];
-    for (const change of removed) {
-      const line = `- ${oneLine(change.id)}`;
-      if (!fits([...out, header, ...kept, line])) break;
-      kept.push(line);
-    }
-    if (kept.length > 0) out.push(header, ...kept);
+    out.push('No longer in memory (deleted, invalidated, or expired):', ...removed.map(change => `- ${oneLine(change.id)}`));
   }
   for (const change of updated) {
-    const block = [
+    out.push(
       `- Updated: ${oneLine(change.id)}`,
       `  Recalled as: ${cpSlice(oneLine(change.before ?? ''), 220)}`,
       `  Now: ${cpSlice(oneLine(change.after ?? ''), 220)}`,
-    ];
-    if (!fits([...out, ...block])) break;
-    out.push(...block);
+    );
   }
   if (out.length === 0) return '';
-  return [...lines, ...out].join('\n');
+  return [CHANGES_HEADER, ...out].join('\n');
+}
+
+/**
+ * How many of the changes, in order, fit the reminder block within 600 bytes. A change that does not fit ends the
+ * list: the caller updates its record only for the changes returned here, so the rest is reported on a later turn.
+ */
+export function changesFitCount(changes: ChangeItem[]): number {
+  let count = 0;
+  while (count < changes.length && bytesOf(renderChanges(changes.slice(0, count + 1))) <= CHANGES_BYTES) count += 1;
+  return count;
+}
+
+/** The reminder about items that changed or went away since they were recalled, within 600 bytes. */
+export function changesBlock(changes: ChangeItem[]): string {
+  return renderChanges(changes.slice(0, changesFitCount(changes)));
 }
 
 /** The list for the summary before a compaction: id and preview of each item injected in the session, within 1500 characters. */
