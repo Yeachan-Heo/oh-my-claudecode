@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, resolveOmcPath } from '../../lib/worktree-paths.js';
+import { offRecordMarkedSync } from '../../../scripts/lib/off-record-gate.mjs';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { resolveProjectMemoryRoot } from '../project-memory/root.js';
 import { appendInboxRows, candidateIdOf, normalizedText, readInbox, withInboxLock, type InboxRow } from './inbox.js';
@@ -40,13 +41,16 @@ export interface CaptureResult {
 interface CaptureState {
   /** The transcript offset after the last run that read it. */
   offset: number;
+  /** Triggered lines of the user's words at `offset` that an earlier run already examined. */
+  skip: number;
   /** Turns seen since the state was created. */
   turns: number;
 }
 
 /** True when memory capture is on: OMC_MEMORY_CAPTURE=1. */
 export function memoryCaptureEnabled(): boolean {
-  return process.env.OMC_MEMORY_CAPTURE === '1';
+  // A team worker's prompts are the leader's orders, not the user's words (memory-recall.mjs skips workers the same way).
+  return process.env.OMC_MEMORY_CAPTURE === '1' && !process.env.OMC_TEAM_WORKER;
 }
 
 /** OMC_MEMORY_CAPTURE_EVERY_N: a run every N turns, a whole number from 1. Default 1. */
@@ -84,12 +88,12 @@ function nonNegativeInteger(value: unknown): number {
 }
 
 function readState(path: string): CaptureState {
-  if (!existsSync(path)) return { offset: 0, turns: 0 };
+  if (!existsSync(path)) return { offset: 0, skip: 0, turns: 0 };
   try {
     const raw = JSON.parse(readFileSync(path, 'utf-8')) as Partial<CaptureState>;
-    return { offset: nonNegativeInteger(raw.offset), turns: nonNegativeInteger(raw.turns) };
+    return { offset: nonNegativeInteger(raw.offset), skip: nonNegativeInteger(raw.skip), turns: nonNegativeInteger(raw.turns) };
   } catch {
-    return { offset: 0, turns: 0 };
+    return { offset: 0, skip: 0, turns: 0 };
   }
 }
 
@@ -113,22 +117,39 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
     const statePath = resolveOmcPath(`state/sessions/${input.sessionId}/memory-capture.json`, root);
     const state = readState(statePath);
     const turns = state.turns + 1;
+    // An off-record session keeps nothing. Its new lines are passed over, so they do not come back after `omc: on-record`.
+    if (offRecordMarkedSync(input.sessionId)) {
+      writeState(statePath, { offset: readTranscriptLines(transcript, state.offset).offset, skip: 0, turns });
+      return { added: 0 };
+    }
     if (turns % everyTurns !== 0) {
-      writeState(statePath, { offset: state.offset, turns });
+      writeState(statePath, { ...state, turns });
       return { added: 0 };
     }
 
     const chunk = readTranscriptLines(transcript, state.offset);
+    // The first line of the chunk is the line the state starts at, unless a capped backlog began somewhere else.
+    const firstSkip = chunk.starts[0] === state.offset ? state.skip : 0;
     const triggers = captureTriggerPatterns(configuredTriggers(root));
     const known = new Set(readInbox(root).map(row => normalizedText(row.text)));
     const now = new Date().toISOString();
     const cap = CANDIDATES_PER_TURN * everyTurns;
     const rows: InboxRow[] = [];
+    // The next run starts at the first candidate this run did not examine. A candidate that was added, skipped as known
+    // or held a secret counts as examined, so an accepted or rejected candidate never comes back.
     let offset = chunk.offset;
-    for (let index = 0; index < chunk.lines.length && rows.length < cap; index += 1) {
+    let skip = 0;
+    scan: for (let index = 0; index < chunk.lines.length; index += 1) {
       const words = userWords(chunk.lines[index]);
       if (words === null) continue;
-      for (const item of triggerLines(words, triggers)) {
+      const items = triggerLines(words, triggers);
+      for (let at = index === 0 ? firstSkip : 0; at < items.length; at += 1) {
+        if (rows.length === cap) {
+          offset = chunk.starts[index];
+          skip = at;
+          break scan;
+        }
+        const item = items[at];
         const key = normalizedText(item.text);
         // A line that holds a secret is not kept: the inbox is a plain file in the project.
         if (known.has(key) || redactSecrets(item.text) !== item.text) continue;
@@ -141,18 +162,12 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
           trigger: item.trigger,
           status: 'candidate',
         });
-        if (rows.length === cap) {
-          // At the cap the offset stays at the start of this line: the next run reads the rest of the transcript,
-          // and the candidates of this line that are already in the inbox are skipped there.
-          offset = chunk.starts[index];
-          break;
-        }
       }
     }
 
     // The rows go in before the offset moves on: a run that stops between the two adds nothing twice.
     appendInboxRows(root, rows);
-    writeState(statePath, { offset, turns });
+    writeState(statePath, { offset, skip, turns });
     return { added: rows.length };
   });
 }

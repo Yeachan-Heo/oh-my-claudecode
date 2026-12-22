@@ -20,6 +20,11 @@ const HOST_TAGS = [
   'local-command-stderr',
   'task-notification',
   'teammate-message',
+  'pasted_content',
+  'bash-input',
+  'bash-stdout',
+  'bash-stderr',
+  'local-command-caveat',
 ];
 const HOST_BLOCK = new RegExp(`<(${HOST_TAGS.join('|')})\\b[^>]*>[\\s\\S]*?</\\1>`, 'g');
 /** A host block the host never closed (cut by the host or by a size limit): everything from its opening tag is host text. */
