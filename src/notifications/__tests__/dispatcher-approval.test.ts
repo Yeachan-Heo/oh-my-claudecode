@@ -39,7 +39,7 @@ function installSends(): Array<{ msg_type: string; receive_id: string; content: 
 
 describe("Feishu approval gates in the dispatcher", () => {
   const savedEnv = new Map<string, string | undefined>();
-  const ENV_KEYS = ["OMC_HOME", "OMC_FEISHU_PROVIDER"] as const;
+  const ENV_KEYS = ["OMC_HOME", "OMC_FEISHU_PROVIDER", "OMC_FEISHU_CONSUME"] as const;
   let home: string;
   let project: string;
 
@@ -49,6 +49,7 @@ describe("Feishu approval gates in the dispatcher", () => {
     project = mkdtempSync(join(tmpdir(), "omc-dispatch-project-"));
     process.env.OMC_HOME = home;
     delete process.env.OMC_FEISHU_PROVIDER;
+    delete process.env.OMC_FEISHU_CONSUME;
     clearFeishuTokenCache();
     vi.spyOn(process, "cwd").mockReturnValue(project);
   });
@@ -80,6 +81,7 @@ describe("Feishu approval gates in the dispatcher", () => {
 
   it("sends an interactive card and stores it under the global state root, not the project directory", async () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
+    process.env.OMC_FEISHU_CONSUME = "1";
     const sends = installSends();
 
     const result = await sendFeishu(target, PAYLOAD);
@@ -88,6 +90,28 @@ describe("Feishu approval gates in the dispatcher", () => {
     expect(sends[0].msg_type).toBe("interactive");
     expect(existsSync(join(home, "state", "lark", "cards", "om_sent_1.json"))).toBe(true);
     expect(existsSync(join(project, ".omc"))).toBe(false);
+  });
+
+  it("sends the approval as text while only the provider is on, because no click would be read", async () => {
+    process.env.OMC_FEISHU_PROVIDER = "1";
+    const sends = installSends();
+
+    const result = await sendFeishu(target, PAYLOAD);
+
+    expect(result).toEqual({ platform: "feishu", success: true, messageId: "om_sent_1" });
+    expect(sends[0].msg_type).toBe("text");
+    expect(existsSync(join(home, "state", "lark", "cards"))).toBe(false);
+  });
+
+  it("keeps the configured mention in the approval card", async () => {
+    process.env.OMC_FEISHU_PROVIDER = "1";
+    process.env.OMC_FEISHU_CONSUME = "1";
+    const sends = installSends();
+
+    await sendFeishu({ ...target, mention: "@Ops" }, PAYLOAD);
+
+    const card = JSON.parse(sends[0].content) as { elements: Array<{ text?: { content: string } }> };
+    expect(card.elements[0].text?.content).toBe("@Ops Deploy?");
   });
 
   it("sends the approval as text when no operator is listed, because no card button could be pressed", async () => {

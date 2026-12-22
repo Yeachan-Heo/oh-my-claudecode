@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { SessionMapping } from "../session-registry.js";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -34,10 +34,11 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   capturePaneContent: vi.fn(() => "> prompt"),
   sendToPane: vi.fn(() => true),
 }));
-vi.mock("../../graph/runtime/remote-approval.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../graph/runtime/remote-approval.js")>()),
-  writeApprovalDecision: vi.fn(),
-}));
+// The real decision writer runs; the spy only records the calls
+vi.mock("../../graph/runtime/remote-approval.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../graph/runtime/remote-approval.js")>();
+  return { ...actual, writeApprovalDecision: vi.fn(actual.writeApprovalDecision) };
+});
 vi.mock("../session-registry.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../session-registry.js")>()),
   lookupByMessageId: vi.fn(),
@@ -57,7 +58,7 @@ import { lookupByMessageId } from "../session-registry.js";
 import { sendFeishu } from "../dispatcher.js";
 import { buildConfigFromEnv, getReplyListenerPlatformConfig } from "../config.js";
 import { clearFeishuTokenCache, getTenantToken } from "../feishu.js";
-import { approvalDigest } from "../lark-cards.js";
+import { approvalDigest, readCard } from "../lark-cards.js";
 import { writeApprovalDecision } from "../../graph/runtime/remote-approval.js";
 import type { NotificationPayload } from "../types.js";
 
@@ -131,21 +132,19 @@ function message(overrides: Record<string, unknown> = {}) {
   };
 }
 
+/** One im.message.receive_v1 line of `lark-cli event consume`, flat as lark-cli v1.0.101 prints it */
 function realtimeEvent(messageId: string, createTime: string) {
   return {
-    header: { event_type: "im.message.receive_v1" },
-    event: {
-      sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
-      message: {
-        message_id: messageId,
-        chat_id: CHAT,
-        message_type: "text",
-        content: JSON.stringify({ text: messageId }),
-        create_time: createTime,
-        parent_id: "om_bot_1",
-        mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "bot" }],
-      },
-    },
+    type: "im.message.receive_v1",
+    message_id: messageId,
+    chat_id: CHAT,
+    message_type: "text",
+    sender_id: "ou_alice",
+    sender_type: "user",
+    content: messageId,
+    create_time: createTime,
+    reply_to: "om_bot_1",
+    mentions: [{ key: "@_user_1", id: "ou_bot", name: "bot" }],
   };
 }
 
@@ -164,11 +163,15 @@ interface FakeFeishu {
   tokenCalls: number;
   lists: URL[];
   sends: Array<{ url: string; body: { receive_id: string; msg_type: string; content: string } }>;
+  patches: Array<{ url: string; body: { content?: string } }>;
 }
 
-/** Fake Feishu API: token endpoint, message history pages (in call order), and text sends. */
-function installFeishuFetch(lists: Array<ReturnType<typeof listPage>>): FakeFeishu {
-  const api: FakeFeishu = { tokenCalls: 0, lists: [], sends: [] };
+/**
+ * Fake Feishu API: token endpoint, bot info (open_id ou_bot), message reads (`parents` maps a message id to its sender),
+ * message history pages in call order, text and card sends, and patches.
+ */
+function installFeishuFetch(lists: Array<ReturnType<typeof listPage>>, parents: Record<string, string> = {}): FakeFeishu {
+  const api: FakeFeishu = { tokenCalls: 0, lists: [], sends: [], patches: [] };
   const queue = [...lists];
   vi.stubGlobal(
     "fetch",
@@ -178,9 +181,23 @@ function installFeishuFetch(lists: Array<ReturnType<typeof listPage>>): FakeFeis
         api.tokenCalls++;
         return jsonResponse({ code: 0, msg: "ok", tenant_access_token: `t-${api.tokenCalls}`, expire: 7200 });
       }
+      if (url.includes("/open-apis/bot/v3/info")) {
+        return jsonResponse({ code: 0, msg: "ok", bot: { open_id: "ou_bot" } });
+      }
+      if (init?.method === "PATCH") {
+        api.patches.push({ url, body: JSON.parse(String(init.body)) });
+        return jsonResponse({ code: 0, msg: "ok", data: {} });
+      }
       if (init?.method === "POST") {
         api.sends.push({ url, body: JSON.parse(String(init.body)) });
         return jsonResponse({ code: 0, msg: "ok", data: { message_id: "om_sent_1" } });
+      }
+      const read = /\/open-apis\/im\/v1\/messages\/([^/?]+)$/.exec(url);
+      if (read) {
+        const id = decodeURIComponent(read[1]);
+        const sender = parents[id];
+        const items = sender === undefined ? [] : [{ message_id: id, mentions: [], sender: { id: sender } }];
+        return jsonResponse({ code: 0, msg: "ok", data: { items } });
       }
       api.lists.push(new URL(url));
       return jsonResponse(queue.shift() ?? listPage([]));
@@ -201,6 +218,7 @@ describe("Feishu reply channel", () => {
   });
 
   afterEach(() => {
+    stopLarkRealtime();
     vi.unstubAllGlobals();
     for (const key of ENV_KEYS) {
       const value = savedEnv.get(key);
@@ -347,12 +365,14 @@ describe("Feishu reply channel", () => {
     installFeishuFetch([]);
     const state = freshState();
     const limiter = new RateLimiter(10);
-    const ref = { runsRoot: "/runs", runId: "run-1", activationId: "act-1" };
     const elsewhere = mkdtempSync(join(tmpdir(), "omc-feishu-cwd-"));
+    const runsRoot = join(elsewhere, "runs");
+    mkdirSync(join(runsRoot, "run-1"), { recursive: true });
+    const ref = { runsRoot, runId: "run-1", activationId: "act-1" };
     const cwd = vi.spyOn(process, "cwd").mockReturnValue(elsewhere);
     let result: Awaited<ReturnType<typeof sendFeishu>>;
     try {
-      startLarkRealtime(config, state, limiter);
+      await startLarkRealtime(config, state, limiter);
       result = await sendFeishu(
         { enabled: true, appId: "cli_test", appSecret: "secret_test", chatId: CHAT, authorizedOpenIds: ["ou_alice"] },
         { event: "approval-request", sessionId: "session-1", message: "Deploy?", timestamp: "2026-12-18T10:00:00.000Z", approval: ref },
@@ -367,23 +387,58 @@ describe("Feishu reply channel", () => {
     const cwdClick = vi.spyOn(process, "cwd").mockReturnValue(elsewhere);
     try {
       card.onEvent({
-        header: { event_id: "ev-1", app_id: "cli_test", event_type: "card.action.trigger" },
-        event: {
-          operator: { open_id: "ou_alice" },
-          action: { value: { kind: "approval", decision: "approve", digest: approvalDigest(ref, "Approval requested") } },
-          context: { open_chat_id: CHAT, open_message_id: "om_sent_1" },
-        },
+        event_id: "ev-1",
+        operator_id: "ou_alice",
+        message_id: "om_sent_1",
+        chat_id: CHAT,
+        action_value: JSON.stringify({ kind: "approval", decision: "approve", digest: approvalDigest(ref, "Approval requested") }),
       });
     } finally {
       cwdClick.mockRestore();
     }
-    expect(writeApprovalDecision).toHaveBeenCalledWith("/runs", "run-1", "act-1", "approved", "reply:feishu-card");
+    expect(writeApprovalDecision).toHaveBeenCalledWith(runsRoot, "run-1", "act-1", "approved", "reply:feishu-card");
+    expect(readCard(stateRoot, "om_sent_1")?.decided).toBe("approved");
 
-    consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"))?.exit(1);
     rmSync(elsewhere, { recursive: true, force: true });
   });
 
-  it("does not read again, when polling resumes, a message the realtime consumer already handled", async () => {
+  it("shows no decision when the run already has one: the card opens again and no result card is sent", async () => {
+    process.env.OMC_FEISHU_PROVIDER = "1";
+    process.env.OMC_FEISHU_CONSUME = "1";
+    consumers.length = 0;
+    const api = installFeishuFetch([]);
+    const elsewhere = mkdtempSync(join(tmpdir(), "omc-feishu-refused-"));
+    const runsRoot = join(elsewhere, "runs");
+    mkdirSync(join(runsRoot, "run-1"), { recursive: true });
+    const ref = { runsRoot, runId: "run-1", activationId: "act-1" };
+    // The run is denied already, through the CLI path
+    writeApprovalDecision(runsRoot, "run-1", "act-1", "denied", "cli");
+
+    await startLarkRealtime(config, freshState(), new RateLimiter(10));
+    const sent = await sendFeishu(
+      { enabled: true, appId: "cli_test", appSecret: "secret_test", chatId: CHAT, authorizedOpenIds: ["ou_alice"] },
+      { event: "approval-request", sessionId: "session-1", message: "Deploy?", timestamp: "2026-12-18T10:00:00.000Z", approval: ref },
+    );
+    expect(sent.messageId).toBe("om_sent_1");
+
+    const card = consumers.find((consumer) => consumer.args.includes("card.action.trigger"));
+    if (!card) throw new Error("the card consumer did not start");
+    card.onEvent({
+      event_id: "ev-1",
+      operator_id: "ou_alice",
+      message_id: "om_sent_1",
+      chat_id: CHAT,
+      action_value: JSON.stringify({ kind: "approval", decision: "approve", digest: approvalDigest(ref, "Approval requested") }),
+    });
+
+    expect(writeApprovalDecision).toHaveBeenLastCalledWith(runsRoot, "run-1", "act-1", "approved", "reply:feishu-card");
+    expect(readCard(stateRoot, "om_sent_1")?.decided).toBeUndefined();
+    expect(api.patches).toHaveLength(0);
+
+    rmSync(elsewhere, { recursive: true, force: true });
+  });
+
+  it("does not handle again a message the backlog already read, when the realtime consumer delivers it", async () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     consumers.length = 0;
@@ -391,24 +446,10 @@ describe("Feishu reply channel", () => {
     const state = freshState();
     const limiter = new RateLimiter(10);
 
-    startLarkRealtime(config, state, limiter);
+    await startLarkRealtime(config, state, limiter);
     const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
     if (!realtime) throw new Error("the realtime consumer did not start");
-    realtime.onEvent({
-      header: { event_type: "im.message.receive_v1" },
-      event: {
-        sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
-        message: {
-          message_id: "om_msg_1",
-          chat_id: CHAT,
-          message_type: "text",
-          content: JSON.stringify({ text: "use sqlite" }),
-          create_time: "1000500",
-          parent_id: "om_bot_1",
-          mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "bot" }],
-        },
-      },
-    });
+    realtime.onEvent(realtimeEvent("om_msg_1", "1000500"));
     await vi.waitFor(() => expect(sendToPane).toHaveBeenCalledTimes(1));
 
     realtime.exit(1);
@@ -421,23 +462,21 @@ describe("Feishu reply channel", () => {
     expect(state.feishuLastCreateTimeMs).toBe(1000500);
   });
 
-  it("keeps both ids of two realtime events with the same create time and reads nothing again for them", async () => {
+  it("keeps both ids of two messages with the same create time, and injects a redelivered realtime event once", async () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     consumers.length = 0;
-    const api = installFeishuFetch([
-      listPage([message({ message_id: "om_a", create_time: "1000500" }), message({ message_id: "om_b", create_time: "1000500" }), message({ message_id: "om_c", create_time: "1000100" })]),
-    ]);
+    const api = installFeishuFetch([listPage([])]);
     const state = freshState();
     const limiter = new RateLimiter(10);
 
-    startLarkRealtime(config, state, limiter);
+    await startLarkRealtime(config, state, limiter);
     const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
     if (!realtime) throw new Error("the realtime consumer did not start");
     realtime.onEvent(realtimeEvent("om_a", "1000500"));
     realtime.onEvent(realtimeEvent("om_b", "1000500"));
-    realtime.onEvent(realtimeEvent("om_c", "1000100"));
-    await vi.waitFor(() => expect(sendToPane).toHaveBeenCalledTimes(3));
+    realtime.onEvent(realtimeEvent("om_a", "1000500"));
+    await vi.waitFor(() => expect(sendToPane).toHaveBeenCalledTimes(2));
     expect(state.feishuLastCreateTimeMs).toBe(1000500);
     expect(state.feishuLastMessageIds).toEqual(["om_a", "om_b"]);
 
@@ -446,22 +485,23 @@ describe("Feishu reply channel", () => {
     await pollFeishu(config, state, limiter);
 
     expect(api.lists).toHaveLength(1);
-    expect(sendToPane).toHaveBeenCalledTimes(3);
+    expect(sendToPane).toHaveBeenCalledTimes(2);
   });
 
   it("does not move the cursor to a realtime event whose create time is zero", async () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     consumers.length = 0;
-    const state = freshState({ feishuLastCreateTimeMs: null });
+    installFeishuFetch([listPage([])]);
+    const state = freshState({ feishuLastCreateTimeMs: 1_000_000 });
 
-    startLarkRealtime(config, state, new RateLimiter(10));
+    await startLarkRealtime(config, state, new RateLimiter(10));
     const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
     if (!realtime) throw new Error("the realtime consumer did not start");
     realtime.onEvent(realtimeEvent("om_zero", "0"));
     await vi.waitFor(() => expect(sendToPane).toHaveBeenCalledTimes(1));
 
-    expect(state.feishuLastCreateTimeMs).toBeNull();
+    expect(state.feishuLastCreateTimeMs).toBe(1_000_000);
     realtime.exit(1);
     await realtime.closed;
   });
@@ -470,8 +510,9 @@ describe("Feishu reply channel", () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     consumers.length = 0;
+    installFeishuFetch([]);
 
-    startLarkRealtime(config, freshState(), new RateLimiter(10));
+    await startLarkRealtime(config, freshState(), new RateLimiter(10));
     expect(consumers).toHaveLength(2);
     stopLarkRealtime();
 
