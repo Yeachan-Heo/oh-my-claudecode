@@ -558,6 +558,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_LSP_DAEMON",
+      "class": "public"
+    },
+    {
       "name": "OMC_LSP_IDLE_CHECK_INTERVAL_MS",
       "class": "internal"
     },
@@ -922,6 +926,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SANDBOX",
+      "class": "public"
+    },
+    {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
     },
@@ -999,6 +1007,10 @@
     },
     {
       "name": "OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STATE_TMP_ROOTS_SENSITIVE",
       "class": "public"
     },
     {
@@ -1283,6 +1295,10 @@
     },
     {
       "name": "OMC_TEST_REGISTRY_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_SQLITE_OPEN_BUSY",
       "class": "internal"
     },
     {
