@@ -37,7 +37,7 @@ export function statusFailure(message, response) {
   return Object.assign(new Error(message), {
     status: response.status,
     retryable: response.status === 429,
-    paid: response.status >= 300,
+    paid: (response.status >= 300 && response.status < 400) || response.status >= 500,
     retryAfterMs: seconds > 0 ? seconds * 1000 : undefined,
   });
 }
