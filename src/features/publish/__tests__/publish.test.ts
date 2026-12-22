@@ -604,6 +604,8 @@ describe('T3d a published session is removed through the production provider map
   });
 
   it('artifact_publish refuses cloudflare-pages before any request and names omc publish', async () => {
+    // The describe's beforeEach records a published receipt; the refusal is tested for a session with no receipt yet.
+    rmSync(join(root, '.omc', 'artifacts', 'session-abc.json'), { force: true });
     mkdirSync(join(root, 'site'));
     writeFileSync(join(root, 'site', 'index.html'), '<h1>hi</h1>');
     const fake = cloudflareFake({ projectStatus: 200 });
@@ -644,7 +646,7 @@ describe('T3e a new publish replaces the previous page of the session', () => {
   });
 
   it('deletes the deployment the previous receipt names, after the new deployment is created', async () => {
-    const { fetchFn, calls } = cloudflareFake();
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
     const result = await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).publish({
       ...publishRequest(index),
       previous: previous({ project: 'omc-demo', deploymentId: 'dep-0' }),
@@ -656,7 +658,7 @@ describe('T3e a new publish replaces the previous page of the session', () => {
   });
 
   it('keeps a previous deployment that Cloudflare refuses to delete, and the next remove deletes it', async () => {
-    const refused = cloudflareFake({ deleteStatus: 400, failure: 'refused' });
+    const refused = cloudflareFake({ projectStatus: 200, deleteStatus: 400, failure: 'refused' });
     const result = await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: refused.fetchFn }).publish({
       ...publishRequest(index),
       previous: previous({ project: 'omc-demo', deploymentId: 'dep-0', retired: ['dep-00'] }),
