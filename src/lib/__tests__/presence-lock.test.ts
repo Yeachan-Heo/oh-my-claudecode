@@ -5,6 +5,7 @@ const spawnSync = vi.fn();
 vi.mock("node:child_process", () => ({ spawnSync: (...args: unknown[]) => spawnSync(...args) }));
 
 const { readScreenLock } = await import("../presence.js");
+const { handoffAllows } = await import("../../notifications/platforms/handoff.js");
 
 // Each test starts far enough after the last one that the answer cached by the previous test has expired.
 let clock = 1700000000_000;
@@ -111,5 +112,15 @@ describe("screen lock probe", () => {
     spawnSync.mockReturnValue(ok("LockedHint=no\nIdleSinceHint=0\n"));
     expect(readScreenLock("linux").state).toBe("unlocked");
     expect(spawnSync).toHaveBeenCalledTimes(2);
+  });
+
+  // The default sensor reads the platform's own probe, so this runs only where the linux probe is the one in use.
+  it.runIf(process.platform === "linux")("the handoff gate reads the lock time from loginctl through the default sensor", () => {
+    const lockedAt = clock - 30_000;
+    spawnSync.mockReturnValue(ok(`LockedHint=yes\nIdleSinceHint=${lockedAt * 1000}\n`));
+    const env = { OMC_FAKE_CHAT_HANDOFF_IDLE_SECONDS: "60" };
+    expect(handoffAllows("fake-chat", undefined, env, undefined, clock)).toBe(false);
+    vi.setSystemTime(new Date(clock + 31_000));
+    expect(handoffAllows("fake-chat", undefined, env, undefined, clock + 31_000)).toBe(true);
   });
 });
