@@ -682,7 +682,7 @@ OMC_INFER=1 omc infer list --json
 - `video` and `music` start background media jobs (see the `media` group in [TOOLS.md](TOOLS.md)) and wait for them; `video status --job-id` reads a job later.
 - `image generate`, `tts convert|voices|providers` and `embedding create|providers` use the image, speech and embedding settings that the rest of OMC reads.
 - `list` and `inspect <capability>` show which capabilities have their settings.
-- Under `disableExternalLLM`, `model run` runs only `claude`, `image generate` and media generation are refused, cloud speech is skipped (the local engine still runs), and remote embedding endpoints are refused.
+- Under `disableExternalLLM`, `model run` runs only `claude`; `image generate`, `tts convert` and media generation are refused, and remote embedding endpoints are refused. The local speech engine serves only `tts voices`.
 
 ### `omc team` (CLI runtime surface)
 
