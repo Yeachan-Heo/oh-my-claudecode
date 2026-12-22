@@ -87,6 +87,13 @@ describe('team-worker Bash guard cannot be bypassed by quoting or bare tmux', ()
     'X=$("tmux" kill-server)',
     `watch '$(echo) "tmux"'`,
     `watch '"$(echo)"t""mux'`,
+    'flock x tmux$(echo) kill-server',
+    'flock x $(echo tmux) kill-server',
+    'flock /tmp/lock -c "$(echo tmux) kill-server"',
+    'flock -nc "tmux kill-server" /tmp/lock',
+    'xargs tmux$(echo) kill-server',
+    'watch "tmux$(echo) kill-server"',
+    'tmux$x kill-server',
     // Blocked as their unquoted forms are: the raw tmux pattern reads the command text.
     'grep tmux README.md',
     'echo "tmux docs"',
@@ -115,6 +122,12 @@ describe('team-worker Bash guard cannot be bypassed by quoting or bare tmux', ()
     'X=$(date) echo hi',
     'X=`date` touch x',
     'A="$(date)" touch x',
+    'echo $((1 + 2))',
+    'echo ${x:-a b}',
+    'echo $HOME',
+    'git commit -m "$(cat msg)"',
+    'git commit -m "built $(date)"',
+    'flock /tmp/lock echo ok',
   ])('still allows %s', async (command) => {
     const result = await processHook('pre-tool-use', {
       toolName: 'Bash',

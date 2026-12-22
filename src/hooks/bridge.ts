@@ -1119,28 +1119,47 @@ function isOpaqueWord(word: string): boolean {
  * escapes and line continuations removed, so `"tmux"`, `t''mux`, `$'tmux'`, `t\<newline>mux` and `\tmux` name the same
  * command as `tmux`. A word with a command substitution is `SUBSTITUTED_WORD` (see `substitutedWord`).
  */
-function bashSimpleCommands(command: string): string[][] {
-  const commands: string[][] = [];
-  collectSimpleCommands(tokenizeBash(command).tokens, command, commands);
-  return commands;
+function bashReading(command: string): BashReading {
+  const reading: BashReading = { commands: [], texts: [] };
+  collectSimpleCommands(tokenizeBash(command).tokens, command, reading);
+  return reading;
 }
 
-/** Adds the simple commands of a token list, and those of the substitutions in its words, to `commands`. */
-function collectSimpleCommands(tokens: Token[], src: string, commands: string[][]): void {
+/** What a Bash command reads as: its simple commands, and the texts of its words that a shell may run as commands. */
+interface BashReading {
+  commands: string[][];
+  texts: string[];
+}
+
+/** Adds the simple commands of a token list, and those of the substitutions in its words, to `reading`. */
+function collectSimpleCommands(tokens: Token[], src: string, reading: BashReading): void {
   let words: string[] = [];
   const endCommand = (): void => {
-    if (words.length > 0) commands.push(words);
+    if (words.length > 0) reading.commands.push(words);
     words = [];
   };
   for (const token of tokens) {
     if (token.type === "op") {
       endCommand();
     } else if (token.type === "redir") {
-      if (token.target) collectSubstitutions(token.target.parts, src, commands);
+      if (token.target) collectSubstitutions(token.target.parts, src, reading);
     } else if (token.type === "word") {
-      words.push(
-        collectSubstitutions(token.parts, src, commands) ? substitutedWord(token.parts) : (decodedWordValue(token, src) ?? UNREADABLE_WORD),
-      );
+      if (collectSubstitutions(token.parts, src, reading)) {
+        words.push(substitutedWord(token.parts));
+        // The word without its substitutions: what it reads as when they expand to nothing.
+        const literal = decodedWordValue(token, "");
+        if (literal) reading.texts.push(literal);
+        continue;
+      }
+      const value = decodedWordValue(token, src);
+      if (value === null) {
+        words.push(UNREADABLE_WORD);
+        continue;
+      }
+      words.push(value);
+      // A quoted or escaped word whose value differs from its text, and whose value holds a space, quote or substitution, is text
+      // that a command may run. A word that is its own text, such as `$((1 + 2))`, is not read again.
+      if (value !== src.slice(token.start, token.end) && /[\s"'`\\]|\$\(/.test(value)) reading.texts.push(value);
     }
   }
   endCommand();
@@ -1150,14 +1169,15 @@ function collectSimpleCommands(tokens: Token[], src: string, commands: string[][
  * Adds the simple commands of the `$(...)`, `<(...)` and backtick substitutions in `parts` to `commands`. Returns true when
  * `parts` hold a substitution (command, process or backtick). Parts inside a substitution are read by the substitution, not here.
  */
-function collectSubstitutions(parts: Part[], src: string, commands: string[][]): boolean {
+function collectSubstitutions(parts: Part[], src: string, reading: BashReading): boolean {
   let substitutes = false;
   walkParts(parts, (part, ancestors) => {
     if (ancestors.some((ancestor) => ancestor.kind === "cmdsub" || ancestor.kind === "procsub" || ancestor.kind === "backtick")) return;
-    if (part.kind === "cmdsub" || part.kind === "procsub") collectSimpleCommands(part.tokens, src, commands);
+    if (part.kind === "cmdsub" || part.kind === "procsub") collectSimpleCommands(part.tokens, src, reading);
     // The tokens of a backtick text are offsets into the text with \` \\ and \$ unescaped, as the parser reads it.
-    if (part.kind === "backtick") collectSimpleCommands(part.tokens, part.text.replace(/\\([`\\$])/g, "$1"), commands);
-    if (part.kind === "cmdsub" || part.kind === "procsub" || part.kind === "backtick") substitutes = true;
+    if (part.kind === "backtick") collectSimpleCommands(part.tokens, part.text.replace(/\\([`\\$])/g, "$1"), reading);
+    // A parameter expansion is a substitution too: its value is known only when the command runs.
+    if (part.kind === "cmdsub" || part.kind === "procsub" || part.kind === "backtick" || part.kind === "param") substitutes = true;
   });
   return substitutes;
 }
@@ -1207,6 +1227,7 @@ const WORKER_BASH_WRAPPERS = new Map<string, { valueOptions: Set<string>; operan
   ["stdbuf", { valueOptions: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]), operands: 0 }],
   ["ionice", { valueOptions: new Set(["-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"]), operands: 0 }],
   ["xvfb-run", { valueOptions: new Set(["-e", "--error-file", "-f", "--auth-file", "-n", "--server-num", "-s", "--server-args"]), operands: 0 }],
+  ["flock", { valueOptions: new Set(["-c", "--command", "-w", "--timeout", "-E", "--conflict-exit-code"]), operands: 1 }],
 ]);
 
 /**
@@ -1260,6 +1281,11 @@ function bashNestedCommands(words: string[]): string[] {
   const name = (words[0] ?? "").split("/").pop()?.toLowerCase() ?? "";
   // Text that a substitution or an unreadable word stands for is unknown: it is refused as an unreadable command.
   if (name === "eval") return [words.slice(1).some(isOpaqueWord) ? UNREADABLE_WORD : words.slice(1).join(" ")];
+  if (name === "flock") {
+    // `flock FILE -c COMMAND` runs COMMAND in a shell, as `sh -c` does. The option may sit in a cluster (`-nc`).
+    const flag = words.findIndex((word, index) => index > 0 && (/^-[a-z]*c[a-z]*$/i.test(word) || word === "--command"));
+    if (flag !== -1 && flag + 1 < words.length) return [isOpaqueWord(words[flag + 1]) ? UNREADABLE_WORD : words[flag + 1]];
+  }
   if (WORKER_BASH_SHELLS.has(name)) {
     const flag = words.findIndex((word, index) => index > 0 && /^-[a-z]*c[a-z]*$/i.test(word));
     if (flag !== -1 && flag + 1 < words.length) return [isOpaqueWord(words[flag + 1]) ? UNREADABLE_WORD : words[flag + 1]];
@@ -1306,7 +1332,8 @@ function workerBashBlockReason(command: string, depth = 0, quotedWord = false): 
   if (depth > WORKER_BASH_MAX_DEPTH) {
     return "Team worker cannot run a command nested this deeply; the guard cannot read it.";
   }
-  const commands = bashSimpleCommands(command);
+  const reading = bashReading(command);
+  const commands = reading.commands;
   const simpleCommands = commands
     .map(bashCommandWords)
     .filter((words) => words.length > 0);
@@ -1332,17 +1359,14 @@ function workerBashBlockReason(command: string, depth = 0, quotedWord = false): 
   if (matches(WORKER_BLOCKED_SKILL_PATTERN)) {
     return "Team worker cannot invoke orchestration skills (`$team`, `$autopilot`, `$ralph`).";
   }
-  // A word with whitespace is text that a command may run (`watch`, `su -c`) or data (a commit message): it is checked as a
-  // command of its own.
-  for (const words of commands) {
-    for (const word of words) {
-      if (isOpaqueWord(word) || !/\s/.test(word)) continue;
-      const reason = workerBashBlockReason(word, depth + 1, true);
-      if (reason) return reason;
-    }
+  // Text that a command may run (`watch`, `su -c`), or data such as a commit message, is checked as a command of its own.
+  for (const text of reading.texts) {
+    const reason = workerBashBlockReason(text, depth + 1, true);
+    if (reason) return reason;
   }
   // Commands run through `sh -c`, `eval` and `$(...)` are checked as commands of their own.
   const nested = [
+    ...commands.flatMap(bashNestedCommands),
     ...simpleCommands.flatMap(bashNestedCommands),
     ...bashSubstitutionBodies(command),
   ];
