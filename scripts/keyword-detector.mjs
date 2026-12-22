@@ -38,7 +38,6 @@ import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContex
 import { choiceOf } from './lib/jev-answers.mjs';
 import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
-import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 

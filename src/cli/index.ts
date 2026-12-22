@@ -69,7 +69,6 @@ import {
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
-import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
