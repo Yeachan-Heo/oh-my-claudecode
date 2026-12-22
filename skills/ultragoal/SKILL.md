@@ -78,6 +78,13 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    (`architectStatus`), and pass `--quality-gate-json` containing
    `aiSlopCleaner`, `verification`, and `codeReview` evidence (all clean).
 
+   Optional, for the final story: once its work is done and before its checkpoint, `omc ultragoal validation-plan --json`
+   lists the risk level, the lanes (`unit`, `types-lint`, `qa`, `code-review`, `architect-review`) and the changed paths.
+   Its lanes are added to the gates above, never instead of them: a level that returns only `qa` does not waive the
+   code-review, architect or ai-slop-cleaner gates. A docs-only change needs `qa`; a change under auth, migrations, data
+   deletion, public API or hook files needs all five. Pass `--risk` only to raise the level. If the plan carries a `note`,
+   no commit was counted (HEAD is already on the default branch): rerun it with `--base <commit before the story>`.
+
 4. If the final review is not clean, do NOT mark complete. Record blockers:
    ```
    omc ultragoal record-review-blockers --goal-id G00X-... \
@@ -96,14 +103,11 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    ```
    Once every story is resolved, the output ends with the line `ultragoal: DONE (all stories resolved)`. The aggregate `/goal` condition of new plans names that line as its completion proof.
 
-6. When a blocker stops the active goal, steer before you stop. Start with `omc ultragoal steer --kind add_subgoal --title <title> --objective <text> --evidence <text> --rationale <text>`: a blocker is `resolvable` unless only the user can clear it. Other kinds (split, reorder, revise, mark-blocked, unblock on the user's decision) and the steering ceiling are in [steering.md](steering.md). The blocked goal stays in progress until it is released: run `omc ultragoal checkpoint --goal-id <id> --status failed --evidence <text>`, then `omc ultragoal complete-goals <new-goal-id>` to start the new subgoal; retry the failed goal later with `--retry-failed`. A `human_blocked` blocker is classified first and does not go through `add_subgoal`.
-
-   Record the triage with `omc ultragoal classify-blocker --classification <resolvable|human_blocked> --evidence <text>`. `human_blocked` means only the user can clear the blocker. The classification is advisory and stays current until the next goal event; details are in [triage.md](triage.md).
+6. When a blocker stops the active goal, classify it with `omc ultragoal classify-blocker --classification <resolvable|human_blocked> --evidence <text>`, then steer before you stop: `omc ultragoal steer --kind add_subgoal --title <title> --objective <text> --evidence <text> --rationale <text>`. A `human_blocked` blocker does not go through `add_subgoal`. The blocked goal stays in progress until released: `omc ultragoal checkpoint --goal-id <id> --status failed --evidence <text>`, then `omc ultragoal complete-goals <new-goal-id>`; retry it later with `--retry-failed`. Other steer kinds, the ceiling: [steering.md](steering.md). Classification: [triage.md](triage.md).
 
 </How_To_Use>
 
 <Important_Limitations>
-- The shell cannot invoke or mutate Claude Code `/goal` state. `omc ultragoal` only persists durable artifacts and prints instructions that the active Claude agent reads and acts on in-session.
 - Snapshots passed via `--claude-goal-json` are model-supplied proof of the active `/goal` state; OMC validates them for textual consistency with the plan's expected objective and ledger event, but it cannot independently observe Claude `/goal` state. They do not satisfy the PreToolUse `/goal` guard, which requires an actual active `/goal` — a host-injected snapshot or the native `/goal` the user set in-session.
 - If the Claude `/goal` slash command is renamed or restructured, only the handoff wording needs to change; the reconciliation logic is name-agnostic.
 </Important_Limitations>
@@ -111,6 +115,6 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
 ## Parallel session caveats
 
 - **Multi-repo workspace anchor:** drop a `.omc-workspace` marker at the parent directory so multiple sessions across sub-repos share one `.omc/`. Resolution order: `OMC_STATE_DIR > .omc-workspace > git > cwd`. See `docs/REFERENCE.md`.
-- **Session id source:** OMC_SESSION_ID env var wins in CLI contexts; hook payload data.session_id wins in hook contexts. In CLI, OMC_SESSION_ID else CLAUDE_CODE_SESSION_ID; without either, `plan_id` is not recorded: pass `--plan-id`.
-- **Plan id (when applicable):** Two runs in the same workspace will conflict on shared plan artifacts. Use distinct session IDs (the hook payload session_id is already isolated per Claude Code session), or pass `--plan-id` to keep parallel ultragoal runs on separate ledgers.
+- **Session id source:** OMC_SESSION_ID env var wins in CLI contexts; hook payload data.session_id wins in hook contexts. For `plan_id`, CLAUDE_CODE_SESSION_ID is the fallback; without either, pass `--plan-id`.
+- **Plan id (when applicable):** runs in one workspace conflict on shared plan artifacts; use distinct session IDs or `--plan-id` (see step 1).
 - **Parallel verdict:** supported (each session writes its own session-scoped state)
