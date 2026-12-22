@@ -40,6 +40,8 @@ const posix = process.platform !== 'win32';
 const MIB = 1024 * 1024;
 // A group the test user belongs to besides its own: a file owned by the user can be moved to it, and it is the group an edit must keep.
 const supplementaryGroup = posix ? (process.getgroups?.() ?? []).find((gid) => gid !== process.getegid?.()) : undefined;
+// Permission checks do not apply to uid 0, so the cases that need a directory the account cannot enter or read are skipped there.
+const unprivileged = posix && (process.geteuid?.() ?? 0) !== 0;
 
 let base: string;
 let rootDir: string;
@@ -497,6 +499,150 @@ describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
     expect(result.content[0].text).toContain('app.txt:1: needle here');
     expect(result.content[0].text).not.toContain('needle outside');
     expect(result.content[0].text).toContain('incomplete: true');
+  });
+
+  it('searches a root whose contents a rule such as /log/* ignores, and keeps the file that a negation re-includes', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: base });
+    writeFileSync(join(base, '.gitignore'), '/log/*\n!/log/.keep\n');
+    const log = join(base, 'log');
+    mkdirSync(log);
+    writeFileSync(join(log, '.keep'), '');
+    writeFileSync(join(log, 'production.log'), 'needle production\n');
+    registerHosts([{ name: 'prod', host: 'example.com', root: log }]);
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('production.log:1: needle production');
+    expect(result.content[0].text).toContain('incomplete: false');
+  });
+
+  it('walks the files, and does not apply .gitignore, when git check-ignore fails with status 128', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: base });
+    writeFileSync(join(base, '.gitignore'), 'node_modules/\n');
+    mkdirSync(join(rootDir, 'node_modules'));
+    writeFileSync(join(rootDir, 'node_modules', 'vendor.txt'), 'needle vendored\n');
+    mkdirSync(join(rootDir, 'src'));
+    writeFileSync(join(rootDir, 'src', 'app.txt'), 'needle here\n');
+    // A git that exits 128 for check-ignore and runs every other command for real, on the remote PATH only.
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\nfor argument in "$@"; do\n  if [ "$argument" = check-ignore ]; then exit 128; fi\ndone\nexec '${realGit}' "$@"\n`);
+    chmodSync(join(bin, 'git'), 0o755);
+    process.env.FAKE_SSH_REMOTE_PATH = `${bin}${delimiter}${process.env.PATH}`;
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('node_modules/vendor.txt:1: needle vendored');
+    expect(result.content[0].text).toContain('src/app.txt:1: needle here');
+    expect(result.content[0].text).toContain('incomplete: false');
+  });
+
+  it('does not report incomplete for a tracked path whose parent directory is now a file', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: rootDir });
+    mkdirSync(join(rootDir, 'note'));
+    writeFileSync(join(rootDir, 'note', 'inner.txt'), 'needle inner\n');
+    execFileSync('git', ['add', 'note/inner.txt'], { cwd: rootDir });
+    rmSync(join(rootDir, 'note'), { recursive: true });
+    writeFileSync(join(rootDir, 'note'), 'plain\n');
+    writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('app.txt:1: needle here');
+    expect(result.content[0].text).not.toContain('inner.txt');
+    expect(result.content[0].text).toContain('incomplete: false');
+  });
+
+  describe.skipIf(!unprivileged)('entries the account cannot look at', () => {
+    it.each([
+      { label: 'in a git repository', gitRepository: true },
+      { label: 'outside git', gitRepository: false },
+    ])('reports incomplete for a file in a directory without search permission, $label', async ({ gitRepository }) => {
+      if (gitRepository) execFileSync('git', ['init', '-q'], { cwd: rootDir });
+      mkdirSync(join(rootDir, 'closed'));
+      writeFileSync(join(rootDir, 'closed', 'secret.txt'), 'needle secret\n');
+      writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+      if (gitRepository) execFileSync('git', ['add', 'closed/secret.txt'], { cwd: rootDir });
+      // Mode 0600 keeps the names readable, and takes away the search permission that lstat of an entry needs.
+      chmodSync(join(rootDir, 'closed'), 0o600);
+      try {
+        const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+        expect(result.isError).toBeFalsy();
+        expect(result.content[0].text).toContain('app.txt:1: needle here');
+        expect(result.content[0].text).not.toContain('needle secret');
+        expect(result.content[0].text).toContain('incomplete: true');
+      } finally {
+        chmodSync(join(rootDir, 'closed'), 0o755);
+      }
+    });
+
+    it.each([
+      { label: 'in a git repository', gitRepository: true },
+      { label: 'outside git', gitRepository: false },
+    ])('reports incomplete for a loop of links, $label', async ({ gitRepository }) => {
+      if (gitRepository) execFileSync('git', ['init', '-q'], { cwd: rootDir });
+      symlinkSync('loop-b.txt', join(rootDir, 'loop-a.txt'));
+      symlinkSync('loop-a.txt', join(rootDir, 'loop-b.txt'));
+      writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+      const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('app.txt:1: needle here');
+      expect(result.content[0].text).toContain('incomplete: true');
+    });
+
+    it.each([
+      { label: 'in a git repository', gitRepository: true },
+      { label: 'outside git', gitRepository: false },
+    ])('reports incomplete for a link whose target the account cannot look at, $label', async ({ gitRepository }) => {
+      if (gitRepository) {
+        execFileSync('git', ['init', '-q'], { cwd: rootDir });
+        // The target sits in an ignored directory, so git lists only the link to it.
+        writeFileSync(join(rootDir, '.gitignore'), 'locked/\n');
+      }
+      mkdirSync(join(rootDir, 'locked'));
+      writeFileSync(join(rootDir, 'locked', 'target.txt'), 'needle target\n');
+      symlinkSync('locked/target.txt', join(rootDir, 'peek.txt'));
+      writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+      chmodSync(join(rootDir, 'locked'), 0o600);
+      try {
+        const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+        expect(result.isError).toBeFalsy();
+        expect(result.content[0].text).toContain('app.txt:1: needle here');
+        expect(result.content[0].text).not.toContain('needle target');
+        expect(result.content[0].text).toContain('incomplete: true');
+      } finally {
+        chmodSync(join(rootDir, 'locked'), 0o755);
+      }
+    });
+
+    it('reports incomplete when git warns that it cannot open a directory under the root', async () => {
+      execFileSync('git', ['init', '-q'], { cwd: rootDir });
+      writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+      mkdirSync(join(rootDir, 'locked'));
+      writeFileSync(join(rootDir, 'locked', 'hidden.txt'), 'needle hidden\n');
+      chmodSync(join(rootDir, 'locked'), 0o000);
+      try {
+        const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+        expect(result.isError).toBeFalsy();
+        expect(result.content[0].text).toContain('app.txt:1: needle here');
+        expect(result.content[0].text).not.toContain('needle hidden');
+        expect(result.content[0].text).toContain('incomplete: true');
+      } finally {
+        chmodSync(join(rootDir, 'locked'), 0o755);
+      }
+    });
+
+    it('reports incomplete for a directory the walk cannot open, outside git', async () => {
+      mkdirSync(join(rootDir, 'locked'));
+      writeFileSync(join(rootDir, 'locked', 'hidden.txt'), 'needle hidden\n');
+      writeFileSync(join(rootDir, 'app.txt'), 'needle here\n');
+      chmodSync(join(rootDir, 'locked'), 0o000);
+      try {
+        const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+        expect(result.isError).toBeFalsy();
+        expect(result.content[0].text).toContain('app.txt:1: needle here');
+        expect(result.content[0].text).not.toContain('needle hidden');
+        expect(result.content[0].text).toContain('incomplete: true');
+      } finally {
+        chmodSync(join(rootDir, 'locked'), 0o755);
+      }
+    });
   });
 
   it('refuses a write into the metadata directory by a name that differs only in case, where the file system makes the two names one directory', async () => {

@@ -6,7 +6,7 @@
  * outside_root. Writes go to a temporary file in the same directory followed by a rename, and keep the owner, group and
  * mode of the file they replace. A write into a .git directory, or into the metadata directory that a .git link or gitdir file in the
  * root points to, is refused. Search reads git's file list only from the repository whose .git is the nearest one at or above the
- * root, and only when that .git is a real directory owned by the account that runs the program. A root that the repository itself
+ * root, and only when that .git is a real directory owned by the account that runs the program. A root whose contents the repository
  * ignores is walked as plain files. Needs a POSIX shell and python3 on the host.
  */
 
@@ -28,6 +28,8 @@ SEARCH_BYTES = 40 * 1024
 SEARCH_MATCHES = 500
 SEARCH_SECONDS = 50
 BOM = b'\xef\xbb\xbf'
+# A name inside the root that no file has. git check-ignore is asked about it, so a rule that ignores everything in the root decides.
+IGNORE_PROBE = 'ssh-search-probe'
 
 
 class SearchTimeout(Exception):
@@ -57,6 +59,16 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def lexists(path):
+    # os.path.lexists answers False for every error, so a path the account may not look at would read as missing. Only a missing
+    # entry, or a parent that is not a directory, is missing here. Any other error is raised.
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def resolve_path(root, rel, must_exist):
     if not isinstance(rel, str) or rel == '' or '\x00' in rel or os.path.isabs(rel):
         refuse('bad_path', 'the path must be relative to the root and not empty')
@@ -66,14 +78,14 @@ def resolve_path(root, rel, must_exist):
     if target == root or not inside(target, root):
         refuse('outside_root', 'the path leaves the root or names the root itself: ' + rel)
     probe = target
-    while not os.path.lexists(probe):
+    while not lexists(probe):
         parent = os.path.dirname(probe)
         if parent == probe:
             break
         probe = parent
     if not inside(os.path.realpath(probe), root):
         refuse('outside_root', 'the path leaves the root: ' + rel)
-    if os.path.lexists(target):
+    if lexists(target):
         real = os.path.realpath(target)
         if not inside(real, root):
             refuse('outside_root', 'the path leaves the root through a link: ' + rel)
@@ -303,7 +315,12 @@ def git_repository(root):
     candidate = root
     while True:
         entry = os.path.join(candidate, '.git')
-        if os.path.lexists(entry):
+        try:
+            found = lexists(entry)
+        except OSError:
+            # A .git the account cannot look at decides no repository, so the tree is walked.
+            return None
+        if found:
             if not os.path.isdir(entry) or os.path.islink(entry):
                 return None
             if os.lstat(entry).st_uid != os.geteuid():
@@ -332,26 +349,31 @@ def run_git(repository, cwd, args):
 
 def git_files(root):
     # Inside a repository, ls-files lists the files under root and honours every .gitignore from the repository's top level down
-    # to root. Outside a repository it is not run and the caller walks the tree. A root that the repository itself ignores is walked
-    # too: the caller asked for that root, so a rule above it does not decide what is searched. Any git error walks the tree as well.
+    # to root. Outside a repository it is not run and the caller walks the tree. A root whose contents the repository ignores is
+    # walked too: the caller asked for that root, so a rule above it does not decide what is searched. Any git error walks the tree
+    # as well. Returns the names, and whether git left something out, or None when the tree is to be walked.
     repository = git_repository(root)
     if repository is None:
         return None
     if root != repository:
-        # check-ignore exits 0 when a rule ignores the path (a leading directory counts), and 1 when none does.
-        ignored = run_git(repository, repository, ['check-ignore', '-q', '--no-index', '--', os.path.relpath(root, repository)])
+        # check-ignore is asked about a name inside root, not about root itself: a rule such as /log/* ignores the contents of root
+        # without ignoring root. It exits 0 when a rule ignores the name (a leading directory counts), and 1 when none does.
+        probe = os.path.join(os.path.relpath(root, repository), IGNORE_PROBE)
+        ignored = run_git(repository, repository, ['check-ignore', '-q', '--no-index', '--', probe])
         if ignored is None or ignored.returncode != 1:
             return None
     done = run_git(repository, root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'])
     if done is None or done.returncode != 0:
         return None
-    return [name for name in done.stdout.decode('utf-8', 'surrogateescape').split('\0') if name]
+    names = [name for name in done.stdout.decode('utf-8', 'surrogateescape').split('\0') if name]
+    # git warns on stderr and still exits 0 when it cannot open a directory under root, so the files in it are not listed.
+    return names, done.stderr != b''
 
 
 def list_files(root):
     listed = git_files(root)
     if listed is not None:
-        return listed, False
+        return listed
     errors = []
     names = []
     for dirpath, dirnames, filenames in os.walk(root, onerror=errors.append):
@@ -399,15 +421,25 @@ def op_search(req, root):
                     continue
                 incomplete = True
                 continue
-            if not os.path.exists(path):
-                # A dangling link inside the root: the link holds no text, and its target is not there.
-                continue
-            if not os.path.isfile(path):
+            except OSError:
+                # The account cannot look at the entry: a directory without search permission, or a loop of links.
                 incomplete = True
                 continue
             try:
-                if os.stat(path).st_size > LIMIT_BYTES:
-                    continue
+                info = os.stat(path)
+            except (FileNotFoundError, NotADirectoryError):
+                # A dangling link inside the root: the link holds no text, and its target is not there.
+                continue
+            except OSError:
+                # The link's target exists but the account cannot look at it, or the links form a loop.
+                incomplete = True
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                incomplete = True
+                continue
+            if info.st_size > LIMIT_BYTES:
+                continue
+            try:
                 with open(path, 'rb') as handle:
                     data = handle.read()
             except OSError:
