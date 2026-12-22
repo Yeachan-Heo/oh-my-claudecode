@@ -20,7 +20,7 @@ const DEFAULT_MAP_BYTES = 8000;
 const MAX_BYTES_PER_CHAR = 4;
 
 export const WEBCHAT_HEADER = [
-  'You change the repository below. Answer only with file blocks, in one of these two forms.',
+  'You change the repository below. Answer only with file blocks, in one of these two forms. Leave a blank line before every path line.',
   'Whole file: a line with the path (relative to the repository root), then a fenced block with the complete new content of the file. A file that does not exist is created. Open the block with more backticks than any run of backticks in the content (four when the content has a three-backtick fence), so the content can hold its own fences.',
   'Edit: a line with the path, then one or more sections. A section is the line `<<<<<<< SEARCH`, the exact existing text, the line `=======`, the new text and the line `>>>>>>> REPLACE`. The existing text must occur exactly once in the file. The sections may stand in a fenced block or without one.',
   'Change only the files under EDITABLE FILES. The READ-ONLY files are context. Never write absolute paths, `..`, or paths under .git, .claude or .omc.',

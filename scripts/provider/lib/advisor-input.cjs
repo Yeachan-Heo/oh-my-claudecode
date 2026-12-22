@@ -606,15 +606,22 @@ function redactPatterns(text) {
 }
 // Inline credentials of the package text, read after the credential shapes of redact.cjs. A literal after password, passwd, secret or an API key
 // name is masked (`password = "..."`), and so is a token-like value with a digit after an API key name (`apiKey: abcd1234efgh5678`). A code line
-// such as `apiKey: string;` or `if (apiKey === undefined)` has neither and stays as it is. A JWT or a dotted key (`eyJ...`, `SG.abc...`)
-// is masked whole; a dotted code reference such as `config.v2.key` has no segment of eight characters and stays. `_authToken=` and `npm_`
-// are npm registry tokens.
+// such as `apiKey: string;` or `if (apiKey === undefined)` has neither and stays as it is. A JWT (`eyJ...`), an `SG.` key and a dotted value
+// with a segment of eight characters and two digits (`SG.abc123def456.ghi789jkl012`) are masked whole; a code reference such as
+// `process.env.S3_ACCESS_KEY` or `config.v2.key` has no such segment and stays. `_authToken=` and `npm_` are npm registry tokens.
 const PACKAGE_INLINE_PATTERNS = [
   [/((?:password|passwd|secret|api[_-]?key|x-api-key)"?\s*[:=]\s*)(["'])(?:(?!\2)[^\r\n])+\2/gi, '$1$2[REDACTED]$2'],
-  [/((?:api[_-]?key|x-api-key|authorization)\s*[:=]\s*)(?=[\w~+/.=-]*\d)(?=(?:[\w~+/=-]*\.)*[\w~+/=-]{8})[\w~+/.-][\w~+/=.-]{11,}/gi, '$1[REDACTED]'],
+  [/((?:api[_-]?key|x-api-key|authorization)\s*[:=]\s*)([\w~+/.-][\w~+/=.-]{11,})/gi, (match, name, value) => (isCredentialValue(value) ? `${name}[REDACTED]` : match)],
   [/(_authToken=)(?!=)[^\s"'&]+/gi, '$1[REDACTED]'],
   [/\bnpm_[A-Za-z0-9]{10,}/g, 'npm_[REDACTED]'],
 ];
+// The value after an API key or authorization name is a credential when it has no dot and a digit, when it is a JWT or an SG. key, or when a
+// dot-separated segment has eight characters and two digits. A code reference such as `user.session2.id` has one digit in each segment.
+function isCredentialValue(value) {
+  if (/^(?:eyJ|SG\.)/.test(value)) return true;
+  if (!value.includes('.')) return /\d/.test(value);
+  return value.split('.').some((segment) => segment.length >= 8 && (segment.match(/\d/g) || []).length >= 2);
+}
 
 // The masking of the webchat package and of its write check: the credential shapes of redact.cjs, the inline credentials above, then the
 // patterns of the secret scan.

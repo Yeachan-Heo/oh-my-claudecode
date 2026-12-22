@@ -145,6 +145,23 @@ describe('parseWebchatBlocks', () => {
     expect(() => parseWebchatBlocks(text)).toThrow(/ambiguous/);
   });
 
+  it('refuses a Markdown file closed by three backticks when a bare fence follows, even after a blank line and a path line', () => {
+    const text = `README.md\n${FENCE}\n# T\n${FENCE}\nnpm i\n\n./install.sh\n${FENCE}\n## Next\n${FENCE}\n`;
+
+    expect(() => parseWebchatBlocks(text)).toThrow(/ambiguous.*four-backtick fence/);
+  });
+
+  it('keeps a Markdown file with a three-backtick fence when the fences after it carry a language', () => {
+    const text = `README.md\n${FENCE}md\n# T\n${FENCE}\n\nRun it:\n${FENCE}bash\nnpm test\n${FENCE}\n\nsrc/a.ts\n${FENCE}ts\nexport const a = 1;\n${FENCE}\n`;
+
+    expect(parseWebchatBlocks(text).map((block) => block.path)).toEqual(['README.md', 'src/a.ts']);
+  });
+
+  it('refuses a bold numbered or bulleted file name above a fence, so no file of the answer is skipped', () => {
+    expect(() => parseWebchatBlocks(`src/a.ts\n${FENCE}\nx\n${FENCE}\n\n**1. package.json**\n${FENCE}json\n{}\n${FENCE}\n`)).toThrow(/not a bare path line/);
+    expect(() => parseWebchatBlocks(`**- tsconfig.json**\n${FENCE}json\n{}\n${FENCE}\n`)).toThrow(/not a bare path line/);
+  });
+
   it('keeps two whole-file blocks with a sentence between them when blank lines set it off', () => {
     const text = `src/a.ts\n${FENCE}\nx\n${FENCE}\n\nNow the second file:\n\nsrc/b.ts\n${FENCE}\ny\n${FENCE}\n`;
 

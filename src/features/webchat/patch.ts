@@ -89,11 +89,12 @@ function isPathCandidate(candidate: string, root: string | undefined): boolean {
  * semicolon and a note in parentheses (`### src/b.ts (new file)`, `**src/b.ts** (updated)`, `src/b.ts (new):`).
  */
 function pathName(line: string): string {
-  let name = line.trim().replace(MARKDOWN_LEAD, '');
+  let name = line.trim();
   for (;;) {
     const next = name
       .replace(/[`*:,;\s]+$/, '')
       .replace(/^[`*]+/, '')
+      .replace(MARKDOWN_LEAD, '')
       .replace(/\s*\([^()]*\)$/, '');
     if (next === name) return name;
     name = next;
@@ -192,7 +193,7 @@ function unbalancedFence(body: string[]): boolean {
  * A whole-file block closed at a bare fence line that holds a fence of its own: the lines after the close, up to the next fence, belong to
  * the file's text rather than to the answer. The next fence starts a block only when it is bare and at least as long as the opener (a shorter
  * one or one with a language is prose), and its path line sits directly under a blank line that comes after the close. Otherwise the block is
- * ambiguous and is refused.
+ * ambiguous and is refused. A Markdown file closed by a three-backtick fence is refused whenever a bare fence follows: the file needs four.
  */
 function refuseAmbiguousClose(lines: string[], close: number, ticks: number, path: string, root: string | undefined): void {
   // Blank lines do not end the scan: the file's text can hold them before its next fence.
@@ -200,6 +201,11 @@ function refuseAmbiguousClose(lines: string[], close: number, ticks: number, pat
     const trimmed = lines[j].trim();
     if (!FENCE.test(trimmed)) continue;
     if (!/^`+$/.test(trimmed) || trimmed.length < ticks) return;
+    if (ticks === 3 && /\.mdx?$/i.test(path)) {
+      throw new WebchatError(
+        `line ${close + 1}: the block for ${path} is ambiguous: the bare code fence at line ${j + 1} follows a three-backtick close; open the Markdown file with a four-backtick fence and ask again (the file may hold fences of its own)`,
+      );
+    }
     // The path line of the next block must sit directly under a blank line that comes after the close: text that runs straight into the
     // path line belongs to the file.
     const blankAbove = j - 2 > close && lines[j - 2].trim() === '';

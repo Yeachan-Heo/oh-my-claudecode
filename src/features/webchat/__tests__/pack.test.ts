@@ -98,6 +98,8 @@ describe('buildWebchatPack', () => {
         `api_key: ${sendgridKey}`,
         `password = "${quotedSecret}";`,
         'const key = { apiKey: config.v2.key };',
+        'const env = { apiKey: process.env.S3_ACCESS_KEY, Authorization: this.oauth2Client.token };',
+        'const user = { authorization: user.session2.id };',
         '',
       ].join('\n'),
     );
@@ -108,8 +110,16 @@ describe('buildWebchatPack', () => {
     expect(pack).toContain('api_key: [REDACTED]');
     expect(pack).toContain('password = "[REDACTED]";');
     expect(pack).toContain('{ apiKey: config.v2.key }');
+    expect(pack).toContain('{ apiKey: process.env.S3_ACCESS_KEY, Authorization: this.oauth2Client.token }');
+    expect(pack).toContain('{ authorization: user.session2.id }');
     for (const secret of [jwt, sendgridKey, quotedSecret]) {
       expect(pack).not.toContain(secret);
     }
+  });
+
+  it('tells the chat to leave a blank line before every path line, the layout the answer parser requires', () => {
+    const pack = buildWebchatPack({ root, addFiles: [], readFiles: [], includeMap: false, instructions: 'look' });
+
+    expect(pack).toContain('Leave a blank line before every path line.');
   });
 });
