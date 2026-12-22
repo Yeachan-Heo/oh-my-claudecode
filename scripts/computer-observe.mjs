@@ -25,7 +25,7 @@ const marker = (omitted) => `[tree trimmed: ${omitted} lines omitted]`;
 const ROW_MARK = ' [focused row trimmed]';
 
 // A row cut by shortening its quoted values, the longest first, so the bare word `focused` outside the quotes stays. The text
-// outside the quotes is kept. The result may still be longer than `allowed`; the caller then cuts the row.
+// outside the quotes is kept. Each shortened value ends with an ellipsis, the visible mark of the cut. The result may still be longer than `allowed`; the caller then cuts the row.
 function shrinkRow(line, allowed) {
   const parts = line.split(QUOTED_SPLIT);
   const quoted = parts.flatMap((part, index) => (index % 2 === 1 ? [index] : [])).sort((a, b) => parts[b].length - parts[a].length);
@@ -34,7 +34,7 @@ function shrinkRow(line, allowed) {
     if (excess <= 0) break;
     const inner = parts[index].slice(1, -1);
     const room = bytes(inner) - excess;
-    parts[index] = `"${room > bytes('…') ? `${cutToBytes(inner, room - bytes('…'))}…` : ''}"`;
+    parts[index] = `"${cutToBytes(inner, room - bytes('…'))}…"`;
   }
   return parts.join('');
 }
