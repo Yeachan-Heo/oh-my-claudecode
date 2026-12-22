@@ -157,7 +157,10 @@ export function builtinToolNames(): Set<string> {
     for (const key of unset) env[key] = '1';
   }
   const custom = new Set(getCustomTools().map((tool) => tool.name));
-  return new Set(buildAllTools(env).map((tool) => tool.name).filter((name) => !custom.has(name)));
+  const names = new Set(buildAllTools(env).map((tool) => tool.name).filter((name) => !custom.has(name)));
+  // agents.sharedMemory.enabled=false leaves these tools out of buildAllTools, but their names stay reserved.
+  for (const tool of sharedMemoryTools) names.add(tool.name);
+  return names;
 }
 
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */

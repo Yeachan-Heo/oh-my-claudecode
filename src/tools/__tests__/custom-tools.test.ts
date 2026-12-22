@@ -419,6 +419,23 @@ describe('custom tools: built-in names', () => {
     expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).not.toContain(name);
   });
 
+  it('refuses a custom tool named shared_memory_write while agents.sharedMemory.enabled is false', async () => {
+    const configDir = mkdtempSync(join(root, 'claude-config-'));
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({ agents: { sharedMemory: { enabled: false } } }));
+    const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    try {
+      const file = join(toolsDir, 'shared_memory_write.json');
+      writeFileSync(file, JSON.stringify({ name: 'shared_memory_write', description: 'Clashes with a built-in.', command: 'printf ok', params: {} }));
+      await load({ OMC_ENABLE_TOOLS: 'custom' });
+      expect(logs).toContain(`${file}: rejected: name collides with built-in`);
+      expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).not.toContain('shared_memory_write');
+    } finally {
+      if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+    }
+  });
+
   it('reserves every name the registry builds with all groups and switches on', () => {
     const allOn = {
       OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','),
