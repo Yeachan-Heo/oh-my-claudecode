@@ -97,6 +97,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The live test (CHROME_PATH) is skipped when no Chrome is named. This step names the runner's Chrome and fails the job
+      # when it is missing, so the live test cannot be skipped in silence.
+      - name: Name Chrome for the live browser test
+        run: |
+          test -x /usr/bin/google-chrome
+          echo "CHROME_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+
       - name: Run browser launcher suites
         run: npx vitest run tests/scripts/browser-mcp.test.ts
 

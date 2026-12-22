@@ -35,7 +35,7 @@ import {
   startTimeOf,
 } from '../../scripts/lib/browser-session.mjs';
 import { startDialogGuard } from '../../scripts/lib/browser-dialog-guard.mjs';
-import { main as launcherMain, nodeProblem } from '../../scripts/browser-mcp.mjs';
+import { claudeInvocation, main as launcherMain, nodeProblem } from '../../scripts/browser-mcp.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT = join(REPO, 'scripts', 'browser-mcp.mjs');
@@ -169,6 +169,8 @@ if (mode) {
   });
   process.stdin.on('end', () => process.exit(0));
 } else {
+  // The pid comes first: a test that sees the argv file can read the pid at once.
+  fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'npx-pid-' + process.env.FAKE_NPX_ID + '.txt'), String(process.pid));
   fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'npx-' + process.env.FAKE_NPX_ID + '.json'), JSON.stringify(process.argv.slice(2)));
   const release = process.env.FAKE_NPX_RELEASE;
   if (!release) process.exit(0);
@@ -675,6 +677,38 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     }
   }, 60_000);
 
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+    it.skipIf(process.platform === 'win32')(`on ${signal} after npx starts, stops npx and Chrome and removes the record and the lease`, async () => {
+      const sb = makeSandbox({ chrome: true });
+      const leases = join(browserStateDir(sb), 'omc', 'leases');
+      // exec replaces the shell with the launcher, so the launcher's parent is this test process: its lease is keyed by process.pid.
+      const session = spawn('/bin/sh', ['-c', 'exec "$0" "$@"', process.execPath, SCRIPT, 'run'], {
+        cwd: sb.root,
+        // npx runs until a release file appears; this test never creates it, so only the signal ends npx.
+        env: sandboxEnv(sb, { FAKE_NPX_ID: signal, FAKE_NPX_RELEASE: join(sb.root, 'npx-release') }),
+        stdio: 'ignore',
+      });
+      try {
+        await waitFor(() => existsSync(join(sb.root, `npx-${signal}.json`)));
+        const npxPid = Number(readFileSync(join(sb.root, `npx-pid-${signal}.txt`), 'utf8'));
+        const chromePid = stateFile(sb).chromePid;
+        expect(isAlive(npxPid)).toBe(true);
+        expect(isAlive(chromePid)).toBe(true);
+        expect(readdirSync(leases).some((name) => name.startsWith(`${process.pid}-`))).toBe(true);
+
+        session.kill(signal);
+        await waitFor(() => session.exitCode !== null || session.signalCode !== null);
+
+        expect(isAlive(npxPid)).toBe(false);
+        expect(isAlive(chromePid)).toBe(false);
+        expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(false);
+        expect(existsSync(leases) ? readdirSync(leases) : []).toEqual([]);
+      } finally {
+        if (session.exitCode === null && session.signalCode === null) session.kill('SIGKILL');
+      }
+    }, 60_000);
+  }
+
   it('enable again replaces the entry of an earlier enable, so a plugin update that moved the script path takes effect', () => {
     const sb = makeSandbox({ chrome: true });
     expect(launcher(sb, ['enable']).status).toBe(0);
@@ -1075,11 +1109,20 @@ describe('dialog guard', () => {
         const message = JSON.parse(raw.toString());
         received.push(message);
         if (message.method === 'Target.setAutoAttach') {
+          // Chrome attaches pages only for the flattened protocol that the guard asks for; any other parameters are refused.
+          const params = message.params ?? {};
+          if (params.autoAttach !== true || params.waitForDebuggerOnStart !== false || params.flatten !== true || Object.keys(params).length !== 3) {
+            socket.send(JSON.stringify({ id: message.id, error: { code: -32602, message: 'unsupported setAutoAttach params' } }));
+            return;
+          }
           socket.send(JSON.stringify({ id: message.id, result: {} }));
           socket.send(JSON.stringify({
             method: 'Target.attachedToTarget',
             params: { sessionId: 'S1', targetInfo: { type: 'page', targetId: 'T1' }, waitingForDebuggerOnStart: false },
           }));
+        } else if (message.method === 'Page.enable' && message.sessionId !== 'S1') {
+          // Page.enable is sent on the attached page session; a bare one names no session of this browser.
+          socket.send(JSON.stringify({ id: message.id, error: { code: -32001, message: 'Session with given id not found.' } }));
         } else if (message.id !== undefined) {
           socket.send(JSON.stringify({ id: message.id, result: {} }));
         }
@@ -1110,6 +1153,15 @@ describe('dialog guard', () => {
     };
     return { timers, schedule };
   }
+
+  it('attaches with the flattened protocol and enables Page on the attached session', async () => {
+    received = [];
+    const guard = await startDialogGuard({ wsUrl, policy: 'must_respond', schedule: timersFake().schedule, WebSocketImpl: WebSocket });
+    await waitFor(() => received.some((m) => m.method === 'Page.enable'));
+    expect(received.find((m) => m.method === 'Target.setAutoAttach')?.params).toEqual({ autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+    expect(received.find((m) => m.method === 'Page.enable')?.sessionId).toBe('S1');
+    await guard.close();
+  });
 
   it('must_respond rejects the dialog with accept:false after 300 s without an answer', async () => {
     received = [];
@@ -1437,6 +1489,44 @@ setInterval(() => {}, 1000);
     await waitFor(() => !isAlive(pid));
   }, 60_000);
 
+  it('records a starting Chrome before its endpoint answers, so the next session stops it after a SIGKILL', async () => {
+    const sb = makeSandbox({ chrome: true });
+    writeExecutable(join(sb.bin, 'silent-chrome'), `
+setInterval(() => {}, 1000);
+`);
+    const profile = managedProfile('orphan');
+    const session = pathToFileURL(join(REPO, 'scripts', 'lib', 'browser-session.mjs')).href;
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', `
+const { acquireBrowser } = await import(${JSON.stringify(session)});
+await acquireBrowser({ profile: ${JSON.stringify(profile)}, ownerPid: process.pid, env: process.env, startTimeoutMs: 60000 });
+`], { env: sandboxEnv(sb, { CHROME_PATH: join(sb.bin, 'silent-chrome') }), stdio: 'ignore' });
+    const saved: Record<string, string | undefined> = { HOME: process.env.HOME, OMC_STATE_DIR: process.env.OMC_STATE_DIR };
+    process.env.HOME = sb.home;
+    process.env.OMC_STATE_DIR = sb.state;
+    try {
+      await waitFor(() => existsSync(join(browserStateDir(sb), 'orphan.json')));
+      const orphanPid = stateFile(sb, 'orphan').chromePid;
+      holder.kill('SIGKILL');
+      await waitFor(() => holder.exitCode !== null || holder.signalCode !== null);
+      expect(isAlive(orphanPid)).toBe(true);
+
+      const started = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb), startTimeoutMs: 10_000 });
+      try {
+        expect(isAlive(orphanPid)).toBe(false);
+        expect(stateFile(sb, 'orphan').chromePid).not.toBe(orphanPid);
+        expect(started.wsEndpoint).toMatch(/^ws:\/\//);
+      } finally {
+        await releaseBrowser({ profile, ownerPid: process.pid });
+      }
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+    }
+  }, 90_000);
+
   it('stops a newly started Chrome when saving its state fails', async () => {
     const sb = makeSandbox({ chrome: true });
     const stateRoot = browserStateDir(sb);
@@ -1444,16 +1534,42 @@ setInterval(() => {}, 1000);
     writeFileSync(join(stateRoot, 'statefail.json', 'hold'), 'x');
     const savedHome = process.env.HOME;
     process.env.HOME = sb.home;
+    // The stopped Chrome's pid is read from the signals the launcher sends: a Chrome stopped before it starts writes no pid
+    // file. The spy passes every call through.
+    const kill = vi.spyOn(process, 'kill');
+    let signalled: number[] = [];
     try {
       await expect(
         acquireBrowser({ profile: managedProfile('statefail'), ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 3_000 }),
       ).rejects.toThrow();
     } finally {
       process.env.HOME = savedHome;
+      signalled = kill.mock.calls.filter(([, signal]) => signal === 'SIGTERM' || signal === 'SIGKILL').map(([pid]) => pid);
+      kill.mockRestore();
     }
-    const pid = Number(readFileSync(join(sb.root, 'chrome-pid.txt'), 'utf8'));
-    expect(isAlive(pid)).toBe(false);
+    expect(signalled.length).toBeGreaterThan(0);
+    expect(signalled.filter((pid) => isAlive(pid))).toEqual([]);
     expect(readdirSync(stateRoot).filter((name) => name.startsWith('statefail.json.') && name.endsWith('.tmp'))).toEqual([]);
+  }, 60_000);
+
+  it('reuses a recorded Chrome whose record has no endpoint, and records the endpoint that answers', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const profile = managedProfile('nullurl');
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      const first = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 3_000 });
+      // A launcher killed while the endpoint was awaited leaves its record without an endpoint.
+      writeFileSync(join(browserStateDir(sb), 'nullurl.json'), JSON.stringify({ ...stateFile(sb, 'nullurl'), webSocketDebuggerUrl: null }));
+      const again = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 3_000 });
+      expect(again.chromePid).toBe(first.chromePid);
+      expect(again.wsEndpoint).toBe(first.wsEndpoint);
+      expect(stateFile(sb, 'nullurl').webSocketDebuggerUrl).toBe(first.wsEndpoint);
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+    } finally {
+      await releaseBrowser({ profile, ownerPid: process.pid });
+      process.env.HOME = savedHome;
+    }
   }, 60_000);
 
   it('stops a newly started Chrome and removes its state when saving the lease fails', async () => {
@@ -1898,6 +2014,49 @@ describe('browser launcher on Node.js below 22', () => {
     const code = await launcherMain(['disable'], { env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '20.11.0' });
     expect(code).toBe(0);
     expect(readLines(join(sb.root, 'claude-calls.log'))).toEqual([JSON.stringify(['mcp', 'remove', '--scope', 'user', 'omc-browser'])]);
+  });
+});
+
+describe('claude CLI invocation', () => {
+  it('runs claude directly off Windows', () => {
+    expect(claudeInvocation(['mcp', 'remove'], 'linux')).toEqual({ file: 'claude', args: ['mcp', 'remove'], shell: false });
+  });
+
+  it('starts claude.cmd through a shell on Windows and quotes a script path with spaces', () => {
+    const script = 'C:\\Program Files\\OMC\\scripts\\browser-mcp.mjs';
+    expect(claudeInvocation(['mcp', 'add', '--', 'node', script, 'run'], 'win32')).toEqual({
+      file: `claude mcp add -- node "${script}" run`,
+      args: [],
+      shell: true,
+    });
+  });
+
+  it('refuses an argument that cmd.exe would expand', () => {
+    expect(() => claudeInvocation(['mcp', 'add', 'a%PATH%b'], 'win32')).toThrow(/cmd\.exe/);
+  });
+
+  it('passes a bang through cmd.exe unchanged, as cmd.exe does with delayed expansion off', () => {
+    expect(claudeInvocation(['mcp', 'add', 'a!b'], 'win32')).toEqual({ file: 'claude mcp add a!b', args: [], shell: true });
+  });
+
+  it('enable refuses an argument cmd.exe cannot pass before it removes the registered entry', async () => {
+    const sb = makeSandbox({ chrome: true });
+    writeFileSync(join(sb.root, 'claude-registry.json'), JSON.stringify(['omc-browser']));
+    await expect(launcherMain(['enable', '--profile', 'a%b'], {
+      env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '22.0.0', platform: 'win32', out: () => {},
+    })).rejects.toThrow(/cmd\.exe/);
+    expect(readLines(join(sb.root, 'claude-calls.log'))).toEqual([]);
+    expect(JSON.parse(readFileSync(join(sb.root, 'claude-registry.json'), 'utf8'))).toEqual(['omc-browser']);
+  });
+
+  it('enable runs remove and add through the shell on Windows and registers the server', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const status = await launcherMain(['enable'], {
+      env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '22.0.0', platform: 'win32', out: () => {},
+    });
+    expect(status).toBe(0);
+    const calls: string[][] = readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
+    expect(calls.map((call) => call.slice(0, 2))).toEqual([['mcp', 'remove'], ['mcp', 'add']]);
   });
 });
 
