@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -64,7 +64,7 @@ describe('manager portfolio', () => {
   let savedHome: string | undefined;
 
   beforeEach(() => {
-    work = mkdtempSync(join(tmpdir(), 'omc-manager-'));
+    work = realpathSync(mkdtempSync(join(tmpdir(), 'omc-manager-')));
     rootWithPlan = join(work, 'alpha');
     rootWithoutOmc = join(work, 'beta');
     mkdirSync(rootWithPlan, { recursive: true });
@@ -147,6 +147,33 @@ describe('manager portfolio', () => {
     expect(portfolio.roots).toHaveLength(1);
     expect(portfolio.roots[0]).toMatchObject({ root: sub, total: 1, windowEvents: 2 });
     expect(portfolio.coverageGaps).toEqual([{ root: rootWithPlan, reason: 'shares_state_root', sharedWith: sub }]);
+  });
+
+  it('reads a repository subdirectory from the repository top when OMC_STATE_DIR moves the state, so its planner plans are counted', async () => {
+    const saved = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(work, 'custom-state');
+    try {
+      const sub = join(rootWithPlan, 'pakiet');
+      mkdirSync(sub, { recursive: true });
+      const dir = join(await resolveOmcStateRoot(rootWithPlan), 'ultragoal', 'plans', 'p1');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'ledger.jsonl'), `${JSON.stringify({ ts: '2026-12-17T12:00:00.000Z', event: 'goal_completed', goalId: 'G001', status: 'complete' })}\n`);
+      const calls: string[] = [];
+      const portfolio = await readPortfolio({
+        roots: [sub],
+        window: { start: '2026-12-17T00:00', end: '2026-12-18T00:00', tz: 'Europe/Berlin' },
+        inventory: async (root: string) => {
+          calls.push(root);
+          return { total: 1, complete: 0, inProgress: 1, pending: 0, unreadable: 0 };
+        },
+      });
+      expect(calls).toEqual([rootWithPlan]);
+      expect(portfolio.roots[0]).toMatchObject({ root: sub, windowEvents: 1 });
+      expect(portfolio.coverageGaps).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = saved;
+    }
   });
 
   it('counts a planner plan with checked items as in progress, and a legacy ultragoal plan by the ledger beside its goals.json', () => {

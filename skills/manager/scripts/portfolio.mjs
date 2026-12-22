@@ -13,10 +13,13 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { wallToInstant } from './window.mjs';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 export const PORTFOLIO_SCHEMA_VERSION = 1;
 const INVENTORY_PAGE_SIZE = 100;
@@ -133,10 +136,22 @@ async function stateRootOf(fs, root) {
   } catch (error) {
     return { state: isAbsent(error) ? 'missing' : 'unreadable' };
   }
-  // The inventory resolves its state root from the directory it is given. A repository subdirectory must be given the
-  // directory that owns omcRoot, so that its plans and its ledgers come from the same place.
-  const inventoryRoot = basename(omcRoot) === '.omc' ? dirname(omcRoot) : absolute;
-  return { omcRoot, inventoryRoot, state: 'present' };
+  // The inventory reads the planner plans of the directory it is given, so a repository subdirectory is given the top of
+  // the repository or workspace that owns omcRoot. Its ultragoal state comes from omcRoot either way.
+  return { omcRoot, inventoryRoot: await repositoryTop(absolute, omcRoot), state: 'present' };
+}
+
+/** The highest ancestor of `directory` whose OMC state root is still `omcRoot`: the top of the repository or workspace. */
+async function repositoryTop(directory, omcRoot) {
+  const home = resolve(homedir());
+  let top = directory;
+  // The home directory is the top of the shared home state, so the walk stops there and never reaches '/'.
+  while (top !== home) {
+    const parent = dirname(top);
+    if (parent === top || (await resolveOmcStateRoot(parent)) !== omcRoot) break;
+    top = parent;
+  }
+  return top;
 }
 
 /** An ultragoal plan with a started goal in its ledger. The inventory counts only completed goals, so this is the only sign of a goal in progress, failed or blocked. */
@@ -263,7 +278,7 @@ export async function readPortfolio({ roots, window, fs = defaultFs, inventory =
     const { total, complete, inProgress, pending, unreadable = 0 } = counts;
     if (unreadable > 0) portfolio.coverageGaps.push({ root, reason: 'plans_unreadable', count: unreadable });
     const events = await readLedgerEvents(fs, root, omcRoot, startMs, endMs, portfolio.coverageGaps);
-    portfolio.roots.push({ root, total, complete, inProgress, pending, windowEvents: events.length, events });
+    portfolio.roots.push({ root, total, complete, inProgress, pending, unreadable, windowEvents: events.length, events });
   }
   return portfolio;
 }

@@ -9,6 +9,10 @@
  * and the zone offset is applied separately, so daily windows stay exact across DST changes.
  */
 
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
+
 const WALL_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const INSTANT_PATTERN = /(Z|[+-]\d{2}:?\d{2})$/;
