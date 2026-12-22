@@ -108,13 +108,15 @@ export function instructionBlockIds(content: string): string[] {
  * `lines` leaves such a file as it is.
  */
 export function applyInstructionBlock(content: string, lines: string[]): string {
+  // A CRLF file stays CRLF: the lines written here end with '\r' like the rest of the file.
+  const cr = content.includes('\r\n') ? '\r' : '';
   const split = content.split('\n');
   const bounds = blockBounds(split);
   if (bounds) {
-    return [...split.slice(0, bounds.start + 1), ...lines, ...split.slice(bounds.end)].join('\n');
+    return [...split.slice(0, bounds.start + 1), ...lines.map((line) => line + cr), ...split.slice(bounds.end)].join('\n');
   }
   if (lines.length === 0) return content;
   const base = content === '' || content.endsWith('\n') ? content : `${content}\n`;
-  const separator = base === '' ? '' : '\n';
-  return `${base}${separator}${[INSTRUCTIONS_START, ...lines, INSTRUCTIONS_END].join('\n')}\n`;
+  const separator = base === '' ? '' : `${cr}\n`;
+  return `${base}${separator}${[INSTRUCTIONS_START, ...lines, INSTRUCTIONS_END].map((line) => line + cr).join('\n')}\n`;
 }

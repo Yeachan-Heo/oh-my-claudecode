@@ -34,3 +34,4 @@ Run steps 1 and 2 once a week. Two ways:
 
 - Never paste a token into a rule. Tokens are masked in the output, but the rule is still wrong.
 - A person's commit on the branch makes omc leave the branch alone while its PR is open; the PR gets one comment. After the PR is closed or merged (by merge commit, squash or rebase), the next `propose` starts a fresh branch from the base and replaces `omc/instructions` on origin; no branch deletion is needed.
+- The closed-PR workflow runs on the `pull_request` `closed` event. As far as GitHub documents it, a PR closed with a merge conflict does not start a workflow run, so no decline is recorded for it and the next `plan` proposes the same rules again. This was not verified on a live repository. To decline such a rule, delete its line from the PR branch by hand: a deleted line counts as a decline.

@@ -91,6 +91,17 @@ describe('applyInstructionBlock', () => {
     );
   });
 
+  it('keeps CRLF line ends and changes nothing when the same rules are applied again', () => {
+    const crlf = `# Title\r\n${INSTRUCTIONS_START}\r\n- old <!-- omc:dir-00000000 -->\r\n${INSTRUCTIONS_END}\r\ntail\r\n`;
+    const once = applyInstructionBlock(crlf, [line]);
+
+    expect(once).toBe(`# Title\r\n${INSTRUCTIONS_START}\r\n${line}\r\n${INSTRUCTIONS_END}\r\ntail\r\n`);
+    expect(applyInstructionBlock(once, [line])).toBe(once);
+    expect(applyInstructionBlock('# Title\r\n', [line])).toBe(
+      `# Title\r\n\r\n${INSTRUCTIONS_START}\r\n${line}\r\n${INSTRUCTIONS_END}\r\n`,
+    );
+  });
+
   it('leaves the file alone when there are no rules and no block', () => {
     expect(applyInstructionBlock('# Title\n', [])).toBe('# Title\n');
   });

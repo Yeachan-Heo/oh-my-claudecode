@@ -148,6 +148,24 @@ describe('omc mcp servers, tools and call', () => {
       expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'hi' }] });
     });
 
+    it('exits 2 without OMC_MCP_CALL=1 and never connects to the server', async () => {
+      let requests = 0;
+      const http = await startHttpServer((_req, res) => {
+        requests += 1;
+        res.statusCode = 500;
+        res.end();
+      });
+      servers.push(http);
+      writeUserConfig({ remote: { url: `http://127.0.0.1:${http.port}/mcp` } });
+      vi.stubEnv('OMC_MCP_CALL', undefined);
+
+      expect(await run(['call', 'remote', 'echo', 'text=hi'])).toBe(2);
+
+      expect(requests).toBe(0);
+      expect(String(errorSpy.mock.calls[0]?.[0])).toContain('OMC_MCP_CALL=1');
+      expect(logSpy).not.toHaveBeenCalled();
+    });
+
     it('exits 1 when the server has no such tool', async () => {
       expect(await run(['call', 'stub', 'nope'])).toBe(1);
     });

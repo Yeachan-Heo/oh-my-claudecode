@@ -13,7 +13,7 @@ import { Command } from 'commander';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { getRuntimePackageRoot } from '../../installer/index.js';
-import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
+import { getMemoryPath, loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import { getGitTopLevel } from '../../lib/worktree-paths.js';
 import { checkInstructionBytes, chooseInstructionTarget, InstructionsError } from '../../lib/instructions/file.js';
 import { planInstructionFile } from '../../lib/instructions/plan.js';
@@ -62,8 +62,13 @@ function readTarget(root: string, target: string): string {
 
 /** The rules for `target` that no reviewer declined. Syncs the decisions from the PR first. */
 async function activeRules(root: string, target: string): Promise<InstructionRule[]> {
+  // Without the memory the rules are empty, and an empty block would delete the rules already in the file.
+  const memory = await loadProjectMemory(root);
+  if (!memory) {
+    throw new InstructionsError(2, `project memory is missing or unreadable (${getMemoryPath(root)}); refusing to rewrite the rules block without it`);
+  }
   const { declined } = syncInstructionDecisions(root, target);
-  return collectRules(await loadProjectMemory(root), Date.now()).filter((rule) => !declined.includes(rule.id));
+  return collectRules(memory, Date.now()).filter((rule) => !declined.includes(rule.id));
 }
 
 /**
@@ -119,7 +124,7 @@ export function instructionsInstallWorkflowCommand(options: { cwd: string }, log
     const template = readFileSync(join(getRuntimePackageRoot(), 'templates', 'github', WORKFLOW_FILE), 'utf8');
     const target = join(root, '.github', 'workflows', WORKFLOW_FILE);
     if (existsSync(target)) {
-      if (readFileSync(target, 'utf8') === template) {
+      if (readFileSync(target, 'utf8').replace(/\r\n/g, '\n') === template.replace(/\r\n/g, '\n')) {
         logger.log(`.github/workflows/${WORKFLOW_FILE} is up to date.`);
         return 0;
       }
