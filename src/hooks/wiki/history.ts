@@ -71,13 +71,21 @@ export function sha256Hex(bytes: Uint8Array | string): string {
 }
 
 /**
- * When the current version of a page was recorded: the time the last stored version was replaced, or the page's
- * creation time when that is later. A name reused after its page was archived starts after the archived page.
+ * When the current version of a page was recorded: the latest of the creation time, the update time, and the time the
+ * last stored version was replaced. A name reused after its page was archived starts after the archived page.
  */
-export function recordedSince(rows: HistoryRow[], created: string): string {
+export function recordedSince(rows: HistoryRow[], created: string, updated: string = created): string {
   const last = rows[rows.length - 1];
-  if (!last) return created;
-  return Date.parse(created) > Date.parse(last.supersededAt) ? created : last.supersededAt;
+  let since = created;
+  for (const time of [updated, last?.supersededAt]) {
+    if (time !== undefined && Date.parse(time) > Date.parse(since)) since = time;
+  }
+  return since;
+}
+
+/** Revision a page takes when its file has none: one past the last stored version. */
+export function revisionAfterRows(rows: HistoryRow[]): number {
+  return (rows[rows.length - 1]?.revision ?? 0) + 1;
 }
 
 /** Rows of a page's history, oldest first. Empty when the page has no history. */
@@ -132,10 +140,13 @@ function foldOldest(rows: HistoryRow[], dir: string): HistoryRow[] {
   const folded = stored.slice(0, excess);
   for (const row of folded) rmSync(join(dir, `${row.revision}.md`), { force: true });
   const last = folded[folded.length - 1];
+  const foldsMerge = marker?.op === 'merge' || folded.some(row => row.op === 'merge');
   const folding: HistoryRow = {
     revision: last.revision,
     recordedAt: marker?.recordedAt ?? folded[0].recordedAt,
     supersededAt: last.supersededAt,
+    // A marker that covers a merge keeps the merge mark, so the versions of an archived page stay apart from a reused name.
+    ...(foldsMerge ? { op: 'merge' } : {}),
     merged: { from: marker?.merged?.from ?? folded[0].revision, to: last.revision },
   };
   return [folding, ...rows.filter(row => row.merged === undefined && !folded.includes(row))];
@@ -149,7 +160,20 @@ export function removeSnapshotUnsafe(wikiDir: string, filename: string, revision
   writeRowsUnsafe(dir, rows);
 }
 
-/** Remove the whole history of a page. MUST be called inside withWikiLock. */
-export function removeHistoryUnsafe(wikiDir: string, filename: string): void {
-  rmSync(historyDirFor(wikiDir, filename), { recursive: true, force: true });
+/**
+ * Remove the history of the page that holds this name now. Versions archived under the same name by a merge stay:
+ * they are the rows up to and including the last merge row. MUST be called inside withWikiLock.
+ */
+export function removeCurrentHistoryUnsafe(wikiDir: string, filename: string): void {
+  const dir = historyDirFor(wikiDir, filename);
+  const rows = readHistoryRows(wikiDir, filename);
+  const boundary = rows.map(row => row.op).lastIndexOf('merge');
+  if (boundary === -1) {
+    rmSync(dir, { recursive: true, force: true });
+    return;
+  }
+  for (const row of rows.slice(boundary + 1)) {
+    if (row.merged === undefined) rmSync(join(dir, `${row.revision}.md`), { force: true });
+  }
+  writeRowsUnsafe(dir, rows.slice(0, boundary + 1));
 }

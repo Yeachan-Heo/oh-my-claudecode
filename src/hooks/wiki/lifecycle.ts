@@ -5,14 +5,14 @@
  *   withdraw   a page stops being served; nothing is removed
  *   supersede  one page replaces up to MAX_SUPERSEDED_PAGES pages
  *   merge      a duplicate page moves to archive/ and its links point to the survivor
- *   undo       reverts an earlier operation, restoring the bytes kept in the history
+ *   undo       reverts an earlier operation: the content kept in the history is written back as a new version
  *
  * Every operation runs under the wiki lock and writes through writePageUnsafe, so each
  * replaced version stays in the history. The receipt, .receipts/<requestId>.json, lists
  * the effects. A repeated request id returns that receipt and changes nothing.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import {
@@ -22,15 +22,17 @@ import {
   readSnapshotBytes,
   recordedSince,
   removeSnapshotUnsafe,
+  revisionAfterRows,
   sha256Hex,
 } from './history.js';
 import {
   appendLogUnsafe,
-  deletePageUnsafe,
   ensureWikiDir,
   extractWikiLinkNames,
   getWikiDir,
   isActivePage,
+  isPageFilename,
+  parseFrontmatter,
   readAllPages,
   readPage,
   resolvePageFilename,
@@ -140,6 +142,8 @@ function writeReceipt(root: string, receipt: WikiLifecycleReceipt): void {
 }
 
 function loadPage(root: string, filename: string): WikiPage {
+  // Reserved names (index.md, log.md, environment.md, SCHEMA.md) are not pages; refuse them before any write.
+  if (!isPageFilename(filename)) throw new Error(`${filename} is not a wiki page`);
   const page = readPage(root, filename);
   if (!page) throw new Error(`wiki page not found: ${filename}`);
   return page;
@@ -166,13 +170,14 @@ function supersededPage(page: WikiPage, by: string, at: string, reason: string):
 
 /** Write a page and record the revision change and the hash of the new bytes. MUST be called inside withWikiLock. */
 function writeTracked(root: string, page: WikiPage, requestId: string, op: string, effects: WikiLifecycleEffect[]): void {
-  const revisionBefore = page.frontmatter.revision ?? 1;
   writePageUnsafe(root, page, { op, requestId });
+  // The write stored the replaced version under the revision one below the new one.
+  const revisionAfter = page.frontmatter.revision ?? 1;
   const effect: WriteEffect = {
     kind: 'write',
     filename: page.filename,
-    revisionBefore,
-    revisionAfter: page.frontmatter.revision ?? revisionBefore + 1,
+    revisionBefore: revisionAfter - 1,
+    revisionAfter,
     sha256After: sha256Hex(readFileSync(join(getWikiDir(root), page.filename))),
   };
   effects.push(effect);
@@ -192,6 +197,8 @@ function correct(
   if (readPage(root, filename)) throw new Error(`a page already exists: ${filename}`);
 
   const now = nowIso();
+  const content = `\n# ${request.title}\n\n${request.content}\n`;
+  const aliases = (original.frontmatter.aliases ?? []).filter(alias => alias !== request.title);
   const replacement: WikiPage = {
     filename,
     frontmatter: {
@@ -199,14 +206,18 @@ function correct(
       tags: request.tags ?? original.frontmatter.tags,
       created: now,
       updated: now,
-      sources: [],
-      links: [],
+      sources: original.frontmatter.sources,
+      links: unique(extractWikiLinkNames(content).map(name => resolvePageFilename(root, name)))
+        .filter(link => link !== filename),
       category: request.category ?? original.frontmatter.category,
       confidence: original.frontmatter.confidence,
       schemaVersion: WIKI_SCHEMA_VERSION,
+      ...(aliases.length > 0 ? { aliases } : {}),
+      ...(original.frontmatter.valid_from ? { valid_from: original.frontmatter.valid_from } : {}),
+      ...(original.frontmatter.valid_until ? { valid_until: original.frontmatter.valid_until } : {}),
       supersedes: [original.filename],
     },
-    content: `\n# ${request.title}\n\n${request.content}\n`,
+    content,
   };
   writePageUnsafe(root, replacement, { op: 'correct', requestId });
   effects.push({
@@ -271,19 +282,59 @@ function supersede(
   }, requestId, 'supersede', effects);
 }
 
-/** The page with links to the merged page pointed at the survivor, or null when it links to neither. */
+/**
+ * The page with the links, relations and superseded_by that name the merged page pointed at the survivor, or null when
+ * it names the merged page nowhere.
+ */
 function redirectLinks(root: string, page: WikiPage, other: WikiPage, survivor: WikiPage): WikiPage | null {
   const names = new Set(
     extractWikiLinkNames(page.content).filter(name => resolvePageFilename(root, name) === other.filename),
   );
   const linksToOther = page.frontmatter.links.includes(other.filename);
-  if (names.size === 0 && !linksToOther) return null;
+  const relationsToOther = (page.frontmatter.relations ?? []).some(relation => relation.to === other.filename);
+  const supersededByOther = page.frontmatter.superseded_by === other.filename;
+  if (names.size === 0 && !linksToOther && !relationsToOther && !supersededByOther) return null;
 
   const content = page.content.replace(/\[\[([^\]]+)\]\]/g, (match: string, inner: string) =>
     names.has(inner.trim()) ? `[[${survivor.frontmatter.title}]]` : match);
   const links = unique(page.frontmatter.links.map(link => (link === other.filename ? survivor.filename : link)))
     .filter(link => link !== page.filename);
-  return { ...page, content, frontmatter: { ...page.frontmatter, links } };
+  const relations = (page.frontmatter.relations ?? []).map(relation =>
+    (relation.to === other.filename ? { ...relation, to: survivor.filename } : relation));
+  return {
+    ...page,
+    content,
+    frontmatter: {
+      ...page.frontmatter,
+      links,
+      ...(relationsToOther ? { relations } : {}),
+      ...(supersededByOther ? { superseded_by: survivor.filename } : {}),
+    },
+  };
+}
+
+/**
+ * The aliases and relations the survivor takes from the merged page. The merged page's title becomes an alias, its
+ * relations move to the survivor with their evidence, and a relation that would point at the survivor itself is dropped.
+ */
+function absorb(survivor: WikiPage, other: WikiPage): Pick<WikiPage['frontmatter'], 'aliases' | 'relations'> {
+  const aliases = unique([
+    ...(survivor.frontmatter.aliases ?? []),
+    other.frontmatter.title,
+    ...(other.frontmatter.aliases ?? []),
+  ]).filter(alias => alias !== '' && alias !== survivor.frontmatter.title);
+  const moved = (other.frontmatter.relations ?? [])
+    .map(relation => ({ ...relation, to: relation.to === other.filename ? survivor.filename : relation.to }))
+    .filter(relation => relation.to !== survivor.filename);
+  const kept = (survivor.frontmatter.relations ?? []).filter(relation => relation.to !== other.filename);
+  const seen = new Set<string>();
+  const relations = [...kept, ...moved].filter(relation => {
+    const key = canonical(relation);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return { aliases, relations };
 }
 
 function merge(
@@ -315,7 +366,14 @@ function merge(
     if (!redirected && !isSurvivor) continue;
     const base = redirected ?? page;
     const updated: WikiPage = isSurvivor
-      ? { ...base, frontmatter: { ...base.frontmatter, merged_from: unique([...(base.frontmatter.merged_from ?? []), other.filename]) } }
+      ? {
+        ...base,
+        frontmatter: {
+          ...base.frontmatter,
+          ...absorb(survivor, other),
+          merged_from: unique([...(base.frontmatter.merged_from ?? []), other.filename]),
+        },
+      }
       : base;
     writeTracked(root, updated, requestId, 'merge', effects);
   }
@@ -323,10 +381,11 @@ function merge(
   // The archived page keeps its current version in its history, so reads at earlier times still find it.
   mkdirSync(archiveDir, { recursive: true });
   const bytes = readFileSync(from);
-  const revision = other.frontmatter.revision ?? 1;
+  const rows = readHistoryRows(wikiDir, other.filename);
+  const revision = other.frontmatter.revision ?? revisionAfterRows(rows);
   appendSnapshotUnsafe(wikiDir, other.filename, {
     revision,
-    recordedAt: recordedSince(readHistoryRows(wikiDir, other.filename), other.frontmatter.created),
+    recordedAt: recordedSince(rows, other.frontmatter.created, other.frontmatter.updated),
     supersededAt: nowIso(),
     op: 'merge',
     requestId,
@@ -368,18 +427,16 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
       throw new Error(`${filename} changed since ${targetId}; undo refused`);
     }
     if (effect.kind === 'create') {
-      steps.push(() => {
-        deletePageUnsafe(root, filename);
-      });
+      // The created page has no stored versions of its own; versions a name kept from an earlier page stay.
+      steps.push(() => unlinkSync(current));
       continue;
     }
-    const revisionBefore = effect.revisionBefore;
-    const bytes = readSnapshotBytes(wikiDir, filename, revisionBefore);
-    if (!bytes) throw new Error(`stored version ${revisionBefore} of ${filename} is gone; undo refused`);
-    steps.push(() => {
-      atomicWriteFileSync(current, bytes);
-      removeSnapshotUnsafe(wikiDir, filename, revisionBefore);
-    });
+    const bytes = readSnapshotBytes(wikiDir, filename, effect.revisionBefore);
+    if (!bytes) throw new Error(`stored version ${effect.revisionBefore} of ${filename} is gone; undo refused`);
+    const restored = parseFrontmatter(bytes.toString('utf-8'));
+    if (!restored) throw new Error(`stored version ${effect.revisionBefore} of ${filename} cannot be read; undo refused`);
+    // A new version: the version it replaces stays in the history, and the revision goes on rising.
+    steps.push(() => writePageUnsafe(root, { filename, ...restored }, { op: 'undo', requestId: undoRequestId }));
   }
   for (const step of steps) step();
   writeReceipt(root, { ...target, undoneBy: undoRequestId });
