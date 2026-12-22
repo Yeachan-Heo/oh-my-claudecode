@@ -138,6 +138,13 @@ const REPLACEMENT_LONG = ['replace', 'rpl', 'er', 'extensionreplace', 'bnr', 'ba
 const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 
 function guardMessage(label, activeMode) {
+  // A commit label is a hook bypass, not a destructive operation: the commit runs without the flag.
+  if (COMMIT_LABELS.has(label)) {
+    return [
+      `Git guardrail: blocked "${label}".`,
+      'You do not have authority to skip the commit hooks. Run the commit without --no-verify or -n: the guard blocks skipping the hooks, not the commit.',
+    ].join('\n');
+  }
   const lines = [
     `Git guardrail: blocked "${label}".`,
     'You do not have authority for this operation - it destroys or publishes state the user owns.',
@@ -846,6 +853,21 @@ const COMMIT_CHECKS = process.env.OMC_GIT_GUARDRAILS === '1';
 // The labels of git commit. A commit is never snapshotted: it discards no work.
 const COMMIT_LABELS = new Set([LABELS.commit, COMMIT_UNDECODED_LABEL]);
 
+// A word of git commit that holds an ANSI-C part which does not decode. The letters before that part are read: -m, -am and --message= take the rest of
+// the word as the message, so the word is not the flag (null). A flag letter read before the part is the flag. Otherwise the word cannot be read.
+function undecodedCommitArg(arg) {
+  const prefix = arg.slice(0, arg.indexOf(UNDECODED));
+  if (prefix === '--message=') return null;
+  if (!/^-[^-]+$/.test(prefix)) return COMMIT_UNDECODED_LABEL;
+  for (let i = 1; i < prefix.length; i += 1) {
+    const letter = prefix[i];
+    if (letter === 'n') return LABELS.commit;
+    // A value letter, -u and -S take the rest of the word as their value: the undecoded part is that value.
+    if (COMMIT_VALUE_LETTERS.includes(letter) || letter === 'u' || letter === 'S') return null;
+  }
+  return COMMIT_UNDECODED_LABEL;
+}
+
 // The hook-bypass flag of git commit among its options (before --): --no-verify, any unambiguous prefix of it from --no-v, or -n, also in a short cluster
 // before a value letter (-an, -nm). -mn is -m with the value n, not the flag. Under xargs the input can add the flag, so any commit is refused.
 function commitLabel(args, xargs) {
@@ -854,7 +876,11 @@ function commitLabel(args, xargs) {
   for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
     const arg = args[index];
     // A word that may be an option (it starts with a dash, or with a word whose escapes do not decode) is not known when it does not decode.
-    if (arg.includes(UNDECODED) && (arg.startsWith('-') || arg.startsWith(UNDECODED))) return COMMIT_UNDECODED_LABEL;
+    if (arg.includes(UNDECODED) && (arg.startsWith('-') || arg.startsWith(UNDECODED))) {
+      const label = undecodedCommitArg(arg);
+      if (label) return label;
+      continue;
+    }
     if (arg.length >= 6 && '--no-verify'.startsWith(arg)) return LABELS.commit;
     if (COMMIT_VALUE_OPTIONS.has(arg)) {
       index += 1;
@@ -1012,7 +1038,9 @@ function destructiveCommandLabel(command, cwd) {
         else appendAll(commands, shellCommands(nestedCommand));
       }
       const label = destructiveLabel(tokens, index < topLevel);
-      if (label) {
+      // A commit label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
+      // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
+      if (label && !COMMIT_LABELS.has(label)) {
         return index < topLevel
           ? destructiveTarget(label, tokens, location)
           : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };

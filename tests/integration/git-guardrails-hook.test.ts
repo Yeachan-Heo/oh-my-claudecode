@@ -216,6 +216,8 @@ describe('git-guardrails hook', () => {
     ['git commit -c HEAD -n', 'git commit --no-verify'],
     ['git commit -t msg.txt -n', 'git commit --no-verify'],
     ['git commit --author x --no-verify', 'git commit --no-verify'],
+    // A hook-bypass commit does not hide a destructive command later in the same line: the second detector reads the commit, the search goes on.
+    ['git commit -n -m x && git reset --hard', 'git reset --hard'],
     // A commit option word that does not decode may be the flag: refused with its own label, as the flag itself is.
     ["git commit $'--no-verif\\u0079' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
     ["git commit $'-\\u006e' -m x", 'git commit with an ambiguous ANSI-C word to inspect'],
@@ -769,6 +771,14 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('You do not have authority');
   });
 
+  it('refuses a hook-bypass commit with a message to run it without the flag, not a claim that it destroys state', async () => {
+    const result = await runHook('git commit -n -m x', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git commit --no-verify"');
+    expect(result.stderr).toContain('Run the commit without --no-verify or -n');
+    expect(result.stderr).not.toContain('destroys or publishes');
+  });
+
   const allowed = [
     // The contrasts of the wrappers above: the wrapper is skipped and the command behind it is not destructive, or it is not git.
     'timeout 5 git status',
@@ -887,6 +897,11 @@ describe('git-guardrails hook', () => {
     'git log -n 5',
     'git log -n 5 --oneline',
     'git commit -m msg',
+    // The commit message is data: an ANSI-C value attached to -m, -am or --message= is not an option word, and a glued redirection is not a flag.
+    "git commit -m$'a\\tb'",
+    "git commit -am$'a\\n\\nb'",
+    "git commit --message=$'x\\u2014y'",
+    'git commit -q>/dev/null -m x',
     // The value of -F, --message and -C is the next word, and -S takes only an attached value: none of these words is the flag.
     'git commit -F -n',
     'git commit --message --no-verify',
@@ -972,6 +987,9 @@ describe('git-guardrails hook', () => {
     "cat <<'EOF'\ndon't $(( $(git push origin main) ))\nEOF",
     // The usual form of a commit message: a quoted here-document inside a command substitution inside double quotes.
     "git commit -m \"$(cat <<'EOF'\nit's $(git push origin main)\nEOF\n)\"",
+    // A quoted here-document body with an apostrophe and a quoted -n or --no-verify is data, not the flag.
+    "git commit -m \"$(cat <<'EOF'\nfix: the hook's \"head -n 5\" check\nEOF\n)\"",
+    "git commit -m \"$(cat <<'EOF'\nfix: don't run \"git log -n 5\" twice\nEOF\n)\"",
     "echo \"$(cat <<'EOF'\nit's $(echo hi)\nEOF\n)\"",
     // The same shape with other quoted delimiters, and with a parenthesis or '#' in the body of a substitution in an array assignment: the body is data.
     `git commit -m "$(cat <<"EOF"\nit's $(git push origin main)\nEOF\n)"`,
