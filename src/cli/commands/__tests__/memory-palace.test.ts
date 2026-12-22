@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -77,6 +77,33 @@ describe('omc memory palace', () => {
     const dir = join(tempDir, '.omc', 'memory', 'palace');
     expect(statSync(join(dir, 'palace-2026-12-18.html')).mode & 0o777).toBe(0o600);
     expect(statSync(dir).mode & 0o777).toBe(0o700);
+  });
+
+  it('writes the people view when the program runs `memory palace --people --out <file>`', async () => {
+    process.env.OMC_MEMORY_PALACE = '1';
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const target = join(tempDir, 'people', 'palace.html');
+    try {
+      execFileSync(
+        'git',
+        ['-c', 'user.name=Palace Tester', '-c', 'user.email=palace@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-q', '-m', 'Start billing'],
+        { cwd: tempDir },
+      );
+      const { buildProgram } = await import('../../index.js');
+      await buildProgram().parseAsync(['node', 'omc', 'memory', 'palace', '--people', '--out', target]);
+      expect(log).toHaveBeenCalledWith(`palace: ${target}`);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+    const html = readFileSync(target, 'utf-8');
+
+    const block = /<script type="application\/json" id="palace-data">([\s\S]*?)<\/script>/.exec(html)?.[1] ?? '';
+    const data = JSON.parse(block) as { people: { persons: Array<{ name: string }> } | null; history: { commits: Array<{ author?: string }> } };
+    expect(data.history.commits[0].author).toBe('Palace Tester');
+    expect(data.people?.persons.map(person => person.name)).toEqual(['Palace Tester']);
   });
 
   it('writes to the file named by --out', async () => {

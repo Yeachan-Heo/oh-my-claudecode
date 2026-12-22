@@ -157,7 +157,8 @@ const SCRIPT = `(function () {
     var patch = data.history.diffs.filter(function (d) { return d.hash === c.hash; })[0];
     var nodes = [el('h2', c.subject), el('p', c.hash + ' | ' + c.date), listOf('Files', c.files)];
     if (c.author) nodes.push(el('p', 'Author: ' + c.author));
-    nodes.push(patch ? el('pre', patch.patch) : el('p', 'No patch kept for this commit.'));
+    if (patch) nodes.push(el('pre', patch.patch));
+    else nodes.push(el('p', data.history.patchesAvailable ? 'No patch kept for this commit.' : 'The patches could not be read.'));
     show(nodes);
   }
 
@@ -169,7 +170,7 @@ const SCRIPT = `(function () {
     data.pages.forEach(function (p) {
       rows.push({ date: p.updated, label: 'wiki ' + p.title + ' [' + p.lifecycle + ']', page: p });
     });
-    rows.sort(function (a, b) { return a.date < b.date ? 1 : a.date > b.date ? -1 : 0; });
+    rows.sort(function (a, b) { return Date.parse(b.date) - Date.parse(a.date); });
     var ul = el('ul');
     rows.forEach(function (r) {
       var li = el('li', r.date + '  ');
@@ -178,6 +179,9 @@ const SCRIPT = `(function () {
     });
     var nodes = [el('h2', 'Timeline')];
     if (!data.history.available) nodes.push(el('p', 'No git history in this directory.'));
+    if (data.history.available && !data.history.patchesAvailable) {
+      nodes.push(el('p', 'The patches could not be read: the commits are listed without them.'));
+    }
     nodes.push(ul);
     show(nodes);
   }

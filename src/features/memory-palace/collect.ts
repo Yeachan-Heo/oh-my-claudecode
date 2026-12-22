@@ -81,6 +81,8 @@ export interface PalaceDiff {
 
 export interface PalaceHistory {
   available: boolean;
+  /** False when the patches could not be read: the commits are still listed and `diffs` is empty. */
+  patchesAvailable: boolean;
   commits: PalaceCommit[];
   diffs: PalaceDiff[];
 }
@@ -146,15 +148,23 @@ function git(root: string, args: string[]): string {
   });
 }
 
-/** The commits and the last patches. Not a repository, or no commits: unavailable, with nothing in it. */
+/**
+ * The commits and the last patches. Not a repository, or no commits: unavailable, with nothing in it. A failed patch
+ * read (a patch above the output limit, or the timeout) keeps the commits and leaves the patches out.
+ */
 export function readGitHistory(root: string, people: boolean): PalaceHistory {
   let log: string;
-  let patches: string;
   try {
-    log = git(root, ['log', `-n${COMMIT_LIMIT}`, '--no-color', '--name-only', '--format=%x1e%H%x1f%aI%x1f%an%x1f%s']);
-    patches = git(root, ['log', `-n${DIFF_LIMIT}`, '--no-color', '-p', '--format=%x1e%H%x1f%s']);
+    log = git(root, [
+      'log',
+      `-n${COMMIT_LIMIT}`,
+      '--no-color',
+      '--no-show-signature',
+      '--name-only',
+      '--format=%x1e%H%x1f%aI%x1f%an%x1f%s',
+    ]);
   } catch {
-    return { available: false, commits: [], diffs: [] };
+    return { available: false, patchesAvailable: false, commits: [], diffs: [] };
   }
 
   const commits: PalaceCommit[] = [];
@@ -166,6 +176,13 @@ export function readGitHistory(root: string, people: boolean): PalaceHistory {
     commits.push(commit);
   }
 
+  let patches: string;
+  try {
+    patches = git(root, ['log', `-n${DIFF_LIMIT}`, '--no-color', '--no-show-signature', '-p', '--format=%x1e%H%x1f%s']);
+  } catch {
+    return { available: true, patchesAvailable: false, commits, diffs: [] };
+  }
+
   const diffs: PalaceDiff[] = [];
   for (const record of patches.split(RECORD).slice(1)) {
     const newline = record.indexOf('\n');
@@ -173,7 +190,7 @@ export function readGitHistory(root: string, people: boolean): PalaceHistory {
     const [hash = '', subject = ''] = header.split(FIELD);
     diffs.push({ hash, subject, patch: newline === -1 ? '' : record.slice(newline + 1).trimEnd() });
   }
-  return { available: true, commits, diffs };
+  return { available: true, patchesAvailable: true, commits, diffs };
 }
 
 interface PersonDraft {

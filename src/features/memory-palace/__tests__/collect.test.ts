@@ -26,6 +26,27 @@ function seedHistory(dir: string, count: number): void {
   execFileSync('git', ['fast-import', '--quiet'], { cwd: dir, input: stream });
 }
 
+const IDENTITY = ['-c', 'user.name=Test Author', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false'];
+
+/** Writes `name` with `content` and commits it. */
+function commitFile(dir: string, name: string, content: string, message: string): void {
+  writeFileSync(join(dir, name), content);
+  execFileSync('git', ['add', name], { cwd: dir });
+  execFileSync('git', [...IDENTITY, 'commit', '-q', '-m', message], { cwd: dir });
+}
+
+/** Stands in for gpg: a good-signature line when git verifies a commit. */
+const FAKE_GPG = [
+  '#!/bin/sh',
+  'case "$*" in',
+  '  *--verify*)',
+  '    echo "[GNUPG:] GOODSIG 0000000000000001 Signer Name <signer@example.invalid>"',
+  '    echo \'gpg: Good signature from "Signer Name <signer@example.invalid>"\' >&2',
+  '    ;;',
+  'esac',
+  '',
+].join('\n');
+
 describe('collectPalaceData', () => {
   let tempDir: string;
   let savedCapture: string | undefined;
@@ -128,5 +149,56 @@ describe('collectPalaceData', () => {
     expect(JSON.stringify(data.people)).not.toContain('@');
     expect(data.history.commits[0].author).toBe('Test Author');
     expect(data.people?.cochanges.length).toBeGreaterThan(0);
+  });
+
+  it('keeps the commits when the patches exceed the output limit, and marks the patches unavailable', async () => {
+    commitFile(tempDir, 'small.txt', 'small\n', 'Small change');
+    // About 8.7 MB of text: its patch (about 9 MB) is above the 8 MiB output limit, the name-only log is not.
+    commitFile(tempDir, 'big.txt', 'a line of text that is long enough\n'.repeat(250_000), 'Big change');
+
+    const data = await collectPalaceData(tempDir, { people: false });
+
+    expect(data.history.available).toBe(true);
+    expect(data.history.patchesAvailable).toBe(false);
+    expect(data.history.commits.map(commit => commit.subject)).toEqual(['Big change', 'Small change']);
+    expect(data.history.diffs).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('reads the file lists without the signature lines of a signed commit', async () => {
+    commitFile(tempDir, 'a.txt', 'one\n', 'Plain one');
+    // A commit with a gpgsig header: git verifies it when log.showSignature is on. Its tree is the one above.
+    const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: tempDir, encoding: 'utf-8' }).trim();
+    const parent = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tempDir, encoding: 'utf-8' }).trim();
+    const signed = [
+      `tree ${tree}`,
+      `parent ${parent}`,
+      'author Test Author <test@example.invalid> 1700000001 +0000',
+      'committer Test Author <test@example.invalid> 1700000001 +0000',
+      'gpgsig -----BEGIN PGP SIGNATURE-----',
+      ' ',
+      ' fake',
+      ' -----END PGP SIGNATURE-----',
+      '',
+      'Signed two',
+      '',
+    ].join('\n');
+    const signedSha = execFileSync('git', ['hash-object', '-t', 'commit', '-w', '--stdin'], {
+      cwd: tempDir,
+      input: signed,
+      encoding: 'utf-8',
+    }).trim();
+    execFileSync('git', ['update-ref', 'refs/heads/main', signedSha], { cwd: tempDir });
+    commitFile(tempDir, 'b.txt', 'two\n', 'Plain three');
+    const gpg = join(tempDir, 'fake-gpg.sh');
+    writeFileSync(gpg, FAKE_GPG, { mode: 0o755 });
+    execFileSync('git', ['config', 'gpg.program', gpg], { cwd: tempDir });
+    execFileSync('git', ['config', 'log.showSignature', 'true'], { cwd: tempDir });
+
+    const data = await collectPalaceData(tempDir, { people: true });
+
+    expect(data.history.commits.map(commit => commit.subject)).toEqual(['Plain three', 'Signed two', 'Plain one']);
+    expect(data.history.commits[0].files).toEqual(['b.txt']);
+    expect(data.history.diffs.map(diff => diff.subject)).toEqual(['Plain three', 'Signed two', 'Plain one']);
+    expect(JSON.stringify(data)).not.toContain('signer@example.invalid');
   });
 });

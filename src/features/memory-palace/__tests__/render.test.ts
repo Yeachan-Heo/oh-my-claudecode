@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
 import type { PalaceData } from '../collect.js';
 import { jsonForScript, renderPalaceHtml } from '../render.js';
 
@@ -27,7 +28,7 @@ function fixture(title: string): PalaceData {
     candidates: null,
     conflicts: [],
     utility: [],
-    history: { available: false, commits: [], diffs: [] },
+    history: { available: false, patchesAvailable: false, commits: [], diffs: [] },
     people: null,
   };
 }
@@ -92,6 +93,148 @@ describe('renderPalaceHtml', () => {
     expect(script).not.toContain('outerHTML');
     expect(script).not.toContain('insertAdjacentHTML');
     expect(script).toContain('textContent');
+  });
+});
+
+/** A minimal element: enough of the DOM for the page script (tree, text, children, click listeners). */
+interface FakeNode {
+  tag: string;
+  textContent: string;
+  value: string;
+  type: string;
+  children: FakeNode[];
+  readonly firstChild: FakeNode | null;
+  listeners: Map<string, Array<() => void>>;
+  appendChild(child: FakeNode): FakeNode;
+  removeChild(child: FakeNode): FakeNode;
+  addEventListener(type: string, listener: () => void): void;
+}
+
+function fakeNode(tag: string): FakeNode {
+  const node: FakeNode = {
+    tag,
+    textContent: '',
+    value: '',
+    type: '',
+    children: [],
+    listeners: new Map(),
+    get firstChild() {
+      return node.children[0] ?? null;
+    },
+    appendChild(child) {
+      node.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      node.children = node.children.filter(item => item !== child);
+      return child;
+    },
+    addEventListener(type, listener) {
+      node.listeners.set(type, [...(node.listeners.get(type) ?? []), listener]);
+    },
+  };
+  return node;
+}
+
+function textOf(node: FakeNode): string {
+  return [node.textContent, ...node.children.map(textOf)].filter(Boolean).join(' ');
+}
+
+function buttonsIn(node: FakeNode): FakeNode[] {
+  return node.children.flatMap(child => (child.tag === 'button' ? [child] : []).concat(buttonsIn(child)));
+}
+
+function clickButton(root: FakeNode, label: string): void {
+  const button = buttonsIn(root).find(item => item.textContent === label);
+  expect(button, `button "${label}"`).toBeDefined();
+  for (const listener of button?.listeners.get('click') ?? []) listener();
+}
+
+/** Runs the page script of the rendered HTML against fake elements and returns the regions it fills. */
+function runPage(data: PalaceData): { nav: FakeNode; main: FakeNode; tabs: FakeNode } {
+  const html = renderPalaceHtml(data);
+  const script = blockAfter(html, '<script>', '</script>');
+  const palaceData = fakeNode('script');
+  palaceData.textContent = blockAfter(html, '<script type="application/json" id="palace-data">', '</script>');
+  const nav = fakeNode('nav');
+  const main = fakeNode('main');
+  const tabs = fakeNode('div');
+  const byId: Record<string, FakeNode> = {
+    'palace-data': palaceData,
+    nav,
+    main,
+    tabs,
+    search: fakeNode('input'),
+    meta: fakeNode('p'),
+  };
+  runInNewContext(script, {
+    document: {
+      getElementById: (id: string) => byId[id] ?? null,
+      createElement: (tag: string) => fakeNode(tag),
+    },
+  });
+  return { nav, main, tabs };
+}
+
+/** A palace with a commit, a claim and a person, for the page script to show. */
+function richFixture(): PalaceData {
+  const base = fixture('Deploy');
+  return {
+    ...base,
+    pages: [{ ...base.pages[0], updated: '2026-12-22T20:30:00.000Z' }],
+    claims: [{
+      id: 'claim-1',
+      subject: 'page.md',
+      claim_kind: 'fact',
+      lifecycle: 'active',
+      text: 'Deploy runs nightly.',
+      attribution: 'Alice',
+      evidence: [],
+      recorded_at: '2026-12-18T00:00:00.000Z',
+    }],
+    history: {
+      available: true,
+      patchesAvailable: true,
+      // +01:00 in the commit date: 20:00Z, half an hour before the page update.
+      commits: [{ hash: 'abcdef1234567890', date: '2026-12-22T21:00:00+01:00', subject: 'Ship it', files: ['deploy.sh'], author: 'Alice' }],
+      diffs: [],
+    },
+    people: {
+      persons: [{ name: 'Alice', commits: 1, files: [{ path: 'deploy.sh', commits: 1 }], claims: ['claim-1'], pages: [] }],
+      cochanges: [],
+    },
+  };
+}
+
+describe('the page script', () => {
+  it('lists the page and the commit on the timeline, the newer first even when their zones differ', () => {
+    const { main, tabs } = runPage(richFixture());
+    clickButton(tabs, 'Timeline');
+
+    expect(buttonsIn(main).map(button => button.textContent)).toEqual([
+      'wiki Deploy [active]',
+      'commit abcdef123456 Ship it',
+    ]);
+  });
+
+  it('says the patches could not be read when the history has commits but no patches', () => {
+    const data = richFixture();
+    data.history.patchesAvailable = false;
+    const { main, tabs } = runPage(data);
+    clickButton(tabs, 'Timeline');
+
+    expect(textOf(main)).toContain('The patches could not be read');
+  });
+
+  it('opens a page, then a claim from it, then the people view', () => {
+    const { nav, main, tabs } = runPage(richFixture());
+    clickButton(nav, 'Deploy [active]');
+    clickButton(main, 'claim-1: Deploy runs nightly.');
+    expect(textOf(main)).toContain('Attribution: Alice');
+
+    clickButton(tabs, 'People');
+    expect(textOf(main)).toContain('Alice (1 commits)');
+    expect(textOf(main)).toContain('deploy.sh (1)');
   });
 });
 
