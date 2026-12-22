@@ -1641,7 +1641,7 @@ let historyReadWaiting: Promise<boolean> | null = null;
 /** When the last history read started; while the realtime consumer runs, the history is read this often */
 let lastHistoryReadAt = 0;
 const LARK_HISTORY_LIVE_READ_MS = 30_000;
-/** A history read that does not finish in this time is given up, so a hung request does not hold the reads behind it */
+/** A history read with no progress (no page and no handled message) for this time is given up, so a hung request does not hold the reads behind it */
 const HISTORY_READ_TIMEOUT_MS = 20_000;
 
 function readHistory(
@@ -1661,23 +1661,42 @@ function readHistory(
   return read;
 }
 
-/** One history read, given up with false when it runs past HISTORY_READ_TIMEOUT_MS; a given-up read takes no more messages */
+/** What a history read tells its time limit: abandoned is set once the limit has given the read up */
+interface HistoryAttempt {
+  abandoned: boolean;
+  /** A page was fetched or a message was handled: the time limit starts again */
+  progressed(): void;
+}
+
+/**
+ * One history read, given up with false when it goes HISTORY_READ_TIMEOUT_MS without progress. A given-up read takes no more
+ * messages. The limit counts from the last page or handled message, so a long backlog that keeps moving is not cut off.
+ */
 function readHistoryWithLimit(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
   target: FeishuTarget,
 ): Promise<boolean> {
-  const attempt = { abandoned: false };
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let finish: (completed: boolean) => void = () => undefined;
   const limit = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => {
-      attempt.abandoned = true;
-      state.errors++;
-      log(`WARN: Feishu history read did not finish in ${HISTORY_READ_TIMEOUT_MS} ms; the next read goes on`);
-      resolve(false);
-    }, HISTORY_READ_TIMEOUT_MS);
+    finish = resolve;
   });
+  const attempt: HistoryAttempt = {
+    abandoned: false,
+    progressed: () => {
+      if (attempt.abandoned) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        attempt.abandoned = true;
+        state.errors++;
+        log(`WARN: Feishu history read made no progress for ${HISTORY_READ_TIMEOUT_MS} ms; the next read goes on`);
+        finish(false);
+      }, HISTORY_READ_TIMEOUT_MS);
+    },
+  };
+  attempt.progressed();
   return Promise.race([readFeishuHistory(config, state, rateLimiter, target, attempt), limit]).finally(() => clearTimeout(timer));
 }
 
@@ -1687,7 +1706,7 @@ async function readFeishuHistory(
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
   target: FeishuTarget,
-  attempt: { abandoned: boolean },
+  attempt: HistoryAttempt,
 ): Promise<boolean> {
   try {
     const cursorMs = state.feishuLastCreateTimeMs;
@@ -1700,7 +1719,7 @@ async function readFeishuHistory(
 
     // Without the bot's open_id no mention can be checked: the cursor waits until Lark answers, and the next read tries again
     if ((await botOpenIdOf(target)) === undefined) throw new Error("the bot open_id is not known yet");
-    const messages = await fetchFeishuMessages(target, Math.floor(cursorMs / 1000));
+    const messages = await fetchFeishuMessages(target, Math.floor(cursorMs / 1000), attempt);
 
     let cursor = cursorMs;
     let seenIds = state.feishuLastMessageIds ?? [];
@@ -1726,6 +1745,7 @@ async function readFeishuHistory(
       if (isHandledFeishuMessage(state, msg.message_id)) continue;
       markHandledFeishuMessage(state, msg.message_id);
       await handleInOrder(state, () => handleFeishuMessage(msg, config, target, state, rateLimiter));
+      attempt.progressed();
     }
     return true;
   } catch (error) {
@@ -1745,6 +1765,7 @@ async function readFeishuHistory(
 async function fetchFeishuMessages(
   target: FeishuTarget,
   startTimeSec: number,
+  attempt: HistoryAttempt,
 ): Promise<FeishuMessage[]> {
   const readAll = async (): Promise<FeishuMessage[]> => {
     const token = await getTenantToken({
@@ -1765,6 +1786,7 @@ async function fetchFeishuMessages(
         token,
       });
       messages.push(...page.items);
+      attempt.progressed();
       pageToken = page.hasMore ? page.pageToken : undefined;
     } while (pageToken);
     return messages;
@@ -1911,7 +1933,8 @@ export async function startLarkRealtime(config: ReplyListenerDaemonConfig, state
     onEvent: (event) => {
       const msg = feishuMessageFromEvent(event);
       if (!msg || msg.chat_id !== target.chatId) return;
-      if (!isHandledFeishuMessage(state, msg.message_id)) {
+      // Until the bot's open_id is known no mention can be checked: the event is left to the history read, which waits for it
+      if (botOpenIds.has(target.appId) && !isHandledFeishuMessage(state, msg.message_id)) {
         if (feishuQueued < LARK_CONSUME_CAPACITY) {
           markHandledFeishuMessage(state, msg.message_id);
           void handleInOrder(state, () => handleFeishuMessage(msg, config, target, state, rateLimiter));
