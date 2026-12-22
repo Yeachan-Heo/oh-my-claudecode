@@ -70,13 +70,15 @@ export function gitBranch(cwd) {
 }
 
 /**
- * True when the commits from `base` to `head` change at least one path. A base that is not a commit, is the head commit itself,
+ * True when base..head holds at least one commit and those commits change at least one path. A base that is not a commit, is the head commit itself,
  * or is not a plain ref name gives false: a review of such a range reviews no committed change.
  */
 export function hasCommittedChange(cwd, base, head) {
   if (typeof base !== 'string' || base === '' || base.startsWith('-')) return false;
   const baseCommit = git(cwd, ['rev-parse', '--verify', '-q', `${base}^{commit}`])?.trim();
   if (!baseCommit || baseCommit === head) return false;
+  const commits = git(cwd, ['rev-list', '--count', `${baseCommit}..${head}`])?.trim();
+  if (!commits || commits === '0') return false;
   const changed = git(cwd, ['diff', '--name-only', baseCommit, head]);
   return changed !== null && changed.trim() !== '';
 }

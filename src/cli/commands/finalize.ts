@@ -53,7 +53,7 @@ export function finalizeInit({ cwd, yes = false, out = console.log }: FinalizeIn
   try {
     packageJson = JSON.parse(stripLeadingUtf8Bom(readFileSync(packagePath, "utf8")));
   } catch (error) {
-    out(`omc finalize init: ${packagePath} cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+    out(stripControlChars(`omc finalize init: ${packagePath} cannot be read: ${error instanceof Error ? error.message : String(error)}`));
     return 1;
   }
   const proposal = proposeFinalizeCommands(packageJson) as FinalizeCommand[];
@@ -106,13 +106,13 @@ function printVerdict(result: FinalizeVerdict, json: boolean, out: (line: string
 /** Prints the verdict for HEAD. Exit code 0 only for COMPLETE. An unreadable project config is BLOCKED, with its parse error. */
 export function finalizeCheck({ cwd, lanes, json = false, out = console.log }: FinalizeCheckOptions): number {
   if (lanes !== undefined) {
-    if (lanes.length === 0) {
-      out("omc finalize check: --lanes needs at least one lane name.");
-      return 1;
-    }
     const unknown = lanes.filter((lane) => !FINALIZE_LANES.includes(lane));
-    if (unknown.length > 0) {
-      out(`omc finalize check: unknown lane ${unknown.map(stripControlChars).join(", ")}; use ${FINALIZE_LANES.join(", ")}.`);
+    if (lanes.length === 0 || unknown.length > 0) {
+      const reason = lanes.length === 0
+        ? "--lanes needs at least one lane name."
+        : `unknown lane ${unknown.map(stripControlChars).join(", ")}; use ${FINALIZE_LANES.join(", ")}.`;
+      if (json) return printVerdict({ verdict: "BLOCKED", reasons: [reason], missing: [] }, true, out);
+      out(`omc finalize check: ${reason}`);
       return 1;
     }
   }
@@ -132,13 +132,16 @@ export function finalizeCheck({ cwd, lanes, json = false, out = console.log }: F
 }
 
 export interface FinalizeRequireOptions {
+  json?: boolean;
   cwd: string;
   session?: string;
   out?: (line: string) => void;
 }
 
-/** Arms the finalize gate for one session. The session defaults to CLAUDE_CODE_SESSION_ID. */
-export function finalizeRequire({ cwd, session, out = console.log }: FinalizeRequireOptions): number {
+const FINALIZE_REQUIRE_WARNING = "The completion gate runs only with the plugin hooks (scripts/persistent-mode.mjs). The standalone install (templates/hooks/persistent-mode.mjs) has no finalize gate, so it does not check a completion claim in this session.";
+
+/** Arms the finalize gate for one session. The session defaults to CLAUDE_CODE_SESSION_ID. The warning about the hooks is always printed; --json gives it as the `warning` field. */
+export function finalizeRequire({ cwd, session, json = false, out = console.log }: FinalizeRequireOptions): number {
   const sessionId = session ?? process.env.CLAUDE_CODE_SESSION_ID;
   if (!sessionId) {
     out("omc finalize require: pass --session, or set CLAUDE_CODE_SESSION_ID.");
@@ -150,7 +153,12 @@ export function finalizeRequire({ cwd, session, out = console.log }: FinalizeReq
     out(`omc finalize require: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
   }
-  out(`Finalize gate armed for session ${sessionId}.`);
+  if (json) {
+    out(JSON.stringify({ session: sessionId, armed: true, warning: FINALIZE_REQUIRE_WARNING }));
+  } else {
+    out(`Finalize gate armed for session ${sessionId}.`);
+    out(`Warning: ${FINALIZE_REQUIRE_WARNING}`);
+  }
   return 0;
 }
 

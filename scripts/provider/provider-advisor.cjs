@@ -420,10 +420,19 @@ const run = () => {
         const printAnswer = () => process.stdout.write(printed + limitLine, () => finish(decision.code, canonStatus, '', question.length, (printed + limitLine).length, result, extra));
         // A final GO that passed the gate is an approval receipt for HEAD (only with OMC_FINALIZE=1). A failed write never changes the answer.
         if (activeProtocol === 'final' && decision.code === 0 && parsed.verdict === 'GO') {
-          import(pathToFileURL(join(__dirname, '..', 'lib', 'finalize-advisor.mjs')).href)
-            .then((core) => core.recordAdvisorGo(diffBaseDir || process.cwd(), diffBaseRef))
-            .catch(() => false)
-            .then(printAnswer);
+          // The GO approves only the task diff the advisor read: without a diff base dir or a diff hash nothing is recorded.
+          if (!diffBaseDir || inputDiffHash === null) {
+            console.error('provider-advisor: the GO is not recorded as an approval: the advisor got no task diff (set OMC_TEAM_WORKTREE_PATH or OMC_PROVIDER_FILE_ROOT, and OMC_PROVIDER_ADVISOR_DIFF_BASE to the base commit).');
+            printAnswer();
+          } else {
+            import(pathToFileURL(join(__dirname, '..', 'lib', 'finalize-advisor.mjs')).href)
+              .then((core) => core.recordAdvisorGo(diffBaseDir, diffBaseRef))
+              .catch(() => false)
+              .then((recorded) => {
+                if (!recorded) console.error('provider-advisor: the GO is not recorded as an approval: it needs OMC_FINALIZE=1, a clean working tree, and a commit between OMC_PROVIDER_ADVISOR_DIFF_BASE and HEAD.');
+                printAnswer();
+              });
+          }
         } else {
           printAnswer();
         }

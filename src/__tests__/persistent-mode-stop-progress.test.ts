@@ -522,6 +522,8 @@ describe("persistent-mode Stop finalize gate on the ultragoal release paths", ()
     expect(out.decision).toBe("block");
     expect(String(out.reason)).toMatch(/\[OMC FINALIZE\]/);
     expect(String(out.reason)).not.toMatch(/Stop released/);
+    const gate = JSON.parse(fs.readFileSync(path.join(await stateRoot(), "state", "sessions", sid, "finalize-gate.json"), "utf8"));
+    expect(gate.blocks).toBe(1);
   });
 });
 

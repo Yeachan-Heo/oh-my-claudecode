@@ -956,7 +956,7 @@ function assertFinalizeReceipts(cwd: string): void {
   const lanes: string[] | undefined = checkpointLanes(cwd);
   // Lanes that select no command would pass with no receipt at all, so the completion is refused instead.
   if (lanes !== undefined && !commands.some((command: { lane?: string | null }) => command.lane == null || lanes.includes(command.lane))) {
-    throw new UltragoalError(`Final completion needs a finalize command for the lanes ${lanes.join(', ')}: no command in the finalize section covers them.`);
+    throw new UltragoalError(`Final completion needs a finalize command for the lanes ${lanes.join(', ')}: no command in the finalize section covers them. Add a command without a lane, or one for these lanes, to the finalize section of .claude/omc.jsonc.`);
   }
   const missing = missingCommandReceipts(repoState(cwd, getOmcRoot(cwd)), commands, lanes) as Array<{ reason: string }>;
   if (missing.length === 0) return;

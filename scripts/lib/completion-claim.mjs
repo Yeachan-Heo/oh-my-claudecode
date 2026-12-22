@@ -82,10 +82,15 @@ export function claimsCompletion(message, { finalize = false } = {}) {
 // question after it, such as "Done, want me to push?", still counts as a claim.
 // A declaration in the same clause keeps it a claim: "Should be fixed now, can you
 // retry?" and "Have implemented all of it, want me to push?" are claims.
-// Consulted only with OMC_DRIFT_GUARD_QUESTION_EXEMPT=1.
+// Consulted only with OMC_DRIFT_GUARD_QUESTION_EXEMPT=1. A question opening with a wh-word or "want" (What, Which, How, Why,
+// When, Where, Who, Want) is a question whatever follows its opener: "What still needs to be done?" is not a claim, while
+// "Done, want me to push?" opens with the claim and stays one.
+const WH_OPENERS = new Set(['how', 'what', 'when', 'where', 'which', 'who', 'why', 'want']);
 function isEnglishQuestion(clause) {
   if (!QUESTION_END_RE.test(clause)) return false;
   const [first = '', second = ''] = clause.replace(/^[\s("'“‘\[*_~]+/u, '').split(/[\s?]/u);
-  if (!ACTION_AUXILIARIES.has(first.toLowerCase())) return false;
+  const opener = first.toLowerCase();
+  if (WH_OPENERS.has(opener)) return true;
+  if (!ACTION_AUXILIARIES.has(opener)) return false;
   return !DECLARATION_AFTER_AUXILIARY.has(second.replace(/[^A-Za-z]/g, '').toLowerCase()) && !ENGLISH_COMPLETION_RE.test(second);
 }

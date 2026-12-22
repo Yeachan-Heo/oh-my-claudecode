@@ -142,9 +142,16 @@ describe('finalize end gate', () => {
     writeFileSync(join(repo, '.claude', 'omc.jsonc'), '{ "finalize": ');
     requireFinalize(omcRoot, 's9');
     const out = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's9', data: CLAIM, reentry: false });
-    expect(out).toMatchObject({ continue: true, suppressOutput: true });
-    expect(out.systemMessage).toContain('cannot be read');
-    expect(out.systemMessage).not.toContain('no finalize commands are configured');
+    expect(out).toMatchObject({ decision: 'block' });
+    expect(out.reason).toContain('cannot be read');
+    expect(out.reason).not.toContain('no finalize commands are configured');
+    out.count();
+    expect(JSON.parse(readFileSync(join(omcRoot, 'state', 'sessions', 's9', 'finalize-gate.json'), 'utf8')).blocks).toBe(1);
+    out.count();
+    out.count();
+    const released = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's9', data: CLAIM, reentry: false });
+    expect(released).toMatchObject({ continue: true, suppressOutput: true });
+    expect(released.systemMessage).toContain('3 blocks for this commit');
   });
 
   it('a session in a subdirectory is checked against the section at the repository top-level', () => {
@@ -172,6 +179,11 @@ describe('finalize end gate', () => {
     requireFinalize(omcRoot, 's10');
     const question = { last_assistant_message: 'Should I continue with the lexer?' };
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: question, reentry: false })).toBeNull();
+    for (const text of ['Is the parser implemented?', 'What still needs to be done?', 'Which bug should be fixed first?', 'Want me to push once it is fixed?', 'I have read the code. What still needs to be done?']) {
+      expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: { last_assistant_message: text }, reentry: false }), text).toBeNull();
+    }
+    const doneWantPush = { last_assistant_message: 'Done, want me to push?' };
+    expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: doneWantPush, reentry: false })).toMatchObject({ decision: 'block' });
     const claim = { last_assistant_message: 'The parser is implemented. Should I continue with the lexer?' };
     expect(evaluateEndGates({ directory: repo, omcRoot, sessionId: 's10', data: claim, reentry: false })).toMatchObject({ decision: 'block' });
   });
