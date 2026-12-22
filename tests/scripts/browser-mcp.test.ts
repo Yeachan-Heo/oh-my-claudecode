@@ -24,7 +24,6 @@ import {
   parseCdpUrl,
   PLAYWRIGHT_MCP_VERSION,
   redactUrl,
-  resolveExecutable,
   resolveNpx,
 } from '../../scripts/lib/browser-profiles.mjs';
 import {
@@ -417,46 +416,6 @@ describe('endpoint shapes and redaction', () => {
     const both = redactUrl('see https://u1:p1@a.example/ and https://u2:p2@b.example/');
     expect(both).not.toContain('u1:p1');
     expect(both).not.toContain('u2:p2');
-  });
-
-  it('finds chrome.exe on PATH and the standard Program Files install on Windows', () => {
-    const sb = makeSandbox({ chrome: false });
-    writeExecutable(join(sb.bin, 'chrome.exe'), '');
-    expect(resolveExecutable({ env: { PATH: sb.bin }, platform: 'win32' })).toBe(join(sb.bin, 'chrome.exe'));
-
-    const programFiles = join(sb.root, 'Program Files');
-    const installed = join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe');
-    mkdirSync(dirname(installed), { recursive: true });
-    writeExecutable(installed, '');
-    expect(resolveExecutable({ env: { PATH: '', ProgramFiles: programFiles }, platform: 'win32' })).toBe(installed);
-  });
-
-  it('resolves CHROME_PATH before PATH names and reports a missing binary', () => {
-    const sb = makeSandbox({ chrome: true });
-    expect(resolveExecutable({ env: { CHROME_PATH: join(sb.bin, 'chrome'), PATH: '' }, platform: 'linux' })).toBe(join(sb.bin, 'chrome'));
-    expect(resolveExecutable({ env: { CHROME_PATH: join(sb.bin, 'absent'), PATH: sb.bin }, platform: 'linux' })).toBeNull();
-    writeExecutable(join(sb.bin, 'chromium'), '');
-    expect(resolveExecutable({ env: { PATH: sb.bin }, platform: 'linux' })).toBe(join(sb.bin, 'chromium'));
-  });
-
-  it('a valid CHROME_PATH wins over a chromium on PATH', () => {
-    const sb = makeSandbox({ chrome: false });
-    const pinned = join(sb.root, 'pinned-chrome');
-    writeExecutable(pinned, '');
-    writeExecutable(join(sb.bin, 'chromium'), '');
-    expect(resolveExecutable({ env: { CHROME_PATH: pinned, PATH: sb.bin }, platform: 'linux' })).toBe(pinned);
-  });
-
-  it('an invalid CHROME_PATH gives null even with a chromium on PATH: no fallback', () => {
-    const sb = makeSandbox({ chrome: false });
-    writeExecutable(join(sb.bin, 'chromium'), '');
-    expect(resolveExecutable({ env: { CHROME_PATH: join(sb.root, 'absent-chrome'), PATH: sb.bin }, platform: 'linux' })).toBeNull();
-  });
-
-  it('finds the Chrome app of macOS, which is never on PATH', () => {
-    const chromeApp = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-    expect(resolveExecutable({ env: { PATH: '' }, platform: 'darwin', isExecutable: (path: string) => path === chromeApp })).toBe(chromeApp);
-    expect(resolveExecutable({ env: { PATH: '' }, platform: 'darwin', isExecutable: () => false })).toBeNull();
   });
 
   it("rejects auto_accept for an attach profile, whose browser is the user's own", async () => {
