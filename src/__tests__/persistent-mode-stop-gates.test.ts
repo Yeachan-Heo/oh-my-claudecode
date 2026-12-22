@@ -239,14 +239,23 @@ describe.each(HOOKS)("Stop gates of the %s", (_label, hookOf) => {
     expect(out.continue).toBe(true);
   });
 
-  it("releases a user abort in stopReason behind a numeric stop_reason with the switch unset", () => {
-    const sid = newSession("numeric-abort-fallthrough");
+  it("releases a 401 stop_reason and does not read the stopReason behind it, with the switch unset", () => {
+    const sid = newSession("numeric-first-field");
     writeAutoresearch(sid, "executing");
 
     const out = runStop(hookOf(), sid, { stop_reason: 401, stopReason: "cancel" });
 
     expect(out.decision).toBeUndefined();
     expect(out.continue).toBe(true);
+  });
+
+  it("blocks a stop whose first populated stop reason is not an abort, with the switch unset", () => {
+    const sid = newSession("first-field-not-abort");
+    writeAutoresearch(sid, "executing");
+
+    const out = runStop(hookOf(), sid, { stop_reason: "end_turn", stopReason: "cancel" });
+
+    expect(out.decision).toBe("block");
   });
 
   it("releases an abort in stopReason behind an empty stop_reason with the switch unset", () => {

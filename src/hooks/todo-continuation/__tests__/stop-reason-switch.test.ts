@@ -23,7 +23,7 @@ describe('stop reason matching and OMC_TODO_STOP_REASON_FIELDS', () => {
     }
   });
 
-  describe('with the switch unset, every populated field counts, lowercased and without normalisation', () => {
+  describe('with the switch unset, the first populated field of each pair counts, lowercased and without normalisation', () => {
     beforeEach(() => {
       delete process.env[SWITCH];
     });
@@ -54,11 +54,12 @@ describe('stop reason matching and OMC_TODO_STOP_REASON_FIELDS', () => {
       expect(isExplicitCancelCommand({ stop_reason: 1 as unknown as string })).toBe(false);
     });
 
-    it('lets a populated field count behind an empty or numeric one', () => {
-      expect(isUserAbort({ stop_reason: 401 as unknown as string, stopReason: 'cancel' })).toBe(true);
+    it('reads only the first populated field of a pair, and lets an empty one fall through', () => {
+      expect(isUserAbort({ stop_reason: 401 as unknown as string, stopReason: 'cancel' })).toBe(false);
+      expect(isUserAbort({ stop_reason: 'end_turn', stopReason: 'cancel' })).toBe(false);
       expect(isUserAbort({ stop_reason: '', stopReason: 'abort' })).toBe(true);
       expect(isRateLimitStop({ stop_reason: '', stopReason: 'rate_limit' })).toBe(true);
-      expect(isExplicitCancelCommand({ stop_reason: 1 as unknown as string, stopReason: 'cancel' })).toBe(true);
+      expect(isExplicitCancelCommand({ stop_reason: 1 as unknown as string, stopReason: 'cancel' })).toBe(false);
     });
   });
 

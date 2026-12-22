@@ -162,16 +162,25 @@ function populatedStopReasonFields(...values: unknown[]): string[] {
 }
 
 /**
- * Default matching: the four stop-reason fields that dev reads (stop_reason, stopReason,
- * end_turn_reason, endTurnReason), every populated one lowercased.
+ * Default matching: for each pair that dev reads (stop_reason/stopReason, end_turn_reason/endTurnReason) the first populated
+ * field, lowercased. The generic reason field is read only when includeGenericReason is set.
  */
-function legacyStopReasons(context: StopContext): string[] {
-  return populatedStopReasonFields(
-    context.stop_reason,
-    context.stopReason,
-    context.end_turn_reason,
-    context.endTurnReason,
-  ).map((value) => value.toLowerCase());
+function legacyStopReasons(context?: StopContext, includeGenericReason = false): string[] {
+  if (!context) return [];
+
+  return [
+    legacyStopReason(context.stop_reason, context.stopReason),
+    legacyStopReason(context.end_turn_reason, context.endTurnReason),
+    ...(includeGenericReason ? [legacyStopReason(context.reason)] : []),
+  ].filter((value) => value !== '');
+}
+
+/**
+ * The first populated value of one field pair, lowercased, or '' when none is populated.
+ */
+function legacyStopReason(...values: unknown[]): string {
+  const populated = populatedStopReasonFields(...values);
+  return populated.length > 0 ? populated[0].toLowerCase() : '';
 }
 
 // The rate-limit and auth checks never read the generic `reason` field: substring checks on it
@@ -412,7 +421,10 @@ export function isContextLimitStop(context?: StopContext): boolean {
     'max_context', 'token_limit', 'max_tokens', 'conversation_too_long', 'input_too_long'
   ];
 
-  return getStopReasonFields(context).some((value) =>
+  const stopReasonValues = stopReasonFieldsStrict()
+    ? getStopReasonFields(context)
+    : legacyStopReasons(context, true).map((value) => value.replace(/[\s-]+/g, '_'));
+  return stopReasonValues.some((value) =>
     contextPatterns.some((pattern) => value.includes(pattern))
   );
 }

@@ -47,10 +47,11 @@ describe('scripts/lib/stop-reasons.mjs with numeric stop reasons', () => {
     expect(isContextLimitStop({ stop_reason: 429 })).toBe(false);
   });
 
-  it('collects every populated stop-reason field, numbers as text, with the switch unset', () => {
+  it('reads the first populated field of each pair as text, with the switch unset', () => {
     delete process.env[SWITCH];
 
-    expect(stopReasonValues({ stop_reason: 401, stopReason: 'abort' })).toEqual(['401', 'abort']);
+    expect(stopReasonValues({ stop_reason: 401, stopReason: 'abort' })).toEqual(['401']);
+    expect(stopReasonValues({ stop_reason: 'end_turn', stopReason: 'cancel' })).toEqual(['end_turn']);
     expect(stopReasonValues({ stop_reason: '', stopReason: 'abort' })).toEqual(['abort']);
     expect(stopReasonValues({ stop_reason: 429, end_turn_reason: 'Rate_Limit' })).toEqual(['429', 'rate_limit']);
     expect(stopReasonValues({ stop_reason: 429, reason: 'user_cancel' }, true)).toEqual(['429']);
@@ -67,10 +68,12 @@ describe('scripts/lib/stop-reasons.mjs with numeric stop reasons', () => {
     }
   });
 
-  it('falls through a numeric stop_reason to stopReason with the switch unset', () => {
+  it('reads only the first populated field of a pair with the switch unset', () => {
     delete process.env[SWITCH];
 
-    expect(isUserAbort({ stop_reason: 401, stopReason: 'cancel' })).toBe(true);
+    expect(isUserAbort({ stop_reason: 401, stopReason: 'cancel' })).toBe(false);
+    expect(isUserAbort({ stop_reason: 'end_turn', stopReason: 'cancel' })).toBe(false);
+    expect(isUserAbort({ stop_reason: '', stopReason: 'cancel' })).toBe(true);
   });
 
   it('reads the generic reason field next to a populated stop_reason with the switch set', () => {
