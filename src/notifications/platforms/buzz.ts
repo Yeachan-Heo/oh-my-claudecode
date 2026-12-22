@@ -6,7 +6,9 @@
  * channel that notifications and pairing codes go to), OMC_BUZZ_CHANNELS (comma-separated extra channels to watch).
  * The private key reaches the CLI only through the child process environment, never through argv or logs.
  * Own event ids and reply roots live in the global state file (buzz-state.json), not in memory: the process that sends
- * a notification and the reply listener that reads the replies are different processes.
+ * a notification and the reply listener that reads the replies are different processes. The read position of each channel
+ * (its cursor and the events read in the overlap before it) lives there too, so a restart neither misses a message sent
+ * while the listener was down nor delivers an event twice.
  */
 
 import { spawn } from "node:child_process";
@@ -103,12 +105,35 @@ function isTaggedTo(event: { tags?: unknown }, pubkey: string): boolean {
   return Array.isArray(event.tags) && event.tags.some((tag) => Array.isArray(tag) && tag[0] === "p" && tag[1] === pubkey);
 }
 
-/** What the hook process and the reply listener share: the event ids this adapter published and the reply root of each known event. */
+/** What the hook process and the reply listener share: the event ids this adapter published, the reply root of each known event, and the read position of each channel. */
 interface BuzzState {
   /** Event ids this adapter published, so a reply to one of them is delivered. */
   ownEvents: string[];
   /** Reply root of each event this adapter sent or delivered; the event itself when it has no root. */
   threads: Record<string, string>;
+  /** Per channel: the newest created_at the listener has read. A restart fetches from it minus the overlap. */
+  cursors: Record<string, number>;
+  /** Per channel: the events read within the overlap before its cursor, so a restart does not deliver them again. */
+  windows: Record<string, WindowEntry[]>;
+}
+
+interface WindowEntry {
+  id: string;
+  /** The created_at the sender stamped; the relay filters on it, so the window is kept by it too. */
+  stamped: number;
+}
+
+function emptyBuzzState(): BuzzState {
+  return { ownEvents: [], threads: {}, cursors: {}, windows: {} };
+}
+
+function isWindowEntry(entry: unknown): entry is WindowEntry {
+  return (
+    typeof entry === "object" &&
+    entry !== null &&
+    typeof (entry as WindowEntry).id === "string" &&
+    typeof (entry as WindowEntry).stamped === "number"
+  );
 }
 
 function buzzStatePath(): string {
@@ -117,10 +142,10 @@ function buzzStatePath(): string {
 
 /** Read the state file; a missing or broken file reads as empty. */
 function readBuzzState(file: string): BuzzState {
-  const state: BuzzState = { ownEvents: [], threads: {} };
+  const state = emptyBuzzState();
   if (!existsSync(file)) return state;
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf-8")) as { ownEvents?: unknown; threads?: unknown };
+    const parsed = JSON.parse(readFileSync(file, "utf-8")) as { ownEvents?: unknown; threads?: unknown; cursors?: unknown; windows?: unknown };
     if (Array.isArray(parsed.ownEvents)) {
       state.ownEvents = parsed.ownEvents.filter((id): id is string => typeof id === "string");
     }
@@ -129,8 +154,18 @@ function readBuzzState(file: string): BuzzState {
         if (typeof root === "string") state.threads[id] = root;
       }
     }
+    if (typeof parsed.cursors === "object" && parsed.cursors !== null) {
+      for (const [channel, cursor] of Object.entries(parsed.cursors)) {
+        if (typeof cursor === "number" && Number.isFinite(cursor)) state.cursors[channel] = cursor;
+      }
+    }
+    if (typeof parsed.windows === "object" && parsed.windows !== null) {
+      for (const [channel, entries] of Object.entries(parsed.windows)) {
+        if (Array.isArray(entries)) state.windows[channel] = entries.filter(isWindowEntry);
+      }
+    }
   } catch {
-    return { ownEvents: [], threads: {} };
+    return emptyBuzzState();
   }
   return state;
 }
@@ -151,6 +186,27 @@ function recordOwnEvent(file: string, id: string): void {
     if (!state.ownEvents.includes(id)) state.ownEvents.push(id);
     state.threads[id] = id;
   });
+}
+
+/**
+ * Store the read position of a channel: its cursor and, when given, the event just read. Window entries the cursor has
+ * moved past are dropped: a restart fetches from the cursor minus the overlap and never asks for anything older.
+ */
+function saveRead(file: string, channel: string, cursor: number, read?: WindowEntry): void {
+  updateBuzzState(file, (state) => {
+    state.cursors[channel] = cursor;
+    const previous = Object.hasOwn(state.windows, channel) ? state.windows[channel] : [];
+    state.windows[channel] = [...previous, ...(read ? [read] : [])].filter((entry) => entry.stamped >= cursor - CURSOR_OVERLAP_S);
+  });
+}
+
+/** Store a read position; a failed write is logged and the listener keeps reading. */
+function storeRead(delivery: Delivery, channel: string, cursor: number, read?: WindowEntry): void {
+  try {
+    saveRead(delivery.statePath, channel, cursor, read);
+  } catch (error) {
+    delivery.log(`WARN: buzz could not save read state: ${String(error)}`);
+  }
 }
 
 interface CliResult {
@@ -292,7 +348,7 @@ export interface BuzzInboundOptions {
 /**
  * Poll the watched channels and the direct messages until the signal aborts. A channel message is delivered when it
  * addresses this identity by p-tag or replies to a message this adapter published; a direct message always is.
- * Each event is delivered once, by event id; the adapter's own messages are skipped.
+ * Each event is delivered once, by event id, across restarts too; the adapter's own messages are skipped.
  */
 export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void> {
   const { settings, onMessage, signal, log } = options;
@@ -300,11 +356,19 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
   const sleep = options.sleep ?? delay;
   const selfPubkey = await identify(settings, env, signal, log, sleep);
   if (selfPubkey === undefined) return;
+  const statePath = buzzStatePath();
+  const stored = readBuzzState(statePath);
+  // Events read in the overlap of a stored cursor were delivered by an earlier run: they are seen, not delivered again.
   const seen = new Set<string>();
-  const cursors = new Map<string, number>();
+  for (const entries of Object.values(stored.windows)) {
+    for (const entry of entries) seen.add(entry.id);
+  }
+  const cursors = new Map<string, number>(Object.entries(stored.cursors));
+  // A stored cursor reaches back into the window before this start, once: the first fetch of that channel after a restart.
+  const resuming = new Set(cursors.keys());
   const directMessages = new Set<string>();
   const startedAt = Math.floor(Date.now() / 1000);
-  const delivery: Delivery = { selfPubkey, seen, statePath: buzzStatePath(), log, onMessage };
+  const delivery: Delivery = { selfPubkey, seen, cursors, startedAt, statePath, log, onMessage };
   let sweep = 0;
   while (!signal.aborted) {
     if (sweep % DM_REFRESH_EVERY === 0) {
@@ -319,19 +383,22 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
     const channels = [...new Set([...(settings.homeChannel ? [settings.homeChannel] : []), ...settings.channels, ...directMessages])];
     for (const channel of channels) {
       if (signal.aborted) return;
-      const cursor = cursors.get(channel);
-      // The overlap is taken from a stored cursor only: before the first event the window starts at the daemon's start.
-      const since = cursor === undefined ? startedAt : Math.max(startedAt, cursor - CURSOR_OVERLAP_S);
+      let cursor = cursors.get(channel);
+      if (cursor === undefined) {
+        // A channel met for the first time starts at the daemon's start, and that start is stored at once: a restart reaches back from it.
+        cursor = startedAt;
+        cursors.set(channel, cursor);
+        storeRead(delivery, channel, cursor);
+      }
+      // A stored cursor is resumed one overlap before it; a live cursor never reaches back before the daemon's start.
+      const since = resuming.has(channel) ? cursor - CURSOR_OVERLAP_S : Math.max(startedAt, cursor - CURSOR_OVERLAP_S);
       const result = await runBuzz(settings, ["messages", "get", "--channel", channel, "--limit", String(FETCH_LIMIT), "--since", String(since)], env);
       if (result.code !== 0) {
         log(`WARN: buzz messages get failed: ${cliFailure(settings, result)}`);
         continue;
       }
+      resuming.delete(channel);
       for (const event of parseObjects(result.stdout)) {
-        // The sender stamps created_at: a stamp in the future must not move the cursor past messages still to come.
-        const stamped = typeof event.created_at === "number" ? event.created_at : 0;
-        const created = Math.min(stamped, Math.floor(Date.now() / 1000));
-        cursors.set(channel, Math.max(cursors.get(channel) ?? startedAt, created));
         deliver(event, channel, directMessages.has(channel), delivery);
       }
     }
@@ -340,21 +407,30 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
   }
 }
 
-/** What one event is checked against: this identity, the seen ids, the state file, the log and the handler. */
+/** What one event is checked against: this identity, the seen ids, the read cursors, the state file, the log and the handler. */
 interface Delivery {
   selfPubkey: string;
   seen: Set<string>;
+  /** Newest created_at read per channel; a channel without one starts at `startedAt`. */
+  cursors: Map<string, number>;
+  startedAt: number;
   statePath: string;
   log: (message: string) => void;
   onMessage: InboundHandler;
 }
 
 function deliver(event: CliObject, channel: string, direct: boolean, delivery: Delivery): void {
-  const { selfPubkey, seen, statePath, log, onMessage } = delivery;
+  const { selfPubkey, seen, cursors, startedAt, statePath, log, onMessage } = delivery;
   const id = typeof event.id === "string" ? event.id : "";
   if (id === "" || seen.has(id)) return;
   seen.add(id);
   if (seen.size > SEEN_LIMIT) seen.delete(seen.values().next().value as string);
+  // The sender stamps created_at: a stamp in the future must not move the cursor past messages still to come.
+  const stamped = typeof event.created_at === "number" ? event.created_at : 0;
+  const cursor = Math.max(cursors.get(channel) ?? startedAt, Math.min(stamped, Math.floor(Date.now() / 1000)));
+  cursors.set(channel, cursor);
+  // Stored before the handler runs: a restart that follows never delivers this event again.
+  storeRead(delivery, channel, cursor, { id, stamped });
   if (Number(event.kind) !== CHAT_KIND) return;
   const pubkey = typeof event.pubkey === "string" ? event.pubkey.toLowerCase() : "";
   const content = typeof event.content === "string" ? event.content : "";

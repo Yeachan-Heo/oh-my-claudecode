@@ -654,4 +654,37 @@ describe("matrix adapter as the daemon starts it", () => {
     await matrixAdapter.startInbound?.(() => {}, restart.signal, () => {});
     expect(syncUrls.map((url) => url.searchParams.get("since"))).toEqual(["s2"]);
   });
+
+  it("delivers a reply in a room to a registered notification without a mention, and no other room message", async () => {
+    expect(
+      registerMessage({
+        platform: "matrix",
+        messageId: "$notice",
+        sessionId: "s1",
+        tmuxPaneId: "",
+        tmuxSessionName: "",
+        event: "session-idle",
+        createdAt: new Date().toISOString(),
+      }),
+    ).toBe(true);
+
+    const controller = new AbortController();
+    const received: InboundMessage[] = [];
+    stubHomeserver(
+      [
+        syncBody("s1"),
+        syncBody("s2", {
+          [ROOM]: [
+            roomMessage("$answer", ALICE, "yes", { "m.relates_to": { "m.in_reply_to": { event_id: "$notice" } } }),
+            roomMessage("$chatter", ALICE, "unrelated"),
+          ],
+        }),
+      ],
+      controller,
+    );
+    await matrixAdapter.startInbound?.((message) => received.push(message), controller.signal, () => {});
+    expect(received).toEqual([
+      { platform: "matrix", chat: ROOM, senderId: ALICE, sender: ALICE, messageId: "$answer", text: "yes", replyToBot: true, replyTo: "$notice" },
+    ]);
+  });
 });

@@ -341,6 +341,42 @@ describe("buzz listener resilience", () => {
   });
 });
 
+describe("buzz restart", () => {
+  it("delivers a message sent while the listener was down once, and does not repeat what the last run delivered", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const before = { ...chatEvent("ev-before", ALICE, addressedToSelf, "before the restart"), created_at: nowSec };
+    // Stamped 30 s ago: sent while the listener was down, and before the restarted listener starts.
+    const duringStamp = nowSec - 30;
+    const during = { ...chatEvent("ev-during", ALICE, addressedToSelf, "sent during the restart"), created_at: duringStamp };
+    const fake = fakeBuzz({ messages: { [HOME_CHANNEL]: [before] } });
+    const fakeEnv = env(fake);
+
+    const first = collect();
+    await runSweeps(fakeEnv, 1, first.onMessage);
+    expect(first.messages.map((message) => message.messageId)).toEqual(["ev-before"]);
+
+    // The relay now holds the earlier message and the one sent during the restart; the next run reads both.
+    writeFileSync(join(fake.dir, `get-${HOME_CHANNEL}.json`), JSON.stringify([before, during]));
+    const second = collect();
+    const restarted = await freshBuzz();
+    await runSweeps(fakeEnv, 1, second.onMessage, undefined, restarted.runBuzzInbound);
+    expect(second.messages.map((message) => message.messageId)).toEqual(["ev-during"]);
+
+    const third = collect();
+    const again = await freshBuzz();
+    await runSweeps(fakeEnv, 1, third.onMessage, undefined, again.runBuzzInbound);
+    expect(third.messages).toEqual([]);
+
+    const sinces = readFileSync(fake.log, "utf-8")
+      .split("\n")
+      .filter((line) => line.includes("messages get --channel chan-home"))
+      .map((line) => Number(/--since (\d+)/.exec(line)?.[1]));
+    expect(sinces).toHaveLength(3);
+    // The restarted run reaches back past the stored cursor's overlap, so the message sent during the restart is in its window.
+    expect(sinces[1]).toBeLessThanOrEqual(duringStamp);
+  });
+});
+
 describe("buzz registration", () => {
   it("is a built-in adapter whose switch is OMC_BUZZ", () => {
     expect(platformAdapter("buzz")?.id).toBe("buzz");
