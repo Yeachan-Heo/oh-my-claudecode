@@ -36,6 +36,8 @@ export interface ReadPresenceOptions {
   run?: PresenceCommandRunner;
   platform?: NodeJS.Platform;
   nowMs?: number;
+  /** Total time for all sources of one reading; each source gets what is left. */
+  budgetMs?: number;
 }
 
 export interface PresenceHintOptions extends ReadPresenceOptions {
@@ -53,6 +55,17 @@ const QUERY_TIMEOUT_MS = 2000;
 const POWERSHELL_TIMEOUT_MS = 5000;
 // A hint reads the source at most this often per session; between reads it reuses the recorded state.
 const HINT_REUSE_MS = 30_000;
+// All sources of one reading share this budget, so a slow source cannot hold a hook past its timeout.
+const READ_BUDGET_MS = 2500;
+/** Environment a notification process needs to take a presence reading (no hint switch: notify() does not read it). */
+export const PRESENCE_ENVIRONMENT_KEYS = [
+  "OMC_PRESENCE_GATE",
+  "OMC_PRESENCE_CMD",
+  "OMC_PRESENCE_ACTIVE_SECONDS",
+  "OMC_PRESENCE_SKIP_EVENTS",
+  "OMC_PRESENCE_PROFILE_ACTIVE",
+  "OMC_PRESENCE_PROFILE_AWAY",
+] as const;
 const DEFAULT_SKIP_EVENTS = "session-idle";
 // These events block a pipeline waiting for the user, so they are never skipped.
 const NEVER_SKIPPED_EVENTS: ReadonlySet<string> = new Set(["ask-user-question", "approval-request"]);
@@ -129,13 +142,15 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
   const platform = options.platform ?? process.platform;
   const nowMs = options.nowMs ?? Date.now();
   const cmd = commandSetting(env);
+  const deadline = Date.now() + (options.budgetMs ?? READ_BUDGET_MS);
+  const timeLeft = (limitMs: number): number => Math.max(1, Math.min(limitMs, deadline - Date.now()));
 
   const sources: Array<{ source: string; idleSeconds: () => Promise<number> }> = [];
   if (cmd) {
     const [file, ...args] = cmd.split(/\s+/);
     sources.push({
       source: "cmd",
-      idleSeconds: async () => parseSeconds(await run(file, args, { timeoutMs: QUERY_TIMEOUT_MS, env })),
+      idleSeconds: async () => parseSeconds(await run(file, args, { timeoutMs: timeLeft(QUERY_TIMEOUT_MS), env })),
     });
   }
   if (env.TMUX) {
@@ -143,7 +158,7 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
     sources.push({
       source: "tmux",
       idleSeconds: async () => {
-        const { stdout } = await tmuxExecAsync(["display", "-p", "#{client_activity}"], { timeout: QUERY_TIMEOUT_MS });
+        const { stdout } = await tmuxExecAsync(["display", "-p", "#{client_activity}"], { timeout: timeLeft(QUERY_TIMEOUT_MS) });
         return nowMs / 1000 - parseSeconds(stdout);
       },
     });
@@ -152,7 +167,7 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
     sources.push({
       source: "ioreg",
       idleSeconds: async () => {
-        const output = await run("ioreg", ["-c", "IOHIDSystem"], { timeoutMs: QUERY_TIMEOUT_MS, env });
+        const output = await run("ioreg", ["-c", "IOHIDSystem"], { timeoutMs: timeLeft(QUERY_TIMEOUT_MS), env });
         const match = /"HIDIdleTime"\s*=\s*(\d+)/.exec(output);
         if (!match) throw new Error("HIDIdleTime missing");
         return Number(match[1]) / 1e9;
@@ -163,7 +178,7 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
     sources.push({
       source: "xprintidle",
       idleSeconds: async () =>
-        parseSeconds(await run("xprintidle", [], { timeoutMs: QUERY_TIMEOUT_MS, env })) / 1000,
+        parseSeconds(await run("xprintidle", [], { timeoutMs: timeLeft(QUERY_TIMEOUT_MS), env })) / 1000,
     });
   }
   if (platform === "win32") {
@@ -173,7 +188,7 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
       idleSeconds: async () =>
         parseSeconds(
           await run(powershellFile(env), ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
-            timeoutMs: POWERSHELL_TIMEOUT_MS,
+            timeoutMs: timeLeft(POWERSHELL_TIMEOUT_MS),
             env,
           }),
         ) / 1000,
@@ -181,6 +196,7 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
   }
 
   for (const { source, idleSeconds } of sources) {
+    if (Date.now() >= deadline) break;
     try {
       const idle = await idleSeconds();
       if (Number.isFinite(idle)) return classify(idle, source, env);
@@ -285,6 +301,11 @@ export async function presenceHintCheck(options: PresenceHintOptions): Promise<P
       // The record is only a cache: without it the next prompt reads the source again.
     }
   };
+  // With no line due there is nothing to deliver, so the reading is recorded now: the reuse window starts at this prompt.
+  if (line === "") {
+    commit();
+    return { line, commit: () => {} };
+  }
   return { line, commit };
 }
 
