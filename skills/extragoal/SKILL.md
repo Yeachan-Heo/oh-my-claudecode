@@ -23,19 +23,19 @@ Run:
 omc extragoal review --base <base> --provider <codex|gemini>
 ```
 
-On plugin-only installs, where `omc` is not on PATH, replace the `omc` prefix with `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs` (the same CLI). The command builds the reviewer input itself (merge-base diff, shown line numbers, a control token, the reviewer role). Do not write the reviewer prompt, do not edit the input, do not pass `--allow-same-family` (it admits `--provider claude`, the authoring family) unless the user asks.
+On plugin-only installs, where `omc` is not on PATH, replace the `omc` prefix with `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs` (the same CLI). The command builds the reviewer input itself (merge-base diff, shown line numbers, a control token, the reviewer role). The authoring-family provider `claude` is refused unless `--allow-same-family` is passed. Do not write the reviewer prompt, do not edit the input, do not pass the `--allow-*` flags unless the user asks.
 
 ## Stage 2: read the exit code
 
 | Exit | Meaning | Next step |
 |---|---|---|
-| 0 | GO with a valid citation | Stage 6 |
+| 0 | GO with a valid citation. A file with no content lines in the diff (a mode-only change, an empty file) is shown with its header and cited at line 1; a deleted file is cited at its old line numbers | Stage 6 |
 | 10 | STOP: concerns listed with ids `R<round>-<n>` | Stage 3 |
-| 11 | No valid verdict (format, token, citation, stale diff). The round is not used | Fix the cause (for a stale diff: the reviewer changed the tree, remove its output), rerun |
+| 11 | No valid verdict (format, token, citation, stale diff, or a provider run that exited non-zero: its answer is not read). The round is not used | Fix the cause (for a stale diff: the reviewer changed the tree, remove its output), rerun |
 | 12 | Secret-like text in the diff; the provider was not called | Remove the secret from the branch; the gate has no waiver |
 | 13 | Round limit reached (round 1 plus two re-signs) | Stop. Escalate to the user with `omc extragoal status` |
-| 14 | A changed file is not shown to the reviewer in full (named on stderr), a tracked file under `.omc/state` or `.omc/artifacts`, a binary file, a mode-only change or an empty file, or a prompt over 100000 bytes; the provider was not called | Not approved. Split the branch so every file fits the input budget, or review the named files by hand |
-| 2 | Configuration error (message on stderr) | Fix the cause; do not change the reviewer |
+| 14 | A changed file is not shown to the reviewer in full (named on stderr), a tracked file under `.omc/state` or `.omc/artifacts`, a binary file, or a prompt over 100000 bytes; the provider was not called | Not approved. Split the branch so every file fits the input budget, or review the named files by hand |
+| 2 | Configuration error (message on stderr), including an unreadable round state and a second review of the same branch running at the same time | Fix the cause; do not change the reviewer |
 
 ## Stage 3: triage every concern
 

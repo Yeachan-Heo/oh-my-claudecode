@@ -6,7 +6,7 @@
 import { cpSync, existsSync, mkdirSync } from 'fs';
 import { basename, isAbsolute, join } from 'path';
 
-import { USER_SKILLS_DIR } from '../../hooks/learner/bridge.js';
+import { USER_SKILLS_DIR } from '../../hooks/learner/constants.js';
 import {
   applyCuration,
   archiveSkill,
