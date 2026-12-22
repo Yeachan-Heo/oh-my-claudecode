@@ -125,6 +125,40 @@ describe('budget-gate hook: hard token budget', () => {
   });
 });
 
+describe('budget-gate hook: spend of the whole session', () => {
+  it('denies at 100% when the spend is in a subagent transcript', async () => {
+    const fx = makeFixture([]);
+    const subagents = join(fx.dir, 'transcript', 'subagents');
+    mkdirSync(subagents, { recursive: true });
+    writeFileSync(join(subagents, 'agent-a1.jsonl'), `${JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:00.000Z', message: { id: 'sub-1', model: 'm-x', usage: { input_tokens: 1200, output_tokens: 0 } } })}\n`);
+    const result = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), HARD);
+    expect(decisionOf(result.stdout).permissionDecision).toBe('deny');
+  });
+
+  it('enforces the USD limit past a <synthetic> row with no tokens', async () => {
+    const fx = makeFixture([]);
+    const prices = join(fx.dir, 'prices.json');
+    writeFileSync(prices, JSON.stringify({ 'm-x': { input: 1000 } }));
+    writeFileSync(fx.transcript, `${[
+      JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:00.000Z', message: { id: 'syn-1', model: '<synthetic>', usage: { input_tokens: 0, output_tokens: 0 } } }),
+      JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:01.000Z', message: { id: 'p-1', model: 'm-x', usage: { input_tokens: 1000, output_tokens: 0 } } }),
+    ].join('\n')}\n`);
+    const result = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_USD: '0.5', OMC_PRICING_FILE: prices });
+    expect(decisionOf(result.stdout).permissionDecision).toBe('deny');
+  });
+
+  it('logs a lower-bound USD note when a model has no price, and keeps the token limit when the pricing file is broken', async () => {
+    const fx = makeFixture([]);
+    writeFileSync(fx.transcript, `${JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:00.000Z', message: { id: 'u-1', model: 'm-unknown', usage: { input_tokens: 1200, output_tokens: 0 } } })}\n`);
+    const unpriced = await runHook(base(fx, { tool_name: 'Read', tool_input: { file_path: 'a.md' } }), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_USD: '0.5', OMC_PRICING_FILE: join(fx.dir, 'missing.json') });
+    expect(unpriced.code).toBe(0);
+    const log = readFileSync(join(fx.dir, '.omc', 'state', 'enforcement', 'shadow.jsonl'), 'utf8');
+    expect(log).toContain('pricing file unreadable');
+    const tokens = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_TOKENS: '1000', OMC_RUN_BUDGET_USD: '0.5', OMC_PRICING_FILE: join(fx.dir, 'missing.json') });
+    expect(decisionOf(tokens.stdout).permissionDecision).toBe('deny');
+  });
+});
+
 describe('budget-gate hook: subagent step limit', () => {
   it('denies the call after N calls of the same agent only', async () => {
     const fx = makeFixture([]);

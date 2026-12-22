@@ -11,6 +11,9 @@
  *   100% of the budget  every tool is denied except Read, Glob, Grep and a Write
  *                       of <state>/budget-report.md, so the run can end with a report
  *   a plan (omc budget) that stops the running goal denies the same way
+ * The spend counts the main transcript and the subagent transcripts of the session.
+ * USD is a lower bound when a model has no price: the denial and the enforcement
+ * log say so. A row without tokens (for example '<synthetic>') costs nothing.
  * OMC_BUDGET_ENFORCE=shadow only writes the would-deny judgments to the
  * enforcement shadow log.
  *
@@ -21,6 +24,7 @@
  * OMC_LOOP_ACTION=ask|deny: when the repeat counter of the PostToolUse warning
  * hook (scripts/tool-loop-warning.mjs) has reached its threshold and the call
  * repeats the last recorded call, the call gets permissionDecision ask or deny.
+ * The budget is judged first: a call the budget denies is denied, never asked.
  * The action needs that hook registered; without its state it does nothing.
  * The repeat-action idea follows Kilo's doom_loop permission (MIT, its
  * cost-controls-and-usage-safeguards docs).
@@ -34,7 +38,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { logEnforcement } from './lib/enforcement-log.mjs';
 import { activeUnattendedMode } from './lib/unattended-mode.mjs';
-import { costOf, loadPricing, readUsageRows, scanTranscript, sessionKey, sumRows } from './lib/usage-ledger.mjs';
+import { costOf, loadPricing, readUsageRows, scanSessionUsage, sessionKey, sumRows } from './lib/usage-ledger.mjs';
 import { decideBudgetPlan, readBudgetPlan } from './lib/budget-plan.mjs';
 import { callSignature, isExempt, loopWarningConfig, readState, resolveStatePath } from './tool-loop-warning.mjs';
 
@@ -65,6 +69,11 @@ function stateFile(stateRoot, key) {
   return join(stateRoot, 'state', 'budget-gate', `${key}.json`);
 }
 
+/** Absolute path of the report the denial asks for; the gate lets a Write to exactly this path through. */
+function budgetReportPath(stateRoot) {
+  return resolve(stateRoot, 'state', 'budget-report.md');
+}
+
 function readGateState(path) {
   try {
     const state = JSON.parse(readFileSync(path, 'utf8'));
@@ -91,24 +100,40 @@ function overStepLimit(path, agentId, maxSteps) {
   return steps[agentId] > maxSteps ? steps[agentId] : 0;
 }
 
-/** Token and USD spend of the session; null when the transcript cannot be read. */
+/**
+ * Token and USD spend of the session; null when the transcripts cannot be read.
+ * costUsd is the sum over the priced rows and a lower bound when `unpriced` rows
+ * carry tokens; costUsd is null and `pricing` says why when no USD total exists.
+ */
 function sessionSpend(stateRoot, key, transcriptPath, usdBudget) {
-  if (scanTranscript({ stateRoot, key, transcriptPath }) === null) return null;
+  if (scanSessionUsage({ stateRoot, key, transcriptPath }) === null) return null;
   const rows = readUsageRows(stateRoot, { key });
-  const totals = sumRows(rows);
-  let costUsd = null;
-  if (usdBudget !== null && process.env.OMC_PRICING_FILE) {
-    const prices = loadPricing(process.env.OMC_PRICING_FILE);
-    let usd = 0;
-    let partial = false;
-    for (const row of rows) {
-      const cost = costOf(row, prices);
-      if (cost === null) partial = true;
-      else usd += cost;
-    }
-    costUsd = partial ? null : usd;
+  const tokens = sumRows(rows).total;
+  if (usdBudget === null) return { tokens, costUsd: null, unpriced: 0, pricing: null };
+  const file = process.env.OMC_PRICING_FILE;
+  if (!file) return { tokens, costUsd: null, unpriced: 0, pricing: 'OMC_PRICING_FILE is not set' };
+  let prices;
+  try {
+    prices = loadPricing(file);
+  } catch (error) {
+    return { tokens, costUsd: null, unpriced: 0, pricing: `pricing file unreadable (${error instanceof Error ? error.message : String(error)})` };
   }
-  return { tokens: totals.total, costUsd };
+  let costUsd = 0;
+  let unpriced = 0;
+  for (const row of rows) {
+    if (sumRows([row]).total === 0) continue;
+    const cost = costOf(row, prices);
+    if (cost === null) unpriced += 1;
+    else costUsd += cost;
+  }
+  return { tokens, costUsd, unpriced, pricing: null };
+}
+
+/** Why the USD limit is not exact; null when it is exact. */
+function usdNote(spend) {
+  if (spend.pricing !== null) return `USD limit not checked: ${spend.pricing}`;
+  if (spend.unpriced > 0) return `USD is a lower bound: ${spend.unpriced} message(s) use a model without a price`;
+  return null;
 }
 
 async function loopAction(payload) {
@@ -128,7 +153,7 @@ function isBudgetReportWrite(payload, stateRoot) {
   if (payload.tool_name !== 'Write') return false;
   const target = payload.tool_input?.file_path;
   if (typeof target !== 'string') return false;
-  return resolve(payload.cwd ?? process.cwd(), target) === join(stateRoot, 'state', 'budget-report.md');
+  return resolve(payload.cwd ?? process.cwd(), target) === budgetReportPath(stateRoot);
 }
 
 async function main() {
@@ -169,22 +194,23 @@ async function main() {
     }
   }
 
-  if (loopMode !== null) {
-    const reason = await loopAction(payload);
-    if (reason !== null) {
-      decide(loopMode, reason);
-      process.exit(0);
-    }
-  }
+  // The repeat action is emitted only when the budget does not deny the call; every
+  // exit below that does not deny goes through passCall.
+  const loopReason = loopMode !== null ? await loopAction(payload) : null;
+  const passCall = () => {
+    if (loopReason !== null) decide(loopMode, loopReason);
+    process.exit(0);
+  };
 
-  if (!budgetCapable) process.exit(0);
+  if (!budgetCapable) passCall();
   const mode = await activeUnattendedMode(stateRoot, sessionId);
-  if (!mode) process.exit(0);
+  if (!mode) passCall();
 
   const planDecision = enforce === 'hard' && readBudgetPlan(stateRoot) !== null ? decideBudgetPlan({ stateRoot }) : null;
   const hasBudget = tokenBudget !== null || usdBudget !== null;
-  if (!hasBudget && planDecision === null) process.exit(0);
+  if (!hasBudget && planDecision === null) passCall();
   const spend = hasBudget ? sessionSpend(stateRoot, key, payload.transcript_path, usdBudget) : null;
+  const note = spend !== null && usdBudget !== null ? usdNote(spend) : null;
   const ratios = [];
   if (spend !== null && tokenBudget !== null) ratios.push(spend.tokens / tokenBudget);
   if (spend !== null && usdBudget !== null && spend.costUsd !== null) ratios.push(spend.costUsd / usdBudget);
@@ -194,6 +220,7 @@ async function main() {
   const detail = spend === null
     ? 'transcript unavailable; no estimate attempted'
     : `~${spend.tokens} tokens${tokenBudget !== null ? `/${tokenBudget}` : ''}${spend.costUsd !== null && usdBudget !== null ? `, ~${spend.costUsd.toFixed(4)} USD/${usdBudget}` : ''} (${percent}%)`;
+  if (note !== null) logEnforcement({ stateRoot, rule: 'budget-usd', mode, outcome: 'warn', detail: note, latencyMs });
 
   const blockedByPlan = planDecision !== null && planDecision.decision !== 'eligible';
   if (spend !== null && ratio >= 1 || blockedByPlan) {
@@ -202,24 +229,26 @@ async function main() {
       : `Run budget exhausted (${percent}%) in ${mode}.`;
     if (enforce !== 'hard') {
       logEnforcement({ stateRoot, rule: 'budget-deny', mode, outcome: 'warn', detail, latencyMs });
-      process.exit(0);
+      passCall();
     }
-    if (ALLOWED_TOOLS.has(payload.tool_name) || isBudgetReportWrite(payload, stateRoot)) process.exit(0);
+    if (ALLOWED_TOOLS.has(payload.tool_name) || isBudgetReportWrite(payload, stateRoot)) passCall();
     logEnforcement({ stateRoot, rule: 'budget-deny', mode, outcome: 'block', detail, latencyMs });
-    decide('deny', `${why} Write the budget report to .omc/state/budget-report.md and stop; do not start new work.`);
+    const caveat = note !== null ? ` ${note}.` : '';
+    decide('deny', `${why}${caveat} Write the budget report to ${budgetReportPath(stateRoot)} and stop; do not start new work.`);
     process.exit(0);
   }
 
-  if (enforce === 'hard' && ratio >= 0.9) {
+  if (enforce === 'hard' && ratio >= 0.9 && loopReason === null) {
     const file = stateFile(stateRoot, key);
     const state = readGateState(file);
     if (state.warned90 !== true) {
       state.warned90 = true;
       writeGateState(file, state);
       emit({ additionalContext: capBytes(`[BUDGET] ${mode} run at ${percent}% of its budget. Finish the current unit, then stop with a budget report.`, CONTEXT_LIMIT_BYTES) });
+      process.exit(0);
     }
   }
-  process.exit(0);
+  passCall();
 }
 
 await main();
