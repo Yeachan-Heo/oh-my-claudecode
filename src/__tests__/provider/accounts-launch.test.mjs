@@ -638,7 +638,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     it.each([
       ['a --settings JSON that sets a foreign base URL', json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), 'the --settings JSON sets env.ANTHROPIC_BASE_URL'],
       ['a --settings JSON that is not valid JSON', '{"env": {', 'the --settings JSON is not valid JSON'],
-      ['a --settings file that does not exist', '/nonexistent/provider-settings.json', 'does not exist to check'],
+      ['a --settings file that does not exist', '/nonexistent/provider-settings.json', 'the --settings file does not exist'],
     ])('process transport refuses %s: exit 2, claude not called, the message does not carry the foreign URL', (_, value, message) => {
       const f = fixture({ transport: 'process' });
       const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', value, 'prompt']);
