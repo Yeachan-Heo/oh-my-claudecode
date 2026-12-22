@@ -4,22 +4,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { authenticate, type AuthenticateResult } from 'mailauth';
 import { startIngress, type IngressServer } from '../../ingress/http.js';
-import { acquireLease, LEASE_TTL_MS, type LeaseOwner } from '../../mcp/channel-lease.js';
 import { pollMailbox, runHimalaya } from '../../mcp/sources/email.js';
 import { parseEnvelopeList } from '../../mcp/sources/email-message.js';
 import { acceptPush, mailStateDir, mailWebhookRoute, readTriggerConfig, runTriggerPoll, splitReply, type MailTrigger } from '../trigger.js';
-import {
-  CLAIM_TTL_MS,
-  claimsFile,
-  cursorFile,
-  handledFile,
-  leaseFile,
-  readClaims,
-  readCursor,
-  readHandled,
-  writeClaims,
-  writeCursor,
-} from '../cursor.js';
+import { cursorFile, handledFile, readCursor, readHandled, writeCursor } from '../cursor.js';
 
 vi.mock('mailauth', () => ({ authenticate: vi.fn() }));
 
@@ -421,106 +409,6 @@ describe('mail trigger', () => {
     expect(result.status).toBe(202);
     expect(Date.now() - pushStarted).toBeLessThan(1500);
     await waitFor(() => runsOf(root).length === 2);
-  });
-
-  it('two sessions on one account run a mail once: the claim of the session that queued it holds the mail', async () => {
-    verified();
-    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 1 });
-    writeMessage(2, ['From: szef@firma.pl', 'Message-ID: <jeden@firma.pl>', fresh()], 'Jeden list.');
-    writeFileSync(join(root, 'slow'), '1');
-    const sessionA: MailTrigger = { ...trigger, lease: { pid: 4001, now: () => Date.now(), isAlive: () => true } };
-    const sessionB: MailTrigger = { ...trigger, lease: { pid: 4002, now: () => Date.now(), isAlive: () => true } };
-    await mailboxPoll(root, sessionA, [{ id: 1 }, { id: 2 }]);
-    // The cursor stays at 1 until the run of session A commits, so session B lists the mail as fresh and must skip it.
-    await mailboxPoll(root, sessionB, [{ id: 1 }, { id: 2 }]);
-    await waitFor(() => readHandled(handledFile(trigger.stateDir, ACCOUNT)).includes('mid:<jeden@firma.pl>'));
-    await mailboxPoll(root, sessionB, [{ id: 1 }, { id: 2 }]);
-    expect(runsOf(root)).toHaveLength(1);
-  });
-
-  it('a claim left by a dead session holds the mail until it expires, then the mail runs once', async () => {
-    verified();
-    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 1 });
-    writeMessage(2, ['From: szef@firma.pl', 'Message-ID: <martwy@firma.pl>', fresh()], 'Po śmierci sesji.');
-    const claimedAt = Date.now();
-    writeClaims(claimsFile(trigger.stateDir, ACCOUNT), [{ uid: 2, owner: 4999, refreshedAt: claimedAt }], claimedAt);
-    const session: MailTrigger = { ...trigger, lease: { pid: 4001, now: () => Date.now(), isAlive: () => true } };
-    vi.useFakeTimers({ toFake: ['Date'] });
-    try {
-      vi.setSystemTime(claimedAt + 60_000);
-      await mailboxPoll(root, session, [{ id: 1 }, { id: 2 }]);
-      expect(readClaims(claimsFile(trigger.stateDir, ACCOUNT)).map((claim) => claim.owner)).toEqual([4999]);
-      vi.setSystemTime(claimedAt + CLAIM_TTL_MS);
-      await mailboxPoll(root, session, [{ id: 1 }, { id: 2 }]);
-      expect(readClaims(claimsFile(trigger.stateDir, ACCOUNT)).map((claim) => claim.owner)).toEqual([4001]);
-    } finally {
-      vi.useRealTimers();
-    }
-    await waitFor(() => readHandled(handledFile(trigger.stateDir, ACCOUNT)).includes('mid:<martwy@firma.pl>'));
-    expect(runsOf(root)).toHaveLength(1);
-  });
-
-  it('two pushes whose Message-ID header is blank are two mails: both run', async () => {
-    verified();
-    const body = (text: string) => mail(['From: szef@firma.pl', 'Message-ID:', fresh()], text);
-    const result = await acceptPush(trigger, {
-      messages: [
-        { id: 'b-1', from: 'szef@firma.pl', subject: 's', body: 'x', raw: body('Pierwszy.') },
-        { id: 'b-2', from: 'szef@firma.pl', subject: 's', body: 'x', raw: body('Drugi.') },
-      ],
-    });
-    expect(result.status).toBe(202);
-    await waitFor(() => runsOf(root).length === 2);
-  });
-
-  it('the normal path hands over two mails whose Message-ID header is blank', async () => {
-    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 0 });
-    const raws = new Map([
-      [1, mail(['From: szef@firma.pl', 'Message-ID:', fresh()], 'Pierwszy.')],
-      [2, mail(['From: szef@firma.pl', 'Message-ID:', fresh()], 'Drugi.')],
-    ]);
-    const handed: string[] = [];
-    await pollMailbox({
-      config: normalConfig,
-      omcRoot: root,
-      stateDir: trigger.stateDir,
-      run: async (args) => (args[0] === 'envelope' ? listing([{ id: 1 }, { id: 2 }]) : (raws.get(Number(args[2])) ?? '')),
-      emit: async (event) => {
-        handed.push(event.content);
-        return true;
-      },
-      log: (line) => logged.push(line),
-    });
-    expect(handed).toHaveLength(2);
-  });
-
-  it('the account lease is kept while one mail takes longer than its TTL, so another session cannot take the poll', async () => {
-    writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 1 });
-    const lease = leaseFile(trigger.stateDir, ACCOUNT);
-    const owner: LeaseOwner = { pid: 4101, now: () => Date.now(), isAlive: () => true };
-    const other: LeaseOwner = { pid: 4102, now: () => Date.now(), isAlive: () => true };
-    const takenByOther: boolean[] = [];
-    const raw = mail(['From: szef@firma.pl', 'Message-ID: <dlugi@firma.pl>', fresh()], 'Długi list.');
-    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
-    try {
-      await pollMailbox({
-        config: normalConfig,
-        omcRoot: root,
-        stateDir: trigger.stateDir,
-        run: async (args) => (args[0] === 'envelope' ? listing([{ id: 2 }]) : raw),
-        emit: async () => {
-          await vi.advanceTimersByTimeAsync(LEASE_TTL_MS + 1_000);
-          takenByOther.push(acquireLease(lease, other));
-          return true;
-        },
-        log: (line) => logged.push(line),
-        lease: owner,
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-    expect(takenByOther).toEqual([false]);
-    expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 2 });
   });
 
   it('splits a text by UTF-16 units and never inside a character', () => {

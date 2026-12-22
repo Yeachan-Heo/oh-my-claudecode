@@ -25,15 +25,12 @@ import {
   type TriggerConfig,
 } from '../../mail/trigger.js';
 import {
-  claimsFile,
   cursorFile,
   FIRST_POLL_WINDOW_MINUTES,
   handledFile,
-  isClaimed,
   leaseFile,
   planPoll,
   raiseCursor,
-  readClaims,
   readCursor,
   readHandled,
   recordHandled,
@@ -174,20 +171,42 @@ interface EmailState {
  * up. Any other failure of one message is logged and skipped. The cursor moves past each envelope that is handled or
  * given up; a failed list leaves it where it was, so the next poll retries.
  */
+/** The refresh timers of the account leases this process holds, by lease file and owner pid. */
+const keepAlives = new Map<string, () => void>();
+
+function keepAliveKey(lease: string, owner: LeaseOwner): string {
+  return `${lease}\n${owner.pid}`;
+}
+
+function stopKeepAlive(lease: string, owner: LeaseOwner): void {
+  const key = keepAliveKey(lease, owner);
+  keepAlives.get(key)?.();
+  keepAlives.delete(key);
+}
+
+/**
+ * Gives up the account lease of this session when the source stops, so another session takes the account at once. Otherwise
+ * the lease is kept for the life of the source: each poll takes or refreshes it, and a timer refreshes it between polls.
+ */
+export function releaseAccountLease(stateDir: string, account: string, owner: LeaseOwner = processLeaseOwner): void {
+  const lease = leaseFile(stateDir, account);
+  stopKeepAlive(lease, owner);
+  releaseLease(lease, owner);
+}
+
 export async function pollMailbox(poll: MailboxPoll): Promise<void> {
   assertSafeAccount(poll.config.address);
   const owner = poll.lease ?? processLeaseOwner;
   const lease = leaseFile(poll.stateDir, poll.config.address);
-  // Without the account lease this session does not list the mailbox and does not touch the cursor.
-  if (!takeLease(lease, owner)) return;
-  // A poll can outlast LEASE_TTL_MS (a slow export or attachment), so the lease is refreshed until the poll ends.
-  const stopKeepAlive = startLeaseKeepAlive(lease, owner);
-  try {
-    await pollLeased(poll, lease, owner);
-  } finally {
-    stopKeepAlive();
-    releaseLease(lease, owner);
+  // Without the account lease this session does not list the mailbox and does not touch the cursor. A session that lost the
+  // lease stops refreshing it, and tries again on its next poll.
+  if (!takeLease(lease, owner)) {
+    stopKeepAlive(lease, owner);
+    return;
   }
+  const key = keepAliveKey(lease, owner);
+  if (!keepAlives.has(key)) keepAlives.set(key, startLeaseKeepAlive(lease, owner));
+  await pollLeased(poll, lease, owner);
 }
 
 /** Takes the lease, or refreshes it when `owner` already holds it. A stale lease of a dead holder is replaced. */
@@ -220,11 +239,8 @@ async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner): 
   if (!holdsLease(lease, owner)) return;
   if (own?.lastUid !== plan.base.lastUid) writeCursor(file, plan.base);
   const fresh = envelopes.filter((envelope) => plan.fresh.includes(envelope.id)).sort((a, b) => a.id - b.id);
-  const claims = readClaims(claimsFile(poll.stateDir, poll.config.address));
   for (const envelope of fresh) {
-    // A mail that a live claim holds is handled by the session that holds it.
-    if (isClaimed(claims, { uid: envelope.id, uidValidity: envelope.uidValidity }, Date.now())) continue;
-    if (!takeLease(lease, owner)) {
+    if (!holdsLease(lease, owner)) {
       poll.log('mail lease lost: the next poll goes on from the cursor');
       return;
     }
@@ -430,7 +446,14 @@ function startPolling(ctx: ChannelSourceContext, config: EmailConfig, trigger: M
   };
   tick();
   const timer = setInterval(tick, config.pollMs);
-  ctx.signal.addEventListener('abort', () => clearInterval(timer), { once: true });
+  ctx.signal.addEventListener(
+    'abort',
+    () => {
+      clearInterval(timer);
+      releaseAccountLease(mailStateDir(), config.address);
+    },
+    { once: true },
+  );
 }
 
 /** True when OMC_EMAIL=1 asks for the mailbox source. The server registers it only then. */

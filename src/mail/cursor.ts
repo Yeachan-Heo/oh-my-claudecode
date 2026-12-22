@@ -7,8 +7,6 @@
  *   Message-ID (`mid:<id>`), or the push key for a push without one. Newest last, at most SEEN_LIMIT keys.
  * - `<account>.lease` is the poll lease of the account (channel-lease.ts). Only its holder lists the mailbox and moves
  *   the cursor, so two sessions on one account never hand over the same mail.
- * - `claims/<account>.json` holds the claims of the mail that is queued or running and not yet committed (see MailClaim).
- *   A claim expires CLAIM_TTL_MS after its last refresh, so a claim left by a dead session is released in time.
  * The files are written through a staged file, mode 0600.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -69,67 +67,6 @@ export function handledFile(stateDir: string, account: string): string {
 
 export function leaseFile(stateDir: string, account: string): string {
   return join(stateDir, `${account}.lease`);
-}
-
-/** A mail that a poll or a push holds from the moment its job is queued until the job commits. */
-export interface MailClaim {
-  /** UID of a polled mail. Absent for a push. */
-  uid?: number;
-  uidValidity?: number;
-  /** Message-ID of the mail, when it is known. */
-  messageId?: string;
-  /** Pid of the session that holds the claim. Only that session refreshes it. */
-  owner: number;
-  refreshedAt: number;
-}
-
-/** A claim lives this long after its last refresh: longer than the longest run (10 minutes), with a margin for queued mail. */
-export const CLAIM_TTL_MS = 20 * 60_000;
-/** How often a session refreshes its own claims while its queue has work. */
-export const CLAIM_REFRESH_MS = 60_000;
-
-export function claimsFile(stateDir: string, account: string): string {
-  return join(stateDir, 'claims', `${account}.json`);
-}
-
-export function readClaims(file: string): MailClaim[] {
-  let text: string;
-  try {
-    text = readFileSync(file, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
-  const parsed = JSON.parse(text) as { claims?: unknown };
-  if (!Array.isArray(parsed.claims)) return [];
-  return parsed.claims.filter(
-    (claim): claim is MailClaim =>
-      typeof claim === 'object' &&
-      claim !== null &&
-      typeof (claim as MailClaim).owner === 'number' &&
-      typeof (claim as MailClaim).refreshedAt === 'number',
-  );
-}
-
-/** Writes the claims that are still alive at `now`. */
-export function writeClaims(file: string, claims: readonly MailClaim[], now: number): void {
-  writeJsonFile(file, { claims: claims.filter((claim) => now - claim.refreshedAt < CLAIM_TTL_MS) });
-}
-
-/** True when a live claim holds the mail with this UID (in this UIDVALIDITY) or with this Message-ID. */
-export function isClaimed(
-  claims: readonly MailClaim[],
-  mail: { uid?: number; uidValidity?: number; messageId?: string },
-  now: number,
-): boolean {
-  return claims.some(
-    (claim) =>
-      now - claim.refreshedAt < CLAIM_TTL_MS &&
-      ((mail.uid !== undefined &&
-        claim.uid === mail.uid &&
-        (claim.uidValidity ?? null) === (mail.uidValidity ?? null)) ||
-        (mail.messageId !== undefined && claim.messageId === mail.messageId)),
-  );
 }
 
 export function readCursor(file: string): MailCursor | undefined {
