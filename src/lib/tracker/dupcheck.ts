@@ -60,6 +60,8 @@ export interface DupcheckInput extends Draft {
 export interface DupcheckOptions {
   run: GhRunner;
   model?: LogisticModel;
+  /** Repository to search, as `owner/name` or `host/owner/name`; the repository of the working directory when absent. */
+  repo?: string;
 }
 
 const CORPUS_LIMIT = 50;
@@ -93,7 +95,7 @@ export async function dupcheck(input: DupcheckInput, options: DupcheckOptions): 
 async function triage(input: DupcheckInput, options: DupcheckOptions): Promise<DupcheckResult> {
   const { run, model } = options;
   const epistemic: Epistemic = model ? 'calibrated' : 'uncalibrated';
-  const repo = await repoName(run);
+  const repo = options.repo ?? (await repoName(run));
   const keywords = [...new Set(tokenize(input.title))];
   if (keywords.length === 0) return { verdict: 'none', epistemic, items: [] };
 

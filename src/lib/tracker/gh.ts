@@ -49,6 +49,7 @@ const ISSUE_FIELDS = 'number,title,body,state,labels,url';
 const PULL_FIELDS = 'number,title,body,url';
 const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
 const HOST_PATTERN = /^[\w.-]+(?::\d+)?$/;
+const REPO_ARG_PATTERN = /^(?:[\w.-]+(?::\d+)?\/)?[\w.-]+\/[\w.-]+$/;
 
 export const defaultGhRunner: GhRunner = async (args) => {
   try {
@@ -86,6 +87,12 @@ export async function repoName(run: GhRunner): Promise<string> {
     throw new GhError(`gh repo view returned "${String(nameWithOwner)}" on host "${host}"`);
   }
   return `${host}/${nameWithOwner}`;
+}
+
+/** A repository named on the command line, as `owner/name` or `host/owner/name`. Returned as given; anything else throws. */
+export function parseRepoArg(value: string): string {
+  if (!REPO_ARG_PATTERN.test(value)) throw new Error(`not a repository: ${value} (use owner/name or host/owner/name)`);
+  return value;
 }
 
 function issueFrom(value: unknown): IssueRecord | undefined {

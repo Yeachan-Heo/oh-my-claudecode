@@ -1,7 +1,7 @@
 /**
  * `omc tracker`: triage of a draft issue against the repository's issues, read with gh. Off unless OMC_TRACKER=1.
  *
- *   omc tracker dupcheck --title <text> --body-file <file> [--frames <file>] [--component <name>] [--path <path>] [--json]
+ *   omc tracker dupcheck --title <text> --body-file <file> [--frames <file>] [--component <name>] [--path <path>] [--repo <owner/name>] [--json]
  *   omc tracker calibrate                 fit the duplicate verdict to issues labelled duplicate (.omc/tracker/fit.json)
  *   omc tracker bisect --good <ref> --bad <ref> [--frames <file>] [--component <name>] [--json]
  *
@@ -15,7 +15,7 @@ import { resolve } from 'path';
 import { BISECT_LABEL, rankCandidates, type BisectCandidate } from '../../lib/tracker/bisect.js';
 import { calibrate, loadModel, type LogisticModel } from '../../lib/tracker/calibrate.js';
 import { dupcheck, type DupcheckInput, type DupcheckResult } from '../../lib/tracker/dupcheck.js';
-import { GH_INSTALL_HINT, GhMissingError, defaultGhRunner, type GhRunner } from '../../lib/tracker/gh.js';
+import { GH_INSTALL_HINT, GhMissingError, defaultGhRunner, parseRepoArg, type GhRunner } from '../../lib/tracker/gh.js';
 
 export const TRACKER_SWITCH = 'OMC_TRACKER';
 
@@ -45,6 +45,7 @@ export interface DupcheckCliOptions {
   frames?: string;
   component?: string;
   path?: string;
+  repo?: string;
   json?: boolean;
 }
 
@@ -82,7 +83,9 @@ function renderText(result: DupcheckResult): string {
 export async function runDupcheckCommand(options: DupcheckCliOptions, deps: TrackerDeps): Promise<CliResult> {
   if (!trackerSwitchOn(deps.env)) return SWITCH_OFF;
   let input: DupcheckInput;
+  let repo: string | undefined;
   try {
+    repo = options.repo === undefined ? undefined : parseRepoArg(options.repo);
     input = {
       title: options.title,
       body: readFileSync(resolve(deps.cwd, options.bodyFile), 'utf8'),
@@ -99,7 +102,7 @@ export async function runDupcheckCommand(options: DupcheckCliOptions, deps: Trac
   } catch (error) {
     return { exitCode: 1, stdout: '', stderr: `omc tracker dupcheck: ${message(error)}\n` };
   }
-  const result = await dupcheck(input, { run: deps.run, model });
+  const result = await dupcheck(input, { run: deps.run, model, repo });
   return {
     exitCode: exitCodeOf(result),
     stdout: options.json ? `${JSON.stringify(result, null, 2)}\n` : renderText(result),
@@ -134,11 +137,11 @@ export async function runBisectCommand(options: BisectCliOptions, deps: Omit<Tra
   if (!trackerSwitchOn(deps.env)) return SWITCH_OFF;
   try {
     const frames = options.frames ? readLines(resolve(deps.cwd, options.frames)) : [];
-    const candidates = await rankCandidates({ cwd: deps.cwd, good: options.good, bad: options.bad, frames, component: options.component });
+    const result = await rankCandidates({ cwd: deps.cwd, good: options.good, bad: options.bad, frames, component: options.component });
     return {
       exitCode: 0,
-      stdout: options.json ? `${JSON.stringify({ label: BISECT_LABEL, candidates }, null, 2)}\n` : renderBisect(candidates),
-      stderr: '',
+      stdout: options.json ? `${JSON.stringify({ label: BISECT_LABEL, ...result }, null, 2)}\n` : renderBisect(result.candidates),
+      stderr: result.warning ? `${result.warning}\n` : '',
     };
   } catch (error) {
     return { exitCode: 1, stdout: '', stderr: `omc tracker bisect: ${message(error)}\n` };
@@ -163,6 +166,7 @@ export function trackerCommand(): Command {
     .option('--frames <file>', 'stack frames, one per line, most important first')
     .option('--component <name>', 'component name (a label or a word in the issue)')
     .option('--path <path>', 'path the fix would change')
+    .option('--repo <owner/name>', 'repository to search (owner/name or host/owner/name); default: the one in the working directory')
     .option('--json', 'print the result as JSON')
     .action(async (options: DupcheckCliOptions) => {
       emit(await runDupcheckCommand(options, { cwd: process.cwd(), env: process.env, run: defaultGhRunner }));

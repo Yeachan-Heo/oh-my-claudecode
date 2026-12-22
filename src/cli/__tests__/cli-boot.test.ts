@@ -69,8 +69,8 @@ describe('CLI runtime boot', () => {
   });
 });
 
-describe('scheduled-cron and plans command switches', () => {
-  const SWITCHES = ['OMC_CRON', 'OMC_PLANS'] as const;
+describe('scheduled-cron, plans and tracker command switches', () => {
+  const SWITCHES = ['OMC_CRON', 'OMC_PLANS', 'OMC_TRACKER'] as const;
   const saved = new Map<string, string | undefined>();
 
   beforeEach(() => {
@@ -99,6 +99,7 @@ describe('scheduled-cron and plans command switches', () => {
     const names = await commandNames({});
     expect(names).not.toContain('cron');
     expect(names).not.toContain('plans');
+    expect(names).not.toContain('tracker');
   });
 
   it('registers cron only when OMC_CRON is exactly 1', async () => {
@@ -111,6 +112,11 @@ describe('scheduled-cron and plans command switches', () => {
     expect(await commandNames({ OMC_PLANS: '1' })).toEqual(expect.arrayContaining(['plans']));
     expect(await commandNames({ OMC_PLANS: '1' })).not.toContain('cron');
     expect(await commandNames({ OMC_PLANS: '0' })).not.toContain('plans');
+  });
+
+  it('registers tracker only when OMC_TRACKER is exactly 1', async () => {
+    expect(await commandNames({ OMC_TRACKER: '1' })).toContain('tracker');
+    expect(await commandNames({ OMC_TRACKER: '0' })).not.toContain('tracker');
   });
 });
 
