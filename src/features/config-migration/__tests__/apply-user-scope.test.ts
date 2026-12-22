@@ -140,18 +140,20 @@ describe('config migration user scope', () => {
   };
 
   /**
-   * Applies from Codex with --overwrite over two existing files, and kills the process on the second file write. Returns what the
-   * checks need: the file writes in apply order, the bytes they replaced, the targets before apply, and the manifest path.
+   * Applies from Codex with --overwrite over three existing files, and makes the write of file `failAt` fail; with `crash`, that failure
+   * is a process death. Returns what the checks need: the file writes in apply order, the bytes they replaced, the targets before apply,
+   * and the manifest path.
    */
-  const applyKilledInFileWrites = () => {
+  const applyFailedInFileWrites = (failAt = 1, crash = true) => {
     mkdirSync(join(codexDir, 'prompts'), { recursive: true });
     writeFileSync(join(codexDir, 'prompts', 'review.md'), '---\ndescription: Review\n---\n\nBody\n');
+    writeFileSync(join(codexDir, 'prompts', 'ship.md'), '---\ndescription: Ship\n---\n\nBody\n');
     writeFileSync(join(codexDir, 'AGENTS.md'), '# Codex rules\n');
     const fileWrites = () => buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot }).items
       .filter(item => item.kind !== 'mcp')
       .flatMap(item => item.writes ?? []);
     const probe = fileWrites();
-    expect(probe).toHaveLength(2);
+    expect(probe).toHaveLength(3);
     for (const write of probe) {
       mkdirSync(dirname(write.path), { recursive: true });
       writeFileSync(write.path, 'old contents\n');
@@ -161,8 +163,8 @@ describe('config migration user scope', () => {
 
     const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot });
     const writes = plan.items.filter(item => item.kind !== 'mcp').flatMap(item => item.writes ?? []);
-    writeFault.path = writes[1].path;
-    writeFault.crash = true;
+    writeFault.path = writes[failAt].path;
+    writeFault.crash = crash;
     const id = idOfFailedApply(() => applyMigrationPlan(plan, { overwrite: true }));
     writeFault.path = null;
     writeFault.crash = false;
@@ -911,9 +913,41 @@ describe('config migration user scope', () => {
     expect(text).not.toContain('apply did not finish');
   });
 
+  // An apply with no MCP servers writes only files: the manifest written ahead of the file writes is the only record of the first file.
+  it('writes the manifest ahead of the file writes, so a process killed on the second file leaves a record for the first', () => {
+    writeFileSync(codexPath, 'model = "gpt-5"\n');
+    const { id, writes, old, before, manifestPath } = applyFailedInFileWrites(1, true);
+    expect(readFileSync(writes[0].path).toString()).toBe(writes[0].content.toString());
+    expect(readJson(manifestPath).files.map((file: { path: string }) => file.path)).toEqual(writes.map(write => write.path));
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(readFileSync(writes[0].path)).toEqual(old[0]);
+    expect(readFileSync(writes[1].path)).toEqual(old[1]);
+    expect(targets()).toEqual(before);
+    expect(existsSync(manifestPath)).toBe(false);
+  });
+
+  // An apply that fails on the second file and whose process lives on records only the files whose write began: the third is left out.
+  it('records no file after the one whose write failed, when the process lives on after an apply that failed in the file phase', () => {
+    writeFileSync(codexPath, 'model = "gpt-5"\n');
+    const { id, writes, old, manifestPath } = applyFailedInFileWrites(1, false);
+    expect(readFileSync(writes[0].path).toString()).toBe(writes[0].content.toString());
+    expect(readJson(manifestPath).files.map((file: { path: string }) => file.path)).toEqual([writes[0].path, writes[1].path]);
+
+    const result = rollbackMigration(id, testRoot);
+
+    expect(result.refused).toEqual([]);
+    expect(readFileSync(writes[0].path)).toEqual(old[0]);
+    expect(readFileSync(writes[1].path)).toEqual(old[1]);
+    expect(readFileSync(writes[2].path)).toEqual(old[2]);
+    expect(existsSync(manifestPath)).toBe(false);
+  });
+
   // A process killed between two file writes: the first file was overwritten, and rollback puts its bytes back.
   it('restores a file apply overwrote before the process died, from the record the manifest held ahead of the file writes', () => {
-    const { id, writes, old, before, manifestPath } = applyKilledInFileWrites();
+    const { id, writes, old, before, manifestPath } = applyFailedInFileWrites();
     expect(readFileSync(writes[0].path).toString()).toBe(writes[0].content.toString());
     expect(readFileSync(writes[1].path)).toEqual(old[1]);
     expect(readJson(manifestPath).files.map((file: { path: string }) => file.path)).toEqual(writes.map(write => write.path));
@@ -929,7 +963,7 @@ describe('config migration user scope', () => {
 
   // The manifest is written again once the sync has read the targets; a process that dies in the file phase keeps that copy.
   it('keeps userAfter in the manifest when the process dies in the file phase, and rollback puts the four targets back', () => {
-    const { id, before, manifestPath } = applyKilledInFileWrites();
+    const { id, before, manifestPath } = applyFailedInFileWrites();
     expect(readJson(manifestPath)).toHaveProperty('userAfter');
 
     const result = rollbackMigration(id, testRoot);

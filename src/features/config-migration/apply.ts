@@ -406,16 +406,18 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
     }
   }
   const written: AppliedItem[] = [];
+  // The files whose write began. Only their records go into a manifest written after a failure.
+  const started = new Set<string>();
   // Set only once the user-scope targets have been read after the sync; see captureUserAfter.
   let userAfter: UserAfter | undefined;
-  const manifestOf = (): Manifest => ({
+  const manifestOf = (fileRecords: FileRecord[] = files): Manifest => ({
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     id,
     createdAt: new Date().toISOString(),
     from: plan.from,
     scope: plan.scope,
     servers,
-    files,
+    files: fileRecords,
     ...(userAfter ? { userAfter } : {}),
   });
 
@@ -480,15 +482,17 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
         const beforeMode = fileModeBefore.get(write.path) ?? null;
         // The source's mode when it has one, else the target's own: a rewritten file keeps the mode it had.
         const mode = write.mode ?? beforeMode ?? undefined;
+        started.add(write.path);
         atomicWriteFileSync(write.path, write.content);
         if (mode !== undefined) chmodSync(write.path, mode);
       }
       written.push(toApplied(item));
     }
   } catch (error) {
-    // What was written stays in place. The manifest records it, so rollback can undo it; the id is named in the error.
+    // What was written stays in place. The manifest records it, so rollback can undo it; the id is named in the error. A file after the
+    // one that failed was never touched, so it gets no record: another apply may write it before this migration is rolled back.
     try {
-      atomicWriteJsonSync(manifestPath, manifestOf());
+      atomicWriteJsonSync(manifestPath, manifestOf(files.filter(file => file.kind === 'mcp-config' || started.has(file.path))));
     } catch {
       // the original failure is the one to report
     }
