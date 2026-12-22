@@ -157,11 +157,12 @@ export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir })
     state.snapshots = [...snapshots, key];
     writeState(path, state);
 
-    // Every agent's first write of a turn gets a point, also when the tree did not change, so --turn finds the turn.
+    // Every agent's first write of a turn is recorded. An unchanged tree writes no point: the turn's alias names the session's
+    // newest point, so --turn still finds the state the turn started from.
     const checkpoint = await import(CHECKPOINT_MODULE.href);
     // The session is part of the label: turn numbers count per session.
     const label = `auto t${state.turn} ${sessionId}/${agent}: ${state.prompt}`;
-    checkpoint.createCheckpoint(cwd, label, { shadowFallback: true, timeoutMs: SNAPSHOT_TIMEOUT_MS });
+    checkpoint.recordTurnPoint(cwd, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: SNAPSHOT_TIMEOUT_MS });
     checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
   });
 }
