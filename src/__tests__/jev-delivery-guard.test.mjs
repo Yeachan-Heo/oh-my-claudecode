@@ -371,7 +371,7 @@ function writeFixture() {
     row('d9', NOW - 3 * HOUR), // no agent found
     row(null, NOW - 3 * HOUR), // no tool_use_id: skipped
     row('s1', NOW - 3 * HOUR, { mode: 'shadow' }), // shadow mode: skipped
-    row('p1', NOW - 3 * HOUR, { point: 'model-routing' }), // other point: skipped
+    row('p1', NOW - 3 * HOUR, { point: 'session-routing' }), // other point: skipped
     row('old', NOW - 30 * HOUR), // outside the window
     row('fresh', NOW - 30 * 1000), // too young to have an agent
     'not json "model-routing" "active"',
