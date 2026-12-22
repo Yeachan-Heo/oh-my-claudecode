@@ -835,6 +835,16 @@ wiki_graph(op="traverse", from="alice", hops=2)
 
 Without `verdicts`, returns a deterministic sample of up to 50 relations with their evidence quotes. Call again with one `{id, correct}` per sampled id; the precision goes to `log.md`, and anything below 90% is marked `below target`.
 
+### Graph mode (`OMC_WIKI_GRAPH=1`)
+
+Set `OMC_WIKI_GRAPH=1` when the MCP server starts to enable typed relations between wiki pages. The graph works only for a wiki whose `.omc/wiki/SCHEMA.md` has a `## Relations` section: a table with `Relation`, `From (tag)`, `To (tag)` and `Notes` columns. Relation names are uppercase; `RELATED_TO` is rejected.
+
+`wiki_ingest` then takes a `relations` argument. Each relation needs a `rel` from the table, a `to` page, and an `evidence` quote that appears in the content. A relation that fails a check is not stored, and the page is saved without it. Without the switch the tool has no `relations` argument, and an extra argument is dropped without a notice. With the switch on and no Relations section in the schema, relations are ignored and the result says `graph mode off`.
+
+```
+wiki_ingest(title="Alice", content="Alice wrote the billing retry logic.", tags=["person"], category="reference", sources=["session-12"], relations=[{"rel": "CONTRIBUTED_TO", "to": "billing", "evidence": "Alice wrote the billing retry logic"}])
+```
+
 #### `wiki_merge`
 
 `wiki_merge` lists duplicate candidates with their evidence and a confidence; it changes nothing and takes no arguments besides `workingDirectory`. Merging is not available in this build.

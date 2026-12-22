@@ -38,53 +38,32 @@ const LOG_FILE = 'log.md';
 const ENVIRONMENT_FILE = 'environment.md';
 /** Graph schema. */
 export const SCHEMA_FILE = 'SCHEMA.md';
-const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE]);
-
-/**
- * Whether filename is the graph schema file. SCHEMA.md is. A name that differs only in case is the same file on Windows
- * and default macOS file systems, so it is refused too there. On a case-sensitive file system it is a page of its own,
- * and stays one: the check compares the files, not the names.
- */
-function isSchemaFile(wikiDir: string, filename: string): boolean {
-  if (filename === SCHEMA_FILE) return true;
-  if (filename.toLowerCase() !== SCHEMA_FILE.toLowerCase()) return false;
-  return isSameFile(join(wikiDir, SCHEMA_FILE), join(wikiDir, filename));
-}
-
-function isSameFile(first: string, second: string): boolean {
-  try {
-    const a = statSync(first);
-    const b = statSync(second);
-    return a.dev === b.dev && a.ino === b.ino;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Whether filename is the graph schema file. SCHEMA.md is. A name that differs only in case is the same file on Windows
- * and default macOS file systems, so it is refused too there. On a case-sensitive file system it is a page of its own,
- * and stays one: the check compares the files, not the names.
- */
-function isSchemaFile(wikiDir: string, filename: string): boolean {
-  if (filename === SCHEMA_FILE) return true;
-  if (filename.toLowerCase() !== SCHEMA_FILE.toLowerCase()) return false;
-  return isSameFile(join(wikiDir, SCHEMA_FILE), join(wikiDir, filename));
-}
-
-function isSameFile(first: string, second: string): boolean {
-  try {
-    const a = statSync(first);
-    const b = statSync(second);
-    return a.dev === b.dev && a.ino === b.ino;
-  } catch {
-    return false;
-  }
-}
+const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE, SCHEMA_FILE]);
 
 /** True for a file name that holds a wiki page: a `.md` file that is not reserved. */
 export function isPageFilename(filename: string): boolean {
   return filename.endsWith('.md') && !RESERVED_FILES.has(filename);
+}
+
+/**
+ * Whether filename is the graph schema file. SCHEMA.md is. A name that differs only in case is the same file on Windows
+ * and default macOS file systems, so it is refused too there. On a case-sensitive file system it is a page of its own,
+ * and stays one: the check compares the files, not the names.
+ */
+function isSchemaFile(wikiDir: string, filename: string): boolean {
+  if (filename === SCHEMA_FILE) return true;
+  if (filename.toLowerCase() !== SCHEMA_FILE.toLowerCase()) return false;
+  return isSameFile(join(wikiDir, SCHEMA_FILE), join(wikiDir, filename));
+}
+
+function isSameFile(first: string, second: string): boolean {
+  try {
+    const a = statSync(first);
+    const b = statSync(second);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
 }
 
 // ============================================================================
