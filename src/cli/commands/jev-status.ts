@@ -18,7 +18,7 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
-import { NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
+import { parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
 import {
   jevEnvironment,
   readJevLiveState,
@@ -27,8 +27,7 @@ import {
   type JevPointState,
   type JevSettingsFile,
 } from '../../hooks/jev/live-state.js';
-import { JUDGMENT_POINTS } from '../../hooks/jev/points.js';
-import { JEV_POINTS } from '../../../scripts/lib/jev-points.mjs';
+import { JEV_POINTS, JEV_POINT_NAMES } from '../../../scripts/lib/jev-points.mjs';
 import type { JevPointStatus as RegistryStatus } from '../../../scripts/lib/jev-points.mjs';
 
 /** The fields of the judgment-point registry this command reads; `JEV_POINTS` has them. */
@@ -98,10 +97,9 @@ const ROTATED_SHADOW_LOG = /^shadow-(\d{8}-\d{6})-\d+\.jsonl$/;
 
 type LogRow = Record<string, unknown>;
 
-/** Every judgment point: the declared ones, then the named-only points of OMC_JEV. */
+/** Every judgment point of the registry, the named-only ones included. */
 export function jevPointNames(): string[] {
-  const declared = Object.keys(JUDGMENT_POINTS);
-  return [...declared, ...[...NAMED_ONLY_POINTS].filter((name) => !declared.includes(name))];
+  return [...JEV_POINT_NAMES];
 }
 
 /**

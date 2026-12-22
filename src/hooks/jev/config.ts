@@ -14,7 +14,6 @@
  *   A key or a literal loopback endpoint is still required. No profile enables active.
  * - OMC_JEV_TIMEOUT_MS: per-call timeout, default 2000 (measured single-question
  *   round-trips are 465-605 ms, so a sub-second default degrades every call)
- * - OMC_JEV_MAX_REQUESTS: per-process request cap (0/absent = unlimited)
  * - OMC_JEV_BREAKER=1: circuit breaker shared by every process of the machine
  *   (opt-in; read by scripts/lib/jev-breaker.mjs, not parsed here)
  * - OMC_JEV_MAX_RPM: requests per UTC minute for the machine, by point
@@ -56,7 +55,7 @@
 
 import { join } from 'node:path';
 
-import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from '../../../scripts/lib/jev-points.mjs';
+import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, profilePoints } from '../../../scripts/lib/jev-points.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { JEV_MODEL } from './client.js';
@@ -64,10 +63,7 @@ import { JEV_MODEL } from './client.js';
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 
 const DEFAULT_TIMEOUT_MS = 2000;
-const DEFAULT_EXCERPT_CHARS = 200;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-const BYTES_PER_MB = 1024 * 1024;
-const MAX_LOG_MB = Math.floor(Number.MAX_SAFE_INTEGER / BYTES_PER_MB);
 
 /** Points currently promoted to active. Empty until the promotion ticket (07). */
 export const ACTIVATED_POINTS: ReadonlySet<string> = new Set<string>();
@@ -99,19 +95,10 @@ export interface JevConfig {
   /** Whether `profile` names a known profile. An unknown one adds no points. */
   profileKnown: boolean;
   timeoutMs: number;
-  /** 0 = unlimited. */
-  maxRequests: number;
-  excerptChars: number;
-  /** OMC_JEV_EXCERPT_CHARS_<POINT> overrides, keyed by the upper-cased variable suffix. */
-  pointExcerptChars: Readonly<Record<string, number>>;
   endpoint: string;
   /** Model named in the request body (OMC_JEV_MODEL, trimmed; default the `jev-latest` alias). */
   model: string;
   logDir: string;
-  /** Rotation limit of each log file in bytes (OMC_JEV_LOG_MAX_MB); 0 = no rotation. */
-  logMaxBytes: number;
-  /** OMC_JEV_LOG_CONTEXT=1: call ids in log lines, first-question `jev` (isJevLogContextEnabled). */
-  logContext: boolean;
 }
 
 /**
@@ -201,32 +188,13 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
  * default; the Jev commands pass a sink that checks the notice against the API key.
  */
 export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (message: string) => void): JevConfig {
-  const pointExcerptChars: Record<string, number> = {};
-  for (const [key, value] of Object.entries(env)) {
-    const match = /^OMC_JEV_EXCERPT_CHARS_([A-Z0-9_]+)$/.exec(key);
-    const parsed = match ? positiveInt(value, 0) : 0;
-    if (match && parsed > 0) pointExcerptChars[match[1]] = parsed;
-  }
   return {
     ...parseJevCore(env),
     timeoutMs: positiveInt(env.OMC_JEV_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, MAX_TIMER_DELAY_MS),
-    maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
-    excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
-    pointExcerptChars,
     model: (env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL,
     logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
-    logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
-    logContext: isJevLogContextEnabled(env),
   };
 }
-
-/**
- * Points whose state needs more than the global default to be judged at all.
- * model-routing judges the work behind the task, which 200 characters hide.
- * The values are the registry's (scripts/lib/jev-points.mjs), which
- * scripts/jev-resolve.mjs reads as well.
- */
-export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 
 /**
  * OMC_JEV_LOG_CONTEXT=1 (or `true`): shadow-log lines carry the ids of the
