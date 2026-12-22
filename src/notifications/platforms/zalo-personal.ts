@@ -1,13 +1,13 @@
 /**
  * Zalo personal-account adapter over zca-js, an unofficial client for the personal Zalo API. It is optional: the package
  * is an optionalDependency and is loaded only when OMC_ZALO_PERSONAL=1. The session credentials are kept under
- * OMC_ZALO_PERSONAL_AUTH_DIR (default: the OMC state directory); the first run pairs with a QR code printed to the
- * terminal. Inbound: user and group messages with text from allowed senders. Outbound: text to OMC_ZALO_PERSONAL_HOME_CHANNEL
+ * OMC_ZALO_PERSONAL_AUTH_DIR (default: the OMC state directory); the first run pairs with a QR code, written to qr.png
+ * in that directory (owner-only) and logged by path. Inbound: user and group messages with text from allowed senders. Outbound: text to OMC_ZALO_PERSONAL_HOME_CHANNEL
  * (a thread id), with the thread type set by OMC_ZALO_PERSONAL_HOME_TYPE ("user" or "group", default "user").
  * zca-js is not an official Zalo API; the account can be restricted for automation, and this is stated in the setup notes.
  */
 
-import { mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
@@ -38,10 +38,15 @@ export interface ZcaModule {
   ThreadType: { User: number; Group: number };
 }
 
-/** The zca-js login-QR event that carries the session credentials (LoginQRCallbackEventType.GotLoginInfo). */
+/**
+ * The zca-js login-QR events the adapter uses: the code to scan (QRCodeGenerated, 0; data.image is the PNG as base64,
+ * without its data-URL prefix), an expired code (QRCodeExpired, 1; actions.retry asks for a new one) and the session
+ * credentials (GotLoginInfo, 4).
+ */
 export interface LoginEvent {
   type: number;
-  data?: StoredCredentials;
+  data?: { image: string } | StoredCredentials | null;
+  actions?: { retry: () => unknown };
 }
 
 /** What zca-js needs to log in again without a QR scan: the device id, the cookie jar and the user agent. */
@@ -51,11 +56,14 @@ export interface StoredCredentials {
   userAgent: string;
 }
 
+const QR_GENERATED = 0;
+const QR_EXPIRED = 1;
 const QR_GOT_LOGIN_INFO = 4;
 
 export interface ZcaApi {
   listener: {
     on(event: "message", handler: (message: unknown) => void): void;
+    on(event: "error", handler: (error: unknown) => void): void;
     start(options?: { retryOnClose?: boolean }): void;
     stop(): void;
   };
@@ -98,14 +106,28 @@ function credentialsFile(settings: ZaloPersonalSettings): string {
   return join(settings.authDir, "credentials.json");
 }
 
+/** The pairing QR code: written while a pairing waits for the scan, removed when the pairing ends. */
+function qrCodeFile(settings: ZaloPersonalSettings): string {
+  return join(settings.authDir, "qr.png");
+}
+
 /** Pairs by QR code once and stores the credentials that the login event reports. */
 async function pair(settings: ZaloPersonalSettings, zca: ZcaModule, log: (message: string) => void): Promise<ZcaApi> {
   const zalo = new zca.Zalo({});
+  const qrFile = qrCodeFile(settings);
   let credentials: StoredCredentials | undefined;
-  const api = await zalo.loginQR({}, (event) => {
-    if (event.type === 0) log("Zalo personal: scan the QR code with the Zalo app to pair this session");
-    if (event.type === QR_GOT_LOGIN_INFO && event.data) credentials = event.data;
-  });
+  const api = await zalo.loginQR({}, (event: LoginEvent) => {
+    if (event.type === QR_GENERATED && event.data && "image" in event.data) {
+      mkdirSync(settings.authDir, { recursive: true, mode: 0o700 });
+      writeFileSync(qrFile, Buffer.from(event.data.image, "base64"), { mode: 0o600 });
+      log(`Zalo personal: scan the QR code in ${qrFile} with the Zalo app to pair this session`);
+    }
+    if (event.type === QR_EXPIRED) {
+      log("Zalo personal: the QR code expired; requesting a new one");
+      event.actions?.retry();
+    }
+    if (event.type === QR_GOT_LOGIN_INFO && event.data && !("image" in event.data)) credentials = event.data;
+  }).finally(() => rmSync(qrFile, { force: true }));
   if (!credentials) throw new Error("Zalo login did not report credentials");
   const file = credentialsFile(settings);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -133,6 +155,8 @@ export async function runZaloPersonalInbound(options: {
   const api = existsSync(credentialsFile(settings))
     ? await loginWithStored(settings, zca)
     : await pair(settings, zca, log);
+  // An 'error' event with no listener is thrown by the emitter and would end the daemon; the error is logged instead.
+  api.listener.on("error", (error) => log(`WARN: Zalo personal listener error: ${String(error)}`));
   api.listener.on("message", (payload) => {
     const message = zaloPersonalInbound(payload as RawZaloMessage);
     if (message && senderAllowed(message.senderId)) void onMessage(message);

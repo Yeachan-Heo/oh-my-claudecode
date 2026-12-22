@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -166,24 +167,36 @@ interface FakeZca {
   loginCalls: unknown[];
   qrCalls: number;
   messageHandler?: (message: unknown) => void;
+  /** The fake listener: an EventEmitter, as zca-js's Listener is, so an unhandled 'error' throws. */
+  listener: EventEmitter;
+  /** Runs after the QR code is reported, while the adapter's file is in place. */
+  afterQr?: () => void;
   sent: Array<{ text: string; threadId: string; type: number | undefined }>;
   started: number;
   stopped: number;
 }
 
-function fakeZca(qrCredentials = { imei: "imei-1", cookie: [], userAgent: "ua" }): FakeZca {
+const QR_IMAGE = Buffer.from("fake-qr-png").toString("base64");
+
+function fakeZca(
+  qrCredentials = { imei: "imei-1", cookie: [], userAgent: "ua" },
+  options: { expireFirst?: boolean } = {},
+): FakeZca {
+  const emitter = new EventEmitter();
   const state: FakeZca = {
     module: undefined as unknown as ZcaModule,
     loginCalls: [],
     qrCalls: 0,
+    listener: emitter,
     sent: [],
     started: 0,
     stopped: 0,
   };
   const api = {
     listener: {
-      on: (_event: "message", handler: (message: unknown) => void) => {
-        state.messageHandler = handler;
+      on: (event: string, handler: (...args: never[]) => void) => {
+        if (event === "message") state.messageHandler = handler as (message: unknown) => void;
+        emitter.on(event, handler);
       },
       start: () => {
         state.started++;
@@ -200,9 +213,17 @@ function fakeZca(qrCredentials = { imei: "imei-1", cookie: [], userAgent: "ua" }
   state.module = {
     Zalo: class {
       constructor(_options?: Record<string, unknown>) {}
-      async loginQR(_options?: Record<string, unknown>, callback?: (event: unknown) => unknown) {
+      async loginQR(loginOptions?: Record<string, unknown>, callback?: (event: unknown) => unknown): Promise<unknown> {
         state.qrCalls++;
-        callback?.({ type: 0, data: { code: "qr" } });
+        callback?.({ type: 0, data: { image: QR_IMAGE }, actions: { saveToFile: async () => undefined, retry: () => undefined, abort: () => undefined } });
+        state.afterQr?.();
+        if (options.expireFirst && state.qrCalls === 1) {
+          // The first code expires and waits for the adapter's retry; the retried login is the result of this one.
+          await new Promise<void>((resolve) => {
+            callback?.({ type: 1, data: null, actions: { retry: () => resolve(), abort: () => undefined } });
+          });
+          return this.loginQR(loginOptions, callback);
+        }
         callback?.({ type: 4, data: qrCredentials });
         return api;
       }
@@ -325,6 +346,81 @@ describe("zalo personal session (fake zca-js)", () => {
     const result = await sendZaloPersonal({ event: "session-stop", sessionId: "s", message: "x" } as never, env, async () => fakeZca().module);
     expect(result.success).toBe(false);
     expect(result.error).toContain("not paired");
+  });
+});
+
+describe("zalo personal pairing and listener errors (fake zca-js)", () => {
+  it("writes the pairing QR to an owner-only file in the auth directory, logs its path and removes it after pairing", async () => {
+    const authDir = join(dir, "zalo-qr-file");
+    const fake = fakeZca();
+    const seen: { file?: string; fileMode?: number; dirMode?: number } = {};
+    fake.afterQr = () => {
+      seen.file = readFileSync(join(authDir, "qr.png"), "utf-8");
+      seen.fileMode = statSync(join(authDir, "qr.png")).mode & 0o777;
+      seen.dirMode = statSync(authDir).mode & 0o777;
+    };
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const run = runZaloPersonalInbound({
+      settings: zaloPersonalSettings({ OMC_ZALO_PERSONAL_AUTH_DIR: authDir }),
+      onMessage: noop,
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      senderAllowed: () => true,
+      loadModule: async () => fake.module,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    controller.abort();
+    await run;
+    expect(seen.file).toBe("fake-qr-png");
+    expect(seen.fileMode).toBe(0o600);
+    expect(seen.dirMode).toBe(0o700);
+    expect(logs.some((line) => line.includes(join(authDir, "qr.png")))).toBe(true);
+    expect(logs.some((line) => line.includes(QR_IMAGE))).toBe(false);
+    expect(existsSync(join(authDir, "qr.png"))).toBe(false);
+  });
+
+  it("asks for a new code when the first one expires and pairs with the second", async () => {
+    const authDir = join(dir, "zalo-expired");
+    const fake = fakeZca(undefined, { expireFirst: true });
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const run = runZaloPersonalInbound({
+      settings: zaloPersonalSettings({ OMC_ZALO_PERSONAL_AUTH_DIR: authDir }),
+      onMessage: noop,
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      senderAllowed: () => true,
+      loadModule: async () => fake.module,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    controller.abort();
+    void run;
+    expect(fake.qrCalls).toBe(2);
+    expect(logs.some((line) => line.includes("expired"))).toBe(true);
+    expect((JSON.parse(readFileSync(join(authDir, "credentials.json"), "utf-8")) as { imei: string }).imei).toBe("imei-1");
+  });
+
+  it("logs a listener error and keeps the session running", async () => {
+    const authDir = join(dir, "zalo-listener-error");
+    const fake = fakeZca();
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const run = runZaloPersonalInbound({
+      settings: zaloPersonalSettings({ OMC_ZALO_PERSONAL_AUTH_DIR: authDir }),
+      onMessage: noop,
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      senderAllowed: () => true,
+      loadModule: async () => fake.module,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    fake.listener.emit("error", new Error("socket reset"));
+    expect(logs.some((line) => line.includes("socket reset"))).toBe(true);
+    expect(fake.stopped).toBe(0);
+    controller.abort();
+    await run;
+    expect(fake.stopped).toBe(1);
   });
 });
 
