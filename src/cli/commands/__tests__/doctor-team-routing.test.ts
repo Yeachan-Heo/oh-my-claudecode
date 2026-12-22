@@ -218,6 +218,7 @@ describe('team worker permission posture', () => {
 
   beforeEach(() => {
     mocks.loadConfig.mockReset();
+    mocks.loadConfig.mockReturnValue(configWithProviders([]));
     mocks.probeTeamCli.mockReset();
     mocks.probeTeamCli.mockReturnValue({ found: true, path: '/opt/x', version: 'x 1.0.0' });
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -255,6 +256,7 @@ describe('team worker permission posture', () => {
   it('prints the posture line in the human output', async () => {
     mocks.loadConfig.mockReturnValue(configWithProviders(['gemini', 'grok']));
     process.env.OMC_TEAM_WORKER_PERMISSIONS = 'guarded';
+    useDefaultCodexHome();
 
     expect(await doctorTeamRoutingCommand({})).toBe(0);
     expect(output(logSpy)).toContain('permissions: guarded (claude, codex); bypass: gemini, grok');
@@ -263,6 +265,7 @@ describe('team worker permission posture', () => {
   it('puts the posture in the JSON output without changing the probes', async () => {
     mocks.loadConfig.mockReturnValue(configWithProviders(['gemini', 'grok']));
     process.env.OMC_TEAM_WORKER_PERMISSIONS = 'guarded';
+    useDefaultCodexHome();
 
     expect(await doctorTeamRoutingCommand({ json: true })).toBe(0);
     const json = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as {
