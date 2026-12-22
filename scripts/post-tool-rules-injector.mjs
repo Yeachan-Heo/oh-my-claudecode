@@ -33,8 +33,6 @@ import { directoryContextFor } from './post-tool-directory-context-injector.mjs'
 import { formatterContextFor } from './post-tool-formatter.mjs';
 import { readDedupEnabled, recordReadDedup } from './lib/read-dedup.mjs';
 import { historyHasContext, isContextDedupEnabled } from './lib/hook-context-dedup.mjs';
-import { formatterContextFor } from './post-tool-formatter.mjs';
-import { readDedupEnabled, recordReadDedup } from './lib/read-dedup.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
