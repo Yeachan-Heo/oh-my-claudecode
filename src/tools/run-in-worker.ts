@@ -1,8 +1,8 @@
 /**
- * Runs a tool task with a time limit, in a worker thread (runInWorker, runInEvalWorker) or in a child process (runInChildProcess). The MCP
- * server runs every handler on one thread, so a task that does not end would block the server: the limit stops it.
- * A worker thread cannot be stopped while it runs native code, so a task that runs inside native code (SQLite) uses a
- * child process, which is killed at the limit.
+ * Runs a tool task with a time limit, in a worker thread (runInWorker, runInEvalWorker) or in a child process
+ * (runInChildProcess). The MCP server runs every handler on one thread, so a task that does not end would block the
+ * server: the limit stops it. A worker thread cannot be stopped while it runs native code, so a task that runs inside
+ * native code (SQLite) uses a child process, which is killed at the limit.
  */
 
 import { spawn } from 'child_process';
