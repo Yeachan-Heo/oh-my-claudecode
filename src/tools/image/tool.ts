@@ -23,7 +23,7 @@ import { openrouterImageProvider } from './providers/openrouter.js';
 import { alibabaImageProvider } from './providers/alibaba.js';
 import type { ImageProvider, InlineImage } from './types.js';
 import { gifTools } from './gif/tools.js';
-import { gifFromSpriteSheet, spriteSheetInstruction } from './gif/sprite.js';
+import { checkSpriteSheetSize, gifFromSpriteSheet, spriteSheetInstruction } from './gif/sprite.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -107,6 +107,9 @@ export const generateImageTool: ToolDef = {
       if (input.data.gif && input.data.count !== undefined && input.data.count !== 1) {
         throw new Error('gif makes one GIF: count must be 1 or unset.');
       }
+      if (input.data.gif && input.data.background === 'transparent') {
+        throw new Error('gif cannot be combined with background transparent: the GIF is flattened over white.');
+      }
       const config = loadImageConfig();
       apiKey = config.apiKey;
       if (config.provider !== 'openai') {
@@ -123,6 +126,7 @@ export const generateImageTool: ToolDef = {
       const gif = input.data.gif;
       const requestArgs: ImageArgs = gif ? { ...input.data, output_format: 'png', count: 1 } : input.data;
       const options = resolveImageOptions(requestArgs);
+      if (gif && options.size) checkSpriteSheetSize(options.size, gif.frame_count);
       const provider = providerFor(config.provider);
       const inputImages = await resolveInputImages(input.data.input_images ?? [], controller.signal);
       const prompt = gif
@@ -150,7 +154,15 @@ export const generateImageTool: ToolDef = {
             `${config.provider} returned a ${sheet.mimeType} sprite sheet, not a PNG, so no GIF was made. The sheet is saved at ${kept}.`,
           );
         }
-        const bytes = gifFromSpriteSheet(Buffer.from(sheet.data, 'base64'), gif.frame_count, gif.frame_duration_ms);
+        let bytes: Buffer;
+        try {
+          bytes = gifFromSpriteSheet(Buffer.from(sheet.data, 'base64'), gif.frame_count, gif.frame_duration_ms);
+        } catch (error) {
+          // The request was paid for, so the sheet is kept and its path is named in the error.
+          const kept = saveImage(sheet);
+          const reason = error instanceof Error ? error.message : String(error);
+          throw new Error(`The sprite sheet could not be cut into a GIF (${reason}). The sheet is saved at ${kept}.`);
+        }
         const path = saveArtifact(bytes, 'gif');
         return ok(`Generated an animated GIF with ${config.provider} (${config.model}), ${gif.frame_count} frames:\n${path}${prose}`);
       }

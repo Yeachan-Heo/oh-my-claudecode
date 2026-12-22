@@ -61,6 +61,28 @@ describe('make_gif', () => {
     expect(Array.from(decoded.frames[1].image.data.subarray(0, 4))).toEqual([0, 255, 0, 255]);
   });
 
+  it('passes frame_duration_ms, loop and the cell order of a 3 by 1 sheet to the GIF', async () => {
+    const sheet = new Uint8Array(3 * 1 * 4);
+    [
+      [255, 0, 0],
+      [0, 255, 0],
+      [0, 0, 255],
+    ].forEach((colour, index) => sheet.set([...colour, 255], index * 4));
+    writePng('row.png', { width: 3, height: 1, data: sheet });
+    const result = await makeGifTool.handler({ spritesheet: 'row.png', cols: 3, rows: 1, frame_duration_ms: 100, loop: 3, out: 'row.gif' });
+    expect(result.isError).toBeUndefined();
+    const bytes = readFileSync(join(projectRoot, 'row.gif'));
+    const decoded = decodeGif(bytes);
+    expect(decoded.frames.map((frame) => frame.delayMs)).toEqual([100, 100, 100]);
+    expect(decoded.frames.map((frame) => Array.from(frame.image.data.subarray(0, 3)))).toEqual([
+      [255, 0, 0],
+      [0, 255, 0],
+      [0, 0, 255],
+    ]);
+    const netscape = bytes.indexOf(Buffer.from('NETSCAPE2.0', 'ascii'));
+    expect(bytes.readUInt16LE(netscape + 13)).toBe(3);
+  });
+
   it('cuts a spritesheet into cols by rows cells, read left to right and top to bottom', async () => {
     const sheet = new Uint8Array(4 * 4 * 4);
     const quadrants: Array<[number, number, number]> = [

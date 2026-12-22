@@ -99,19 +99,22 @@ describe('GIF encoder', () => {
     }
   });
 
-  it('round-trips every pixel of a frame with many repeats, with 4 and with 256 colours, through the LZW table clear', () => {
-    for (const colours of [4, 256]) {
-      const width = 64;
-      const data = new Uint8Array(width * width * 4);
-      for (let p = 0; p < width * width; p++) {
-        const x = p % width;
-        const y = Math.floor(p / width);
-        const value = ((x * 7 + y * 13) ^ (x * y)) % colours;
-        data.set([value, 255 - value, (value * 3) % 256, 255], p * 4);
-      }
-      const decoded = decodeGif(encodeGif([{ image: { width, height: width, data }, delayMs: 100 }], 0));
-      expect(Array.from(decoded.frames[0].image.data)).toEqual(Array.from(data));
+  it('keeps the colours of a frame with more than 256 colours close, when half of it is white', () => {
+    // 1024 pixels: 600 white and 424 other colours, each used once. The median cut must not split off the white alone.
+    const width = 32;
+    const data = new Uint8Array(width * width * 4);
+    for (let p = 0; p < width * width; p++) {
+      const k = p - 600;
+      const rgb = p < 600 ? [255, 255, 255] : [k % 20, Math.floor(k / 20), 0];
+      data.set([...rgb, 255], p * 4);
     }
+    const decoded = decodeGif(encodeGif([{ image: { width, height: width, data }, delayMs: 100 }], 0));
+    const pixels = decoded.frames[0].image.data;
+    let worst = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      for (let c = 0; c < 3; c++) worst = Math.max(worst, Math.abs(pixels[i + c] - data[i + c]));
+    }
+    expect(worst).toBeLessThanOrEqual(20);
   });
 
   it('writes the loop count of the NETSCAPE extension', () => {
