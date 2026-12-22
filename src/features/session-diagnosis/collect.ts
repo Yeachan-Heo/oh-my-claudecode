@@ -25,6 +25,8 @@ const SESSION_OUTPUT_MAX_BYTES = 16 * 1024 * 1024;
 // A private key block (PEM, PGP or SSH2 style), recognised by its header and footer lines.
 const KEY_BEGIN_LINE = /-{4,5} ?BEGIN [A-Z0-9 -]*PRIVATE KEY/;
 const KEY_END_LINE = /-{4,5} ?END [A-Z0-9 -]*PRIVATE KEY/;
+// A line of a key block's body: base64 text (a last line may be short and padded), a PEM header line, or an empty line.
+const KEY_BODY_LINE = /^(?:|[A-Za-z0-9+/]{16,}={0,2}|[A-Za-z0-9+/]+={1,2}|(?:Proc-Type|DEK-Info|Comment|Version|Hash|Charset): .*)$/;
 
 export interface SessionRunnerResult {
   status: number | null;
@@ -212,14 +214,51 @@ function countConnections(runner: SessionRunner, pid: number): number | null {
 }
 
 /**
- * Lines of a window that opens inside a key block. Before the first END line, with no BEGIN line in the window, the
- * lines are the body of a block whose BEGIN is outside the window: they are replaced by one mark, END is kept.
+ * Lines of a window that opens inside a key block. When the first END line comes before the first BEGIN line (a BEGIN and
+ * its END on one line count as BEGIN first), the lines before that END are the body of a block whose BEGIN is outside the
+ * window: they are replaced by one mark, END is kept.
  */
 function cutKeyBodyBeforeBegin(lines: string[]): string[] {
   const end = lines.findIndex((line) => KEY_END_LINE.test(line));
   if (end < 0) return lines;
   const begin = lines.findIndex((line) => KEY_BEGIN_LINE.test(line));
-  return begin >= 0 && begin < end ? lines : ['***', ...lines.slice(end)];
+  if (begin >= 0 && begin < end) return lines;
+  if (begin === end && lines[end].search(KEY_BEGIN_LINE) < lines[end].search(KEY_END_LINE)) return lines;
+  return ['***', ...lines.slice(end)];
+}
+
+/**
+ * Masks the window by parts. A BEGIN line whose body is not followed by its END line has no block to mask: its header and
+ * body lines are removed, and the lines after them are masked as text. maskSecrets alone would mask from such a header to the
+ * end of the window, so the lines that follow it would be lost.
+ */
+function maskWindow(lines: string[]): string[] {
+  const masked: string[] = [];
+  let text: string[] = [];
+  const flush = () => {
+    if (text.length > 0) masked.push(...maskSecrets(text.join('\n')).split('\n'));
+    text = [];
+  };
+  let index = 0;
+  while (index < lines.length) {
+    if (!KEY_BEGIN_LINE.test(lines[index]) || KEY_END_LINE.test(lines[index])) {
+      text.push(lines[index]);
+      index += 1;
+      continue;
+    }
+    let next = index + 1;
+    while (next < lines.length && KEY_BODY_LINE.test(lines[next].trim())) next += 1;
+    if (next < lines.length && KEY_END_LINE.test(lines[next])) {
+      // A closed block: maskSecrets masks from its BEGIN to its END and nothing else.
+      text.push(...lines.slice(index, next + 1));
+    } else {
+      flush();
+      masked.push(...maskSecrets(lines.slice(index, next).join('\n')).split('\n'));
+    }
+    index = next + (next < lines.length && KEY_END_LINE.test(lines[next]) ? 1 : 0);
+  }
+  flush();
+  return masked;
 }
 
 /**
@@ -248,7 +287,7 @@ function readLogTail(configDir: string, sessionId: string): string[] | null {
   const lines = text.split('\n');
   if (lines[lines.length - 1] === '') lines.pop();
   if (lines.length === 0) return [];
-  const masked = maskSecrets(cutKeyBodyBeforeBegin(lines).join('\n')).split('\n');
+  const masked = maskWindow(cutKeyBodyBeforeBegin(lines));
   if (windowStart > 0) masked.shift();
   return masked.slice(-LOG_TAIL_LINES);
 }

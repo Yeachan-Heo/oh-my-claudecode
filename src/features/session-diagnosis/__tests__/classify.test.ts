@@ -240,7 +240,7 @@ describe('session stuck: classification', () => {
 });
 
 describe('session stuck: command', () => {
-  async function runCommand(target: string | undefined, fx: FakeProcRoot, replies = LISTING_EMPTY) {
+  async function runCommand(target: string | undefined, fx: FakeProcRoot, replies = LISTING_EMPTY, useDefaultConfigDir = false) {
     const lines: string[] = [];
     const { runner, calls } = fakeRunner(replies);
     const code = await sessionStuckCommand(target, {
@@ -248,7 +248,7 @@ describe('session stuck: command', () => {
       platform: 'linux',
       runner,
       sleep: fx.sleep,
-      configDir: join(fx.root, '.claude'),
+      ...(useDefaultConfigDir ? {} : { configDir: join(fx.root, '.claude') }),
       write: (line) => lines.push(line),
     });
     return { code, out: lines.join('\n'), calls };
@@ -379,14 +379,55 @@ describe('session stuck: command', () => {
 
   it('masks a key block whose BEGIN line is outside the debug log window, up to its END line', async () => {
     const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
-    const keyLine = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7';
+    const keyLine = 'MIIEvQIBADANBg/kqhkiG9w0BAQ/EFAASCBKcw';
     // The body alone is larger than the read window, so the window opens inside it.
-    const body = Array.from({ length: 5000 }, () => keyLine).join('\n');
+    const body = Array.from({ length: 10000 }, () => keyLine).join('\n');
     writeDebugLog(fx.root, 'sess1', `${body}\n-----END PRIVATE KEY-----\nINFO after\n`);
     const { code, out } = await runCommand('4242', fx, listingWith(4242, 'sess1'));
     expect(code).toBe(0);
     expect(out).toContain('INFO after');
     expect(out).not.toContain(keyLine);
+    fx.cleanup();
+  });
+
+  it('keeps the lines before a key block whose BEGIN and END share one line', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    const work = Array.from({ length: 150 }, (_, index) => `WORK ${index}`);
+    const escapedNewline = String.fromCharCode(92) + 'n';
+    const json = `{"private_key":"-----BEGIN PRIVATE KEY-----${escapedNewline}QUJDRUZHSElKS0xNTk9QUQ${escapedNewline}-----END PRIVATE KEY-----${escapedNewline}"}`;
+    writeDebugLog(fx.root, 'sess1', [...work, json].join('\n') + '\n');
+    const { code, out } = await runCommand('4242', fx, listingWith(4242, 'sess1'));
+    expect(code).toBe(0);
+    expect(out).toContain('WORK 0');
+    expect(out).toContain('WORK 149');
+    expect(out).not.toContain('QUJDRUZHSElKS0xNTk9QUQ');
+    fx.cleanup();
+  });
+
+  it('masks the body of a key block with no END line and keeps the log lines after it', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    const body = Array.from({ length: 3 }, () => 'MIIEvQIBADANBg/kqhkiG9w0BAQ/EFAASCBKcw');
+    const lines = ['INFO start', '-----BEGIN OPENSSH PRIVATE KEY-----', ...body, 'INFO after 1', 'INFO after 2'];
+    writeDebugLog(fx.root, 'sess1', lines.join('\n') + '\n');
+    const { code, out } = await runCommand('4242', fx, listingWith(4242, 'sess1'));
+    expect(code).toBe(0);
+    expect(out).toContain('INFO start');
+    expect(out).toContain('INFO after 2');
+    expect(out).not.toContain('MIIEvQIBADANBg/');
+    fx.cleanup();
+  });
+
+  it.each<[string[], string]>([
+    [['bash', '-c', 'curl -u admin:hunter2 https://x'], 'hunter2'],
+    [['bash', '-c', 'mysql -u root -phunter2 -e "select 1"'], 'hunter2'],
+    [['bash', '-c', 'sshpass -p hunter2 ssh host'], 'hunter2'],
+    [['bash', '-c', 'tool --password hunter2 run'], 'hunter2'],
+  ])('masks a secret inside one argument of a shell command: %j', async (cmdline, secret) => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0, cmdline }]);
+    const { code, out } = await runCommand('4242', fx);
+    expect(code).toBe(0);
+    expect(out).toContain('bash -c');
+    expect(out).not.toContain(secret);
     fx.cleanup();
   });
 
@@ -430,7 +471,7 @@ describe('session stuck: command', () => {
     writeFileSync(join(configDir, 'debug', 'sess1.txt'), 'CONFIG DIR LOG LINE\n');
     vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
     try {
-      const { code, out } = await runCommand('4242', fx, listingWith(4242, 'sess1'));
+      const { code, out } = await runCommand('4242', fx, listingWith(4242, 'sess1'), true);
       expect(code).toBe(0);
       expect(out).toContain('CONFIG DIR LOG LINE');
     } finally {

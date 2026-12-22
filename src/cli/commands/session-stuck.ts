@@ -31,12 +31,17 @@ export interface SessionStuckDeps {
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-// A space inside one argument ends a value for the masking rules, so for masking it is read as this mark, printed back as a space.
+// A space inside one argument is read as this mark in the joined text, so a value that holds spaces stays one value.
 const ARG_SPACE = '\u2423';
 
-/** The argument list masked as one text, so a value that holds spaces stays one value. */
+/**
+ * The argument list masked as text. Each argument is masked alone first, with its own spaces, so a rule that needs a space
+ * before a flag still reads an argument such as `bash -c 'curl -u user:pass URL'`. The joined text is then masked with the
+ * spaces inside each argument marked, so a value that is a separate argument and holds spaces stays one value.
+ */
 function maskArgv(argv: string[]): string {
-  return maskSecrets(argv.map((arg) => arg.split(' ').join(ARG_SPACE)).join(' ')).split(ARG_SPACE).join(' ');
+  const alone = argv.map((arg) => maskSecrets(arg).split(' ').join(ARG_SPACE));
+  return maskSecrets(alone.join(' ')).split(ARG_SPACE).join(' ');
 }
 
 /** Control characters other than tab become spaces: a terminal would act on an escape or a bell sequence. */

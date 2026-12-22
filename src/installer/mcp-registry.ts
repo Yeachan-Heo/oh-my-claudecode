@@ -1335,6 +1335,25 @@ export function syncUnifiedMcpRegistryTargets(
   };
 }
 
+/**
+ * The targets that already hold an entry under this name which differs from `entry`: "Claude" for the Claude MCP config,
+ * "Codex" for the Codex config. Each one is compared as the sync reads it, so an identical entry is not a difference.
+ */
+export function getUnifiedMcpTargetMismatches(name: string, entry: UnifiedMcpRegistryEntry): string[] {
+  const normalized = normalizeRegistryEntry(entry);
+  if (!normalized) return [];
+  const mismatches: string[] = [];
+  const claudeEntry = extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()))[name];
+  if (claudeEntry && !entriesEqual(claudeEntry, normalized)) mismatches.push('Claude');
+  const codexConfigPath = getCodexConfigPath();
+  if (existsSync(codexConfigPath)) {
+    const codex = parseCodexMcpRegistryEntries(readFileSync(codexConfigPath, 'utf-8'));
+    const codexEntry = codex.entries[name];
+    if (codexEntry && !codexEntriesEqual(codexEntry, normalized, codex.typeFieldsPresent.has(name))) mismatches.push('Codex');
+  }
+  return mismatches;
+}
+
 /** The registry entry with this name, as the registry file holds it, or undefined when there is none. */
 export function getUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistryEntry | undefined {
   const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
