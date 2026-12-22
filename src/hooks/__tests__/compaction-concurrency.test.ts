@@ -27,6 +27,13 @@ import {
   getSessionTokenEstimate,
 } from '../preemptive-compaction/index.js';
 
+import {
+  CHARS_PER_TOKEN,
+  CLAUDE_DEFAULT_CONTEXT_LIMIT,
+  CONTEXT_CRITICAL_MESSAGE,
+  CONTEXT_WARNING_MESSAGE,
+} from '../preemptive-compaction/constants.js';
+
 // ============================================================================
 // Helpers
 // ============================================================================
@@ -381,6 +388,46 @@ describe('createPreemptiveCompactionHook - Rapid-Fire Debounce (issue #453)', ()
     });
 
     expect(result === null || typeof result === 'string').toBe(true);
+  });
+
+  it('injects the warning text for action warn and the critical text for action compact', async () => {
+    // Half the context window: above warningThreshold in both cases.
+    const response = 'x'.repeat((CLAUDE_DEFAULT_CONTEXT_LIMIT / 2) * CHARS_PER_TOKEN);
+    const warnSession = 'msg-content-warn';
+    const criticalSession = 'msg-content-critical';
+
+    try {
+      // Below criticalThreshold => action 'warn' => warning text.
+      const warnHook = createPreemptiveCompactionHook({
+        warningThreshold: 0.4,
+        criticalThreshold: 0.9,
+      });
+      const warnResult = await warnHook.postToolUse({
+        tool_name: 'Task',
+        session_id: warnSession,
+        tool_input: {},
+        tool_response: response,
+      });
+      expect(warnResult).toBe(CONTEXT_WARNING_MESSAGE);
+
+      // Above criticalThreshold => action 'compact' => critical text.
+      const criticalHook = createPreemptiveCompactionHook({
+        warningThreshold: 0.4,
+        criticalThreshold: 0.45,
+      });
+      const criticalResult = await criticalHook.postToolUse({
+        tool_name: 'Task',
+        session_id: criticalSession,
+        tool_input: {},
+        tool_response: response,
+      });
+      expect(criticalResult).toBe(CONTEXT_CRITICAL_MESSAGE);
+    } finally {
+      resetSessionTokenEstimate(warnSession);
+      clearRapidFireDebounce(warnSession);
+      resetSessionTokenEstimate(criticalSession);
+      clearRapidFireDebounce(criticalSession);
+    }
   });
 
   it('RAPID_FIRE_DEBOUNCE_MS should be a reasonable value', () => {

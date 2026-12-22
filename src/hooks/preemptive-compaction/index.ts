@@ -311,9 +311,8 @@ export function createPreemptiveCompactionHook(
         return config.customMessage;
       }
 
-      // 'warn' gets the warning text. 'compact', and a 'none' that passed the check
-      // above on a critical heuristic, get the critical text.
-      return finalAction === 'warn'
+      // 'warn' gets the warning text; 'compact' gets the critical text.
+      return usage.action === 'warn'
         ? CONTEXT_WARNING_MESSAGE
         : CONTEXT_CRITICAL_MESSAGE;
     },
