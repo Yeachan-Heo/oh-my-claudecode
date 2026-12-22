@@ -21,7 +21,7 @@ import {
 } from "fs";
 import * as path from "path";
 import { ensureDirSync } from "./atomic-write.js";
-import { isProcessAlive } from "../platform/index.js";
+import { getProcessStartIdentitySync, isProcessAlive } from "../platform/index.js";
 
 // ============================================================================
 // Types
@@ -41,6 +41,8 @@ export interface FileLockOptions {
   retryDelayMs?: number;
   /** Age (ms) after which a lock held by a dead PID is considered stale. Default: 30000 */
   staleLockMs?: number;
+  /** Record this process's start identity in the lock, so a reader can tell a reused PID from the holder. Default: false */
+  recordOwnerStart?: boolean;
 }
 
 // ============================================================================
@@ -55,8 +57,31 @@ const DEFAULT_RETRY_DELAY_MS = 50;
 // ============================================================================
 
 /**
+ * The lock payload. A holder that asks for it also records its start identity, so a reader can tell that the PID now
+ * belongs to another process. Without the flag the payload is the same as before.
+ */
+function lockPayload(recordOwnerStart: boolean): string {
+  const processStart = recordOwnerStart ? getProcessStartIdentitySync(process.pid) : null;
+  const payload = processStart === null
+    ? { pid: process.pid, timestamp: Date.now() }
+    : { pid: process.pid, timestamp: Date.now(), processStart };
+  return JSON.stringify(payload);
+}
+
+/**
+ * True when the PID now belongs to another process: the lock recorded a start identity and the PID's identity differs.
+ * A lock without a recorded identity, or a PID whose identity cannot be read, is judged by the PID alone.
+ */
+function pidReused(pid: number, processStart: unknown): boolean {
+  if (typeof processStart !== "string") return false;
+  const current = getProcessStartIdentitySync(pid);
+  return current !== null && current !== processStart;
+}
+
+/**
  * Check if an existing lock file is stale.
- * A lock is stale if older than staleLockMs AND the owning PID is dead.
+ * A lock is stale if older than staleLockMs AND its holder is gone: the owning PID is dead, or it was reused by another
+ * process (when the lock recorded the holder's start identity).
  */
 function isLockStale(lockPath: string, staleLockMs: number): boolean {
   try {
@@ -64,11 +89,11 @@ function isLockStale(lockPath: string, staleLockMs: number): boolean {
     const ageMs = Date.now() - stat.mtimeMs;
     if (ageMs < staleLockMs) return false;
 
-    // Try to read PID from the lock payload
+    // Read the holder from the lock payload
     try {
       const raw = readFileSync(lockPath, "utf-8");
-      const payload = JSON.parse(raw) as { pid?: number };
-      if (payload.pid && isProcessAlive(payload.pid)) return false;
+      const payload = JSON.parse(raw) as { pid?: number; processStart?: unknown };
+      if (payload.pid && isProcessAlive(payload.pid) && !pidReused(payload.pid, payload.processStart)) return false;
     } catch {
       // Malformed or unreadable -- treat as stale if old enough
     }
@@ -102,6 +127,7 @@ export function lockPathFor(filePath: string): string {
 function tryAcquireSync(
   lockPath: string,
   staleLockMs: number,
+  recordOwnerStart: boolean,
 ): FileLockHandle | null {
   ensureDirSync(path.dirname(lockPath));
 
@@ -112,7 +138,7 @@ function tryAcquireSync(
       0o600,
     );
     try {
-      const payload = JSON.stringify({ pid: process.pid, timestamp: Date.now() });
+      const payload = lockPayload(recordOwnerStart);
       writeSync(fd, payload, null, "utf-8");
     } catch (writeErr) {
       try { closeSync(fd); } catch { /* already closed */ }
@@ -142,7 +168,7 @@ function tryAcquireSync(
             0o600,
           );
           try {
-            const payload = JSON.stringify({ pid: process.pid, timestamp: Date.now() });
+            const payload = lockPayload(recordOwnerStart);
             writeSync(fd, payload, null, "utf-8");
           } catch (writeErr) {
             try { closeSync(fd); } catch { /* already closed */ }
@@ -173,10 +199,11 @@ export function acquireFileLockSync(
   opts?: FileLockOptions,
 ): FileLockHandle | null {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
+  const recordOwnerStart = opts?.recordOwnerStart ?? false;
   const timeoutMs = opts?.timeoutMs ?? 0;
   const retryDelayMs = opts?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 
-  const handle = tryAcquireSync(lockPath, staleLockMs);
+  const handle = tryAcquireSync(lockPath, staleLockMs, recordOwnerStart);
   if (handle || timeoutMs <= 0) return handle;
 
   // Retry loop — try Atomics.wait (works in Workers), fall back to spin for main thread
@@ -193,7 +220,7 @@ export function acquireFileLockSync(
       const waitUntil = Date.now() + waitMs;
       while (Date.now() < waitUntil) { /* spin */ }
     }
-    const retryHandle = tryAcquireSync(lockPath, staleLockMs);
+    const retryHandle = tryAcquireSync(lockPath, staleLockMs, recordOwnerStart);
     if (retryHandle) return retryHandle;
   }
 
@@ -264,17 +291,18 @@ export async function acquireFileLock(
   opts?: FileLockOptions,
 ): Promise<FileLockHandle | null> {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
+  const recordOwnerStart = opts?.recordOwnerStart ?? false;
   const timeoutMs = opts?.timeoutMs ?? 0;
   const retryDelayMs = opts?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 
-  const handle = tryAcquireSync(lockPath, staleLockMs);
+  const handle = tryAcquireSync(lockPath, staleLockMs, recordOwnerStart);
   if (handle || timeoutMs <= 0) return handle;
 
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
     await sleep(Math.min(retryDelayMs, deadline - Date.now()));
-    const retryHandle = tryAcquireSync(lockPath, staleLockMs);
+    const retryHandle = tryAcquireSync(lockPath, staleLockMs, recordOwnerStart);
     if (retryHandle) return retryHandle;
   }
 

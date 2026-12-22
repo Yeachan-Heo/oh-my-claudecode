@@ -569,7 +569,7 @@ no_change`. `intent` is written only by `beginEffect`. A terminal transition nee
 state, and a non-terminal state takes no receipt; `accepted`, `rejected` and `no_change` never change again, so a replay
 returns the stored decision and receipt.
 
-While one caller holds the accept fence of a record (`<record>.accept.lock`, beside the record file), another caller of the same key does not query the provider and does not move the record: it returns the stored outcome, or `outcome_unknown` while the accept is still running. The fence is never taken from a live process; one left by a process that is gone is reclaimed after two provider rounds (the timeout plus the kill grace each).
+While one caller holds the accept fence of a record (`<record>.accept.lock`, beside the record file), another caller of the same key does not query the provider and does not move the record: it returns the stored outcome. While the accept runs on a dispatched record it returns `outcome_unknown`; while the record is still in intent it returns `outcome_unknown` with a message to retry. The fence is never taken from a live holder. A fence whose holder is gone (its PID is dead, or another process has taken the PID, judged by the start identity the fence records) is reclaimed after two provider rounds (the timeout plus the kill grace each). That age is a heuristic, not a guarantee: only the parent ends the provider tree, so a detached provider child can still run after the fence is reclaimed.
 
 A scope is canonical lower case, matches `[a-z0-9][a-z0-9_-]*` (no dots, which Windows would strip) and is not a Win32
 device name (`con`, `nul`, `com1` and so on), so two scopes cannot share a directory on a case-insensitive filesystem.

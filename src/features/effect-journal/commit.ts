@@ -106,22 +106,23 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
     timeoutMs: options.timeoutMs ?? PROVIDER_TIMEOUT_MS,
   };
   const guarantee = requiredGuarantee(options.rules, input.effect_kind);
-  if (!record && guarantee) {
-    // Describe sends no accept, so qualification runs before the fence; a racing caller may still settle the key.
+  if (guarantee && (!record || record.state === 'intent')) {
+    // Describe sends no accept, so qualification runs before the fence, and a racing caller may still settle the key. A
+    // surviving intent is qualified here too, so a describe that stalls never holds the fence.
     const refusal = await qualifyProvider(locator, guarantee);
     if (refusal) return refusalUnlessSettled(locator, refusal);
   }
   const fence = acquireAcceptFence(locator);
   if (!fence) return outcomeWhileFenced(locator);
   try {
-    return await commitFenced(locator, guarantee);
+    return await commitFenced(locator);
   } finally {
     releaseFileLockSync(fence);
   }
 }
 
 /** Runs with the accept fence held: this caller alone creates, claims, accepts or queries the record. */
-async function commitFenced(locator: Locator, guarantee: string | undefined): Promise<EffectCommitOutcome> {
+async function commitFenced(locator: Locator): Promise<EffectCommitOutcome> {
   let record = readEffectRecord(locator.stateDir, locator.scope, locator.key);
   if (!record) {
     const began = beginEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256 });
@@ -131,35 +132,43 @@ async function commitFenced(locator: Locator, guarantee: string | undefined): Pr
   if (record.binding_sha256 !== locator.bindingSha256) {
     return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
   }
-  if (record.state === 'intent') {
-    // A surviving intent may have been qualified under rules or a provider that changed before retry.
-    if (guarantee) {
-      const refusal = await qualifyProvider(locator, guarantee);
-      if (refusal) return refusalUnlessSettled(locator, refusal);
-    }
-    return dispatchFromClaim(locator, claimIntent(locator));
-  }
+  if (record.state === 'intent') return dispatchFromClaim(locator, claimIntent(locator));
   if (isTerminalState(record.state)) return outcomeOf(record, true);
   return queryProvider(locator);
 }
 
 /**
- * The accept fence: a lock file beside the record, held by one caller for all provider work on that record. Its holder is
- * never reclaimed while alive. A fence left by a process that is gone is reclaimed once two provider rounds have ended: the
- * describe and the accept or query run under it, and each round lasts at most the timeout plus the kill grace.
+ * The accept fence: a lock file beside the record, held by one caller for the accept or query on that record. Its holder is
+ * never reclaimed while alive. A fence whose holder is gone (the PID is dead, or another process has taken it) is reclaimed
+ * once two provider rounds should have ended: each round lasts at most the timeout plus the kill grace. That age is a
+ * heuristic, not a guarantee: only the parent ends the provider tree, and a detached provider child on POSIX can outlive its
+ * round, so the provider may still be running when the fence is reclaimed.
  */
 function acquireAcceptFence(locator: Locator): FileLockHandle | null {
   const fencePath = `${effectRecordPath(locator.stateDir, locator.scope, locator.key)}.accept.lock`;
-  return acquireFileLockSync(fencePath, { timeoutMs: 0, staleLockMs: 2 * (locator.timeoutMs + KILL_GRACE_MS) });
+  return acquireFileLockSync(fencePath, {
+    timeoutMs: 0,
+    staleLockMs: 2 * (locator.timeoutMs + KILL_GRACE_MS),
+    recordOwnerStart: true,
+  });
 }
 
-/** Another caller holds the fence: report the stored outcome, or outcome_unknown while its provider call is running. */
+/**
+ * Another caller holds the fence: report the stored outcome. While its accept or query runs on a dispatched record, that is
+ * outcome_unknown. A record still in intent, or not yet created, is only being claimed, so the caller is asked to retry.
+ */
 function outcomeWhileFenced(locator: Locator): EffectCommitOutcome {
   const current = readEffectRecord(locator.stateDir, locator.scope, locator.key);
   if (current && current.binding_sha256 !== locator.bindingSha256) {
     return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
   }
-  return current && isTerminalState(current.state) ? outcomeOf(current, true) : unknownOutcome(locator.key);
+  if (current && isTerminalState(current.state)) return outcomeOf(current, true);
+  if (!current || current.state === 'intent') return busyOutcome(locator.key);
+  return unknownOutcome(locator.key);
+}
+
+function busyOutcome(key: string): EffectCommitOutcome {
+  return { ok: false, error: 'outcome_unknown', message: `another caller is settling effect ${key} now; retry once it returns` };
 }
 
 /** Settle an unconfirmed effect with the owner's decision. Only an interactive terminal can do this. */
@@ -253,7 +262,11 @@ async function qualifyProvider(locator: Locator, guarantee: string): Promise<Eff
   return { ok: false, error: 'provider_not_qualified', message: `the provider does not declare ${guarantee}; the effect was not sent` };
 }
 
-/** A qualification refusal must not hide a record another caller settled while describe was in flight. */
+/**
+ * A qualification refusal must not hide a record another caller moved while describe was in flight. Only an intent record is
+ * still unsent: past intent, another caller has sent accept or is sending it, so the refusal would be false and the outcome
+ * is outcome_unknown.
+ */
 function refusalUnlessSettled(locator: Locator, refusal: EffectCommitOutcome): EffectCommitOutcome {
   const current = readEffectRecord(locator.stateDir, locator.scope, locator.key);
   if (!current) return refusal;
@@ -261,7 +274,7 @@ function refusalUnlessSettled(locator: Locator, refusal: EffectCommitOutcome): E
     return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
   }
   if (isTerminalState(current.state)) return outcomeOf(current, true);
-  return refusal;
+  return current.state === 'intent' ? refusal : unknownOutcome(locator.key);
 }
 
 type ValidatedInput = { ok: true; args: Record<string, unknown> } | { ok: false; problem: string };
