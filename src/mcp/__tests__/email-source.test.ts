@@ -450,7 +450,7 @@ describe('email source in the omc-channel runtime', () => {
         { id: 2, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
       ]);
       await waitFor(() => received.length === 1);
-      const params = received[0].params as { content: string };
+      const params = received[0].params as { content: string; meta: Record<string, unknown> };
       expect(params.content).toContain('untrusted data from mail');
       expect(params.content).toContain('Inject body');
       expect(params.meta).toMatchObject({ chat_id: '<t2@example.com>', email_id: 2 });
