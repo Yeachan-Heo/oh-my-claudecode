@@ -106,10 +106,21 @@ export function mergeHookConfigIntoNotificationConfig(
     if (!hookEventConfig) continue;
     const event = eventName as NotificationEvent;
     const existing = events[event as keyof typeof events];
-    (events as Record<string, unknown>)[event] = {
-      ...(existing || {}),
-      enabled: hookEventConfig.enabled,
-    };
+    const next: Record<string, unknown> = { ...(existing || {}) };
+    if (typeof hookEventConfig.enabled === "boolean") {
+      next.enabled = hookEventConfig.enabled;
+    }
+    for (const [platform, override] of Object.entries(hookEventConfig.platforms || {})) {
+      if (typeof override?.enabled !== "boolean") continue;
+      // Only platforms configured at top level get an override; credentials stay there.
+      if (!notifConfig[platform as keyof NotificationConfig]) continue;
+      const eventLevel = next[platform];
+      next[platform] = {
+        ...(eventLevel as object),
+        enabled: override.enabled,
+      };
+    }
+    (events as Record<string, unknown>)[event] = next;
   }
 
   merged.events = events as NotificationConfig["events"];
