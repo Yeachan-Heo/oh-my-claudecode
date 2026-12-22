@@ -3,16 +3,20 @@
  * enters this instance: a secret scan, then an isolated `claude -p` run that answers allow or block. A failed check blocks an
  * outgoing message and holds an incoming one, so the guard fails closed.
  *
- * The secret scan reuses the token rules of notifications/redact.ts and adds an entropy rule. A 40-character commit, blob or
- * tree id in a GitHub link is not a secret and passes.
+ * The secret scan reuses the token rules of notifications/redact.ts in prose mode and adds an entropy rule. A 40-character
+ * commit, blob or tree id in a GitHub link is not a secret and passes. The entropy rule reads each run of token characters on
+ * its own, so `/`, `-` and `_` split a path, a branch name or a link into words that are too short to look random.
  */
 
-import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { redactTokens } from '../notifications/redact.js';
+import { ISOLATED_ARGS, runClaude } from './claude-run.js';
 
 const GUARD_TIMEOUT_MS = 120_000;
 const COMMIT_LINK = /github\.com\/[\w.-]+\/[\w.-]+\/(?:commit|blob|tree)\/[0-9a-f]{40}\b/g;
-const LONG_TOKEN = /[A-Za-z0-9+/_-]{32,}/g;
+const TOKEN_RUN = /[A-Za-z0-9+]{32,}/g;
 const ENTROPY_BITS = 4.0;
 
 const GUARD_ARGS = [
@@ -23,11 +27,12 @@ const GUARD_ARGS = [
   '',
   '--disallowedTools',
   'mcp__*',
-  '--strict-mcp-config',
   '--permission-mode',
   'dontAsk',
   '--max-turns',
   '1',
+  '--no-session-persistence',
+  ...ISOLATED_ARGS,
 ];
 
 const GUARD_INSTRUCTION =
@@ -54,8 +59,10 @@ function shannonBits(text: string): number {
 export function scanSecrets(text: string): string[] {
   const cleaned = text.replace(COMMIT_LINK, 'github.com/x/x/commit/');
   const findings: string[] = [];
-  if (redactTokens(cleaned, { keyShapes: true }) !== cleaned) findings.push('secret-pattern');
-  for (const token of cleaned.match(LONG_TOKEN) ?? []) {
+  // Prose mode masks a Bot or Bearer value only after an Authorization header. The key-shape scan stays off: its NAME=value
+  // rule would mask ordinary prose such as "All tests pass: 42/42".
+  if (redactTokens(cleaned, { prose: true, keyShapes: false }) !== cleaned) findings.push('secret-pattern');
+  for (const token of cleaned.match(TOKEN_RUN) ?? []) {
     if (/[A-Za-z]/.test(token) && /[0-9]/.test(token) && shannonBits(token) >= ENTROPY_BITS) {
       findings.push('high-entropy');
       break;
@@ -64,43 +71,42 @@ export function scanSecrets(text: string): string[] {
   return findings;
 }
 
+function verdictOf(stdout: string): 'allow' | 'block' {
+  let answer: unknown;
+  try {
+    answer = (JSON.parse(stdout) as { result?: unknown }).result;
+  } catch {
+    throw new Error('the guard model answer is not JSON');
+  }
+  const match = typeof answer === 'string' ? /\{[\s\S]*\}/.exec(answer) : null;
+  let verdict: unknown;
+  try {
+    verdict = match ? (JSON.parse(match[0]) as { verdict?: unknown }).verdict : undefined;
+  } catch {
+    verdict = undefined;
+  }
+  if (verdict === 'allow' || verdict === 'block') return verdict;
+  throw new Error('the guard model gave no verdict');
+}
+
 /**
- * Asks an isolated `claude -p` run for a verdict. The message goes on stdin, never into the arguments. Resolves with the verdict;
- * rejects when the run fails, times out, or answers with no verdict.
+ * Asks an isolated `claude -p` run for a verdict, in an empty directory that is removed afterwards. The message goes on stdin,
+ * never into the arguments. Resolves with the verdict; rejects when the run fails, times out, or answers with no verdict.
  */
 export function runModelGuard(text: string, env: NodeJS.ProcessEnv): Promise<'allow' | 'block'> {
-  return new Promise((resolve, reject) => {
-    const child = spawn('claude', GUARD_ARGS, { env, stdio: ['pipe', 'pipe', 'ignore'] });
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error('the guard model timed out'));
-    }, GUARD_TIMEOUT_MS);
-    let stdout = '';
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.on('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      if (code !== 0) {
-        reject(new Error(`the guard model exited with ${code}`));
-        return;
-      }
-      try {
-        const answer = (JSON.parse(stdout) as { result?: unknown }).result;
-        const match = typeof answer === 'string' ? /\{[\s\S]*\}/.exec(answer) : null;
-        const verdict = match ? (JSON.parse(match[0]) as { verdict?: unknown }).verdict : undefined;
-        if (verdict === 'allow' || verdict === 'block') resolve(verdict);
-        else reject(new Error('the guard model gave no verdict'));
-      } catch {
-        reject(new Error('the guard model answer is not JSON'));
-      }
-    });
-    child.stdin.end(`${GUARD_INSTRUCTION}\n\nMessage:\n${text}`);
-  });
+  const workDir = mkdtempSync(join(tmpdir(), 'a2a-guard-'));
+  return runClaude({
+    args: GUARD_ARGS,
+    env,
+    cwd: workDir,
+    input: `${GUARD_INSTRUCTION}\n\nMessage:\n${text}`,
+    timeoutMs: GUARD_TIMEOUT_MS,
+  })
+    .then(({ code, stdout }) => {
+      if (code !== 0) throw new Error(`the guard model exited with ${code}`);
+      return verdictOf(stdout);
+    })
+    .finally(() => rmSync(workDir, { recursive: true, force: true }));
 }
 
 /** The guard on one message: the secret scan first, then the model. Every failure is a block with its reason. */

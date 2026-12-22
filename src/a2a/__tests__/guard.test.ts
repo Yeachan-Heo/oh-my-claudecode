@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -18,7 +18,7 @@ function fakeClaude(reply: string, exitCode = 0): { bin: string; marker: string 
   const marker = join(bin, 'ran');
   writeFileSync(
     join(bin, 'claude'),
-    `#!/bin/sh\ncat > /dev/null\ntouch "${marker}"\ncat "$(dirname "$0")/reply.json"\nexit ${exitCode}\n`,
+    `#!/bin/sh\ncat > "${bin}/stdin.txt"\nprintf '%s\\n' "$@" > "${bin}/argv.txt"\nenv > "${bin}/env.txt"\ntouch "${marker}"\ncat "${bin}/reply.json"\nexit ${exitCode}\n`,
   );
   chmodSync(join(bin, 'claude'), 0o755);
   return { bin, marker };
@@ -44,8 +44,22 @@ describe('secret scan', () => {
     expect(scanSecrets('token Zx9kQ2mP7vN4bR8tY1wL6sH3jF5gD0aC').length).toBeGreaterThan(0);
   });
 
-  it('passes ordinary text', () => {
+  it('passes ordinary text, including the words bot and pass', () => {
     expect(scanSecrets('ile to 6*7?')).toEqual([]);
+    expect(scanSecrets('restart the bot please')).toEqual([]);
+    expect(scanSecrets('All tests pass: 42/42')).toEqual([]);
+  });
+
+  it('passes a PR link, a branch name and file paths', () => {
+    expect(scanSecrets('https://github.com/Yeachan-Heo/oh-my-claudecode/pull/6014')).toEqual([]);
+    expect(scanSecrets('fix/issue-5842-windows-pidfile-cleanup')).toEqual([]);
+    expect(scanSecrets('src/hooks/keyword-detector/v2/handlerFactory')).toEqual([]);
+    expect(scanSecrets('packages/web-ui/src/components/Sidebar2/useKeyboardNav')).toEqual([]);
+    expect(scanSecrets('docs/superpowers/plans/2026-12-22-a2a-guard-channel')).toEqual([]);
+  });
+
+  it('still flags a Bearer value in an Authorization header', () => {
+    expect(scanSecrets('Authorization: Bearer abcdefghijklmnopqrstuvwx12345')).not.toEqual([]);
   });
 });
 
@@ -73,6 +87,20 @@ describe('model guard', () => {
 
   it('fails closed when there is no claude to run', async () => {
     expect((await checkMessage('ile to 6*7?', { OMC_A2A_GUARD: '1', PATH: emptyDir() })).ok).toBe(false);
+  });
+
+  it('runs the guard with the message on stdin, the isolation flags, and no provider key', async () => {
+    const { bin } = fakeClaude(verdict('allow'));
+    await checkMessage('ile to 6*7?', { ...envWith(bin), ANTHROPIC_API_KEY: 'sk-test-value' });
+    expect(readFileSync(join(bin, 'stdin.txt'), 'utf8')).toContain('Message:\nile to 6*7?');
+    const argv = readFileSync(join(bin, 'argv.txt'), 'utf8').split('\n');
+    expect(argv).toEqual(
+      expect.arrayContaining(['--no-session-persistence', '--setting-sources', '--disable-slash-commands', '--strict-mcp-config']),
+    );
+    expect(argv).not.toContain('ile to 6*7?');
+    const env = readFileSync(join(bin, 'env.txt'), 'utf8');
+    expect(env).toContain('DISABLE_OMC=1');
+    expect(env).not.toContain('ANTHROPIC_API_KEY');
   });
 
   it('blocks a secret before the guard model is asked', async () => {
