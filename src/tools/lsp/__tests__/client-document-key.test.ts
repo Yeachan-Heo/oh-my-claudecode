@@ -148,4 +148,150 @@ describe('LspClient document identity', () => {
     expect(sent.map((message) => message.method)).toEqual(['textDocument/didOpen', 'textDocument/didClose']);
     expect(client.getOpenDocumentText(file)).toBeUndefined();
   });
+
+  it('runs a document request made inside withOpenDocument on the same file instead of waiting for that operation', async () => {
+    const dir = tempDir('lsp-reentrant-');
+    const file = join(dir, 'a.ts');
+    writeFileSync(file, 'const value = 1;\n');
+    const { client, sent } = clientFor(dir);
+    (client as unknown as { request: (method: string, params: unknown) => Promise<unknown> }).request = async () => null;
+
+    const hover = await client.withOpenDocument(file, () => client.hover(file, 0, 0));
+
+    expect(hover).toBeNull();
+    // The nested request reuses the open document, so it revalidates it once before the hover.
+    expect(sent.map((message) => message.method)).toEqual(['textDocument/didOpen', 'textDocument/didChange']);
+  });
+
+  it('forgets the text of open documents when the client is force-killed', async () => {
+    const dir = tempDir('lsp-kill-text-');
+    const file = join(dir, 'a.ts');
+    writeFileSync(file, 'const x = 1;\n');
+    const { client } = clientFor(dir);
+
+    await client.openDocument(file);
+    expect(client.getOpenDocumentText(file)).toBe('const x = 1;\n');
+    client.forceKill();
+
+    expect(client.getOpenDocumentText(file)).toBeUndefined();
+  });
+
+  it('forgets the text of open documents after a transport failure', async () => {
+    const dir = tempDir('lsp-transport-text-');
+    const file = join(dir, 'a.ts');
+    writeFileSync(file, 'const x = 1;\n');
+    const { client } = clientFor(dir);
+
+    await client.openDocument(file);
+    (client as unknown as { handleTransportFailure: (error: Error) => void }).handleTransportFailure(new Error('transport lost'));
+
+    expect(client.getOpenDocumentText(file)).toBeUndefined();
+  });
+
+  it('forgets the text of open documents on disconnect', async () => {
+    const dir = tempDir('lsp-disconnect-text-');
+    const file = join(dir, 'a.ts');
+    writeFileSync(file, 'const x = 1;\n');
+    const { client } = clientFor(dir);
+    const probe = client as unknown as {
+      process: unknown;
+      request: (method: string, params: unknown, timeout: number) => Promise<unknown>;
+    };
+
+    await client.openDocument(file);
+    expect(client.getOpenDocumentText(file)).toBe('const x = 1;\n');
+    probe.process = { kill: () => undefined };
+    probe.request = async () => null;
+    await client.disconnect();
+
+    expect(client.getOpenDocumentText(file)).toBeUndefined();
+  });
+
+  it('forgets the text of open documents when a new connection starts', async () => {
+    const dir = tempDir('lsp-connect-text-');
+    const file = join(dir, 'a.ts');
+    writeFileSync(file, 'const x = 1;\n');
+    const { client } = clientFor(dir);
+
+    await client.openDocument(file);
+    expect(client.getOpenDocumentText(file)).toBe('const x = 1;\n');
+    // connect() resets the bookkeeping before it looks for the server binary, which does not exist here.
+    (client as unknown as { process: unknown }).process = null;
+    await expect(client.connect()).rejects.toThrow('not found');
+
+    expect(client.getOpenDocumentText(file)).toBeUndefined();
+  });
+
+  it('closes a document from inside an operation on that document without waiting for the operation', async () => {
+    const dir = tempDir('lsp-reentrant-close-');
+    const file = join(dir, 'a.ts');
+    writeFileSync(file, 'const value = 1;\n');
+    const { client, sent } = clientFor(dir);
+
+    await client.withOpenDocument(file, () => client.closeDocument(file));
+
+    expect(sent.map((message) => message.method)).toEqual(['textDocument/didOpen', 'textDocument/didClose']);
+    expect(client.getOpenDocumentText(file)).toBeUndefined();
+  });
+
+  it('queues a call from outside the operation behind the operation that holds the document', async () => {
+    const dir = tempDir('lsp-outside-');
+    const file = join(dir, 'a.ts');
+    writeFileSync(file, 'const value = 1;\n');
+    const { client } = clientFor(dir);
+    const events: string[] = [];
+
+    const holder = client.withOpenDocument(file, async () => {
+      events.push('holder-start');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      events.push('holder-end');
+    });
+    const outside = client.withOpenDocument(file, async () => {
+      events.push('outside');
+    });
+    await Promise.all([holder, outside]);
+
+    expect(events).toEqual(['holder-start', 'holder-end', 'outside']);
+  });
+
+  it('queues a detached call started inside an operation once that operation has released the document', async () => {
+    const dir = tempDir('lsp-detached-');
+    const file = join(dir, 'a.ts');
+    writeFileSync(file, 'const value = 1;\n');
+    const { client } = clientFor(dir);
+    const events: string[] = [];
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    let detached!: Promise<void>;
+
+    await client.withOpenDocument(file, async () => {
+      detached = gate.then(() => client.withOpenDocument(file, async () => {
+        events.push('detached');
+      }));
+    });
+    const blocker = client.withOpenDocument(file, async () => {
+      events.push('blocker-start');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      events.push('blocker-end');
+    });
+    openGate();
+    await Promise.all([blocker, detached]);
+
+    expect(events).toEqual(['blocker-start', 'blocker-end', 'detached']);
+  });
+
+  it('refuses a document call made inside an operation after the connection was replaced', async () => {
+    const dir = tempDir('lsp-reentrant-generation-');
+    const file = join(dir, 'a.ts');
+    writeFileSync(file, 'const value = 1;\n');
+    const { client } = clientFor(dir);
+    const probe = client as unknown as { connectionGeneration: number };
+
+    await expect(client.withOpenDocument(file, async () => {
+      probe.connectionGeneration++;
+      return client.openDocument(file);
+    })).rejects.toThrow('LSP connection was replaced');
+  });
 });

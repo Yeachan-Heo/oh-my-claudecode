@@ -382,6 +382,7 @@ vi.mock('../model-contract.js', () => ({
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
+  withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
   isPromptModeAgent: modelContractMocks.isPromptModeAgent,
   getPromptModeArgs: modelContractMocks.getPromptModeArgs,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
@@ -472,6 +473,27 @@ vi.mock('../worker-commit-cadence.js', () => ({
   startFallbackPoller: cadenceMocks.startFallbackPoller,
   uninstallCommitCadence: cadenceMocks.uninstallCommitCadence,
 }));
+
+// Makes the next save of the cursor verdict-file realignment lose its revision check, as a concurrent writer would.
+const realignmentSaveConflicts = vi.hoisted(() => ({ remaining: 0 }));
+
+vi.mock('../monitor.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../monitor.js')>();
+  return {
+    ...actual,
+    saveTeamConfigAtRevision: (...args: Parameters<typeof actual.saveTeamConfigAtRevision>) => {
+      const [config] = args;
+      if (
+        realignmentSaveConflicts.remaining > 0 &&
+        config.workers.some(worker => worker.output_file?.includes('/verdict-1-'))
+      ) {
+        realignmentSaveConflicts.remaining -= 1;
+        return Promise.resolve(false);
+      }
+      return actual.saveTeamConfigAtRevision(...args);
+    },
+  };
+});
 
 vi.mock('../../platform/process-utils.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../../platform/process-utils.js')>();
@@ -4357,6 +4379,16 @@ describe('runtime v2 startup inbox dispatch', () => {
       mocks.autoStartupEvidence = false;
       const fixture = await seedOwnerRecoveryFixture(provider, 'before-dispatch');
       await seedOwnedRecoveryTask(fixture.teamName);
+      if (provider === 'cursor') {
+        // The verdict contract and its output file exist only for reviewer roles, so the fixture worker needs one.
+        const configFile = absPath(cwd, TeamPaths.config(fixture.teamName));
+        const seeded = JSON.parse(await readFile(configFile, 'utf-8'));
+        seeded.workers[0].role = 'critic';
+        await writeFile(configFile, JSON.stringify(seeded), 'utf-8');
+        // Before recovery the worker names no task, so only the realignment can name verdict file '1'.
+        expect(seeded.workers[0].assigned_tasks?.[0]).not.toBe('1');
+      }
+      realignmentSaveConflicts.remaining = provider === 'cursor' ? 1 : 0;
       configureOwnerPaneLifecycle();
       const deliveryGate = deferred<void>();
       const probeGate = deferred<void>();
@@ -4401,6 +4433,15 @@ describe('runtime v2 startup inbox dispatch', () => {
       expect(mocks.retryStartupInboxSubmit).not.toHaveBeenCalled();
       expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
       expectOriginalProviderRetired(fixture);
+      if (provider === 'cursor') {
+        // The collector reads config's output file, so it must name the verdict file of the adopted task '1',
+        // and the continuation instruction in the worker's inbox must name that same file.
+        expect(realignmentSaveConflicts.remaining).toBe(0);
+        const persisted = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf-8'));
+        expect(persisted.workers[0].output_file).toMatch(/\/workers\/worker-1\/verdict-1-[^/]+\.json$/);
+        const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf-8');
+        expect(inbox).toContain(persisted.workers[0].output_file);
+      }
       const requests = await listDispatchRequests(fixture.teamName, cwd, { kind: 'inbox' });
       expect(requests).toHaveLength(1);
       expect(requests[0]).toMatchObject({
@@ -7904,6 +7945,70 @@ describe('runtime v2 startup inbox dispatch', () => {
           outcome: 'failed',
           result: { error: 'worker_binary_attestation_failed' },
         });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('marks the recovery gate as requiring attestation when the switch is on', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-required-on');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'recovered', committed: true });
+        const launch = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1)?.[2] as { envVars?: Record<string, string> };
+        expect(JSON.parse(launch.envVars?.OMC_RECOVERY_GATE_SPEC ?? '{}')).toMatchObject({ attestationRequired: true });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('leaves the recovery gate without an attestation requirement when the switch is off', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-required-off');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'recovered', committed: true });
+        const launch = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1)?.[2] as { envVars?: Record<string, string> };
+        expect(JSON.parse(launch.envVars?.OMC_RECOVERY_GATE_SPEC ?? '{}')).not.toHaveProperty('attestationRequired');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('hands the attestation to the recovery gate spawn, and the bootstrap spec built from it requires it', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('gate-spawn-attestation');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'recovered', committed: true });
+        const [, ownership, config] = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1) as [
+          string,
+          { paneId: string },
+          Parameters<typeof import('../tmux-session.js').spawnOwnedWorkerInPane>[2],
+        ];
+        const { attestBinary } = await import('../binary-attestation.js');
+        const attestation = attestBinary(binaryPath);
+        expect(config.binaryAttestation).toEqual(attestation);
+        const launchActual = await vi.importActual<typeof import('../worker-launch-ack.js')>('../worker-launch-ack.js');
+        const attempt = await launchActual.prepareWorkerLaunchAttempt({
+          cwd: config.launchStateCwd!,
+          teamName: config.teamName,
+          workerName: config.workerName,
+          instanceId: config.instanceId!,
+          paneId: ownership.paneId,
+          provider: config.provider!,
+          runtimeCliPath: config.launchBootstrapPath!,
+          context: config.launchContext,
+        });
+        const spec = launchActual.buildWorkerLaunchBootstrapSpec(
+          attempt,
+          [process.execPath, '-e', 'process.exit(0)'],
+          config.cwd,
+          { binaryAttestation: config.binaryAttestation },
+        );
+        expect(spec.binary_attestation).toEqual(attestation);
+        expect(spec.binary_attestation_required).toBe(true);
       } finally {
         vi.unstubAllEnvs();
       }

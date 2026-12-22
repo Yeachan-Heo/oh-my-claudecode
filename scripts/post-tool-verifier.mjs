@@ -27,10 +27,10 @@ import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
-import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
+import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, withheldToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
-import { toolPruneMode } from './lib/toolprune.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -292,7 +292,8 @@ function updateStats(toolName, sessionId, projectRoot) {
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
-  if (typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
+  // Set once: a later call that ran after a `cd` must not move the session to another project.
+  if (!session.project && typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
 
   const sessionEntries = Object.entries(stats.sessions);
   if (sessionEntries.length > MAX_SESSION_STATS) {
@@ -607,6 +608,9 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
 
   const warningThreshold = getPreemptiveWarningThreshold();
   const criticalThreshold = getPreemptiveCriticalThreshold();
+  // OMC_JEV_CRITICAL_THRESHOLD_ONLY=1: critical is reserved for the critical threshold, and the hook does not wait for Jev at or above it.
+  // Off by default, which keeps the action as the severity.
+  const criticalThresholdOnly = process.env.OMC_JEV_CRITICAL_THRESHOLD_ONLY === '1';
 
   if (percentUsed === null || percentUsed < warningThreshold) {
     return '';
@@ -632,12 +636,13 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
     questions: CONTEXT_PRUNING_QUESTIONS,
     heuristic: action,
     permissionMode: data.permission_mode,
+    // With OMC_JEV_CRITICAL_THRESHOLD_ONLY=1, at or above the critical threshold Jev cannot change the action, so the hook does not wait for it;
+    // the call still runs in shadow mode and logs the comparison.
+    waitForAnswer: !criticalThresholdOnly || percentUsed < criticalThreshold,
   });
   
   // In active mode, use Jev's action instead of heuristic, but only below the
   // critical threshold: at or above it the hook always asks for /compact.
-  // The Jev call above still runs there so the shadow log keeps the
-  // comparison; it is the rare case and is bounded by OMC_JEV_TIMEOUT_MS.
   // OMC_JEV_APPLIED_LOG: the action Jev changed, written with the message it led to.
   let appliedPruning;
   if (jevResult && jevResult.mode === 'active' && jevResult.answer && percentUsed < criticalThreshold) {
@@ -665,7 +670,9 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
 
   const now = Date.now();
   const sessionId = data.session_id || data.sessionId || 'unknown';
-  const severity = action === 'compact' ? 'critical' : 'warning';
+  // With OMC_JEV_CRITICAL_THRESHOLD_ONLY=1 a Jev "stale" answer below the critical threshold stays a warning.
+  const isCritical = criticalThresholdOnly ? percentUsed >= criticalThreshold : action === 'compact';
+  const severity = isCritical ? 'critical' : 'warning';
 
   if (shouldSuppressPreemptiveWarning(directory, sessionId, severity, now)) {
     if (appliedPruning) recordJevApplied('context-pruning', { ...appliedPruning, message: 'suppressed' });
@@ -1097,7 +1104,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
   let message = '';
   const normalizedToolName = isAgentDelegationTool(toolName)
     ? `${toolName[0].toUpperCase()}${toolName.slice(1).toLowerCase()}`
-    : toolName;
+    : (/^bash$/i.test(toolName) ? 'Bash' : toolName); // a lowercase "bash" name gets the same failure checks as "Bash"
 
   switch (normalizedToolName) {
     case 'Bash':
@@ -1277,8 +1284,9 @@ const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
  * Composes what the hook returns beside its analysis, in a fixed order. (1) The text of the content rules (OMC_CONTENT_RULES) is
  * added to the message; the rules read the original result, which the caller passes in `contentRules` already matched. (2) With
  * OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of the result. (3) The replacement of the
- * tool result is present only when masking changed something. Each part is skipped on its own failure, with a notice and a log
- * row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller
+ * tool result is present only when masking changed something. A failure of the masking of the result replaces the result with the
+ * notice, and a failure of the masking of the message replaces the message with it: no text is returned unmasked. Each failure gets
+ * a log row. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller
  * writes. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs
  * once the text is part of the message.
  */
@@ -1308,14 +1316,18 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   } catch {
     notices.push(REDACT_FAILED_NOTICE);
     composed.rows.push({ tool_name: toolName, reason: 'error' });
+    // A tool in NO_REPLACE keeps its result (the host rejects a replacement of it); every other result is replaced by the notice.
+    if (!NO_REPLACE.has(toolName)) composed.updatedToolOutput = withheldToolResponse(toolName, rawResponse, REDACT_FAILED_NOTICE);
   }
 
+  let maskedMessage = '';
   try {
-    composed.message = maskHighConfidenceSecrets(text);
+    maskedMessage = maskHighConfidenceSecrets(text);
   } catch {
+    // The message is the notice alone: its text is not returned unmasked.
     if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
   }
-  composed.message = combineMessages(composed.message, ...notices);
+  composed.message = combineMessages(maskedMessage, ...notices);
   return composed;
 }
 
@@ -1421,6 +1433,13 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Opt-in report chart (OMC_REPORT_METRIC=1): saves the chart of a report_metric call for the HUD. Never affects the hook.
+    if (process.env.OMC_REPORT_METRIC === '1') {
+      try {
+        await (await import(pathToFileURL(join(__dirname, 'lib', 'report-metric.mjs')).href)).recordReportMetric(data);
+      } catch { /* never breaks the hook */ }
+    }
+
     // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error). A write that reported a failure
     // changed no file and resolves no error, so it is not recorded.
     if ((process.env.OMC_JEV || '').includes('compaction') && !structuredWriteFailure) {
@@ -1468,8 +1487,8 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
-    // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
-    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
+    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
+    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {

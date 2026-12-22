@@ -12,6 +12,13 @@ import { makeTmp, writeProfile, waitProcessGone, PLACEHOLDER_KEY, stubProxyProce
 
 const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
 const PROVIDER_DIR = fileURLToPath(new URL('../../../scripts/provider/', import.meta.url));
+const LIB_DIR = fileURLToPath(new URL('../../../scripts/lib/', import.meta.url));
+
+// Copy the worker scripts to a scratch directory together with the whole shared lib folder they load from ../lib, as in the tree.
+function copyProviderScripts(dir) {
+  cpSync(PROVIDER_DIR, dir, { recursive: true });
+  cpSync(LIB_DIR, join(dir, '..', 'lib'), { recursive: true });
+}
 const RULE_FILE = fileURLToPath(new URL('../../../templates/provider/worker-rule.md', import.meta.url));
 const vocab = createRequire(import.meta.url)(join(PROVIDER_DIR, 'lib', 'vocab.cjs'));
 const json = JSON.stringify;
@@ -107,6 +114,17 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(r.called).toBe(true);
     expect(r.argv).toEqual(['--version']);
     expect(r.env).toContain('ANTHROPIC_API_KEY');
+  });
+
+  it('the scratch copy of the worker scripts has every ../lib file they require, at the same place as in the tree', () => {
+    const dir = join(tmp.dir, 'copy-check', 'provider');
+    copyProviderScripts(dir);
+    const required = new Set();
+    for (const name of readdirSync(PROVIDER_DIR).filter((n) => /\.[cm]?js$/.test(n))) {
+      for (const m of readFileSync(join(PROVIDER_DIR, name), 'utf8').matchAll(/['"]\.\.\/lib\/([\w.-]+)['"]/g)) required.add(m[1]);
+    }
+    expect(required.has('windows-search.cjs')).toBe(true);
+    expect([...required].filter((file) => !existsSync(join(dir, '..', 'lib', file)))).toEqual([]);
   });
 
   it('(1b) a profile with the account pool on, a subscription account and no gateway: exit 3, the key file is not read, claude not called, a row with the refusal', () => {
@@ -474,6 +492,37 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       }
     });
 
+    it('(failure-class-6) an error record without the flag still sets the class: "error": "billing_error" gives quota, "error": "authentication_failed" gives auth', () => {
+      const f = classed();
+      const cases = [
+        ['{"type":"assistant","error":"billing_error","text":"Credit balance is too low"}', 'quota'],
+        ['{"type":"assistant","error":"authentication_failed","text":"key rejected"}', 'auth'],
+      ];
+      for (const [transcript, expected] of cases) {
+        const r = f.run({ ...TEAM, CLAUDE_CONFIG_DIR: join(f.home, '.claude'), OMC_PROVIDER_QUOTA_URL: 'http://127.0.0.1:1' }, ['--model', 'sonnet'], { fake: { exit: 1, transcript } });
+        expect(r.status, transcript).toBe(1);
+        expect(f.rows().at(-1), transcript).toMatchObject({ result: 'end', class: expected });
+      }
+    });
+
+    it('(failure-class-5) only an API error record of the transcript sets the class: an ordinary line that names an API error phrase after the newest error record does not', () => {
+      const f = classed();
+      const transcript = '{"isApiErrorMessage":true,"text":"API Error: 500"}\n{"type":"user","text":"see API Error: 429 in the client docs"}';
+      const r = f.run({ ...TEAM, CLAUDE_CONFIG_DIR: join(f.home, '.claude'), OMC_PROVIDER_QUOTA_URL: 'http://127.0.0.1:1' }, ['--model', 'sonnet'], { fake: { exit: 1, transcript } });
+      expect(r.status).toBe(1);
+      expect(f.rows().at(-1)).toMatchObject({ result: 'end', class: 'infra' });
+    });
+
+    it('(resume-equals) a caller resume given as --resume=ID or --session-id=ID starts no second session id', () => {
+      const f = classed();
+      const id = '11111111-1111-4111-8111-111111111111';
+      for (const flag of [`--resume=${id}`, `--session-id=${id}`]) {
+        const r = f.run({ ...TEAM }, ['--model', 'sonnet', flag, '-p', 'task'], { fake: { exit: 0 } });
+        expect(r.status, flag).toBe(0);
+        expect(r.argv.filter((a) => a === '--session-id' || a.startsWith('--session-id=')), flag).toEqual(flag.startsWith('--session-id=') ? [flag] : []);
+      }
+    });
+
     it('(failure-class-4) the output of the worker does not change the class: a fake that prints 429 and exits with 1 gives class other (not throttle); with exit code 0 there is no final row', () => {
       const f = classed();
       const a = f.run({ ...TEAM, OMC_PROVIDER_QUOTA_URL: 'http://127.0.0.1:1' }, ['--model', 'sonnet'], { fake: { exit: 1, stdout: '429' } });
@@ -663,7 +712,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(text.indexOf('RESULT (format)')).toBeLessThan(text.indexOf('CONSULTING THE ADVISOR'));
       const f = fixture({ worker: { ruleFile: RULE_FILE } });
       const dir = join(tmp.dir, `scripts-copy-rule-${++counter}`);
-      cpSync(PROVIDER_DIR, dir, { recursive: true });
+      copyProviderScripts(dir);
       writeFileSync(join(dir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n");
       const e = f.run({ ...TEAM }, ['--model', 'sonnet'], { script: join(dir, 'provider-worker.cjs') });
       expect(readFileSync(e.argv[e.argv.indexOf('--append-system-prompt-file') + 1], 'utf8').endsWith(text.trim())).toBe(true);
@@ -898,10 +947,10 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     let bareDir;
     beforeAll(() => {
       copyDir = join(tmp.dir, 'scripts-copy');
-      cpSync(PROVIDER_DIR, copyDir, { recursive: true });
+      copyProviderScripts(copyDir);
       writeFileSync(join(copyDir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n");
       bareDir = join(tmp.dir, 'scripts-bare', 'a', 'b');
-      cpSync(PROVIDER_DIR, bareDir, { recursive: true });
+      copyProviderScripts(bareDir);
       rmSync(join(bareDir, 'provider-advisor.cjs'), { force: true }); // the real tree has the advisor script now; the bare copy must not
     });
     const withRule = (overrides = {}) => fixture({ worker: { ruleFile: RULE_FILE }, ...overrides });
@@ -1308,7 +1357,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
   // Registration of the hooks of a provider worker: the AskUserQuestion denial and the call counter.
   describe('worker hooks', () => {
     const needEntries = (u) => u.hooks.PreToolUse.filter((h) => h.hooks?.[0]?.command.includes('provider-hook-need'));
-    const copyScripts = () => { const dir = join(tmp.dir, `scripts-copy-hooks-${++counter}`); cpSync(PROVIDER_DIR, dir, { recursive: true }); writeFileSync(join(dir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n"); return dir; };
+    const copyScripts = () => { const dir = join(tmp.dir, `scripts-copy-hooks-${++counter}`); copyProviderScripts(dir); writeFileSync(join(dir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n"); return dir; };
 
     it('(worker-hooks-5) a provider worker: --disallowedTools AskUserQuestion once and before --, the tool list stays, the settings carry the need hook with the AskUserQuestion matcher (always) and the Bash guard, and --append-system-prompt contains the paragraph with NEED:', () => {
       const f = fixture({ worker: { ruleFile: RULE_FILE } });

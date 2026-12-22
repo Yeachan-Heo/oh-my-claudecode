@@ -3,8 +3,8 @@
 // owner_authorization_ref? }. Dependency-free, so the PreToolUse hook and the TypeScript effect_commit tool read the same
 // rules.
 
-import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
+import { readRegularFile } from './regular-file.mjs';
 
 export const EFFECT_ACCEPT_RULES_FILE = 'effect-accept.json';
 export const EFFECT_KIND_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -65,7 +65,7 @@ export function parseEffectAcceptRules(text) {
 export function loadEffectAcceptRules(filePath) {
   let text;
   try {
-    text = readFileSync(filePath, 'utf8');
+    text = readRegularFile(filePath);
   } catch (error) {
     if (error !== null && typeof error === 'object' && error.code === 'ENOENT') return { rules: [] };
     return { rules: [], error: 'unreadable' };
@@ -95,8 +95,9 @@ export function findProtectedRule(rules, toolName, toolInput) {
 }
 
 /**
- * Whether a call writes the rules file: a file tool that names it, or a shell command that mentions it. The name is
- * compared without case, so a write that uses different casing is still caught on case-insensitive volumes.
+ * Whether a call writes the rules file or moves/removes its `.omc` directory: a file tool that names either, or a
+ * destructive shell command that mentions the rules file or `.omc` as a whole path token. The name is compared without
+ * case, so a write that uses different casing is still caught on case-insensitive volumes.
  * @param {string} toolName
  * @param {unknown} toolInput
  * @returns {boolean}
@@ -105,14 +106,23 @@ export function isEffectRulesWrite(toolName, toolInput) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   if (WRITE_TOOLS.has(toolName)) {
     return [input.file_path, input.notebook_path, input.path].some(
-      (target) => typeof target === 'string' && basename(target).toLowerCase() === EFFECT_ACCEPT_RULES_FILE,
+      (target) =>
+        typeof target === 'string' &&
+        (basename(target).toLowerCase() === EFFECT_ACCEPT_RULES_FILE || basename(target).toLowerCase() === '.omc'),
     );
   }
   if (SHELL_TOOLS.has(toolName)) {
-    return typeof input.command === 'string' && input.command.toLowerCase().includes(EFFECT_ACCEPT_RULES_FILE);
+    if (typeof input.command !== 'string') return false;
+    if (input.command.toLowerCase().includes(EFFECT_ACCEPT_RULES_FILE)) return true;
+    // Moving or removing the whole policy directory would leave the file absent, which the guard reads as no policy.
+    return DESTRUCTIVE_COMMAND.test(input.command) && POLICY_DIRECTORY.test(input.command);
   }
   return false;
 }
+
+const DESTRUCTIVE_COMMAND = /\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|rmtree|shutil\.rmtree|os\.remove|os\.unlink|os\.rename)\b/i;
+/** `.omc` as a whole path token, optionally with a trailing slash: `mv .omc`, `rm -rf repo/.omc`, `rmtree('.omc')`. */
+const POLICY_DIRECTORY = /(^|[\s'"`;&|()<>/])\.omc\/?(?=$|[\s'"`;&|()<>])/i;
 
 /** Tools whose effect cannot be checked from the call itself: shell commands and MCP calls. */
 export function isGuardedToolName(toolName) {

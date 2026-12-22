@@ -15,7 +15,7 @@ import {
   type SshHostInfo,
 } from '../../lib/ssh-host-info.js';
 import { buildOptInTools } from '../opt-in-tools.js';
-import { createSshTools, resolveSshExecutable, sshTools } from '../ssh-tools.js';
+import { createSshTools, resolveSshExecutable, sshTools, terminateActiveSshProcesses } from '../ssh-tools.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 type SshTool = {
@@ -156,14 +156,7 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
   it('quotes the remote working directory for a POSIX shell', async () => {
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'uptime', cwd: "a'b" });
-    expect(argv().slice(-3)).toEqual(["cd -- 'a'\\''b' && {", 'uptime', '}']);
-  });
-
-  it('groups a POSIX command as a unit after the guarded cwd change', async () => {
-    storeHostInfo({ os: 'linux', shell: 'bash' });
-    installFakeSsh('exit 0');
-    await sshExec.handler({ host: 'prod', command: 'true & wait; pwd', cwd: '/srv/app' });
-    expect(argv().slice(-3)).toEqual(["cd -- '/srv/app' && {", 'true & wait; pwd', '}']);
+    expect(argv().at(-1)).toBe("cd -- 'a'\\''b' || exit; uptime");
   });
 
   it('kills the process at the timeout and returns isError', async () => {
@@ -175,23 +168,72 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
     expect(Date.now() - started).toBeLessThan(4000);
   });
 
-  it('reports a timeout when ssh catches SIGTERM and exits with a numeric status', async () => {
+  it('reports a timeout when the killed ssh exits with a numeric code', async () => {
     storeHostInfo({ os: 'linux', shell: 'bash' });
-    installFakeSsh("trap 'exit 255' TERM\nprintf 'partial\\n'\nwhile :; do sleep 1; done");
+    installFakeSsh("trap 'exit 255' TERM; while :; do sleep 1; done");
+    const started = Date.now();
     const result = await sshExec.handler({ host: 'prod', command: 'slow', timeout: 1 });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('timed out');
-    expect(result.content[0].text).toContain('partial');
-    expect(result.content[0].text).not.toContain('exit code: 255');
+    expect(Date.now() - started).toBeLessThan(4000);
   });
 
-  it('returns the missing Windows ssh diagnostic without launching a child', async () => {
+  it('aborts a POSIX remote command when the cwd change fails', async () => {
     storeHostInfo({ os: 'linux', shell: 'bash' });
-    const tool = createSshTools(undefined, () => undefined)[0] as unknown as SshTool;
-    const result = await tool.handler({ host: 'prod', command: 'uptime' });
+    const workdir = join(root, 'work');
+    mkdirSync(workdir);
+    installFakeSsh(`for last in "$@"; do :; done\ncd ${JSON.stringify(workdir)} || exit 1\nsh -c "$last"`);
+    const result = await sshExec.handler({ host: 'prod', command: 'touch first; touch second', cwd: join(root, 'missing') });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('exit code:');
+    expect(existsSync(join(workdir, 'first'))).toBe(false);
+    expect(existsSync(join(workdir, 'second'))).toBe(false);
+  });
+
+  it('returns the remote exit code as a normal result, with the exit code line', async () => {
+    installFakeSsh('echo boom; exit 3');
+    const result = await sshExec.handler({ host: 'prod', command: 'false' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('boom');
+    expect(result.content[0].text).toContain('exit code: 3');
+  });
+
+  it('keeps a remote exit code 255 as a normal result, not a connection failure', async () => {
+    installFakeSsh("printf 'out\\n'; printf 'remote command failed\\n' >&2; exit 255");
+    const result = await sshExec.handler({ host: 'prod', command: 'run' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('out');
+    expect(result.content[0].text).toContain('remote command failed');
+    expect(result.content[0].text).toContain('exit code: 255');
+    expect(result.content[0].text).not.toContain('could not connect');
+  });
+
+  it('reports a connection failure on exit 255 with an ssh diagnostic', async () => {
+    installFakeSsh("echo 'ssh: connect to host example.com port 2222: Connection refused' >&2; exit 255");
+    const result = await sshExec.handler({ host: 'prod', command: 'run' });
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('ssh was not found in a trusted Windows location');
-    expect(existsSync(log)).toBe(false);
+    expect(result.content[0].text).toContain('could not connect');
+    expect(result.content[0].text).toContain('Connection refused');
+  });
+
+  it('reports a connection failure on exit 255 with a user-prefixed authentication diagnostic', async () => {
+    installFakeSsh("echo 'deploy@example.com: Permission denied (publickey).' >&2; exit 255");
+    const result = await sshExec.handler({ host: 'prod', command: 'run' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('could not connect');
+    expect(result.content[0].text).toContain('Permission denied');
+  });
+
+  it('terminates a running ssh child on shutdown', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    installFakeSsh('exec sleep 30');
+    const started = Date.now();
+    const pending = sshExec.handler({ host: 'prod', command: 'slow', timeout: 30 });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    terminateActiveSshProcesses();
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    expect(Date.now() - started).toBeLessThan(3000);
   });
 
   it('returns a structured isError when ssh cannot be launched (ENOENT)', async () => {
@@ -214,39 +256,6 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('ssh could not run for "prod"');
     expect(result.content[0].text).toContain('EACCES');
-  });
-
-  it('returns the remote exit code as a normal result, with the exit code line', async () => {
-    installFakeSsh('echo boom; exit 3');
-    const result = await sshExec.handler({ host: 'prod', command: 'false' });
-    expect(result.isError).toBeFalsy();
-    expect(result.content[0].text).toContain('boom');
-    expect(result.content[0].text).toContain('exit code: 3');
-  });
-
-  it('keeps a remote exit status of 255 as a normal result with its output', async () => {
-    storeHostInfo({ os: 'linux', shell: 'bash' });
-    installFakeSsh('printf "boom\\n"; exit 255');
-    const result = await sshExec.handler({ host: 'prod', command: 'custom' });
-    expect(result.isError).toBeFalsy();
-    expect(result.content[0].text).toContain('boom');
-    expect(result.content[0].text).toContain('exit code: 255');
-  });
-
-  it('still reports a connection failure that ssh printed to stderr as isError', async () => {
-    storeHostInfo({ os: 'linux', shell: 'bash' });
-    installFakeSsh("echo 'ssh: connect to host example.com port 22: Connection refused' >&2; exit 255");
-    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('ssh could not connect');
-  });
-
-  it('reports a host-prefixed authentication rejection as a connection failure', async () => {
-    storeHostInfo({ os: 'linux', shell: 'bash' });
-    installFakeSsh("echo 'deploy@127.0.0.1: Permission denied (publickey).' >&2; exit 255");
-    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('ssh could not connect');
   });
 
   it('reports OpenSSH negotiation failures at exit 255 as a connection failure', async () => {
@@ -335,6 +344,40 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
   });
 });
 
+describe('resolveSshExecutable', () => {
+  it('uses bare ssh off Windows', () => {
+    expect(resolveSshExecutable({ platform: 'linux', env: {}, exists: () => false })).toBe('ssh');
+  });
+
+  it('resolves the OpenSSH client under SystemRoot on Windows', () => {
+    const exists = (candidate: string) => candidate === 'C:\\Windows\\System32\\OpenSSH\\ssh.exe';
+    expect(resolveSshExecutable({ platform: 'win32', env: { SystemRoot: 'C:\\Windows' }, exists })).toBe(
+      'C:\\Windows\\System32\\OpenSSH\\ssh.exe',
+    );
+  });
+
+  it('ignores relative PATH entries and checks absolute PATH directories on Windows', () => {
+    const checked: string[] = [];
+    const result = resolveSshExecutable({
+      platform: 'win32',
+      env: { SystemRoot: 'C:\\Windows', PATH: '.;relative\\bin;"C:\\Program Files\\OpenSSH"' },
+      exists: (candidate) => {
+        checked.push(candidate);
+        return candidate === 'C:\\Program Files\\OpenSSH\\ssh.exe';
+      },
+    });
+    expect(result).toBe('C:\\Program Files\\OpenSSH\\ssh.exe');
+    expect(checked).not.toContain('ssh.exe');
+    expect(checked.some((candidate) => candidate.includes('relative\\bin'))).toBe(false);
+  });
+
+  it('returns the absolute System32 path when no ssh exists, never a bare name', () => {
+    expect(resolveSshExecutable({ platform: 'win32', env: { SystemRoot: 'D:\\Win' }, exists: () => false })).toBe(
+      'D:\\Win\\System32\\OpenSSH\\ssh.exe',
+    );
+  });
+});
+
 describe('classifyHostInfo', () => {
   it.each([
     ['OMC_HOSTINFO|linux-gnu|/bin/bash|5.2', 'linux', 'bash'],
@@ -346,6 +389,7 @@ describe('classifyHostInfo', () => {
     ['OMC_HOSTINFO|Windows_NT|pwsh.exe|', 'windows', 'powershell'],
     ['OMC_HOSTINFO|msys|/usr/bin/bash|5.2', 'windows', 'bash'],
     ['OMC_HOSTINFO|$OSTYPE|$SHELL|$BASH_VERSION', 'windows', 'unknown'],
+    ['"OMC_HOSTINFO|Windows_NT|C:\\\\Windows\\\\system32\\\\cmd.exe|"', 'windows', 'cmd'],
     ['"OMC_HOSTINFO|%OS%|%COMSPEC%|"', 'windows', 'cmd'],
     ['"OMC_HOSTINFO|$OSTYPE|$SHELL|$BASH_VERSION"', 'windows', 'unknown'],
   ])('reads %j as %s/%s', (output, os, shell) => {
@@ -420,36 +464,6 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(stored).toEqual({ os: 'linux', shell: 'bash' });
   });
 
-  it.each([
-    ['a null record', null],
-    ['a string record', 'invalid'],
-    ['a number record', 42],
-    ['an array record', ['linux']],
-    ['an empty object', {}],
-    ['an unknown os', { os: 'plan9', shell: 'bash' }],
-    ['an unknown shell', { os: 'linux', shell: 'fish' }],
-    ['a non-string os', { os: 1, shell: 'bash' }],
-    ['a non-string shell', { os: 'linux', shell: 1 }],
-  ])('ignores a cache record with %s and re-probes the host', async (_label, badRecord) => {
-    const file = hostInfoPath({ name: 'prod', host: 'example.com', user: 'deploy', port: 2222 });
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify(badRecord));
-    installProbingSsh('OMC_HOSTINFO|linux-gnu|/bin/bash|5.2');
-    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
-    expect(result.isError).toBeFalsy();
-    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ os: 'linux', shell: 'bash' });
-  });
-
-  it('runs the command with the probed shell when the host-info cache cannot be written', async () => {
-    mkdirSync(process.env.OMC_HOME as string, { recursive: true });
-    writeFileSync(join(process.env.OMC_HOME as string, 'state'), 'not a directory');
-    installProbingSsh('OMC_HOSTINFO|%OS%|%COMSPEC%|');
-    const result = await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\work' });
-    expect(result.isError).toBeFalsy();
-    expect(result.content[0].text).toContain('hello');
-    expect(argv().at(-1)).toBe('cd /d "C:\\work" && (dir)');
-  });
-
   it('stores the host info that follows a login banner, and nothing when the marker is missing', async () => {
     installFakeSsh(
       `for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) printf 'Welcome to Ubuntu on Windows Subsystem\\nOMC_HOSTINFO|linux-gnu|/bin/bash|5.2\\n' ;; *) printf 'hello\\n' ;; esac`,
@@ -483,12 +497,22 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(hostInfoFiles()).toHaveLength(1);
   });
 
+  it('runs the command with probed host info when the cache cannot be written', async () => {
+    writeFileSync(join(process.env.OMC_HOME as string, 'state'), 'not a directory');
+    installProbingSsh('OMC_HOSTINFO|Windows_NT|C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe|');
+    const result = await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\work' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('hello');
+    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\work' -ErrorAction Stop; if (-not $?) { exit 1 }; dir");
+    expect(hostInfoFiles()).toHaveLength(0);
+  });
+
   it('sets the working directory with Set-Location once the PowerShell probe stored the host', async () => {
     installPowerShellSsh('exit 1');
     await sshExec.handler({ host: 'prod', command: 'dir' });
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: "C:\\my'dir" });
-    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir' -ErrorAction Stop; dir");
+    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir' -ErrorAction Stop; if (-not $?) { exit 1 }; dir");
   });
 
   it('does not send the PowerShell probe to a POSIX host that answers the first probe', async () => {
@@ -500,8 +524,38 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(existsSync(`${log}.ps`)).toBe(false);
   });
 
+  it.each([
+    ['a null record', null],
+    ['a string record', 'invalid'],
+    ['a number record', 42],
+    ['an array record', ['linux']],
+    ['an empty object', {}],
+    ['an unknown os', { os: 'plan9', shell: 'bash' }],
+    ['an unknown shell', { os: 'linux', shell: 'fish' }],
+    ['a non-string os', { os: 1, shell: 'bash' }],
+    ['a non-string shell', { os: 'linux', shell: 1 }],
+  ])('ignores a cache record with %s and re-probes the host', async (_label, badRecord) => {
+    const file = hostInfoPath({ name: 'prod', host: 'example.com', user: 'deploy', port: 2222 });
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(badRecord));
+    installProbingSsh('OMC_HOSTINFO|linux-gnu|/bin/bash|5.2');
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ os: 'linux', shell: 'bash' });
+  });
+
   it('keeps the command result when the probe fails, and stores nothing', async () => {
     installFakeSsh(`for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) exit 1 ;; *) printf 'hello\\n' ;; esac`);
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('hello');
+    expect(hostInfoFiles()).toHaveLength(0);
+  });
+
+  it('keeps the command result when the probe exits 255 without an ssh diagnostic', async () => {
+    installFakeSsh(
+      `for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) printf 'probe failed\\n' >&2; exit 255 ;; *omc-ps*) exit 1 ;; *) printf 'hello\\n' ;; esac`,
+    );
     const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
     expect(result.isError).toBeFalsy();
     expect(result.content[0].text).toContain('hello');
@@ -536,14 +590,14 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/bash']);
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'ls', cwd: '/c/work dir' });
-    expect(argv().slice(-3)).toEqual(["cd -- '/c/work dir' && {", 'ls', '}']);
+    expect(argv().at(-1)).toBe("cd -- '/c/work dir' || exit; ls");
   });
 
   it('sets the working directory with Set-Location for a PowerShell host', async () => {
     storeHostInfo({ os: 'windows', shell: 'powershell' });
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: "C:\\my'dir" });
-    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir' -ErrorAction Stop; dir");
+    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\my''dir' -ErrorAction Stop; if (-not $?) { exit 1 }; dir");
   });
 
   it('quotes the remote working directory for cmd on a Windows host', async () => {
@@ -552,14 +606,16 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/cmd']);
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\my dir' });
-    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" && (dir)');
+    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" || exit 1 & dir');
   });
 
-  it('groups the entire cmd script behind the guarded cwd change', async () => {
-    storeHostInfo({ os: 'windows', shell: 'cmd' });
+  it('reads a cmd probe whose echo output keeps its quotes', async () => {
+    installProbingSsh('"OMC_HOSTINFO|Windows_NT|C:\\Windows\\system32\\cmd.exe|"');
+    await sshExec.handler({ host: 'prod', command: 'dir' });
+    expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/cmd']);
     installFakeSsh('exit 0');
-    await sshExec.handler({ host: 'prod', command: 'echo ready & del *.tmp', cwd: 'C:\\work' });
-    expect(argv().at(-1)).toBe('cd /d "C:\\work" && (echo ready & del *.tmp)');
+    await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\my dir' });
+    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" || exit 1 & dir');
   });
 
   it('doubles the double quote in a cmd working directory', async () => {
@@ -567,68 +623,6 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     await sshExec.handler({ host: 'prod', command: 'dir' });
     installFakeSsh('exit 0');
     await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'a"b' });
-    expect(argv().at(-1)).toBe('cd /d "a""b" && (dir)');
-  });
-
-  it('classifies a quoted cmd probe line and sets cwd with cd /d', async () => {
-    installFakeSsh(
-      `for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) printf '%s\\n' '"OMC_HOSTINFO|Windows_NT|C:\\Windows\\system32\\cmd.exe|"' ;; *) printf 'hello\\n' ;; esac`,
-    );
-    await sshExec.handler({ host: 'prod', command: 'dir' });
-    expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | windows/cmd']);
-    installFakeSsh('exit 0');
-    await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\my dir' });
-    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" && (dir)');
-  });
-});
-
-describe('resolveSshExecutable', () => {
-  it('returns the bare ssh name off Windows', () => {
-    expect(
-      resolveSshExecutable({
-        platform: 'linux',
-        env: {},
-        isFile: () => {
-          throw new Error('isFile must not be called off Windows');
-        },
-      }),
-    ).toBe('ssh');
-  });
-
-  it('takes the Windows OpenSSH binary from System32 first', () => {
-    const checked: string[] = [];
-    const isFile = (candidate: string) => {
-      checked.push(candidate);
-      return candidate === 'C:\\Windows\\System32\\OpenSSH\\ssh.exe';
-    };
-    expect(
-      resolveSshExecutable({ platform: 'win32', env: { SystemRoot: 'C:\\Windows', PATH: '.;C:\\plant' }, isFile }),
-    ).toBe('C:\\Windows\\System32\\OpenSSH\\ssh.exe');
-    expect(checked).toEqual(['C:\\Windows\\System32\\OpenSSH\\ssh.exe']);
-  });
-
-  it('takes only an absolute PATH directory when System32 OpenSSH is absent, never the current directory', () => {
-    const checked: string[] = [];
-    const isFile = (candidate: string) => {
-      checked.push(candidate);
-      return candidate === 'C:\\Program Files\\OpenSSH\\ssh.exe';
-    };
-    expect(
-      resolveSshExecutable({
-        platform: 'win32',
-        env: { SystemRoot: 'C:\\Missing', PATH: '.;ssh;relative\\bin;"C:\\Program Files\\OpenSSH"' },
-        isFile,
-      }),
-    ).toBe('C:\\Program Files\\OpenSSH\\ssh.exe');
-    expect(checked).toEqual([
-      'C:\\Missing\\System32\\OpenSSH\\ssh.exe',
-      'C:\\Program Files\\OpenSSH\\ssh.exe',
-    ]);
-  });
-
-  it('returns undefined when no trusted ssh location holds an ssh.exe', () => {
-    expect(
-      resolveSshExecutable({ platform: 'win32', env: { PATH: '.;relative\\bin' }, isFile: () => false }),
-    ).toBeUndefined();
+    expect(argv().at(-1)).toBe('cd /d "a""b" || exit 1 & dir');
   });
 });

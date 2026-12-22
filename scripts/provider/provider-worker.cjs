@@ -21,7 +21,7 @@
 //     settings the call is refused (exit 3), because without provider credentials a subscription token would go to that address.
 //
 // Real binary: OMC_PROVIDER_CLAUDE_BIN, then profile.claudeBinary, then the first `claude` on PATH outside the shim directories.
-// Exit codes: 1 integrity failure, 2 bad configuration, 3 no key, no slot or refused, 4 quota gate refusal, 5 role unknown,
+// Exit codes: 1 integrity failure, 2 bad configuration, 3 no key, no slot or refused, 4 quota gate refusal, 5 role unknown, 6 local model service of the profile not ready (its last stderr lines follow the message),
 // 127 no binary or not startable, otherwise the exit code of `claude` (128 + signal number after a signal).
 const { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
@@ -37,10 +37,14 @@ const instructionsLib = require('./lib/instructions.cjs');
 const { acquireSlot, releaseSlot } = require('./lib/slots.cjs');
 const { gate } = require('./lib/quota.cjs');
 const { resolveEndpoint } = require('./lib/proxy-state.cjs');
+const localService = require('./lib/local-service.cjs');
 const { failureClass } = require('./lib/failure-class.cjs');
 const { baselineFile, compareDigest, gitDigest, markBaselineChecked, sweepBaselines, writeBaseline } = require('./lib/git-integrity.cjs');
 const { addNeed } = require('./lib/hook-need.cjs');
 const { addRescue } = require('./lib/hook-rescue.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 const { FAILURE_CLASSES, TASK_TEAM_RE, WORKER_EVENT_RESULTS: RESULT } = require('./lib/vocab.cjs');
 
 const POINT = 'team-worker';
@@ -202,11 +206,15 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // Resume of the caller: judged on the option prefix before `--` like every caller option; the
   // suffix behind `--` is the positional task text and its words are never flags.
   const callerEnd = argv.indexOf('--');
-  const resume = (callerEnd < 0 ? argv : argv.slice(0, callerEnd)).some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a));
+  const resume = (callerEnd < 0 ? argv : argv.slice(0, callerEnd)).some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a) || a.startsWith('--resume=') || a.startsWith('--session-id='));
   const sessionId = resume ? null : randomUUID();
   // One basis for every event row of this start (the refusals before the spawn and the start row):
   // the identity fields are fixed here, before the first refusal can happen.
   const baseRow = { role: `worker-${role}`, name: env.OMC_TEAM_WORKER, team, provider, session_id: sessionId, role_source: roleSource };
+  if (onProvider && env.OMC_TEAM_PR_FLOW === '1') {
+    record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason: 'OMC_TEAM_PR_FLOW=1 is not supported for provider workers: the provider bash guard blocks git push' });
+    fail(2, 'PR flow is not supported for provider workers: the provider bash guard blocks git push; worker start aborted');
+  }
   // Project settings of the worker directory, read before the key and the quota gate: what restricts
   // only is carried into the settings copy (addProjectRestrictions below); the host itself loads no
   // project settings (--setting-sources user in workerArgs). A file that cannot be read, is not JSON
@@ -469,6 +477,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // Session slots of provider workers: taken before `claude` starts (a start over the limit waits up to slotWaitMs or refuses), released after `claude` ends,
   // also on a start error. A bad limit value is a configuration error (exit 2), no slot is exit 3.
   let slot = null;
+  let leased = false;
   if (onProvider) {
     if (badEnv.has('OMC_PROVIDER_MAX_SESSIONS') || badEnv.has('OMC_PROVIDER_SLOT_WAIT_MS')) {
       record({ ...baseRow, result: RESULT.ABORTED_BAD_CONFIG, reason: 'the session limit or the slot wait has a value that is not valid' });
@@ -481,6 +490,18 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     }
     if (!slot.ok) { record({ ...baseRow, result: RESULT.ABORTED_NO_SLOT }); fail(3, slot.reason); }
     if (slot.waitedMs >= 1000) record({ ...baseRow, slot_wait_ms: slot.waitedMs }); // a real wait (under 1 s is clock noise), a row for measurement
+    // The managed local model service of the profile must answer before claude starts (as in provider-launch): the lease is given back
+    // in the finally below, or before an interrupted start.
+    if (profile.localService) {
+      const service = await localService.acquire(profile, env);
+      if (!service.ok) {
+        releaseSlot(slot.file);
+        localService.release(profile, env);
+        record({ ...baseRow, result: RESULT.ABORTED_LOCAL_SERVICE, reason: service.reason });
+        fail(6, `${service.reason}; worker start aborted${service.tail ? `\n${service.tail}` : ''}`);
+      }
+      leased = true;
+    }
   }
   // Digest of the shared part of .git is taken AFTER the slot: the observation window covers the work of the worker, not the wait for a slot
   // (up to the slot wait limit), so compatible .git changes by other sessions during the wait do not end the task as an integrity failure.
@@ -491,6 +512,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // A signal during an `await` before the spawn (the quota gate above) is not lost: checked here (before the spawn, after taking the slot), the slot is released and the exit code is 128 + signal.
   if (interrupted) {
     if (slot) releaseSlot(slot.file);
+    if (leased) localService.release(profile, env);
     fail(signalCode(interrupted), `interrupted by ${interrupted} before claude started`);
   }
   // The child claude is run with spawn and awaited (result in the shape of spawnSync: { status, signal, error }); signals of the wrapper go to it.
@@ -507,11 +529,12 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     // and the model and effort of a provider role are fixed, so an error must be visible.
   } finally {
     if (slot) releaseSlot(slot.file);
+    if (leased) localService.release(profile, env);
   }
   // After the child ends the signal handlers are removed (default action): classifying a failure (the quota read up to 15 s, the transcript, the .git digest) no longer swallows SIGTERM/SIGINT/SIGHUP.
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeAllListeners(signal);
   // Failure class of a provider worker after `claude` ends: a final row with the field `class` (next to the `result` of the start row). Observations: the error field of the session transcript
-  // (the last line with an API error: prefix "API Error:", provider codes, authentication_failed, billing_error) and a quota read after the failure (`provider-quota --json`; an element of the breaker).
+  // (the last record with isApiErrorMessage true, or with an error field authentication_failed or billing_error; its text carries the prefix "API Error:", provider codes, authentication_failed, billing_error) and a quota read after the failure (`provider-quota --json`; an element of the breaker).
   // The output of the commands of the worker is not read (stdio inherit), so it cannot change the class (the text "429" of a test run by the worker gives no throttle). No transcript or no quota read: classification without them.
   if (onProvider && !result.error && (result.status ?? (result.signal ? 1 : 0)) !== 0) {
     const exitCode = result.status ?? (result.signal ? 1 : 0);
@@ -521,7 +544,12 @@ if (!direct && !env.OMC_TEAM_WORKER) {
         const transcript = join(configDir, 'projects', project, `${sessionId}.jsonl`);
         if (!existsSync(transcript)) continue;
         const lines = readFileSync(transcript, 'utf8').trim().split('\n').slice(-500);
-        for (let i = lines.length - 1; i >= 0; i--) if (/API Error|isApiErrorMessage|authentication_failed|billing_error/i.test(lines[i])) { text = lines[i]; break; }
+        for (let i = lines.length - 1; i >= 0; i--) {
+          let row = null;
+          try { row = JSON.parse(lines[i]); } catch { /* a truncated or non-JSON line is no API error record */ }
+          // A record with an error code in its error field counts too, as the old line match did (the flag is set on the real records).
+          if (row?.isApiErrorMessage === true || ['authentication_failed', 'billing_error'].includes(row?.error)) { text = lines[i]; break; }
+        }
         break;
       }
     } catch { /* no transcript: classification without it */ }

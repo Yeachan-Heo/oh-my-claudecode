@@ -242,6 +242,40 @@ describe.runIf(process.platform !== "win32")("omc graph status", () => {
     expect(missing.json?.state).toBe("missing");
   });
 
+  it("reports a finished run whose descriptor uses when while OMC_GRAPH_WHEN is unset", async () => {
+    const runs = makeRunsRoot();
+    const saved = process.env.OMC_GRAPH_WHEN;
+    process.env.OMC_GRAPH_WHEN = "1";
+    try {
+      const sealed = sealGraphDescriptor({
+        ...chainDescriptor("st-when", NODE_OK),
+        nodes: [
+          commandNode("a", NODE_OK),
+          { ...commandNode("b", NODE_OK), when: "products.a.hasEvidence == 1" },
+          commandNode("term", NODE_OK),
+        ],
+        edges: [
+          { id: "e-a-b", kind: "fixed" as const, from: "a", to: "b" },
+          { id: "e-b-term", kind: "fixed" as const, from: "b", to: "term" },
+        ],
+        entry_node_ids: ["a"],
+        terminal_verification_node_id: "term",
+      });
+      await runGraph(sealed, {
+        runsRoot: runs,
+        executors: [new CommandNodeExecutor()],
+        prompter: { prompt: async () => "approved" },
+      });
+    } finally {
+      if (saved === undefined) delete process.env.OMC_GRAPH_WHEN;
+      else process.env.OMC_GRAPH_WHEN = saved;
+    }
+
+    const status = await statusCli(["st-when", "--runs-root", runs]);
+    expect(status.code).toBe(0);
+    expect(status.json?.state).toBe("succeeded");
+  });
+
   it("reports unreadable files with exit 4 instead of failing", async () => {
     const runs = makeRunsRoot();
     await runChain(runs, "st-corrupt", NODE_OK);

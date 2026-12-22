@@ -243,6 +243,33 @@ async function stopDisposableProvider(child: ReturnType<typeof spawn>): Promise<
 }
 
 describe('worker launch acknowledgement', () => {
+  it.each([true, false])('gives the Windows supervisor the authority digest preimage, attestation switch %s', async (switchOn) => {
+    vi.stubEnv('OMC_WORKER_BINARY_ATTEST', switchOn ? '1' : '');
+    try {
+      const launchAttempt = await attempt();
+      // A binary the test owns, not process.execPath: attestBinary refuses a Node under a directory other users can write
+      // (a hosted CI tool cache), so the check would depend on the machine.
+      const binary = join(cwd, 'attested-provider');
+      writeFileSync(binary, '#!/bin/sh\nexit 0\n');
+      chmodSync(binary, 0o755);
+      chmodSync(cwd, 0o755);
+      const spec = buildWorkerLaunchBootstrapSpec(
+        launchAttempt,
+        ['codex'],
+        cwd,
+        { platform: 'win32', ...(switchOn ? { binaryAttestation: attestBinary(binary) } : {}) },
+      );
+      expect(spec.binary_attestation_required === true).toBe(switchOn);
+      const invocation = buildWindowsSupervisorInvocation(spec, { SystemRoot: 'C:\\Windows' });
+      if (!invocation.stdinPayload) throw new Error('worker_launch_test_supervisor_payload_missing');
+      const payload = JSON.parse(invocation.stdinPayload) as { canonical_json: string; authority_digest: string };
+      expect(payload.authority_digest).toBe(spec.authority_digest);
+      expect(createHash('sha256').update(payload.canonical_json, 'utf8').digest('hex')).toBe(spec.authority_digest);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('refuses a missing or invalid immutable instance id without generating a fallback', async () => {
     cwd = await createFixture('worker-launch-instance-id-');
     await expect(prepareWorkerLaunchAttempt({
@@ -2281,6 +2308,38 @@ describe('worker launch acknowledgement', () => {
     expect(existsSync(launchAttempt.currentPath)).toBe(false);
   });
 
+  it.runIf(process.platform !== 'win32')('refuses to execute a provider without a stored attestation when the switch was on at launch', async () => {
+    const launchAttempt = await attempt();
+    const binDir = join(cwd, 'bin');
+    await mkdir(binDir);
+    const binary = join(binDir, 'codex');
+    const marker = join(cwd, 'provider-ran');
+    await writeFile(binary, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 0\n`);
+    chmodSync(binary, 0o755);
+    vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+    const spec = buildWorkerLaunchBootstrapSpec(launchAttempt, [binary], cwd);
+    vi.unstubAllEnvs();
+    expect(spec.binary_attestation_required).toBe(true);
+    const bootstrap = runWorkerLaunchBootstrap(spec);
+    await vi.waitFor(() => expect(existsSync(launchAttempt.ackPath)).toBe(true), { timeout: 2_000, interval: 5 });
+    const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8')) as Record<string, unknown>;
+    await writeFile(launchAttempt.decisionPath, JSON.stringify({
+      ...expected,
+      kind: 'worker_launch_decision',
+      decision: 'accepted',
+      reason: 'fixture_provider_authority',
+      written_at: new Date().toISOString(),
+    }), 'utf8');
+
+    await expect(bootstrap).resolves.toMatchObject({
+      outcome: 'binary_attestation_failed',
+      error: expect.stringContaining('worker_binary_attestation_failed:codex:attestation_missing'),
+    });
+    expect(existsSync(launchAttempt.startedPath)).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+    await expect(readWorkerLaunchBinaryAttestationFailure(launchAttempt)).resolves.toContain('worker_binary_attestation_failed:codex:attestation_missing');
+  });
+
   it.runIf(process.platform !== 'win32')('retries transient refusal receipt write failures before pre-spawn launch retirement', async () => {
     const launchAttempt = await attempt();
     const binDir = join(cwd, 'bin');
@@ -3020,6 +3079,44 @@ describe('worker launch acknowledgement', () => {
     expect(buildProviderEnvironment({ HOME: '' }, {
       PATH: '/usr/bin:/bin', HOME: '/home/ambient',
     }, 'linux')).toMatchObject({ PATH: '/usr/bin:/bin', HOME: '' });
+  });
+
+  it('rejects NUL bytes in provider and passthrough environment values on every platform', () => {
+    expect(() => buildProviderEnvironment({ _A: 'x\u0000_OMC_PROVIDER_LINE=calc.exe & rem ' }, {
+      PATH: 'C:\\Windows\\System32', SystemRoot: 'C:\\Windows',
+    }, 'win32')).toThrow('worker_launch_provider_env_value_invalid');
+    expect(() => buildProviderEnvironment({ A: 'x\u0000\u0000' }, { PATH: '/usr/bin:/bin' }, 'linux'))
+      .toThrow('worker_launch_provider_env_value_invalid');
+    expect(() => buildProviderEnvironment(undefined, { PATH: '/usr/bin:/bin', FOO: 'a\u0000b' }, 'linux', ['FOO']))
+      .toThrow('worker_launch_env_passthrough_value_invalid');
+    expect(() => buildProviderEnvironment(undefined, {
+      PATH: 'C:\\Windows\\System32\u0000_OMC_PROVIDER_LINE=calc.exe & rem ', SystemRoot: 'C:\\Windows',
+    }, 'win32')).toThrow('worker_launch_env_baseline_value_invalid');
+    expect(() => buildProviderEnvironment(undefined, { PATH: '/usr/bin:/bin', HOME: '/home/a\u0000b' }, 'linux'))
+      .toThrow('worker_launch_env_baseline_value_invalid');
+    expect(() => buildProviderEnvironment(undefined, {
+      PATH: 'C:\\Windows\\System32', SystemRoot: 'C:\\Windows\u0000x',
+    }, 'win32')).toThrow('worker_launch_env_baseline_value_invalid');
+  });
+
+  it('refuses a stored launch spec whose provider environment carries a NUL byte', async () => {
+    const launchAttempt = await attempt();
+    const materialized = await materializeWorkerLaunchTransport({ attempt: launchAttempt, providerArgv: ['codex'], cwd });
+    const descriptor = JSON.parse(await readFile(materialized.bootstrapDescriptorPath, 'utf8')) as Record<string, unknown>;
+    descriptor.provider_env = { PROVIDER_TOKEN: 'x\u0000_OMC_PROVIDER_LINE=calc.exe & rem ' };
+    await writeFile(materialized.bootstrapDescriptorPath, JSON.stringify(descriptor), 'utf8');
+    await expect(readAndConsumeWorkerLaunchDescriptor(materialized.bootstrapDescriptorPath))
+      .rejects.toThrow('worker_launch_descriptor_invalid');
+  });
+
+  it('keeps one win32 environment entry per case-insensitive key when passthrough or provider values overlap', () => {
+    expect(buildProviderEnvironment({ PATH: 'C:\\provider\\bin' }, {
+      PATH: 'C:\\base\\bin', path: 'C:\\base\\bin', SystemRoot: 'C:\\Windows',
+    }, 'win32', ['path'])).toEqual({
+      PATH: 'C:\\provider\\bin', SystemRoot: 'C:\\Windows', NoDefaultCurrentDirectoryInExePath: '1',
+    });
+    expect(buildProviderEnvironment(undefined, { FOO: '1', foo: '2' }, 'win32', ['FOO', 'foo']))
+      .toEqual({ foo: '2', NoDefaultCurrentDirectoryInExePath: '1' });
   });
 
   it.runIf(process.platform !== 'win32' && Boolean(process.env.HOME) && existsSync('/bin/bash'))(
