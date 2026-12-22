@@ -42,6 +42,8 @@ export function promptBodies(markdown) {
 }
 
 const isCovered = (quote, bodies) => bodies.some((prompt) => prompt.minute === quote.at && prompt.body.includes(collapse(quote.text)));
+// A quote's identity in the stored goals: its minute and its text.
+const quoteKey = (quote) => `${quote.at}\n${quote.text}`;
 
 // Checks the shape of the goals file. Anything malformed is an error; a quote no prompt covers is not, that is checked against the prompts.
 export function readGoals(raw) {
@@ -70,7 +72,8 @@ export function readGoals(raw) {
 }
 
 // Keeps the covered quotes; reports the uncovered ones and the positions left without enough quotes (rules need 2, the others 1).
-export function checkCoverage(goals, bodies) {
+// A quote the stored goals already hold stays covered: the prompt it came from may have left the export window since.
+export function checkCoverage(goals, bodies, stored = new Set()) {
   const kept = {};
   const uncovered = [];
   let droppedPositions = 0;
@@ -79,7 +82,7 @@ export function checkCoverage(goals, bodies) {
     for (const position of goals[kind]) {
       const quotes = [];
       for (const quote of position.quotes) {
-        if (isCovered(quote, bodies)) quotes.push(quote);
+        if (stored.has(quoteKey(quote)) || isCovered(quote, bodies)) quotes.push(quote);
         else uncovered.push(quote);
       }
       if (quotes.length < (kind === 'rules' ? 2 : 1)) {
@@ -167,12 +170,11 @@ export function main(argv, root = process.cwd()) {
   const bodies = promptBodies(readFileSync(resolve(root, values.prompts), 'utf-8'));
   const storeFile = join(store, 'owner-goals.json');
   const previous = readJsonIfExists(storeFile, null);
-  const { kept, uncovered, droppedPositions } = checkCoverage(goals, bodies);
+  const stored = new Set(KINDS.flatMap((kind) => (previous?.[kind] ?? []).flatMap((position) => position.quotes.map(quoteKey))));
+  const { kept, uncovered, droppedPositions } = checkCoverage(goals, bodies, stored);
 
-  if (previous) {
-    const stored = new Set(KINDS.flatMap((kind) => previous[kind].flatMap((position) => position.quotes.map((quote) => `${quote.at}\n${quote.text}`))));
-    const fresh = uncovered.find((quote) => !stored.has(`${quote.at}\n${quote.text}`));
-    if (fresh) throw new Error(`the update brings a quote no prompt covers ("${fresh.text.slice(0, 60)}"); nothing was written`);
+  if (previous && uncovered.length > 0) {
+    throw new Error(`the update brings a quote no prompt covers ("${uncovered[0].text.slice(0, 60)}"); nothing was written`);
   }
   if (KINDS.every((kind) => kept[kind].length === 0)) {
     throw new Error('no position keeps a quote that a prompt covers; nothing was written');

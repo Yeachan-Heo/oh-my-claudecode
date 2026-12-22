@@ -216,6 +216,39 @@ describe('owner-goals save-goals: quote coverage', () => {
     expect(runSave(['--goals', goals, '--prompts', prompts], true).status).toBe(1);
     expect(existsSync(storeFile())).toBe(false);
   });
+
+  it('refuses a real quote that the prompt of another minute holds', () => {
+    const goals = writeGoals('goals.json', {
+      asks: [{ text: 'Stable export path', quotes: [{ text: SECOND.text, at: FIRST.at }] }],
+    });
+
+    expect(runSave(['--goals', goals, '--prompts', prompts], true).status).toBe(1);
+    expect(existsSync(storeFile())).toBe(false);
+  });
+
+  it('refuses a quote of 241 characters even when a prompt holds it word for word', () => {
+    const long = 'x'.repeat(241);
+    const longPrompts = join(root, 'long-prompts.md');
+    writeFileSync(longPrompts, `## 2026-12-10 10:00 · claude · app\n\n${long}\n`);
+    const goals = writeGoals('goals.json', { asks: [{ text: 'Too long', quotes: [{ text: long, at: '2026-12-10 10:00' }] }] });
+
+    expect(runSave(['--goals', goals, '--prompts', longPrompts], true).status).toBe(1);
+    expect(existsSync(storeFile())).toBe(false);
+  });
+
+  it('keeps only the covered quotes of a kept position and of a kept rule', () => {
+    const invented = { text: 'This sentence is in no prompt at all.', at: '2026-12-10 08:00' };
+    const goals = writeGoals('goals.json', {
+      focus_areas: [{ text: 'Login parser', quotes: [FIRST, invented] }],
+      rules: [{ text: 'Keep export paths stable', quotes: [FIRST, SECOND, invented] }],
+    });
+
+    runSave(['--goals', goals, '--prompts', prompts]);
+
+    const store = readStore();
+    expect(store.focus_areas[0]?.quotes).toEqual([FIRST]);
+    expect(store.rules[0]?.quotes).toEqual([FIRST, SECOND]);
+  });
 });
 
 describe('owner-goals save-goals: updates', () => {
@@ -259,6 +292,18 @@ describe('owner-goals save-goals: updates', () => {
 
     expect(result.status).toBe(1);
     expect(readFileSync(storeFile(), 'utf-8')).toBe(before);
+  });
+
+  it('keeps a stored quote whose prompt has left the export window', () => {
+    const goals = writeGoals('goals.json', { focus_areas: [{ text: 'Login parser', quotes: [FIRST, SECOND] }] });
+    runSave(['--goals', goals, '--prompts', prompts]);
+    const later = join(root, 'later-prompts.md');
+    writeFileSync(later, ['## 2026-12-10 09:30 · claude · app', '', SECOND.text, ''].join('\n'));
+
+    const result = runSave(['--goals', goals, '--prompts', later]);
+
+    expect(result.status).toBe(0);
+    expect(readStore().focus_areas[0]?.quotes).toEqual([FIRST, SECOND]);
   });
 });
 
