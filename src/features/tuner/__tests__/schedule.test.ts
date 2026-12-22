@@ -1,4 +1,5 @@
 import type { SpawnOptions } from 'node:child_process';
+import { Script } from 'node:vm';
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -77,6 +78,32 @@ describe('scheduled tuner run', () => {
 
     expect(scheduleTunerRun({ directory: box.project, now: NOW, spawnFn })).toBe(false);
     expect(spawnFn).not.toHaveBeenCalled();
+  });
+
+  it('starts a run when the other session was last active 31 minutes ago', () => {
+    stateWithLastRun(NOW - 25 * HOUR);
+    const session = join(getOmcRoot(box.project), 'state', 'sessions', 'idle-session');
+    mkdirSync(session, { recursive: true });
+    const file = join(session, 'replay.jsonl');
+    writeFileSync(file, '{}\n');
+    const idle = new Date(NOW - 31 * 60 * 1000);
+    utimesSync(file, idle, idle);
+    utimesSync(session, idle, idle);
+    const { spawnFn } = fakeSpawn();
+
+    expect(scheduleTunerRun({ directory: box.project, now: NOW, spawnFn })).toBe(true);
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('the child source is valid JavaScript and runs runScheduledTuner on the project', () => {
+    stateWithLastRun(NOW - 25 * HOUR);
+    const { spawnFn, calls } = fakeSpawn();
+
+    scheduleTunerRun({ directory: box.project, now: NOW, spawnFn });
+
+    const source = calls[0].args[calls[0].args.indexOf('-e') + 1];
+    expect(() => new Script(source)).not.toThrow();
+    expect(source).toContain(`runScheduledTuner(${JSON.stringify(box.project)})`);
   });
 
   it('the child imports a runner file that exports runScheduledTuner', () => {

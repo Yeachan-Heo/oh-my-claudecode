@@ -206,6 +206,20 @@ describe('preference tuner', () => {
     expect((await directives())[0].provisional?.text).toBe('Use spaces');
   });
 
+  it('a quote that only the assistant wrote is not a proposal', async () => {
+    setTunerMode(box.project, 'on');
+    await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
+    writeTranscript(box, 'sess-later', [
+      { role: 'user', text: 'Please fix the lint errors.', ts: new Date(NOW - HOUR).toISOString() },
+      { role: 'assistant', text: 'we use spaces now', ts: new Date(NOW - HOUR / 2).toISOString() },
+    ]);
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+
+    expect((await directives())[0].provisional).toBeUndefined();
+  });
+
   it('a subscription limit error pauses the tuners: the next run makes no model call', async () => {
     await setUpCorrection('we use spaces now');
     process.env.FAKE_MODE = 'subscription';

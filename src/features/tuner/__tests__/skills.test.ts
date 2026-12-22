@@ -204,10 +204,22 @@ describe('skill tuner', () => {
     await tuneSkills({ directory: box.project, now: NOW });
     expect(readFileSync(file, 'utf8')).toBe(NEW_BODY);
 
+    // A second tuning a day later with a new activation keeps the text before it in a second backup.
+    const THIRD_BODY = skillText('flaky', 'Stub the clock in every test.');
+    appendReplayEvent(box.project, 'sess2', { agent: 'system', event: 'skill_activated', skill_name: 'flaky', skill_source: 'project' });
+    writeTranscript(box, 'sess2', [
+      { role: 'user', text: 'Use the flaky skill again', ts: new Date(NOW + 24 * HOUR).toISOString() },
+      { role: 'user', text: 'Stub the clock in every test.', ts: new Date(NOW + 24 * HOUR + 60_000).toISOString() },
+    ]);
+    setAnswer(box, THIRD_BODY);
+    await tuneSkills({ directory: box.project, now: NOW + 25 * HOUR });
+    expect(readFileSync(file, 'utf8')).toBe(THIRD_BODY);
+    expect(readdirSync(backupDir('flaky'))).toHaveLength(2);
+
     const restored = await revertSkill({ directory: box.project, name: 'flaky' });
 
     expect(restored).toBe(file);
-    expect(readFileSync(file, 'utf8')).toBe(OLD_BODY);
+    expect(readFileSync(file, 'utf8')).toBe(NEW_BODY);
   });
 
   it('keeps the tuner state of the skill after a run', async () => {
