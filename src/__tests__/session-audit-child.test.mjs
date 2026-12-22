@@ -4,7 +4,7 @@
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -92,6 +92,37 @@ describe('session audit variant C (--child)', () => {
     const r = child({ FAKE_NO_TOKEN: '1' });
     expect(r.status).toBe(3);
     expect(JSON.parse(r.stdout)).toMatchObject({ status: 'invalid' });
+  });
+
+  it('normalizes a case-variant Path key and leaves only one PATH entry for the child', () => {
+    const r = spawnSync(process.execPath, ['-e', `
+      const { childEnv } = require(${JSON.stringify(join(dirname(ADVISOR), 'lib', 'claude-child.cjs'))});
+      const path = ['/custom/bin', '/usr/bin'].join(${JSON.stringify(delimiter)});
+      const lower = childEnv({ Path: path });
+      const both = childEnv({ Path: '/legacy/bin', PATH: path });
+      process.stdout.write(JSON.stringify({ lower, both, path }));
+    `], { encoding: 'utf8' });
+    expect(r.status, r.stderr).toBe(0);
+    const { lower, both, path } = JSON.parse(r.stdout);
+    expect(Object.keys(lower).filter((key) => key.toUpperCase() === 'PATH')).toEqual(['PATH']);
+    expect(lower.PATH).toBe(path);
+    expect(Object.keys(both).filter((key) => key.toUpperCase() === 'PATH')).toEqual(['PATH']);
+    expect(both.PATH).toBe(path);
+  });
+
+  it('resolves relative PATH candidates before spawning from the temporary cwd', () => {
+    const fixture = join(root, 'relative-path-fixture');
+    const tools = join(fixture, 'tools');
+    mkdirSync(tools, { recursive: true });
+    const executable = join(tools, 'claude');
+    writeFileSync(executable, '#!/bin/sh\nexit 0\n');
+    chmodSync(executable, 0o755);
+    const r = spawnSync(process.execPath, ['-e', `
+      const { childBinary } = require(${JSON.stringify(join(dirname(ADVISOR), 'lib', 'claude-child.cjs'))});
+      process.stdout.write(childBinary({ PATH: 'tools:/usr/bin:/bin' }));
+    `], { cwd: fixture, encoding: 'utf8' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe(executable);
   });
 
   it('the claude child for the audit has the same safe arguments as the advisor call', () => {

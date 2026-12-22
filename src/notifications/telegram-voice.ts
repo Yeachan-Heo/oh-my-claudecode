@@ -128,7 +128,7 @@ export async function downloadTelegramFile(botToken: string, fileId: string, des
 /**
  * Renders a reply as a voice note and sends it as a reply to `replyTo`. The text is the already redacted
  * last assistant message. It is turned into speech the same way as the local Stop speech (speechText), and read
- * in the voice saved by `omc voice set`. Throws when the speech or the conversion fails (ffmpeg missing included);
+ * in `voice.voiceId` from .omc-config.json. Throws when the speech or the conversion fails (ffmpeg missing included);
  * the caller logs the reason.
  */
 export async function sendVoiceReply(

@@ -35,6 +35,7 @@ python3 "$H/scripts/quick_query.py" data.csv "SELECT region, count(*) AS n FROM 
 python3 "$H/scripts/quick_query.py" data.csv --describe
 ```
 
+- The lookup finds the skill directory in a marketplace install, where the body is a file and `${CLAUDE_SKILL_DIR}` is not substituted. When no candidate has the script it exits 1 and nothing runs.
 The lookup finds the skill directory in a marketplace install, where this body is a file and `${CLAUDE_SKILL_DIR}` is not substituted. When no candidate has the script, the lookup exits 1 and nothing runs.
 
 - The file is exposed as the view `t`; the reader is chosen by extension (`.csv`, `.parquet`, `.json`, `.jsonl`, `.ndjson`).

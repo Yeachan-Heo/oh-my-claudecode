@@ -268,7 +268,7 @@ describe("session-idle reply as a voice note", () => {
     expect(bodyOf("/sendMessage")).toHaveLength(1);
   });
 
-  it("renders the voice note in the voice chosen with omc voice set", async () => {
+  it("renders the voice note in the voice set in voice.voiceId", async () => {
     writeFileSync(join(home, "claude", ".omc-config.json"), JSON.stringify({ voice: { voiceId: "pl-voice" } }));
     writeVoiceOrigin(new Date().toISOString());
 
