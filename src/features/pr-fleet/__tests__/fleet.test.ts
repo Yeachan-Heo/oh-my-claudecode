@@ -243,6 +243,31 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({ escalationApplied: true });
   });
 
+  it('restores omc:takeover when it adopts a remote stop on a PR that lacks it', () => {
+    const fake = fakeGh();
+    fake.labels.set(12, new Set([FLEET_NEEDS_HUMAN_LABEL]));
+
+    const entry = record(fake.runner, 1, 'progress');
+
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
+    expect(entry).toMatchObject({ takeover: true, needsHumanAt: expect.any(String) });
+  });
+
+  it('restores a pending takeover when it adopts a newer remote stop', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    const state = registry();
+    state.prs['github.com/o/r#12'] = { ...state.prs['github.com/o/r#12'], restoreTakeover: true };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+    // A release removed omc:takeover; another state root then escalated the PR.
+    fake.labels.set(12, new Set([FLEET_NEEDS_HUMAN_LABEL]));
+
+    const entry = record(fake.runner, 8, 'progress');
+
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
+    expect(entry).toMatchObject({ restoreTakeover: false, needsHumanAt: expect.any(String) });
+  });
+
   it('follows a rearm another state root performed', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 8; round++) record(fake.runner, round, 'progress');

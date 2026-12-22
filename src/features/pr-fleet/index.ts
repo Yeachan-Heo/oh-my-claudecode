@@ -975,6 +975,13 @@ function adoptRemoteEscalation(ctx: FleetContext, key: string, repo: string, pr:
   // attributed, so the notification is posted again: a duplicate comment is safer than a missing one.
   const stoppedAt = latestStopLabeledAt(ctx, repo, pr);
   const notifiedAt = stoppedAt === null ? null : latestEscalationCommentAt(ctx, repo, pr, stoppedAt);
+  // The takeover label must be on the PR before the stop is stored: a PR without it is invisible to list and sweep. A
+  // pending release restore is finished here too, since the adoption clears its intent.
+  const current = readFleetState(ctx.stateDir).prs[key];
+  if (current?.restoreTakeover === true || !readPrLabels(ctx, repo, pr).has(FLEET_TAKEOVER_LABEL)) {
+    ensureFleetLabels(ctx, repo);
+    editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+  }
   return updateFleetState(ctx, (state) => {
     const base: FleetEntry = state.prs[key] ?? {
       repo,
