@@ -9,7 +9,9 @@ hardenWindowsExeSearch();
 async function main(): Promise<void> {
   const server = createChannelServer();
   const inbox = channelInboxDir(getOmcRoot(getGitTopLevel() ?? process.cwd()));
-  await runChannelServer({ server, transport: new StdioServerTransport(), inboxDir: inbox });
+  const channelEnabled = process.env.OMC_CHANNEL === '1';
+  if (!channelEnabled) console.error('[omc-channel] OMC_CHANNEL is not 1: the entries stay in the inbox in this session');
+  await runChannelServer({ server, transport: new StdioServerTransport(), inboxDir: inbox, channelEnabled });
   process.exit(0);
 }
 
