@@ -106,10 +106,31 @@ export function matchSkills(
     .slice(0, maxResults);
 }
 
+/**
+ * Opt-in strict fragment rules for fuzzy trigger matching (OMC_SKILL_STRICT_FUZZY=1).
+ * Off by default: the containment check keeps the previous rule.
+ */
+export function isStrictFuzzyEnabled(): boolean {
+  return process.env.OMC_SKILL_STRICT_FUZZY === '1';
+}
+
 // Common words that never count as a fragment of a trigger ("for" in "form", "the" in "theme")
 const FRAGMENT_STOP_WORDS = new Set([
   'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'use', 'with', 'this', 'that', 'from', 'have',
 ]);
+
+/**
+ * Whether a prompt word counts as a fragment of the pattern.
+ * Strict: at least 3 characters, not a common word, and either a prefix of the
+ * pattern ("type" in "typescript") or at least half its length ("a" or "the" inside
+ * "authentication" do not count).
+ */
+function isFragmentOf(word: string, pattern: string, strict: boolean): boolean {
+  if (word.includes(pattern)) return true;
+  if (!strict) return pattern.includes(word);
+  return word.length >= 3 && !FRAGMENT_STOP_WORDS.has(word) &&
+    (pattern.startsWith(word) || (word.length * 2 >= pattern.length && pattern.includes(word)));
+}
 
 /**
  * Fuzzy string matching using Levenshtein distance
@@ -120,15 +141,10 @@ export function fuzzyMatch(text: string, pattern: string): number {
 
   // Check if pattern is a substring first (partial match bonus)
   const words = text.split(/\s+/).filter(w => w.length > 0);
+  const strict = isStrictFuzzyEnabled();
   for (const word of words) {
     if (word === pattern) return 100;
-    // A fragment of the pattern counts when it is at least 3 characters, is not a common
-    // word, and is either a prefix of the pattern ("type" in "typescript") or at least half
-    // its length ("a" or "the" inside "authentication" do not count)
-    if (word.length > 0 && pattern.length > 0 &&
-        (word.includes(pattern) ||
-         (word.length >= 3 && !FRAGMENT_STOP_WORDS.has(word) &&
-          (pattern.startsWith(word) || (word.length * 2 >= pattern.length && pattern.includes(word)))))) {
+    if (word.length > 0 && pattern.length > 0 && isFragmentOf(word, pattern, strict)) {
       return 80;
     }
   }
