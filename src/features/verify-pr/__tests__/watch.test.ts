@@ -88,6 +88,14 @@ describe('verify-pr watch gate', () => {
     expect(pollWatchGate(stateDir, 7, open(B))).toBe(`resync ${B}`);
   });
 
+  it('a round registered for a new head replaces the head still in flight, so the next head is printed after complete', () => {
+    ensureWatchState(stateDir, 7);
+    expect(pollWatchGate(stateDir, 7, open(A))).toBe(`resync ${A}`);
+    expect(registerRound(stateDir, 7, B).inFlightHeads).toEqual([B]);
+    completeHead(stateDir, 7, B);
+    expect(pollWatchGate(stateDir, 7, open(C))).toBe(`resync ${C}`);
+  });
+
   it('restartWatch clears the in-flight and deferred heads and keeps the verified ones', () => {
     registerRound(stateDir, 7, B);
     completeHead(stateDir, 7, B);

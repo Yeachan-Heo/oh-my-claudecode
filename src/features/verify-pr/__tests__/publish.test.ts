@@ -56,12 +56,12 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** Writes the three artifacts a round carries; the report's first line states the counts, as the checker requires. */
+/** Writes the three artifacts a round carries; the report's first line states the counts and the verified head, as the checker requires. */
 function writeRound(roundDir: string, verdict: string, counts: Counts): void {
   writeFileSync(join(roundDir, 'verdict.txt'), `${verdict}\n`);
   writeFileSync(
     join(roundDir, 'report.md'),
-    `PR 7 round 1 verification — **Verdict: ${verdict}** — ${counts.pass}/${counts.total} scripted assertions passed, ${counts.fail} failed.\n`,
+    `PR 7 round 1 verification — **Verdict: ${verdict}** — ${counts.pass}/${counts.total} scripted assertions passed, ${counts.fail} failed. Verified head: \`${origin.headSha}\`\n`,
   );
   writeFileSync(join(roundDir, 'assertions.json'), JSON.stringify(counts));
 }
@@ -202,6 +202,18 @@ describe('verify-pr publish', () => {
     expect(await readLedger(round.ledgerPath)).toEqual([]);
   });
 
+  it('warns about secret-like text in a log, posts the round anyway, and keeps the log out of the comment', async () => {
+    const round = preparedRound();
+    mkdirSync(join(round.roundDir, 'logs'), { recursive: true });
+    writeFileSync(join(round.roundDir, 'logs', 'exec-1.log'), 'token sk-ant-abcdef1234567890XYZ leaked\n');
+    const result = await publishRound(publishOptions(round));
+    expect(result.code).toBe(0);
+    expect(result.lines[0]).toBe(`warning: secret-like text in ${join('logs', 'exec-1.log')}; logs are not posted`);
+    expect(commentCalls()).toHaveLength(1);
+    expect(readFileSync(join(round.roundDir, 'comment.md'), 'utf8')).not.toContain('sk-ant-');
+    expect(await readLedger(round.ledgerPath)).toHaveLength(1);
+  });
+
   it('refuses a round directory that is not the round the context names, and posts nothing', async () => {
     const first = preparedRound(new Date('2026-12-18T00:00:00Z'), 'context-first.json');
     const second = preparedRound(new Date('2026-12-18T00:01:00Z'), 'context-second.json');
@@ -209,7 +221,7 @@ describe('verify-pr publish', () => {
     addPng(first.roundDir);
     const result = await publishRound({ ...publishOptions(first), contextPath: second.contextOut, digest: second.digest });
     expect(result.code).toBe(1);
-    expect(result.lines.join('\n')).toMatch(/is not the round of the context/);
+    expect(result.lines.join('\n')).toMatch(/context\.roundDir is not this round directory/);
     expect(commentCalls()).toEqual([]);
     expect(uploadCalls()).toEqual([]);
     expect(await readLedger(first.ledgerPath)).toEqual([]);
