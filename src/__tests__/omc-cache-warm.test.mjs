@@ -1,6 +1,6 @@
 /* global setInterval, clearInterval */
 /**
- * Keep-warm of the prompt cache between turns (OMC_CACHE_WARM=1). After a turn of the main loop whose last request wrote the five-minute cache,
+ * Keep-warm of the prompt cache between turns (OMC_CACHE_WARM=1). After a turn of the main loop whose last request wrote or read the prompt cache,
  * a clock ticks every 10 s and asks a fork of the session for one short answer 90 % of the TTL after the start of the last request of the main loop
  * (or after the last ask), at most OMC_CACHE_WARM_MAX times (one by default). It stops at the cap, 30 minutes after the turn, at a miss, and
  * at the next request of the main loop; the next turn arms it again. The answer never reaches the history. Off unless the switch is 1.
@@ -17,6 +17,10 @@ const WARM_HIT = { isAnswered: true, text: 'OK', usage: { cache_read_input_token
 // The last request of a turn that wrote the five-minute cache, and of one that wrote only the one-hour cache.
 const WROTE_5M = { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 95000, cache_creation: { ephemeral_5m_input_tokens: 95000, ephemeral_1h_input_tokens: 0 } };
 const WROTE_1H = { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 95000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 95000 } };
+// The host's TurnUsage: the cache is not split by lifetime, so a write or a read alone arms the keep-warm.
+const TURN_WROTE = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 95000, model: 'sonnet' };
+const TURN_READ = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 90000, cache_creation_input_tokens: 0, model: 'sonnet' };
+const TURN_IDLE = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'sonnet' };
 
 function hooksWith() {
   const handlers = {};
@@ -117,6 +121,31 @@ describe('OMC_CACHE_WARM=1 keeps the prompt cache warm after a turn of the main 
   it('a turn that wrote only the one-hour cache arms no clock and asks nothing', async () => {
     const host = hostWith({ OMC_CACHE_WARM: '1' });
     await turn(hooksWith(), host, WROTE_1H);
+    await vi.advanceTimersByTimeAsync(30 * MIN);
+    expect(host.$.clock.every).not.toHaveBeenCalled();
+    expect(host.forkAt).toEqual([]);
+  });
+
+  it('without the split by lifetime (TurnUsage), a turn that wrote the cache arms the clock and asks at 270 s', async () => {
+    const host = hostWith({ OMC_CACHE_WARM: '1' });
+    await turn(hooksWith(), host, TURN_WROTE);
+    await vi.advanceTimersByTimeAsync(30 * MIN);
+    expect(host.forkAt).toEqual(sec(270));
+  });
+
+  it('without the split by lifetime, a turn that only read the cache arms the clock too', async () => {
+    const host = hostWith({ OMC_CACHE_WARM: '1' });
+    await turn(hooksWith(), host, TURN_READ);
+    await vi.advanceTimersByTimeAsync(30 * MIN);
+    expect(host.forkAt).toEqual(sec(270));
+  });
+
+  it.each([
+    ['no cache write or read', TURN_IDLE],
+    ['no usage at all', undefined],
+  ])('a turn with %s arms no clock', async (_name, usage) => {
+    const host = hostWith({ OMC_CACHE_WARM: '1' });
+    await turn(hooksWith(), host, usage);
     await vi.advanceTimersByTimeAsync(30 * MIN);
     expect(host.$.clock.every).not.toHaveBeenCalled();
     expect(host.forkAt).toEqual([]);

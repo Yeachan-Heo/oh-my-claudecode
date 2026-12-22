@@ -116,9 +116,15 @@ export function cacheWarmIntervalMs(ttlS) {
   return Math.round(ttlS * 900);
 }
 
-/** Whether a request wrote the five-minute cache (usage.cache_creation.ephemeral_5m_input_tokens above 0). The one-hour cache is not kept warm. */
-export function cacheWriteFiveMinutes(usage) {
-  return Number(usage?.cache_creation?.ephemeral_5m_input_tokens) > 0;
+/**
+ * Whether the last request of the main loop arms the keep-warm. When usage splits the cache by lifetime (cache_creation holds the five-minute
+ * or the one-hour count), only a five-minute write does: the one-hour cache is not kept warm. Without the split (the TurnUsage the host gives),
+ * any write or read of the cache does, since its lifetime is not known.
+ */
+export function cacheWarmArms(usage) {
+  const split = usage?.cache_creation;
+  if (split?.ephemeral_5m_input_tokens !== undefined || split?.ephemeral_1h_input_tokens !== undefined) return Number(split.ephemeral_5m_input_tokens) > 0;
+  return (Number(usage?.cache_creation_input_tokens) || 0) > 0 || (Number(usage?.cache_read_input_tokens) || 0) > 0;
 }
 
 /** A keep-warm ask missed: nothing was read, or less was read than was written again (the prefix was cached anew, not read). No usage is a miss too. */
