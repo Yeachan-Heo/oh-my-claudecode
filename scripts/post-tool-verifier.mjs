@@ -1361,17 +1361,19 @@ function compressResult(composed, toolName, value, data, mode, stateRoot, rules)
   });
 
   // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
-  // Shadow mode indexes nothing.
+  // Shadow mode indexes nothing and names the sha12 that the `on` mode would give, so its saving has the size of the `on` row.
   const indexed = process.env.OMC_OUTPUT_INDEX === '1';
   const indexedSha = indexed && !shadow
     ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text: shape.text })
     : null;
-  // A JSON result that only a lossless step cut carries no marker. Any other cut, and any cut after a filter or a rule,
-  // keeps the masked original and gets the marker. Shadow mode writes nothing and names the path and the sha12 that the
-  // `on` mode would give, so its saving has the size of the `on` mode row.
-  if (kind !== 'json' || filter || ruled) {
+  const sha12 = indexed && shadow ? basename(originalPath(stateRoot ?? '', session, shape.text), '.txt') : indexedSha;
+  // A JSON result that the JSON compressor cut (a table or a cut of items) carries its own marker, which names the original but no
+  // sha; minified JSON carries none. The output_fetch line names the sha12 of such a cut when the index holds the original. Any cut
+  // after a filter or a rule, and any other kind, keeps the masked original and gets the common marker.
+  if (kind === 'json' && !filter && !ruled) {
+    if (sha12 !== null && text.includes('\n[omc-compressed: ')) text = `${text}\n[omc-output: output_fetch {sha: ${sha12}} reads the original]`;
+  } else {
     const path = shadow ? originalPath(stateRoot ?? '', session, shape.text) : storeOriginal(stateRoot, session, shape.text).path;
-    const sha12 = indexed && shadow ? basename(path, '.txt') : indexedSha;
     const compressedBytes = Buffer.byteLength(text, 'utf8');
     text = `${text}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path, sha12 })}`;
   }
@@ -1426,7 +1428,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   if (mode && masked && !NO_REPLACE.has(toolName) && compressTools().has(toolName)) {
     let rules = [];
     try {
-      const loaded = loadCompressRules(ruleFilePaths({ projectDir: data.cwd || process.cwd() }));
+      const loaded = loadCompressRules(ruleFilePaths({ stateRoot }));
       rules = loaded.rules;
       const session = data.session_id || data.sessionId || 'unknown';
       if (mode === 'on' && loaded.notices.length > 0 && stateRoot && claimCompressNotice(stateRoot, session)) ruleNotice = loaded.notices.join(' ');
