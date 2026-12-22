@@ -157,6 +157,13 @@ async function logFormatterErrors(cwd, file, errors) {
   }
 }
 
+// The syntax report of `file`, cut to `bytes`; null when the file has no parse error or the report cannot be made.
+async function syntaxPart(file, cwd, bytes) {
+  const { syntaxReport } = await import('./lib/syntax-context.mjs');
+  const report = await syntaxReport(file, { pluginRoot: process.env.CLAUDE_PLUGIN_ROOT || join(SCRIPT_DIR, '..'), cwd }).catch(() => null);
+  return report && boundedBytes(report, bytes);
+}
+
 async function postToolUse(data) {
   const toolInput = data.tool_input || data.toolInput || {};
   const rawPath = toolInput.file_path || toolInput.filePath;
@@ -177,7 +184,9 @@ async function postToolUse(data) {
     state.dirty = true;
     const note = toolNote(state, `lint:${command.argv[0]}`, `${command.skip}: the lint step does not run here; this note is shown once per session.`);
     writeState(statePath, state);
-    return emitNotes([formatNote, note]);
+    // Without a lint step the syntax report is the only check of the file, so it follows the note.
+    const budget = Math.max(0, CONTEXT_BYTES - Buffer.byteLength(`${formatNote}${note}`, 'utf-8') - 2);
+    return emitNotes([formatNote, note, await syntaxPart(file, cwd, budget)]);
   }
   const lint = command ? runArgv(command.argv, command.cwd, LINT_TIMEOUT_MS) : null;
   const state = readState(statePath);
@@ -185,9 +194,7 @@ async function postToolUse(data) {
 
   if (!lint) {
     writeState(statePath, state);
-    const { syntaxReport } = await import('./lib/syntax-context.mjs');
-    const report = await syntaxReport(file, { pluginRoot: process.env.CLAUDE_PLUGIN_ROOT || join(SCRIPT_DIR, '..'), cwd }).catch(() => null);
-    return emitNotes([formatNote, report && boundedBytes(report, CONTEXT_BYTES)]);
+    return emitNotes([formatNote, await syntaxPart(file, cwd, CONTEXT_BYTES)]);
   }
 
   if (lint.unavailable) {

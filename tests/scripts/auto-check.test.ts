@@ -68,8 +68,9 @@ interface HookRun {
 function runHook(sb: Sandbox, args: string[], payload: Record<string, unknown>, env: Record<string, string> = {}, script = SCRIPT): HookRun {
   const result = spawnSync(process.execPath, [script, ...args], {
     cwd: sb.proj,
+    // sb.bin comes first: a fake tool there must win over the real one next to node (a real npx would run first otherwise).
     env: {
-      PATH: `${dirname(process.execPath)}:${sb.bin}:/usr/local/bin:/usr/bin:/bin`,
+      PATH: `${sb.bin}:${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`,
       HOME: sb.home,
       LANG: 'C.UTF-8',
       CLAUDE_PLUGIN_ROOT: REPO_ROOT,
@@ -103,6 +104,14 @@ const stop = { hook_event_name: 'Stop', stop_hook_active: false, last_assistant_
 const FAIL_LINT = ['node', '-e', "process.stderr.write('E1');process.exit(1)"];
 const PASS_LINT = ['node', '-e', 'process.exit(0)'];
 
+// The syntax report reads dist/, which `tsc -p tsconfig.build.json` writes (CI runs it before the tests). A missing build fails here with its cause.
+function requireSyntaxBuild(): void {
+  const built = join(REPO_ROOT, 'dist', 'features', 'enclosing-symbol', 'index.js');
+  if (!existsSync(built) || !readFileSync(built, 'utf-8').includes('syntaxErrorLines')) {
+    throw new Error(`the syntax report tests need a current build: run npm run build (${built} is missing or lacks syntaxErrorLines)`);
+  }
+}
+
 describe('auto check: switch and config', () => {
   it('with the switch off it exits at once and runs no lint command', () => {
     const sb = sandbox({ lint: { '.ts': ['node', '-e', "require('fs').writeFileSync('ran.txt','x');process.exit(1)"] } });
@@ -115,6 +124,7 @@ describe('auto check: switch and config', () => {
   });
 
   it('an unreadable config file is ignored: the defaults apply and the syntax report still runs', () => {
+    requireSyntaxBuild();
     const sb = sandbox('{ not json');
     const file = join(sb.proj, 'bad.py');
     writeFileSync(file, 'def f(:\n    pass\n');
@@ -254,6 +264,17 @@ describe('auto check: lint after an edit', () => {
     expect(runHook(sb, [], edit(file)).additionalContext).toContain('NPX-RAN');
   });
 
+  it('a skipped eslint preset still gives the syntax report of the file, after its note', () => {
+    requireSyntaxBuild();
+    const sb = sandbox({ preset: 'eslint' });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = (;\n');
+    const run = runHook(sb, [], edit(file));
+    expect(run.status).toBe(0);
+    expect(run.additionalContext).toContain('eslint is not installed');
+    expect(run.additionalContext).toContain('SYNTAX CHECK');
+  });
+
   it('a preset supplies the command for its language, with the file path after the preset arguments', () => {
     const sb = sandbox({ preset: 'ruff' });
     const fakeRuff = join(sb.bin, 'ruff');
@@ -368,12 +389,7 @@ describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK
 });
 
 describe('auto check: syntax report when no lint command is set', () => {
-  beforeAll(() => {
-    const built = join(REPO_ROOT, 'dist', 'features', 'enclosing-symbol', 'index.js');
-    if (!existsSync(built) || !readFileSync(built, 'utf-8').includes('syntaxErrorLines')) {
-      throw new Error(`the syntax report tests need a current build: run npm run build (${built} is missing or lacks syntaxErrorLines)`);
-    }
-  });
+  beforeAll(() => requireSyntaxBuild());
 
   it('a Python file that does not parse gets a report with its line number', () => {
     const sb = sandbox();
@@ -456,6 +472,8 @@ describe('auto check: test run on Stop', () => {
     writeFileSync(file, 'export const a = 1;\n');
     runHook(sb, [], edit(file));
     expect(runHook(sb, ['stop'], stop).decision).toBe('block');
+    runHook(sb, [], edit(file));
+    expect(runHook(sb, ['stop'], stop).decision).toBeUndefined();
     runHook(sb, [], edit(file));
     expect(runHook(sb, ['stop'], stop).decision).toBeUndefined();
   });
