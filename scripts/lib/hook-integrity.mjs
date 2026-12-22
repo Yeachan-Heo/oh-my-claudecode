@@ -6,7 +6,7 @@
 // malicious package or a process that also rewrites the baseline outside a session.
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
@@ -99,6 +99,8 @@ export function storeBaseline(
     if (existsSync(abs)) files[rel] = sha256(readFileSync(abs));
   }
   const file = baselinePath(stateRoot, pluginRoot);
+  // A read-only baseline from an earlier store must be writable before the rename: Windows refuses to replace it otherwise.
+  if (existsSync(file)) chmodSync(file, 0o644);
   atomicWriteFileSync(file, `${JSON.stringify({ version, files }, null, 2)}\n`);
   chmodSync(file, 0o444);
   return file;
@@ -112,12 +114,26 @@ export function ensureBaseline(pluginRoot, stateRoot) {
   return { stored: true };
 }
 
-/** The state of one hook script against the baseline (HOOK_INTEGRITY_STATES). `rel` is relative to the plugin root. */
+/**
+ * The state of one hook script against the baseline (HOOK_INTEGRITY_STATES). `rel` is relative to the plugin root. A symbolic link
+ * in place of the script is Tampered: its target is outside the baseline's reach. In a plugin root with a manifest, a baseline stored
+ * by another version is no baseline, so the first SessionStart of the new version can store one.
+ */
 export function checkFile(pluginRoot, rel, stateRoot) {
-  const baseline = readBaseline(stateRoot, pluginRoot);
-  const expected = baseline?.files?.[rel];
   const abs = join(realpathSync(pluginRoot), ...rel.split('/'));
-  if (!existsSync(abs) || !lstatSync(abs).isFile()) return HOOK_INTEGRITY_STATES.notInstalled;
+  let stat;
+  try {
+    stat = lstatSync(abs);
+  } catch {
+    return HOOK_INTEGRITY_STATES.notInstalled;
+  }
+  if (stat.isSymbolicLink()) return HOOK_INTEGRITY_STATES.tampered;
+  if (!stat.isFile()) return HOOK_INTEGRITY_STATES.notInstalled;
+  const baseline = readBaseline(stateRoot, pluginRoot);
+  // A root without a plugin manifest (a standalone hooks directory) has no version to compare: its baseline stays in force.
+  const current = pluginVersion(pluginRoot);
+  const versionMatches = !current || baseline?.version === current;
+  const expected = baseline && versionMatches ? baseline.files?.[rel] : undefined;
   if (expected === undefined) return HOOK_INTEGRITY_STATES.noBaseline;
   return sha256(readFileSync(abs)) === expected ? HOOK_INTEGRITY_STATES.verified : HOOK_INTEGRITY_STATES.tampered;
 }
@@ -141,7 +157,7 @@ export function verifyHookIntegrity(pluginRoot, stateRoot) {
 
 /** The path of a plugin file relative to its root, with '/' separators, for a file inside the root; null otherwise. */
 export function pluginRelativePath(pluginRoot, absolutePath) {
-  const rel = relative(realpathSync(pluginRoot), absolutePath);
+  const rel = relative(resolve(pluginRoot), resolve(absolutePath));
   if (rel === '' || rel.startsWith(`..${sep}`) || rel === '..') return null;
   return rel.split(sep).join('/');
 }
@@ -158,11 +174,12 @@ export async function gateHookTarget(pluginRoot, targetPath) {
   return { rel, event, state: checkFile(pluginRoot, rel, stateRoot) };
 }
 
-// Entry point for scripts/run.cjs, which is synchronous and cannot import this ESM module: argv is <pluginRoot> <targetPath>.
-// It prints one JSON line. A failure prints nothing and exits non-zero, so the runner runs the hook (fail-open).
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Entry point for scripts/run.cjs, which is synchronous and cannot import this ESM module: argv is --gate <pluginRoot> <targetPath>.
+// The flag is required: the built CLI bundle (bridge/cli.cjs) also gets import.meta.url set to its own path, so without it every
+// CLI command would run this gate. It prints one JSON line. A failure prints nothing and exits non-zero, so the runner runs the hook (fail-open).
+if (process.argv[1] && process.argv[2] === '--gate' && import.meta.url === pathToFileURL(process.argv[1]).href) {
   hardenWindowsExeSearch();
-  const [pluginRoot, targetPath] = process.argv.slice(2);
+  const [, pluginRoot, targetPath] = process.argv.slice(2);
   gateHookTarget(pluginRoot, targetPath).then(
     (verdict) => process.stdout.write(`${JSON.stringify(verdict)}\n`),
     () => process.exit(1),
