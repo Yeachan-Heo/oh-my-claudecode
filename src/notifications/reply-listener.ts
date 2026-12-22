@@ -148,10 +148,17 @@ const DAEMON_ENV_ALLOWLIST = [
 ] as const;
 
 /**
- * Provider credentials the X agent needs to run `claude`. The daemon gets them only when reply.x is enabled, and they
- * reach only the X agent's runs (see takeAgentCredentials), never the other children of the daemon.
+ * Provider credentials the X agent needs to run `claude`, with the base URL they are sent to: a token for a gateway must
+ * not go to the default address, so the URL travels with it. The daemon gets them only when reply.x is enabled, and they
+ * reach only the X agent's runs (see takeAgentCredentials), never the other children of the daemon. The guest runs of
+ * the X adapter drop the base URL (x-poll isolatedEnv).
  */
-const AGENT_CREDENTIAL_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"] as const;
+const AGENT_CREDENTIAL_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+] as const;
 
 /**
  * Takes the provider credentials out of the daemon's environment and returns them. No child of the daemon inherits them

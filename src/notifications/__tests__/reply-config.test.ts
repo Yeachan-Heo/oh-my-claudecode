@@ -378,6 +378,30 @@ describe("reply config", () => {
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("telegram route needs allowFrom"));
   });
 
+  it("keeps the reply listener on and disables only X when the X adapter config is invalid", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: {
+          enabled: true,
+          x: { enabled: true, botUserId: "777", accessToken: "token", allowFrom: [] },
+        },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+
+    expect(getReplyConfig()).not.toBeNull();
+    expect(getReplyConfig()?.x).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("X reply listening disabled"));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("x adapter needs allowFrom"));
+  });
+
   it("reads the X adapter config only when it is enabled", async () => {
     const x = { enabled: true, botUserId: "777", accessToken: "token", allowFrom: ["111"] };
     mockConfigFile({

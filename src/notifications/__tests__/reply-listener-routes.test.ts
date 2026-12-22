@@ -141,7 +141,7 @@ afterEach(() => {
 });
 
 describe("provider credentials of the X agent", () => {
-  const KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
+  const KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL"];
   const saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
 
   beforeEach(() => {

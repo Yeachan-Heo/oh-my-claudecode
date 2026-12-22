@@ -1020,6 +1020,14 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     }
   }
 
+  // The X adapter is read on its own: an invalid reply.x turns only X off and logs why, as invalid routes do.
+  let x: ReturnType<typeof parseXReplyConfig> = undefined;
+  try {
+    x = parseXReplyConfig(replyRaw?.x);
+  } catch (error) {
+    console.warn(`[notifications] X reply listening disabled: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
   return {
     enabled: true,
     pollIntervalMs:
@@ -1040,6 +1048,6 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
     routes,
-    x: parseXReplyConfig(replyRaw?.x),
+    x,
   };
 }
