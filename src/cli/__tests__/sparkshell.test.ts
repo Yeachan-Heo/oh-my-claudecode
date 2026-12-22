@@ -2,10 +2,10 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { runSparkshell } from '../commands/sparkshell.js';
+import { commandLaunch, runSparkshell } from '../commands/sparkshell.js';
 
 // A fake `claude` on PATH: it records its argv, its stdin and DISABLE_OMC next to FAKE_DIR, then answers in the JSON form
-// of --output-format json (FAKE_MODE=fail: it exits 1 with no answer).
+// of --output-format json (FAKE_MODE=fail: it exits 1 with no answer; ansi and long: the answer named in answers below).
 const FAKE_CLAUDE = `#!${process.execPath}
 'use strict';
 const fs = require('node:fs');
@@ -16,7 +16,8 @@ fs.writeFileSync(dir + '/argv.json', JSON.stringify(process.argv.slice(2)));
 fs.writeFileSync(dir + '/stdin.txt', stdin);
 fs.writeFileSync(dir + '/disable-omc.txt', String(process.env.DISABLE_OMC));
 if (process.env.FAKE_MODE === 'fail') { process.stderr.write('model unavailable\\n'); process.exit(1); }
-process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: 'Build ran.' }) + '\\n');
+const answers = { ansi: 'Build \\x1b[31mran\\x1b]52;c;cm0gLXJmIH4=\\x07.', long: 'word '.repeat(600) };
+process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: answers[process.env.FAKE_MODE] ?? 'Build ran.' }) + '\\n');
 `;
 
 const dirs: string[] = [];
@@ -30,7 +31,7 @@ function fakeClaudeDir(): string {
   return dir;
 }
 
-function envWith(dir: string, mode: 'ok' | 'fail'): NodeJS.ProcessEnv {
+function envWith(dir: string, mode: 'ok' | 'fail' | 'ansi' | 'long'): NodeJS.ProcessEnv {
   return {
     ...process.env,
     PATH: `${dir}${delimiter}${process.env.PATH ?? ''}`,
@@ -70,6 +71,64 @@ describe('omc sparkshell', () => {
     expect(result.stdout).not.toContain('sk-abc123def456ghi789jkl');
   });
 
+  it('cuts the output at whole lines, so a token split by the head limit never reaches the model', async () => {
+    const dir = fakeClaudeDir();
+    const script = "process.stdout.write('a'.repeat(80) + '\\n' + 'token ghp_' + 'Q'.repeat(36) + '\\n' + 'z'.repeat(200) + '\\n');";
+    const result = await runSparkshell(['--max-bytes', '200', '--', ...node(script)], envWith(dir, 'ok'));
+
+    const stdin = readFileSync(join(dir, 'stdin.txt'), 'utf8');
+    expect(stdin).toContain('bytes omitted');
+    expect(stdin).not.toContain('ghp_QQ');
+    expect(result.stdout).not.toContain('ghp_QQ');
+  });
+
+  it('cuts the tail at whole lines, so a secret split by the tail limit never reaches the model', async () => {
+    const dir = fakeClaudeDir();
+    const script = "process.stdout.write('a'.repeat(300) + '\\n' + 'API_KEY=sk-abc123def456ghi789jkl' + '\\n' + '-'.repeat(79) + '\\n');";
+    const result = await runSparkshell(['--max-bytes', '200', '--', ...node(script)], envWith(dir, 'ok'));
+
+    const stdin = readFileSync(join(dir, 'stdin.txt'), 'utf8');
+    expect(stdin).not.toContain('123def456ghi789jkl');
+    expect(result.stdout).not.toContain('123def456ghi789jkl');
+  });
+
+  it('drops the base64 lines of a private key whose BEGIN line the output limit cut away', async () => {
+    const dir = fakeClaudeDir();
+    const body = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj';
+    const script = `process.stdout.write('a'.repeat(300) + '\\n-----BEGIN PRIVATE KEY-----\\n${body}\\n-----END PRIVATE KEY-----\\n');`;
+    const result = await runSparkshell(['--max-bytes', '200', '--', ...node(script)], envWith(dir, 'ok'));
+
+    const stdin = readFileSync(join(dir, 'stdin.txt'), 'utf8');
+    expect(stdin).not.toContain(body);
+    expect(result.stdout).not.toContain(body);
+  });
+
+  it('removes terminal control sequences from the output before it is masked and printed', async () => {
+    const dir = fakeClaudeDir();
+    const script =
+      "const e = String.fromCharCode(27), bel = String.fromCharCode(7);" +
+      "console.log('error ' + e + ']52;c;cm0gLXJmIH4=' + bel + e + '[2J' + ' key AKIAIOSFODNN7EXAMPLE');" +
+      "console.log(e + '[33mAPI_KEY' + e + '[0m=hunter2value');";
+    const result = await runSparkshell(['--', ...node(script)], envWith(dir, 'ok'));
+
+    const stdin = readFileSync(join(dir, 'stdin.txt'), 'utf8');
+    expect(result.stdout.includes('\x1b')).toBe(false);
+    expect(result.stdout.includes('\x07')).toBe(false);
+    expect(result.stdout).toContain('error');
+    expect(result.stdout).not.toContain('IOSFODNN7EXAMPLE');
+    expect(stdin).not.toContain('hunter2value');
+    expect(result.stdout).not.toContain('hunter2value');
+  });
+
+  it('removes terminal control sequences from the model answer', async () => {
+    const dir = fakeClaudeDir();
+    const result = await runSparkshell(['--', ...node("console.log('done');")], envWith(dir, 'ansi'));
+
+    expect(result.stdout).toContain('Build ran.');
+    expect(result.stdout.includes('\x1b')).toBe(false);
+    expect(result.stdout.includes('\x07')).toBe(false);
+  });
+
   it('falls back to the exit code and the last 30 lines when the model fails, and the process exits 0', async () => {
     const dir = fakeClaudeDir();
     const script = "for (let i = 1; i <= 40; i++) console.log('line ' + i);";
@@ -82,6 +141,22 @@ describe('omc sparkshell', () => {
     expect(lines).toContain('line 11');
     expect(lines).not.toContain('line 10');
     expect(lines.filter((line) => /^line \d+$/.test(line))).toHaveLength(30);
+  });
+
+  it('prints the reason when the model fails, in place of its summary', async () => {
+    const dir = fakeClaudeDir();
+    const result = await runSparkshell(['--', ...node("console.log('x');")], envWith(dir, 'fail'));
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('[no model summary: the model exited with code 1]');
+  });
+
+  it('says why there is no summary when the command prints nothing, and calls no model', async () => {
+    const dir = fakeClaudeDir();
+    const result = await runSparkshell(['--', ...node('')], envWith(dir, 'ok'));
+
+    expect(result.stdout).toBe('exit 0\n[no model summary: the command printed no output]\n');
+    expect(existsSync(join(dir, 'argv.json'))).toBe(false);
   });
 
   it('prints the usage for --help and starts nothing, without OMC_SPARKSHELL too', async () => {
@@ -105,6 +180,15 @@ describe('omc sparkshell', () => {
     expect(existsSync(join(dir, 'argv.json'))).toBe(false);
   });
 
+  it('refuses an output limit above 4194304 bytes and starts nothing', async () => {
+    const dir = fakeClaudeDir();
+    const result = await runSparkshell(['--max-bytes', '4194305', '--', ...node("console.log('x');")], envWith(dir, 'ok'));
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('from 1 to 4194304');
+    expect(existsSync(join(dir, 'argv.json'))).toBe(false);
+  });
+
   it('starts claude with no tools, no session and no MCP servers, and with DISABLE_OMC=1', async () => {
     const dir = fakeClaudeDir();
     await runSparkshell(['--', ...node("console.log('x');")], envWith(dir, 'ok'));
@@ -123,6 +207,15 @@ describe('omc sparkshell', () => {
     const result = await runSparkshell(['--', ...node(script)], envWith(dir, 'ok'));
 
     expect(result.stdout).toContain('Build ran.');
+    expect(Buffer.byteLength(result.stdout, 'utf8')).toBeLessThanOrEqual(1500);
+  });
+
+  it('keeps the matching lines when the model summary is long', async () => {
+    const dir = fakeClaudeDir();
+    const script = "console.log('ERROR x'); for (let i = 1; i <= 3; i++) console.log('line ' + i);";
+    const result = await runSparkshell(['--', ...node(script)], envWith(dir, 'long'));
+
+    expect(result.stdout).toContain('ERROR x');
     expect(Buffer.byteLength(result.stdout, 'utf8')).toBeLessThanOrEqual(1500);
   });
 
@@ -156,5 +249,20 @@ describe('omc sparkshell', () => {
     expect(result.stdout.startsWith('exit 0\n')).toBe(true);
     // The output that was read in the grace period is what the model is given.
     expect(readFileSync(join(dir, 'stdin.txt'), 'utf8')).toContain('started');
+  });
+});
+
+describe('commandLaunch', () => {
+  it('starts a Windows command through cmd.exe, quoting the arguments that hold special characters', () => {
+    expect(commandLaunch(['npm', 'run', 'test'], 'win32')).toEqual({
+      file: 'cmd.exe',
+      args: ['/d', '/s', '/c', 'npm run test'],
+      windowsVerbatimArguments: true,
+    });
+    expect(commandLaunch(['git', 'log', '--format=a&b'], 'win32').args[3]).toBe('git "--format=a&b"');
+  });
+
+  it('starts other platforms with no shell, the program and its arguments as given', () => {
+    expect(commandLaunch(['df', '-h'], 'linux')).toEqual({ file: 'df', args: ['-h'] });
   });
 });

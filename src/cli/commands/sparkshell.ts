@@ -3,8 +3,9 @@
  *
  * The idea and the instructions are ported from oh-my-codex (templates/model-instructions/sparkshell-lightweight-AGENTS.md,
  * MIT); the instructions file is templates/sparkshell-instructions.md. The command is started with spawn and no shell,
- * its output is limited (the middle is cut with a marker) and masked before anything leaves the process, and the model is
- * called the way the provider advisor calls it (scripts/provider/lib/claude-child.cjs: no tools, no settings, no session).
+ * its output is limited (the middle is cut with a marker, at whole lines), stripped of terminal control sequences and masked
+ * before anything leaves the process, and the model is called the way the provider advisor calls it
+ * (scripts/provider/lib/claude-child.cjs: no tools, no settings, no session).
  * The command is off unless OMC_SPARKSHELL=1 is set.
  */
 import { spawn } from 'node:child_process';
@@ -13,23 +14,29 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { runClaudeChild } from '../../../scripts/provider/lib/claude-child.cjs';
+import { quoteForCmd } from '../tmux-utils.js';
 
 const INSTRUCTIONS_FILE = 'sparkshell-instructions.md';
 const DEFAULT_MODEL = 'haiku';
 const DEFAULT_MAX_BYTES = 262144;
+const MAX_BYTES_LIMIT = 4194304;
 const MODEL_TIMEOUT_MS = 20000;
 const SUMMARY_MAX_BYTES = 1500;
+// Part of the summary limit kept for the matching lines when there are any; the model summary gets the rest.
+const MATCH_RESERVE_BYTES = 700;
 const MATCH_LINES = 40;
 const TAIL_LINES = 30;
 const MATCH_PATTERN = /error|warn|fail|panic|Traceback/i;
 const LINE_MAX_BYTES = 200;
 const CUT_MARK = ' [...]';
+// A line of a private key block without its BEGIN line: base64 only.
+const PEM_BODY_LINE = /^[A-Za-z0-9+/=]+$/;
 // After the command exits, its output is read for this long: a background process that inherited the pipes keeps them open.
 const EXIT_GRACE_MS = 500;
 
 export const SPARKSHELL_USAGE = `Usage: omc sparkshell [--model <name>] [--max-bytes <n>] -- <command> [args...]
   Runs the command without a shell and prints its exit code and a short model summary of its output.
-  Needs OMC_SPARKSHELL=1 (without it the exit code is 2). Default model: ${DEFAULT_MODEL}; default output limit: ${DEFAULT_MAX_BYTES} bytes.
+  Needs OMC_SPARKSHELL=1 (without it the exit code is 2). Default model: ${DEFAULT_MODEL}; default output limit: ${DEFAULT_MAX_BYTES} bytes, at most ${MAX_BYTES_LIMIT}.
   The exit code of omc sparkshell is 0 when the summary is printed; the command's own exit code is on the first line.`;
 
 export interface SparkshellResult {
@@ -65,13 +72,30 @@ function parseArgs(args: readonly string[]): Parsed {
       if (!/^[A-Za-z0-9._-]{1,64}$/.test(value)) return { usage: 'omc sparkshell: invalid model name' };
       model = value;
     } else {
-      if (!/^[1-9]\d{0,8}$/.test(value)) return { usage: `omc sparkshell: --max-bytes needs a positive whole number` };
+      if (!/^[1-9]\d{0,8}$/.test(value) || Number(value) > MAX_BYTES_LIMIT) {
+        return { usage: `omc sparkshell: --max-bytes needs a whole number from 1 to ${MAX_BYTES_LIMIT}` };
+      }
       maxBytes = Number(value);
     }
   }
   const command = args.slice(i);
   if (command.length === 0) return { usage: 'omc sparkshell: no command given' };
   return { command, model, maxBytes };
+}
+
+/**
+ * The head and the tail of a cut output, reduced to whole lines: the head ends at its last newline and the tail starts after its
+ * first one, so no line the cut split is kept. A tail that starts inside a private key block keeps none of that block's base64
+ * lines, since the mask reads a key block only from its BEGIN line. An open block in the head needs no edit: the mask reads it to
+ * the end of the text.
+ */
+function wholeLines(head: string, tail: string): { head: string; tail: string } {
+  const keptHead = head.slice(0, head.lastIndexOf('\n') + 1);
+  const first = tail.indexOf('\n');
+  const lines = (first === -1 ? '' : tail.slice(first + 1)).split('\n');
+  let start = 0;
+  while (start < lines.length && PEM_BODY_LINE.test(lines[start])) start++;
+  return { head: keptHead, tail: lines.slice(start).join('\n') };
 }
 
 /**
@@ -85,6 +109,7 @@ class OutputCollector {
   private headBytes = 0;
   private tail: Buffer[] = [];
   private tailBytes = 0;
+  private total = 0;
   private dropped = 0;
 
   constructor(maxBytes: number) {
@@ -93,6 +118,7 @@ class OutputCollector {
   }
 
   push(chunk: Buffer): void {
+    this.total += chunk.length;
     let rest = chunk;
     if (this.headBytes < this.headLimit) {
       const take = Math.min(rest.length, this.headLimit - this.headBytes);
@@ -117,10 +143,45 @@ class OutputCollector {
   }
 
   text(): string {
-    const head = Buffer.concat(this.head).toString('utf8');
-    const tail = Buffer.concat(this.tail).toString('utf8');
-    return this.dropped === 0 ? head + tail : `${head}\n[... ${this.dropped} bytes omitted ...]\n${tail}`;
+    if (this.dropped === 0) return Buffer.concat([...this.head, ...this.tail]).toString('utf8');
+    const edges = wholeLines(Buffer.concat(this.head).toString('utf8'), Buffer.concat(this.tail).toString('utf8'));
+    const omitted = this.total - Buffer.byteLength(edges.head + edges.tail, 'utf8');
+    return `${edges.head}[... ${omitted} bytes omitted ...]\n${edges.tail}`;
   }
+}
+
+/**
+ * Removes the terminal control sequences (CSI, OSC, DCS and the other ESC sequences) and the C0 and C1 control characters, except
+ * the newline and the tab. The text is then safe to print, and a secret that an escape split is one run for maskSecrets.
+ */
+function stripControlSequences(text: string): string {
+  return text
+    .replace(/\x1b\](?:(?!\x1b\\)[^\x07\n])*(?:\x07|\x1b\\)?/g, '')
+    .replace(/\x1b[PX^_](?:(?!\x1b\\)[^\n])*(?:\x1b\\)?/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[ -/]*[0-~]/g, '')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+}
+
+export interface CommandLaunch {
+  file: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+}
+
+/**
+ * The program and its arguments for spawn. On Windows the command runs through cmd.exe, as `omc term` starts claude: spawn without a
+ * shell does not start the .cmd shims that npm, npx and pnpm are, and quoteForCmd quotes each argument that holds a special character.
+ * Throws when an argument holds a line break or a NUL character, which cmd.exe cannot pass.
+ */
+export function commandLaunch(command: readonly string[], platform: NodeJS.Platform = process.platform): CommandLaunch {
+  const [file, ...argv] = command;
+  if (platform !== 'win32') return { file, args: argv };
+  return {
+    file: 'cmd.exe',
+    args: ['/d', '/s', '/c', command.map(quoteForCmd).join(' ')],
+    windowsVerbatimArguments: true,
+  };
 }
 
 type RunOutcome = { code: number | null; signal: NodeJS.Signals | null; output: string } | { error: string };
@@ -128,9 +189,21 @@ type RunOutcome = { code: number | null; signal: NodeJS.Signals | null; output: 
 /** Runs the command with no shell and its output collected up to maxBytes. A start error is returned, never thrown. */
 function runCommand(command: string[], maxBytes: number, env: NodeJS.ProcessEnv): Promise<RunOutcome> {
   return new Promise((resolve) => {
-    const [file, ...argv] = command;
+    let launch: CommandLaunch;
+    try {
+      launch = commandLaunch(command);
+    } catch {
+      resolve({ error: 'an argument holds a line break or a NUL character, which cmd.exe cannot pass' });
+      return;
+    }
     const collector = new OutputCollector(maxBytes);
-    const child = spawn(file, argv, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env });
+    const child = spawn(launch.file, launch.args, {
+      shell: false,
+      windowsHide: true,
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    });
     let settled = false;
     let grace: NodeJS.Timeout | undefined;
     const settle = (outcome: RunOutcome): void => {
@@ -165,21 +238,29 @@ function instructionsText(): string {
   throw new Error(`omc sparkshell: templates/${INSTRUCTIONS_FILE} not found`);
 }
 
-/** The model's summary of the masked output, or null when the call fails, times out or answers without a result. */
-async function summarize(prompt: string, model: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+/** The model's summary: its text, or the reason it has none (a failed call, a timeout, an answer with no text). */
+type ModelSummary = { text: string } | { reason: string };
+
+/** The model's summary of the masked output, with the reason when there is none. */
+async function summarize(prompt: string, model: string, env: NodeJS.ProcessEnv): Promise<ModelSummary> {
   const child = await runClaudeChild({ env, role: instructionsText(), model, prompt, timeoutMs: MODEL_TIMEOUT_MS });
-  if (child.error !== null || child.timedOut || child.code !== 0) return null;
+  if (child.error !== null) return { reason: `the model could not start (${child.error})` };
+  if (child.timedOut) return { reason: `the model did not answer within ${MODEL_TIMEOUT_MS / 1000} s` };
+  if (child.code !== 0) {
+    return { reason: child.code === null ? `the model was stopped by signal ${child.signal}` : `the model exited with code ${child.code}` };
+  }
   let answer: unknown;
   try {
     answer = JSON.parse(child.stdout);
   } catch {
-    return null;
+    return { reason: 'the model answer is not JSON' };
   }
-  if (!answer || typeof answer !== 'object') return null;
+  if (!answer || typeof answer !== 'object') return { reason: 'the model answer is not an object' };
   const { is_error: isError, result } = answer as { is_error?: unknown; result?: unknown };
-  if (isError === true || typeof result !== 'string') return null;
-  const summary = maskSecrets(result.trim());
-  return summary === '' ? null : summary;
+  if (isError === true) return { reason: 'the model reported an error' };
+  if (typeof result !== 'string') return { reason: 'the model answer has no text' };
+  const text = maskSecrets(stripControlSequences(result.trim()));
+  return text === '' ? { reason: 'the model answer is empty' } : { text };
 }
 
 /** The text cut to at most maxBytes of UTF-8, never inside a character. */
@@ -217,19 +298,20 @@ function fitLines(lines: readonly string[], maxBytes: number, fromEnd: boolean):
 }
 
 /**
- * The printed summary, at most SUMMARY_MAX_BYTES: the exit line, then the model summary, then the matching lines. Without a
- * summary and without a matching line, the newest lines of the output stand in for it. Each part gets what the earlier parts
- * leave, so the summary is never cut by the matching lines.
+ * The printed summary, at most SUMMARY_MAX_BYTES: the exit line, then the model summary (or the line that says why there is none),
+ * then the matching lines. When there are matching lines, MATCH_RESERVE_BYTES of the limit is theirs, so a long summary cannot
+ * remove them. Without a summary and without a matching line, the newest lines of the output stand in for it.
  */
-function composeSummary(header: string, summary: string | null, matches: readonly string[], lines: readonly string[]): string {
+function composeSummary(header: string, summary: ModelSummary, matches: readonly string[], lines: readonly string[]): string {
   const sections = [header];
   let used = byteLength(header) + 1;
-  if (summary !== null) {
-    const text = capBytes(summary, SUMMARY_MAX_BYTES - used - 1);
-    sections.push(text);
-    used += byteLength(text) + 1;
-  }
-  const fallbackTail = summary === null && matches.length === 0;
+  const hasSummary = 'text' in summary;
+  const text = hasSummary ? summary.text : `[no model summary: ${summary.reason}]`;
+  const reserve = matches.length > 0 ? MATCH_RESERVE_BYTES : 0;
+  const shown = capBytes(text, SUMMARY_MAX_BYTES - reserve - used - 1);
+  sections.push(shown);
+  used += byteLength(shown) + 1;
+  const fallbackTail = !hasSummary && matches.length === 0;
   const detail = fallbackTail ? lines.slice(-TAIL_LINES) : matches;
   sections.push(...fitLines(detail, SUMMARY_MAX_BYTES - used, fallbackTail));
   return `${sections.join('\n')}\n`;
@@ -249,11 +331,12 @@ export async function runSparkshell(args: readonly string[], env: NodeJS.Process
   if ('error' in outcome) return failure(1, `omc sparkshell: could not start ${parsed.command[0]}: ${outcome.error}`);
 
   const exitLabel = outcome.code === null ? `signal ${outcome.signal}` : String(outcome.code);
-  const masked = maskSecrets(outcome.output);
+  const masked = maskSecrets(stripControlSequences(outcome.output));
   const lines = masked.trim() === '' ? [] : masked.replace(/\n$/, '').split('\n');
   // The part that does not depend on the model: the first failing or warning lines, verbatim.
   const matches = lines.filter((line) => MATCH_PATTERN.test(line)).slice(0, MATCH_LINES);
-  const summary = lines.length === 0 ? null : await summarize(`exit ${exitLabel}\n${masked}`, parsed.model, env);
+  const summary: ModelSummary =
+    lines.length === 0 ? { reason: 'the command printed no output' } : await summarize(`exit ${exitLabel}\n${masked}`, parsed.model, env);
   return { code: 0, stdout: composeSummary(`exit ${exitLabel}`, summary, matches, lines), stderr: '' };
 }
 
