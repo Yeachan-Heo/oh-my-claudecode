@@ -9,6 +9,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { z } from 'zod';
 import type { ToolDef } from '../../mcp/tool-registry.js';
 import { describePdfPages, describeWithProfile, type VisionImageBlock, type VisionMediaType } from '../../../scripts/provider/lib/vision.cjs';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { frameUntrusted, resolveToolFile } from '../tool-output.js';
 
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
@@ -36,6 +37,8 @@ const visionDescribeSchema = {
 };
 
 async function describeFile({ path, question, pages }: { path: string; question?: string; pages?: string }): Promise<string> {
+  // The file leaves the machine for the vision model of the profile, so the security switch refuses it like generate_image does.
+  if (isExternalLLMDisabled()) throw new Error('vision_describe is refused: disableExternalLLM is set in the security configuration.');
   const file = resolveToolFile(path, { insideProject: false });
   // The kind and the size are read before the file, so a large file, or a pipe or device that has no size, is never read.
   const stats = await stat(file);
