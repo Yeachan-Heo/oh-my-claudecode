@@ -483,7 +483,7 @@ describe("team.roleRouting (Option E)", () => {
   let originalCwd: string;
 
   beforeEach(() => {
-    saved = saveAndClear([...ALL_KEYS, "OMC_TEAM_ROLE_OVERRIDES"] as const);
+    saved = saveAndClear([...ALL_KEYS, "OMC_TEAM_ROLE_OVERRIDES", "XDG_CONFIG_HOME"] as const);
     originalCwd = process.cwd();
   });
 
@@ -523,6 +523,53 @@ describe("team.roleRouting (Option E)", () => {
       });
       expect(config.team?.roleRouting?.["code-reviewer"]).toEqual({
         provider: "gemini",
+      });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  // A user file with an account for critic (codex) and a project file that sets critic's provider; the user file lives under XDG_CONFIG_HOME.
+  const writeAccountLayers = (tempDir: string, projectCritic: Record<string, unknown>) => {
+    const userDir = join(tempDir, "xdg", "claude-omc");
+    mkdirSync(userDir, { recursive: true });
+    writeFileSync(
+      join(userDir, "config.jsonc"),
+      JSON.stringify({
+        team: {
+          accounts: [{ id: "codex-2", type: "cli", key: { dir: join(tempDir, "codex-2") } }],
+          roleRouting: { critic: { provider: "codex", account: "codex-2" } },
+        },
+      }),
+    );
+    const claudeDir = join(tempDir, ".claude");
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(
+      join(claudeDir, "omc.jsonc"),
+      JSON.stringify({ team: { roleRouting: { critic: projectCritic } } }),
+    );
+    process.env.XDG_CONFIG_HOME = join(tempDir, "xdg");
+    process.chdir(tempDir);
+  };
+
+  it("drops the user's account of a role that the project moves to another provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-moved-"));
+    try {
+      writeAccountLayers(tempDir, { provider: "gemini" });
+      expect(loadConfig().team?.roleRouting?.critic).toEqual({ provider: "gemini" });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the user's account of a role that the project leaves on the same provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-kept-"));
+    try {
+      writeAccountLayers(tempDir, { provider: "codex", model: "gpt-5.3-codex" });
+      expect(loadConfig().team?.roleRouting?.critic).toEqual({
+        provider: "codex",
+        account: "codex-2",
+        model: "gpt-5.3-codex",
       });
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
