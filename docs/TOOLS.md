@@ -1284,73 +1284,6 @@ conflict_resolve(path="src/app.ts", block=2, hash="b04d7e11", content="@ours\n@t
 
 ---
 
-## Test Report
-
-Imports a Vitest JSON report of the project and answers questions about it in bounded pages. Registered only when `OMC_ENABLE_TOOLS` names `testreport`. An import is stored as an immutable snapshot in `.omc/test-reports/`; queries read that snapshot, not the source file, so a later change to the report leaves the snapshot as it was.
-
-### Tools
-
-#### `test_report_import`
-
-Imports a report file of the project (`relativePath`, for example `reports/vitest.json`) and returns its `reportId`, a summary and the first failures. Importing the same bytes again returns the same `reportId`. Refused with an error code: a path outside the project or a symlink that points outside it (`PATH_OUTSIDE_WORKSPACE`), a file that is not a regular file (`INVALID_REPORT`), a file over 10 MiB or a report over 2000 files or 20000 assertions (`REPORT_TOO_LARGE`).
-
-Create the report with the Vitest JSON reporter:
-
-```bash
-npx vitest run --reporter=default --reporter=json --outputFile.json=reports/vitest.json
-```
-
-#### `test_report_query`
-
-Queries an imported report by its `reportId`. `query.kind` is one of:
-
-- `summary` — totals, the report's success flag and consistency warnings.
-- `list` — one page of `failures`, `assertions` or `file-errors` (`collection`), filtered by `text` (literal, searched in path, name and diagnostics) or `status`; `offset` and `limit` page it, and `limit` is at most 50 (default 25). `nextOffset` is `null` on the last page.
-- `detail` — the `path`, `title` or `diagnostics` (`field`) of one item (`itemId`, for example `f0:a1`), in fragments of up to 8000 characters; follow `nextOffset` until it is `null`.
-
-A result is at most 8000 bytes and has terminal escape sequences removed. Process exit status and run completeness are not part of a report, so every summary states them as unknown.
-
-```
-test_report_query(reportId="r1_…", query={kind: "list", collection: "failures", text: "timeout"})
-```
-
----
-## Web Search
-
-Web search through one configured provider. The `web` group is opt-in: its tool is registered only when `OMC_ENABLE_TOOLS` names `web`.
-
-### Tools
-
-#### `web_search`
-
-Searches the web and returns a meta line, then one JSON line per row: `kind` (`results`, `answer` or `error`), `title`, `url`, `snippet` and `published` (a `YYYY-MM-DD` day). A row whose URL is not http or https is dropped. The results are untrusted web text: they are framed as untrusted data, and the whole reply stays within 12,000 bytes. Every URL is kept, and the longest texts are cut first.
-
-Parameters: `query` (required), `count` (1 to 20, default 10).
-
-### Providers
-
-`OMC_WEB_SEARCH_PROVIDER` names one provider, and only that one is tried. Without it, every provider whose key is set is tried in the priority order below, and the first answer wins. When all of them fail, the error of the first one is returned.
-
-| Provider | Priority | Environment |
-|----------|----------|-------------|
-| `brave` | 10 | `BRAVE_API_KEY` |
-| `perplexity` | 50 | `PERPLEXITY_API_KEY`, or `OPENROUTER_API_KEY` (an answer with citations) |
-| `exa` | 65 | `EXA_API_KEY` |
-| `tavily` | 70 | `TAVILY_API_KEY` |
-| `searxng` | 200 | `SEARXNG_BASE_URL` |
-
-### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OMC_WEB_SEARCH_PROVIDER` | (unset) | One provider to use: `brave`, `perplexity`, `exa`, `tavily` or `searxng`. Only that provider is tried. |
-| `OMC_WEB_SEARCH_CACHE_MINUTES` | `15` | How long a successful search is kept, in whole minutes. `0` turns the cache off. |
-| `OMC_WEB_SEARCH_ALLOW_PRIVATE` | (unset) | `1` lets `SEARXNG_BASE_URL` point to a loopback or private address. |
-
-A provider key is read from the environment only. A key value never appears in a reply: the error text replaces it with `[redacted]`.
-
----
-
 ## IP Lookup
 
 Opt-in group `geoip` (see [Enabling Tool Groups](#enabling-tool-groups)). The tool reads a local DB-IP City Lite database; a lookup sends no address to a lookup service.
@@ -1429,6 +1362,73 @@ While the group is on, the value of every stored secret and its base64, base64ur
 A tool runs when it is read-only and outside the opt-in groups, or when `OMC_TOOLS_HTTP_ALLOW` names it (comma-separated). A tool of an opt-in group needs its allow entry even when it is read-only. `python_repl` and the secrets group are never reachable here, and a tool whose group is off in `OMC_DISABLE_TOOLS` answers 404.
 
 `idempotencyKey` replays the stored result of an idempotent tool for five minutes, for the same tool, the same arguments and the same key. An error result is not stored, and at most 256 results are kept. A `sessionId` is refused: the endpoint runs in the session of the server. `omc tools call` exits 1 when the policy refuses the call or the tool answers an error result.
+
+## Test Report
+
+Imports a Vitest JSON report of the project and answers questions about it in bounded pages. Registered only when `OMC_ENABLE_TOOLS` names `testreport`. An import is stored as an immutable snapshot in `.omc/test-reports/`; queries read that snapshot, not the source file, so a later change to the report leaves the snapshot as it was.
+
+### Tools
+
+#### `test_report_import`
+
+Imports a report file of the project (`relativePath`, for example `reports/vitest.json`) and returns its `reportId`, a summary and the first failures. Importing the same bytes again returns the same `reportId`. Refused with an error code: a path outside the project or a symlink that points outside it (`PATH_OUTSIDE_WORKSPACE`), a file that is not a regular file (`INVALID_REPORT`), a file over 10 MiB or a report over 2000 files or 20000 assertions (`REPORT_TOO_LARGE`).
+
+Create the report with the Vitest JSON reporter:
+
+```bash
+npx vitest run --reporter=default --reporter=json --outputFile.json=reports/vitest.json
+```
+
+#### `test_report_query`
+
+Queries an imported report by its `reportId`. `query.kind` is one of:
+
+- `summary` — totals, the report's success flag and consistency warnings.
+- `list` — one page of `failures`, `assertions` or `file-errors` (`collection`), filtered by `text` (literal, searched in path, name and diagnostics) or `status`; `offset` and `limit` page it, and `limit` is at most 50 (default 25). `nextOffset` is `null` on the last page.
+- `detail` — the `path`, `title` or `diagnostics` (`field`) of one item (`itemId`, for example `f0:a1`), in fragments of up to 8000 characters; follow `nextOffset` until it is `null`.
+
+A result is at most 8000 bytes and has terminal escape sequences removed. Process exit status and run completeness are not part of a report, so every summary states them as unknown.
+
+```
+test_report_query(reportId="r1_…", query={kind: "list", collection: "failures", text: "timeout"})
+```
+
+---
+## Web Search
+
+Web search through one configured provider. The `web` group is opt-in: its tool is registered only when `OMC_ENABLE_TOOLS` names `web`.
+
+### Tools
+
+#### `web_search`
+
+Searches the web and returns a meta line, then one JSON line per row: `kind` (`results`, `answer` or `error`), `title`, `url`, `snippet` and `published` (a `YYYY-MM-DD` day). A row whose URL is not http or https is dropped. The results are untrusted web text: they are framed as untrusted data, and the whole reply stays within 12,000 bytes. Every URL is kept, and the longest texts are cut first.
+
+Parameters: `query` (required), `count` (1 to 20, default 10).
+
+### Providers
+
+`OMC_WEB_SEARCH_PROVIDER` names one provider, and only that one is tried. Without it, every provider whose key is set is tried in the priority order below, and the first answer wins. When all of them fail, the error of the first one is returned.
+
+| Provider | Priority | Environment |
+|----------|----------|-------------|
+| `brave` | 10 | `BRAVE_API_KEY` |
+| `perplexity` | 50 | `PERPLEXITY_API_KEY`, or `OPENROUTER_API_KEY` (an answer with citations) |
+| `exa` | 65 | `EXA_API_KEY` |
+| `tavily` | 70 | `TAVILY_API_KEY` |
+| `searxng` | 200 | `SEARXNG_BASE_URL` |
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_WEB_SEARCH_PROVIDER` | (unset) | One provider to use: `brave`, `perplexity`, `exa`, `tavily` or `searxng`. Only that provider is tried. |
+| `OMC_WEB_SEARCH_CACHE_MINUTES` | `15` | How long a successful search is kept, in whole minutes. `0` turns the cache off. |
+| `OMC_WEB_SEARCH_ALLOW_PRIVATE` | (unset) | `1` lets `SEARXNG_BASE_URL` point to a loopback or private address. |
+
+A provider key is read from the environment only. A key value never appears in a reply: the error text replaces it with `[redacted]`.
+
+---
 
 ## Enabling Tool Groups
 
