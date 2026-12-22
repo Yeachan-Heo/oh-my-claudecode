@@ -69,7 +69,7 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (115 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (118 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
       // 120 entries: 118 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + debate + extragoal + hook-author) + 2 aliases (cancel-ralph, psm)
       expect(skills).toHaveLength(120);
