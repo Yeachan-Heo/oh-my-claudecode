@@ -394,7 +394,7 @@ describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every 
   const PROFILES = [undefined, '', 'evidenced', 'all-shadow', 'minimal', 'off'];
   const OMC_JEV_VALUES = [
     undefined, '', 'off', 'all', 'all:active', 'all:off', 'intent:active',
-    'compaction:active', 'session-routing:shadow', 'all:active,task-size:off', 'all:off,task-size:active', 'slop-warning:shadow,all:active',
+    'compaction:active', 'learner-extraction:active', 'session-routing:shadow', 'all:active,task-size:off', 'all:off,task-size:active', 'slop-warning:shadow,all:active',
   ];
 
   /** One environment: the key and the log directory are set; the profile and OMC_JEV only when given. Quiet, so the unknown-profile line stays out of the output. */

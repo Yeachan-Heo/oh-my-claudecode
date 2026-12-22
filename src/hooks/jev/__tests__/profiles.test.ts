@@ -113,9 +113,10 @@ describe('OMC_JEV_PROFILE with the key and with OMC_JEV', () => {
     for (const name of NAMED_ONLY_POINTS) expect(states[name], name).toBe('off');
   });
 
-  it('an OMC_JEV name outside the profile adds that point in shadow', () => {
-    const states = statesOf({ OMC_JEV: 'task-size' });
-    expect(states['task-size']).toBe('shadow');
+  it('a profile with an OMC_JEV name outside it: the profile points stay in shadow and the name is added in shadow', () => {
+    const states = statesOf({ OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'session-routing' });
+    for (const name of ALL_SHADOW) expect(states[name], name).toBe('shadow');
+    expect(states['session-routing']).toBe('shadow');
     // intent is retired (#5039): the profile does not list it and an OMC_JEV entry does not add it.
     expect(states.intent).toBe('off');
   });

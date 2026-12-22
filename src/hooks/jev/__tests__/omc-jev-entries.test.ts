@@ -10,6 +10,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { parseJevCore, pointState } from '../config.js';
+import { JEV_POINT_NAMES } from '../../../../scripts/lib/jev-points.mjs';
 
 const STRICT = { OMC_JEV_SESSION_STRICT: '1' };
 /** The two readings: the released one (no switch) and the strict one. */
@@ -78,7 +79,8 @@ describe('OMC_JEV=compaction:active: the removed compaction point is an unknown 
     expect(stateOf(point, 'compaction:active')).toBe('off');
   });
 
-  it('the removed learner-extraction is an unknown name too: task-size stays off', () => {
-    expect(stateOf('task-size', 'learner-extraction:active')).toBe('off');
+  it('the removed learner-extraction is no registry point: its OMC_JEV entry switches no point on', () => {
+    expect(JEV_POINT_NAMES).not.toContain('learner-extraction');
+    for (const point of JEV_POINT_NAMES) expect(stateOf(point, 'learner-extraction:active'), point).toBe('off');
   });
 });
