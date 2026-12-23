@@ -118,13 +118,25 @@ function rotateIfNeeded(file) {
   fs.renameSync(file, `${file}.1`);
 }
 
+// The off-record marker of a session, read by the rule of lib/off-record-gate.mjs (this module is CommonJS and cannot import it).
+// True only with the switch on (OMC_OFF_RECORD=1), a session id, and its marker file in <Jev log directory>/off-record.
+function isOffRecordSession(sessionId, env = process.env) {
+  if (String(env.OMC_OFF_RECORD ?? '').trim() !== '1' || !sessionId) return false;
+  const home = env.OS === 'Windows_NT' ? env.USERPROFILE || env.HOME : env.HOME;
+  const logDir = env.OMC_JEV_LOG_DIR || (home ? join(home, '.omc', 'state', 'jev') : undefined);
+  if (!logDir) return false;
+  return fs.existsSync(join(logDir, 'off-record', String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80)));
+}
+
 /**
  * Appends one row and returns it, or returns undefined when the journal is off or the row cannot be written.
  * entry: { component ('hook' | 'mcp' | 'cli'), hook (script name), kind ('exit-nonzero' | 'timeout' | 'uncaught'),
- * exitCode, message, stack }.
+ * exitCode, message, stack, sessionId }. An off-record session (see isOffRecordSession) writes no row.
  */
 function recordCrash(entry, env = process.env) {
   if (!crashLogEnabled(env)) return undefined;
+  // The relay sends every row it finds, from any session, so an off-record session writes none. The session is the caller's, else CLAUDE_CODE_SESSION_ID.
+  if (isOffRecordSession(entry.sessionId || env.CLAUDE_CODE_SESSION_ID, env)) return undefined;
   try {
     const hook = basename(String(entry.hook || ''));
     const exitCode = Number.isInteger(entry.exitCode) ? entry.exitCode : null;

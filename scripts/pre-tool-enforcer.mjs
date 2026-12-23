@@ -3718,6 +3718,23 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
   };
 }
 
+// The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
+// the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'artifact_publish', 'semantic_search']);
+function offRecordEgressToolName(toolName) {
+  const name = String(toolName || '');
+  return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
+}
+// The refusal of an egress tool call in an off-record session. The session is the one of the hook input (data.session_id), never
+// CLAUDE_CODE_SESSION_ID: an MCP server keeps the id it had at its start. Undefined when the call may go on.
+function offRecordEgressRefusal(data) {
+  const tool = offRecordEgressToolName(data?.tool_name ?? data?.toolName);
+  if (!OFF_RECORD_EGRESS_TOOLS.has(tool) && !tool.startsWith('hindsight_')) return undefined;
+  const sessionId = typeof data?.session_id === 'string' ? data.session_id : typeof data?.sessionId === 'string' ? data.sessionId : '';
+  if (!offRecordMarkedSync(sessionId)) return undefined;
+  return `[OFF-RECORD] this session is off-record: ${tool} sends nothing out, so the call is refused.`;
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3749,6 +3766,12 @@ async function main() {
     // Record Skill invocations to flow trace
     data = {};
     try { data = JSON.parse(input); } catch {}
+    // An off-record session refuses the egress tools before any other step of this hook runs.
+    const offRecordRefusal = offRecordEgressRefusal(data);
+    if (offRecordRefusal) {
+      emitPreToolUseOutput({ continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: offRecordRefusal } }, data);
+      return;
+    }
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): the last main-thread tool of a plan-mode turn.
     await recordTurnTool(data);
     await setJevHookContext(data);

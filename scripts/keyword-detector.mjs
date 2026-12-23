@@ -36,7 +36,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
-import { offRecordCommand, setOffRecord } from './lib/off-record-gate.mjs';
+import { offRecordCommand, offRecordNearMiss, setOffRecord } from './lib/off-record-gate.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
@@ -2415,7 +2415,7 @@ const OFF_RECORD_SKIPPED = 'omc: off-record did not start: keyword detection is 
 async function answerSkipped(fallback) {
   let prompt;
   try { prompt = extractPrompt(await readStdin()); } catch { prompt = undefined; }
-  console.log(JSON.stringify(offRecordCommand(prompt) === 'off' ? { continue: true, systemMessage: OFF_RECORD_SKIPPED } : fallback));
+  console.log(JSON.stringify(offRecordCommand(prompt) === 'off' || offRecordNearMiss(prompt) ? { continue: true, systemMessage: OFF_RECORD_SKIPPED } : fallback));
 }
 
 // Main
@@ -2478,6 +2478,8 @@ async function main() {
     }
     // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
     const recordCommand = offRecordCommand(prompt);
+    // A near miss of the command (`omc: off-record.`) records nothing, so it is said out loud like an off command that recorded nothing.
+    if (offRecordNearMiss(prompt)) finishOffRecordNotice = attachOffRecordNotice();
     if (recordCommand) {
       let recorded = false;
       try {
