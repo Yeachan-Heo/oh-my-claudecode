@@ -329,7 +329,6 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'effect-guard.mjs',
   'model-routing-override-message.mjs',
   'patch-targets.mjs',
-  'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'regular-file.mjs',
@@ -353,8 +352,14 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'workflow-stage-prompts.mjs',
 ] as const;
 
+/**
+ * Helpers that an earlier standalone install copied and this one no longer ships. The legacy prune removes a copy that
+ * still matches the shipped file. plan-turn-guard.mjs is plugin-only: no standalone hook records its state.
+ */
+const RETIRED_STANDALONE_HOOK_LIB_FILES = ['plan-turn-guard.mjs'] as const;
+
 function listStandaloneHookLibPayloadFilenames(): Set<string> {
-  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'state-lock.mjs']);
+  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, ...RETIRED_STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'state-lock.mjs']);
 }
 
 const OMC_HOOK_EXTRA_FILENAMES = new Set([
@@ -371,11 +376,12 @@ function hashFileContents(path: string): string | null {
 function getShippedStandaloneHookPayloadPath(filename: string, location: 'hooks' | 'hooks/lib'): string | null {
   const packageDir = getPackageDir();
   if (location === 'hooks') {
+    // These two ship from scripts/: templates/hooks does not carry them.
+    if (filename === 'find-node.sh' || filename === 'workflow-drift-guard.mjs') {
+      return join(packageDir, 'scripts', filename);
+    }
     if (OMC_HOOK_FILENAMES.has(filename)) {
       return join(packageDir, 'templates', 'hooks', filename);
-    }
-    if (filename === 'find-node.sh') {
-      return join(packageDir, 'scripts', 'find-node.sh');
     }
     return null;
   }
@@ -2345,10 +2351,13 @@ function isOmcManagedSkillDir(skillDir: string): boolean {
 // the package, but a standalone install copies a skill into `<config>/skills/<skill>/`, where the same relative path is
 // `<config>/scripts/lib/`. Provision those helpers beside the standalone skills so the copied scripts remain runnable.
 const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
+  'config-dir.mjs',
   'glob.mjs',
+  'jev-mask.mjs',
   'regular-file.mjs',
   'state-lock.mjs',
   'state-root.mjs',
+  'transcript-reader.mjs',
   'windows-search.mjs',
 ] as const;
 

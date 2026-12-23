@@ -241,8 +241,19 @@ Fires when a permission request arises during Bash tool execution.
 | Script | Matcher | Role | Timeout |
 |--------|---------|------|---------|
 | `permission-handler.mjs` | `Bash` | Handles Bash command permissions | 5s |
+| `session-events.mjs deck` | `*` | Records the pending permission for the Stream Deck control while `deck.enabled` is true | 5s |
 
-Only processes permission requests for the Bash tool.
+`permission-handler.mjs` only processes permission requests for the Bash tool. `session-events.mjs deck` records the request of every tool and does nothing while `deck.enabled` is off (default). See [docs/STREAMDECK.md](STREAMDECK.md).
+
+### Notification
+
+Fires when Claude Code sends a notification.
+
+| Script | Matcher | Role | Timeout |
+|--------|---------|------|---------|
+| `session-events.mjs deck` | `idle_prompt` | Records the idle prompt for the Stream Deck control while `deck.enabled` is true | 5s |
+
+The host sends an idle notification with a delay, so the idle entry can appear after the prompt it describes.
 
 ### PostToolUse
 
@@ -362,14 +373,14 @@ A record older than an hour, a missing record, and a record that shows a notice 
 
 ### Tool pruning (`scripts/lib/toolprune.mjs`)
 
-Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the session's project once, from the first call that carries one, next to the session's tool counts in the session statistics file. The project is `CLAUDE_PROJECT_DIR` when Claude Code sets it (hooks), else the working directory of the Claude Code process named by `CLAUDE_PID` (Linux only, read from `/proc`), else the `cwd` of that call. The Bash tool gets `CLAUDE_PID` but not `CLAUDE_PROJECT_DIR`, so on Linux a later `cd` does not move the session to another project. With the switch off, no project path is written. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
+Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the session's project once, from the first call that carries one, next to the session's tool counts in the session statistics file. The project is `CLAUDE_PROJECT_DIR` when Claude Code sets it (hooks), else the working directory of the Claude Code process named by `CLAUDE_PID` (Linux only, read from `/proc`), else the `cwd` of that call. The Bash tool gets `CLAUDE_PID` but not `CLAUDE_PROJECT_DIR`, so on Linux a later `cd` does not move the session to another project. Of that directory the project is the workspace root (the directory with `.omc-workspace`), else the git top level, else the directory itself. SessionStart, the verifier and `omc toolprune` all resolve it the same way, so a session run from a subdirectory of a repository counts for that repository. With the switch off, no project path is written. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
 
 A candidate is proposed when none of the last `OMC_TOOLPRUNE_SESSIONS` sessions of the project, each with at least `OMC_TOOLPRUNE_MIN_CALLS` calls, used it. Fewer qualifying sessions propose nothing.
 
 - `omc toolprune status` shows the mode and whether the project is quiet (read only).
 - `omc toolprune propose` lists the proposal (needs `propose` or `apply`).
-- `omc toolprune apply` writes the proposal as `permissions.deny` into `.claude/settings.local.json` of the project (needs `apply`). It is refused while a session of the project was active within `OMC_TOOLPRUNE_QUIET_MINUTES`, and it refuses a settings file that is not valid JSON, leaving the file unchanged.
-- `omc toolprune restore` removes only the deny rules that `apply` added, recorded in one file per project, `state/toolprune/<hash of the project's real path>.json`, under the `.omc` state root: the anchored root of the project inside git or a workspace (the same root as the other state files, shared by the projects of that repository or workspace), or the project's own `.omc` outside git. Each project keeps its own file, so restoring one project never touches another's rules. A file that an older version wrote, `<project>/.omc/state/toolprune.json`, is never written, and `apply` never reads it. `restore` reads it only to name: it prints the known rules that the file lists and `permissions.deny` still holds (the candidates, and `lsp_rename` from older versions), because they may be the user's own rules. It removes a rule the file lists only when the record names it, and it ignores every other name in that file, so a foreign rule is neither printed nor removed. With no record, `restore` removes nothing and names the candidate tools that `permissions.deny` still lists (except the ones the older file names), because it cannot tell them from the user's own rules; the same holds for a candidate rule that a record does not name. It is not sticky: with `OMC_TOOLPRUNE=apply` still set, the next quiet `SessionStart` writes the same rules again. Unset `OMC_TOOLPRUNE` to keep them off.
+- `omc toolprune apply` writes the proposal as `permissions.deny` into `.claude/settings.local.json` of the session's start directory, or of the project root when run outside a Claude session (no `CLAUDE_PROJECT_DIR` or `CLAUDE_PID`); it prints the full path of that file (needs `apply`). It is refused while a session of the project was active within `OMC_TOOLPRUNE_QUIET_MINUTES`, and it refuses a settings file that is not valid JSON, leaving the file unchanged.
+- `omc toolprune restore` removes only the deny rules that `apply` added, recorded in one file per directory it wrote to, `state/toolprune/<hash of that directory's real path>.json`, under the `.omc` state root: the anchored root inside git or a workspace (the same root as the other state files, shared by the directories of that repository or workspace), or the directory's own `.omc` outside git. Each directory keeps its own file, so restoring one project never touches another's rules. Restore looks in the session's start directory and in the project root, and when it has nothing to remove or name it prints the directories it checked. A file that an older version wrote, `<directory>/.omc/state/toolprune.json`, is never written, and `apply` never reads it. `restore` reads it only to name: it prints the known rules that the file lists and `permissions.deny` still holds (the candidates, and `lsp_rename` from older versions), because they may be the user's own rules. It removes a rule the file lists only when the record names it, and it ignores every other name in that file, so a foreign rule is neither printed nor removed. With no record, `restore` removes nothing and names the candidate tools that `permissions.deny` still lists (except the ones the older file names), because it cannot tell them from the user's own rules; the same holds for a candidate rule that a record does not name. It is not sticky: with `OMC_TOOLPRUNE=apply` still set, the next quiet `SessionStart` writes the same rules again. Unset `OMC_TOOLPRUNE` to keep them off.
 - At `SessionStart`, mode `apply` writes the proposal once the project has been quiet for the window, and adds one line that names the number of tools and the restore command. Mode `propose` and unset write nothing.
 
 | Variable | Default | Meaning |
@@ -500,7 +511,7 @@ Two more places read the context percentage. Both are silent when they find no v
 
 Opt-in with `OMC_PLAN_TURN_GUARD=1` (off by default; with it unset nothing is recorded and the Stop output is unchanged). A plan-mode turn of the main thread should end with a question through AskUserQuestion or with a plan through ExitPlanMode. `keyword-detector.mjs` records the prompt id and whether the prompt ends with `?`, `pre-tool-enforcer.mjs` records the last main-thread tool call of each plan-mode turn, and `workflow-drift-guard.mjs` blocks a Stop that follows neither. Subagent tool calls are not recorded. A Stop with `stop_hook_active: true` is never blocked and does not count. Each prompt is blocked at most twice; the count is kept per prompt id, not per run of consecutive Stops.
 
-The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, so a standalone install never blocks: the guard works only through the plugin hooks. The installer copies `plan-turn-guard.mjs` into `hooks/lib` for the drift guard, which loads it only with the switch on.
+The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, and a standalone install never runs `workflow-drift-guard.mjs`, so the guard never blocks there.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -577,7 +588,7 @@ See the [Magic Keywords](#magic-keywords) section for the full keyword list.
 
 #### workflow-drift-guard
 
-Blocks only deterministic recurring workflow drift at the Claude Code `Stop` lifecycle point. The boundary follows the official Claude Code [hooks reference](https://code.claude.com/docs/en/hooks): Stop hooks receive `last_assistant_message`, may return `decision: "block"` with a `reason`, and must account for `stop_hook_active` to avoid self-reinforcing loops. Plugin/Hookify installs follow the official Claude Code [plugins reference](https://code.claude.com/docs/en/plugins-reference): plugin hooks can live in `hooks/hooks.json` at the plugin root and respond to the same lifecycle events as user hooks.
+Plugin-only: the standalone install (`omc install`) registers no drift guard and ships no copy of it, so a standalone install never blocks on this rule. Blocks only deterministic recurring workflow drift at the Claude Code `Stop` lifecycle point. The boundary follows the official Claude Code [hooks reference](https://code.claude.com/docs/en/hooks): Stop hooks receive `last_assistant_message`, may return `decision: "block"` with a `reason`, and must account for `stop_hook_active` to avoid self-reinforcing loops. Plugin/Hookify installs follow the official Claude Code [plugins reference](https://code.claude.com/docs/en/plugins-reference): plugin hooks can live in `hooks/hooks.json` at the plugin root and respond to the same lifecycle events as user hooks.
 
 - **Event**: Stop
 - **Behavior**: Blocks only a supported, local selection fork in the final assistant message. The block reason directs Claude to use `AskUserQuestion` with 2–4 options and `allowOther` unless free-form input is unsafe.
@@ -1491,6 +1502,10 @@ Each matching notification then starts one extra node process, so add it only if
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_GRAPH_WAITS` | (unset) | `1` enables `human-ask` nodes (a node that waits for a person's answer without blocking its sibling branches) and `gate` nodes (a node that waits for a condition such as a timer, a GitHub run or a pull request). Descriptors with either kind of node are refused without it. With `omc graph run --suspend-when-blocked`, a run whose only remaining work is an open question or an open gate exits 22; rerun it with the same run id to resume. A run whose only remaining work is an open gate is resumable with the same run id even without `--suspend-when-blocked`. A run interrupted before its first committed step is otherwise refused on rerun (exit 20). |
+
+## User Presence Hint
+
+With `OMC_PRESENCE_HINT=1`, the SessionStart hook adds a `user_presence=<state>` line to its context, and the UserPromptSubmit hook adds the line when the state has changed since the last reading. The hint is off unless the switch is set. The presence variables are listed in [REFERENCE.md](REFERENCE.md#user-presence-switches).
 
 ## Scripted Cron and Plan Switches
 
