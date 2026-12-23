@@ -3740,6 +3740,7 @@ async function main() {
       }, data);
       return;
     }
+
     // The remind text is attached to the output of this call, unless the output denies or blocks (withContentRuleContext).
     contentRuleContext = contentDecision?.remind ?? null;
 
