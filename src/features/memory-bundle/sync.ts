@@ -297,7 +297,7 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
       skipped,
       previous: existsSync(deviceDir) ? readBundleDir(deviceDir) : undefined,
     });
-    report.warnings.push(...skipped.map((item) => `push: skipped, not carried into the bundle: ${item}`));
+    report.warnings.push(...skipped.map((item) => `push: skipped: ${item}`));
     const written = writeBundleDir(deviceDir, files).written;
     report.pushed = written;
     report.changed += written;

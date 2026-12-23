@@ -72,7 +72,7 @@ export async function memoryExportCommand(options: MemoryExportOptions): Promise
     const skipped: string[] = [];
     // The bundle the export writes over is passed, so skills under a skill folder left out now stay in it, as the sync push keeps them.
     const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId, skipped, previous: existing });
-    for (const item of skipped) console.error(`skipped, not carried into the bundle: ${item}`);
+    for (const item of skipped) console.error(`skipped: ${item}`);
     if (options.jsonFile !== undefined) {
       writeFileSync(resolve(options.jsonFile), bundleToJson(files), { mode: 0o600 });
     } else {

@@ -553,8 +553,8 @@ describe('omc memory sync', () => {
     errored.length = 0;
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
     expect(readFileSync(pushed, 'utf8')).toBe(before);
-    expect(errored.join('\n')).toContain('push: skipped, not carried into the bundle');
-    expect(errored.join('\n')).toContain('symbolic link');
+    expect(errored.join('\n')).toContain('push: skipped: ');
+    expect(errored.join('\n')).toContain('skills: symbolic link: its content is not read');
   });
 
   it.skipIf(process.platform === 'win32')('keeps a skill a device pushed from a skill file that is now a symbolic link, while its target file exists', async () => {
@@ -593,7 +593,7 @@ describe('omc memory sync', () => {
     mkdirSync(join(a, '.agents'), { recursive: true });
     symlinkSync(outside, join(a, '.agents', 'skills'));
     expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
-    expect(errored.join('\n')).toContain('push: skipped, not carried into the bundle: skills/omc--skills--stale.md: unreadable skill');
+    expect(errored.join('\n')).toContain('push: skipped: skills/omc--skills--stale.md: unreadable skill');
     expect(readFileSync(join(shared, deviceId, 'skills', 'omc--skills--deploy.md'), 'utf8')).toContain('# deploy\n');
   });
 });
