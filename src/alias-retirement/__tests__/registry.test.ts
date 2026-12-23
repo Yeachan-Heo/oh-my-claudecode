@@ -165,6 +165,7 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 162 -> 163 canonical when figma shipped as a real skill
     // directory; an addition, not an alias retirement.
+    const all = createBuiltinSkills();
     expect(all).toHaveLength(165);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
