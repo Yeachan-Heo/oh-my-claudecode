@@ -133,7 +133,8 @@ export function refreshMcpHealth(cwd, nowMs = Date.now()) {
   let result = null;
   for (const list of mcpListCommands()) {
     // cmd.exe cannot run in a UNC directory: its output would come from another directory, so nothing is run or stored.
-    if (list.viaShell && dir.startsWith('\\')) return null;
+    // The raw cwd is checked as well: resolve() does not read a UNC path as absolute on a non-Windows host.
+    if (list.viaShell && (cwd.startsWith('\\') || dir.startsWith('\\'))) return null;
     result = spawnSync(list.command, list.args, {
       cwd: dir,
       encoding: 'utf-8',
