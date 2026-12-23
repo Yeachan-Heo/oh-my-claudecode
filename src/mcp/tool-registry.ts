@@ -41,6 +41,7 @@ import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getCustomTools } from '../tools/custom/state.js';
 import { buildCustomTools, buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
+import { musicGenerateTool, videoGenerateTool } from '../tools/media/tool.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
 import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
@@ -102,10 +103,6 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_AGENT_RESULT === '1'
       ? [{ ...(agentResultTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT_RESULT }]
       : []),
-    // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
-    ...(env.OMC_REPORT_METRIC === '1'
-      ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
-      : []),
     // Opt-in: the desktop tools are registered only when OMC_DESKTOP=1 is set when the server starts.
     ...(desktopToolsEnabled(env) ? (desktopTools as unknown as ToolDef[]) : []),
     // Opt-in: the repo_map tool is registered only when OMC_REPO_MAP=1 is set when the server starts.
@@ -115,6 +112,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the agent_yield tool is registered only when OMC_AGENT_YIELD=1 is set when the server starts.
     ...(env.OMC_AGENT_YIELD === '1'
       ? [{ ...(agentYieldTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT }]
+      : []),
+    // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
+    ...(env.OMC_REPORT_METRIC === '1'
+      ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
       : []),
     // Opt-in: the semantic_search tool is registered only when OMC_SEMANTIC_INDEX=1 is set when the server starts.
     ...(semanticIndexEnabled(env)
@@ -160,6 +161,8 @@ export function builtinToolNames(): Set<string> {
   const names = new Set(buildAllTools(env).map((tool) => tool.name).filter((name) => !custom.has(name)));
   // agents.sharedMemory.enabled=false leaves these tools out of buildAllTools, but their names stay reserved.
   for (const tool of sharedMemoryTools) names.add(tool.name);
+  // The media tools are registered only with a configured provider, which no switch turns on; their names stay reserved.
+  for (const tool of [videoGenerateTool, musicGenerateTool]) names.add(tool.name);
   return names;
 }
 

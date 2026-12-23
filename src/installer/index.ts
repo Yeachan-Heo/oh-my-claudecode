@@ -318,12 +318,15 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'conflict-scan.mjs',
   'config-dir.mjs',
   'context-text-sanitize.mjs',
+  'discipline.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',
   'finalize-verdict.mjs',
   'kernel-path.mjs',
   'effect-accept.mjs',
+  'edit-apply.mjs',
+  'edit-file-targets.mjs',
   'effect-guard.mjs',
   'model-routing-override-message.mjs',
   'patch-targets.mjs',
@@ -2349,10 +2352,13 @@ function isOmcManagedSkillDir(skillDir: string): boolean {
 // the package, but a standalone install copies a skill into `<config>/skills/<skill>/`, where the same relative path is
 // `<config>/scripts/lib/`. Provision those helpers beside the standalone skills so the copied scripts remain runnable.
 const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
+  'config-dir.mjs',
   'glob.mjs',
+  'jev-mask.mjs',
   'regular-file.mjs',
   'state-lock.mjs',
   'state-root.mjs',
+  'transcript-reader.mjs',
   'windows-search.mjs',
 ] as const;
 

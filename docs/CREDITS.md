@@ -66,9 +66,11 @@ are summarized once per upstream source here rather than file-by-file.
 | `ketchup` skill | idea | pstack ketchup | session catch-up with executive summary and status lines |
 | `ketchup-video` skill | idea | pstack ketchup-video | session catch-up as a short subtitled slide video |
 | `what-did-i-get-done` skill | idea | pstack what-did-i-get-done | authored-commit summaries grouped by theme |
+| `owner-goals` skill | port (Apache-2.0) | claude-mem owner-goals export and request-progress | owner-typed prompt export with provenance check; quote-checked goal store; request ledger with progress bands |
 | `fix-ci` skill | idea | pstack fix-ci | real/flaky/environmental CI failure classification |
 | `fix-merge-conflicts` skill | idea | pstack fix-merge-conflicts | both-intent-preserving non-interactive resolution |
 | `get-pr-comments` skill | idea | pstack get-pr-comments | review-thread dedupe and fix/dismiss/ask triage |
+| `content-anatomy` skill | mechanism | claude-octopus skill-content-pipeline and skill-security-framing (MIT) | 1-5 page anatomy; URL rules reimplemented; hosts pre-checked through DNS (not a rebinding guard) |
 | `debate` skill | idea | [claude-octopus](https://github.com/nyldn/claude-octopus) debate-kickoff (MIT) | multi-model debate in rounds over `omc ask`, read-only seats, synthesis without applying the verdict |
 | `scripts/debate-tally.mjs` | mechanism | claude-octopus council-verdicts (MIT) | verdict counting, quorum and panel-independence statuses re-expressed in OMC's own code |
 | `hook-author` skill | idea | crush | hook authoring and debugging through a gate script on a sample event; own text and probe, no text or code ported |
@@ -93,11 +95,16 @@ are summarized once per upstream source here rather than file-by-file.
 | `repo-recap` skill | mechanism | rtk repo-recap (Apache-2.0) | recap sections, action labels and empty-state wording adapted; text rewritten |
 | `src/features/repo-recap/collect.ts` | mechanism | rtk repo-recap (Apache-2.0) | size bands, 1000-line and 10-file limits, 50% file-overlap and three-PR cluster rules; pure reimplementation |
 | `semantic-grep-install` skill | text | qwen-code `zvec-grep-install` skill (Apache-2.0) | wording adapted to Claude Code: consent question before any install, `claude mcp get` check, connect step only when the zg help lists a Claude Code target |
+| `graph-design` skill | text | zeroshot `npm/zeroshot/skills/zeroshot-graph-design/SKILL.md` (MIT, The Open Engine Company) | guided interview, node kinds and acceptance steps, adapted to OMC graph descriptors |
+| `review` skill units (`skills/review/references/units.md`) | text | zeroshot `native_v2_templates/code_review/triage.md`, `unit_review.md` and `unit_design.md` (MIT) | triage and per-unit error and design briefs |
+| `review` skill angles 1d and 1e (`skills/review/references/angles.md`) | text | qwen-code `packages/cli/src/commands/review/lib/agent-briefs.ts` (Apache-2.0) | language pitfalls and wrapper routing briefs |
+| `src/features/review-plan/plan.ts` | mechanism | qwen-code `packages/cli/src/commands/review/lib/diff-plan.ts` (Apache-2.0); zeroshot `triage.md` (MIT) | wrapper vocabulary and substring match; unit grouping by pair and directory |
 | `scripts/lib/root-search.mjs` refusal text | text | oh-my-pi `packages/coding-agent/src/prompts/tools/root-search-refused.md` (MIT) | refusal wording of the root search guard (OMC_ROOT_SEARCH_GUARD) |
 | `src/tools/debug/adapters.ts` defaults and selection | mechanism | oh-my-pi `dap/defaults.json` and `dap/config.ts` (MIT) | built-in debug adapter defaults and the file-type and attach selection rules, reimplemented in OMC's codebase |
 | `moonshot` skill | idea / mechanism | gjc-superkit (idea); speed lens adapted from loopx (Apache-2.0) | four-mode plan wording; the speed lens text is adapted from loopx |
 | `skills/perf-diagnosis/references/heap-leak.md` | mechanism | qwen-code `.qwen/skills/memory-leak-debug/SKILL.md` (Apache-2.0) | method adapted; the text is rewritten |
 | `scripts/lib/edit-apply.mjs` edit formats | mechanism | oh-my-pi `crates/edit` prompts (hashline and find edit formats, MIT) | hashline and find block operations reimplemented in OMC's codebase |
+| `src/tools/debug/adapters.ts` defaults and selection | mechanism | oh-my-pi `dap/defaults.json` and `dap/config.ts` (MIT) | built-in debug adapter defaults and the file-type and attach selection rules, reimplemented in OMC's codebase |
 | Native capability contract and quality modes | idea / mechanism | [pstack](https://github.com/cursor/plugins/tree/c6a1d764ee9eb0308ee099e17c04e566c76128b9/pstack), Lauren Tan, MIT | Design re-expression of capability constraints, comment/prose audit boundaries and stable prose-rule IDs. `docs/pstack-native-capabilities.json` records the exact 0.15.51 source manifest and deferred work; deterministic validation does not establish semantic parity. |
 
 ## pstack source notice
