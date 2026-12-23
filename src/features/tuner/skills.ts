@@ -155,7 +155,10 @@ export async function tuneSkills({ directory, now = Date.now() }: { directory: s
     const sessions = new Set([...counts].filter(([id, count]) => count > (used[id] ?? 0)).map(([id]) => id));
     if (sessions.size === 0) continue;
     const fragments = fragmentsOf(projectRoot, sessions);
-    if (!fragments) continue;
+    if (!fragments) {
+      report.lines.push(`${name}: skipped (no transcript of the sessions that activated it)`);
+      continue;
+    }
 
     const original = readFileSync(skill.path);
     const originalText = original.toString('utf8');

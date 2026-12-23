@@ -98,11 +98,12 @@ export function readCalls(box: Sandbox): Array<{ argv: string[]; prompt: string 
   return readFileSync(box.log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
 }
 
-function transcriptText(sessionId: string, messages: Message[]): string {
+function transcriptText(sessionId: string, messages: Message[], cwd?: string): string {
   return messages.map((message) => JSON.stringify({
     type: message.role,
     sessionId,
     timestamp: message.ts,
+    ...(cwd === undefined ? {} : { cwd }),
     message: { role: message.role, content: message.text },
     ...message.extra,
   })).join('\n') + '\n';
@@ -114,6 +115,15 @@ export function writeTranscript(box: Sandbox, sessionId: string, messages: Messa
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${sessionId}.jsonl`);
   writeFileSync(file, transcriptText(sessionId, messages));
+  return file;
+}
+
+// A session started in `cwd`, as Claude Code writes it: <config>/projects/<encoded cwd>/<session>.jsonl, every record with the cwd.
+export function writeSessionIn(box: Sandbox, cwd: string, sessionId: string, messages: Message[]): string {
+  const dir = join(box.config, 'projects', encodeProjectPath(cwd));
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `${sessionId}.jsonl`);
+  writeFileSync(file, transcriptText(sessionId, messages, cwd));
   return file;
 }
 

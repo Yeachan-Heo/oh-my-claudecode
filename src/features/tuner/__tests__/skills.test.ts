@@ -7,7 +7,7 @@ import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { appendReplayEvent } from '../../../hooks/subagent-tracker/session-replay.js';
 import { revertSkill, tuneSkills } from '../skills.js';
 import { readTunerState, setTunerMode } from '../state.js';
-import { HOUR, readCalls, sandbox, setAnswer, skillText, writeTranscript, type Sandbox } from './helpers.js';
+import { HOUR, readCalls, sandbox, setAnswer, skillText, writeSessionIn, writeTranscript, type Sandbox } from './helpers.js';
 
 const NOW = Date.parse('2026-12-18T12:00:00.000Z');
 const OLD_BODY = skillText('flaky', 'Run the test with the real clock.');
@@ -299,5 +299,34 @@ describe('skill tuner', () => {
     expect(readCalls(box)).toHaveLength(0);
     expect(readFileSync(userFile, 'utf8')).toBe(userText);
     expect(readFileSync(globalFile, 'utf8')).toBe(globalText);
+  });
+
+  it('a skill whose activating session has no transcript gets a report line and no model call', async () => {
+    setTunerMode(box.project, 'on');
+    writeSkill('flaky', OLD_BODY);
+    appendReplayEvent(box.project, 'sess-gone', { agent: 'system', event: 'skill_activated', skill_name: 'flaky', skill_source: 'project' });
+    setAnswer(box, NEW_BODY);
+
+    const report = await tuneSkills({ directory: box.project, now: NOW });
+
+    expect(report.lines.join('\n')).toMatch(/flaky: skipped \(no transcript/);
+    expect(readCalls(box)).toHaveLength(0);
+  });
+
+  it('tunes a skill from a session started in a package below the root', async () => {
+    setTunerMode(box.project, 'on');
+    writeSkill('flaky', OLD_BODY);
+    appendReplayEvent(box.project, 'sess-pkg', { agent: 'system', event: 'skill_activated', skill_name: 'flaky', skill_source: 'project' });
+    writeSessionIn(box, join(box.project, 'packages', 'app'), 'sess-pkg', [
+      { role: 'user', text: 'Use the flaky skill for the flaky test', ts: new Date(NOW - HOUR).toISOString() },
+      { role: 'user', text: 'Reset the fake timers instead.', ts: new Date(NOW - HOUR / 2).toISOString() },
+    ]);
+    setAnswer(box, NEW_BODY);
+
+    await tuneSkills({ directory: box.project, now: NOW });
+
+    const calls = readCalls(box);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].prompt).toMatch(/Reset the fake timers instead\./);
   });
 });
