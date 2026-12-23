@@ -413,6 +413,10 @@ describe('/dev guard: device commands and wrappers', () => {
     'losetup -d -O NAME /dev/loop0', 'cryptsetup -h sha512 luksFormat /dev/sdb1', 'cryptsetup -v -h sha512 -s 512 luksFormat /dev/sda3', 'cryptsetup -M luks2 luksFormat /dev/sdb1',
     'cryptsetup -o 0 luksFormat /dev/sdb1', 'cryptsetup --header /dev/sdb2 luksFormat disk.img', 'cryptsetup --header=/dev/sdb2 luksHeaderRestore disk.img',
     'cryptsetup luksUUID --uuid 1234 /dev/sdb1', 'cryptsetup luksUUID --uuid=1234 /dev/sdb1',
+    'cryptsetup luksFormat --pbkdf argon2id /dev/sdb1', 'cryptsetup luksFormat --label backup /dev/sdb1', 'cryptsetup luksFormat --sector-size 4096 /dev/sdb1',
+    'cryptsetup luksAddKey --pbkdf pbkdf2 /dev/sda3', 'cryptsetup luksFormat disk.img /dev/sdb1', 'cryptsetup --pbkdf-memory 1024 luksFormat disk.img /dev/sdb1',
+    'cryptsetup -h luksDump /dev/sdb1', 'runuser -c true -c "rm /dev/null" root', 'runuser root - -c "rm /dev/null"', 'runuser root extra -c "rm /dev/null"',
+    'runuser -u root -c true -c "rm /dev/null"',
   ])('refuses %j', (command) => {
     const v = verdict(command);
     expect(v.decision, `not refused: ${JSON.stringify(command)}`).toBe('deny');
@@ -432,6 +436,9 @@ describe('/dev guard: device commands and wrappers', () => {
     'cryptsetup --header /tmp/h.img luksDump /dev/sdb1', 'cryptsetup -M luks2 luksDump /dev/sdb1', 'cryptsetup --type luks2 luksDump /dev/sdb1',
     'cryptsetup luksFormat disk.img /dev/urandom', 'cryptsetup luksAddKey disk.img /dev/stdin', 'cryptsetup luksFormat disk.img',
     'mkswap swap.img', 'blkdiscard disk.img', 'losetup -f disk.img', 'flock --wait 5 /tmp/lock true',
+    'cryptsetup luksFormat disk.img /dev/random', 'cryptsetup luksFormat /dev/urandom', 'cryptsetup luksFormat --key-file /dev/urandom disk.img',
+    'cryptsetup luksFormat --key-file /dev/stdin disk.img', 'cd "$DIR" && cryptsetup luksFormat /tmp/disk.img',
+    'runuser -c "rm /dev/null" -c "losetup /dev/loop0" root',
   ])('allows %j', (command) => {
     const v = verdict(command);
     expect(v.checks, `false refusal: ${JSON.stringify(command)} -> ${v.reason}`).not.toContain('dev-path');
