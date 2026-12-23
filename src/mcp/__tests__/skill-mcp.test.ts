@@ -278,6 +278,31 @@ describe('skill MCP server lifecycle', () => {
     expect(startedPids()[1]).not.toBe(firstPid);
   });
 
+  it('ends a server that is still starting at shutdown, and does not keep it registered', async () => {
+    const hang = join(root, 'hang.mjs');
+    writeFileSync(
+      hang,
+      [
+        "import { appendFileSync } from 'node:fs';",
+        'appendFileSync(process.argv[2], `${process.pid}\\n`);',
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n'),
+    );
+    writeSkill(join(root, 'claude', 'skills'), 'fx', {
+      hang: { type: 'stdio', command: process.execPath, args: [hang, startsFile] },
+    });
+    const pending = toolNamed('skill_mcp_call').handler({ skill: 'fx', server: 'hang', tool: 'pid', arguments: {} });
+    for (let attempt = 0; attempt < 100 && startedPids().length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const pid = startedPids()[0];
+    expect(pid).toBeDefined();
+    await closeAllSkillMcp();
+    expect(await waitForExit(pid)).toBe(true);
+    expect((await pending).isError).toBeTruthy();
+  });
+
   it('ends the server process when the server is closed on shutdown', async () => {
     expect((await toolNamed('skill_mcp_call').handler(pidCall)).isError).toBeFalsy();
     const pid = startedPids()[0];

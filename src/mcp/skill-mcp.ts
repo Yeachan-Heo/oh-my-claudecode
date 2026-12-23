@@ -56,6 +56,10 @@ interface Connection {
 
 const connections = new Map<string, Connection>();
 const starting = new Map<string, Promise<Client>>();
+/** Clients whose connect is in progress. closeAllSkillMcp closes them, so a start cannot outlive the close. */
+const launching = new Set<Client>();
+/** Bumped by closeAllSkillMcp. A start that began in an earlier epoch does not spawn, retry or register its server. */
+let closeEpoch = 0;
 
 function errorResult(text: string): ToolResult {
   return { content: [{ type: 'text', text }], isError: true };
@@ -203,11 +207,14 @@ export async function connectWithLimit(
   }
 }
 
-async function startConnection(key: string, config: SkillMcpServerConfig): Promise<Client> {
+async function startConnection(key: string, config: SkillMcpServerConfig, epoch: number): Promise<Client> {
   const session = config.type === 'http' ? await oauthSessionFor(key, config.url) : undefined;
   if (session) session.provider.pendingUrl = undefined;
+  // closeAllSkillMcp may have run during the await above: nothing is spawned or connected after it.
+  if (epoch !== closeEpoch) throw closedWhileStarting(key);
   const client = new Client({ name: 'omc-skill-mcp', version: '1.0.0' });
   const transport = createTransport(config, session?.provider);
+  launching.add(client);
   try {
     await connectWithLimit(client, transport);
   } catch (error) {
@@ -215,6 +222,8 @@ async function startConnection(key: string, config: SkillMcpServerConfig): Promi
       throw new AuthorizationRequired(key, session.provider.pendingUrl, session.redirect);
     }
     throw error;
+  } finally {
+    launching.delete(client);
   }
   return client;
 }
@@ -232,19 +241,28 @@ function touch(key: string): void {
   connection.idleTimer.unref();
 }
 
-/** Starts a server, trying again after a failed start, up to START_ATTEMPTS times. */
+/** The error of a start that closeAllSkillMcp overtook: the server is neither started nor registered. */
+function closedWhileStarting(key: string): Error {
+  return new Error(`MCP server ${key} was closed while starting`);
+}
+
+/** Starts a server, trying again after a failed start, up to START_ATTEMPTS times. A close ends the tries. */
 async function startWithRetries(key: string, config: SkillMcpServerConfig): Promise<Client> {
+  const epoch = closeEpoch;
   let lastError: unknown;
-  for (let attempt = 1; attempt <= START_ATTEMPTS; attempt += 1) {
+  for (let attempt = 1; attempt <= START_ATTEMPTS && epoch === closeEpoch; attempt += 1) {
     try {
-      return await startConnection(key, config);
+      return await startConnection(key, config, epoch);
     } catch (error) {
       // An authorization that is pending is not retried: a new try would replace the flow the user is about to complete.
       if (error instanceof AuthorizationRequired || error instanceof LocalError) throw error;
       lastError = error;
-      if (attempt < START_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, START_RETRY_DELAY_MS));
+      if (attempt < START_ATTEMPTS && epoch === closeEpoch) {
+        await new Promise((resolve) => setTimeout(resolve, START_RETRY_DELAY_MS));
+      }
     }
   }
+  if (epoch !== closeEpoch) throw closedWhileStarting(key);
   throw new Error(`MCP server ${key} did not start after ${START_ATTEMPTS} attempts: ${errorMessage(lastError)}`);
 }
 
@@ -254,8 +272,14 @@ function connectionClient(key: string, config: SkillMcpServerConfig): Promise<Cl
   if (existing) return Promise.resolve(existing.client);
   let pending = starting.get(key);
   if (!pending) {
+    const epoch = closeEpoch;
     pending = startWithRetries(key, config)
       .then((client) => {
+        // A client that connected before closeAllSkillMcp ran is closed here and never registered.
+        if (epoch !== closeEpoch) {
+          client.close().catch(() => undefined);
+          throw closedWhileStarting(key);
+        }
         connections.set(key, { client });
         client.onclose = () => {
           if (connections.get(key)?.client === client) connections.delete(key);
@@ -379,13 +403,17 @@ export const skillMcpTools: ToolDef[] = [skillMcpListTool, skillMcpCallTool];
 
 /** Closes every connection of a skill server. Called when the standalone server shuts down. */
 export async function closeAllSkillMcp(): Promise<void> {
+  closeEpoch += 1;
   const closing = [...connections.values()];
   connections.clear();
-  await Promise.all(
-    closing.map((connection) => {
+  // Clients still connecting are closed too: their connect fails, and the start does not try again.
+  const connecting = [...launching];
+  await Promise.all([
+    ...closing.map((connection) => {
       if (connection.idleTimer) clearTimeout(connection.idleTimer);
       return connection.client.close().catch(() => undefined);
     }),
-  );
+    ...connecting.map((client) => client.close().catch(() => undefined)),
+  ]);
   await closeOAuthSessions();
 }
