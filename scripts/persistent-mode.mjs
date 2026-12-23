@@ -13,6 +13,7 @@ import {
   existsSync,
   readFileSync,
   readdirSync,
+  mkdirSync,
   unlinkSync,
   statSync,
   realpathSync,
@@ -21,37 +22,39 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
-import { recordTurnCompleted } from './lib/coordinator-events.mjs';
-import { clearDeckEntry } from './lib/deck-events.mjs';
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
 import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
-import { offRecordMarkedSync } from "./lib/off-record-gate.mjs";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
-import { CADENCE_WINDOW, cadenceHint, trailingThinStreak } from "./lib/cadence-hint.mjs";
 import { currentBlockerClassification, hasPlanId, isCappedReviewRefusalCurrent, ultragoalPlanDir, ultragoalPlanTerminal } from "./lib/ultragoal-plan.mjs";
 import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
-import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
+import { isAuthenticationError, isContextLimitStop, isUserAbort, stopReasonValues } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
 import { evaluateEndGates } from "./lib/end-gates.mjs";
-import { yieldToDispatcher } from "./lib/stop-primary.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const SAFE_CONTINUE = { continue: true, suppressOutput: true };
-// One turn ends once: the coordinator's turn_completed row is written by the first exit that ends the turn.
-let turnRecorded = false;
+// checkAutoresearch returns this for a terminal mission only under OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1: the lower-priority
+// checks (team, OMC Teams) run first, and the release is the fallback. A distinct object, so it is never mistaken for SAFE_CONTINUE.
+const AUTORESEARCH_INACTIVE = { continue: true, suppressOutput: true };
 // Below the 20 s hooks.json timeout minus the run.cjs cushion (1.5 s on Windows), so that the
 // Jev requests and the bridge delegation of one Stop event are not cut by this watchdog.
 const DEFAULT_SAFETY_TIMEOUT_MS = 18000;
 const SAFE_EXIT_FLUSH_TIMEOUT_MS = 100;
+// A terminal path owns stdout before it awaits the advisory Herdr report: a normal Stop branch that finishes meanwhile must not
+// write a second JSON answer. safeContinueStarted makes the one safe-continue write idempotent across those branches.
+let terminalExitStarted = false;
+let safeContinueStarted = false;
+let safeContinueFlushed = false;
+const safeContinueWaiters = [];
 /** Shared budget for all bridge delegation attempts inside one Stop event. */
 const BRIDGE_DELEGATION_TIMEOUT_MS = 6000;
 const LOOP_CONTINUATION_NOUL_QUESTIONS = JEV_POINTS["loop-continuation"].variants.script.questionSets[0];
@@ -146,13 +149,16 @@ function getSafetyTimeoutMs() {
 }
 
 function writeSafeContinue(onFlushed) {
-  // The safety exits (the watchdog, an exception in main) end the turn too, so they record it like an emitted release.
-  recordTurnEnd();
-  let settled = false;
+  if (onFlushed) safeContinueWaiters.push(onFlushed);
+  if (safeContinueStarted) {
+    if (safeContinueFlushed) flushSafeContinueWaiters();
+    return;
+  }
+  safeContinueStarted = true;
   const finish = () => {
-    if (settled) return;
-    settled = true;
-    if (onFlushed) onFlushed();
+    if (safeContinueFlushed) return;
+    safeContinueFlushed = true;
+    flushSafeContinueWaiters();
   };
 
   try {
@@ -182,13 +188,48 @@ function shouldSkipPersistentModeHook() {
   );
 }
 
+// The Stop state for the Herdr bridge: working when this output blocks the stop, idle otherwise. Sent once: from main's finally on a
+// normal exit, and from forceSafeExit, because process.exit there skips finally. Without a payload (stdin did not arrive) it reports idle.
+// Declared before the safety timer can fire: the top-level awaits below let a timer run while the module is still loading.
+let herdrStopInput = null;
+let stopBlocking = false;
+let herdrStopReported = false;
+async function reportHerdrStop() {
+  if (herdrStopReported || process.env.OMC_HERDR_BRIDGE !== '1') return;
+  herdrStopReported = true;
+  await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('Stop', { ...herdrStopInput, blocking: stopBlocking }), () => {});
+}
+
+// Skip before the runtime imports and the Stop work (stdin wait, context load) so
+// DISABLE_OMC and OMC_SKIP_HOOKS exit on the hook's own clock. A skipped Stop
+// still reports idle to the Herdr bridge.
+if (shouldSkipPersistentModeHook()) {
+  await reportHerdrStop();
+  writeSafeContinue(() => process.exit(0));
+  await new Promise(() => undefined);
+}
+
+// A terminal path owns stdout before it awaits the advisory Herdr report: a normal Stop branch that finishes meanwhile must not
+// write a second JSON answer. safeContinueStarted makes the one safe-continue write idempotent across those branches.
+function flushSafeContinueWaiters() {
+  for (const waiter of safeContinueWaiters.splice(0)) {
+    try {
+      waiter();
+    } catch {
+      // A waiter only calls process.exit; a failure here must not hide the answer.
+    }
+  }
+}
+
 function forceSafeExit(message) {
+  // Set before the advisory await: main's pending work must not emit after the watchdog owns the answer.
+  terminalExitStarted = true;
   try {
     if (message) process.stderr.write(message + "\n");
   } catch {
     // Ignore stderr failures; the JSON decision is what matters.
   }
-  writeSafeContinue(() => process.exit(0));
+  reportHerdrStop().finally(() => writeSafeContinue(() => process.exit(0)));
 }
 
 
@@ -204,7 +245,7 @@ process.on("unhandledRejection", (error) => {
   forceSafeExit(`[persistent-mode] Unhandled rejection: ${error?.message || error}`);
 });
 const { advanceWorkflowOnStop, isValidWorkflowDescriptor, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, refreshWorkflowBoundaryForCommit, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } = await import(pathToFileURL(join(__dirname, "lib", "workflow-profile-runtime.mjs")).href);
-const { acquireStateFileLockSync, atomicWriteFileSync, getStateFileLockFailureMessage, isExclusiveStateLockingAvailable, releaseStateFileLockSync, withStateFileLockSync } = await import(pathToFileURL(join(__dirname, "lib", "atomic-write.mjs")).href);
+const { acquireStateFileLockSync, atomicWriteFileSync, getStateFileLockFailureMessage, isExclusiveStateLockingAvailable, isStateFileLockingSupported, releaseStateFileLockSync, withStateFileLockSync } = await import(pathToFileURL(join(__dirname, "lib", "atomic-write.mjs")).href);
 
 const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, "lib", "config-dir.mjs")).href);
 const { readStdin } = await import(
@@ -599,8 +640,6 @@ function recordIdleNotificationSent(stateDir) {
 
 function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
   if (process.env.OMC_NOTIFY === "0") return false;
-  // An off-record session sends nothing out; the built notification module this child loads does not check it.
-  if (offRecordMarkedSync(sessionId)) return false;
 
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (!pluginRoot) return false;
@@ -615,20 +654,29 @@ function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage)
       ? boundLastAssistantMessage(lastMessage) ?? undefined
       : undefined,
   };
+  // The payload (including the reply) travels on stdin, never in the detached child's argv, so a secret in the
+  // reply cannot be read from process arguments before notify() redacts it.
   const childSource = `import(${JSON.stringify(notificationsModuleUrl)})\n` +
-    `  .then(({ notify }) => notify("session-idle", ${JSON.stringify(payload)}))\n` +
+    `  .then(async ({ notify }) => {\n` +
+    `    let raw = "";\n` +
+    `    process.stdin.setEncoding("utf8");\n` +
+    `    for await (const chunk of process.stdin) raw += chunk;\n` +
+    `    await notify("session-idle", JSON.parse(raw));\n` +
+    `  })\n` +
     `  .catch(() => {});`;
 
   try {
     const child = spawn(process.execPath, ["--input-type=module", "-e", childSource], {
       detached: true,
-      stdio: "ignore",
+      stdio: ["pipe", "ignore", "ignore"],
       windowsHide: true,
       env: {
         ...process.env,
         OMC_HOOK_BACKGROUND_CHILD: "1",
       },
     });
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(payload));
     child.unref();
     return true;
   } catch {
@@ -820,6 +868,8 @@ function readPendingWakeupStates(stateDir, sessionId) {
 function hasPendingScheduledWakeup(stateDir, sessionId) {
   const now = Date.now();
   return readPendingWakeupStates(stateDir, sessionId).some((state) => {
+    // A deactivated or non-pending wakeup is not owned async work, whatever its due time says.
+    if (state.active === false || state.pending === false) return false;
     const status = typeof state.status === "string" ? state.status.toLowerCase() : "";
     if (["completed", "complete", "cancelled", "canceled", "failed", "expired"].includes(status)) {
       return false;
@@ -984,7 +1034,7 @@ function normalizePath(p) {
   if (!p) return "";
   let normalized = resolve(p);
   normalized = normalize(normalized);
-  normalized = normalized.replace(/[/\\]+$/, "");
+  normalized = normalized.replace(/[\/\\]+$/, "");
   if (process.platform === "win32") {
     normalized = normalized.toLowerCase();
   }
@@ -1096,8 +1146,8 @@ async function checkAutoresearch(directory, sessionId, data) {
   // Match the cancellation, user-abort and rate-limit bypasses in
   // checkPersistentModes before continuing or expiring the mission.
   const prompt = typeof data.prompt === "string" ? data.prompt.trim() : "";
-  const reasons = [data.stop_reason ?? data.stopReason, data.end_turn_reason ?? data.endTurnReason]
-    .filter(reason => typeof reason === "string").map(reason => reason.toLowerCase());
+  const reasons = stopReasonValues(data, false);
+  const cancelReasons = stopReasonValues(data, true);
   const pausePatterns = [
     "user_cancel", "user_interrupt", "ctrl_c", "manual_stop",
     "rate_limit", "ratelimit", "too_many_requests", "429",
@@ -1108,13 +1158,17 @@ async function checkAutoresearch(directory, sessionId, data) {
   if (
     /^\/(?:oh-my-claudecode:)?cancel(?:\s+--force(?:\s+--all)?|\s+--all(?:\s+--force)?)?$/i.test(prompt) ||
     /^(?:cancelomc|stopomc)$/i.test(prompt) ||
-    reasons.some(reason => /^(?:abort|aborted|cancel|cancelled|canceled|cancel_force|force_cancel)$/.test(reason)) ||
+    cancelReasons.some(reason => /^(?:abort|aborted|cancel|cancelled|canceled|cancel_force|force_cancel)$/.test(reason)) ||
     reasons.some(reason => pausePatterns.some(pattern => reason.includes(pattern))) ||
     (/skill/i.test(data.tool_name ?? data.toolName) && typeof skill === "string" && /:cancel$/i.test(skill))
   ) return SAFE_CONTINUE;
 
   const phase = typeof state.current_phase === "string" ? state.current_phase.trim().toLowerCase() : "";
-  if (["completed", "failed", "stopped", "cancelled"].includes(phase)) return SAFE_CONTINUE;
+  // complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1, as in src/hooks/persistent-mode.
+  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === "1";
+  if (["completed", "failed", "stopped", "cancelled"].includes(phase) || (inactiveFallthrough && ["complete", "canceled"].includes(phase))) {
+    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
+  }
 
   let deadline = parseTimestamp(state.deadline_at);
   const started = parseTimestamp(state.started_at);
@@ -1141,7 +1195,7 @@ async function checkAutoresearch(directory, sessionId, data) {
     });
     if (!locked.acquired) reportLockFailure("Autoresearch stop");
     else if (locked.value === false) console.error("[OMC] Failed to persist stopped Autoresearch state.");
-    return SAFE_CONTINUE;
+    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
   }
 
   const mission = typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission";
@@ -1333,8 +1387,9 @@ function readStopProgressState(state) {
     blocks: typeof p?.blocks === "number" && Number.isFinite(p.blocks) && p.blocks >= 0 ? Math.floor(p.blocks) : 0,
     ts: typeof p?.ts === "number" && Number.isFinite(p.ts) ? p.ts : 0,
     totalBlocks: typeof p?.totalBlocks === "number" && Number.isFinite(p.totalBlocks) ? Math.floor(p.totalBlocks) : 0,
-    parts: readWorkParts(p?.parts),
-    window: readCadenceWindow(p?.window),
+    parts: (p?.parts && typeof p.parts === "object" && !Array.isArray(p.parts))
+      ? { git: typeof p.parts.git === "string" ? p.parts.git : "", ledger: typeof p.parts.ledger === "string" ? p.parts.ledger : "" }
+      : { git: "", ledger: "" },
   };
 }
 
@@ -1401,76 +1456,6 @@ function classifySinceBlock(transcriptPath, fromTsMs, progress) {
   } catch {
     if (fd >= 0) { try { closeSync(fd); } catch { /* already closed */ } }
     return none;
-  }
-}
-
-// --- Long-task cadence hint (opt-in via OMC_CADENCE_HINT=1) ---
-
-// Ralph, autopilot and team keep the windows of their last continuations in their state (`cadence`); ultragoal keeps its
-// windows in stopProgress.window. A window is the work between two blocks of the mode. Without the switch none of this
-// runs and no state field is written.
-const CADENCE_WAIT_MESSAGE = "[WAIT] A subagent is still running; the next step waits for its result.";
-
-function cadenceHintEnabled() {
-  return String(process.env.OMC_CADENCE_HINT ?? "").trim() === "1";
-}
-
-function readWorkParts(value) {
-  return (value && typeof value === "object" && !Array.isArray(value))
-    ? { git: typeof value.git === "string" ? value.git : "", ledger: typeof value.ledger === "string" ? value.ledger : "" }
-    : { git: "", ledger: "" };
-}
-
-function readCadenceWindow(value) {
-  return Array.isArray(value) ? value.slice(-CADENCE_WINDOW) : [];
-}
-
-function appendCadenceWindow(window, entry) {
-  return [...window, entry].slice(-CADENCE_WINDOW);
-}
-
-// One block of ralph, autopilot or team with the switch on: the window of the calls since the mode's previous block and the
-// record to keep in the state. The first block has no previous block, so its window is unknown (no calls).
-function cadenceStep(prev, { transcriptPath, directory }) {
-  const record = (prev && typeof prev === "object" && !Array.isArray(prev)) ? prev : {};
-  const progress = new ProgressState(record.progress);
-  const since = typeof record.ts === "number" && record.ts > 0
-    ? classifySinceBlock(transcriptPath, record.ts, progress)
-    : { calls: 0, progress: false };
-  // These modes read no ultragoal plan: the ledger part stays as it was, and the hash covers the saved paths only.
-  const work = workStateHash(directory, null, progress.state().paths, readWorkParts(record.parts));
-  const moved = typeof record.hash === "string" && record.hash !== "" && work.hash !== record.hash;
-  return {
-    ts: Date.now(),
-    hash: work.hash,
-    parts: work.parts,
-    progress: progress.state(),
-    window: appendCadenceWindow(readCadenceWindow(record.window), { calls: since.calls, progress: since.progress || moved }),
-  };
-}
-
-// The line appended to a block reason: a wait note while a subagent holds the step, the delivery nudge after two thin
-// continuations, nothing otherwise. The open task items are read here, only when a block is built.
-async function cadenceReasonLine(window, { trackingPath, data, sessionId }) {
-  const openTodos = await openTaskCount(data, sessionId);
-  const hint = cadenceHint({ series: window, openTodos, agentsRunning: hasRunningSubagent(trackingPath) });
-  if (hint.class === "blocked") return `\n${CADENCE_WAIT_MESSAGE}`;
-  if (hint.class === "thin_progress") {
-    return `\n[CADENCE] ${trailingThinStreak(window)} continuations without a saved file, test run or checkpoint. Next turn: finish one whole story to its evidence (level=delivery) instead of reporting status.`;
-  }
-  return "";
-}
-
-// Open items (pending or in progress) of the main task list, read only; null when the list is not in use.
-async function openTaskCount(data, sessionId) {
-  if (process.env.OMC_TASK_LIST !== "1") return null;
-  try {
-    const taskList = await import(pathToFileURL(join(__dirname, "lib", "jev-task-list.mjs")).href);
-    const record = taskList.readList(sessionId, taskList.MAIN, await taskList.hookEnv(data));
-    if (!record || !Array.isArray(record.items)) return null;
-    return record.items.filter((item) => item.status === "pending" || item.status === "in_progress").length;
-  } catch {
-    return null;
   }
 }
 
@@ -1977,20 +1962,10 @@ const wholeTexts = [];
 // With the switch on, every text that a Stop output carries is cleaned and bounded here, at the one place where the hook emits, so
 // that no branch (a delegation to the bridge, a fallback, a tool error notice, a workflow stage prompt) can skip it. With the
 // switch off the output is written as it is.
-// The Stop input of this run, once it is read. A release (an output that lets the Stop through) ends the turn, and the turn is
-// recorded in the session coordinator's log from here, so every release path records it, not only the last one. A block never
-// ends the turn. turnEnds: false is for the one release that leaves the turn open (owned async work still running).
-let stopInput = null;
-function recordTurnEnd() {
-  if (turnRecorded || !stopInput) return;
-  turnRecorded = true;
-  recordTurnCompleted(stopInput); // a no-op unless the session is coordinated or registered; never throws
-}
-
-function emit(output, { turnEnds = true } = {}) {
+function emit(output) {
+  if (terminalExitStarted) return;
+  stopBlocking = output?.decision === 'block';
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
-  // A release (continue true) and a stop of the host (continue false) both end the turn; a block keeps it running.
-  if (turnEnds && (output?.continue === true || output?.continue === false) && output.decision !== "block") recordTurnEnd();
 }
 
 // The reviewer prompt that the bridge composes quotes the original task, the completion claim and the earlier reviewer feedback
@@ -2063,14 +2038,12 @@ async function taskListStopReminder(data, sessionId) {
 }
 
 async function main() {
-  if (yieldToDispatcher()) return;
   try {
-    contextText = await loadContextText();
     if (shouldSkipPersistentModeHook()) {
       writeSafeContinue();
       return;
     }
-
+    contextText = await loadContextText();
     const input = await readStdin();
     let data = {};
     try {
@@ -2079,9 +2052,7 @@ async function main() {
       writeSafeContinue();
       return;
     }
-    stopInput = data;
-    // The turn ended: no permission, question or idle prompt of it is pending any more, whether or not this Stop blocks.
-    clearDeckEntry(data.session_id || data.sessionId);
+    herdrStopInput = data;
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
     // The stop_hook_active guard runs after the Ralph state read: a forced
@@ -2145,11 +2116,7 @@ async function main() {
     }
 
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
-      // With the cadence switch, a running subagent gets the wait note. A release carries no reason for the model, so the note
-      // is a system message here.
-      emit(cadenceHintEnabled() && hasRunningSubagent(subagentTrackingPath)
-        ? { continue: true, suppressOutput: true, systemMessage: CADENCE_WAIT_MESSAGE }
-        : { continue: true, suppressOutput: true }, { turnEnds: false });
+      emit({ continue: true, suppressOutput: true });
       return;
     }
 
@@ -2243,7 +2210,11 @@ async function main() {
       // Finalize a mission that expired during the forced continuation.
       await checkAutoresearch(directory, stateSessionId, data);
       // Finalize gate on re-entry: it releases with a message and never blocks (see the re-entry note above).
-      const reentryEndGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true });
+      const reentryUltragoal = readStateFileWithSession(stateDir, globalStateDir, "ultragoal-state.json", sessionId);
+      const reentryEndGate = evaluateEndGates({
+        directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true,
+        ultragoalActive: reentryUltragoal.state?.active === true && !isUltragoalTerminalState(reentryUltragoal.state, omcRoot),
+      });
       if (reentryEndGate) {
         emit(reentryEndGate);
         return;
@@ -2323,6 +2294,11 @@ async function main() {
       );
       childRalphRelease = null;
     };
+    // A release (continue: true) of this Stop writes the deferred child Ralph row; a block or a halt does not.
+    const emitStop = (output) => {
+      if (output.continue === true) writeChildRalphRelease();
+      emit(output);
+    };
 
     // Priority 1: Ralph Loop (explicit persistence mode)
     // Skip if state is stale (older than 2 hours) - prevents blocking new sessions
@@ -2389,8 +2365,6 @@ async function main() {
             emit({ continue: true, suppressOutput: true });
             return;
           }
-          const cadence = cadenceHintEnabled() ? cadenceStep(ralph.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
-          if (cadence) ralph.state.cadence = cadence;
           writeJsonFile(ralph.path, ralph.state);
 
           // The imperative line always goes out in full; only the exit sentence follows the delta (OMC_CONTEXT_DELTA).
@@ -2433,7 +2407,6 @@ async function main() {
             break ralphPriority;
           }
 
-          if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
           emit({
             decision: "block",
             reason: reason,
@@ -2498,6 +2471,25 @@ async function main() {
         ? ultragoal.state.session_id === sessionId
         : !ultragoal.state.session_id || ultragoal.state.session_id === sessionId;
       if (sessionMatches && !isUltragoalTerminalState(ultragoal.state, omcRoot)) {
+        // The finalize gate is read once for this Stop. Every exit of the ultragoal block goes through ultragoalRelease or the
+        // block output below, so a completion claim is checked on the release paths too and no release message is replaced.
+        const finalizeGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
+        const finalizeText = finalizeGate ? (finalizeGate.reason ?? finalizeGate.systemMessage) : "";
+        const finalizeBlocks = finalizeGate?.decision === "block";
+        // An ultragoal block carries the finalize reason; it does not spend the finalize block budget, since the ultragoal blocks anyway.
+        const withFinalizeBlock = (reason) => (finalizeBlocks ? `${reason}\n${finalizeGate.reason}` : reason);
+        // A hard release ends the Stop. A finalize block takes its place: no release row is written and no release text is sent.
+        const finalizeBlock = () => {
+          finalizeGate.count();
+          emit(stopBlockOutput(finalizeGate.reason));
+        };
+        const ultragoalRelease = (systemMessage) => {
+          if (finalizeBlocks) return finalizeBlock();
+          return emitStop({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined });
+        };
+        // A soft release (acknowledged blocked exit, human_blocked, background wait) is never a block: the finalize text goes to its system message.
+        const ultragoalSoftRelease = (systemMessage) =>
+          emitStop({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined });
         if (stopProgressEnabled()) {
           // Progress release (opt-in): the acknowledged blocked exit and a block
           // series with the progress condition replace the silent reinforcement
@@ -2505,7 +2497,7 @@ async function main() {
           // A final review round refused at the blocker ceiling (itself opt-in): the remaining blockers are for the user, so
           // the turn ends here. The ledger row written by record-review-blockers is the marker.
           if (isCappedReviewRefusalCurrent(ultragoalPlanDir(omcRoot, ultragoal.state.plan_id))) {
-            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the final review blocker ceiling is reached; hand the remaining blockers to the user." });
+            ultragoalRelease("[ULTRAGOAL] Stop released: the final review blocker ceiling is reached; hand the remaining blockers to the user.");
             return;
           }
           const maxReinforcements = ultragoal.state.max_reinforcements || 50;
@@ -2515,7 +2507,7 @@ async function main() {
           // and the block counter and the progress state are left as they are.
           if (stopBackgroundWaitEnabled() && waitsOnBackgroundWork(data)) {
             writeStopReleaseRow({ action: "stop-background-wait", totalBlocks: progressState.totalBlocks }, sessionId, stateDir, maxReinforcements);
-            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the session waits on its own background work (background_tasks/session_crons); the block counter is not spent." });
+            ultragoalSoftRelease("[ULTRAGOAL] Stop released: the session waits on its own background work (background_tasks/session_crons); the block counter is not spent.");
             return;
           }
 
@@ -2526,7 +2518,7 @@ async function main() {
           if (isAcknowledgedBlockedExit(lastMessage)) {
             writeStopReleaseRow({ action: "stop-acknowledged-exit", totalBlocks: progressState.totalBlocks }, sessionId, stateDir, maxReinforcements);
             writeStopEndRow("blocked-with-reason", progressState.totalBlocks, sessionId, stateDir);
-            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: acknowledged blocked exit; the block counter is not spent." });
+            ultragoalSoftRelease("[ULTRAGOAL] Stop released: acknowledged blocked exit; the block counter is not spent.");
             return;
           }
 
@@ -2537,7 +2529,7 @@ async function main() {
           if (currentBlockerClassification(planDir, activeGoalId) === "human_blocked") {
             writeStopReleaseRow({ action: "stop-acknowledged-exit", totalBlocks: progressState.totalBlocks }, sessionId, stateDir, maxReinforcements);
             writeStopEndRow("blocked-with-reason", progressState.totalBlocks, sessionId, stateDir);
-            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the blocker is classified human_blocked; the block counter is not spent." });
+            ultragoalSoftRelease("[ULTRAGOAL] Stop released: the blocker is classified human_blocked; the block counter is not spent.");
             return;
           }
 
@@ -2559,31 +2551,34 @@ async function main() {
             if (isProviderProcess()) {
               const newCountProvider = (ultragoal.state.reinforcement_count || 0) + 1;
               if (newCountProvider > maxReinforcements) {
+                if (finalizeBlocks) return finalizeBlock();
                 writeStopReleaseRow({ action: "stop-step-limit", totalBlocks: totalBlocksAfter, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
                 writeStopEndRow("step-budget", totalBlocksAfter, sessionId, stateDir);
-                emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the limit of " + maxReinforcements + " ultragoal reinforcements is exhausted (block " + newCountProvider + ")." });
+                ultragoalRelease("[ULTRAGOAL] Stop released: the limit of " + maxReinforcements + " ultragoal reinforcements is exhausted (block " + newCountProvider + ").");
                 return;
               }
               ultragoal.state.reinforcement_count = newCountProvider; // the blocked path counts toward the ceiling
               if (!shouldWriteStateBack(ultragoal.path)) {
-                emit(SAFE_CONTINUE);
+                ultragoalRelease();
                 return;
               }
               writeJsonFile(ultragoal.path, ultragoal.state);
-              emit(stopBlockOutput(`[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.`));
+              emit(stopBlockOutput(withFinalizeBlock(`[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.`)));
               return;
             }
+            if (finalizeBlocks) return finalizeBlock();
             writeStopReleaseRow({ action: "stop-progress-release", blocksWithoutProgress: blocksAfter, totalBlocks: totalBlocksAfter, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
             writeStopEndRow("step-budget", totalBlocksAfter, sessionId, stateDir);
-            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released after " + blocksAfter + " Stop blocks without progress (threshold " + (MAX_BLOCKS_WITHOUT_PROGRESS + 1) + " blocks; progress condition: work-state hash and the calls between blocks)." });
+            ultragoalRelease("[ULTRAGOAL] Stop released after " + blocksAfter + " Stop blocks without progress (threshold " + (MAX_BLOCKS_WITHOUT_PROGRESS + 1) + " blocks; progress condition: work-state hash and the calls between blocks).");
             return;
           }
 
           const newCount = (ultragoal.state.reinforcement_count || 0) + 1;
           if (newCount > maxReinforcements) {
+            if (finalizeBlocks) return finalizeBlock();
             writeStopReleaseRow({ action: "stop-step-limit", totalBlocks: progressState.totalBlocks, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
             writeStopEndRow("step-budget", progressState.totalBlocks, sessionId, stateDir);
-            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the limit of " + maxReinforcements + " ultragoal reinforcements is exhausted (block " + newCount + ")." });
+            ultragoalRelease("[ULTRAGOAL] Stop released: the limit of " + maxReinforcements + " ultragoal reinforcements is exhausted (block " + newCount + ").");
             return;
           }
 
@@ -2592,13 +2587,9 @@ async function main() {
 
           ultragoal.state.reinforcement_count = newCount;
           ultragoal.state.last_checked_at = new Date().toISOString();
-          // The window of this continuation (switch on): unknown before the first block of the series, which has no previous block.
-          const cadenceWindowNext = cadenceHintEnabled()
-            ? appendCadenceWindow(progressState.window, progressState.ts > 0 ? { calls: classification.calls, progress: progressObserved } : { calls: 0, progress: false })
-            : null;
-          ultragoal.state.stopProgress = { hash: newHash, blocks: progressObserved ? 0 : progressState.blocks + 1, ts: Date.now(), progress: progressState.progress.state(), totalBlocks: progressState.totalBlocks + 1, parts: stateHash.parts, ...(cadenceWindowNext ? { window: cadenceWindowNext } : {}) };
+          ultragoal.state.stopProgress = { hash: newHash, blocks: progressObserved ? 0 : progressState.blocks + 1, ts: Date.now(), progress: progressState.progress.state(), totalBlocks: progressState.totalBlocks + 1, parts: stateHash.parts };
           if (!shouldWriteStateBack(ultragoal.path)) {
-            emit({ continue: true, suppressOutput: true });
+            ultragoalRelease();
             return;
           }
           writeJsonFile(ultragoal.path, ultragoal.state);
@@ -2612,8 +2603,7 @@ async function main() {
           }
 
           // The finalize gate adds its reason to this block; it does not block on its own here.
-          if (cadenceWindowNext) reason += await cadenceReasonLine(cadenceWindowNext, { trackingPath: subagentTrackingPath, data, sessionId });
-          const ultragoalGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
+          const ultragoalGate = finalizeGate;
           emit(stopBlockOutput(ultragoalGate?.decision === "block" ? `${reason}\n${ultragoalGate.reason}` : reason));
           return;
         }
@@ -2621,7 +2611,7 @@ async function main() {
         const maxReinforcements = ultragoal.state.max_reinforcements || 50;
 
         if (newCount > maxReinforcements) {
-          emit({ continue: true, suppressOutput: true });
+          ultragoalRelease();
           return;
         }
 
@@ -2631,7 +2621,7 @@ async function main() {
         ultragoal.state.reinforcement_count = newCount;
         ultragoal.state.last_checked_at = new Date().toISOString();
         if (!shouldWriteStateBack(ultragoal.path)) {
-          emit({ continue: true, suppressOutput: true });
+          ultragoalRelease();
           return;
         }
         writeJsonFile(ultragoal.path, ultragoal.state);
@@ -2649,7 +2639,7 @@ async function main() {
         }
 
         // The finalize gate adds its reason to this block; it does not block on its own here.
-        const ultragoalGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
+        const ultragoalGate = finalizeGate;
         emit(stopBlockOutput(ultragoalGate?.decision === "block" ? `${reason}\n${ultragoalGate.reason}` : reason));
         return;
       }
@@ -2688,7 +2678,7 @@ async function main() {
           return;
         }
         if (hasNamedWorkflowMarkers(autopilot.state) && !isWorkflowRuntimeSupported()) {
-          emit(SAFE_CONTINUE);
+          emitStop(SAFE_CONTINUE);
           return;
         }
         const workflowAdvance = advanceWorkflowOnStop(autopilot.state, data, sessionId);
@@ -2705,7 +2695,7 @@ async function main() {
           } else if (hasNamedWorkflowMarkers(commit.state) && (!isValidWorkflowDescriptor(commit.state.workflow) || !isValidWorkflowTrackingState(commit.state, sessionId))) {
             emit({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." });
           } else {
-            emit(hasNamedWorkflowMarkers(commit.state) ? await workflowStopResponse(directory, stateSessionId, commit.state) : SAFE_CONTINUE);
+            emitStop(hasNamedWorkflowMarkers(commit.state) ? await workflowStopResponse(directory, stateSessionId, commit.state) : SAFE_CONTINUE);
           }
           return;
         }
@@ -2731,7 +2721,7 @@ async function main() {
           if (refresh.integrityFailed || (hasNamedWorkflowMarkers(refresh.state) && (!isValidWorkflowDescriptor(refresh.state.workflow) || !isValidWorkflowTrackingState(refresh.state, sessionId)))) {
             emit({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." });
           } else {
-            emit(refresh.committed ? await workflowStopResponse(directory, stateSessionId, refresh.state) : SAFE_CONTINUE);
+            emitStop(refresh.committed ? await workflowStopResponse(directory, stateSessionId, refresh.state) : SAFE_CONTINUE);
           }
           return;
         }
@@ -2747,9 +2737,8 @@ async function main() {
           if (newCount <= 20) {
             const toolError = readLastToolError(toolErrorPath);
             const errorGuidance = getToolErrorRetryGuidance(toolError);
-            const cadence = cadenceHintEnabled() ? cadenceStep(autopilot.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
             if (!reinforcementLimitReached) {
-              const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString(), ...(cadence ? { cadence } : {}) };
+              const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString() };
               let committed = false;
               const locked = withStateFileLockSync(autopilot.path, () => {
                 const current = readJsonFile(autopilot.path);
@@ -2758,7 +2747,7 @@ async function main() {
               });
               if (!locked.acquired || !committed) {
                 if (!locked.acquired) reportLockFailure('Autopilot state reinforcement');
-                emit(SAFE_CONTINUE);
+                emitStop(SAFE_CONTINUE);
                 return;
               }
               autopilot.state = reinforced;
@@ -2794,7 +2783,7 @@ async function main() {
             if (reinforcementLimitReached && jevNoulOf(jevAutopilotResult, "task_complete") !== undefined) {
               // Keep the count, refresh the heartbeat so isStaleState() does not end per-Stop judgment.
               // Same snapshot and lock checks; a changed or removed state is left alone.
-              const heartbeat = { ...autopilot.state, last_checked_at: new Date().toISOString(), ...(cadence ? { cadence } : {}) };
+              const heartbeat = { ...autopilot.state, last_checked_at: new Date().toISOString() };
               withStateFileLockSync(autopilot.path, () => {
                 const current = readJsonFile(autopilot.path);
                 if (!current || JSON.stringify(current) !== loadedSnapshot) return;
@@ -2811,7 +2800,6 @@ async function main() {
             }
 
             if (!reinforcementLimitReached || refreshed) {
-              if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
               emit({
                 decision: "block",
                 reason: reason,
@@ -2825,8 +2813,8 @@ async function main() {
 
     // Priority 2.5: Autoresearch (stateful single-mission runtime)
     const autoresearch = await checkAutoresearch(directory, stateSessionId, data);
-    if (autoresearch) {
-      emit(autoresearch);
+    if (autoresearch && autoresearch !== AUTORESEARCH_INACTIVE) {
+      emitStop(autoresearch);
       return;
     }
 
@@ -2849,8 +2837,6 @@ async function main() {
 
             team.state.reinforcement_count = newCount;
             team.state.last_checked_at = new Date().toISOString();
-            const cadence = cadenceHintEnabled() ? cadenceStep(team.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
-            if (cadence) team.state.cadence = cadence;
             writeJsonFile(team.path, team.state);
 
             let reason = `[TEAM - Phase: ${phase}] Team mode active. Continue working. When all team tasks complete, run /oh-my-claudecode:cancel to cleanly exit. If cancel fails, retry with /oh-my-claudecode:cancel --force.`;
@@ -2858,7 +2844,6 @@ async function main() {
               reason = errorGuidance + reason;
             }
             reason += teamWaitersNote(omcRoot, sessionIdRaw);
-            if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
 
             emit({
               decision: "block",
@@ -2916,13 +2901,13 @@ async function main() {
 
     // Finalize gate: a completion claim needs valid finalize receipts for HEAD (no-op unless OMC_FINALIZE=1).
     const endGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false });
-    if (endGate) {
-      if (endGate.decision !== "block") writeChildRalphRelease();
-      emit(endGate);
+    if (endGate?.decision === "block") {
+      endGate.count();
+      emit({ decision: "block", reason: endGate.reason });
       return;
     }
 
-    // No blocking needed
+    // No blocking needed. A finalize release keeps its system message; the idle notification and the learner hint still go out.
     if (sessionId && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
@@ -2930,7 +2915,8 @@ async function main() {
     }
     // No mode blocked: a child Ralph that Jev released was what let this Stop through.
     writeChildRalphRelease();
-    emit(await releaseOutput(directory, sessionId, hasValidSessionId));
+    const output = await releaseOutput(directory, sessionId, hasValidSessionId);
+    emit(endGate?.systemMessage ? { ...output, systemMessage: [endGate.systemMessage, output.systemMessage].filter(Boolean).join("\n") } : output);
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     try {
@@ -2942,6 +2928,7 @@ async function main() {
   }
 }
 
-main().finally(() => {
+main().finally(async () => {
   clearTimeout(safetyTimeout);
+  await reportHerdrStop();
 });

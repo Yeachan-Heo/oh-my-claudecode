@@ -64,8 +64,16 @@ const STANDALONE_HOOK_LIB_FILES = [
   'cache-occupancy.mjs',
   'completion-claim.mjs',
   'config-dir.mjs',
+  'end-gates.mjs',
+  'finalize-config.mjs',
+  'finalize-receipts.mjs',
+  'finalize-verdict.mjs',
   'kernel-path.mjs',
+  'effect-accept.mjs',
+  'effect-guard.mjs',
   'model-routing-override-message.mjs',
+  'patch-targets.mjs',
+  'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'regular-file.mjs',
@@ -73,6 +81,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'shell-options.mjs',
   'shell-parse.mjs',
   'shell-wrappers.mjs',
+  'skill-curator-lock.mjs',
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',
@@ -196,6 +205,9 @@ describe('install() standalone hook reconciliation', () => {
             CLAUDE_PLUGIN_ROOT: '',
             OMC_STATE_DIR: '',
             OMC_NOTIFY: '0',
+            // A detached update-cache refresh would write under CLAUDE_CONFIG_DIR after the hook returns, racing afterEach's
+            // rmSync. The guard OMC_HOOK_BACKGROUND_CHILD=1 is the existing way to stop that spawn; the test does not need it.
+            OMC_HOOK_BACKGROUND_CHILD: '1',
             ...extraEnv,
           },
         },
@@ -245,7 +257,7 @@ describe('install() standalone hook reconciliation', () => {
     }
 
     expect(importedHelpers.size).toBeGreaterThan(0);
-    // A helper imports other helpers (work-context.mjs imports regular-file.mjs): the closure is what the hook needs at run time.
+    // A helper imports other helpers (plan-turn-guard.mjs imports regular-file.mjs): the closure is what the hook needs at run time.
     const pending = [...importedHelpers];
     const closure = new Set<string>();
     while (pending.length > 0) {
@@ -739,6 +751,7 @@ describe('install() plugin-provided hook deduplication (#2252)', () => {
       'persistent-mode.mjs',
       'code-simplifier.mjs',
       'stop-continuation.mjs',
+      'workflow-drift-guard.mjs',
       'find-node.sh',
     ];
     for (const filename of legacyFiles) {

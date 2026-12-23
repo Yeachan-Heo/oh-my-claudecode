@@ -108,6 +108,19 @@ describe('runtime owner epochs', () => {
     const missingHelpers = vi.fn(() => { throw new Error('missing'); }) as unknown as typeof import('node:child_process').execFileSync;
     expect(processStartIdentityForPlatform(42, 'darwin', missingHelpers)).toBeNull();
   });
+  it('bounds the Windows start probe only when a caller passes a timeout', () => {
+    const calls: unknown[][] = [];
+    const exec = vi.fn((...args: unknown[]) => {
+      calls.push(args);
+      return '638878752000000000\n';
+    }) as unknown as typeof import('node:child_process').execFileSync;
+    expect(processStartIdentityForPlatform(42, 'win32', exec)).toBe('win32:638878752000000000');
+    expect(processStartIdentityForPlatform(42, 'win32', exec, 1000)).toBe('win32:638878752000000000');
+    expect(calls).toHaveLength(2);
+    const [unbounded, bounded] = calls.map((args) => args[2] as Record<string, unknown>);
+    expect(unbounded).not.toHaveProperty('timeout');
+    expect(bounded).toMatchObject({ encoding: 'utf8', windowsHide: true, timeout: 1000 });
+  });
   it('uses positive PowerShell creation ticks as a strict Windows process identity', () => {
     const ticks = '638878752000000000';
     const exec = vi.fn(() => `${ticks}\n`) as unknown as typeof import('node:child_process').execFileSync;

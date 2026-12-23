@@ -38,10 +38,23 @@ const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g; // eslint-disable-line no-control-r
 const SPINNER_ONLY = /^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+\s*$/;
 const ERROR_LINE = /error|fail|warn|panic|exception|Traceback/i;
 const SUMMARY_LINE = /\bpassed\b|\bfailed\b|Tests:/;
-const HIT_LINE = /^([^\s:][^:]*):\d+:/;
+// A hit is `path:line:` whose path has no space and looks like a path: a slash, an extension, or a bare name such as
+// `Makefile`. A time stamp (`2026-12-22 10:23:45`, `Dec 22 10:23:45`, `[10:23:45]`, `12:34:56`) is not a path.
+const HIT_LINE = /^([^\s:]+):\d+:/;
+// A date prefix (`[22/Dec/2026:10:23:45]`, `2026/12/22`) has slashes but is a time stamp, so it is not a path.
+const DATE_PREFIX = /^\[?(?:\d{1,4}[/-]\d{1,2}[/-]\d{1,4}|\d{1,2}\/[A-Za-z]{3}\/\d{4})$/;
+const PATH_LIKE = /[\\/]|\.[A-Za-z][A-Za-z0-9]*$|^[A-Za-z_][\w.-]*$/;
 const COMMIT_LINE = /^commit [0-9a-f]{7,40}\b/;
 const DIFF_HEADER = /^(diff --git |index |--- |\+\+\+ |@@ )/;
 const DIFF_CHANGE = /^[+-]/;
+// A diff starts with `diff --git `, with a hunk `@@ -<n>`, or with a `--- ` line followed by `+++ `. A banner such as
+// `--- build log ---` before a log does not start a diff. A `diff --git ` line among the first DIFF_BANNER_LINES non-empty
+// lines does start one, so a banner printed before a diff does not hide its changes.
+const DIFF_START = /^(diff --git |@@ -\d)/;
+const DIFF_GIT_HEADER = /^diff --git /;
+const DIFF_BANNER_LINES = 5;
+const startsDiff = (lines, i) =>
+  DIFF_START.test(lines[i]) || (lines[i].startsWith('--- ') && (lines[i + 1] ?? '').startsWith('+++ '));
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
@@ -167,9 +180,17 @@ function detectKind(lines) {
   if (nonEmpty.length === 0) return 'log';
   const first = nonEmpty[0];
   const diffLines = nonEmpty.filter((line) => DIFF_HEADER.test(line) || DIFF_CHANGE.test(line)).length;
-  if (DIFF_HEADER.test(first) || COMMIT_LINE.test(first) || diffLines * 2 > nonEmpty.length) return 'diff';
-  const hits = nonEmpty.filter((line) => HIT_LINE.test(line)).length;
+  const banner = nonEmpty.slice(0, DIFF_BANNER_LINES).some((line) => DIFF_GIT_HEADER.test(line));
+  if (banner || startsDiff(lines, lines.indexOf(first)) || COMMIT_LINE.test(first) || diffLines * 2 > nonEmpty.length) return 'diff';
+  const hits = nonEmpty.filter((line) => hitPath(line) !== null).length;
   return hits * 5 >= nonEmpty.length * 4 ? 'search' : 'log';
+}
+
+// The path of a hit line, or null when the line is not a `path:line:` hit or its prefix is a date.
+function hitPath(line) {
+  const match = HIT_LINE.exec(line);
+  if (!match || !PATH_LIKE.test(match[1]) || DATE_PREFIX.test(match[1])) return null;
+  return match[1];
 }
 
 function cutLog(lines) {
@@ -181,16 +202,21 @@ function cutLog(lines) {
   return withOmissions(lines, keep);
 }
 
-// Search results: the first 15 files in input order, 5 hits each. Lines that are not `path:line:` hits are left out.
+// Search results: the first 15 files in input order, 5 hits each. An error or summary line that is not a hit is kept; any
+// other line that is not a hit is left out and counted in the marker.
 function cutSearch(lines) {
   const kept = [];
   const hitsByFile = new Map();
   const omittedFiles = new Set();
   let omitted = 0;
+  let otherOmitted = 0;
   for (const line of lines) {
-    const match = HIT_LINE.exec(line);
-    if (!match) continue;
-    const file = match[1];
+    const file = hitPath(line);
+    if (file === null) {
+      if (ERROR_LINE.test(line) || SUMMARY_LINE.test(line)) kept.push(line);
+      else if (line !== '') otherOmitted++;
+      continue;
+    }
     if (!hitsByFile.has(file)) {
       if (hitsByFile.size >= MAX_FILES) {
         omittedFiles.add(file);
@@ -209,6 +235,7 @@ function cutSearch(lines) {
     kept.push(line);
   }
   if (omitted > 0) kept.push(`[+${omitted} more matches in ${omittedFiles.size} files]`);
+  if (otherOmitted > 0) kept.push(`[... ${otherOmitted} lines omitted]`);
   return kept;
 }
 
