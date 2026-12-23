@@ -6,7 +6,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { advanceWishTurn, openWishes } from '../../scripts/lib/wishlist.mjs';
+import { z } from 'zod';
+import { WISH_TEXT_MAX, advanceWishTurn, openWishes } from '../../scripts/lib/wishlist.mjs';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { buildAllTools, getEnabledTools } from '../mcp/tool-registry.js';
 import { wishCaptureTool } from '../tools/wish-tools.js';
@@ -47,6 +48,21 @@ const statusOf = (reply: Reply): string => (JSON.parse(reply.content[0].text) as
 
 const captureA = { wish_key: 'ux:a', kind: 'question', text: 'Keep the menu?', evidence: 'src/menu.ts:3' };
 const captureB = { wish_key: 'ux:b', kind: 'idea', text: 'Rename the panel', evidence: 'PR #1' };
+
+describe('wish_capture input schema', () => {
+  // The MCP layer validates with the tool schema, not the handler: count the text as the store does, in code points.
+  const parse = (text: string) =>
+    z.object(wishCaptureTool.schema).safeParse({ wish_key: 'ux:emoji', kind: 'idea', text, evidence: 'PR #1' });
+
+  it('accepts 300 code points of non-BMP text, which is 600 UTF-16 units', () => {
+    expect(parse('\u{1F600}'.repeat(WISH_TEXT_MAX)).success).toBe(true);
+    expect(parse('\u{1F600}'.repeat(WISH_TEXT_MAX + 1)).success).toBe(false);
+  });
+
+  it('trims before counting the text', () => {
+    expect(parse(`${'a'.repeat(WISH_TEXT_MAX)}   `).success).toBe(true);
+  });
+});
 
 describe('wish_capture registration', () => {
   it('is registered only with OMC_WISHLIST=1, in the wish category', () => {

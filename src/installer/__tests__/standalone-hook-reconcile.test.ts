@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { captureWish } from '../../../scripts/lib/wishlist.mjs';
 
 const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
 const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -86,6 +87,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'stdin.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
+  'wishlist.mjs',
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',
 ];
@@ -177,6 +179,61 @@ describe('install() standalone hook reconciliation', () => {
       );
     }
   });
+
+  it('counts wish turns and shows the wish summary from the standalone hooks with OMC_WISHLIST=1', async () => {
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true, skipHud: true });
+    expect(result.success).toBe(true);
+    expect(existsSync(join(testClaudeDir, 'hooks', 'lib', 'wishlist.mjs'))).toBe(true);
+
+    const repo = mkdtempSync(join(tmpdir(), 'omc-standalone-wishes-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      const omcRoot = join(repo, '.omc');
+      const runHook = (hook: 'keyword-detector.mjs' | 'session-start.mjs', body: Record<string, unknown>, wishlist: string): string => {
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          HOME: testHomeDir,
+          USERPROFILE: testHomeDir,
+          CLAUDE_CONFIG_DIR: testClaudeDir,
+          CLAUDE_PLUGIN_ROOT: '',
+          OMC_NOTIFY: '0',
+          OMC_HOOK_BACKGROUND_CHILD: '1',
+          OMC_WISHLIST: wishlist,
+        };
+        delete env.OMC_STATE_DIR;
+        const run = spawnSync(process.execPath, [join(testClaudeDir, 'hooks', hook)], {
+          cwd: repo,
+          input: JSON.stringify({ session_id: 'standalone-wishes', cwd: repo, ...body }),
+          encoding: 'utf8',
+          timeout: 15_000,
+          env,
+        });
+        expect(run.status, run.stderr).toBe(0);
+        return run.stdout.trim();
+      };
+      const prompt = { hook_event_name: 'UserPromptSubmit', prompt: 'hello there' };
+      const sessionStart = { hook_event_name: 'SessionStart', source: 'startup' };
+      const capture = (wishKey: string, text: string) =>
+        captureWish(omcRoot, { wish_key: wishKey, kind: 'question', text, evidence: 'src/menu.ts:3' }).status;
+
+      runHook('keyword-detector.mjs', prompt, '1');
+      expect(capture('ux:a', 'Keep the menu?')).toBe('accepted');
+      expect(capture('ux:b', 'Rename the panel?')).toBe('wish_limit_turn');
+
+      // The next prompt counts a new turn, so a second wish is accepted.
+      runHook('keyword-detector.mjs', prompt, '1');
+      expect(capture('ux:b', 'Rename the panel?')).toBe('accepted');
+
+      const on = JSON.parse(runHook('session-start.mjs', sessionStart, '1')) as { hookSpecificOutput?: { additionalContext?: string } };
+      expect(on.hookSpecificOutput?.additionalContext ?? '').toContain('[WISHES 2 open]');
+
+      const off = JSON.parse(runHook('session-start.mjs', sessionStart, '')) as { hookSpecificOutput?: { additionalContext?: string } };
+      expect(off.hookSpecificOutput?.additionalContext ?? '').not.toContain('[WISHES');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it('wires the opt-in beads hint into the standalone SessionStart hook with and without a workspace marker', async () => {
     const { install } = await loadInstaller();

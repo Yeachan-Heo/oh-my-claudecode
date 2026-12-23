@@ -2490,9 +2490,12 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         const wishes = wishSummary(omcRoot);
         if (wishes) {
           const framed = envelopeText ? envelopeText.untrustedEnvelopeAround(wishes, 'transcript-text') : wishes;
-          messages.push(`<wishes-context>
+          const wishesMessage = `<wishes-context>
 ${framed}
-</wishes-context>`);
+</wishes-context>`;
+          // An untrusted-data envelope is never cut by the budget, as the wiki and auto-memory envelopes are not.
+          if (envelopeText) indivisibleMessages.add(wishesMessage);
+          messages.push(wishesMessage);
         }
       } catch {
         // an unreadable wish file adds nothing to the context

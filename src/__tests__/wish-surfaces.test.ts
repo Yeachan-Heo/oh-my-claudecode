@@ -179,6 +179,22 @@ describe('SessionStart summary', () => {
     );
   }, 30_000);
 
+  it('never cuts the wish envelope short when the SessionStart budget is tight', () => {
+    captureTwo(join(repo, '.omc'));
+
+    // Each budget either fits the whole <wishes-context> block or leaves it out; a block that opens without closing is the bug.
+    for (let budget = 200; budget <= 1200; budget += 40) {
+      const context = sessionStartContext({
+        OMC_WISHLIST: '1',
+        OMC_UNTRUSTED_ENVELOPE: '1',
+        OMC_SESSION_START_CONTEXT_BUDGET: String(budget),
+      });
+      if (context.includes('<wishes-context>')) {
+        expect(context, `budget ${budget}`).toContain('</wishes-context>');
+      }
+    }
+  }, 120_000);
+
   it('adds nothing about wishes without the switch', () => {
     captureTwo(join(repo, '.omc'));
 
@@ -222,6 +238,22 @@ describe('omc attention wishes section', () => {
       wishes: Array<{ wish_key: string }>;
     };
     expect(result.wishes.map((wish) => wish.wish_key)).toEqual(['ux:a', 'ux:b']);
+  });
+});
+
+describe('omc wish with an unreadable wishes file', () => {
+  it('returns one clean line and exit 1 from list and done, not a thrown error', () => {
+    // A directory where the file belongs makes the read fail the way a damaged or unreadable file does.
+    mkdirSync(join(getOmcRoot(repo), 'state', 'wishes.jsonl'), { recursive: true });
+    const on = { OMC_WISHLIST: '1' } as NodeJS.ProcessEnv;
+
+    const listed = wishListCommand({ json: true }, { cwd: repo, env: on });
+    expect(listed.code).toBe(1);
+    expect(listed.stdout).toContain('cannot read or write the wishes file');
+
+    const done = wishStatusCommand('ux:a', 'done', { cwd: repo, env: on });
+    expect(done.code).toBe(1);
+    expect(done.stdout).toContain('cannot read or write the wishes file');
   });
 });
 

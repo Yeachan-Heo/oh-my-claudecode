@@ -17,11 +17,16 @@ import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import type { ToolDefinition } from './types.js';
 
+/** Counts code points, as the store does (scripts/lib/wishlist.mjs): a non-BMP character is one, not two. */
+const withinCodePoints = (max: number) => (value: string): boolean => [...value.trim()].length <= max;
+
 const schema = {
   wish_key: z.string().regex(WISH_KEY_PATTERN).describe('Stable slug for this wish, [a-z0-9:_-], up to 80 characters. A repeated key updates the wish.'),
   kind: z.enum(WISH_KINDS as unknown as [string, ...string[]]).describe('question, decision, review or idea'),
-  text: z.string().min(1).max(WISH_TEXT_MAX).describe(`What you wish a person would look at, up to ${WISH_TEXT_MAX} characters`),
-  evidence: z.string().min(1).max(WISH_EVIDENCE_MAX).describe('Where the wish comes from: a commit, file:line or PR'),
+  text: z.string().min(1).refine(withinCodePoints(WISH_TEXT_MAX), `text is at most ${WISH_TEXT_MAX} characters`)
+    .describe(`What you wish a person would look at, up to ${WISH_TEXT_MAX} characters`),
+  evidence: z.string().min(1).refine(withinCodePoints(WISH_EVIDENCE_MAX), `evidence is at most ${WISH_EVIDENCE_MAX} characters`)
+    .describe('Where the wish comes from: a commit, file:line or PR'),
   bound_agent: z.string().regex(WISH_BOUND_AGENT_PATTERN).optional().describe('Agent id the wish belongs to; defaults to main'),
   workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
 };
