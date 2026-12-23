@@ -425,7 +425,7 @@ async function main() {
     const data = JSON.parse(input);
     // The stored secret literals (secret-mask.mjs, the same as the PostToolUse hook). A sink that writes or sends call text gets
     // maskedData; a sink that only matches a path, a command or the error reads data.
-    const { literals: secretLiterals } = await loadSecretLiterals();
+    const { literals: secretLiterals, notice: secretNotice } = await loadSecretLiterals();
     const maskedData = maskedCallData(data, secretLiterals);
 
     await runAgentPool(maskedData);
@@ -618,6 +618,8 @@ async function main() {
       guidance = `Tool "${toolName}" failed. Analyze the error, fix the issue, and continue working.`;
     }
     if (pageRecoveryHint) guidance = `${guidance} ${pageRecoveryHint}`;
+    // An unreadable secret store: the output is not masked, and the model is told so here (the PostToolUse notice reaches it only later).
+    if (secretNotice) guidance = `${guidance} ${secretNotice}`;
 
     console.log(JSON.stringify({
       continue: true,

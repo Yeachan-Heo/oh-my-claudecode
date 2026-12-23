@@ -4,7 +4,7 @@
  * that holds the value.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -54,6 +54,7 @@ function runHook(script: string, payload: Record<string, unknown>): string {
       OMC_SKIP_HOOKS: '',
       OMC_ENABLE_TOOLS: 'secrets',
       OMC_JEV: 'compaction:active',
+      OMC_JEV_ENDPOINT: 'http://127.0.0.1:1',
     },
     timeout: 20_000,
   });
@@ -95,5 +96,11 @@ describe('the hooks as processes with a stored secret', () => {
     runHook(POST, { hook_event_name: 'PostToolUse', tool_name: 'Edit', tool_input: { file_path: file }, tool_response: 'ok' });
     expect(open()).toEqual([]);
     expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it('says in the guidance that the secret store cannot be read, and masks nothing', () => {
+    writeFileSync(join(home, 'omc', 'secrets', 'store.json'), '{ not json');
+    const out = runHook(FAILURE, { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'ls' }, error: 'boom' });
+    expect(out).toContain('the secret store cannot be read');
   });
 });
