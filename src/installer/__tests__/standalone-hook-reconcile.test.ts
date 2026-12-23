@@ -187,6 +187,11 @@ describe('install() standalone hook reconciliation', () => {
     }
   });
 
+  it('lists the same helper files as the installer constant, so a later edit of either one fails here', async () => {
+    const installer = await loadInstaller();
+    expect([...STANDALONE_HOOK_LIB_FILES].sort()).toEqual([...installer.STANDALONE_HOOK_LIB_FILES].sort());
+  });
+
   it('wires the opt-in beads hint into the standalone SessionStart hook with and without a workspace marker', async () => {
     const { install } = await loadInstaller();
     const result = install({ force: true, skipClaudeCheck: true, skipHud: true });

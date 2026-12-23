@@ -28,6 +28,11 @@ describe.skipIf(process.platform === 'win32')('provider proxy: pure pieces', () 
     expect(buildUpstreamHeaders({}, 'u', 'KEY', 0, 'POST')['content-length']).toBe('0');
   });
 
+  it('request headers without a key (apiKey none): no authorization and no x-api-key go upstream, client credentials are dropped', () => {
+    const headers = buildUpstreamHeaders({ host: 'h', authorization: 'Bearer c', 'x-api-key': 'c', accept: '*/*' }, 'u', null, 0, 'GET');
+    expect(headers).toEqual({ host: 'u', accept: '*/*' });
+  });
+
   it('response headers: hop-by-hop headers and the ones named by Connection are dropped, repeated headers stay', () => {
     const raw = ['Content-Type', 'text/plain', 'Connection', 'close, X-Hop', 'X-Hop', '1', 'Transfer-Encoding', 'chunked',
       'Set-Cookie', 'a=1', 'Set-Cookie', 'b=2', 'Content-Length', '5', 'Keep-Alive', 'timeout=1', 'Upgrade', 'h2c'];
@@ -90,6 +95,14 @@ describe.skipIf(process.platform === 'win32')('provider proxy: pure pieces', () 
     }
     expect(() => parseUpstream('https://api.example', { fromEnv: true })).toThrow(/loopback/);
     expect(parseUpstream('http://127.0.0.1:5', { fromEnv: true }).target).toBe('http://127.0.0.1:5');
+  });
+
+  it('upstream without a key (noKey): http is also accepted for a private network address; any other http host still is not', () => {
+    expect(parseUpstream('http://192.168.1.5:8000/v1', { noKey: true }).target).toBe('http://192.168.1.5:8000/v1');
+    expect(parseUpstream('http://10.0.0.7:8000', { noKey: true }).target).toBe('http://10.0.0.7:8000');
+    expect(() => parseUpstream('http://192.168.1.5:8000/v1')).toThrow(/https/);
+    expect(() => parseUpstream('http://api.example', { noKey: true })).toThrow(/https/);
+    expect(() => parseUpstream('http://192.168.1.5:8000', { noKey: true, fromEnv: true })).toThrow(/loopback/);
   });
 
   it('redaction: known secrets, credential-looking JSON fields and generic patterns', () => {
