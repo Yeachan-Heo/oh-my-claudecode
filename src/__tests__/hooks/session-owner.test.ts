@@ -11,7 +11,16 @@ import {
   ownershipMode,
   releaseSession,
   resolveHostPid,
+  sessionOwnerProbeMs,
 } from '../../../scripts/lib/session-owner.mjs';
+
+describe('sessionOwnerProbeMs', () => {
+  it('gives the identity probe more time on Windows, where PowerShell starts slowly', () => {
+    expect(sessionOwnerProbeMs('win32')).toBe(3000);
+    expect(sessionOwnerProbeMs('linux')).toBe(500);
+    expect(sessionOwnerProbeMs('darwin')).toBe(500);
+  });
+});
 
 const OWNER_MODULE = fileURLToPath(new URL('../../../scripts/lib/session-owner.mjs', import.meta.url));
 const OCCUPANCY_MODULE = fileURLToPath(new URL('../../../scripts/lib/cache-occupancy.mjs', import.meta.url));

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { appendCoordinatorEvent } from '../../../scripts/lib/coordinator-events.mjs';
 import { deliverWebhookEvents, seedWebhookCursors } from '../webhook.js';
 
@@ -68,10 +68,35 @@ describe('webhook delivery', () => {
     appendCoordinatorEvent(key, { type: 'status', session_id: 's', note: 'old-1' });
     appendCoordinatorEvent(key, { type: 'status', session_id: 's', note: 'old-2' });
     received = [];
-    seedWebhookCursors(url, [key]);
+    await seedWebhookCursors(url, [key]);
     expect(await deliverWebhookEvents(url, [key])).toBe(0);
     appendCoordinatorEvent(key, { type: 'status', session_id: 's', note: 'new' });
     expect(await deliverWebhookEvents(url, [key])).toBe(1);
     expect(received.map((row) => row.note)).toEqual(['new']);
+  });
+
+  it('two server processes on one state directory post each row once', async () => {
+    const key = 'webhook-two-processes';
+    appendCoordinatorEvent(key, { type: 'status', session_id: 's', note: 'p-1' });
+    appendCoordinatorEvent(key, { type: 'status', session_id: 's', note: 'p-2' });
+    appendCoordinatorEvent(key, { type: 'status', session_id: 's', note: 'p-3' });
+    // A fresh module instance has its own in-process run guard, as a second server process would have.
+    vi.resetModules();
+    const otherProcess = await import('../webhook.js');
+    received = [];
+    replyDelayMs = 200;
+    try {
+      const [first, second] = await Promise.all([
+        deliverWebhookEvents(url, [key]),
+        otherProcess.deliverWebhookEvents(url, [key]),
+      ]);
+      expect(first + second).toBe(3);
+      expect(received.map((row) => row.note).sort()).toEqual(['p-1', 'p-2', 'p-3']);
+      // The body carries the event id, so a receiver can skip a repeat after a crash between the post and the position write.
+      expect(received.every((row) => typeof row.event_id === 'string')).toBe(true);
+      expect(new Set(received.map((row) => row.event_id)).size).toBe(3);
+    } finally {
+      replyDelayMs = 0;
+    }
   });
 });

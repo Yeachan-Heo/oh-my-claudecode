@@ -59,7 +59,7 @@ export function getUnifiedMcpRegistryPath(): string {
   return process.env.OMC_MCP_REGISTRY_PATH?.trim() || getGlobalOmcConfigPath('mcp-registry.json');
 }
 
-function getUnifiedMcpRegistryStatePath(): string {
+export function getUnifiedMcpRegistryStatePath(): string {
   return getGlobalOmcStatePath('mcp-registry-state.json');
 }
 
@@ -1431,44 +1431,6 @@ export function syncUnifiedMcpRegistryTargets(
   };
 }
 
-/**
- * The unified registry as the next sync reads it: the registry file when it
- * exists, otherwise the Claude MCP servers the first sync would bootstrap from.
- */
-export function readUnifiedMcpRegistry(): UnifiedMcpRegistry {
-  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
-    if (existsSync(registryPath)) {
-      return loadRegistryFromDisk(registryPath);
-    }
-  }
-  return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
-}
-
-/**
- * readUnifiedMcpRegistry for a caller that writes the registry back: a registry file that exists but is not valid JSON
- * throws, so the file is never replaced by the servers of one import.
- */
-export function readUnifiedMcpRegistryStrict(): UnifiedMcpRegistry {
-  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
-    if (existsSync(registryPath)) {
-      const parsed: unknown = JSON.parse(readFileSync(registryPath, 'utf-8'));
-      // Valid JSON that is not an object (`[]`, `null`) is as much a bad registry file as invalid JSON.
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error(`Expected a JSON object in ${registryPath}`);
-      }
-      return normalizeRegistry(parsed);
-    }
-  }
-  return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
-}
-
-/** Writes the unified registry file atomically; `syncUnifiedMcpRegistryTargets` applies it to the hosts. */
-export function writeUnifiedMcpRegistry(registry: UnifiedMcpRegistry): void {
-  const registryPath = getUnifiedMcpRegistryPath();
-  ensureParentDir(registryPath);
-  atomicWriteJsonSync(registryPath, registry);
-}
-
 /** The registry entry with this name, as the registry file holds it, or undefined when there is none. */
 export function getUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistryEntry | undefined {
   const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
@@ -1545,6 +1507,44 @@ export function findUnifiedMcpEntryLocations(name: string): UnifiedMcpEntryLocat
   return locations;
 }
 
+/**
+ * The unified registry as the next sync reads it: the registry file when it
+ * exists, otherwise the Claude MCP servers the first sync would bootstrap from.
+ */
+export function readUnifiedMcpRegistry(): UnifiedMcpRegistry {
+  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
+    if (existsSync(registryPath)) {
+      return loadRegistryFromDisk(registryPath);
+    }
+  }
+  return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
+}
+
+/**
+ * readUnifiedMcpRegistry for a caller that writes the registry back: a registry file that exists but is not valid JSON
+ * throws, so the file is never replaced by the servers of one import.
+ */
+export function readUnifiedMcpRegistryStrict(): UnifiedMcpRegistry {
+  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
+    if (existsSync(registryPath)) {
+      const parsed: unknown = JSON.parse(readFileSync(registryPath, 'utf-8'));
+      // Valid JSON that is not an object (`[]`, `null`) is as much a bad registry file as invalid JSON.
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`Expected a JSON object in ${registryPath}`);
+      }
+      return normalizeRegistry(parsed);
+    }
+  }
+  return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
+}
+
+/** Writes the unified registry file atomically; `syncUnifiedMcpRegistryTargets` applies it to the hosts. */
+export function writeUnifiedMcpRegistry(registry: UnifiedMcpRegistry): void {
+  const registryPath = getUnifiedMcpRegistryPath();
+  ensureParentDir(registryPath);
+  atomicWriteJsonSync(registryPath, registry);
+}
+
 function readJsonObject(path: string): Record<string, unknown> {
   if (!existsSync(path)) {
     return {};
@@ -1580,7 +1580,7 @@ function isReadableClaudeConfig(path: string): boolean {
 }
 
 // The same first-existing lookup that loadOrBootstrapRegistry uses, so sync and inspect read the same file.
-function findExistingUnifiedMcpRegistryPath(): string | undefined {
+export function findExistingUnifiedMcpRegistryPath(): string | undefined {
   return getUnifiedMcpRegistryPathCandidates().find(candidate => existsSync(candidate));
 }
 

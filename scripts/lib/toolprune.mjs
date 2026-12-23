@@ -123,14 +123,35 @@ export function toolPruneMode(env = process.env) {
   return value === 'propose' || value === 'apply' ? value : 'off';
 }
 
-/**
- * The project key that a session's statistics and deny rules belong to: the project root (see projectRootOf) of
- * CLAUDE_PROJECT_DIR when Claude Code sets it (hooks), else of the working directory of the Claude Code process (CLAUDE_PID,
- * see claudeProcessDir), else of `directory`. The Bash tool gets CLAUDE_PID but not CLAUDE_PROJECT_DIR, and a `cd` moves the
- * directory of a call but not the one of that process.
- */
+// The directory the session started in: CLAUDE_PROJECT_DIR when Claude Code sets it (hooks), else the working directory of the
+// Claude Code process (CLAUDE_PID, see claudeProcessDir), else `directory`. The Bash tool gets CLAUDE_PID but not
+// CLAUDE_PROJECT_DIR, and a `cd` moves the directory of a call but not the one of that process.
+function sessionStartDir(directory, env) {
+  const start = env.CLAUDE_PROJECT_DIR || claudeProcessDir(env) || directory;
+  return typeof start === 'string' && start !== '' ? start : process.cwd();
+}
+
+/** The project key of the session statistics: the project root (see projectRootOf) of the session start directory. */
 export function toolPruneProjectKey(directory, env = process.env) {
-  return projectRootOf(env.CLAUDE_PROJECT_DIR || claudeProcessDir(env) || directory);
+  return projectRootOf(sessionStartDir(directory, env));
+}
+
+/**
+ * The directory whose .claude/settings.local.json and .omc/state/toolprune.json hold the rules of this session: the session
+ * start directory itself, not its project root. Claude Code reads the project settings of the directory it started in, so a
+ * rule written to a workspace or repository root above it would not reach the session.
+ */
+export function toolPruneSettingsDir(directory, env = process.env) {
+  return realpathOr(resolve(sessionStartDir(directory, env)));
+}
+
+/**
+ * The directories where restore looks for the rules this module added: the settings directory, and its project root, where
+ * earlier versions wrote them.
+ */
+export function toolPruneRestoreDirs(directory, env = process.env) {
+  const settingsDir = toolPruneSettingsDir(directory, env);
+  return [...new Set([settingsDir, projectRootOf(settingsDir)])];
 }
 
 // The working directory of the Claude Code process named by CLAUDE_PID (Linux procfs only); null when it is not known.
@@ -300,8 +321,22 @@ export function applyTools(projectDir, tools) {
   }
 }
 
-/** Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. */
-export function restoreTools(projectDir) {
+/**
+ * Removes only the deny rules this module added, then forgets them, in each directory given. Rules the user wrote stay.
+ * Returns { ok, removed }, or { ok: false, message, removed } at the first directory that cannot be restored: removed holds the
+ * rules taken out of the directories before it, and the message names that directory.
+ */
+export function restoreTools(projectDirs) {
+  const removed = [];
+  for (const projectDir of projectDirs) {
+    const result = restoreToolsIn(projectDir);
+    if (!result.ok) return { ok: false, message: `${projectDir}: ${result.message}`, removed };
+    removed.push(...result.removed);
+  }
+  return { ok: true, removed };
+}
+
+function restoreToolsIn(projectDir) {
   try {
     const owned = readOwned(projectDir);
     if (!owned.ok) return owned;
@@ -336,7 +371,7 @@ export function applyToolPruneAtSessionStart(directory, { env = process.env, sta
   if (!quietCheck(stats, project, { quietMinutes: thresholds.quietMinutes, nowSec }).ok) return null;
   const proposal = proposeTools(stats, project, thresholds);
   if (proposal.length === 0) return null;
-  const result = applyTools(project, proposal);
+  const result = applyTools(toolPruneSettingsDir(directory, env), proposal);
   if (!result.ok || result.added.length === 0) return null;
   return `[OMC] Tool pruning removed ${result.added.length} unused tool(s) from permissions.deny in .claude/settings.local.json. Undo with: omc toolprune restore (keep it undone by unsetting OMC_TOOLPRUNE)`;
 }
