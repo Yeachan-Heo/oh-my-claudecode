@@ -138,6 +138,19 @@ describe("loadConfig() — named model profiles", () => {
     expect(loadConfig(tempDir).team?.roleRouting?.executor?.model).toBe("opus");
   });
 
+  it("drops the account of a role that the profile moves to another provider", () => {
+    writeUser(JSON.stringify({
+      team: {
+        accounts: [{ id: "work", type: "cli", key: { dir: join(tempDir, "codex") } }],
+        roleRouting: { executor: { provider: "codex", account: "work" } },
+      },
+      modelProfiles: { eco: { team: { roleRouting: { executor: { provider: "claude" } } } } },
+    }));
+    process.env.OMC_MODEL_PROFILE = "eco";
+
+    expect(loadConfig(tempDir).team?.roleRouting?.executor).toEqual({ provider: "claude" });
+  });
+
   it("does not hand a profile model to agents that inherit the session model", () => {
     writeUser(JSON.stringify({
       modelProfiles: { eco: { agents: { executor: { model: "haiku" } } } },

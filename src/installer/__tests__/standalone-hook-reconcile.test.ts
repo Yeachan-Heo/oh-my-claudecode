@@ -62,7 +62,12 @@ const STANDALONE_HOOK_LIB_FILES = [
   'beads-detect.mjs',
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
+  'completion-claim.mjs',
   'config-dir.mjs',
+  'end-gates.mjs',
+  'finalize-config.mjs',
+  'finalize-receipts.mjs',
+  'finalize-verdict.mjs',
   'kernel-path.mjs',
   'effect-accept.mjs',
   'effect-guard.mjs',
@@ -70,6 +75,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'patch-targets.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
+  'regular-file.mjs',
   'session-guard.mjs',
   'shell-options.mjs',
   'shell-parse.mjs',
@@ -198,6 +204,9 @@ describe('install() standalone hook reconciliation', () => {
             CLAUDE_PLUGIN_ROOT: '',
             OMC_STATE_DIR: '',
             OMC_NOTIFY: '0',
+            // A detached update-cache refresh would write under CLAUDE_CONFIG_DIR after the hook returns, racing afterEach's
+            // rmSync. The guard OMC_HOOK_BACKGROUND_CHILD=1 is the existing way to stop that spawn; the test does not need it.
+            OMC_HOOK_BACKGROUND_CHILD: '1',
             ...extraEnv,
           },
         },
@@ -228,7 +237,7 @@ describe('install() standalone hook reconciliation', () => {
     }
   });
 
-  it('installs every ./lib helper that a shipped hook template imports', async () => {
+  it('installs every ./lib helper that a shipped hook template imports, directly or through another helper', async () => {
     const { install } = await loadInstaller();
     const result = install({
       force: true,
@@ -247,7 +256,21 @@ describe('install() standalone hook reconciliation', () => {
     }
 
     expect(importedHelpers.size).toBeGreaterThan(0);
-    for (const filename of importedHelpers) {
+    // A helper imports other helpers (work-context.mjs imports regular-file.mjs): the closure is what the hook needs at run time.
+    const pending = [...importedHelpers];
+    const closure = new Set<string>();
+    while (pending.length > 0) {
+      const filename = pending.pop()!;
+      if (closure.has(filename)) continue;
+      closure.add(filename);
+      const source = join(process.cwd(), 'scripts', 'lib', filename);
+      if (!existsSync(source)) continue; // state-lock.mjs is a bridge written by the installer, not a scripts/lib file
+      for (const match of readFileSync(source, 'utf-8').matchAll(/from\s+['"]\.\/([^'"]+)['"]/g)) {
+        pending.push(match[1]);
+      }
+    }
+    expect(closure.has('regular-file.mjs')).toBe(true);
+    for (const filename of closure) {
       expect(existsSync(join(testClaudeDir, 'hooks', 'lib', filename)), filename).toBe(true);
     }
   });
