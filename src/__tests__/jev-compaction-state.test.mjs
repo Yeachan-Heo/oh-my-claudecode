@@ -20,6 +20,7 @@ import {
   sweepPastes,
 } from '../../scripts/lib/jev-compaction-state.mjs';
 import * as writers from '../../scripts/lib/context-text-sanitize.mjs';
+import { maskedCallData } from '../../scripts/lib/secret-literals.mjs';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
@@ -42,6 +43,53 @@ function spoolRecord(spool, sid, record, ageMs = 0) {
   return name;
 }
 const logRows = (log) => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+
+// A made-up value that matches no credential pattern: only the stored-literal masking can hide it.
+const STORED_SECRET = 'SEKRET-TESTOWY-7f3a9c2e';
+
+describe('maskedCallData: the call text with the stored secret literals masked', () => {
+  it('returns the input itself when the store holds no secret', () => {
+    const data = { session_id: 's1', tool_name: 'Bash', tool_input: { command: 'ls' } };
+    expect(maskedCallData(data, [])).toBe(data);
+  });
+
+  it('masks the values and the keys of the call text, and leaves the identifiers alone', () => {
+    const data = maskedCallData({
+      session_id: 's1', tool_name: 'Bash',
+      tool_input: { command: `echo ${STORED_SECRET}`, [STORED_SECRET]: 1 },
+      tool_response: { stdout: `out ${STORED_SECRET}` },
+      error: `err ${STORED_SECRET}`,
+    }, [STORED_SECRET]);
+    expect(JSON.stringify(data)).not.toContain(STORED_SECRET);
+    expect(data.session_id).toBe('s1');
+    expect(data.tool_name).toBe('Bash');
+  });
+
+  it('masks a string response before its first line is taken', () => {
+    const data = maskedCallData({ tool_response: `ok ${STORED_SECRET}\nnext` }, [STORED_SECRET]);
+    expect(data.tool_response.split('\n', 1)[0]).not.toContain(STORED_SECRET);
+  });
+});
+
+describe('jev-compaction-state: a stored secret never reaches the registry through a masked call', () => {
+  it('keeps a stored secret out of a git command', () => {
+    const { env, sid } = setup();
+    const data = maskedCallData({ session_id: sid, tool_name: 'Bash', tool_input: { command: `git commit -m "note ${STORED_SECRET}"` } }, [STORED_SECRET]);
+    recordCompactionState('post', data, env);
+    const text = readFileSync(registryPath(sid, undefined, env), 'utf8');
+    expect(text).toContain('git commit');
+    expect(text).not.toContain(STORED_SECRET);
+  });
+
+  it('keeps a stored secret out of the error and the command of a failed call', () => {
+    const { env, sid } = setup();
+    const data = maskedCallData({ session_id: sid, tool_name: 'Bash', tool_input: { command: `curl -H "X-Key: ${STORED_SECRET}" https://x.test` }, error: `auth failed for ${STORED_SECRET}` }, [STORED_SECRET]);
+    recordCompactionState('failure', data, env);
+    const text = readFileSync(registryPath(sid, undefined, env), 'utf8');
+    expect(text).toContain('auth failed');
+    expect(text).not.toContain(STORED_SECRET);
+  });
+});
 
 describe('jev-compaction-state: secret masking keeps commit hashes in the registry', () => {
   it('masks a 40-character hex string in general text but keeps it in the git lines of the registry', () => {
