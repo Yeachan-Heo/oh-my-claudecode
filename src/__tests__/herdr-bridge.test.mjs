@@ -20,6 +20,19 @@ const SCRIPTS_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..
 // The hook entry point's seq lock limits (scripts/lib/herdr-bridge.mjs HOOK_SEQ_LOCK).
 const HOOK_LOCK_FOR_TEST = { attempts: 3, busyTimeoutMs: 20, processProbeTimeoutMs: 50, overallTimeoutMs: 100 };
 const REPORT_SCRIPT = join(SCRIPTS_DIR, 'herdr-report.mjs');
+// The reasons herdr-bridge.mjs gives when a lock was busy and no report was sent (SEQ_LOCK_BUSY_REASON, AUTHORITY_LOCK_BUSY_REASON).
+const LOCK_BUSY_REASONS = ['seq lock busy: no report sent', 'authority lock busy: no report sent'];
+// herdr-report.mjs prints nothing when it skips a report, so this script runs the same call and writes the outcome to stdout:
+// the skip reason is the only proof that a missing report was blocked by a busy lock.
+const BRIDGE_URL = pathToFileURL(join(SCRIPTS_DIR, 'lib', 'herdr-bridge.mjs')).href;
+const OUTCOME_SCRIPT = [
+  `import { reportHerdrLifecycle, STANDALONE_TRANSPORT_TIMEOUT_MS } from ${JSON.stringify(BRIDGE_URL)};`,
+  'const chunks = [];',
+  'for await (const chunk of process.stdin) chunks.push(chunk);',
+  'const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));',
+  'const outcome = await reportHerdrLifecycle(data.hook_event_name, data, process.env, { timeoutMs: STANDALONE_TRANSPORT_TIMEOUT_MS });',
+  'process.stdout.write(JSON.stringify(outcome));',
+].join('\n');
 const PANE_ENV = { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', OMC_HERDR_BRIDGE: '1' };
 const HOOK_TEST_TIMEOUT_MS = 60_000;
 
@@ -224,28 +237,50 @@ describe('herdr lifecycle bridge: CLI transport', () => {
     expect(persisted.seq).toBeGreaterThanOrEqual(started);
   });
 
-  it('gives 20 concurrent hook processes 20 distinct seq values', async () => {
+  it('gives each of 20 concurrent hook processes a distinct seq or a recorded lock-busy skip', async () => {
     const stateDir = join(dir, 'state-dir');
     const previous = process.env.OMC_STATE_DIR;
     process.env.OMC_STATE_DIR = stateDir;
+    let results;
     try {
-      const children = Array.from({ length: 20 }, () => new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [REPORT_SCRIPT], {
+      results = await Promise.all(Array.from({ length: 20 }, () => new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', OUTCOME_SCRIPT], {
           cwd: dir,
           env: isolatedEnv({ ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_STATE_DIR: stateDir }),
         });
+        let stdout = '';
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
         child.on('error', reject);
-        child.on('exit', (code) => resolve(code));
+        child.on('close', (code) => {
+          try {
+            resolve({ code, outcome: JSON.parse(stdout) });
+          } catch (error) {
+            reject(error);
+          }
+        });
         child.stdin.end(JSON.stringify({ hook_event_name: 'Notification', notification_type: 'permission_prompt', cwd: dir }));
-      }));
-      expect(await Promise.all(children)).toEqual(Array(20).fill(0));
+      })));
     } finally {
       if (previous === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = previous;
     }
+    expect(results.map((result) => result.code)).toEqual(Array(20).fill(0));
+    const sent = [];
+    for (const { outcome } of results) {
+      if (outcome.skipped) {
+        expect(LOCK_BUSY_REASONS).toContain(outcome.reason);
+      } else {
+        expect(outcome).toMatchObject({ attempted: true, ok: true });
+        sent.push(outcome.seq);
+      }
+    }
+    // The fake Herdr binary logs one line per report that reached it; a run where every report was skipped fails here.
+    expect(sent.length).toBeGreaterThan(0);
     const seqs = readSeqs();
-    expect(seqs).toHaveLength(20);
-    expect(new Set(seqs).size).toBe(20);
+    expect(seqs).toHaveLength(sent.length);
+    expect([...seqs].sort((a, b) => a - b)).toEqual([...sent].sort((a, b) => a - b));
+    expect(new Set(seqs).size).toBe(seqs.length);
   }, 60_000);
 
   it('keeps a developer pane socket out of the concurrent report processes', async () => {
