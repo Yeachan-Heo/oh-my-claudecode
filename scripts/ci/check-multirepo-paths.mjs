@@ -81,6 +81,8 @@ const GLOBAL_FIRST_ARG_PATTERNS = [
   /^(?:path\.)?join\(\s*getClaudeConfigDir\(\)\s*,/,
   /^(?:path\.)?join\(\s*CLAUDE_CONFIG_DIR\s*,/,
   /^(?:path\.)?join\(\s*configDir\s*,/,
+  // A local env-aware mirror of getUserHomeDir(): a per-user home, never the workspace.
+  /^(?:path\.)?join\(\s*userHomeDir\(\s*env\s*\)\s*,/,
 ];
 // Hook scripts that honor USERPROFILE/HOME mirror getGlobalOmcConfigCandidates()
 // and resolve the home directory into a local `home` first. Accept that name
