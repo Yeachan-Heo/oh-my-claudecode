@@ -20,6 +20,7 @@ export const HOOK_EVENTS = [
   'SessionStart',
   'PreToolUse',
   'PermissionRequest',
+  'Notification',
   'PostToolUse',
   'PostToolUseFailure',
   'SubagentStart',
