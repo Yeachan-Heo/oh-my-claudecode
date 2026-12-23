@@ -1,6 +1,6 @@
 /**
  * OMC_OFF_RECORD=1 and session ids. The PreToolUse hook refuses the egress tools by the session id of its own input, not by
- * CLAUDE_CODE_SESSION_ID. The launcher sets its session id before its Jev query. A crash row of an off-record session is never
+ * CLAUDE_CODE_SESSION_ID. The launcher sets its session id before its Jev query. A crash row whose session id is marked is never
  * written, so the relay posts nothing. A prompt whose first line only resembles `omc: off-record` records nothing and says so.
  * Each case has a control with an unmarked session, so a case cannot pass because the path was never reached. Stub HTTP, no network.
  */
@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,8 +48,8 @@ afterAll(() => {
 });
 
 // The hook's output for an egress tool call, with the session of the hook input and the CLAUDE_CODE_SESSION_ID of the environment.
-function hookOutput(hookSession: string, envSession: string | undefined, tool: string): string {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+function hookOutput(hookSession: string, envSession: string | undefined, tool: string, extraEnv: NodeJS.ProcessEnv = {}): string {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
   if (envSession === undefined) delete env.CLAUDE_CODE_SESSION_ID;
   else env.CLAUDE_CODE_SESSION_ID = envSession;
   const input = JSON.stringify({ session_id: hookSession, tool_name: tool, tool_input: { path: "notes.txt" }, cwd: tmp });
@@ -63,6 +63,8 @@ describe("PreToolUse refusal of the egress tools follows the session of the hook
     "mcp__plugin_omc_t__artifact_publish",
     "mcp__plugin_omc_t__hindsight_retain",
     "mcp__plugin_omc_t__semantic_search",
+    "mcp__plugin_omc_t__acp_run",
+    "mcp__plugin_omc_t__effect_commit",
   ])("refuses %s when the hook input session is off-record, whatever CLAUDE_CODE_SESSION_ID says", (tool) => {
     expect(hookOutput(OFF, ON, tool)).toContain('"permissionDecision":"deny"');
   });
@@ -78,6 +80,66 @@ describe("PreToolUse refusal of the egress tools follows the session of the hook
   it("does not refuse a tool outside the egress list in the off-record session", () => {
     expect(hookOutput(OFF, OFF, "mcp__plugin_omc_t__state_read")).not.toContain('"permissionDecision":"deny"');
   });
+});
+
+const DENY = '"permissionDecision":"deny"';
+const SKIP = { OMC_SKIP_HOOKS: "pre-tool-use" };
+const TELEGRAM = "mcp__plugin_omc_t__telegram_send_file";
+
+describe("the refusal runs before the skip guard, and only with OMC_OFF_RECORD=1", () => {
+  it.each([TELEGRAM, "mcp__plugin_omc_t__acp_run", "mcp__plugin_omc_t__hindsight_recall"])("refuses %s in an off-record session when OMC_SKIP_HOOKS=pre-tool-use", (tool) => {
+    expect(hookOutput(OFF, ON, tool, SKIP)).toContain(DENY);
+  });
+
+  it("control: an unmarked session is not refused when the hook is skipped, and the hook answers", () => {
+    const out = hookOutput(ON, OFF, TELEGRAM, SKIP);
+    expect(out).not.toContain(DENY);
+    expect(out).toContain('"continue":true');
+  });
+
+  it("without OMC_OFF_RECORD=1 a skipped hook refuses nothing", () => {
+    expect(hookOutput(OFF, ON, TELEGRAM, { ...SKIP, OMC_OFF_RECORD: "" })).not.toContain(DENY);
+  });
+
+  it("DISABLE_OMC=1 switches the hook off completely, so an off-record session is not refused", () => {
+    expect(hookOutput(OFF, ON, TELEGRAM, { DISABLE_OMC: "1" })).not.toContain(DENY);
+  });
+
+  it("a marker that cannot be read leaves the call allowed and the hook answers", () => {
+    const blocked = join(tmp, "not-a-dir");
+    writeFileSync(blocked, "");
+    const out = hookOutput(OFF, ON, TELEGRAM, { OMC_JEV_LOG_DIR: join(blocked, "jev") });
+    expect(out).not.toContain(DENY);
+    expect(out).toContain('"continue":true');
+  });
+});
+
+describe("run.cjs passes the payload's session to the crash journal (worker path, as a process)", () => {
+  // A copy of the plugin root whose trusted pre-tool-enforcer.mjs crashes: run.cjs then runs it as its worker, with the manifest of the copied hooks.json.
+  let plugin: string;
+  beforeAll(() => {
+    plugin = join(tmp, "plugin");
+    cpSync(join(PROJECT_ROOT, "hooks"), join(plugin, "hooks"), { recursive: true });
+    cpSync(join(PROJECT_ROOT, "scripts"), join(plugin, "scripts"), { recursive: true });
+    writeFileSync(join(plugin, "scripts", "pre-tool-enforcer.mjs"), 'throw new Error("boom");\n');
+  });
+
+  // Returns the crash journal of one run: the session in the payload, the session in the environment.
+  function crashJournal(payloadSession: string, envSession: string): string {
+    const dir = join(tmp, `crash-run-${Math.random().toString(36).slice(2)}`);
+    const env = { ...process.env, CLAUDE_PLUGIN_ROOT: plugin, OMC_CRASH_LOG: "1", OMC_CRASH_LOG_DIR: dir, OMC_OFF_RECORD: "1", OMC_JEV_LOG_DIR: logDir, HOME: home, CLAUDE_CODE_SESSION_ID: envSession } as NodeJS.ProcessEnv;
+    const input = JSON.stringify({ session_id: payloadSession, tool_name: "Bash", tool_input: {}, cwd: tmp });
+    spawnSync(process.execPath, [join(plugin, "scripts", "run.cjs"), join(plugin, "scripts", "pre-tool-enforcer.mjs")], { input, env, cwd: tmp, encoding: "utf8", timeout: 60_000 });
+    return join(dir, "crashes.jsonl");
+  }
+
+  it("writes no row for an off-record session named in the payload, though the environment names another session", () => {
+    expect(existsSync(crashJournal(OFF, ON))).toBe(false);
+  }, 60_000);
+
+  it("control: writes a row for an unmarked session named in the payload, though the environment names an off-record one", () => {
+    expect(existsSync(crashJournal(ON, OFF))).toBe(true);
+  }, 60_000);
 });
 
 describe("launcher sets its session id before the Jev query", () => {
@@ -177,4 +239,32 @@ describe("a prompt that only resembles the off-record command", () => {
   ])("first line %j is a near miss: %s", (prompt, expected) => {
     expect(offRecordNearMiss(prompt)).toBe(expected);
   });
+});
+
+describe("keyword-detector answers a near miss as a process", () => {
+  // The hook's stdout, with the session of the payload. The environment has the switch on and no other session.
+  function detect(sessionId: string, prompt: string): string {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, OMC_JEV_LOG_DIR: logDir, OMC_OFF_RECORD: "1" };
+    delete env.CLAUDE_CODE_SESSION_ID;
+    delete env.DISABLE_OMC;
+    delete env.OMC_SKIP_HOOKS;
+    const input = JSON.stringify({ session_id: sessionId, prompt, cwd: tmp });
+    return spawnSync(process.execPath, [join(PROJECT_ROOT, "scripts", "keyword-detector.mjs")], { input, env, cwd: tmp, encoding: "utf8", timeout: 60_000 }).stdout;
+  }
+
+  it("says that the switch did not start in an on-record session", () => {
+    expect(detect(ON, "omc: off-record.")).toContain("did not start");
+  }, 60_000);
+
+  it("says that an already off-record session stays off-record", () => {
+    const out = detect(OFF, "omc: off-record.");
+    expect(out).toContain("stays so");
+    expect(out).not.toContain("still sends as usual");
+  }, 60_000);
+
+  it("control: the exact command switches the session off-record and gets no near-miss notice", () => {
+    const out = detect("s-cmd", "omc: off-record");
+    expect(out).not.toContain("did not start");
+    expect(existsSync(join(logDir, "off-record", "s-cmd"))).toBe(true);
+  }, 60_000);
 });

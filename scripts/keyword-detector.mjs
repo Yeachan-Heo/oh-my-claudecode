@@ -36,7 +36,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
-import { offRecordCommand, offRecordNearMiss, setOffRecord } from './lib/off-record-gate.mjs';
+import { offRecordCommand, offRecordMarkedSync, offRecordNearMiss, setOffRecord } from './lib/off-record-gate.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
@@ -2344,11 +2344,13 @@ let finishPlanAttestationNotice = null;
  * nothing else. It is shown once. Returns the function that prints it when nothing else was printed.
  */
 const OFF_RECORD_NOT_STARTED = 'omc: off-record did not start: this session still sends as usual. Off-record needs OMC_OFF_RECORD=1 and a session id.';
+// A near miss of the command in a session that is already off-record: nothing changes, and the session stays off-record.
+const OFF_RECORD_NEAR_MISS_STAYS = 'omc: off-record was not read as the command (the first line must be exactly `omc: off-record`). This session is already off-record and stays so.';
 let finishOffRecordNotice = null;
 
-function attachOffRecordNotice() {
+function attachOffRecordNotice(text = OFF_RECORD_NOT_STARTED) {
   const print = console.log.bind(console);
-  let pending = OFF_RECORD_NOT_STARTED;
+  let pending = text;
   console.log = (...args) => {
     if (pending && typeof args[0] === 'string') {
       let output = null;
@@ -2479,7 +2481,7 @@ async function main() {
     // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
     const recordCommand = offRecordCommand(prompt);
     // A near miss of the command (`omc: off-record.`) records nothing, so it is said out loud like an off command that recorded nothing.
-    if (offRecordNearMiss(prompt)) finishOffRecordNotice = attachOffRecordNotice();
+    if (offRecordNearMiss(prompt)) finishOffRecordNotice = attachOffRecordNotice(offRecordMarkedSync(sessionId) ? OFF_RECORD_NEAR_MISS_STAYS : OFF_RECORD_NOT_STARTED);
     if (recordCommand) {
       let recorded = false;
       try {
