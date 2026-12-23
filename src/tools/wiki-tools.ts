@@ -29,7 +29,6 @@ import {
   findMemoryDoc,
   memoryIndexEnabled,
   memoryScopes,
-  openMemoryIndex,
   searchMemoryWiki,
   type MemoryMatchMode,
 } from '../hooks/wiki/memory-index.js';
@@ -130,15 +129,9 @@ function notRetainedNote(root: string, args: WikiTimeArgs): string {
   return names.length === 0 ? '' : `\n\nNot retained at this time, so not searched or listed: ${names.join(', ')}.`;
 }
 
-/** Searched-scope suffix for an index search with no hits: the number of indexed documents and the scopes read. */
-async function indexedSuffix(root: string): Promise<string> {
-  const store = await openMemoryIndex(root);
-  try {
-    const count = store.db.prepare('SELECT COUNT(*) AS n FROM documents').get() as { n: number };
-    return ` (searched ${count.n} indexed document${count.n === 1 ? '' : 's'} in scopes ${memoryScopes().join(', ')})`;
-  } finally {
-    store.close();
-  }
+/** Searched-scope suffix for an index search with no hits: the documents that passed the search filter, and the scopes read. */
+function indexedSuffix(searched: number): string {
+  return ` (searched ${searched} indexed document${searched === 1 ? '' : 's'} in scopes ${memoryScopes().join(', ')})`;
 }
 
 // ============================================================================
@@ -373,7 +366,7 @@ export const wikiQueryTool: ToolDefinition<{
 
       const pausedNote = search?.vectorPaused ? 'vector_paused: true\n\n' : '';
       if (matches.length === 0) {
-        const searched = search ? await indexedSuffix(root) : searchedSuffix(root, listPages(root).length);
+        const searched = search ? indexedSuffix(search.searched) : searchedSuffix(root, listPages(root).length);
         return {
           content: [{
             type: 'text' as const,
