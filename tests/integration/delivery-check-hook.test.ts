@@ -464,6 +464,7 @@ describe('delivery check hook', () => {
 
   it.each([
     ['a repeated ! alias, whose second use a first reading takes for the first', "git -c 'alias.p=!git push origin main' p && git commit -qm x && git -c 'alias.p=!git push origin main' p"],
+    ['the same ! alias under two different -C directories', "git -C /nonexistent-omc-a -c 'alias.p=!git push' p && git -C /nonexistent-omc-b -c 'alias.p=!git push' p"],
     ['a ! alias run under env -C', "env -C /nonexistent-omc-dir git -c 'alias.p=!git push' p origin main"],
     ['a ! alias run under env --chdir', "env --chdir=/nonexistent-omc-dir git -c 'alias.p=!git push' p origin main"],
     ['a ! alias of a merge', "git -c 'alias.m=!gh pr merge 7' m"],
