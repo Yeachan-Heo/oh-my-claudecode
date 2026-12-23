@@ -517,12 +517,23 @@ function runProcess(program, args, { cwd, env, timeoutMs }) {
   });
 }
 
+// The environment of one formatter run: this process's, with the entry's variables over it. Windows reads PATH under any key case, so an
+// entry that sets PATH replaces this process's PATH key of any case. Otherwise the child would hold two PATH keys and could read the
+// process PATH instead of the entry's.
+function childEnvironmentOf(environment) {
+  const env = { ...process.env };
+  if (process.platform === 'win32' && Object.keys(environment).some((key) => /^path$/i.test(key))) {
+    for (const key of Object.keys(env)) if (/^path$/i.test(key)) delete env[key];
+  }
+  return { ...env, ...environment };
+}
+
 // Runs one formatter and turns its result into the outcome of the formatter loop.
 async function runFormatter(plan, root, deadline) {
   const [program, ...args] = plan.argv;
   const result = await runProcess(program, args, {
     cwd: plan.cwd ?? root,
-    env: { ...process.env, ...plan.environment },
+    env: childEnvironmentOf(plan.environment),
     timeoutMs: timeoutWithin(FORMAT_TIMEOUT_MS, deadline),
   });
   if (result.error) return { ok: false, error: result.error };

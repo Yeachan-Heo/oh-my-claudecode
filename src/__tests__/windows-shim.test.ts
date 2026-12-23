@@ -202,6 +202,11 @@ describe('commandInvocation for a package bin shim on Windows', () => {
     expect(starter.commandInvocation(shim, ['a.ts'], { platform: 'win32', comspec: COMSPEC }).file).toBe(COMSPEC);
   });
 
+  it('starts an extensionless bin whose node shebang has a flag through cmd.exe', () => {
+    const { shim } = installBin(base, { name: 'tool', bin: { tool: './bin/tool' } }, 'bin/tool', '#!/usr/bin/env -S node --no-warnings\nprocess.exitCode = 0;\n');
+    expect(starter.commandInvocation(shim, ['a.ts'], { platform: 'win32', comspec: COMSPEC }).file).toBe(COMSPEC);
+  });
+
   it('reads a shim that names its script with %~dp0 through binScriptOf', () => {
     const { shim, script } = installBin(base, { name: 'prettier', bin: { prettier: './bin/prettier.cjs' } });
     write(shim, '@ECHO off\r\n"%~dp0\\..\\prettier\\bin\\prettier.cjs" %*\r\n');

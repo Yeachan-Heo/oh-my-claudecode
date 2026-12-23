@@ -105,6 +105,12 @@ function writeExecutable(path: string, body: string): void {
   chmodSync(path, 0o755);
 }
 
+// Puts a saved environment variable back. A variable that was unset is deleted: assigning undefined would store the text "undefined".
+function restoreEnv(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
 function editPayload(file: string, toolName: string = 'Edit') {
   return {
     hook_event_name: 'PostToolUse',
@@ -601,7 +607,8 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
   });
 
   // Windows: a .CMD tool from PATH starts through cmd.exe with its path quoted. A fake command processor records the arguments it gets.
-  it('starts a .CMD tool from PATH on Windows through cmd.exe, with its file path quoted', async () => {
+  // Skipped on real win32: the fake cmd.exe here is a sh script, which Windows cannot start. The real cmd.exe is in post-tool-formatter-windows.test.ts.
+  it.skipIf(process.platform === 'win32')('starts a .CMD tool from PATH on Windows through cmd.exe, with its file path quoted', async () => {
     const recorded = join(base, 'comspec-args.json');
     const comspec = join(base, 'fake-cmd');
     writeExecutable(comspec, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(recorded)}, JSON.stringify(process.argv.slice(2)));\n`);
@@ -621,12 +628,13 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
       expect(JSON.parse(readFileSync(recorded, 'utf8'))).toEqual(['/d', '/s', '/c', `""${join(binDir, 'gofmt.CMD')}" "-w" "${file}""`]);
     } finally {
       process.env.PATH = savedPath;
-      process.env.ComSpec = savedComSpec;
+      restoreEnv('ComSpec', savedComSpec);
     }
   });
 
   // Windows: a Composer bin is written as pint.bat, and ./vendor/bin/pint names it without the suffix.
-  it('starts a Composer pint.BAT on Windows, found from the relative command without its suffix', async () => {
+  // Skipped on real win32: the fake cmd.exe here is a sh script, which Windows cannot start.
+  it.skipIf(process.platform === 'win32')('starts a Composer pint.BAT on Windows, found from the relative command without its suffix', async () => {
     const recorded = join(base, 'comspec-args.json');
     const comspec = join(base, 'fake-cmd');
     writeExecutable(comspec, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(recorded)}, JSON.stringify(process.argv.slice(2)));\n`);
@@ -643,7 +651,7 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
       const file = realpathSync(join(proj, 'a.php'));
       expect(JSON.parse(readFileSync(recorded, 'utf8'))[3]).toBe(`""${join(realpathSync(proj), 'vendor', 'bin', 'pint.BAT')}" "${file}""`);
     } finally {
-      process.env.ComSpec = savedComSpec;
+      restoreEnv('ComSpec', savedComSpec);
     }
   });
 
@@ -668,12 +676,13 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
       expect(existsSync(recorded)).toBe(false);
     } finally {
       process.env.PATH = savedPath;
-      process.env.ComSpec = savedComSpec;
+      restoreEnv('ComSpec', savedComSpec);
     }
   });
 
   // Windows: a .CMD tool that exits non-zero reports its exit status and its error text.
-  it('reports a .CMD tool on Windows that exits non-zero, with its error text', async () => {
+  // Skipped on real win32: the fake cmd.exe here is a sh script, which Windows cannot start.
+  it.skipIf(process.platform === 'win32')('reports a .CMD tool on Windows that exits non-zero, with its error text', async () => {
     const comspec = join(base, 'fake-cmd');
     writeExecutable(comspec, `#!${process.execPath}\nprocess.stderr.write('boom\\n');\nprocess.exit(1);\n`);
     write(join(proj, 'a.go'), 'package  main\n');
@@ -690,12 +699,13 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
       });
     } finally {
       process.env.PATH = savedPath;
-      process.env.ComSpec = savedComSpec;
+      restoreEnv('ComSpec', savedComSpec);
     }
   });
 
   // Windows: a bare command of the user config is looked up on PATH, so its .CMD file is the program that starts through cmd.exe.
-  it('looks up a bare command of the user config on PATH on Windows, and starts its .CMD file', async () => {
+  // Skipped on real win32: the fake cmd.exe here is a sh script, which Windows cannot start.
+  it.skipIf(process.platform === 'win32')('looks up a bare command of the user config on PATH on Windows, and starts its .CMD file', async () => {
     const recorded = join(base, 'comspec-args.json');
     const comspec = join(base, 'fake-cmd');
     writeExecutable(comspec, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(recorded)}, JSON.stringify(process.argv.slice(2)));\n`);
@@ -716,12 +726,13 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
       expect(JSON.parse(readFileSync(recorded, 'utf8'))).toEqual(['/d', '/s', '/c', `""${join(binDir, 'mytool.CMD')}" "${file}""`]);
     } finally {
       process.env.PATH = savedPath;
-      process.env.ComSpec = savedComSpec;
+      restoreEnv('ComSpec', savedComSpec);
     }
   });
 
   // Windows: a bare command is looked up on the PATH its user config entry sets, not on the process PATH.
-  it('looks up a bare command on the PATH that its user config entry sets, on Windows', async () => {
+  // Skipped on real win32: the fake cmd.exe here is a sh script, which Windows cannot start.
+  it.skipIf(process.platform === 'win32')('looks up a bare command on the PATH that its user config entry sets, on Windows', async () => {
     const recorded = join(base, 'comspec-args.json');
     const comspec = join(base, 'fake-cmd');
     const entryDir = join(base, 'entry-bin');
@@ -744,12 +755,13 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
       expect(JSON.parse(readFileSync(recorded, 'utf8'))).toEqual(['/d', '/s', '/c', `""${join(entryDir, 'mytool.CMD')}" "${file}""`]);
     } finally {
       process.env.PATH = savedPath;
-      process.env.ComSpec = savedComSpec;
+      restoreEnv('ComSpec', savedComSpec);
     }
   });
 
   // Windows: a bare command named with its PATHEXT suffix, such as mytool.CMD, is found on PATH as it is.
-  it('finds a bare command that names its .CMD suffix on PATH, on Windows', async () => {
+  // Skipped on real win32: the fake cmd.exe here is a sh script, which Windows cannot start.
+  it.skipIf(process.platform === 'win32')('finds a bare command that names its .CMD suffix on PATH, on Windows', async () => {
     const recorded = join(base, 'comspec-args.json');
     const comspec = join(base, 'fake-cmd');
     writeExecutable(comspec, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(recorded)}, JSON.stringify(process.argv.slice(2)));\n`);
@@ -770,12 +782,13 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
       expect(JSON.parse(readFileSync(recorded, 'utf8'))).toEqual(['/d', '/s', '/c', `""${join(binDir, 'mytool.CMD')}" "${file}""`]);
     } finally {
       process.env.PATH = savedPath;
-      process.env.ComSpec = savedComSpec;
+      restoreEnv('ComSpec', savedComSpec);
     }
   });
 
   // Windows: beside gofmt.CMD sits the extensionless gofmt of the same tool. Only the .CMD file starts, so gofmt does not run.
-  it('starts gofmt.CMD on Windows, not the extensionless gofmt beside it', async () => {
+  // Skipped on real win32: the fake cmd.exe here is a sh script, which Windows cannot start.
+  it.skipIf(process.platform === 'win32')('starts gofmt.CMD on Windows, not the extensionless gofmt beside it', async () => {
     const recorded = join(base, 'comspec-args.json');
     const comspec = join(base, 'fake-cmd');
     writeExecutable(comspec, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(recorded)}, JSON.stringify(process.argv.slice(2)));\n`);
@@ -797,7 +810,7 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
       expect(readFileSync(join(proj, 'a.go'), 'utf8')).toBe('package  main\n');
     } finally {
       process.env.PATH = savedPath;
-      process.env.ComSpec = savedComSpec;
+      restoreEnv('ComSpec', savedComSpec);
     }
   });
 
