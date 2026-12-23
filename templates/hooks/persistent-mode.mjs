@@ -20,7 +20,7 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
-import { evaluateEndGates } from './lib/end-gates.mjs';
+import { DISCIPLINE_UNWRITTEN_MESSAGE, blockGoesOut, evaluateEndGates } from './lib/end-gates.mjs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -1578,8 +1578,8 @@ async function main() {
       // spends its counter when it goes out.
       const reentryEndGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true });
       if (reentryEndGate?.decision === "block") {
-        reentryEndGate.count();
-        console.log(JSON.stringify({ decision: "block", reason: reentryEndGate.reason }));
+        if (blockGoesOut(reentryEndGate)) console.log(JSON.stringify({ decision: "block", reason: reentryEndGate.reason }));
+        else console.log(JSON.stringify({ continue: true, suppressOutput: true, systemMessage: DISCIPLINE_UNWRITTEN_MESSAGE }));
         return;
       }
       console.log(JSON.stringify(reentryEndGate ?? { continue: true, suppressOutput: true }));
@@ -1918,11 +1918,13 @@ async function main() {
     }
 
     // Finalize gate: a completion claim needs valid finalize receipts for HEAD (no-op unless OMC_FINALIZE=1).
-    const endGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false });
+    let endGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false });
     if (endGate?.decision === "block") {
-      endGate.count();
-      console.log(JSON.stringify({ decision: "block", reason: endGate.reason }));
-      return;
+      if (blockGoesOut(endGate)) {
+        console.log(JSON.stringify({ decision: "block", reason: endGate.reason }));
+        return;
+      }
+      endGate = { continue: true, suppressOutput: true, systemMessage: DISCIPLINE_UNWRITTEN_MESSAGE };
     }
     // No blocking needed. A finalize release keeps its system message.
     console.log(JSON.stringify(endGate ?? { continue: true, suppressOutput: true }));

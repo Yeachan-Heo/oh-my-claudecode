@@ -6,6 +6,8 @@
 // calls it only when the block goes out. An ultragoal Stop whose block carries the finalize reason does not call the finalize
 // count(), but does call the discipline count(). A re-entrant Stop (stop_hook_active) is never blocked by the finalize gate:
 // it releases with a message. The discipline gate may block a re-entrant Stop; its counter bounds that block like any other.
+// A discipline block goes out only when its counter is written (blockGoesOut); otherwise the caller releases the Stop with
+// DISCIPLINE_UNWRITTEN_MESSAGE.
 import { Buffer } from 'node:buffer';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -114,6 +116,15 @@ function gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive })
       writeFileSync(gateFile, `${JSON.stringify({ head, blocks: blocks + 1 }, null, 2)}\n`);
     },
   };
+}
+
+/** The system message of a Stop released because the discipline counter cannot be written: no discipline block goes out. */
+export const DISCIPLINE_UNWRITTEN_MESSAGE = '[OMC DISCIPLINE] The discipline counter (state/sessions/<id>/discipline.json) cannot be written, so this Stop is released without a discipline block.';
+
+/** Spends the counter of a block that is about to go out. A discipline block goes out only when its counter was written. */
+export function blockGoesOut(block) {
+  const written = block.count();
+  return !block.discipline || written === true;
 }
 
 /**

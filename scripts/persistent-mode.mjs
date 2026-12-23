@@ -37,7 +37,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort, stopReasonValues } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
-import { evaluateEndGates } from "./lib/end-gates.mjs";
+import { DISCIPLINE_UNWRITTEN_MESSAGE, blockGoesOut, evaluateEndGates } from "./lib/end-gates.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -2190,8 +2190,8 @@ async function main() {
         ultragoalActive: reentryUltragoal.state?.active === true && !isUltragoalTerminalState(reentryUltragoal.state, omcRoot),
       });
       if (reentryEndGate?.decision === "block") {
-        reentryEndGate.count();
-        emit({ decision: "block", reason: reentryEndGate.reason });
+        if (blockGoesOut(reentryEndGate)) emit({ decision: "block", reason: reentryEndGate.reason });
+        else emit({ continue: true, suppressOutput: true, systemMessage: DISCIPLINE_UNWRITTEN_MESSAGE });
         return;
       }
       if (reentryEndGate) {
@@ -2450,22 +2450,32 @@ async function main() {
         // The finalize gate is read once for this Stop. Every exit of the ultragoal block goes through ultragoalRelease or the
         // block output below, so a completion claim is checked on the release paths too and no release message is replaced.
         const finalizeGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
-        const finalizeText = finalizeGate ? (finalizeGate.reason ?? finalizeGate.systemMessage) : "";
-        const finalizeBlocks = finalizeGate?.decision === "block";
+        let finalizeText = finalizeGate ? (finalizeGate.reason ?? finalizeGate.systemMessage) : "";
+        let finalizeBlocks = finalizeGate?.decision === "block";
         // An ultragoal block carries the finalize reason; it does not spend the finalize block budget, since the ultragoal blocks anyway.
         // A discipline reason carried the same way is a block that goes out, so it spends the discipline counter.
+        // A discipline block goes out only when its counter is written. When it is not, the block is dropped: its reason is not
+        // carried, and the ultragoal decides as it does without discipline.
+        const spendDiscipline = () => {
+          if (!finalizeGate.discipline || finalizeGate.count()) return true;
+          finalizeBlocks = false;
+          finalizeText = DISCIPLINE_UNWRITTEN_MESSAGE;
+          return false;
+        };
         const withFinalizeBlock = (reason) => {
-          if (!finalizeBlocks) return reason;
-          if (finalizeGate.discipline) finalizeGate.count();
+          if (!finalizeBlocks || !spendDiscipline()) return reason;
           return `${reason}\n${finalizeGate.reason}`;
         };
         // A hard release ends the Stop. A finalize block takes its place: no release row is written and no release text is sent.
+        // Returns false when the block does not go out (its discipline counter is not written): the caller releases instead.
         const finalizeBlock = () => {
-          finalizeGate.count();
+          if (!spendDiscipline()) return false;
+          if (!finalizeGate.discipline) finalizeGate.count();
           emit(stopBlockOutput(finalizeGate.reason));
+          return true;
         };
         const ultragoalRelease = (systemMessage) => {
-          if (finalizeBlocks) return finalizeBlock();
+          if (finalizeBlocks && finalizeBlock()) return;
           return emitStop({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined });
         };
         // A soft release (acknowledged blocked exit, human_blocked, background wait) is never a block: the finalize text goes to its system message.
@@ -2532,7 +2542,7 @@ async function main() {
             if (isProviderProcess()) {
               const newCountProvider = (ultragoal.state.reinforcement_count || 0) + 1;
               if (newCountProvider > maxReinforcements) {
-                if (finalizeBlocks) return finalizeBlock();
+                if (finalizeBlocks && finalizeBlock()) return;
                 writeStopReleaseRow({ action: "stop-step-limit", totalBlocks: totalBlocksAfter, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
                 writeStopEndRow("step-budget", totalBlocksAfter, sessionId, stateDir);
                 ultragoalRelease("[ULTRAGOAL] Stop released: the limit of " + maxReinforcements + " ultragoal reinforcements is exhausted (block " + newCountProvider + ").");
@@ -2547,7 +2557,7 @@ async function main() {
               emit(stopBlockOutput(withFinalizeBlock(`[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.`)));
               return;
             }
-            if (finalizeBlocks) return finalizeBlock();
+            if (finalizeBlocks && finalizeBlock()) return;
             writeStopReleaseRow({ action: "stop-progress-release", blocksWithoutProgress: blocksAfter, totalBlocks: totalBlocksAfter, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
             writeStopEndRow("step-budget", totalBlocksAfter, sessionId, stateDir);
             ultragoalRelease("[ULTRAGOAL] Stop released after " + blocksAfter + " Stop blocks without progress (threshold " + (MAX_BLOCKS_WITHOUT_PROGRESS + 1) + " blocks; progress condition: work-state hash and the calls between blocks).");
@@ -2556,7 +2566,7 @@ async function main() {
 
           const newCount = (ultragoal.state.reinforcement_count || 0) + 1;
           if (newCount > maxReinforcements) {
-            if (finalizeBlocks) return finalizeBlock();
+            if (finalizeBlocks && finalizeBlock()) return;
             writeStopReleaseRow({ action: "stop-step-limit", totalBlocks: progressState.totalBlocks, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
             writeStopEndRow("step-budget", progressState.totalBlocks, sessionId, stateDir);
             ultragoalRelease("[ULTRAGOAL] Stop released: the limit of " + maxReinforcements + " ultragoal reinforcements is exhausted (block " + newCount + ").");
@@ -2879,11 +2889,13 @@ async function main() {
     }
 
     // Finalize gate: a completion claim needs valid finalize receipts for HEAD (no-op unless OMC_FINALIZE=1).
-    const endGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false });
+    let endGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false });
     if (endGate?.decision === "block") {
-      endGate.count();
-      emit({ decision: "block", reason: endGate.reason });
-      return;
+      if (blockGoesOut(endGate)) {
+        emit({ decision: "block", reason: endGate.reason });
+        return;
+      }
+      endGate = { continue: true, suppressOutput: true, systemMessage: DISCIPLINE_UNWRITTEN_MESSAGE };
     }
 
     // No blocking needed. A finalize release keeps its system message; the idle notification and the learner hint still go out.

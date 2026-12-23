@@ -6,11 +6,11 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { evaluateEndGates } from '../../scripts/lib/end-gates.mjs';
+import { DISCIPLINE_UNWRITTEN_MESSAGE, evaluateEndGates } from '../../scripts/lib/end-gates.mjs';
 import { DISCIPLINE_DIRECTIVE, disciplineOn, isVerifyCommand, recordDisciplineEvent } from '../../scripts/lib/discipline.mjs';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
@@ -340,6 +340,58 @@ describe('Stop hook (persistent-mode.mjs) with discipline mode', () => {
     POST_EDIT(ON);
     const lines = runHook('persistent-mode.mjs', { hook_event_name: 'Stop', last_assistant_message: 'Fixed the bug.' }, ON).trim().split('\n').filter(Boolean);
     expect(JSON.parse(lines[lines.length - 1])).toMatchObject({ decision: 'block', reason: expect.stringContaining('Files were edited') });
+  });
+});
+
+describe('Stop hook discipline counter (persistent-mode.mjs and its standalone template)', () => {
+  // The standalone template loads its lib from ./lib: that is the installed shape, a copy of scripts/lib next to the template.
+  const installed = new Set<string>();
+  function installTemplate(): string {
+    const hooks = join(dir, 'hooks');
+    if (!installed.has(dir)) {
+      mkdirSync(hooks, { recursive: true });
+      cpSync(join(REPO, 'scripts', 'lib'), join(hooks, 'lib'), { recursive: true });
+      cpSync(join(REPO, 'templates', 'hooks', 'persistent-mode.mjs'), join(hooks, 'persistent-mode.mjs'));
+      installed.add(dir);
+    }
+    return join(hooks, 'persistent-mode.mjs');
+  }
+
+  /** One Stop of the hook in the project `ws` with a completion claim: the last JSON line it printed. */
+  function stopOutput(which: 'scripts' | 'template', payload: Record<string, unknown>): Record<string, unknown> {
+    const argv = which === 'scripts' ? [RUN_CJS, join('scripts', 'persistent-mode.mjs')] : [installTemplate()];
+    const run = spawnSync(process.execPath, argv, {
+      cwd: REPO,
+      encoding: 'utf8',
+      input: JSON.stringify({ session_id: SID, cwd: ws, hook_event_name: 'Stop', last_assistant_message: 'Fixed the bug.', ...payload }),
+      env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_JEV_QUIET: '1', ...ON },
+      timeout: CHILD_TIMEOUT_MS,
+    });
+    expect(run.error?.message ?? run.stderr, 'the hook ends cleanly').toBe('');
+    const lines = run.stdout.trim().split('\n').filter(Boolean);
+    return JSON.parse(lines[lines.length - 1]) as Record<string, unknown>;
+  }
+
+  it.each(['scripts', 'template'] as const)('%s: four Stops after one edit block three times and release the fourth', (which) => {
+    POST_EDIT(ON);
+    const decisions = [1, 2, 3, 4].map(() => stopOutput(which, {}).decision);
+    expect(decisions).toEqual(['block', 'block', 'block', undefined]);
+  });
+
+  it.each(['scripts', 'template'] as const)('%s: re-entrant Stops (stop_hook_active) share the counter and release the fourth', (which) => {
+    POST_EDIT(ON);
+    const decisions = [1, 2, 3, 4].map(() => stopOutput(which, { stop_hook_active: true }).decision);
+    expect(decisions).toEqual(['block', 'block', 'block', undefined]);
+  });
+
+  it.each(['scripts', 'template'] as const)('%s: a counter that cannot be written does not block and releases with a message', (which) => {
+    POST_EDIT(ON);
+    // A mutation lock that is not a lock: the state lock cannot be verified, so the counter write is refused.
+    writeFileSync(join(omcRootOfState(), 'state', 'sessions', SID, 'discipline.json.mutation.lock'), 'not a lock file');
+    const out = stopOutput(which, {});
+    expect(out.decision).toBeUndefined();
+    expect(String(out.systemMessage)).toContain(DISCIPLINE_UNWRITTEN_MESSAGE);
+    expect(readState().blocks).toBeUndefined();
   });
 });
 

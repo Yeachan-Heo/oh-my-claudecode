@@ -116,13 +116,22 @@ function readState(path) {
   return existsSync(path) ? readJson(path) : {};
 }
 
-/** Applies `change(state)` to the state file under its lock and writes the result atomically. */
+/**
+ * Applies `change(state)` to the state file under its lock and writes the result atomically. Returns true only when the write
+ * landed. withStateFileLockSync reports a lock it did not acquire by returning `{ acquired: false }`, not by throwing, so that
+ * result is checked here, and any error of the write is a failure too.
+ */
 function update(path, change) {
-  mkdirSync(dirname(path), { recursive: true });
-  withStateFileLockSync(path, () => {
-    const state = readState(path);
-    atomicWriteFileSync(path, `${JSON.stringify(change(state), null, 2)}\n`);
-  });
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const result = withStateFileLockSync(path, () => {
+      const state = readState(path);
+      atomicWriteFileSync(path, `${JSON.stringify(change(state), null, 2)}\n`);
+    });
+    return result.acquired === true;
+  } catch {
+    return false;
+  }
 }
 
 /** True for an edit of code: not a Markdown or text file, and not a file under `.omc`. */
@@ -149,8 +158,9 @@ export function recordDisciplineEvent(path, { toolName, command, filePath, faile
 /**
  * The Stop gate: a block when the last edit has no passing check after it and the message claims completion. After
  * MAX_BLOCKS_PER_EDIT blocks for one edit it releases the stop. Returns null when there is nothing to say. The block
- * does not spend its counter by itself: the caller calls `count()` when the block goes out as a block. A caller that
- * releases the Stop instead (a soft exit) does not call it, so the release spends nothing.
+ * does not spend its counter by itself: the caller calls `count()` when the block goes out as a block. `count()` returns true
+ * only when the counter was written; a block whose counter is not written must not go out. A caller that releases the Stop
+ * instead (a soft exit) does not call it, so the release spends nothing.
  */
 export function disciplineStopBlock(path, message) {
   const state = readState(path);
