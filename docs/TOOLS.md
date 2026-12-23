@@ -1360,7 +1360,7 @@ Splits a GIF inside the project into PNG frames, `frame-1.png`, `frame-2.png` an
 
 ## Info
 
-`omc_info` reports the harness state in one text: the OMC version and host, the state paths, the `OMC_*`, `ANTHROPIC_*` and `CLAUDE_*` variables that are set (a variable whose name contains `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `WEBHOOK` or `DSN` is shown as `<set>`, and a URL value has its user info and query string masked), the tool groups (`on`, `off` or `disabled`), the built-in tool surface, the custom tools, the permission mode of the session, the active modes, the hook conflicts and the LSP servers.
+`omc_info` reports the harness state in one text: the OMC version and host, the state paths, the `OMC_*`, `ANTHROPIC_*` and `CLAUDE_*` variables that are set (a variable whose name contains `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `WEBHOOK` or `DSN` is shown as `<set>`, and a URL value has its query string masked; a URL value with an @ in it shows only its scheme), the tool groups (`on`, `off` or `disabled`), the built-in tool surface, the custom tools, the permission mode of the session, the active modes, the hook conflicts and the LSP servers.
 
 It is registered only while `OMC_ENABLE_TOOLS` names the `info` group. The permission mode is read from the session named by `CLAUDE_CODE_SESSION_ID`, the variable the host gives the MCP server, as `agent_result` reads it. The PreToolUse hook records it for that session, and only while the hook's environment also names `info`. Without the variable the report says `unknown (no session id)`. After `/clear` the server keeps the session it started with, so the mode shown can belong to an earlier session.
 

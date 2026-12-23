@@ -161,29 +161,44 @@ describe('omc_info report', () => {
     const text = await report({ section: 'env' });
     expect(text).toContain('ANTHROPIC_CUSTOM_HEADERS=<set>');
     expect(text).not.toContain('abc123');
-    expect(text).toContain('ANTHROPIC_BASE_URL=https://<masked>@gateway.example');
+    expect(text).toContain('ANTHROPIC_BASE_URL=https://<masked>');
+    expect(text).not.toContain('gateway.example');
     expect(text).not.toContain('pw987');
   });
 
-  it('masks a URL password that contains @, up to the last @ of the host', async () => {
+  it('shows only the scheme of a URL whose password contains @', async () => {
     process.env.ANTHROPIC_BASE_URL = 'https://user:p@ss@gateway.example';
     const text = await report({ section: 'env' });
-    expect(text).toContain('ANTHROPIC_BASE_URL=https://<masked>@gateway.example');
+    expect(text).toContain('ANTHROPIC_BASE_URL=https://<masked>');
+    expect(text).not.toContain('gateway.example');
     expect(text).not.toContain('p@ss');
-    expect(text).not.toContain('ss@');
   });
 
-  it('masks a URL password up to the last @ before the first /, also when it holds # or ?', async () => {
+  it('shows only the scheme of a URL with an @, also when its password holds # or ? or the path holds an @', async () => {
     process.env.ANTHROPIC_BASE_URL = 'https://user:pa#ss@gateway.example';
     const hash = await report({ section: 'env' });
-    expect(hash).toContain('ANTHROPIC_BASE_URL=https://<masked>@gateway.example');
+    expect(hash).toContain('ANTHROPIC_BASE_URL=https://<masked>');
+    expect(hash).not.toContain('gateway.example');
     expect(hash).not.toContain('pa#ss');
     process.env.ANTHROPIC_BASE_URL = 'https://user:pa?ss@gateway.example';
     const question = await report({ section: 'env' });
-    expect(question).toContain('ANTHROPIC_BASE_URL=https://<masked>@gateway.example');
+    expect(question).toContain('ANTHROPIC_BASE_URL=https://<masked>');
+    expect(question).not.toContain('gateway.example');
     expect(question).not.toContain('pa?ss');
     process.env.ANTHROPIC_BASE_URL = 'https://user:pw@gateway.example/v1@x';
-    expect(await report({ section: 'env' })).toContain('ANTHROPIC_BASE_URL=https://<masked>@gateway.example/v1@x');
+    const path = await report({ section: 'env' });
+    expect(path).toContain('ANTHROPIC_BASE_URL=https://<masked>');
+    expect(path).not.toContain('gateway.example');
+  });
+
+  it('shows only the scheme of a URL whose query holds an @, and keeps a URL without an @ as it is', async () => {
+    process.env.ANTHROPIC_BASE_URL = 'https://gateway.example?user=a@b.com&token=SECRET';
+    const withAt = await report({ section: 'env' });
+    expect(withAt).toContain('ANTHROPIC_BASE_URL=https://<masked>');
+    expect(withAt).not.toContain('gateway.example');
+    expect(withAt).not.toContain('SECRET');
+    process.env.ANTHROPIC_BASE_URL = 'https://gateway.example/v1';
+    expect(await report({ section: 'env' })).toContain('ANTHROPIC_BASE_URL=https://gateway.example/v1');
   });
 
   it('reads the permission mode of the session named by CLAUDE_CODE_SESSION_ID, not OMC_SESSION_ID', async () => {
