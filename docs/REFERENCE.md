@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (160 Total)](#skills-160-total)
+- [Skills (163 Total)](#skills-163-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1336,7 +1336,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (160 Total)
+## Skills (163 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1398,6 +1398,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `doc-sync`                | Post-ship documentation sync: stale paths and versions, risky sections left for the user | `/oh-my-claudecode:doc-sync`                |
 | `docs-audit`              | Manual audit of `docs/` against code, skill frontmatter, hooks and the env inventory; edits `docs/` only | `/oh-my-claudecode:docs-audit`              |
 | `drydock`                 | Shipyard harness scaffold: 4-pillar shared environment, --check drift audit    | `/oh-my-claudecode:drydock`                 |
+| `eval-integrity`          | Audit someone else's evaluation (A/B, LLM judge, holdout) for integrity: PASS, FAIL, or INCONCLUSIVE; does not edit files (Write, Edit, and NotebookEdit are disallowed; Bash is not restricted) | `/oh-my-claudecode:eval-integrity`          |
 | `execute`                 | Carry an approved task through to working, verified code                       | `/oh-my-claudecode:execute`                |
 | `external-context`        | Parallel document-specialist research                                          | `/oh-my-claudecode:external-context`       |
 | `figma`                   | Manual Figma router: picks the Figma skill module for the task; modules are fetched after the Figma terms are accepted | `/oh-my-claudecode:figma`                  |
@@ -1436,6 +1437,8 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |
 | `minimal-prose-discipline` | Writing-time discipline for the agent's own prose: protected core, no filler, close on the action | `/oh-my-claudecode:minimal-prose-discipline` |
 | `models`                  | Setup wizard for role-based model routing (`team.roleRouting`) and panel diversity | `/oh-my-claudecode:models`              |
+| `moonshot`                | Manual four-mode plan for one large bounded change; reports Proved, Falsified, Unverified | `/oh-my-claudecode:moonshot`                |
+| `native-first`            | Init, code review and security review through Claude Code's native commands first; OMC only for other models or adversarial review | `/oh-my-claudecode:native-first`        |
 | `omc-doctor`              | Diagnose and fix installation issues                                           | `/oh-my-claudecode:omc-doctor`              |
 | `omc-plan`                | Strategic planning with optional interview and consensus modes                 | `/oh-my-claudecode:omc-plan`               |
 | `omc-reference`           | Retired in 5.0.0; stub points to `wiki`                                        | `/oh-my-claudecode:omc-reference`           |
@@ -1901,6 +1904,8 @@ stopomc
 | ----------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `task_list` | ✅ Implemented (off by default) | Task list of this agent: send the whole list as `items`, or `advance`, `done` or `start` as in `update_plan`. The tool checks the shape of the call and confirms it. |
 | `agent_result` | ✅ Implemented (off by default) | Saved final report of a subagent by its `id`: 4000 characters from `offset` (the footer gives the next offset), `query` for one field of the JSON in it, or without `id` a list of the saved results. The results are saved by the `SubagentStop` hook only with `OMC_AGENT_RESULT=1`. |
+
+> **Note**: The HUD element `costForecast` shows the session cost, the completed count and, from two completed steps on, a forecast of the whole run, for example `$1.00 -> ~$2.50 (2/5)`. It is off by default; `OMC_COST_FORECAST=1` or `showCostForecast: true` in the HUD elements config turns it on. `OMC_BUDGET_CEILING` and `OMC_COST_THRESHOLD` are read only as plain positive numbers, such as `5` or `5.00`; any other value, such as `5,00` or `$5`, counts as unset: the ceiling then falls back to `thresholds.budgetWarning`, and the model hint threshold to 5.00 USD. The session cost is `cost.total_cost_usd` from the statusline stdin: an estimate at catalog prices that restarts at `/clear`. The steps are the HUD todo items, and `completed` counts as done. The forecast is the session cost plus the spend on the list up to the last completed step, divided by the steps completed since the base, times the steps left. The spend and the completed count are measured from a base: the session cost and the completed count at the first read that shows the list: the first read ever, the first read after an empty list, or the first read after a reset (a cost drop or a drop in the completed count), so spend and steps before the list are not counted. A new list whose completed count does not fall below the previous one is not detected as a new list, so the previous base stays. Nothing is forecast with no step left. `OMC_BUDGET_CEILING` (USD), else `thresholds.budgetWarning`, flags a forecast above it with `!` in the warning color. `OMC_COST_THRESHOLD` (default `5.00` USD) adds `sonnet?` above it, a hint to switch with `/model`; the HUD never switches the model. The marks are kept per session in `state/sessions/<session>/hud-cost.json` and cleared, with a new base, when the cost or the completed count falls or the list is empty.
 
 > **Note**: `report_metric` is registered only when `OMC_REPORT_METRIC=1` is set when the MCP server starts, in the same three places as `task_list` (the standalone server, the in-process server and the `allCustomTools` aggregate). It takes a title (1 to 80 characters) and up to 8 rows, each a label (1 to 32 characters) and a finite value of 0 or more, and it replies with a confirmation that does not repeat the chart. The chart is saved per agent by the `PostToolUse` hook `scripts/post-tool-verifier.mjs` (`scripts/lib/report-metric.mjs`) to `state/sessions/<session>/metrics/<agent_id|main>.json`, and only while `OMC_REPORT_METRIC=1` is set in the hook's environment; the variable is read by the hook as well as by the server, so both must be set to use the feature. `OMC_DISABLE_TOOLS=report-metric` hides the tool again in the two MCP servers. The HUD shows the charts of the session when the HUD element `metrics` is enabled (default `false` in every preset): one line per chart in the presets, and a title with one line per row in `omc hud --watch` and in the `full` preset. An agent's charts leave the HUD 10 minutes after the subagent tracker records its completion, and the main thread's 30 minutes after its last update. An agent the tracker lists as still running leaves 30 minutes after its last chart update, and an agent the tracker no longer lists 10 minutes after its last update. At session end the metrics of the ending session are removed, and files not written for 14 days are removed in every session. The element reads the saved files and needs no environment variable of its own.
 
