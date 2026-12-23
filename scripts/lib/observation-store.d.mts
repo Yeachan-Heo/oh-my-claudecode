@@ -39,6 +39,9 @@ export function observerMaxCalls(env?: NodeJS.ProcessEnv): number;
 /** The events database of an OMC state root. */
 export function eventsDbPath(omcRoot: string): string;
 
+/** The 10-character row id of an observation or summary row of the events database at `reference`. */
+export function memRowId(kind: string, reference: string, rowId: number): string;
+
 /** Opens the events database, or null when the store is off or (with create false) the file is missing. */
 export function openEvents(omcRoot: string, options?: { create?: boolean }): EventsDb | null;
 
