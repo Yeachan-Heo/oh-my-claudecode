@@ -2,7 +2,13 @@
  * The severity floor of a review round: which findings are published now and which are deferred, and when the auto
  * floor turns critical. The idea of early floors follows qwen-code's review rounds (Apache-2.0); the rules are written for OMC.
  */
-import { isBlockingFinding, type StoredFinding } from '../../tools/review-findings-tools.js';
+import {
+  isBlockingFinding,
+  reviewVerdict,
+  type ReviewProfile,
+  type ReviewVerdict,
+  type StoredFinding,
+} from '../../tools/review-findings-tools.js';
 
 export type FloorOption = 'auto' | 'suggestion' | 'critical';
 export type ReviewFloor = 'suggestion' | 'critical';
@@ -66,6 +72,19 @@ export interface Partition {
 }
 
 const isSevere = (finding: StoredFinding): boolean => finding.severity === 'CRITICAL' || finding.severity === 'HIGH';
+
+/**
+ * The verdict of a round, counted from what it publishes. A round that defers anything is never APPROVE: with nothing
+ * published, or a clean publish, it is COMMENT. REQUEST CHANGES needs a published blocking finding.
+ */
+export function roundVerdict(
+  publish: readonly StoredFinding[],
+  deferred: readonly StoredFinding[],
+  profile?: ReviewProfile,
+): ReviewVerdict {
+  const verdict = reviewVerdict(publish, profile);
+  return verdict === 'APPROVE' && deferred.length > 0 ? 'COMMENT' : verdict;
+}
 
 /**
  * The critical floor publishes CRITICAL and HIGH findings and defers MEDIUM and LOW ones. A blocking finding that is

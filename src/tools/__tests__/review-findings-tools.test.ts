@@ -84,6 +84,7 @@ describe('report_findings', () => {
       baseline: 'regression',
     };
     const fieldsOfFinding = () => Object.keys(reportFindingsTool.schema.findings.element.shape);
+    const HEAD = 'a'.repeat(40);
 
     afterEach(() => {
       if (savedSwitch === undefined) delete process.env.OMC_REVIEW_ROUNDS;
@@ -141,10 +142,21 @@ describe('report_findings', () => {
     it('with OMC_REVIEW_ROUNDS=1 a direction and a baseline are saved', async () => {
       process.env.OMC_REVIEW_ROUNDS = '1';
 
-      const reply = await call({ findings: [axisFinding] });
+      const reply = await call({ headSha: HEAD, findings: [axisFinding] });
 
       expect(reply.isError).toBeUndefined();
       expect(saved().findings[0]).toMatchObject({ direction: 'certifies-falsely', baseline: 'regression' });
+    });
+
+    it('with OMC_REVIEW_ROUNDS=1 a call without headSha is an error that names the head to pass', async () => {
+      process.env.OMC_REVIEW_ROUNDS = '1';
+
+      const reply = await call({ findings: [axisFinding] });
+
+      expect(reply.isError).toBe(true);
+      expect(reply.content[0].text).toContain('headSha is required while OMC_REVIEW_ROUNDS=1');
+      expect(reply.content[0].text).toContain('pulls/<n>');
+      expect(reply.content[0].text).toContain('git rev-parse HEAD');
     });
   });
 
@@ -353,7 +365,7 @@ describe('report_findings', () => {
 
   it('tells the review skill to report the findings with the tool', () => {
     const sentence =
-      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. Pass `headSha` with the full 40-character SHA of the commit reviewed (for a pull request, its head, as `git rev-parse HEAD` of that checkout gives it): `omc review submit` refuses a review that names another head, so after a new push repeat the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
+      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes; that call repeats the same `headSha` and `profile`); a failed call is reported and never changes the review. Pass `headSha` with the full 40-character SHA of the commit reviewed (for a pull request, its head, as `git rev-parse HEAD` of that checkout gives it): `omc review submit` refuses a review that names another head, so after a new push repeat the review. While OMC_REVIEW_ROUNDS=1, `headSha` is required, also for a review without a pull request. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
     expect(readFileSync(new URL('../../../skills/review/SKILL.md', import.meta.url), 'utf8')).toContain(sentence);
   });
 
