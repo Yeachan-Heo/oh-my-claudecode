@@ -19,6 +19,7 @@ import type { CallToolRequest, CallToolResult } from '@modelcontextprotocol/sdk/
 import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { terminateActiveGhProcesses } from '../lib/gh-process.js';
+import { stopAllResearchRunners } from '../lib/research-runner.js';
 import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
@@ -154,6 +155,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Best-effort — do not block exit
   }
   try {
+    await stopAllResearchRunners();
+  } catch {
+    // Best-effort — do not block exit
+  }
+  try {
     await closeLspOnShutdown();
   } catch {
     // Best-effort — do not block exit
@@ -202,18 +208,15 @@ async function main() {
         });
       },
     });
-    // The custom tools load once the host has initialized the session, so a slow or broken custom file cannot hold up the
-    // handshake or the built-in tools. The load ends with the same notification as a reload.
-    server.oninitialized = () => {
-      customToolsStartup = loadCustomToolsAtStart();
-    };
   }
   // Owner probe (OMC_SECRETS_PROBE=1): the capabilities that the client declares are recorded (scripts/secret-probe.mjs).
-  if (process.env.OMC_SECRETS_PROBE === '1') {
-    const afterInitialized = server.oninitialized;
+  const secretsProbe = process.env.OMC_SECRETS_PROBE === '1';
+  // The custom tools load once the host has initialized the session, so a slow or broken custom file cannot hold up the
+  // handshake or the built-in tools. The load ends with the same notification as a reload.
+  if (customToolsEnabled || secretsProbe) {
     server.oninitialized = () => {
-      recordClientCapabilities(server.getClientCapabilities());
-      afterInitialized?.();
+      if (customToolsEnabled) customToolsStartup = loadCustomToolsAtStart();
+      if (secretsProbe) recordClientCapabilities(server.getClientCapabilities());
     };
   }
   const transport = new StdioServerTransport();
