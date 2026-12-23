@@ -14,6 +14,9 @@ export function isNoRecallPrompt(prompt: unknown): boolean;
 /** "off" or "on" when the first line of the prompt is the switch command, else undefined. */
 export function offRecordCommand(prompt: unknown): "off" | "on" | undefined;
 
+/** Whether the first line starts like the off-record command without being it (`omc: off-record.`), so the switch did not start. */
+export function offRecordNearMiss(prompt: unknown): boolean;
+
 /** The marker file of a session, or undefined when no session id or no home directory is known. */
 export function offRecordMarkerPath(sessionId: string | undefined, env?: Record<string, string | undefined>): string | undefined;
 
