@@ -23,9 +23,6 @@
         "yaml": "^2.9.1",
         "zod": "^3.23.8",
       },
-      "optionalDependencies": {
-        "pdf-lib": "1.17.1",
-      },
       "devDependencies": {
         "@anthropic-ai/sdk": "^0.78.0",
         "@eslint/js": "^9.39.2",
@@ -46,6 +43,7 @@
       },
       "optionalDependencies": {
         "maxmind": "^5.1.1",
+        "pdf-lib": "1.17.1",
       },
     },
   },
