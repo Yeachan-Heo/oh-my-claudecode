@@ -213,6 +213,14 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(restarted.out).toContain('already running');
     expect(restarted.err).toContain('runs other router settings');
     expect(pid()).toBe(running);
+    const doc2 = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc2.profiles.acme.models.default = 'haiku';
+    writeFileSync(c.file, `${JSON.stringify(doc2, null, 2)}\n`, { mode: 0o600 });
+    const defaultDrift = await run(['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);
+    expect(defaultDrift.code, defaultDrift.err).toBe(0);
+    expect(defaultDrift.out).toContain('already running');
+    expect(defaultDrift.err).toContain('runs other router settings');
+    expect(pid()).toBe(running);
   });
 
   it('(a) router enabled without a module file is a configuration error', async () => {

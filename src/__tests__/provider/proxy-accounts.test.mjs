@@ -818,6 +818,9 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     const c = withBackup(newCase(fake, 'fallback-breaks', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
     const file = join(c.dir, 'providers.jsonc');
     const pid = () => readFileSync(join(c.proxyDir, 'proxy.pid'), 'utf8').trim();
+    const before = JSON.parse(readFileSync(file, 'utf8'));
+    before.profiles.backup.extraBody = { min_p: 0.1 };
+    writeFileSync(file, `${JSON.stringify(before, null, 2)}\n`, { mode: 0o600 });
     expect((await start(c)).code).toBe(0);
     const running = pid();
     const doc = JSON.parse(readFileSync(file, 'utf8'));
