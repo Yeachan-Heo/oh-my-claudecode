@@ -127,6 +127,13 @@ function prepareRalphSkill(directory: string): SkillMaterialization | null {
   return materialized;
 }
 
+// The hard budget gate is a PreToolUse hook. A headless session loads hooks from user-level settings only
+// when they are opted in, so a hard budget without that opt-in would not run: refuse to start instead.
+function hardBudgetRefusal(): string | null {
+  if (process.env.OMC_BUDGET_ENFORCE !== 'hard' || process.env[AFK_INCLUDE_USER_SETTINGS_ENV] === '1') return null;
+  return `OMC_BUDGET_ENFORCE=hard needs the budget hooks in the headless session, which load only with ${AFK_INCLUDE_USER_SETTINGS_ENV}=1 (user-level settings are then loaded).`;
+}
+
 export function ralphCommand(program: Command): Command {
   const cmd = program
     .command('ralph')
@@ -146,10 +153,9 @@ Examples:
   (.claude/skills/ralph) first — add it to .gitignore if the repo does not
   already ignore .claude/.`)
     .action((task: string, options: { verify: string[] }) => {
-      // The hard budget gate is a PreToolUse hook. A headless session loads hooks from user-level settings only
-      // when they are opted in, so a hard budget without that opt-in would not run: refuse to start instead.
-      if (process.env.OMC_BUDGET_ENFORCE === 'hard' && process.env[AFK_INCLUDE_USER_SETTINGS_ENV] !== '1') {
-        console.error(`ralph afk refused: OMC_BUDGET_ENFORCE=hard needs the budget hooks in the headless session, which load only with ${AFK_INCLUDE_USER_SETTINGS_ENV}=1 (user-level settings are then loaded).`);
+      const refusal = hardBudgetRefusal();
+      if (refusal !== null) {
+        console.error(`ralph afk refused: ${refusal}`);
         process.exitCode = 1;
         return;
       }
@@ -246,6 +252,15 @@ Examples:
         console.error('omc ralph from-map: --map <repo#number> is required');
         process.exitCode = 1;
         return;
+      }
+      // A launch headless session needs the same budget opt-in as afk; refuse before the map is read or any ticket is claimed.
+      if (options.execute && options.launch) {
+        const refusal = hardBudgetRefusal();
+        if (refusal !== null) {
+          console.error(`omc ralph from-map --launch refused: ${refusal}`);
+          process.exitCode = 1;
+          return;
+        }
       }
       const ref = parseMapRef(options.map, options.repo);
       if (!ref) {

@@ -583,27 +583,6 @@ function requireFields(profile, name) {
   }
 }
 
-// Mixture-of-agents calls go to <baseUrl>/v1/messages without translation. A preset whose calls reach a profile that translates its models cannot be
-// served, so with the MoA switch on such an enabled preset is refused at load. The aggregator always runs on the main profile: a translated main profile
-// refuses every enabled preset. A reference with its own profile is checked on that profile's models.
-function checkMoaTranslation(profile, name, profiles) {
-  const translates = (models) => {
-    const wire = (tier) => (models[tier] ?? models.sonnet)?.wireApi ?? 'anthropic';
-    return wire('opus') !== 'anthropic';
-  };
-  const refuse = (presetName, role) => {
-    throw new ProfileError('bad_field', `provider profile "${name}" moa preset "${presetName}": ${role} translates its models (wireApi other than anthropic); mixture-of-agents calls are not translated, so the preset needs anthropic models there`);
-  };
-  for (const [presetName, preset] of Object.entries(profile.moa.presets)) {
-    if (!preset.enabled) continue;
-    if (translates(profile.models)) refuse(presetName, 'the main profile (aggregator and references without a profile)');
-    for (const slot of preset.reference_models) {
-      const target = profiles[slot.profile];
-      if (slot.profile && isPlain(target) && translates(isPlain(target.models) ? target.models : {})) refuse(presetName, `reference profile "${slot.profile}"`);
-    }
-  }
-}
-
 // The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
 // another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
 function checkFallback(profile, name, profiles) {
@@ -738,10 +717,6 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
     profile.accounts = [singleAccount(profile.apiKey)];
     delete profile.apiKey;
   }
-  // The process transport puts the account token into the child as CLAUDE_CODE_OAUTH_TOKEN: an api-key account there would be sent as a login token.
-  if (profile.accountPool.transport === 'process' && accountsOf(profile).some((entry) => entry.type !== 'oauth-token')) {
-    throw new ProfileError('bad_field', `provider profile "${chosen}": accountPool.transport "process" takes only oauth-token accounts; an api-key account cannot be its login token`);
-  }
   for (const field of warnings) warn(`provider profile: unknown field ${field} ignored`);
 
   for (const [variable, dotted, check] of ENV_OVERRIDES) {
@@ -763,9 +738,9 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   checkEndpoint(profile, chosen);
   checkKeylessPool(profile, chosen);
   // The process transport hands the account token to the child as CLAUDE_CODE_OAUTH_TOKEN: only a subscription (oauth-token) account has one.
-  if (profile.accountPool.enabled && profile.accountPool.transport === 'process') {
+  if (profile.accountPool.transport === 'process') {
     const other = accountsOf(profile).find((entry) => entry.type !== 'oauth-token');
-    if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes oauth-token accounts only; account ${other.id} is ${other.type}`);
+    if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes only oauth-token accounts; account ${other.id} is ${other.type}`);
   }
   if (pin) enforcePin(pin, chosen, warn);
   profile.name = chosen;
@@ -775,7 +750,6 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.quota.pool.dir = profile.quota.pool.dir ? resolve(expandHome(profile.quota.pool.dir)) : null;
   profile.worker.ruleFile = expandHome(profile.worker.ruleFile);
   profile.accounts = profile.accounts.map((entry) => (entry.key.file ? { ...entry, key: { file: resolve(expandHome(entry.key.file)) } } : entry));
-  if (env.OMC_MOA === '1') checkMoaTranslation(profile, chosen, doc.profiles);
   if (catalogEnabled(env)) {
     profile.windows = resolveWindows(profile, loadModelCatalog(stateDirOf(profile, env)));
     profile.contextWindow = profile.windows[profile.models.default].contextWindow;
@@ -851,6 +825,11 @@ function subscriptionNeedsGateway(profile) {
   return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
 }
 
+// True when a model of the profile is translated (wireApi other than anthropic): its requests reach the provider only through the
+// account gateway, so a start without a running gateway is refused by the caller.
+function translatesModels(profile) {
+  return TIERS.some((tier) => isPlain(profile.models[tier]) && profile.models[tier].wireApi !== undefined && profile.models[tier].wireApi !== 'anthropic');
+}
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
 // OMC_PROVIDER_API_KEY_FILE, so a forgotten test variable cannot send a real key to a foreign address.
@@ -905,6 +884,7 @@ module.exports = {
   isKeyless,
   isPrivateNetworkHost,
   subscriptionNeedsGateway,
+  translatesModels,
   profilesFilePath,
   stateDirOf,
   statePath,

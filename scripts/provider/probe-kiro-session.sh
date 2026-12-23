@@ -18,7 +18,17 @@ case "$KIRO_API_KEY" in ksk_*) ;; *) echo "probe: KIRO_API_KEY must start with k
 command -v claude >/dev/null || { echo "probe: claude is not on PATH" >&2; exit 2; }
 
 sandbox="$(mktemp -d "${TMPDIR:-/tmp}/omc-probe-kiro-XXXXXX")"
-trap 'rm -rf "$sandbox"' EXIT
+proxy_up=0
+cleanup() {
+  # The gateway is a detached daemon that holds the key: it stops before the sandbox and its state go.
+  if [ "$proxy_up" = 1 ]; then
+    node "$here/provider-proxy.mjs" stop --profile kiro >/dev/null 2>&1 || true
+  fi
+  rm -rf "$sandbox"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 chmod 700 "$sandbox"
 export HOME="$sandbox/home"
 mkdir -p "$HOME/project"
@@ -41,12 +51,12 @@ printf '{"env":{}}\n' > "$settings"
 printf '# Probe\nOMC kiro probe line one.\n' > "$HOME/project/README.md"
 
 cd "$HOME/project"
+export OMC_KIRO=1 OMC_PROVIDER_PROFILES_FILE="$profiles" OMC_PROVIDER_PROFILE=kiro OMC_PROVIDER_STATE_DIR="$state"
+# The gateway runs before the session: provider-launch sends the session to the gateway only while it is up.
+node "$here/provider-proxy.mjs" start --profile kiro --port 0 || { echo "probe: the gateway did not start" >&2; exit 1; }
+proxy_up=1
 set +e
-OMC_KIRO=1 \
 OMC_PROVIDER_TRANSLATED_MAIN=1 \
-OMC_PROVIDER_PROFILES_FILE="$profiles" \
-OMC_PROVIDER_PROFILE=kiro \
-OMC_PROVIDER_STATE_DIR="$state" \
 node "$here/provider-launch.cjs" --settings "$settings" -p "Read README.md and reply with its first line"
 launch_exit=$?
 set -e

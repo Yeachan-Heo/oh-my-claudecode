@@ -1,6 +1,6 @@
 import type { Command } from 'commander';
 import { decideBudgetPlanOf, readBudgetPlanOf, writeBudgetPlanOf } from '../../features/usage-ledger/index.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 
 function parseGoalShare(value: string, previous: Record<string, number>): Record<string, number> {
   const separator = value.lastIndexOf('=');
@@ -17,6 +17,15 @@ function printJson(value: unknown): void {
 function fail(error: unknown): void {
   console.error(`omc budget: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 2;
+}
+
+/**
+ * The omc root of the project of `cwd`. A subdirectory resolves to the same root as the project root:
+ * the git toplevel is the anchor, as in the budget hook (resolveOmcStateRoot in scripts/lib/state-root.mjs).
+ */
+function projectOmcRoot(cwd: string): string {
+  const worktreeRoot = (process.env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd)) ?? cwd;
+  return getOmcRoot(worktreeRoot);
 }
 
 /**
@@ -38,7 +47,10 @@ export function budgetCommand(program: Command): void {
     .option('--paused', 'pause the plan: every goal is held until the plan is written again')
     .action(async (options: { total: string; window?: string; goal: Record<string, number>; paused?: boolean }) => {
       try {
-        const plan = await writeBudgetPlanOf(getOmcRoot(process.cwd()), {
+        if (Object.keys(options.goal).length === 0 && options.paused !== true) {
+          throw new Error('a plan needs at least one --goal <goalId>=<share>: without one it limits nothing (--paused is the only goal-less plan)');
+        }
+        const plan = await writeBudgetPlanOf(projectOmcRoot(process.cwd()), {
           total: Number(options.total),
           window: options.window ?? null,
           goals: options.goal,
@@ -56,11 +68,11 @@ export function budgetCommand(program: Command): void {
     .option('--json', 'machine-readable output')
     .action(async (options: { json?: boolean }) => {
       try {
-        const stateRoot = getOmcRoot(process.cwd());
+        const stateRoot = projectOmcRoot(process.cwd());
         const plan = await readBudgetPlanOf(stateRoot);
         if (!plan) {
           if (options.json) printJson({ plan: null });
-          else console.log('omc budget: no plan (run omc budget plan --total <tokens>)');
+          else console.log('omc budget: no plan (run omc budget plan --total <tokens> --goal <goalId>=<share>)');
           return;
         }
         const decision = await decideBudgetPlanOf(stateRoot);
@@ -82,7 +94,7 @@ export function budgetCommand(program: Command): void {
     .option('--json', 'machine-readable output (decision, reason, remaining, goal)')
     .action(async (options: { json?: boolean }) => {
       try {
-        const decision = await decideBudgetPlanOf(getOmcRoot(process.cwd()));
+        const decision = await decideBudgetPlanOf(projectOmcRoot(process.cwd()));
         if (options.json) printJson(decision);
         else console.log(`${decision.decision} (${decision.reason})`);
       } catch (error) {

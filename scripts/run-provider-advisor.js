@@ -379,6 +379,12 @@ async function main() {
   }
   const binaryToRun = resolveNoShellBinary(provider, binary);
   ensureBinary(provider, binaryToRun);
+  const model = provider === 'copilot' ? resolveCopilotModel() : undefined;
+  // The model is an argv value, and on Windows argv goes through cmd.exe: only plain model ids pass there.
+  if (SHOULD_USE_WINDOWS_SHELL && model !== undefined && !/^[A-Za-z0-9._:/-]+$/.test(model)) {
+    console.error(`[ask-copilot] model "${model}" has characters cmd.exe would interpret; use a plain model id on Windows.`);
+    process.exit(1);
+  }
   if (provider === 'blackbox' && spawnSync('script', ['--version'], { stdio: 'ignore' }).error?.code === 'ENOENT') {
     console.error('[ask-blackbox] script(1) is required to run blackbox under a terminal; install it and retry.');
     process.exit(1);
@@ -407,7 +413,6 @@ async function main() {
         promptFile = `"${promptFile}"`;
       }
     }
-    const model = provider === 'copilot' ? resolveCopilotModel() : undefined;
     const overrideWithEnvs = provider === 'openhands' && Boolean(process.env.LLM_MODEL);
     const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly, model, overrideWithEnvs });
     const target = provider === 'blackbox'

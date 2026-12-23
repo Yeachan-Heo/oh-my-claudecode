@@ -37,7 +37,7 @@ import { renderAutopilot } from "./elements/autopilot.js";
 import { renderCwd } from "./elements/cwd.js";
 import { renderHostname } from "./elements/hostname.js";
 import { renderAccount } from "./elements/account.js";
-import { renderAccountPool } from "./accounts-pool.js";
+import { noticeCommandOf, renderAccountPool } from "./accounts-pool.js";
 import { renderGitRepo, renderGitBranch, renderGitStatus } from "./elements/git.js";
 import { renderMultiRepo } from "./elements/multi-repo.js";
 import { renderModel } from "./elements/model.js";
@@ -704,5 +704,17 @@ export async function render(
         )
       : limitedLines;
 
-  return finalLines.join("\n");
+  // The resume command goes out whole, on a line of its own after the other lines: the width limit above does not cut it.
+  const notice = enabledElements.accountPool && context.accountPool ? noticeCommandOf(context.accountPool) : null;
+  return [...finalLines, ...(notice ? [notice] : [])].join("\n");
+}
+
+/**
+ * Terminal output with spaces turned into non-breaking spaces (safeMode false). The resume command that render() puts last keeps
+ * its plain spaces: it is copied from the terminal, and a non-breaking space in it would not run.
+ */
+export function alignHudOutput(output: string, resumeCommand: string | null): string {
+  if (resumeCommand === null || !output.endsWith(resumeCommand)) return output.replace(/ /g, "\u00A0");
+  const body = output.slice(0, output.length - resumeCommand.length);
+  return body.replace(/ /g, "\u00A0") + resumeCommand;
 }

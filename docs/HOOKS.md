@@ -151,6 +151,7 @@ Fires immediately before Claude uses a tool.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `pre-tool-enforcer.mjs` | Validates rules before tool use | 60s |
+| `budget-gate.mjs` | Run budget, subagent step limit and repeated-call action (see [budget-gate](#budget-gate-budget-gatemjs)) | 5s |
 
 Runs on all tool calls (`matcher: "*"`). Enforces agent permission restrictions (e.g., blocking Write/Edit for read-only agents).
 Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667): instead of Claude Code's generic native "Agent type not found", the hook returns a precise error naming the Skill tool and the correct identifier, and forbids closest-match agent substitution.
@@ -604,13 +605,15 @@ Enforces `OMC_RUN_BUDGET_TOKENS` for unattended sessions: when an active unatten
 On a Stop re-entry (`stop_hook_active` or `stopHookActive`), it records a pass and never blocks again, avoiding a self-reinforcing loop.
 
 - **Event**: Stop
-- **Token accounting**: reads the session's usage ledger `.omc/usage/<session>.jsonl` after an incremental scan of the transcript (byte offset and inode cursor, so no window bounds the count). Each assistant message counts once, with its latest usage snapshot, including cache tokens. The ledger is kept for every session, whether or not a budget is set. A missing or unreadable transcript degrades to a logged pass; the hook never blocks on absent evidence.
+- **Token accounting**: reads the session's usage ledger `.omc/usage/<session>.jsonl` after an incremental scan of the transcript (a cursor of byte offset, inode, size and mtime, so no window bounds the count; a transcript whose cursor still matches is not read). Each assistant message counts once, with its latest usage snapshot, including cache tokens. The ledger is kept for every session, whether or not a budget is set. A missing or unreadable transcript degrades to a logged pass; the hook never blocks on absent evidence.
 - **Rollout (tri-state, mirrors the jev off/shadow/active protocol)**: `OMC_BUDGET_ENFORCE=off` does nothing; `shadow` (default) logs judgments to `.omc/state/enforcement/shadow.jsonl` and never blocks or warns; `active` warns at 90% (system message) and blocks at 100% (exit 2, budget-report contract in the refusal); `hard` blocks like `active` here and adds the tool gate below.
 - **Evidence**: every judgment is appended to the shadow log (`{ts, rule, mode, outcome, detail, latencyMs}`) — the promotion evidence for moving the default from shadow to active. A rule promotes only after enough samples with zero false blocks.
 
 #### budget-gate (`budget-gate.mjs`)
 
 A PreToolUse hook, so the limit applies while the model works, not only at Stop. Every switch is off by default.
+
+It is registered in the `*` PreToolUse group of `hooks/hooks.json`, after `pre-tool-enforcer.mjs`, with a 5 s timeout. Its risk class is advisory and fail-open: an error in the hook lets the call run.
 
 - **Hard run budget**: `OMC_BUDGET_ENFORCE=hard` with `OMC_RUN_BUDGET_TOKENS` and/or `OMC_RUN_BUDGET_USD` (USD needs `OMC_PRICING_FILE`: JSON mapping a model to `input`, `output`, `cacheWrite`, `cacheRead` per million tokens). In an active unattended mode, at 90% the model gets one `additionalContext` per session; at 100% every tool is denied except Read, Glob, Grep and a Write of `.omc/state/budget-report.md`. `shadow` only logs the would-deny judgments.
 - **Budget plan**: with a plan from `omc budget plan`, `hard` also denies while the running goal's share is spent, the plan is paused, or the goal is blocked.

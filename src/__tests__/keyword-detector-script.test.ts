@@ -687,7 +687,7 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
 
   it.each([
     '/ask muse',
-    '/oh-my-claudecode:ask muse',
+    '/oh-my-claudecode:ask muse', '/ask copilot', '/oh-my-claudecode:ask copilot',
     '/ask antigravity',
     '/ask agy',
     '/ask cursor',

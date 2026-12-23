@@ -46,8 +46,8 @@ export function resolveCopilotModel(env = process.env) {
  * - cursor: `cursor-agent --print --force --trust --sandbox disabled <prompt>`
  * - muse: `muse exec --prompt-file <file> --approval-mode never --user-input-auto-resolve`
  *   (headless; preserves Muse's configured sandbox behavior)
- * - copilot: `copilot -p <prompt> --no-ask-user`, plus `--model <model>` when a model is set
- *   (GitHub Copilot CLI programmatic mode; no read-only mode)
+ * - copilot: `copilot -p <prompt> --no-ask-user`, or `copilot --no-ask-user` with the prompt on stdin, plus `--model <model>`
+ *   when a model is set (GitHub Copilot CLI programmatic mode; no read-only mode)
  * - opencode: `opencode run <prompt>`; a prompt that starts with `-` follows a `--` end-of-options marker
  * - blackbox: `blackbox --yolo --prompt=<prompt>` (run under a terminal, see run-provider-advisor.js)
  * - openhands: `openhands --headless --json --exit-without-confirmation [--override-with-envs] -t <prompt>`;
@@ -81,8 +81,9 @@ export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false
     return ['exec', '--prompt-file', promptFile, '--approval-mode', 'never', '--user-input-auto-resolve'];
   }
   if (provider === 'copilot') {
-    // Copilot CLI programmatic mode. --no-ask-user stops it from waiting for input.
-    const args = ['-p', prompt, '--no-ask-user'];
+    // Copilot CLI programmatic mode. --no-ask-user stops it from waiting for input. With pipePromptViaStdin the prompt arrives on
+    // stdin (the documented `echo "..." | copilot`), so the prompt text never reaches argv.
+    const args = pipePromptViaStdin ? ['--no-ask-user'] : ['-p', prompt, '--no-ask-user'];
     return model ? [...args, '--model', model] : args;
   }
   if (provider === 'opencode') {
@@ -139,6 +140,12 @@ export function shouldPipePromptViaStdin(provider, prompt) {
     }
 
     return prompt.includes('\n') || prompt.length > 500 || /^\s*-/.test(prompt);
+  }
+
+  // copilot on Windows: the prompt goes on stdin, as the Copilot CLI documents (`echo "..." | copilot`). Through cmd.exe the prompt
+  // text would be split at spaces, and its & | < > " characters and newlines would be interpreted.
+  if (provider === 'copilot') {
+    return SHOULD_USE_WINDOWS_SHELL;
   }
 
   // grok and muse (prompt file), cursor-agent (interactive stdin), and any other

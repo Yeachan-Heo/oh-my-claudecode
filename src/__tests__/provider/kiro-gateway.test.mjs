@@ -54,7 +54,7 @@ function frame(headers, payload = Buffer.alloc(0)) {
 }
 
 const eventFrame = (type, body) => frame({ ':message-type': 'event', ':event-type': type }, Buffer.from(JSON.stringify(body)));
-const exceptionFrame = (type, message) => frame({ ':message-type': 'exception', ':exception-type': type }, Buffer.from(JSON.stringify({ message })));
+const exceptionFrame = (type, message, reason) => frame({ ':message-type': 'exception', ':exception-type': type }, Buffer.from(JSON.stringify(reason ? { message, reason } : { message })));
 
 function answerText(text) {
   return Buffer.concat([eventFrame('assistantResponseEvent', { content: text.slice(0, 2) }), eventFrame('assistantResponseEvent', { content: text.slice(2) }), eventFrame('metadataEvent', { tokenUsage: { uncachedInputTokens: 5, outputTokens: 2 } })]);
@@ -91,7 +91,7 @@ describe('Kiro through the gateway', () => {
       const chunks = [];
       req.on('data', (chunk) => chunks.push(chunk));
       req.on('end', () => {
-        const entry = { target: req.headers['x-amz-target'], auth: req.headers.authorization, attempt: req.headers['amz-sdk-request'], body: Buffer.concat(chunks).toString('utf8') };
+        const entry = { target: req.headers['x-amz-target'], auth: req.headers.authorization, attempt: req.headers['amz-sdk-request'], encoding: req.headers['accept-encoding'], body: Buffer.concat(chunks).toString('utf8') };
         seen.push(entry);
         const next = answers.shift() ?? { status: 500, body: Buffer.alloc(0) };
         res.writeHead(next.status, { 'content-type': 'application/vnd.amazon.eventstream' });
@@ -172,6 +172,7 @@ describe('Kiro through the gateway', () => {
     expect(seen[1].body).toBe(seen[0].body);
     expect(seen[0].target).toBe('AmazonCodeWhispererStreamingService.GenerateAssistantResponse');
     expect(seen[0].auth).toBe(`Bearer ${PLACEHOLDER_KEY}`);
+    expect(seen[0].encoding).toBe('identity');
     expect(JSON.parse(seen[1].body).conversationState.currentMessage.userInputMessage.origin).toBe('KIRO_CLI');
   });
 
@@ -191,6 +192,56 @@ describe('Kiro through the gateway', () => {
     const answer = await postMessage(request);
     expect(answer.status).toBe(400);
     expect(seen).toHaveLength(1);
+  });
+
+  it('answers an exception of an unknown type behind a 200 once, and does not retry it', async () => {
+    seen.length = 0;
+    answers.push({ status: 200, body: exceptionFrame('SomeNewException', 'new failure') });
+    const answer = await postMessage(request);
+    expect(answer.status).toBe(502);
+    expect(seen).toHaveLength(1);
+  });
+
+  it('retries a throttling exception behind a 200 in a streamed request and streams the answer of the retry', async () => {
+    seen.length = 0;
+    answers.push({ status: 200, body: exceptionFrame('throttlingException', 'slow down') }, { status: 200, body: answerText('Hello') });
+    const answer = await postRaw({ ...request, stream: true });
+    expect(answer.status).toBe(200);
+    const text = sseEvents(answer.text).filter((event) => event.type === 'content_block_delta' && event.delta.type === 'text_delta').map((event) => event.delta.text).join('');
+    expect(text).toBe('Hello');
+    expect(seen).toHaveLength(2);
+  });
+
+  it('answers a context overflow of a streamed request with 400 and sends the request once', async () => {
+    seen.length = 0;
+    answers.push({ status: 200, body: exceptionFrame('ValidationException', 'Input is too long.') });
+    const answer = await postRaw({ ...request, stream: true });
+    expect(answer.status).toBe(400);
+    expect(answer.text).toContain('capability_rejected: prompt_too_long');
+    expect(seen).toHaveLength(1);
+  });
+
+  it('keeps the reason of an exception in the error event, where the classifier reads it', async () => {
+    seen.length = 0;
+    answers.push({ status: 200, body: Buffer.concat([eventFrame('assistantResponseEvent', { content: 'Hel' }), exceptionFrame('throttlingException', 'slow down', 'MONTHLY_REQUEST_COUNT')]) });
+    const answer = await postRaw({ ...request, stream: true });
+    expect(answer.text).toContain('throttlingException: slow down (MONTHLY_REQUEST_COUNT)');
+    expect(seen).toHaveLength(1);
+  });
+
+  it('sends an image of a tool result in the user turn that carries the result', async () => {
+    seen.length = 0;
+    answers.push({ status: 200, body: answerText('It is a cat') });
+    const body = { model: 'auto', max_tokens: 64, messages: [
+      { role: 'user', content: 'Read the screenshot' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_img', name: 'Read', input: { file_path: 'shot.png' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_img', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } }] }] },
+    ] };
+    const answer = await postMessage(body);
+    expect(answer.status).toBe(200);
+    const sent = JSON.parse(seen[0].body).conversationState.currentMessage.userInputMessage;
+    expect(sent.images).toEqual([{ format: 'png', source: { bytes: 'iVBORw0KGgo=' } }]);
+    expect(sent.userInputMessageContext.toolResults[0].content[0].text).toBe('[image]');
   });
 
   it('streams a text answer and a tool call that come in pieces, as Anthropic events', async () => {
@@ -261,6 +312,7 @@ describe('Kiro through the gateway', () => {
       expect(seen).toHaveLength(2);
       expect(seen.map((entry) => entry.target)).toEqual([TARGET, TARGET]);
       expect(seen.map((entry) => entry.auth).sort()).toEqual([`Bearer ${POOL_KEYS.alpha}`, `Bearer ${POOL_KEYS.beta}`]);
+      expect(seen.map((entry) => entry.encoding)).toEqual(['identity', 'identity']);
     });
   });
 
@@ -272,5 +324,17 @@ describe('Kiro through the gateway', () => {
     const restarted = await runProxy(['start', '--profile', 'kiro', '--state-dir', stateDir, '--port', '0', '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'], { OMC_KIRO: '1', OMC_PROVIDER_PROFILES_FILE: join(dir, 'providers.json') });
     expect(restarted.code, restarted.err).toBe(0);
     expect(count()).toBe(1);
+  });
+});
+
+describe('probe-kiro-session.sh', () => {
+  it('starts the gateway before the session and stops it in its exit trap', () => {
+    const text = readFileSync(join(PROVIDER_DIR, 'probe-kiro-session.sh'), 'utf8');
+    const start = text.indexOf('provider-proxy.mjs" start');
+    const launch = text.indexOf('provider-launch.cjs" --settings');
+    expect(start).toBeGreaterThan(-1);
+    expect(launch).toBeGreaterThan(start);
+    expect(text).toContain('trap cleanup EXIT');
+    expect(text).toContain('provider-proxy.mjs" stop --profile kiro');
   });
 });
