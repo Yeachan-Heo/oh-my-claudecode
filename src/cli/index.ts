@@ -2791,7 +2791,6 @@ program.addCommand(mcp);
 program.addCommand(instructionsCommand());
 program.addCommand(councilCommand());
 program.addCommand(guiCommand());
-program.addCommand(instructionsCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(remoteCommand());
