@@ -44,6 +44,7 @@ const { homedir } = require('node:os');
 const { lstatSync, readdirSync, readlinkSync, realpathSync } = require('node:fs');
 const { GUARD_BLOCKED } = require('./lib/profile.cjs');
 const { COMMAND_NAMES } = require('./lib/settings.cjs');
+const { configDirOf } = require('./lib/env.cjs');
 
 // ---- configuration: OMC_PROVIDER_GUARD (JSON) from the --settings env block; without it general values ----
 const ESCAPE_RE = (s) => String(s).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
@@ -55,6 +56,15 @@ const realOf = (p) => { try { return realpathSync(p); } catch { return normalize
 const prefixOf = (p) => (p.endsWith('/') ? p : `${p}/`);
 const reaches = (path, entry) => entry.path === path || entry.path.startsWith(prefixOf(path)) || (entry.inside && path.startsWith(prefixOf(entry.path)));
 const compilePattern = (source) => { try { return new RegExp(source); } catch { return new RegExp(ESCAPE_RE(source)); } };
+// The config directories a guard protects: the default ~/.claude always, and the directory each of CLAUDE_CONFIG_DIR and OMC_CLAUDE_CONFIG_DIR names
+// when it is set (a child whose scrubbed environment has only OMC_CLAUDE_CONFIG_DIR loads that one). A named value resolves as configDirOf resolves it
+// (the rule of scripts/lib/config-dir.mjs), so ~ is the home directory.
+function protectedConfigDirs(env, home) {
+  const named = ['CLAUDE_CONFIG_DIR', 'OMC_CLAUDE_CONFIG_DIR']
+    .filter((key) => (env[key] ?? '').trim() !== '')
+    .map((key) => configDirOf({ [key]: env[key] }, home));
+  return [join(home, '.claude'), ...named];
+}
 // Scope: a provider session (OMC_PROVIDER) applies every rule of the executor; an account session (OMC_ACCOUNT_POOL, no OMC_PROVIDER) reads
 // OMC_ACCOUNTS_GUARD and applies only the credential rules (credentialReason, fileReason) and the account backstop (accountBackstop, the last rule of credentialReason). The account session is started by the user or the lead.
 function guardConfig(env = process.env) {
@@ -87,7 +97,7 @@ function guardConfig(env = process.env) {
     ...list(raw.protectedFiles, []).map((path) => ({ path: realOf(path), inside: false })),
     ...list(raw.protectedDirs, []).map((path) => ({ path: realOf(path), inside: true })),
     ...(env.OMC_ACCOUNTS_STATE_DIR ? [{ path: realOf(env.OMC_ACCOUNTS_STATE_DIR), inside: true }] : []),
-    { path: realOf(env.CLAUDE_CONFIG_DIR?.trim() || join((env.HOME || homedir()).replace(/\/+$/, ''), '.claude')), inside: false },
+    ...protectedConfigDirs(env, (env.HOME || homedir()).replace(/\/+$/, '')).map((dir) => ({ path: realOf(dir), inside: false })),
     { path: realOf(join((env.HOME || homedir()).replace(/\/+$/, ''), '.claude.json')), inside: false },
   ] : [];
   const names = [...blocked].map(ESCAPE_RE).join('|');
@@ -1707,8 +1717,7 @@ function linkedSettingsTargets(configDirs) {
 function writesSupervision(path, home = homedir()) {
   try {
     const forms = pathForms(path, home);
-    const configDirs = [join(home, '.claude')];
-    if (process.env.CLAUDE_CONFIG_DIR) configDirs.push(resolve(process.env.CLAUDE_CONFIG_DIR));
+    const configDirs = protectedConfigDirs(process.env, home).map((dir) => resolve(dir));
     const dirs = configDirs.flatMap(formsOf);
     if (forms.some((p) => isSettingsName(basename(p)) && dirs.includes(dirname(p)))) return true;
     const linkedTargets = linkedSettingsTargets(configDirs);

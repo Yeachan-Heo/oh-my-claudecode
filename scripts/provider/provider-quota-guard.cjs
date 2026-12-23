@@ -19,6 +19,7 @@ const { mask } = require('./lib/redact.cjs');
 const { quotaLevel, quotaUrl, readQuota, thresholds } = require('./lib/quota.cjs');
 const { QUOTA_LEVELS } = require('./lib/vocab.cjs');
 const { encodeProjectPath } = require('../lib/encode-project-path.cjs');
+const { configDirOf } = require('./lib/env.cjs');
 
 const NAME = 'provider-quota-guard';
 const LOG_FILE = 'quota-guard.log';
@@ -202,7 +203,7 @@ function stopMatching(pattern, dir, env, inject = {}) {
 // The project directory is named the way Claude Code names it (shared encoder: underscores, spaces, non-ASCII, paths over 200 chars).
 function newestSession(cwd, env) {
   if (!cwd) return '';
-  const dir = join(env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects', encodeProjectPath(cwd));
+  const dir = join(configDirOf(env, homedir()), 'projects', encodeProjectPath(cwd));
   let list;
   try { list = readdirSync(dir).filter((f) => f.endsWith('.jsonl')).map((f) => ({ f, m: statSync(join(dir, f)).mtimeMs })); } catch { return ''; }
   if (!list.length) return '';

@@ -58,6 +58,54 @@ setTimeout(() => process.exit(0), 60000);`;
 const limit5h = (percentage, nextResetTime = Date.now() + 3600_000) => ({ type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage, nextResetTime });
 const limitWeek = (percentage, nextResetTime = Date.now() + 3 * 86400_000) => ({ type: 'TOKENS_LIMIT', unit: 6, number: 1, percentage, nextResetTime });
 
+describe.skipIf(process.platform === 'win32')('provider quota guard: session directory', () => {
+  const CWD = '/work/acme';
+  let tmp;
+  let savedHome;
+  beforeAll(() => {
+    tmp = makeTmp('provider-guard-session-');
+    savedHome = process.env.HOME;
+    process.env.HOME = join(tmp.dir, 'home');
+  });
+  afterAll(() => {
+    process.env.HOME = savedHome;
+    tmp.cleanup();
+  });
+
+  // A config directory whose project directory for CWD holds one transcript; the session id is the file name without .jsonl.
+  function configDirWith(dir, sessionId) {
+    const project = join(dir, 'projects', encodeProjectPath(CWD));
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, `${sessionId}.jsonl`), '{}\n');
+    return dir;
+  }
+
+  it('reads the session of OMC_CLAUDE_CONFIG_DIR when CLAUDE_CONFIG_DIR is not set', () => {
+    const omc = configDirWith(join(tmp.dir, 'omc-only'), 'omc-session');
+    expect(newestSession(CWD, { OMC_CLAUDE_CONFIG_DIR: omc })).toBe('omc-session');
+  });
+
+  it('reads CLAUDE_CONFIG_DIR when both variables name different directories', () => {
+    const claude = configDirWith(join(tmp.dir, 'both-claude'), 'claude-session');
+    const omc = configDirWith(join(tmp.dir, 'both-omc'), 'omc-session');
+    expect(newestSession(CWD, { CLAUDE_CONFIG_DIR: claude, OMC_CLAUDE_CONFIG_DIR: omc })).toBe('claude-session');
+  });
+
+  it('a blank CLAUDE_CONFIG_DIR names no directory, so OMC_CLAUDE_CONFIG_DIR is read', () => {
+    const omc = configDirWith(join(tmp.dir, 'blank-claude-omc'), 'omc-session');
+    expect(newestSession(CWD, { CLAUDE_CONFIG_DIR: '  ', OMC_CLAUDE_CONFIG_DIR: omc })).toBe('omc-session');
+  });
+
+  it('reads ~/.claude when neither variable is set', () => {
+    configDirWith(join(tmp.dir, 'home', '.claude'), 'home-session');
+    expect(newestSession(CWD, {})).toBe('home-session');
+  });
+
+  it('a directory named with a drive letter is the one read: no fallback to ~/.claude', () => {
+    expect(newestSession(CWD, { OMC_CLAUDE_CONFIG_DIR: 'C:\\Users\\me\\.claude-work' })).toBe('');
+  });
+});
+
 describe.skipIf(process.platform === 'win32')('provider quota guard', () => {
   let tmp;
   beforeAll(() => { tmp = makeTmp('provider-guard-'); });

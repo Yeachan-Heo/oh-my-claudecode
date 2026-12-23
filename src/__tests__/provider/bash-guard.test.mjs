@@ -3,7 +3,7 @@
 // the blocked and allowed command names, credential patterns and paths come from a fixture guard configuration.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, win32 } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile } from './_helpers.mjs';
@@ -61,6 +61,19 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(tmp.dir, 'keys', 'acme.key') } }, ENV)).not.toBe(null);
     expect(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(tmp.dir, 'profile', 'providers.jsonc') } }, ENV)).not.toBe(null);
     expect(yes.filter((c) => !denied(respond(c)))).toEqual([]);
+  });
+
+  it('(11c) the account guard protects ~/.claude and the directories named by CLAUDE_CONFIG_DIR and OMC_CLAUDE_CONFIG_DIR, alone or together', () => {
+    const home = join(tmp.dir, 'home-c');
+    const claude = join(tmp.dir, 'cfg-claude');
+    const omc = join(tmp.dir, 'cfg-omc');
+    for (const dir of [join(home, '.claude'), claude, omc]) mkdirSync(dir, { recursive: true });
+    const protectedOf = (vars) => guard.guardConfig({ OMC_ACCOUNT_POOL: 'anthropic', HOME: home, ...vars }).protectedPaths.map((entry) => entry.path);
+    const homeClaude = realpathSync(join(home, '.claude'));
+    expect(protectedOf({})).toContain(homeClaude);
+    expect(protectedOf({ OMC_CLAUDE_CONFIG_DIR: omc })).toEqual(expect.arrayContaining([homeClaude, realpathSync(omc)]));
+    expect(protectedOf({ CLAUDE_CONFIG_DIR: claude, OMC_CLAUDE_CONFIG_DIR: omc })).toEqual(expect.arrayContaining([homeClaude, realpathSync(claude), realpathSync(omc)]));
+    expect(protectedOf({ OMC_CLAUDE_CONFIG_DIR: 'C:\\Users\\me\\.claude-work' })).toEqual(expect.arrayContaining([homeClaude, 'C:\\Users\\me\\.claude-work']));
   });
 
   it('(11) lets harmless commands and the worker channel `omc team api` through (claim-task, send-message, ACK)', () => {
