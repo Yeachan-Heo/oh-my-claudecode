@@ -11,10 +11,10 @@
  */
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { readPlanTurnState, recordPlanTurnBlock, shouldBlockPlanTurn } from './lib/plan-turn-guard.mjs';
-import { claimsCompletion } from './lib/completion-claim.mjs';
 import { execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { extname, join } from 'path';
+import { ACTION_AUXILIARIES, claimsCompletion } from './lib/completion-claim.mjs';
 
 hardenWindowsExeSearch();
 
@@ -26,7 +26,6 @@ const WORD_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const NAME_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._/+:-]*$/;
 const RESERVED_CANDIDATES = new Set(['this', 'that', 'it', 'something', 'yes', 'no', 'not']);
 const BARE_BINARY_REJECTED = new Set(['please', 'pick', 'choose', 'select', 'use', 'can', 'could', 'do', 'does', 'is', 'are', 'should', 'would', 'will', 'which', 'what', 'who', 'where', 'when', 'why', 'how']);
-const ACTION_AUXILIARIES = new Set(['am', 'are', 'be', 'been', 'being', 'can', 'could', 'did', 'do', 'does', 'had', 'has', 'have', 'is', 'may', 'might', 'must', 'shall', 'should', 'was', 'were', 'will', 'would']);
 const LIVENESS_STATUSES = ['ruled out', 'eliminated', 'discarded', 'not viable', 'no longer an option', 'already chosen', 'already selected', 'already resolved'];
 const CARDINALITY_STATUSES = ['ruled out', 'eliminated', 'discarded', 'not viable', 'no longer an option', 'resolved', 'already chosen', 'already selected', 'already resolved'];
 const LIST_STATUSES = ['ruled out', 'eliminated', 'discarded', 'not viable', 'no longer an option'];
@@ -63,7 +62,6 @@ const BLOCKER_PATTERNS = [
   { kind: 'placeholder return', pattern: /\breturn\s+(?:null|undefined)\s*;?\s*\/\/\s*(?:TODO|stub|placeholder|not implemented)/i },
   { kind: 'placeholder implementation', pattern: /\b(?:stub|placeholder|not implemented|unimplemented)\s+(?:implementation|branch|path|test|coverage)\b/i },
 ];
-
 
 function skippedByEnv() {
   if (process.env.DISABLE_OMC === '1' || process.env.DISABLE_OMC === 'true') return true;
@@ -600,7 +598,6 @@ function hasAmbiguousPreviousLine(masked, question) {
   return previousLine !== '' && !/[.!?]$/.test(previousLine);
 }
 
-
 function stripBalancedOuterEmphasis(value) {
   const pairs = [['**', '**'], ['__', '__'], ['*', '*'], ['_', '_']];
   for (const [opening, closing] of pairs) {
@@ -772,7 +769,6 @@ function parseEnumerationWithSuffix(value) {
   }
   return parses.length === 1 ? parses[0] : null;
 }
-
 
 function parseLivenessClause(value) {
   for (const status of LIVENESS_STATUSES) {

@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { finalizeRun } from '../../../cli/commands/finalize.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { repoState } from '../../../../scripts/lib/finalize-receipts.mjs';
+import { isReceiptValid, repoState } from '../../../../scripts/lib/finalize-receipts.mjs';
 import { getOmcRoot } from '../../worktree-paths.js';
 import { readBundle, sealBundle, type CiBundleBody } from '../bundle.js';
 import { canonicalJson, CiEvidenceError, sha256Hex } from '../canonical.js';
@@ -720,6 +720,8 @@ describe('finalize with CI evidence', () => {
     expect(receipt('test')).toMatchObject({ exitCode: 0, head, source: 'ci-evidence', runId: 123 });
     expect(receipt('lint')).toMatchObject({ exitCode: 0, head });
     expect(receipt('lint')?.source).toBeUndefined();
+    // The receipt is bound to the command's run text, so the finalize check accepts it.
+    expect(isReceiptValid(receipt('test'), repoState(dir, omcRoot), { run: 'exit 1' })).toBe(true);
     // The line names the CI job that matched the command name and the bundle that vouches for it.
     expect(lines).toContain(`test: passed in CI run 123, CI job test, vouched for by bundle ${bundlePath}`);
   });

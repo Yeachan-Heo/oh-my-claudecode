@@ -10,6 +10,9 @@ export interface FinalizeCommandProposal {
   lane?: string;
 }
 
+/** Removes control characters from text that goes into a message. */
+export function stripControlChars(text: unknown): string;
+
 /** Removes // and block comments and trailing commas outside strings. */
 export function stripJsonc(text: string): string;
 
@@ -23,6 +26,9 @@ export function readProjectConfigObject(cwd: string): Record<string, unknown>;
 
 /** The `finalize` section of the project config, or null when there is none. Throws when the config or section is malformed. */
 export function readProjectFinalizeSection(cwd: string): FinalizeSection | null;
+
+/** Problems of a `finalize` section; empty when it is well formed. */
+export function finalizeSectionProblems(section: unknown): string[];
 
 /** Writes the `finalize` section into `.claude/omc.jsonc`. It never replaces an existing section. */
 export function writeFinalizeSection(cwd: string, section: FinalizeSection): void;
