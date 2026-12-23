@@ -509,10 +509,15 @@ The star line is shown only by the plugin's session-start hook, and only in a di
 
 The reply-listener daemon can answer mentions of a bot account on X. It is configured under `notifications.reply.x` and is off unless `enabled` is `true`. The adapter needs a chat bot (`discord-bot`, `telegram`, `slack-bot` or `feishu`) enabled as well; without one the reply configuration is not built, the adapter does not start, and the log says why. The provider credentials (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) reach the daemon only when `enabled` is `true`, and only the X agent's runs get them. Every `pollIntervalMs` the daemon reads the new mentions of the bot, runs `claude -p` for each one allowed, and posts the answer as a reply. A long answer is posted as a chain of replies, each part at most 280 characters by X's weighted count: CJK characters, emoji and arrows weigh 2, and a URL weighs 23.
 
+An X user access token is valid about 2 hours. With `refreshToken` set, a 401 renews the access token once through `POST https://api.x.com/2/oauth2/token` and repeats the request once. X issues a new refresh token at each renewal, so the newest token pair is kept in the adapter's state file (`x-poll-state.json`, mode `0600`) and used while the configured `refreshToken` is unchanged; after the configured value changes, restart the reply listener. A failed renewal is logged once per poll, with no token in the log. Without `refreshToken` a 401 is logged as an expired token.
+
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `botUserId` | required | Numeric id of the bot account |
 | `accessToken` | required | OAuth2 user token with `tweet.read`, `tweet.write`, `users.read` and `offline.access`. It is sent only to the X API and never logged |
+| `refreshToken` | none | Refresh token of the same authorization (with `offline.access`). It renews the access token after a 401 and is sent only to the X token endpoint, never logged |
+| `clientId` | required with `refreshToken` | OAuth2 client id of the X app, sent with each renewal |
+| `clientSecret` | none | Client secret of a confidential app, sent as HTTP Basic with each renewal. Never logged |
 | `allowFrom` | required, at least one id | Numeric ids of the owner's accounts. Their mentions run with the owner's tools in the owner's home directory and resume the owner's session |
 | `dailyReadLimit` | `100` | Reads of the mentions endpoint per day. Every page read counts, the failed ones too |
 | `guests.enabled` | `false` | Answer mentions from other authors |
