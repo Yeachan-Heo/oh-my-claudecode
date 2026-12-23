@@ -10,7 +10,7 @@
 
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { Command } from 'commander';
 import chalk from 'chalk';
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
@@ -41,9 +41,9 @@ interface ServerEntry {
 interface PluginVariables {
   /** CLAUDE_PLUGIN_ROOT: the install path of the plugin. */
   root: string;
-  /** CLAUDE_PLUGIN_DATA: ~/.claude/plugins/data/<id>, where <id> has every character outside [A-Za-z0-9_-] replaced by '-'. */
+  /** CLAUDE_PLUGIN_DATA: <Claude config directory>/plugins/data/<id>, where <id> has every character outside [A-Za-z0-9_-] replaced by '-'. */
   data: string;
-  /** CLAUDE_PROJECT_DIR: the project root. */
+  /** CLAUDE_PROJECT_DIR: the working directory. */
   projectDir: string;
 }
 
@@ -58,7 +58,7 @@ interface ServerTarget {
 
 interface ConfiguredServer extends ServerTarget {
   source: 'user' | 'project' | 'local' | 'plugin';
-  /** Listed in the project's disabledMcpServers: Claude Code connects to none of these, so tools and call refuse it. */
+  /** Turned off for this project: listed in disabledMcpServers, rejected in disabledMcpjsonServers, or a project server while a settings file cannot be read. tools and call refuse it. */
   disabled: boolean;
 }
 
@@ -149,17 +149,23 @@ function repositoryRootOf(projectDir: string): string | undefined {
     root = parent;
   }
   const marker = join(root, '.git');
-  return statSync(marker).isDirectory() ? root : mainCheckoutOf(root, marker);
+  try {
+    return statSync(marker).isDirectory() ? root : mainCheckoutOf(root, marker);
+  } catch (error) {
+    warn(`cannot read the repository of ${projectDir}: ${errorMessage(error)}`);
+    return undefined;
+  }
 }
 
-/** A linked worktree's .git file reads "gitdir: <dir>"; that dir's commondir names the shared .git directory, whose parent is the main checkout. A submodule has no commondir and stays its own root. */
+/** A linked worktree's .git file reads "gitdir: <dir>"; that dir's commondir names the shared .git directory, whose parent is the main checkout. A submodule, and a worktree of a bare repository, have no main checkout above their shared directory and stay their own root. */
 function mainCheckoutOf(worktreeRoot: string, marker: string): string {
   const gitdir = /^gitdir:[ \t]*(.+?)\s*$/m.exec(readFileSync(marker, 'utf8'))?.[1];
   if (gitdir === undefined) return worktreeRoot;
   const linkedDir = resolve(worktreeRoot, gitdir);
   const commondir = join(linkedDir, 'commondir');
   if (!existsSync(commondir)) return worktreeRoot;
-  return dirname(resolve(linkedDir, readFileSync(commondir, 'utf8').trim()));
+  const shared = resolve(linkedDir, readFileSync(commondir, 'utf8').trim());
+  return basename(shared) === '.git' ? dirname(shared) : worktreeRoot;
 }
 
 /** The keys under which Claude Code keeps the config of a directory: the root of its repository (the main checkout for a linked worktree), then the directory itself. */
@@ -206,7 +212,12 @@ function appliesHere(record: Record<string, unknown>, keys: string[]): boolean {
 function rootLocalApplies(root: string): boolean {
   if (process.platform === 'win32' || root === homedir()) return false;
   const owned = (path: string): boolean => statSync(path).uid === process.getuid?.();
-  return owned(root) && owned(join(root, '.git')) && (!existsSync(join(root, '.claude')) || owned(join(root, '.claude')));
+  try {
+    return owned(root) && owned(join(root, '.git')) && (!existsSync(join(root, '.claude')) || owned(join(root, '.claude')));
+  } catch {
+    // A root whose files cannot be stat'ed is not this user's: the working directory's file is then the only one read.
+    return false;
+  }
 }
 
 /** The files that hold this project's local settings. Claude Code keeps them at the repository root when it started in a subdirectory of one. A file that an earlier version left in the working directory is read too, and the root file wins over it. */
@@ -217,12 +228,27 @@ function localSettingsPaths(projectDir: string): string[] {
   return paths;
 }
 
-/** The enabledPlugins flags: the user settings, then the project's shared settings, then its local settings, each overriding the ones before. */
-function enabledFlags(configDir: string, projectDir: string): Map<string, boolean> {
-  const flags = new Map<string, boolean>();
+/** The settings files that decide which plugins start and which project servers run, parsed, in the order they override each other: user, project shared, then local. Undefined when one of them cannot be read; its warning names it. */
+function readSettings(configDir: string, projectDir: string): Array<Record<string, unknown>> | undefined {
+  const settings: Array<Record<string, unknown>> = [];
   for (const path of [join(configDir, 'settings.json'), join(projectDir, '.claude', 'settings.json'), ...localSettingsPaths(projectDir)]) {
-    const settings = readOptionalJson(path);
-    const enabled = isRecord(settings) && isRecord(settings.enabledPlugins) ? settings.enabledPlugins : {};
+    let parsed: unknown;
+    try {
+      parsed = readJsonFile(path);
+    } catch (error) {
+      warn(errorMessage(error));
+      return undefined;
+    }
+    if (isRecord(parsed)) settings.push(parsed);
+  }
+  return settings;
+}
+
+/** The enabledPlugins flags; each settings file overrides the ones before it. */
+function enabledFlags(settings: Array<Record<string, unknown>>): Map<string, boolean> {
+  const flags = new Map<string, boolean>();
+  for (const file of settings) {
+    const enabled = isRecord(file.enabledPlugins) ? file.enabledPlugins : {};
     for (const [id, flag] of Object.entries(enabled)) {
       if (typeof flag === 'boolean') flags.set(id, flag);
     }
@@ -230,13 +256,36 @@ function enabledFlags(configDir: string, projectDir: string): Map<string, boolea
   return flags;
 }
 
-/** A plugin with no enabledPlugins flag starts enabled, unless its manifest sets defaultEnabled to false. The marketplace entry's override is not read. An unreadable manifest counts as enabled here; reading the plugin's servers reports it. */
-function defaultEnabledOf(installPath: string): boolean {
+/** The project .mcp.json servers the user rejected: disabledMcpjsonServers in the settings files and in this project's entry of the Claude config. */
+function rejectedProjectServers(settings: Array<Record<string, unknown>>, claudeConfig: unknown, projectDir: string): Set<string> {
+  const names = new Set<string>();
+  const add = (value: unknown): void => {
+    if (Array.isArray(value)) for (const name of value) if (typeof name === 'string') names.add(name);
+  };
+  for (const file of settings) add(file.disabledMcpjsonServers);
+  add(projectSettingOf(claudeConfig, projectDir, 'disabledMcpjsonServers'));
+  return names;
+}
+
+/** A plugin with no enabledPlugins flag starts enabled, unless its manifest sets defaultEnabled to false. The marketplace entry's override is not read. A manifest that cannot be read leaves the plugin off: its state is unknown, so it is skipped with a warning. */
+function defaultEnabledOf(id: string, installPath: string): boolean {
   try {
     const manifest = readJsonFile(join(installPath, '.claude-plugin', 'plugin.json'));
     return !(isRecord(manifest) && manifest.defaultEnabled === false);
+  } catch (error) {
+    warn(`skipped plugin ${id}: ${errorMessage(error)}`);
+    return false;
+  }
+}
+
+/** A URL in a warning is shown as its scheme and host only: its path, query or userinfo can hold a token. */
+function shownOf(item: string): string {
+  if (!/^[a-z]+:\/\//i.test(item)) return item;
+  try {
+    const url = new URL(item);
+    return `${url.protocol}//${url.host}`;
   } catch {
-    return true;
+    return 'a URL';
   }
 }
 
@@ -248,9 +297,11 @@ function pluginMcpServers(installPath: string): Record<string, ServerEntry> {
   for (const item of Array.isArray(declared) ? declared : [declared]) {
     if (typeof item === 'string') {
       if (item.endsWith('.json') && !/^[a-z]+:\/\//i.test(item)) {
-        servers = { ...servers, ...serversInFile(readJsonFile(join(installPath, item))) };
+        const parsed = readJsonFile(join(installPath, item));
+        if (parsed === undefined) warn(`skipped ${item} in ${installPath}: the file does not exist`);
+        servers = { ...servers, ...serversInFile(parsed) };
       } else {
-        warn(`skipped ${item} in ${installPath}: only .json server files are read`);
+        warn(`skipped ${shownOf(item)} in ${installPath}: only .json server files are read`);
       }
     } else if (isRecord(item)) {
       servers = { ...servers, ...(item as Record<string, ServerEntry>) };
@@ -272,10 +323,10 @@ function pluginMcpServersOrWarn(id: string, installPath: string): Record<string,
 }
 
 /** The servers of the enabled plugins that apply here, named plugin:<plugin>:<server> as Claude Code names them, so they never share a name with a config entry. */
-function pluginServers(configDir: string, projectDir: string): Array<[string, ServerEntry, PluginVariables]> {
+function pluginServers(configDir: string, projectDir: string, settings: Array<Record<string, unknown>>): Array<[string, ServerEntry, PluginVariables]> {
   const installed = readOptionalJson(join(configDir, 'plugins', 'installed_plugins.json'));
   const plugins = isRecord(installed) && isRecord(installed.plugins) ? installed.plugins : {};
-  const flags = enabledFlags(configDir, projectDir);
+  const flags = enabledFlags(settings);
   const keys = projectKeys(projectDir).map(normalizeKey);
   const found: Array<[string, ServerEntry, PluginVariables]> = [];
   for (const [id, records] of Object.entries(plugins)) {
@@ -285,7 +336,7 @@ function pluginServers(configDir: string, projectDir: string): Array<[string, Se
     const record = applying.sort((a, b) => scopeRankOf(a) - scopeRankOf(b))[0];
     if (record === undefined) continue;
     const installPath = record.installPath as string;
-    if (!(flags.get(id) ?? defaultEnabledOf(installPath))) continue;
+    if (!(flags.get(id) ?? defaultEnabledOf(id, installPath))) continue;
     const pluginName = id.split('@')[0] ?? id;
     const variables: PluginVariables = {
       root: installPath,
@@ -301,18 +352,34 @@ function pluginServers(configDir: string, projectDir: string): Array<[string, Se
 
 /** Servers by name from the Claude config (user scope, then this project's local scope), the project .mcp.json and the enabled plugins. Local overrides project, and project overrides user, as Claude Code resolves them. */
 function configuredServers(projectDir: string): Map<string, ConfiguredServer> {
+  const configDir = getClaudeConfigDir();
   const claudeConfig = readJsonFile(getClaudeMcpConfigPath());
   const disabled = disabledServersOf(claudeConfig, projectDir);
+  const settings = readSettings(configDir, projectDir);
+  // Without every settings file the enabled flags and the project servers the user rejected are unknown, so nothing that depends on them starts.
+  if (settings === undefined) {
+    warn('no plugin server starts, and no project server runs, until the settings file named above can be read');
+  }
+  const rejected = settings === undefined ? undefined : rejectedProjectServers(settings, claudeConfig, projectDir);
   const servers = new Map<string, ConfiguredServer>();
-  const add = (source: ConfiguredServer['source'], found: Iterable<[string, ServerEntry, PluginVariables?]>): void => {
+  const add = (
+    source: ConfiguredServer['source'],
+    found: Iterable<[string, ServerEntry, PluginVariables?]>,
+    isDisabled: (name: string) => boolean,
+  ): void => {
     for (const [name, entry, pluginVariables] of found) {
-      servers.set(name, { name, entry, source, disabled: disabled.has(name), pluginVariables });
+      servers.set(name, { name, entry, source, disabled: isDisabled(name), pluginVariables });
     }
   };
-  add('user', Object.entries(mcpServersOf(claudeConfig)));
-  add('project', Object.entries(mcpServersOf(readOptionalJson(join(projectDir, '.mcp.json')))));
-  add('local', Object.entries(localServersOf(claudeConfig, projectDir)));
-  add('plugin', pluginServers(getClaudeConfigDir(), projectDir));
+  const turnedOff = (name: string): boolean => disabled.has(name);
+  add('user', Object.entries(mcpServersOf(claudeConfig)), turnedOff);
+  add(
+    'project',
+    Object.entries(mcpServersOf(readOptionalJson(join(projectDir, '.mcp.json')))),
+    (name) => turnedOff(name) || rejected === undefined || rejected.has(name),
+  );
+  add('local', Object.entries(localServersOf(claudeConfig, projectDir)), turnedOff);
+  add('plugin', settings === undefined ? [] : pluginServers(configDir, projectDir, settings), turnedOff);
   return servers;
 }
 
@@ -414,7 +481,7 @@ function resolveTarget(name: string, options: McpTargetOptions): ServerTarget {
     );
   }
   if (configured.disabled) {
-    throw new McpUsageError(`Server ${name} is turned off for this project (disabledMcpServers); turn it on with /mcp in Claude Code`);
+    throw new McpUsageError(`Server ${name} is turned off for this project, or the settings that say so cannot be read (see the warnings); nothing was started`);
   }
   if (JSON.stringify(configured.entry).includes('${user_config.')) {
     throw new McpUsageError(`Server ${name} uses a \${user_config.X} value, which omc mcp cannot fill in; nothing was started`);

@@ -423,7 +423,7 @@ describe('omc mcp servers, tools and call', () => {
       mkdirSync(join(plugin, 'config'));
       writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), JSON.stringify({
         name: 'arr',
-        mcpServers: ['./config/one.json', './bundle.mcpb', { two: STUB_ENTRY }],
+        mcpServers: ['./config/one.json', './bundle.mcpb', './missing.json', 'https://user:pw@example.com/x.json?token=abc', { two: STUB_ENTRY }],
       }));
       writeFileSync(join(plugin, 'config', 'one.json'), JSON.stringify({ one: STUB_ENTRY }));
       writePluginRegistry({ 'arr@market': [{ scope: 'user', installPath: plugin }] }, { 'arr@market': true });
@@ -435,6 +435,11 @@ describe('omc mcp servers, tools and call', () => {
         { name: 'plugin:arr:two', source: 'plugin', transport: 'stdio' },
       ]);
       expect(printedOutput()).toContain('skipped ./bundle.mcpb');
+      expect(printedOutput()).toContain('skipped ./missing.json in');
+      expect(printedOutput()).toContain('the file does not exist');
+      expect(printedOutput()).toContain('skipped https://example.com in');
+      expect(printedOutput()).not.toContain('token=abc');
+      expect(printedOutput()).not.toContain('user:pw');
     });
 
     it('takes the local install of a plugin over its user install, whatever their order', async () => {
@@ -494,7 +499,76 @@ describe('omc mcp servers, tools and call', () => {
       writePluginRegistry({ 'loc@market': [{ scope: 'user', installPath: plugin }] }, { 'loc@market': true });
 
       expect(await run(['servers', '--json'])).toBe(0);
+      // Windows does not read the root file (docs), so there the plugin's flag stays on and it is listed.
+      expect(loggedJson()).toEqual(process.platform === 'win32'
+        ? [{ name: 'stub', source: 'user', transport: 'stdio' }, { name: 'plugin:loc:stub', source: 'plugin', transport: 'stdio' }]
+        : [{ name: 'stub', source: 'user', transport: 'stdio' }]);
+    });
+
+    it('does not start a plugin or a project server while a settings file cannot be read, and keeps the other servers', async () => {
+      const off = join(root, 'plugin-unread-off');
+      mkdirSync(off);
+      writeFileSync(join(off, '.mcp.json'), JSON.stringify({ mcpServers: { stubby: STUB_ENTRY } }));
+      writeFileSync(join(projectDir, '.mcp.json'), JSON.stringify({ mcpServers: { proj: STUB_ENTRY } }));
+      writePluginRegistry({ 'off@market': [{ scope: 'user', installPath: off }] }, { 'off@market': false });
+      // A trailing comma makes the file unreadable, so the flag that turns the plugin off is unknown.
+      writeFileSync(join(root, 'claude-config', 'settings.json'), '{"enabledPlugins": {"off@market": false},}');
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'proj', source: 'project', transport: 'stdio', disabled: true },
+      ]);
+      expect(printedOutput()).toContain('Cannot read MCP config');
+      expect(printedOutput()).toContain('no plugin server starts');
+      expect(await run(['call', 'plugin:off:stubby', 'echo'])).toBe(2);
+      expect(await run(['call', 'proj', 'echo', 'text=x', '--allow-project-servers'])).toBe(2);
+      expect(await run(['call', 'stub', 'echo', 'text=ok', '--json'])).toBe(0);
+    });
+
+    it('does not start a plugin whose manifest cannot be read, and warns', async () => {
+      const broken = join(root, 'plugin-broken-manifest');
+      mkdirSync(join(broken, '.claude-plugin'), { recursive: true });
+      writeFileSync(join(broken, '.mcp.json'), JSON.stringify({ mcpServers: { manifest: STUB_ENTRY } }));
+      writeFileSync(join(broken, '.claude-plugin', 'plugin.json'), '{"name": "bad",');
+      writePluginRegistry({ 'bad@market': [{ scope: 'user', installPath: broken }] }, {});
+
+      expect(await run(['servers', '--json'])).toBe(0);
       expect(loggedJson()).toEqual([{ name: 'stub', source: 'user', transport: 'stdio' }]);
+      expect(printedOutput()).toContain('Warning: skipped plugin bad@market');
+    });
+
+    it('lists the local servers of a linked worktree of a bare repository, which has no main checkout above it', async () => {
+      const linked = join(root, 'bare.git', 'worktrees', 'wt');
+      mkdirSync(linked, { recursive: true });
+      writeFileSync(join(linked, 'commondir'), '../..\n');
+      const worktree = join(root, 'wt');
+      mkdirSync(worktree);
+      writeFileSync(join(worktree, '.git'), `gitdir: ${linked}\n`);
+      process.chdir(worktree);
+      writeFileSync(join(root, 'claude.json'), JSON.stringify({
+        mcpServers: { stub: STUB_ENTRY },
+        projects: { [root]: { mcpServers: {} }, [worktree]: { mcpServers: { here: STUB_ENTRY } } },
+      }));
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'here', source: 'local', transport: 'stdio' },
+      ]);
+    });
+
+    it('refuses a project server that the user rejected, even with --allow-project-servers', async () => {
+      writeFileSync(join(projectDir, '.mcp.json'), JSON.stringify({ mcpServers: { proj: STUB_ENTRY } }));
+      writePluginRegistry({}, {});
+      writeFileSync(join(root, 'claude-config', 'settings.json'), JSON.stringify({ disabledMcpjsonServers: ['proj'] }));
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'proj', source: 'project', transport: 'stdio', disabled: true },
+      ]);
+      expect(await run(['call', 'proj', 'echo', 'text=x', '--allow-project-servers'])).toBe(2);
     });
 
     it('prints no secret value from any source, in text or JSON', async () => {
