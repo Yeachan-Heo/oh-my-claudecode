@@ -1,6 +1,6 @@
 // Stop gates of the plugin hook (scripts/persistent-mode.mjs) and of its standalone copy (templates/hooks/persistent-mode.mjs):
 // autoresearch phases complete and canceled behind OMC_STOP_GATE_INACTIVE_FALLTHROUGH, the lower-priority fallthrough to an
-// active team, the deactivated scheduled wakeup, and the stop-reason fields behind OMC_TODO_STOP_REASON_FIELDS.
+// active team, the deactivated scheduled wakeup, and the stop-reason fields behind OMC_TODO_STOP_REASON_FIELDS, and the finalize and research gates switched on together.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawnSync, type SpawnSyncReturns } from "child_process";
 import * as fs from "fs";
@@ -381,5 +381,75 @@ describe.each(HOOKS)("Finalize gate of the %s", (_label, hookOf) => {
 
     expect(out.decision).toBeUndefined();
     expect(String(out.systemMessage)).toContain("released");
+  });
+});
+
+describe.each(HOOKS)("Finalize and research gates together in the %s", (_label, hookOf) => {
+  const CLAIM = "The parser is implemented.";
+  const RUN_ID = "run-both-gates";
+  let REPO = "";
+  let REPO_ROOT = "";
+
+  beforeAll(async () => {
+    REPO = path.join(TMP, "both-gates-repo");
+    fs.mkdirSync(path.join(REPO, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(REPO, ".claude", "omc.jsonc"), JSON.stringify({ finalize: { commands: [{ name: "unit", run: "true", lane: "unit" }] } }));
+    fs.writeFileSync(path.join(REPO, "a.txt"), "a\n");
+    const git = (args: string[]) => spawnSync("git", ["-C", REPO, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8" });
+    git(["init", "-q", "-b", "main"]);
+    git(["add", "."]);
+    git(["commit", "-q", "-m", "start"]);
+    const runDir = path.join(REPO, ".omc", "research", "runs", RUN_ID);
+    fs.mkdirSync(runDir, { recursive: true });
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(runDir, "run.json"), JSON.stringify({ researchSessionID: RUN_ID, title: "Gate", goal: "Gate", dataPath: null, status: "active", createdAt: now, updatedAt: now }));
+    fs.writeFileSync(path.join(runDir, "notebook.ipynb"), JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [] }));
+    process.env.OMC_STATE_DIR = STATE_DIR;
+    try {
+      REPO_ROOT = await resolveOmcStateRoot(REPO);
+    } finally {
+      delete process.env.OMC_STATE_DIR;
+    }
+  });
+
+  // The research gate reads its marker from the session directory of the repository, as the research gate test does.
+  function openResearchRun(sid: string): void {
+    const dir = path.join(REPO, ".omc", "state", "sessions", sid);
+    fs.mkdirSync(dir, { recursive: true });
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(dir, "research-gate-state.json"), JSON.stringify({ _meta: { sessionId: sid }, runs: [{ researchSessionID: RUN_ID, updatedAt: now, blocks: 0, progressAtLastBlock: 0 }] }));
+  }
+
+  const claimStop = (sid: string) => runStop(hookOf(), sid, { cwd: REPO, last_assistant_message: CLAIM }, { OMC_FINALIZE: "1", OMC_RESEARCH_GATE: "1" });
+
+  it("blocks on the missing finalize receipts first, while an open research run waits behind it", () => {
+    const sid = newSession("both-finalize-first");
+    requireFinalize(REPO_ROOT, sid);
+    openResearchRun(sid);
+
+    const out = claimStop(sid);
+
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toContain("unit");
+    expect(String(out.reason)).not.toContain(RUN_ID);
+  });
+
+  it("blocks on the open research run when the finalize gate has nothing to check", () => {
+    const sid = newSession("both-research-only");
+    openResearchRun(sid);
+
+    const out = claimStop(sid);
+
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toContain(RUN_ID);
+  });
+
+  it("releases when the finalize gate is unarmed and no research run is open", () => {
+    const sid = newSession("both-released");
+
+    const out = claimStop(sid);
+
+    expect(out.decision).toBeUndefined();
+    expect(out.continue).toBe(true);
   });
 });
