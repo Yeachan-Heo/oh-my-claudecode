@@ -1123,6 +1123,11 @@ async function main() {
     }
     let messages = [];
     const userMessages = [];
+    // Autonomous memory (OMC_AUTO_MEMORY=1) runs only with the plugin: scripts/auto-memory.mjs and its helpers are not in a
+    // standalone install. Say so instead of letting the switch do nothing.
+    if (process.env.OMC_AUTO_MEMORY === '1') {
+      userMessages.push('OMC_AUTO_MEMORY=1 has no effect in a standalone install: the autonomous project memory runs only with the plugin (scripts/auto-memory.mjs is not installed here).');
+    }
     let pendingRestore = null;
     let pendingRestoreMessage = null;
 

@@ -47,8 +47,8 @@ try {
 // to read it), so the paths of the context files are identifiers: they are written exactly, and the text around them is
 // cleaned (see cleanTextBlockKeeping). The module is loaded only when the switch is on; with the switch off the text is
 // injected unchanged.
-// Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true): the text is framed after it is cleaned, and the frame is
-// part of the text the injector measures against its budget (see render).
+// Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true): the text is framed, and the frame cleans it (see
+// untrustedEnvelopeAround); the frame is part of the text the injector measures against its budget (see render).
 // Returns the context text for one accessed file within maxChars, or null when there is none. Context files that do not
 // fit are left out and named in a notice (see the injector module).
 export async function directoryContextFor({ toolName, filePath, sessionId, cwd }, maxChars) {
@@ -57,21 +57,21 @@ export async function directoryContextFor({ toolName, filePath, sessionId, cwd }
   const hook = createDirectoryReadmeInjectorHook(cwd);
   const sanitize = await loadContextText();
   const envelope = await loadEnvelope();
+  // The envelope loads the same module as the cleaning switch. With the envelope on alone the text is still cleaned with the
+  // paths kept exact: the frame would otherwise clean the whole text, paths included.
+  const cleaner = sanitize ?? envelope;
   let paths;
   const render = text => {
-    if (!text || (!sanitize && !envelope)) return text;
-    let cleaned = text;
-    if (sanitize) {
-      if (paths === undefined) {
-        try {
-          paths = hook.getContextFilesForFile(filePath);
-        } catch {
-          // The paths are not known: the text is cleaned as a whole.
-          paths = [];
-        }
+    if (!text || !cleaner) return text;
+    if (paths === undefined) {
+      try {
+        paths = hook.getContextFilesForFile(filePath);
+      } catch {
+        // The paths are not known: the text is cleaned as a whole.
+        paths = [];
       }
-      cleaned = sanitize.cleanTextBlockKeeping(text, paths);
     }
+    const cleaned = cleaner.cleanTextBlockKeeping(text, paths);
     return envelope ? envelope.untrustedEnvelopeAround(cleaned, 'file-content') : cleaned;
   };
   const contextText = hook.processToolExecution(toolName, filePath, sessionId, maxChars, text => render(text).length);

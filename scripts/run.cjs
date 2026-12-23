@@ -4,7 +4,7 @@
  * OMC Cross-platform hook runner (run.cjs).
  *
  * Uses process.execPath (the Node binary already running this script) to spawn
- * ordinary hooks. The two trusted UserPromptSubmit hooks run in a Worker so the
+ * ordinary hooks. The trusted prompt hooks (UserPromptSubmit and UserPromptExpansion) run in a Worker so the
  * runner retains ownership of their synchronous timeout boundary.
  */
 
@@ -141,7 +141,9 @@ const PROTOCOL_SOURCE_IDLE_MS = 80;
 // post-tool-use-failure.mjs.
 const TRUSTED_WORKER_HOOKS = new Map([
   ['keyword-detector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 8000 }],
-  ['skill-injector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 12000 }],
+  // The media step of skill-injector (OMC_MEDIA_UNDERSTANDING=1) can run for its whole media deadline, so the cap is lifted
+  // to the manifest budget while that switch is on.
+  ['skill-injector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 12000, timeoutCapLiftedBy: 'OMC_MEDIA_UNDERSTANDING' }],
   ['git-guardrails.mjs', { event: 'PreToolUse' }],
   ['pre-tool-enforcer.mjs', { event: 'PreToolUse' }],
   ['post-tool-verifier.mjs', { event: 'PostToolUse' }],
@@ -151,11 +153,14 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['pre-compact.mjs', { event: 'PreCompact' }],
   ['permission-handler.mjs', { event: 'PermissionRequest' }],
   ['computer-guard.mjs', { event: 'PreToolUse' }],
+  ['skill-state-expansion.mjs', { event: 'UserPromptExpansion' }],
 ]);
 
 function resolveTrustedWorkerTimeoutMs(targetPath, manifestHook) {
   const calculatedTimeoutMs = resolveInnerTimeoutMs(manifestHook);
-  const capMs = TRUSTED_WORKER_HOOKS.get(basename(targetPath))?.timeoutCapMs;
+  const trusted = TRUSTED_WORKER_HOOKS.get(basename(targetPath));
+  const lifted = trusted?.timeoutCapLiftedBy !== undefined && process.env[trusted.timeoutCapLiftedBy] === '1';
+  const capMs = lifted ? undefined : trusted?.timeoutCapMs;
   return capMs ? Math.min(calculatedTimeoutMs, capMs) : calculatedTimeoutMs;
 }
 
@@ -1007,6 +1012,12 @@ function accountsNoticePreCheck(targetPath, env = process.env) {
   return String(env.OMC_ACCOUNTS_STATE_DIR ?? '').trim() === '' ? 0 : null;
 }
 
+// The delivery check does nothing while OMC_DELIVERY_CHECK_COMMAND is unset (the hook reads it first): it exits here, before its own node process starts.
+function deliveryCheckPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'delivery-check-hook.mjs') return null;
+  return env.OMC_DELIVERY_CHECK_COMMAND ? null : 0;
+}
+
 function disableOmcPreCheck(targetPath, env = process.env) {
   if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
   const name = basename(targetPath);
@@ -1172,7 +1183,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1242,6 +1253,7 @@ module.exports = {
   disableOmcPreCheck,
   grepContextPreCheck,
   accountsNoticePreCheck,
+  deliveryCheckPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,
