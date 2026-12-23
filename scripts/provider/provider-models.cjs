@@ -12,6 +12,9 @@
 const { isKeyless, loadProfile, ProfileError } = require('./lib/profile.cjs');
 const { readKey } = require('./lib/settings.cjs');
 const clawrouter = require('./lib/clawrouter.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const PROBE_TIMEOUT_MS = 3000;
 const CATALOG_TIMEOUT_MS = 10000;

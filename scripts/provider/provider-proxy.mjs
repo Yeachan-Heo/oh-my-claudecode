@@ -505,7 +505,7 @@ function resolveOptions(parsed, env) {
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
   opts.moaEnabled = env.OMC_MOA === '1';
   opts.moaTargets = resolveMoaTargets(profile, env);
-  if (opts.pool && profile.accountPool.fallbackProfile) opts.fallbackProfile = checkFallbackStateDir(profile, env);
+  if (opts.pool && profile.accountPool.fallbackProfile) opts.fallbackProfile = loadFallbackProfile(profile, env);
   return opts;
 }
 
@@ -882,7 +882,8 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
       sendJson(res, 502, wireErrorBody(502, 'upstream stream is encoded'));
       return;
     }
-    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids }));
+    const redact = (text) => redactText(text, secrets);
+    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, redact }));
     return;
   }
   const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes);
@@ -892,8 +893,9 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
     if (text === null) throw new wire.WireError('upstream answer could not be decoded', 502);
     sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids));
   } catch (error) {
+    const status = error instanceof wire.WireError ? error.status : 502;
     const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
-    sendJson(res, 502, wireErrorBody(502, message));
+    sendJson(res, status, wireErrorBody(status, redactText(message, secrets)));
   }
 }
 
@@ -1110,6 +1112,7 @@ function startServer(opts, auth, clientToken, onReady) {
     extraHeaders: fallback.profile.extraHeaders,
     extraBody: fallback.profile.extraBody,
     sessionAffinityHeader: fallback.profile.sessionAffinityHeader,
+    profile: fallback.profile,
   } : null;
   // Sessions whose requests currently go to the fallback profile: the journal gets one row when a session starts going there.
   const onFallback = new Set();
@@ -1190,7 +1193,7 @@ function startServer(opts, auth, clientToken, onReady) {
   const extraBody = opts.profile ? opts.profile.extraBody : {};
   const extraHeaders = opts.profile ? opts.profile.extraHeaders : {};
   // ClawRouter identity headers from the client's agent and session ids; only with quota.adapter clawrouter-usage.
-  const routerHeaders = (clientHeaders) => (opts.profile && opts.profile.quota.adapter === 'clawrouter-usage' ? clawrouter.identityHeaders(clientHeaders) : {});
+  const routerHeaders = routerHeadersOf(opts.profile);
 
   // Mixture of agents. A claude-moa-<preset> request asks the reference models (text only, no tools, no system) and gives
   // their answers to the aggregator as one advice block. Only the aggregator's request goes on to the upstream as the client's request.
@@ -1204,6 +1207,55 @@ function startServer(opts, auth, clientToken, onReady) {
     pool.refresh();
     const pick = accountsLib.select(pool.view(), env, { session: accountsLib.sessionName(req.headers['x-claude-code-session-id']), avoid: [], now: Date.now() });
     return pick.ok ? pool.key(pick.account) : null;
+  }
+
+  // The image turn of a request (router.visionModel), or null when the request goes on unchanged. The bridge calls profile.baseUrl,
+  // so a key of this gateway (its single key, or the key of a pool account) goes there only when the gateway's upstream has the same
+  // origin; another origin gets the profile's own key. With a pool, the bridge uses the account the pool picks for the session (a
+  // subagent takes an account of its role when one is free). A refusal of that account (401, 402, 429) is a pool rule, and the next
+  // account is tried. When the pool has no account left, the bridge is not called and the request goes on unchanged to the pool, which
+  // answers it from the fallback profile (that profile prepares its own turn) or locally: no image reaches a model that cannot read it.
+  // Throws VisionError as vision.prepareTurn does.
+  async function imageTurn(clientBody, req, signal) {
+    const prepare = (apiKey) => vision.prepareTurn(clientBody, opts.profile, {
+      env, stateDir: opts.stateDir, fallbackTimeoutMs: opts.visionTimeoutMs, apiKey, signal,
+    });
+    if (new URL(opts.profile.baseUrl).origin !== opts.upstream.url.origin) return prepare(undefined);
+    if (!pool) return prepare(key);
+    const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
+    const agent = req.headers['x-claude-code-agent-id'];
+    const avoid = [];
+    for (;;) {
+      pool.refresh();
+      const role = accountsLib.agentRole(pool.view(), env, session, agent);
+      const byRole = role === null ? null : accountsLib.select(pool.view(), env, { session, role, avoid, now: Date.now() });
+      const pick = byRole?.ok ? byRole : accountsLib.select(pool.view(), env, { session, avoid, now: Date.now() });
+      if (!pick.ok) {
+        // Null goes on unchanged only when the pool has no account for the request either (poolRequest selects the same way). An
+        // account the bridge was refused on, and did not bench, could still take it: its images must not reach it unread.
+        if (accountsLib.select(pool.view(), env, { session, avoid: [], now: Date.now() }).ok) {
+          throw new vision.VisionError(502, 'vision bridge failed: the pool accounts refused the image');
+        }
+        return null;
+      }
+      try {
+        return await prepare(pool.key(pick.account));
+      } catch (error) {
+        if (!(error instanceof vision.VisionError) || error.providerStatus === null) throw error;
+        benchBridgeAccount(session, pick.account, error.providerStatus);
+        avoid.push(pick.account);
+      }
+    }
+  }
+
+  // The pool's rule for a refusal of the bridge call on an account: a rejected key benches it for the auth bench, a billing refusal
+  // until the billing bench ends, and a 429 is a throttle refusal (the pool benches after its throttle limit). Other statuses change nothing.
+  function benchBridgeAccount(session, account, status) {
+    const now = Date.now();
+    const current = pool.view();
+    if (status === 401) accountsLib.markFailure(current, env, { session, account, reason: ACCOUNT_REASONS.AUTH_REJECTED, resetAt: now + AUTH_REJECTED_BENCH_MS, now });
+    else if (status === 402) accountsLib.markFailure(current, env, { session, account, reason: ACCOUNT_REASONS.BILLING, resetAt: now + BILLING_BENCH_MS, now });
+    else if (status === 429) accountsLib.refuse(current, env, { session, account, reason: 'throttle', now });
   }
 
   // One reference call with no retry, under its own deadline (responseHeaderTimeoutMs, counted from the start of the call:
@@ -1480,7 +1532,7 @@ function startServer(opts, auth, clientToken, onReady) {
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
       const pathOnly = target.split('?')[0];
-      if (pathOnly === '/v1/messages/count_tokens' && wire.usesTranslation(models)) {
+      if (pathOnly === '/v1/messages/count_tokens' && (wire.usesTranslation(models) || wire.usesTranslation(fallbackRoute?.models))) {
         status = 404;
         sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
         return;
@@ -1489,7 +1541,7 @@ function startServer(opts, auth, clientToken, onReady) {
       const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
       const baseCtx = {
         upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method, target,
-        sessionAffinityHeader: opts.profile ? opts.profile.sessionAffinityHeader : null, sessionId, extraHeaders,
+        sessionAffinityHeader: opts.profile ? opts.profile.sessionAffinityHeader : null, sessionId, extraHeaders, routerHeaders,
       };
       if (opts.moaEnabled && opts.profile && req.method === 'GET' && requestPath === '/v1/models') {
         const outside = keyOutsidePool(req);
@@ -1547,11 +1599,14 @@ function startServer(opts, auth, clientToken, onReady) {
           counters.routes++;
         }
       }
+      // The body before the image handling: a fallback request prepares its own turn from it.
+      const preVision = clientBody;
       // Image turns (router.visionModel or OMC_PROVIDER_VISION=1): the turn goes to the vision model, see lib/vision.cjs.
+      // The bridge calls the provider with the key of the account this session uses (imageTurn), not the first account's.
       if (opts.profile && opts.profile.router.visionModel) {
         let turn = null;
         try {
-          turn = await vision.prepareTurn(clientBody, opts.profile, { env, stateDir: opts.stateDir, fallbackTimeoutMs: opts.visionTimeoutMs });
+          turn = await imageTurn(clientBody, req, abort.signal);
         } catch (error) {
           if (!(error instanceof vision.VisionError)) throw error;
           logger.line(`vision refused: status=${error.status}`);
@@ -1564,6 +1619,8 @@ function startServer(opts, auth, clientToken, onReady) {
           if (virtualModel === null) virtualModel = turn.virtualModel;
         }
       }
+      // The client went away while the images were described: nothing is sent on.
+      if (abort.signal.aborted) return;
       let route = null;
       try {
         route = wireRoute(models, req.method, pathOnly, clientBody, toolIdsFor(req.headers));
@@ -1578,7 +1635,7 @@ function startServer(opts, auth, clientToken, onReady) {
       const ctx = route ? { ...baseCtx, path: opts.upstream.basePath + route.path } : baseCtx;
       if (pool) {
         const outcome = await poolRequest({
-          req, res, body: payload, source: clientBody, xlate: route, route: mainRoute, ctx, abort, session,
+          req, res, body: payload, source: preVision, xlate: route, route: mainRoute, ctx, abort, session,
           agent: req.headers['x-claude-code-agent-id'], virtualModel,
         });
         status = outcome.status;
@@ -1688,7 +1745,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
   async function oneAttempt({ req, res, body, xlate, ctx, abort, key, account, session, pool, env, virtualModel = null }) {
     const { opts: options } = ctx;
-    const headers = { ...buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method), ...ctx.extraHeaders, ...routerHeaders(req.headers) };
+    const headers = { ...buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method), ...ctx.extraHeaders, ...ctx.routerHeaders(req.headers) };
     // A translated or routed answer is read and rewritten here, so the provider is asked for an uncompressed answer.
     if (xlate || virtualModel !== null) headers['accept-encoding'] = 'identity';
     const result = await attemptOnce(ctx, headers, body, abort.signal);
@@ -1794,7 +1851,10 @@ function startServer(opts, auth, clientToken, onReady) {
   // The fallback request of an exhausted pool: the model is mapped to the fallback profile's, the body is translated when that model
   // translates, and the request goes to the fallback upstream. `source` is the client's body before the translation and before any
   // profile extraBody was merged, so the fallback profile adds only its own fields. Null when the fallback cannot take it.
-  function toFallback(pool, source, ctx, session, req, virtualModel) {
+  // `source` is the client's body before the image handling of the main profile. When the main profile handles images, the turn is
+  // prepared again for the fallback profile (its own vision models, the key of its own account for the session), so no image bytes
+  // reach a fallback model that does not read them. A turn the fallback cannot serve gives null: the request is answered locally.
+  async function toFallback(pool, source, ctx, session, req, virtualModel, signal) {
     if (!fallbackRoute) return null;
     const doc = parseBody(source);
     if (doc === null || typeof doc.model !== 'string') return null;
@@ -1802,9 +1862,30 @@ function startServer(opts, auth, clientToken, onReady) {
     if (model === null || hasThinkingBlock(doc)) return null;
     const rewritten = replaceModel(source, model);
     if (rewritten === null) return null;
+    let turnBody = rewritten;
+    if (opts.profile && opts.profile.router.visionModel) {
+      fallbackRoute.pool.refresh();
+      const pick = accountsLib.select(fallbackRoute.pool.view(), fallbackRoute.env, { session, avoid: [], now: Date.now() });
+      // The key goes only to the origin of the fallback upstream; another origin gets the fallback profile's own key.
+      const sameOrigin = new URL(fallbackRoute.profile.baseUrl).origin === fallbackRoute.upstream.url.origin;
+      const bridgeKey = !sameOrigin ? undefined : pick.ok ? fallbackRoute.pool.key(pick.account) : null;
+      let turn = null;
+      try {
+        turn = await vision.prepareTurn(rewritten, fallbackRoute.profile, {
+          env: fallbackRoute.env, stateDir: opts.stateDir, fallbackTimeoutMs: opts.visionTimeoutMs,
+          apiKey: bridgeKey, signal,
+        });
+      } catch (error) {
+        if (!(error instanceof vision.VisionError)) throw error;
+        logger.line(`fallback vision refused: status=${error.status}`);
+        return null;
+      }
+      if (turn === null && signal.aborted) return null;
+      if (turn !== null) turnBody = turn.body;
+    }
     let translated = null;
     try {
-      translated = wireRoute(fallbackRoute.models, req.method, ctx.target.split('?')[0], rewritten, toolIdsFor(req.headers));
+      translated = wireRoute(fallbackRoute.models, req.method, ctx.target.split('?')[0], turnBody, toolIdsFor(req.headers));
     } catch (error) {
       if (!(error instanceof wire.WireError)) throw error;
       return null;
@@ -1828,8 +1909,9 @@ function startServer(opts, auth, clientToken, onReady) {
       ctx: {
         ...ctx, upstream: fallbackRoute.upstream, path: fallbackRoute.upstream.basePath + (translated ? translated.path : ctx.target),
         sessionAffinityHeader: fallbackRoute.sessionAffinityHeader, extraHeaders: fallbackRoute.extraHeaders,
+        routerHeaders: routerHeadersOf(fallbackRoute.profile),
       },
-      body: withExtraBody(req.method, ctx.target.split('?')[0], translated ? translated.body : rewritten, fallbackRoute.extraBody),
+      body: withExtraBody(req.method, ctx.target.split('?')[0], translated ? translated.body : turnBody, fallbackRoute.extraBody),
     };
   }
 
@@ -1865,7 +1947,7 @@ function startServer(opts, auth, clientToken, onReady) {
           return { status: final.status, attempts };
         }
         // Only an exhausted pool goes to the fallback profile. A strict pin (pinned_exhausted) never moves: it gets its own answer.
-        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, source, ctx, session, req, virtualModel) : null;
+        const via = allowFallback && pick.reason === 'exhausted' ? await toFallback(pool, source, ctx, session, req, virtualModel, abort.signal) : null;
         if (via) {
           const nested = await poolRequest({
             req, res, body: via.body, source, xlate: via.xlate, ctx: via.ctx, abort, session, agent, virtualModel, route: via.route, allowFallback: false,
@@ -2067,9 +2149,8 @@ function fallbackEnvOf(env) {
   return copy;
 }
 
-// Refuses a fallback profile whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
-// Returns the loaded fallback profile.
-function checkFallbackStateDir(profile, env) {
+// Loads the fallback profile. Refuses one whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
+function loadFallbackProfile(profile, env) {
   const fallbackEnv = fallbackEnvOf(env);
   let fallback;
   try {
@@ -2082,6 +2163,12 @@ function checkFallbackStateDir(profile, env) {
     throw new OptionError(`the fallback profile ${fallback.name} and the profile ${profile.name} share a state directory; give ${fallback.name} its own stateDir`);
   }
   return fallback;
+}
+
+// ClawRouter identity headers for the profile a request goes to, from the client's agent and session ids, and only with
+// quota.adapter clawrouter-usage. Each route builds its own, so a fallback request carries its own profile's setting.
+function routerHeadersOf(profile) {
+  return (clientHeaders) => (profile && profile.quota.adapter === 'clawrouter-usage' ? clawrouter.identityHeaders(clientHeaders) : {});
 }
 
 function serve(opts, env) {
@@ -2143,11 +2230,12 @@ function serve(opts, env) {
 
 // --- control commands -----------------------------------------------------------------------------
 
-function pidGone(pid) {
+export function pidGone(pid) {
   try {
     process.kill(pid, 0);
-  } catch {
-    return true;
+  } catch (error) {
+    // EPERM means the process exists under another uid: it is alive, and lockOwnerAlive treats it the same way.
+    return error?.code === 'ESRCH';
   }
   try {
     // A zombie still answers signal 0; its state letter is Z.
@@ -2165,7 +2253,7 @@ function runningServer(dir) {
   return proxyState.isLive(state) ? state : null;
 }
 
-async function stopServer(dir, state) {
+export async function stopServer(dir, state) {
   try {
     process.kill(state.pid, 'SIGTERM');
   } catch { /* gone already */ }
@@ -2178,7 +2266,9 @@ async function stopServer(dir, state) {
     const killDeadline = Date.now() + STOP_WAIT_MS;
     while (Date.now() < killDeadline && !pidGone(state.pid)) await pause(STOP_POLL_MS);
   }
+  if (!pidGone(state.pid)) return false; // still alive: the state files stay, so status and a later stop still find it
   removeStateFiles(dir);
+  return true;
 }
 
 function lockOwnerAlive(lock) {
@@ -2324,33 +2414,38 @@ function checkKeys(opts, env) {
   return true;
 }
 
-async function commandStart(opts, env) {
+export async function commandStart(opts, env) {
   if (!checkKeys(opts, env)) return EXIT.MISSING;
   const dir = opts.stateDir;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
+  // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
   const alreadyRunning = async (state) => {
     if (normalizeTarget(state.target) !== opts.upstream.target) {
-      await stopServer(dir, state);
-      return false;
+      if (await stopServer(dir, state)) return null;
+      process.stderr.write(`provider-proxy: pid=${state.pid} runs another target and could not be stopped; its state files are kept\n`);
+      return EXIT.FAILURE;
     }
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
     if (health && (health.translation ?? '') !== translationOf(opts)) {
-      await stopServer(dir, state);
-      return false;
+      if (await stopServer(dir, state)) return null;
+      process.stderr.write(`provider-proxy: pid=${state.pid} runs other model translation and could not be stopped; its state files are kept\n`);
+      return EXIT.FAILURE;
     }
     if (health && (health.values ?? '') !== valuesOf(opts)) {
-      await stopServer(dir, state);
-      return false;
+      if (await stopServer(dir, state)) return null;
+      process.stderr.write(`provider-proxy: pid=${state.pid} runs other request values and could not be stopped; its state files are kept\n`);
+      return EXIT.FAILURE;
     }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
     process.stdout.write(`already running pid=${state.pid} port=${state.port} limit=${limit}${note}\n`);
-    return true;
+    return EXIT.OK;
   };
 
   let state = runningServer(dir);
-  if (state && (await alreadyRunning(state))) return EXIT.OK;
+  const early = state ? await alreadyRunning(state) : null;
+  if (early !== null) return early;
 
   const lock = await acquireStartLock(dir);
   if (!lock) {
@@ -2360,7 +2455,8 @@ async function commandStart(opts, env) {
   try {
     // Another starter may have finished while this one waited for the lock.
     state = runningServer(dir);
-    if (state && (await alreadyRunning(state))) return EXIT.OK;
+    const late = state ? await alreadyRunning(state) : null;
+    if (late !== null) return late;
     removeStateFiles(dir); // stale files of a killed server
 
     const tokenFile = ensureClientToken(opts);
@@ -2416,7 +2512,7 @@ async function commandVision(parsed, env) {
   return EXIT.OK;
 }
 
-async function commandStop(dir) {
+export async function commandStop(dir) {
   const state = runningServer(dir);
   if (!state) {
     removeStateFiles(dir);
@@ -2425,7 +2521,10 @@ async function commandStop(dir) {
     process.stdout.write('not running\n');
     return EXIT.OK;
   }
-  await stopServer(dir, state);
+  if (!(await stopServer(dir, state))) {
+    process.stderr.write(`provider-proxy: pid=${state.pid} is still running after the stop; its state files are kept\n`);
+    return EXIT.FAILURE;
+  }
   process.stdout.write(`stopped pid=${state.pid} counters=${join(dir, 'counters.json')}\n`);
   return EXIT.OK;
 }

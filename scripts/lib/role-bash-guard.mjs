@@ -85,8 +85,9 @@ function optionsAllowed(rule, args) {
   return ALLOW;
 }
 
-// A directory that git -C may enter: the current one or a relative path that stays under it.
-const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !/[$`]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
+// A directory that git -C may enter: the current one or a relative path that stays under it. The shell expands a brace, a glob or a
+// leading ~ before git reads the value (`-C{/etc,.}` becomes `-C/etc -C.`), so those are refused too, and so are $ and backtick.
+const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !dir.startsWith('~') && !/[$`{}*?[\]]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
 
 function gitArgv(args) {
   let i = 0;
@@ -192,7 +193,7 @@ const VERIFY_DENIED_COMMANDS = new Set(['rm', 'mv', 'cp', 'dd', 'truncate', 'chm
 const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'ash', 'mksh', 'rbash', 'yash']);
 const HEREDOC_INTERPRETERS = new Set(['python', 'python3', 'node']); // the only commands that may read a here-document: their input is code, as their -c is
 const WRITE_OPERATORS = new Set(['>', '>>', '>|', '&>', '&>>', '<>']);
-const WRITABLE_PREFIXES = ['/tmp/', '${TMPDIR}/', '$TMPDIR/', '.omc/'];
+const WRITABLE_PREFIXES = ['/tmp/', '.omc/'];
 
 // A redirection or a tee operand that may write: /dev/null, or a path under one of the writable prefixes with no expansion and no '..'.
 function writeTargetAllowed(target) {
@@ -293,6 +294,9 @@ const LSP_REPLACE_TOOL = /(^|__)lsp_replace_symbol$/;
 const LSP_RENAME_TOOL = /(^|__)lsp_rename$/;
 // The oc_path tool writes the file on set unless dryRun is true (a missing dryRun writes).
 const OC_PATH_TOOL = /(^|__)oc_path$/;
+// The offload_task tool writes its target when the task is generate. The guard does not know the kind of the task, so the read-only
+// profile refuses every call that names a target (a summary or a digest takes no target).
+const OFFLOAD_TOOL = /(^|__)offload_task$/;
 
 // Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers it refuses.
 export function roleGuardsTool(profile, toolName) {
@@ -300,14 +304,14 @@ export function roleGuardsTool(profile, toolName) {
   return profile === 'readonly' && (
     toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
     || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
-    || OC_PATH_TOOL.test(toolName)
+    || OC_PATH_TOOL.test(toolName) || OFFLOAD_TOOL.test(toolName)
   );
 }
 
 // The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is refused
 // in both profiles, because its text is not read. The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
 // the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, lsp_rename with apply true,
-// and oc_path set unless dryRun is true.
+// and oc_path set unless dryRun is true, and offload_task with a target (generate writes the target).
 export function evaluateRoleToolCall(profile, toolName, toolInput) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
     return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
@@ -324,6 +328,9 @@ export function evaluateRoleToolCall(profile, toolName, toolInput) {
   }
   if (profile === 'readonly' && OC_PATH_TOOL.test(toolName) && toolInput?.action === 'set' && toolInput?.dryRun !== true) {
     return refuse(`${toolName} set writes the file unless dryRun is true`);
+  }
+  if (profile === 'readonly' && OFFLOAD_TOOL.test(toolName) && toolInput?.target !== undefined && toolInput?.target !== null && toolInput?.target !== '') {
+    return refuse(`${toolName} with a target writes a file (generate)`);
   }
   return ALLOW;
 }

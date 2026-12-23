@@ -104,7 +104,9 @@ async function offloadTask(args: unknown) {
     root,
   );
   if (!answer.ok || answer.text === undefined || answer.usage === undefined) {
-    return singleErrorBlock(`offload_task: ${answer.error ?? 'the offload worker gave no text'}`);
+    // A call the provider answered is paid for, so its cost is reported with the error as well.
+    const cost = answer.usage ? ` (worker: in ${answer.usage.input} / out ${answer.usage.output} tokens)` : '';
+    return singleErrorBlock(`offload_task: ${answer.error ?? 'the offload worker gave no text'}${cost}`);
   }
   const framed = frameUntrusted(capToolText(answer.text, RESULT_BYTES), { tool: 'offload_task', source: input.task });
   return {

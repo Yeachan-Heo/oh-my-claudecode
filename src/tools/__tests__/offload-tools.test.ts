@@ -65,6 +65,7 @@ beforeAll(async () => {
         offload: {
           tasks: {
             sum: { kind: 'summarize', model: 'haiku' },
+            gen: { kind: 'generate', model: 'sonnet' },
           },
         },
       },
@@ -130,6 +131,26 @@ describe('offload_task handler', () => {
     expect(JSON.parse(sent.body).messages[0].content).toContain('--- FILE package.json ---');
     const ledger = readFileSync(join(tmp, 'state', 'offload', 'ledger.jsonl'), 'utf8').trim().split('\n');
     expect(JSON.parse(ledger[ledger.length - 1])).toMatchObject({ task: 'sum', tier: 'haiku', input_tokens: 11, output_tokens: 2 });
+  }, SLOW);
+
+  it('generate writes the answer under the file root and returns the path and the line count', async () => {
+    const root = join(tmp, 'generate-root');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, 'tpl.txt'), 'TEMPLATE\n');
+    const savedRoot = process.env.OMC_PROVIDER_FILE_ROOT;
+    process.env.OMC_PROVIDER_FILE_ROOT = root;
+    try {
+      const before = seen.length;
+      const result = await offloadTool().handler({ task: 'gen', text: 'a one-line file', files: ['tpl.txt'], target: 'generated.txt' });
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('wrote generated.txt (1 lines)');
+      expect(readFileSync(join(root, 'generated.txt'), 'utf8')).toBe('SUMMARY-TEXT');
+      expect(seen).toHaveLength(before + 1);
+      expect(JSON.parse(seen[seen.length - 1].body).model).toBe('mid-model');
+    } finally {
+      if (savedRoot === undefined) delete process.env.OMC_PROVIDER_FILE_ROOT;
+      else process.env.OMC_PROVIDER_FILE_ROOT = savedRoot;
+    }
   }, SLOW);
 
   it('refuses a file outside the project as an error result, with no provider call', async () => {

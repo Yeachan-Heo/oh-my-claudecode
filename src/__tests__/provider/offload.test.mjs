@@ -3,7 +3,7 @@
 // tier of the profile against a fake provider on 127.0.0.1. A refused request never reaches the provider.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fakeKeyFile, fakeProvider, makeTmp } from './_helpers.mjs';
@@ -259,12 +259,68 @@ describe.skipIf(process.platform === 'win32')('offload worker (provider-offload.
     expect(answer.error).not.toContain(KEY);
   }, SLOW);
 
-  it('generate writes nothing when the answer was cut at the token limit', async () => {
+  it('generate writes nothing when the answer was cut at the token limit, and logs the cost', async () => {
     const ctx = await setup({ answers: [{ status: 200, body: message('half', 5, 8192, 'max_tokens') }] });
     writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
     const { code, answer } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target: 'out.txt' });
     expect(code).toBe(1);
-    expect(answer.ok).toBe(false);
+    expect(answer).toMatchObject({ ok: false, usage: { input: 5, output: 8192 } });
     expect(existsSync(join(ctx.project, 'out.txt'))).toBe(false);
+    const ledger = readFileSync(join(ctx.stateDir, 'offload', 'ledger.jsonl'), 'utf8').trim().split('\n');
+    expect(JSON.parse(ledger[0])).toMatchObject({ task: 'gen', input_tokens: 5, output_tokens: 8192 });
+  }, SLOW);
+
+  it('generate keeps an existing target when the answer is empty or refused, and logs the cost', async () => {
+    for (const [label, body] of [['empty', message('  \n', 4, 1)], ['refused', message('partial', 4, 1, 'refusal')]]) {
+      const ctx = await setup({ answers: [{ status: 200, body }] });
+      writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+      writeFileSync(join(ctx.project, 'out.txt'), 'KEEP\n');
+      const { code, answer } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target: 'out.txt' });
+      expect(code, label).toBe(1);
+      expect(answer.ok, label).toBe(false);
+      expect(readFileSync(join(ctx.project, 'out.txt'), 'utf8'), label).toBe('KEEP\n');
+      expect(readFileSync(join(ctx.stateDir, 'offload', 'ledger.jsonl'), 'utf8'), label).toContain('"output_tokens":1');
+    }
+  }, SLOW);
+
+  it('generate keeps the mode of an existing target', async () => {
+    const ctx = await setup({ answers: [{ status: 200, body: message('new\n', 3, 1) }] });
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+    writeFileSync(join(ctx.project, 'run.sh'), 'old\n');
+    chmodSync(join(ctx.project, 'run.sh'), 0o755);
+    const { code } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target: 'run.sh' });
+    expect(code).toBe(0);
+    expect(readFileSync(join(ctx.project, 'run.sh'), 'utf8')).toBe('new\n');
+    expect(statSync(join(ctx.project, 'run.sh')).mode & 0o777).toBe(0o755);
+  }, SLOW);
+
+  it('generate replaces a link at the target name and leaves the file it pointed to untouched', async () => {
+    const ctx = await setup({ answers: [{ status: 200, body: message('fresh\n', 3, 1) }] });
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+    const outside = join(ctx.project, '..', 'kept.txt');
+    writeFileSync(outside, 'KEEP\n');
+    symlinkSync(outside, join(ctx.project, 'out.txt'));
+    const { code } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target: 'out.txt' });
+    expect(code).toBe(0);
+    expect(readFileSync(outside, 'utf8')).toBe('KEEP\n');
+    expect(lstatSync(join(ctx.project, 'out.txt')).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(ctx.project, 'out.txt'), 'utf8')).toBe('fresh\n');
+  }, SLOW);
+
+  it('refuses a target whose directory or name is a forbidden component or key name in any case, or behind a link, with no provider call', async () => {
+    const ctx = await setup();
+    writeFileSync(join(ctx.project, 'tpl.txt'), 'x\n');
+    mkdirSync(join(ctx.project, '.claude'), { recursive: true });
+    mkdirSync(join(ctx.project, '.Claude'), { recursive: true });
+    mkdirSync(join(ctx.project, '.GIT'), { recursive: true });
+    symlinkSync(join(ctx.project, '.claude'), join(ctx.project, 'cfg'));
+    for (const target of ['.Claude/settings.local.json', '.GIT/config', '.ENV', 'cfg/settings.json']) {
+      const { code, answer } = await run(ctx, { task: 'gen', text: 'spec', files: ['tpl.txt'], target });
+      expect(code, target).toBe(2);
+      expect(answer.ok, target).toBe(false);
+    }
+    expect(existsSync(join(ctx.project, '.claude', 'settings.json'))).toBe(false);
+    expect(existsSync(join(ctx.project, '.ENV'))).toBe(false);
+    expect(ctx.provider.requests).toHaveLength(0);
   }, SLOW);
 });

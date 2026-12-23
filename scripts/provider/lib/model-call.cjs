@@ -16,10 +16,12 @@ function entryOf(profile, ref) {
   return TIER_NAMES.includes(ref) ? profile.models[ref] : profile.models.sonnet;
 }
 
-async function callModel(profile, ref, request, { env = process.env, fetchImpl = fetch, timeoutMs = profile.requestTimeoutMs } = {}) {
+// apiKey: the key the caller already holds (null: no key). Without it the profile's first account key is read through the helper.
+// signal: an abort from the caller, combined with the timeout.
+async function callModel(profile, ref, request, { env = process.env, fetchImpl = fetch, timeoutMs = profile.requestTimeoutMs, apiKey, signal } = {}) {
   const entry = entryOf(profile, ref);
   const wireApi = entry.wireApi ?? 'anthropic';
-  const keyResult = readKey(profile, env);
+  const keyResult = apiKey === undefined ? readKey(profile, env) : { key: apiKey };
   if (keyResult.error) throw new Error(keyResult.error);
 
   const ids = new wire.ToolIds();
@@ -40,13 +42,13 @@ async function callModel(profile, ref, request, { env = process.env, fetchImpl =
     'content-type': 'application/json',
     ...(wireApi === 'anthropic' ? { 'anthropic-version': ANTHROPIC_VERSION } : {}),
     ...(profile.extraHeaders ?? {}),
-    authorization: `Bearer ${keyResult.key}`,
+    ...(keyResult.key ? { authorization: `Bearer ${keyResult.key}` } : {}),
   };
   const response = await fetchImpl(`${profile.baseUrl.replace(/\/+$/, '')}${path}`, {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
   });
   const text = await response.text();
   if (!response.ok) {
