@@ -131,6 +131,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'si-media-off', script: 'skill-injector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'przeczytaj missing.mp3' } },
   { id: 'si-media-on-missing', script: 'skill-injector.mjs', env: { OMC_MEDIA_UNDERSTANDING: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'przeczytaj missing.mp3' } },
   { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
+  { id: 'bp-startup', script: 'beads-prime.mjs', payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
   { id: 'pte-task', script: 'pre-tool-enforcer.mjs', payload: pre('Task', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },

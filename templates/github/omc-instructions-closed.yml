@@ -1,0 +1,40 @@
+# Written by `omc instructions install-workflow` into .github/workflows/.
+# When a person closes an omc instructions PR without merging it, this job records the rules that PR
+# added as declined, so that the next `omc instructions plan` does not offer them again. The
+# instruction branch is left as it is. Pull requests from this repository only, on the plain pull_request event.
+# Follows ClickHouse/loom integrations/instructions-ci/README.md (Apache-2.0); no code was copied from it.
+name: omc-instructions-closed
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  closed:
+    if: >-
+      github.event.pull_request.head.ref == 'omc/instructions' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.merged == false &&
+      github.event.sender.type == 'User'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      BODY: ${{ github.event.pull_request.body }}
+    steps:
+      - name: record declines
+        run: |
+          set -euo pipefail
+          re='<!-- omc-instructions:rules ([A-Za-z0-9_,-]+) -->'
+          if ! [[ "$BODY" =~ $re ]]; then
+            echo "No rule list in the PR body; nothing to decline."
+            exit 0
+          fi
+          ids="${BASH_REMATCH[1]}"
+          gh pr comment "$PR" --body "$(printf 'Closed without merging: these rules stay declined until a person adds their lines to the instruction branch again.\n<!-- omc-instructions:declined %s -->' "$ids")"
