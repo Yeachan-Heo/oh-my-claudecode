@@ -512,7 +512,8 @@ function repositoryHasCommit(repo: Repo, dir: string): boolean {
  * The restore writes every checkpoint file, so a repository on or above such a path is in the way whatever the ignore rules
  * say: the pre-rollback point does not hold its contents. A gitlink names a repository by its directory and writes nothing
  * into it, so it is not a checkpoint path. A directory standing where a checkpoint file goes is searched, since the restore
- * replaces it.
+ * replaces it. A symbolic link is never searched through, nor is a path that leads through one: git does not write
+ * through a link either. Only the directories above a gitlink are reached, one of which may hold the repository it sits in.
  */
 function nestedRepositoryInTheWay(repo: Repo, full: string): { dir: string; path: string } | undefined {
   // Each directory that a checkpoint file reaches, with the first such file.
@@ -520,11 +521,14 @@ function nestedRepositoryInTheWay(repo: Repo, full: string): { dir: string; path
   const files: string[] = [];
   for (const record of nulRecords(gitBytes(repo, ["ls-tree", "-r", "-z", full]))) {
     const tab = record.indexOf(0x09);
-    if (tab < 0 || record.subarray(0, tab).toString("utf8").startsWith("160000 ")) continue;
+    if (tab < 0) continue;
+    const gitlink = record.subarray(0, tab).toString("utf8").startsWith("160000 ");
     const file = record.subarray(tab + 1).toString("utf8");
-    files.push(file);
     const parts = file.split("/");
-    for (let depth = 1; depth <= parts.length; depth += 1) {
+    // A gitlink is no checkpoint file, but the directories above it are reached: one may hold the repository it sits in.
+    if (!gitlink) files.push(file);
+    const last = gitlink ? parts.length - 1 : parts.length;
+    for (let depth = 1; depth <= last; depth += 1) {
       const dir = parts.slice(0, depth).join("/");
       if (!reached.has(dir)) reached.set(dir, file);
     }
@@ -533,20 +537,28 @@ function nestedRepositoryInTheWay(repo: Repo, full: string): { dir: string; path
     if (isNestedRepository(repo, dir)) return { dir, path };
   }
   for (const file of files) {
-    if (!isDirectoryEntry(join(repo.cwd, file))) continue;
+    if (!isRealDirectory(repo.cwd, file)) continue;
     const dir = repositoryBelow(repo, file);
     if (dir !== undefined) return { dir, path: file };
   }
   return undefined;
 }
 
-/** Whether `path` is itself a directory, not a symbolic link to one. A path that cannot be read is not a directory here. */
-function isDirectoryEntry(path: string): boolean {
-  try {
-    return lstatSync(path).isDirectory();
-  } catch {
-    return false;
+/**
+ * Whether `dir` (relative to the worktree) is a directory reached through real directories only: no component on the
+ * way is a symbolic link, so the path does not lead into another tree. A path that cannot be read is not a directory here.
+ */
+function isRealDirectory(worktree: string, dir: string): boolean {
+  let path = worktree;
+  for (const part of dir.split("/")) {
+    path = join(path, part);
+    try {
+      if (!lstatSync(path).isDirectory()) return false;
+    } catch {
+      return false;
+    }
   }
+  return true;
 }
 
 /**
@@ -565,7 +577,11 @@ function repositoryBelow(repo: Repo, dir: string): string | undefined {
 
 /** Whether `dir` (relative to the worktree) holds a `.git` that git takes for a repository root. */
 function isNestedRepository(repo: Repo, dir: string): boolean {
-  return existsSync(join(repo.cwd, dir, ".git")) && isRepositoryRoot(repo.cwd, dir, repo.deadline);
+  return (
+    existsSync(join(repo.cwd, dir, ".git")) &&
+    isRealDirectory(repo.cwd, dir) &&
+    isRepositoryRoot(repo.cwd, dir, repo.deadline)
+  );
 }
 
 /** The names of the subdirectories of `dir`. A directory that cannot be read, or vanished, holds nothing the snapshot takes. */

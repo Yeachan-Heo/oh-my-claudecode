@@ -1058,6 +1058,77 @@ describe("OMC state directory in a snapshot that keeps it", () => {
     expect(existsSync(join(dir, "lib", ".git"))).toBe(true);
     expect(readFileSync(join(dir, "lib", "lib.txt"), "utf8")).toBe("lib\n");
   });
+
+  it("does not refuse a full rollback over a tracked symbolic link to a sibling repository", () => {
+    const dir = makeRepo();
+    git(dir, ["init", "-q", "sibling"]);
+    writeFileSync(join(dir, "sibling", "s.txt"), "s\n");
+    git(join(dir, "sibling"), ["add", "."]);
+    commit(join(dir, "sibling"), "sibling");
+    symlinkSync("sibling", join(dir, "link"));
+    git(dir, ["add", "link"]);
+    commit(dir, "link to sibling");
+    const id = createCheckpoint(dir, "link to sibling");
+    expect(git(dir, ["ls-tree", id, "link"])).toContain("120000");
+
+    expect(() => rollbackToCheckpoint(dir, id, true)).not.toThrow();
+    expect(lstatSync(join(dir, "link")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(dir, "sibling", ".git"))).toBe(true);
+  });
+
+  it("does not refuse a full rollback over a tracked symbolic link to a submodule", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "vendor", "sub"), { recursive: true });
+    git(join(dir, "vendor", "sub"), ["init", "-q"]);
+    writeFileSync(join(dir, "vendor", "sub", "s.txt"), "s\n");
+    git(join(dir, "vendor", "sub"), ["add", "."]);
+    commit(join(dir, "vendor", "sub"), "sub");
+    git(dir, ["add", "vendor/sub"]);
+    symlinkSync(join("vendor", "sub"), join(dir, "current"));
+    git(dir, ["add", "current"]);
+    commit(dir, "submodule and link");
+    const id = createCheckpoint(dir, "link to submodule");
+    expect(git(dir, ["ls-tree", id, "current"])).toContain("120000");
+    expect(git(dir, ["ls-tree", id, "vendor/sub"])).toContain("160000 commit");
+
+    expect(() => rollbackToCheckpoint(dir, id, true)).not.toThrow();
+    expect(lstatSync(join(dir, "current")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(dir, "vendor", "sub", ".git"))).toBe(true);
+  });
+
+  it("does not refuse a full rollback over a tracked symbolic link to the worktree root", () => {
+    const dir = makeRepo();
+    symlinkSync(".", join(dir, "dot"));
+    git(dir, ["add", "dot"]);
+    commit(dir, "dot link");
+    const id = createCheckpoint(dir, "dot link");
+
+    expect(() => rollbackToCheckpoint(dir, id, true)).not.toThrow();
+    expect(lstatSync(join(dir, "dot")).isSymbolicLink()).toBe(true);
+  });
+
+  it("refuses a full rollback where a checkpoint gitlink lies in a repository, and writes nothing", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "vendor", "lib"), { recursive: true });
+    git(join(dir, "vendor", "lib"), ["init", "-q"]);
+    writeFileSync(join(dir, "vendor", "lib", "lib.txt"), "lib\n");
+    git(join(dir, "vendor", "lib"), ["add", "."]);
+    commit(join(dir, "vendor", "lib"), "lib");
+    const id = createCheckpoint(dir, "record vendor lib", { nested: "record" });
+    expect(git(dir, ["ls-tree", id, "vendor/lib"])).toContain("160000 commit");
+
+    rmSync(join(dir, "vendor"), { recursive: true, force: true });
+    mkdirSync(join(dir, "vendor"));
+    git(join(dir, "vendor"), ["init", "-q"]);
+    writeFileSync(join(dir, "vendor", "lib"), "own\n");
+
+    expect(() => rollbackToCheckpoint(dir, id, true)).toThrow(
+      /nested repository vendor is in the way of checkpoint path vendor\/lib/,
+    );
+    expect(readFileSync(join(dir, "vendor", "lib"), "utf8")).toBe("own\n");
+    expect(existsSync(join(dir, "vendor", ".git"))).toBe(true);
+    expect(listCheckpoints(dir)).toHaveLength(1);
+  });
 });
 
 describe("shadow repositories of directories outside git", () => {
