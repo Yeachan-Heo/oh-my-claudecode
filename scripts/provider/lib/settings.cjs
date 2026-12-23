@@ -662,10 +662,17 @@ function readProcVersion() {
 // without it. Every other result is 'unknown', and unknown counts as present. Names of keys and values and the REG_ type names are not translated, so the
 // listing is read by name, never by its messages. Each read has the time limit REG_TIMEOUT_MS; a check makes at most five reads (HKLM 2, HKCU 3).
 const REG_TIMEOUT_MS = 1000;
-// One reg.exe `query` of a key without /v, which lists its subkeys and values: the listing as lines, or null when the read did not succeed (a spawn error,
-// the time limit, a signal, an exit code other than 0, or a listing whose first line does not name the key). `runner` takes the arguments of spawnSync;
-// the default is spawnSync, the tests pass their own.
+// reg.exe names a key by its full hive name in its listing (`HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Google`), so the full name is built from the key asked for.
+const REG_FULL_HIVE = { HKLM: 'HKEY_LOCAL_MACHINE', HKCU: 'HKEY_CURRENT_USER' };
+// One reg.exe `query` of a key without /v, which lists its values and subkeys: { path, lines }, where path is the full name of the key in lower case and lines
+// the listing, or null when the read did not succeed (a spawn error, the time limit, a signal, an exit code other than 0, a hive other than HKLM or HKCU, or a
+// non-empty listing that names neither the key nor one of its subkeys). reg.exe prints the key's own line only when the key holds values: a key without values
+// lists a blank line and its subkeys, and a key without values or subkeys lists nothing, which with exit code 0 is an empty key. `runner` takes the arguments of
+// spawnSync; the default is spawnSync, the tests pass their own.
 function regListing(key, env, runner) {
+  const cut = key.indexOf('\\');
+  const full = cut < 0 ? undefined : REG_FULL_HIVE[key.slice(0, cut)];
+  if (!full) return null;
   // The full path under the system root: a bare name would also be searched for in the working directory on Windows. No shell, no window.
   const exe = win32Path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
   let result;
@@ -676,24 +683,24 @@ function regListing(key, env, runner) {
   }
   if (!result || result.error || result.signal || result.status !== 0 || typeof result.stdout !== 'string') return null;
   const lines = result.stdout.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line !== '');
-  const name = key.slice(key.lastIndexOf('\\') + 1).toLowerCase();
-  // The first line is the key itself as reg.exe names it (the hive may be spelled differently from the one asked for).
-  if (!lines.length || !lines[0].toLowerCase().endsWith(`\\${name}`)) return null;
-  return lines;
+  const keyPath = (full + key.slice(cut)).toLowerCase();
+  // A non-empty listing must name the key itself (its own line, before its values) or one of its subkeys (`<key path>\<name>`); anything else is another shape.
+  if (lines.length && !lines.some((line) => { const low = line.toLowerCase(); return low === keyPath || low.startsWith(`${keyPath}\\`); })) return null;
+  return { path: keyPath, lines };
 }
 // Whether `key` lists a subkey `name`: 'present' or 'absent' when the key reads, else 'unknown'. Subkeys are listed unindented, with their full path.
 function registrySubkeyState(key, name, env = process.env, runner = spawnSync) {
-  const lines = regListing(key, env, runner);
-  if (!lines) return 'unknown';
-  const child = `${lines[0].toLowerCase()}\\${name.toLowerCase()}`;
-  return lines.some((line) => line.toLowerCase() === child) ? 'present' : 'absent';
+  const listing = regListing(key, env, runner);
+  if (!listing) return 'unknown';
+  const child = `${listing.path}\\${name.toLowerCase()}`;
+  return listing.lines.some((line) => line.toLowerCase() === child) ? 'present' : 'absent';
 }
 // Whether `key` holds a value `valueName`: 'present' or 'absent' when the key reads, else 'unknown'. Values are listed indented: `    name    REG_TYPE    data`.
 function registryValueState(key, valueName, env = process.env, runner = spawnSync) {
-  const lines = regListing(key, env, runner);
-  if (!lines) return 'unknown';
+  const listing = regListing(key, env, runner);
+  if (!listing) return 'unknown';
   const wanted = valueName.toLowerCase();
-  const found = lines.some((line) => {
+  const found = listing.lines.some((line) => {
     const match = /^\s+(.+?)\s+REG_[A-Z0-9_]+(\s|$)/.exec(line);
     return match !== null && match[1].toLowerCase() === wanted;
   });

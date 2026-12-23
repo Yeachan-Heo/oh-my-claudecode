@@ -513,7 +513,9 @@ describe('organization policy sources', () => {
       const full = args[1].replace(/^HKLM/i, 'HKEY_LOCAL_MACHINE').replace(/^HKCU/i, 'HKEY_CURRENT_USER');
       const values = Object.entries(node.values ?? {}).map(([name, data]) => `    ${name}    REG_SZ    ${data}`);
       const subkeys = (node.subkeys ?? []).map((name) => `${full}\\${name}`);
-      return { status: 0, stdout: ['', full, ...values, '', ...subkeys, ''].join('\r\n'), signal: null };
+      // reg.exe prints the key's own line only when the key holds values: a key without values lists a blank line and its subkeys (as measured on windows-2022).
+      const head = values.length ? [full, ...values, ''] : [];
+      return { status: 0, stdout: ['', ...head, ...subkeys, ''].join('\r\n'), signal: null };
     };
   };
 
@@ -641,8 +643,9 @@ describe('organization policy sources', () => {
       signal: { status: null, signal: 'SIGKILL' },
       'exit code 5': { status: 5, signal: null },
       'exit code 2': { status: 2, signal: null },
-      'exit code 1 (access denied reads the same)': { status: 1, stdout: '', signal: null },
+      'exit code 1 (a missing key or value, a denied read and DisableRegistryTools all give it)': { status: 1, stdout: '', signal: null },
       'a listing that does not name the key': { status: 0, stdout: 'ERROR: unexpected output\r\n', signal: null },
+      'a listing of another key': { status: 0, stdout: '\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies2\\Google\r\n', signal: null },
     };
     for (const [name, result] of Object.entries(unknown)) {
       expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({}, [], { [HKLM_PARENT]: result })), `HKLM parent: ${name}`).toBe(true);
@@ -650,6 +653,18 @@ describe('organization policy sources', () => {
       expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCode'] } }, [], { [HKLM_POLICY]: result })), `HKLM value: ${name}`).toBe(true);
     }
     expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, () => { throw new Error('boom'); })).toBe(true);
+  });
+
+  it('orgPolicyPresent on Windows: a key without values lists no header line (as measured on windows-2022), so its subkeys match by their full names', () => {
+    const root = join(tmp.dir, 'win-no-header');
+    const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    const config = join(root, 'config');
+    // `reg query HKLM\SOFTWARE\Policies` and `reg query HKCU\SOFTWARE\Policies` as measured: exit code 0, a blank line, then the subkeys with their full paths.
+    const measured = { [HKLM_PARENT]: { subkeys: ['Google', 'Microsoft'] }, [HKCU_ROOT]: { subkeys: ['Policies'] }, [HKCU_PARENT]: { subkeys: ['Microsoft', 'Power'] } };
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg(measured))).toBe(false);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['Policies'] } }))).toBe(false);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['Policies', 'ClaudeCode'] }, [HKLM_POLICY]: { values: { Settings: '{}' } } }))).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCode'] }, [HKLM_POLICY]: { subkeys: ['Settings'] } }))).toBe(false);
   });
 
   it('orgPolicyPresent asks the registry only on Windows', () => {
@@ -669,7 +684,7 @@ describe('organization policy sources', () => {
     expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({}))).toBe(true);
   });
 
-  it.runIf(process.platform === 'win32')('the real reg.exe: an existing value reads present, a name that a listed key does not hold reads absent, and the time of each query is printed', () => {
+  it.runIf(process.platform === 'win32')('the real reg.exe: an existing value reads present, a name that a listed key does not hold reads absent, a subkey of a key without values reads present, and the time of each query is printed', () => {
     const missing = `OmcNoSuchKey-${process.pid}-${Date.now()}`;
     const t0 = performance.now();
     const present = settings.registryValueState('HKLM\\SOFTWARE\\Microsoft\\Cryptography', 'MachineGuid');
@@ -679,5 +694,6 @@ describe('organization policy sources', () => {
     console.info(`reg.exe query, existing value: ${(t1 - t0).toFixed(1)} ms; query of a missing key: ${(t2 - t1).toFixed(1)} ms`);
     expect(present).toBe('present');
     expect(absent).toBe('absent');
+    expect(settings.registrySubkeyState('HKLM\\SOFTWARE\\Policies', 'Microsoft')).toBe('present');
   });
 });

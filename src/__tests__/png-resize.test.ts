@@ -11,12 +11,16 @@ import { crc32, decodePng, downscaledReadInput, encodePng, imageMaxPx, isDownsca
 
 const HOOK_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 // The hook makes no copy where orgPolicyPresent sees an organization policy source: a WSL host, a system managed settings file, a Windows managed settings
-// file or registry value (HKLM or HKCU), or CLAUDE_CODE_MANAGED_SETTINGS_PATH. The tests that expect a copy do not run there (copyOff); on a machine with
-// no such source they run on Windows too.
+// file or registry value (HKLM or HKCU), or CLAUDE_CODE_MANAGED_SETTINGS_PATH. The tests that expect a copy are skipped there (copyOff); on the Windows CI runner
+// the check below requires that no such source exists, so these tests run there and are never skipped silently.
 const onWin32 = process.platform === 'win32';
 const { orgPolicyPresent } = createRequire(import.meta.url)('../../scripts/provider/lib/settings.cjs');
 // Judged with the environment the hook child gets: runRead clears CLAUDE_CODE_MANAGED_SETTINGS_PATH and points the override at a file in a temporary home.
 const copyOff = orgPolicyPresent(join(tmpdir(), 'omc-png-resize-no-config'), { ...process.env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '', OMC_PROVIDER_MANAGED_SETTINGS_FILE: '' });
+// A skip of the copy tests on the Windows CI runner would hide a broken registry check, so the runner must hold no policy source.
+it.runIf(onWin32 && process.env.CI)('the Windows CI runner holds no organization policy source, so the copy tests run', () => {
+  expect(copyOff).toBe(false);
+});
 
 function solid(width: number, height: number, rgba: [number, number, number, number]): { width: number; height: number; data: Uint8Array } {
   const data = new Uint8Array(width * height * 4);
