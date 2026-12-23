@@ -808,7 +808,7 @@ wiki_list()
 
 #### `wiki_read`
 
-Reads one wiki page by filename, with or without the `.md` extension.
+Reads one wiki page by filename, with or without the `.md` extension. With `OMC_WIKI_HISTORY=1`, a superseded page says so and names its successor, and a withdrawn page gives its state without its text.
 
 ```
 wiki_read(page="auth-architecture")
@@ -858,7 +858,7 @@ With the switch on, these changes apply to the tools:
 | --- | --- |
 | `wiki_query` | `mode` takes `any` (default), `all` or `phrase`. Each hit has an `Id` line (`wiki:<slug>` or `global:<slug>`) that `wiki_read` takes as `id`, and a `Preview` of at most 500 characters, a `Truncated` flag with the `Full length`, and a `Citation` with `path`, `line_start`, `line_end`, `offset`, a snippet of at most 480 characters, and the file's `sha256`. |
 | `wiki_read` | Takes `id` as well as `page`: `wiki:<slug>`, `global:<slug>`, `note:<timestamp>`, `directive:<timestamp>` or `notepad:main`. |
-| `wiki_lookup` | `name` finds one page by exact slug, title or alias, ignoring case. A miss or several matches are reported. |
+| `wiki_lookup` | `name` finds one page by exact slug, title or alias, ignoring case. An active page answers before an inactive one. A miss or several matches are reported. |
 | `wiki_add`, `wiki_ingest` | Take `aliases`, which `wiki_lookup` also matches. Aliases are trimmed, and blanks and repeats (ignoring case) are dropped. |
 
 Ranking combines BM25 with freshness (halves every 90 days), an origin weight (stated 1.0, unknown 0.8, inferred 0.7, imported 0.6, tool 0.5), and MMR diversity (lambda 0.7, Jaccard over tokens). `OMC_MEMORY_WEIGHT_<ORIGIN>` (`STATED`, `UNKNOWN`, `INFERRED`, `IMPORTED`, `TOOL`) overrides a weight, and `OMC_MEMORY_MMR=0` turns MMR off. Pages whose `tags` include `auto-captured` have origin `unknown`.
@@ -887,12 +887,12 @@ Set `OMC_WIKI_HISTORY=1` when the MCP server starts. A write that replaces a pag
 
 With the switch on:
 
-- `wiki_read`, `wiki_query` and `wiki_list` take `knownAsOf` (the version recorded at or before that instant) and `asOf` (the version that holds at that world time, from `valid_from` and `valid_until`). `wiki_read` also takes `revision`. A read states a `verdict` (`value`, `no_recorded_assertion`, `withdrawn`, `ended` or `not_retained`) and a coverage line that names any gap (`before_retained_history` or `retention_window`). These reads do not use the memory index.
+- `wiki_read`, `wiki_query` and `wiki_list` take `knownAsOf` (the version recorded at or before that instant) and `asOf` (checks that the selected version holds at that world time, by its `valid_from` and `valid_until`; `asOf` does not choose a version). Nothing sets `valid_from` or `valid_until` on its own: `correct` carries them over from the page it replaces, and otherwise they are written by hand. `wiki_read` also takes `revision`. A read states a `verdict` (`value`, `no_recorded_assertion`, `withdrawn`, `ended` or `not_retained`) and a coverage line that names any gap (`before_retained_history` or `retention_window`). A page whose text at that time was folded out of the history (beyond the 50 retained versions) gives `not_retained`. `wiki_query` and `wiki_list` do not search or list such pages and name them in a line under the result. These reads do not use the memory index.
 - `wiki_history` lists the stored versions of a page, newest first.
-- `wiki_lifecycle` runs `correct` (a new page replaces one, which becomes superseded), `withdraw`, `supersede` (one page replaces up to 25), `merge` (the page named by `other` moves to `.omc/wiki/archive/` and its links point to `page`) and `undo` (reverts the request named by `target`). `expectedRevision` must match the page revision, or nothing is written. A repeated `requestId` returns the stored receipt from `.omc/wiki/.receipts/`.
+- `wiki_lifecycle` runs `correct` (a new page replaces one, which becomes superseded), `withdraw`, `supersede` (one page replaces up to 25), `merge` (the page named by `other` moves to `.omc/wiki/archive/` and its links point to `page`) and `undo` (reverts the request named by `target`: a page the request created is removed and its history kept; a page it changed gets its earlier content back as a new version with a higher `revision`, and the version it replaced stays in the history). `expectedRevision` must match the page revision, or nothing is written. A repeated `requestId` returns the stored receipt from `.omc/wiki/.receipts/`.
 - `wiki_query` and `wiki_list` leave out superseded and withdrawn pages unless `includeInactive` is true. `index.md` lists active pages only.
-- `wiki_delete` removes a page together with its history.
-- `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]` prints the versions, or the verdict and coverage for a time.
+- `wiki_delete` removes a page together with its history, except the versions that a merge archived under the same name: those stay, up to and including the last archive row.
+- `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]` prints the versions, or with a time the verdict, the coverage and the text of the version it selects. `--known-as-of` selects the version recorded at or before that instant; `--as-of` checks that version's `valid_from` and `valid_until`, or the current version's when `--known-as-of` is left out.
 - `lintWiki` reports `superseded-link` (a link to a superseded page, with its replacement) and `validity-expired` (an active page whose `valid_until` has passed).
 
 ---

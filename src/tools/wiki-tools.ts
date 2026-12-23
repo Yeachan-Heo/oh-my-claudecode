@@ -45,6 +45,7 @@ import {
   pagesAt,
   readPastPage,
   type WikiPastRead,
+  notRetainedAt,
   type WikiTimeOptions,
 } from '../hooks/wiki/past-time.js';
 import type { WikiCategory, WikiIngestResult, WikiPage, WikiRelationInput } from '../hooks/wiki/types.js';
@@ -95,6 +96,13 @@ function timeArgsError(args: WikiTimeArgs): string | null {
 
 function hasTimeArgs(args: WikiTimeArgs): boolean {
   return args.knownAsOf !== undefined || args.asOf !== undefined || args.revision !== undefined;
+}
+
+/** At a time, the pages whose text the history no longer keeps: a search or a list leaves them out, so it names them. */
+function notRetainedNote(root: string, args: WikiTimeArgs): string {
+  if (!hasTimeArgs(args)) return '';
+  const names = notRetainedAt(root, args);
+  return names.length === 0 ? '' : `\n\nNot retained at this time, so not searched or listed: ${names.join(', ')}.`;
 }
 
 /** Searched-scope suffix for an index search with no hits: the number of indexed documents and the scopes read. */
@@ -374,7 +382,7 @@ export const wikiQueryTool: ToolDefinition<{
         return {
           content: [{
             type: 'text' as const,
-            text: `${pausedNote}No wiki pages match "${args.query}".${searched}`,
+            text: `${pausedNote}No wiki pages match "${args.query}".${searched}${notRetainedNote(root, args)}`,
           }],
         };
       }
@@ -388,7 +396,7 @@ export const wikiQueryTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: `## Wiki Query: "${args.query}"\n\n${pausedNote}${matches.length} results:\n\n${results.join('\n\n')}`,
+          text: `## Wiki Query: "${args.query}"\n\n${pausedNote}${matches.length} results:\n\n${results.join('\n\n')}${notRetainedNote(root, args)}`,
         }],
       };
     } catch (error) {
@@ -619,7 +627,7 @@ export const wikiListTool: ToolDefinition<{
         const worldText = args.asOf !== undefined ? `, valid at ${args.asOf}` : '';
         const heading = hasTimeArgs(args) ? `Pages ${recordText}${worldText}:\n` : '';
         return {
-          content: [{ type: 'text' as const, text: `${heading}${renderIndex(visible, asOf)}` }],
+          content: [{ type: 'text' as const, text: `${heading}${renderIndex(visible, asOf)}${notRetainedNote(root, args)}` }],
         };
       }
       const index = readIndex(root);
@@ -691,11 +699,17 @@ export const wikiAddIndexTool: ToolDefinition<typeof wikiAddIndexSchema> = {
 // ============================================================================
 
 /** A page as wiki_read shows it: a header with the metadata, then the content. */
+/** With the history switch on, a withdrawn page gives its state and no text, and a superseded page names its successor. */
 function formatPageText(root: string, page: WikiPage): string {
   const fm = page.frontmatter;
+  const lifecycle = historyEnabled() ? fm.lifecycle : undefined;
+  if (lifecycle === 'withdrawn') {
+    return `## ${fm.title}\n**Lifecycle:** withdrawn | **Updated:** ${fm.updated}\n\nThe page is withdrawn and not served. Read an earlier version with knownAsOf.`;
+  }
   const links = resolveStoredLinks(page, linked => readPage(root, linked));
   const header = [
     `## ${fm.title}`,
+    lifecycle === 'superseded' ? `**Lifecycle:** superseded${fm.superseded_by ? ` by ${fm.superseded_by}` : ''}` : '',
     `**Category:** ${fm.category} | **Confidence:** ${fm.confidence} | **Updated:** ${fm.updated}`,
     `**Tags:** ${fm.tags.join(', ')}`,
     links.length > 0 ? `**Links:** ${links.join(', ')}` : '',
@@ -745,7 +759,7 @@ export const wikiReadTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
-      const filename = resolvePageReference(root, args.page);
+      const filename = resolvePageReference(root, args.page, hasTimeArgs(args));
       const timeError = timeArgsError(args);
       if (timeError) {
         return {
@@ -897,12 +911,15 @@ export const wikiLookupTool: ToolDefinition<{
       const root = resolved.root;
       const wanted = args.name.trim().toLowerCase();
       const wantedSlug = wanted.replace(/\.md$/, '');
-      const found = readAllPages(root).filter(page => {
+      const matches = readAllPages(root).filter(page => {
         const fm = page.frontmatter;
         return page.filename.replace(/\.md$/, '').toLowerCase() === wantedSlug
           || fm.title.toLowerCase() === wanted
           || (fm.aliases ?? []).some(alias => alias.toLowerCase() === wanted);
       });
+      // An active page answers the name; an inactive one answers only when no active page does.
+      const active = matches.filter(isActivePage);
+      const found = active.length > 0 ? active : matches;
 
       if (found.length === 0) {
         return {
@@ -1010,7 +1027,7 @@ export const wikiDeleteTool: ToolDefinition<{
 /** Time arguments of wiki_read, wiki_query and wiki_list; in the tool surface only with OMC_WIKI_HISTORY=1. */
 const wikiTimeSchema = {
   knownAsOf: z.string().max(40).optional().describe('Record time (ISO): read what was recorded at or before this instant'),
-  asOf: z.string().max(40).optional().describe('World time (ISO): read the versions that hold at this instant'),
+  asOf: z.string().max(40).optional().describe('World time (ISO): whether the version selected by knownAsOf (or the current one) holds then, by its valid_from and valid_until'),
 };
 
 /** wiki_history: the stored versions of a page. Registered only with OMC_WIKI_HISTORY=1. */
@@ -1039,7 +1056,7 @@ export const wikiHistoryTool: ToolDefinition<{
           isError: true,
         };
       }
-      const filename = resolvePageReference(resolved.root, args.page);
+      const filename = resolvePageReference(resolved.root, args.page, true);
       if (/[\\/]|\.\./.test(filename)) {
         return { content: [{ type: 'text' as const, text: `Wiki page not found: ${args.page}` }], isError: true };
       }

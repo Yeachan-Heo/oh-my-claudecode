@@ -121,8 +121,8 @@ function loadVersions(root: string, filename: string): Version[] {
 
   const current = readPage(root, filename);
   if (current) {
-    // The current version was recorded when the last replaced version was superseded.
-    const recordedAt = recordedSince(rows, current.frontmatter.created);
+    // The current version was recorded when the page was created or last updated, or when the last replaced version was superseded.
+    const recordedAt = recordedSince(rows, current.frontmatter.created, current.frontmatter.updated);
     versions.push({
       info: {
         revision: current.frontmatter.revision ?? 1,
@@ -236,6 +236,11 @@ export function pagesAt(root: string, options: WikiTimeOptions, includeInactive 
     if ((read?.verdict === 'value' || read?.verdict === 'withdrawn') && read.page) pages.push(read.page);
   }
   return pages;
+}
+
+/** The pages whose text at these times the history no longer keeps: a search or a list cannot read them. */
+export function notRetainedAt(root: string, options: WikiTimeOptions): string[] {
+  return allPageFilenames(root).filter(filename => readPastPage(root, filename, options)?.verdict === 'not_retained');
 }
 
 /** The stored versions of a page, newest first, as wiki_history and `omc memory history` print them. */
