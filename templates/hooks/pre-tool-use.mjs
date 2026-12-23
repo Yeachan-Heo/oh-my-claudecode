@@ -15,6 +15,7 @@ import { homedir, tmpdir } from 'os';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
+import { skillStateDenialForName } from './lib/skill-state-gates.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 
 hardenWindowsExeSearch();
@@ -1868,6 +1869,21 @@ async function main() {
     const skillAgentDeny = evaluateSkillAsAgentCall(toolName, toolInput, directory);
     if (skillAgentDeny) {
       emitPreToolUseOutput(skillAgentDeny, data);
+      return;
+    }
+  }
+
+  // Opt-in skill states (OMC_SKILL_STATES=1): a Skill call for a skill that is off for this user or project is denied
+  // before it activates anything.
+  if (toolName === 'Skill' || toolName === 'skill') {
+    const toolInput = data.tool_input || data.toolInput || {};
+    const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command;
+    const skillStateDeny = skillStateDenialForName(rawSkill, { cwd: directory, skillsDirs: getPluginSkillsDirs() });
+    if (skillStateDeny) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: skillStateDeny },
+      }, data);
       return;
     }
   }
