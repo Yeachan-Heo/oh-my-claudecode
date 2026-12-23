@@ -456,8 +456,6 @@ describe('one record per project under a shared anchored root', () => {
 });
 import { chmodSync } from 'node:fs';
 
-// The state file is <project>/.omc/state/toolprune.json by design: it sits next to .claude/settings.local.json, and it is not under the OMC
-// state root (OMC_STATE_DIR, a workspace marker or a non-git root). The tests below pin that location.
 describe('applyTools and restoreTools', () => {
   it.skipIf(process.getuid?.() === 0)('puts the ownership file back when the settings cannot be written', () => {
     withTempDir((repo) => {
