@@ -328,7 +328,7 @@ describe('Kiro through the gateway', () => {
       const profilesFile = join(dir, 'fallback-providers.json');
       const profiles = {
         main: { baseUrl: upstreamUrl, stateDir: mainState, models: { opus: anthropic, sonnet: anthropic, haiku: anthropic, default: 'sonnet' }, accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: accountKey } }], accountPool: { enabled: true, fallbackProfile: 'kiro-fallback' } },
-        'kiro-fallback': { baseUrl: upstreamUrl, stateDir: join(dir, 'fallback-kiro'), apiKey: { file: join(dir, 'key') }, models: { opus: kiroModel, sonnet: kiroModel, haiku: kiroModel, default: 'sonnet' } },
+        'kiro-fallback': { baseUrl: upstreamUrl, stateDir: join(dir, 'fallback-kiro'), apiKey: { file: join(dir, 'key') }, accountPool: { enabled: true }, models: { opus: kiroModel, sonnet: kiroModel, haiku: kiroModel, default: 'sonnet' } },
       };
       writeFileSync(profilesFile, JSON.stringify({ defaultProfile: 'main', profiles }), { mode: 0o600 });
       const started = await runProxy(['start', '--profile', 'main', '--state-dir', mainState, '--port', '0', '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'], { OMC_KIRO: '1', OMC_PROVIDER_PROFILES_FILE: profilesFile });

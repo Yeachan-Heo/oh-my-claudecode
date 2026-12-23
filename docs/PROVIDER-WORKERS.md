@@ -557,7 +557,7 @@ Translated profiles, in short:
 - A model is recognised without the `[1m]` marker on both sides; a model that no tier of the profile names gets the format of the sonnet tier when the profile translates.
 - The o-series and gpt-5 models get `max_completion_tokens` instead of `max_tokens`.
 - Server tools (for example `web_search`) are left out beside ordinary functions; a request with only server tools, or with one forced, gets a 400.
-- A block with no equivalent (for example `document`) in the history becomes a text block that names the block and says its content was not sent; the session goes on. It is not dropped silently and it is not a 400.
+- A block with no equivalent (for example `document`) in the history becomes a text block that names the block and says its content was not sent; the session goes on. It is not dropped silently and it is not a 400. The exception is `thinking` and `redacted_thinking`: they are skipped without a replacement text, on purpose, because the model's own reasoning is not sent back in the history.
 - The model catalog refresh does not retry within 24 h after a failed attempt.
 
 The permit of the gate is held for all attempts and backoff sleeps of a request and for the whole response, so requests that are being retried keep their place while the provider throttles.
