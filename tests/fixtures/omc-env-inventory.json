@@ -130,6 +130,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_BUDGET_ENFORCE",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHANNEL",
       "class": "public"
     },
@@ -183,6 +187,10 @@
     },
     {
       "name": "OMC_COORDINATOR_MCP_WEBHOOK_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COPILOT_CLI",
       "class": "public"
     },
     {
@@ -522,10 +530,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_JEV_ENDPOINT",
-      "class": "public"
-    },
-    {
       "name": "OMC_JEV_EXCERPT_CHARS",
       "class": "public"
     },
@@ -551,10 +555,6 @@
     },
     {
       "name": "OMC_JEV_MAX_RPM",
-      "class": "public"
-    },
-    {
-      "name": "OMC_JEV_MODEL",
       "class": "public"
     },
     {
@@ -854,6 +854,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PRICING_FILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROFILES_DIR",
       "class": "public"
     },
@@ -874,7 +878,15 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROVIDER_PROFILES_FILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROVIDER_PROXY_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROVIDER_STATE_DIR",
       "class": "public"
     },
     {

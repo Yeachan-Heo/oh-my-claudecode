@@ -40,6 +40,7 @@ import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from 
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
+import { spendAlertMessage } from './lib/spend-alert.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -2217,6 +2218,11 @@ async function main() {
     if (retiredIntent) userMessages.push(retiredIntent);
     const retiredPreflight = retiredAgentPreflightNotice();
     if (retiredPreflight) userMessages.push(retiredPreflight);
+    // Token spend over an alert limit (OMC_SPEND_ALERT_TOKENS_*). Advisory: a failed read drops only this message.
+    try {
+      const spendAlert = spendAlertMessage(omcRoot, Date.now());
+      if (spendAlert !== null) userMessages.push(spendAlert);
+    } catch { /* the spend alert is advisory */ }
 
     // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).

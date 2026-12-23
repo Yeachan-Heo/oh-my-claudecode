@@ -46,6 +46,7 @@
     "templates",
     "docs",
     "!docs/jev/evidence/**",
+    "examples/provider/catalog.json",
     ".claude-plugin",
     ".mcp.json",
     "README.md",

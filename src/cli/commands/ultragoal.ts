@@ -1,4 +1,6 @@
 import { readFile } from 'node:fs/promises';
+import { usageSummaryOf, type UsageSummary, type UsageTotals } from '../../features/usage-ledger/index.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   ClaudeGoalSnapshotError,
   formatClaudeGoalReconciliation,
@@ -163,6 +165,16 @@ function normalizeClaudeGoalMode(raw: string | undefined): 'aggregate' | 'per_st
   throw new UltragoalError('Invalid --claude-goal-mode; expected aggregate or per-story.');
 }
 
+function formatUsageLine(label: string, totals: UsageTotals): string {
+  const cost = totals.costUsd === null ? 'cost n/a' : `cost $${totals.costUsd.toFixed(4)}${totals.costPartial ? ' (partial)' : ''}`;
+  return `${label}: input ${totals.input}, output ${totals.output}, cache creation ${totals.cacheCreation}, cache read ${totals.cacheRead}, ${cost}, ${totals.durationMs} ms`;
+}
+
+function printUsage(usage: UsageSummary): void {
+  for (const [goalId, totals] of Object.entries(usage.goals)) console.log(formatUsageLine(`usage ${goalId}`, totals));
+  console.log(formatUsageLine('usage total', usage.total));
+}
+
 function printStatus(plan: Awaited<ReturnType<typeof readUltragoalPlan>>): void {
   const summary = summarizeUltragoalPlan(plan);
   if (summary.aggregateComplete) {
@@ -264,13 +276,15 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         })
         : null;
       const blockerClassification = await lastBlockerClassification(cwd, planId);
-      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, blockerClassification });
+      const usage = await usageSummaryOf(getOmcRoot(cwd), { pricingFile: process.env.OMC_PRICING_FILE || undefined });
+      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, blockerClassification, usage_summary: usage });
       else {
         printStatus(plan);
         if (blockerClassification) {
           const state = blockerClassification.valid ? 'current' : 'stale: a later event changed the goal';
           console.log(`blocker classification: ${blockerClassification.classification} for ${blockerClassification.goalId} (${state}): ${blockerClassification.evidence}`);
         }
+        printUsage(usage);
         if (reconciliation && !reconciliation.ok) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
         else if (reconciliation?.warnings.length) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
       }

@@ -23,6 +23,7 @@ import {
   CLI_HOME_VARIABLE_BY_PROVIDER,
   KNOWN_AGENT_NAMES,
   TEAM_CLI_ACCOUNT_ID,
+  TEAM_ROLE_PROVIDERS,
 } from "../shared/types.js";
 import { getConfigDir } from "../utils/paths.js";
 import { parseJsonc } from "../utils/jsonc.js";
@@ -521,7 +522,7 @@ function warnOnDeprecatedDelegationRouting(config: PluginConfig): void {
 const CANONICAL_TEAM_ROLE_SET = new Set<string>(CANONICAL_TEAM_ROLES);
 const KNOWN_AGENT_NAME_SET = new Set<string>(KNOWN_AGENT_NAMES);
 // /team CLI workers — codex/gemini/grok/cursor here are CLI integrations, NOT the deprecated MCP delegationRouting providers.
-const TEAM_ROLE_PROVIDERS = new Set(["claude", "codex", "gemini", "grok", "cursor", "antigravity"]);
+const TEAM_ROLE_PROVIDER_SET = new Set<string>(TEAM_ROLE_PROVIDERS);
 const TEAM_ROLE_TIERS = new Set(["HIGH", "MEDIUM", "LOW"]);
 // Only providers whose CLI has a verified effort flag (see model-contract.ts buildLaunchArgs).
 // Grok lists its CLI-wide levels; each grok model accepts a subset and grok rejects the rest at launch.
@@ -573,6 +574,28 @@ function validateTeamAccounts(accounts: unknown): Set<string> {
   return ids;
 }
 
+// A `team` map keyed by provider (providerBilling, providerMinVersions): every key is a known provider and every value passes `check`.
+function validateTeamProviderMap(
+  team: Record<string, unknown>,
+  key: string,
+  check: (value: unknown) => boolean,
+  expected: string,
+): void {
+  const map = team[key];
+  if (map === undefined) return;
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    throw new Error(`[OMC] team.${key}: must be an object keyed by provider`);
+  }
+  for (const [provider, value] of Object.entries(map as Record<string, unknown>)) {
+    if (!TEAM_ROLE_PROVIDER_SET.has(provider)) {
+      throw new Error(`[OMC] team.${key}: unknown provider "${provider}". Allowed: ${TEAM_ROLE_PROVIDERS.join(", ")}`);
+    }
+    if (!check(value)) {
+      throw new Error(`[OMC] team.${key}.${provider}: must be ${expected}, got ${JSON.stringify(value)}`);
+    }
+  }
+}
+
 export function validateTeamConfig(config: PluginConfig): void {
   const team = (config as Record<string, unknown>).team as
     | Record<string, unknown>
@@ -585,10 +608,10 @@ export function validateTeamConfig(config: PluginConfig): void {
     if (ops.defaultAgentType !== undefined) {
       if (
         typeof ops.defaultAgentType !== "string" ||
-        !TEAM_ROLE_PROVIDERS.has(ops.defaultAgentType)
+        !TEAM_ROLE_PROVIDER_SET.has(ops.defaultAgentType)
       ) {
         throw new Error(
-          `[OMC] team.ops.defaultAgentType: invalid value "${String(ops.defaultAgentType)}". Allowed: ${[...TEAM_ROLE_PROVIDERS].join(", ")}`,
+          `[OMC] team.ops.defaultAgentType: invalid value "${String(ops.defaultAgentType)}". Allowed: ${TEAM_ROLE_PROVIDERS.join(", ")}`,
         );
       }
     }
@@ -609,6 +632,14 @@ export function validateTeamConfig(config: PluginConfig): void {
       }
     }
   }
+
+  validateTeamProviderMap(team, "providerBilling", (value) => value === "included" || value === "paid", "included or paid");
+  validateTeamProviderMap(
+    team,
+    "providerMinVersions",
+    (value) => typeof value === "string" && /^\d+\.\d+\.\d+$/.test(value),
+    "an x.y.z version string",
+  );
 
   const roleRouting = team.roleRouting as Record<string, unknown> | undefined;
   if (!roleRouting || typeof roleRouting !== "object") return;
@@ -648,9 +679,9 @@ export function validateTeamConfig(config: PluginConfig): void {
     const provider = (spec.provider ?? "claude") as string;
 
     if (spec.provider !== undefined) {
-      if (typeof spec.provider !== "string" || !TEAM_ROLE_PROVIDERS.has(spec.provider)) {
+      if (typeof spec.provider !== "string" || !TEAM_ROLE_PROVIDER_SET.has(spec.provider)) {
         throw new Error(
-          `[OMC] team.roleRouting.${rawRoleKey}.provider: invalid value "${String(spec.provider)}". Allowed: ${[...TEAM_ROLE_PROVIDERS].join(", ")}`,
+          `[OMC] team.roleRouting.${rawRoleKey}.provider: invalid value "${String(spec.provider)}". Allowed: ${TEAM_ROLE_PROVIDERS.join(", ")}`,
         );
       }
     }

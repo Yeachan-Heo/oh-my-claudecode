@@ -14,6 +14,7 @@ describe('auto memory entry point hardening', () => {
     expect(source).toMatch(/import \{ hardenWindowsExeSearch \} from '\.\/lib\/windows-search\.mjs';/);
     const call = source.indexOf('hardenWindowsExeSearch();');
     expect(call).toBeGreaterThan(-1);
-    expect(call).toBeLessThan(source.indexOf('runClaudeChild'));
+    // The child is started by the shared background call, which the entry makes from its own ask().
+    expect(call).toBeLessThan(source.indexOf('completeInBackground('));
   });
 });
