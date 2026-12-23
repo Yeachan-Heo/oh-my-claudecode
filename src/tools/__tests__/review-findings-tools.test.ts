@@ -3,11 +3,13 @@
  * checks of the contract, the sort order, and the opt-in registration (OMC_ENABLE_TOOLS=review).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildOptInTools } from '../opt-in-tools.js';
-import { reportFindingsTool } from '../review-findings-tools.js';
+import * as store from '../../../scripts/lib/secret-store.mjs';
+import { reportFindingsTool, reviewFilePath } from '../review-findings-tools.js';
 
 const SAVED_SESSION = process.env.CLAUDE_CODE_SESSION_ID;
 const SAVED_HOME = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
@@ -146,6 +148,59 @@ describe('report_findings', () => {
     });
   });
 
+  it('reads and writes the review at the root of the repository from a subdirectory', async () => {
+    const repo = join(base, 'repo');
+    const sub = join(repo, 'src', 'deep');
+    mkdirSync(sub, { recursive: true });
+    execFileSync('git', ['init', '-q', repo]);
+    const file = join(repo, '.omc', 'reviews', 'sess-1.json');
+    vi.spyOn(process, 'cwd').mockReturnValue(sub);
+
+    const reply = await call({ findings: [lib] });
+
+    expect(reply.isError).toBeUndefined();
+    expect(existsSync(file)).toBe(true);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+    expect(reviewFilePath('sess-1', sub)).toBe(file);
+    expect(reviewFilePath('sess-1', repo)).toBe(file);
+  });
+
+  it('masks a stored secret in every text field before the save while the secrets group is on', async () => {
+    const savedEnv = { OMC_HOME: process.env.OMC_HOME, OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS };
+    const secret = 'pa|ss-SECRET-4471';
+    process.env.OMC_HOME = join(base, 'omc');
+    process.env.OMC_ENABLE_TOOLS = 'review,secrets';
+    try {
+      store.setSecret(store.secretsDir(), { name: 'DEPLOY_KEY', kind: 'env', value: secret });
+      const reply = await call({
+        findings: [
+          {
+            ...lib,
+            id: secret,
+            file: `lib/${secret}.ts`,
+            summary: `Token ${secret} in the log.`,
+            failureScenario: `Reader sees ${secret}.`,
+            category: secret,
+            outcomeNote: `Note ${secret}.`,
+          },
+        ],
+      });
+
+      expect(reply.isError).toBeUndefined();
+      expect(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')).not.toContain('SECRET-4471');
+      expect(saved().findings[0].summary).toBe('Token [REDACTED] in the log.');
+
+      process.env.OMC_ENABLE_TOOLS = 'review';
+      await call({ findings: [{ ...lib, summary: `Token ${secret} in the log.` }] });
+      expect(saved().findings[0].summary).toBe(`Token ${secret} in the log.`);
+    } finally {
+      if (savedEnv.OMC_HOME === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = savedEnv.OMC_HOME;
+      if (savedEnv.OMC_ENABLE_TOOLS === undefined) delete process.env.OMC_ENABLE_TOOLS;
+      else process.env.OMC_ENABLE_TOOLS = savedEnv.OMC_ENABLE_TOOLS;
+    }
+  });
+
   it('saves the findings sorted by severity, then confidence, under the session id', async () => {
     const reply = await call({ findings: [lib, high, critical] });
 
@@ -204,6 +259,34 @@ describe('report_findings', () => {
     expect(reply.isError).toBe(true);
     expect(reply.content[0].text).toContain('summary');
     expect(existsSync(join(reviewsDir, 'sess-1.json'))).toBe(false);
+  });
+
+  it('refuses a C1 control character in summary and writes no file', async () => {
+    const reply = await call({ findings: [{ ...lib, summary: 'x\u009b2J' }] });
+
+    expect(reply.isError).toBe(true);
+    expect(existsSync(join(reviewsDir, 'sess-1.json'))).toBe(false);
+  });
+
+  it('keeps the report path that save-artifact attached when the findings are saved again', async () => {
+    await call({ findings: [lib] });
+    const file = join(reviewsDir, 'sess-1.json');
+    writeFileSync(file, JSON.stringify({ ...saved(), reportPath: '/repo/report.md' }));
+
+    const reply = await call({ findings: [high] });
+
+    expect(reply.isError).toBeUndefined();
+    expect(JSON.parse(readFileSync(file, 'utf8')).reportPath).toBe('/repo/report.md');
+  });
+
+  it('refuses to save over a damaged review file and leaves it unchanged', async () => {
+    mkdirSync(reviewsDir, { recursive: true });
+    writeFileSync(join(reviewsDir, 'sess-1.json'), '{"broken"');
+
+    const reply = await call({ findings: [lib] });
+
+    expect(reply.isError).toBe(true);
+    expect(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')).toBe('{"broken"');
   });
 
   it('refuses a CRITICAL or HIGH finding without confidence', async () => {
@@ -270,7 +353,7 @@ describe('report_findings', () => {
 
   it('tells the review skill to report the findings with the tool', () => {
     const sentence =
-      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
+      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. Pass `headSha` with the full 40-character SHA of the commit reviewed (for a pull request, its head, as `git rev-parse HEAD` of that checkout gives it): `omc review submit` refuses a review that names another head, so after a new push repeat the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
     expect(readFileSync(new URL('../../../skills/review/SKILL.md', import.meta.url), 'utf8')).toContain(sentence);
   });
 
@@ -280,6 +363,21 @@ describe('report_findings', () => {
     expect(existsSync(join(reviewsDir, 'sess-1.json'))).toBe(false);
     const refused = await call({ findings: [lib], session: '../evil' });
     expect(refused.isError).toBe(true);
+  });
+
+  it('stores the head SHA that the review names in lower case, and refuses a value that is not a full SHA', async () => {
+    const ok = await call({ findings: [lib], headSha: 'A'.repeat(40) });
+    expect(ok.isError).toBeUndefined();
+    expect((JSON.parse(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')) as { headSha?: string }).headSha).toBe('a'.repeat(40));
+
+    const refused = await call({ findings: [lib], headSha: 'abc123' });
+    expect(refused.isError).toBe(true);
+    expect((JSON.parse(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')) as { headSha?: string }).headSha).toBe('a'.repeat(40));
+  });
+
+  it('stores no head SHA when the call names none', async () => {
+    await call({ findings: [lib] });
+    expect((JSON.parse(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')) as { headSha?: string }).headSha).toBeUndefined();
   });
 
   it('says in the reply when it saved under the server start id, so a reviewer after /clear can pass session', async () => {

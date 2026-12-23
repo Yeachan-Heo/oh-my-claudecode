@@ -61,7 +61,7 @@ Only when `omc review rounds status --pr <n>` does not print `disabled` (needs `
 - What was checked and found clean
 - Anything that could not be assessed
 
-If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.
+If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. Pass `headSha` with the full 40-character SHA of the commit reviewed (for a pull request, its head, as `git rev-parse HEAD` of that checkout gives it): `omc review submit` refuses a review that names another head, so after a new push repeat the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.
 
 ## Quality Gates
 

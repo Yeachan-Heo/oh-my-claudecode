@@ -61,6 +61,37 @@ describe('blind judge prompt', () => {
   });
 });
 
+describe('secret patterns', () => {
+  const body = 'a'.repeat(24);
+  it.each([
+    ['after =', `token=sk-${body}`],
+    ['after :', `key: sk-${body}`],
+    ['after a quote', `"sk-${body}"`],
+    ['after an underscore', `API_sk-${body}`],
+    ['at the start', `sk-${body}`],
+    ['after a literal \\n escape', `\\nsk-${body}`],
+    ['after a literal \\r escape', `\\rsk-${body}`],
+    ['after a literal \\t escape', `\\tsk-${body}`],
+    ['after a percent-encoded =', `api_key%3Dsk-${body}`],
+  ])('refuses an sk- key %s', (_label, text) => {
+    expect(codeOf(() => scanForSecrets(text))).toBe('secret');
+  });
+
+  it('passes names that only contain sk- inside a word', () => {
+    expect(codeOf(() => scanForSecrets('see task-size-heavy-mode-suppression and desk-top-review-checklist'))).toBeUndefined();
+  });
+
+  it.each([
+    ['gho_', `gho_${'a'.repeat(36)}`],
+    ['ghs_', `ghs_${'a'.repeat(36)}`],
+    ['ghu_', `ghu_${'a'.repeat(36)}`],
+    ['ghr_', `ghr_${'a'.repeat(36)}`],
+    ['glpat-', `glpat-${'a'.repeat(20)}`],
+  ])('refuses a %s token', (_label, text) => {
+    expect(codeOf(() => scanForSecrets(text))).toBe('secret');
+  });
+});
+
 describe('secret scan before sending', () => {
   it('refuses a prompt that contains a token-shaped value', () => {
     expect(codeOf(() => scanForSecrets(`token ghp_${'a'.repeat(36)}`))).toBe('secret');

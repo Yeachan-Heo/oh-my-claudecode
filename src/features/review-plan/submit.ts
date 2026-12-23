@@ -3,9 +3,11 @@
  * CHANGES_REQUESTED reviews. The event is the verdict stored in the review artifact, never a flag of the caller.
  *
  * The dismissal rules, the ledger marker and the dismissal message follow docs/design/review-auto-dismiss-stale-changes-requested.md
- * of qwen-code (Apache-2.0). Dismissals run only when the posted event is COMMENT and the plan proves coverage for the
- * pull request head. Any open thread of the account blocks them. A failed read or dismissal is a warning and a counter; it
- * never undoes the posted review.
+ * of qwen-code (Apache-2.0). The plan must be for the pull request head, and the review is posted on that head: a plan for
+ * another head, or a review that names another head, is refused before anything is posted. A review of the account that already holds the same report on the same
+ * head is reused, so a repeated submission posts nothing twice. Dismissals run only when the posted event is COMMENT and the
+ * plan covers every file of the pull request. Any open thread of the account blocks them. A failed read or dismissal is a
+ * warning and a counter; it never undoes the posted review.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -16,9 +18,18 @@ import { readStoredReview, type ReviewVerdict } from '../../tools/review-finding
 
 const SHA_PATTERN = /^[0-9a-f]{40,64}$/;
 const REVIEWS_PAGE_SIZE = 100;
+const PR_FILES_PAGE_SIZE = 100;
+/** GitHub lists at most this many files of one pull request; a full list cannot prove coverage. */
+const PR_FILES_LIMIT = 3000;
 const LEDGER_AT_END = /<!-- omc-review-ledger (\{[^\n]*\}) -->$/;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DRY_RUN_PREVIEW_LINES = 10;
+/** The state that GitHub gives a review posted with each event; a pending draft has another state and is never reused. */
+const STATE_BY_EVENT: Record<ReviewEvent, string> = {
+  APPROVE: 'APPROVED',
+  REQUEST_CHANGES: 'CHANGES_REQUESTED',
+  COMMENT: 'COMMENTED',
+};
 
 export type ReviewEvent = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
 
@@ -52,18 +63,26 @@ export interface SubmitOptions {
   planFile: string;
   /** Project directory: the Markdown report must lie under it. Defaults to the working directory. */
   cwd?: string;
-  /** Review round of this submission; a stale review is dismissed only when its round is below this one. */
-  round: number;
+  /**
+   * Review round of this submission; a stale review is dismissed only when its round is below this one. Omitted: one above
+   * the highest round in the account's own reviews of the pull request.
+   */
+  round?: number;
   dryRun: boolean;
   gh?: GhRunner;
   warn?: (message: string) => void;
 }
 
 export interface SubmitResult {
+  /** True when this call posted the review. */
   posted: boolean;
+  /**
+   * True when the account already holds this review on the head, so nothing was posted and `reviewId` is that review's id.
+   */
+  reused: boolean;
   dryRun: boolean;
   event: ReviewEvent;
-  /** `proven` when the plan is for the pull request head and leaves no file uncovered. */
+  /** `proven` when the plan covers every file of the pull request and leaves no file uncovered. */
   coverage: 'proven' | 'unproven';
   reviewId?: number;
   staleReviewsDismissed: number;
@@ -77,7 +96,12 @@ export interface SubmitResult {
 /** A refusal or a failed call. The message carries no token and no review body. */
 class SubmitError extends Error {}
 
-const planSchema = z.object({ head: z.string().regex(SHA_PATTERN), uncovered: z.array(z.string()) });
+const planSchema = z.object({
+  head: z.string().regex(SHA_PATTERN),
+  units: z.array(z.object({ files: z.array(z.string()) })),
+  excluded: z.array(z.object({ path: z.string() })),
+  uncovered: z.array(z.string()),
+});
 const pullSchema = z.object({ head: z.object({ sha: z.string().regex(SHA_PATTERN) }) });
 const userSchema = z.object({ login: z.string().min(1) });
 const reviewsSchema = z.array(
@@ -88,6 +112,7 @@ const reviewsSchema = z.array(
     user: z.object({ login: z.string() }).nullable(),
   }),
 );
+const prFilesSchema = z.array(z.object({ filename: z.string(), previous_filename: z.string().optional() }));
 const createdSchema = z.object({ id: z.number().int() });
 const threadsSchema = z.object({
   data: z.object({
@@ -113,6 +138,9 @@ const threadsSchema = z.object({
   }),
 });
 const ledgerSchema = z.object({ round: z.number().int().min(1), head: z.string() });
+
+type Reviews = z.infer<typeof reviewsSchema>;
+type Plan = z.infer<typeof planSchema>;
 
 /** The first page of the review threads with the root comment of each thread; the cursor walks the rest. */
 const THREADS_QUERY =
@@ -147,7 +175,19 @@ function ghJson<S extends z.ZodTypeAny>(gh: GhRunner, args: string[], schema: S,
   return result.data;
 }
 
-function readPlan(file: string): z.infer<typeof planSchema> {
+/** The login of the token's account. A failed read is a warning: the review is then published without reuse or dismissal. */
+function readLogin(gh: GhRunner, warn: (message: string) => void): string | undefined {
+  try {
+    return ghJson(gh, ['api', 'user'], userSchema).login.toLowerCase();
+  } catch (error) {
+    warn(
+      `warning: your account could not be read (${error instanceof Error ? error.message : String(error)}): no earlier review is reused or dismissed, and without --round the review is round 1`,
+    );
+    return undefined;
+  }
+}
+
+function readPlan(file: string): Plan {
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(file, 'utf8'));
@@ -155,7 +195,7 @@ function readPlan(file: string): z.infer<typeof planSchema> {
     throw new SubmitError(`${file}: cannot read the plan (${error instanceof Error ? error.message : String(error)})`);
   }
   const result = planSchema.safeParse(parsed);
-  if (!result.success) throw new SubmitError(`${file}: not a review plan with a head and an uncovered list`);
+  if (!result.success) throw new SubmitError(`${file}: not a review plan with a head, units, excluded paths and an uncovered list`);
   return result.data;
 }
 
@@ -197,13 +237,39 @@ function ledgerOf(body: string): { round: number; head: string } | undefined {
   return result.success ? result.data : undefined;
 }
 
-function listReviews(gh: GhRunner, pullPath: string): z.infer<typeof reviewsSchema> {
-  const all: z.infer<typeof reviewsSchema> = [];
+/** The body of a review without its trailing ledger marker. */
+function reportOf(body: string): string {
+  return body.trimEnd().replace(LEDGER_AT_END, '').trimEnd();
+}
+
+function listReviews(gh: GhRunner, pullPath: string): Reviews {
+  const all: Reviews = [];
   for (let page = 1; ; page++) {
     const batch = ghJson(gh, ['api', `${pullPath}/reviews?per_page=${REVIEWS_PAGE_SIZE}&page=${page}`], reviewsSchema);
     all.push(...batch);
     if (batch.length < REVIEWS_PAGE_SIZE) return all;
   }
+}
+
+function listPullFiles(gh: GhRunner, pullPath: string): z.infer<typeof prFilesSchema> {
+  const all: z.infer<typeof prFilesSchema> = [];
+  for (let page = 1; ; page++) {
+    const batch = ghJson(gh, ['api', `${pullPath}/files?per_page=${PR_FILES_PAGE_SIZE}&page=${page}`], prFilesSchema);
+    all.push(...batch);
+    if (batch.length < PR_FILES_PAGE_SIZE || all.length >= PR_FILES_LIMIT) return all;
+  }
+}
+
+/**
+ * Whether the plan proves coverage: it leaves no file uncovered and holds every file of the pull request, on both sides of
+ * a rename, as a unit file or an excluded file. A pull request at the file limit cannot be proven.
+ */
+function planCoversPull(plan: Plan, files: z.infer<typeof prFilesSchema>): boolean {
+  if (plan.uncovered.length > 0 || files.length >= PR_FILES_LIMIT) return false;
+  const held = new Set([...plan.units.flatMap((unit) => unit.files), ...plan.excluded.map((file) => file.path)]);
+  return files.every(
+    (file) => held.has(file.filename) && (file.previous_filename === undefined || held.has(file.previous_filename)),
+  );
 }
 
 /** Open threads whose root comment belongs to the account. Walks every page of reviewThreads. */
@@ -227,16 +293,38 @@ function countOwnOpenThreads(gh: GhRunner, repo: string, pr: number, login: stri
   return open;
 }
 
+/** The round after the highest round in the ledgers of the account's own reviews. */
+function nextRound(reviews: Reviews, login: string): number {
+  let highest = 0;
+  for (const review of reviews) {
+    if (review.user?.login.toLowerCase() !== login) continue;
+    highest = Math.max(highest, ledgerOf(review.body ?? '')?.round ?? 0);
+  }
+  return highest + 1;
+}
+
+/** The account's review that already holds this report on this head with this event, if one is published. */
+function findPostedReview(
+  reviews: Reviews,
+  login: string,
+  headSha: string,
+  report: string,
+  event: ReviewEvent,
+): Reviews[number] | undefined {
+  return reviews.find(
+    (review) =>
+      review.state === STATE_BY_EVENT[event] &&
+      review.user?.login.toLowerCase() === login &&
+      ledgerOf(review.body ?? '')?.head === headSha &&
+      reportOf(review.body ?? '') === report,
+  );
+}
+
 /**
  * Ids of the account's CHANGES_REQUESTED reviews that this review supersedes: the same account, a trailing ledger marker,
  * a review id below the new one (when it is known) and a round below the current one.
  */
-function supersededReviewIds(
-  reviews: z.infer<typeof reviewsSchema>,
-  login: string,
-  newReviewId: number | undefined,
-  round: number,
-): number[] {
+function supersededReviewIds(reviews: Reviews, login: string, newReviewId: number | undefined, round: number): number[] {
   return reviews
     .filter((review) => {
       if (review.state !== 'CHANGES_REQUESTED') return false;
@@ -256,7 +344,10 @@ interface DismissalContext {
   pullPath: string;
   headSha: string;
   round: number;
-  /** The id of the review just posted; undefined in dry-run, where a review posted now would sort after all existing ones. */
+  login: string;
+  /** The reviews of the pull request, read before the review was posted. */
+  reviews: Reviews;
+  /** The id of the review on the pull request that this submission made or reused; undefined in dry-run for a new review. */
   newReviewId: number | undefined;
   dryRun: boolean;
 }
@@ -266,14 +357,16 @@ interface DismissalPass {
   failures: number;
 }
 
-/** Reads the superseded reviews and dismisses them. A failed read blocks all dismissals and counts once. */
+/** Dismisses the superseded reviews. A failed thread read blocks all dismissals and counts once. */
 function dismissSuperseded(ctx: DismissalContext): DismissalPass {
-  let candidates: number[];
+  const candidates = supersededReviewIds(ctx.reviews, ctx.login, ctx.newReviewId, ctx.round);
+  if (candidates.length === 0) return { ids: [], failures: 0 };
   try {
-    const login = ghJson(ctx.gh, ['api', 'user'], userSchema).login.toLowerCase();
-    candidates = supersededReviewIds(listReviews(ctx.gh, ctx.pullPath), login, ctx.newReviewId, ctx.round);
-    if (candidates.length === 0) return { ids: [], failures: 0 };
-    if (countOwnOpenThreads(ctx.gh, ctx.repo, ctx.pr, login) > 0) return { ids: [], failures: 0 };
+    const open = countOwnOpenThreads(ctx.gh, ctx.repo, ctx.pr, ctx.login);
+    if (open > 0) {
+      ctx.warn(`warning: ${open} open review thread(s) of your account block dismissing ${candidates.length} superseded review(s)`);
+      return { ids: [], failures: 0 };
+    }
   } catch (error) {
     ctx.warn(`warning: stale reviews not dismissed: ${error instanceof Error ? error.message : String(error)}`);
     return { ids: [], failures: 1 };
@@ -297,7 +390,8 @@ function dismissSuperseded(ctx: DismissalContext): DismissalPass {
 
 /**
  * Publishes the saved review and, when the event is COMMENT and the plan proves coverage, dismisses the superseded
- * reviews. Refused unless OMC_ENABLE_REVIEW_SUBMIT=1, and nothing is called before that check.
+ * reviews. Refused unless OMC_ENABLE_REVIEW_SUBMIT=1, and nothing is called before that check. Refused as well when the
+ * plan is not for the pull request head, or when the review does not name that head, before anything is posted.
  */
 export function submitReview(options: SubmitOptions): SubmitResult {
   if (process.env.OMC_ENABLE_REVIEW_SUBMIT !== '1') {
@@ -305,7 +399,9 @@ export function submitReview(options: SubmitOptions): SubmitResult {
   }
   if (!REPO_PATTERN.test(options.repo)) throw new SubmitError(`${options.repo}: expected owner/name`);
   if (!Number.isInteger(options.pr) || options.pr < 1) throw new SubmitError(`${options.pr}: not a pull request number`);
-  if (!Number.isInteger(options.round) || options.round < 1) throw new SubmitError(`${options.round}: not a round number`);
+  if (options.round !== undefined && (!Number.isInteger(options.round) || options.round < 1)) {
+    throw new SubmitError(`${options.round}: not a round number`);
+  }
 
   const gh = options.gh ?? defaultGhRunner;
   const warn = options.warn ?? ((message: string) => console.error(message));
@@ -315,15 +411,36 @@ export function submitReview(options: SubmitOptions): SubmitResult {
   const plan = readPlan(options.planFile);
   const pullPath = `repos/${options.repo}/pulls/${options.pr}`;
   const headSha = ghJson(gh, ['api', pullPath], pullSchema).head.sha;
+  if (plan.head !== headSha) {
+    throw new SubmitError(
+      `the plan is for ${plan.head}, but the pull request head is ${headSha}: run omc review plan on the head and submit with that plan`,
+    );
+  }
+  if (saved.headSha !== headSha) {
+    throw new SubmitError(
+      saved.headSha === undefined
+        ? `the review does not name its head: repeat the review on ${headSha} and save it with headSha ${headSha}`
+        : `the review is for ${saved.headSha}, but the pull request head is ${headSha}: repeat the review on the head`,
+    );
+  }
 
-  const coverage: SubmitResult['coverage'] = plan.head === headSha && plan.uncovered.length === 0 ? 'proven' : 'unproven';
+  const login = readLogin(gh, warn);
+  // Without the account the reviews cannot be told apart from others, so none is read, reused or dismissed.
+  const reviews: Reviews = login === undefined ? [] : listReviews(gh, pullPath);
+  const coverage: SubmitResult['coverage'] = planCoversPull(plan, listPullFiles(gh, pullPath)) ? 'proven' : 'unproven';
   // OMC has no step that lowers a verdict after it is stored, so the stored verdict is the pre-downgrade base event.
   const baseEvent = saved.verdict;
-  const dismissalsEligible = event === 'COMMENT' && baseEvent !== 'REQUEST CHANGES' && coverage === 'proven';
+  const dismissalsEligible =
+    login !== undefined && event === 'COMMENT' && baseEvent !== 'REQUEST CHANGES' && coverage === 'proven';
 
-  let reviewId: number | undefined;
-  if (!options.dryRun) {
-    const marker = `<!-- omc-review-ledger ${JSON.stringify({ round: options.round, head: headSha })} -->`;
+  const posted = login === undefined ? undefined : findPostedReview(reviews, login, headSha, report, event);
+  const reusedId = posted?.id;
+  // A reused review keeps the round it was posted with; a new one is one above the highest round of the account.
+  const reusedRound = posted === undefined ? undefined : ledgerOf(posted.body ?? '')?.round;
+  const round = options.round ?? reusedRound ?? (login === undefined ? 1 : nextRound(reviews, login));
+  let reviewId: number | undefined = reusedId;
+  if (reusedId === undefined && !options.dryRun) {
+    const marker = `<!-- omc-review-ledger ${JSON.stringify({ round, head: headSha })} -->`;
     const body = `${report}\n\n${marker}`;
     reviewId = ghJson(
       gh,
@@ -341,14 +458,17 @@ export function submitReview(options: SubmitOptions): SubmitResult {
         pr: options.pr,
         pullPath,
         headSha,
-        round: options.round,
+        round,
+        login,
+        reviews,
         newReviewId: reviewId,
         dryRun: options.dryRun,
       })
     : { ids: [], failures: 0 };
 
   return {
-    posted: !options.dryRun,
+    posted: !options.dryRun && reusedId === undefined,
+    reused: reusedId !== undefined,
     dryRun: options.dryRun,
     event,
     coverage,

@@ -1459,21 +1459,30 @@ export async function runGraph(
       // Wait for an inflight execution to settle or a human-ask poll tick,
       // then drain all settled entries (several may complete together).
       if (inflight.length > 0 || pendingAsks.size > 0 || pendingGates.size > 0) {
+        // Nothing is committed yet and nothing has run: mark the initial snapshot so a rerun may resume it
+        // (see the empty-history check). A run that only waits on gates is marked even without suspension, so an
+        // interrupted gate wait keeps its run_id and the time already waited; a human-ask wait is marked only when
+        // the run suspends.
+        const gatesOnlyWait = pendingAsks.size === 0 && pendingGates.size > 0;
+        if (
+          inflight.length === 0 &&
+          nextSeq === 0 &&
+          !markHeld &&
+          (options.suspendWhenBlocked === true || gatesOnlyWait)
+        ) {
+          await store.save({
+            schema_version: 1,
+            descriptor_hash: stored.descriptor_hash,
+            run_id: stored.run_id,
+            revision_id: stored.revision_id,
+            epoch,
+            saved_at_seq: -1,
+            suspended_before_first_commit: true,
+            projection,
+          }, () => fence.assertEpoch(epoch));
+          markHeld = true;
+        }
         if (inflight.length === 0 && options.suspendWhenBlocked === true) {
-          if (nextSeq === 0) {
-            // Nothing is committed yet and nothing has run: mark the initial
-            // snapshot so a rerun may resume it (see the empty-history check).
-            await store.save({
-              schema_version: 1,
-              descriptor_hash: stored.descriptor_hash,
-              run_id: stored.run_id,
-              revision_id: stored.revision_id,
-              epoch,
-              saved_at_seq: -1,
-              suspended_before_first_commit: true,
-              projection,
-            }, () => fence.assertEpoch(epoch));
-          }
           terminalResult = {
             terminal: "suspended",
             run_id: runId,
@@ -1481,7 +1490,12 @@ export async function runGraph(
             epoch,
             exit_code: EXIT_CODES.SUSPENDED,
           };
-          terminalSummary = "waiting for human answers";
+          terminalSummary =
+            pendingAsks.size > 0 && pendingGates.size > 0
+              ? "waiting for human answers and gates"
+              : pendingGates.size > 0
+                ? "waiting for gates"
+                : "waiting for human answers";
           break;
         }
         await waitForWork();

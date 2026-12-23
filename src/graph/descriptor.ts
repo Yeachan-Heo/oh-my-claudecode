@@ -507,10 +507,10 @@ function validateWhenConditions(
         issues.push(
           `node ${node.id} when references unknown node ${referenced}`,
         );
-      } else if (nodes.get(referenced)?.kind === "join") {
-        // A join resolves without evidence, summary or route, so its product is 0 on every fact.
+      } else if (nodes.get(referenced)?.kind === "join" || nodes.get(referenced)?.kind === "gate") {
+        // A join resolves without evidence, summary or route, and a gate records no product: both are 0 on every fact.
         issues.push(
-          `node ${node.id} when references join node ${referenced}, which has no product`,
+          `node ${node.id} when references ${nodes.get(referenced)?.kind} node ${referenced}, which has no product`,
         );
       } else if (
         referenced === node.id ||
@@ -806,6 +806,12 @@ export function validateGraphDescriptor(
 
   for (const node of descriptor.nodes) {
     if (node.kind === "human-ask") validateHumanAskNode(node, issues);
+    // A timer wait that is longer than the deadline could never end before it.
+    if (node.kind === "gate" && node.gate.type === "timer" && node.gate.wait_ms > node.timeout_ms) {
+      issues.push(
+        `gate node ${node.id} timer wait_ms ${node.gate.wait_ms} exceeds timeout_ms ${node.timeout_ms}; raise timeout_ms to at least wait_ms`,
+      );
+    }
   }
 
   const repeatedNodeIds = duplicates(descriptor.nodes.map((node) => node.id));

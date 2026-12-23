@@ -236,3 +236,74 @@ describe('parseRuleFrontmatter content conditions', () => {
     expect(parse('globs: "*.ts"\nalwaysApply: false')).toEqual({ globs: '*.ts', alwaysApply: false });
   });
 });
+
+// A YAML comment line inside a multi-line list must not end the list: the items after it are still read.
+describe('parseRuleFrontmatter comment lines inside lists', () => {
+  it('keeps condition items after a comment line', () => {
+    const { metadata } = parseRuleFrontmatter(
+      '---\ncondition:\n  - "git push --force"\n  # block destructive resets too\n  - "git reset --hard"\naction: deny\n---\nbody',
+    );
+
+    expect(metadata.condition).toEqual(['git push --force', 'git reset --hard']);
+    expect(metadata.action).toBe('deny');
+  });
+
+  it('keeps glob items after a comment line, including one right under the key', () => {
+    expect(parseRuleFrontmatter('---\nglobs:\n  # TypeScript files\n  - "src/**/*.ts"\n---\nbody').metadata.globs).toEqual([
+      'src/**/*.ts',
+    ]);
+    expect(parseRuleFrontmatter('---\nglobs:\n  - "src/**/*.ts"\n  # tests\n  - "test/**/*.ts"\n---\nbody').metadata.globs).toEqual([
+      'src/**/*.ts',
+      'test/**/*.ts',
+    ]);
+  });
+
+  it('keeps tool items after a comment line', () => {
+    expect(parseRuleFrontmatter('---\ntools:\n  # shell tools\n  - Bash\n  - Read\n---\nbody').metadata.tools).toEqual([
+      'Bash',
+      'Read',
+    ]);
+  });
+});
+
+// A comma-separated list of quoted items splits on the commas outside the quotes, then unquotes each item.
+describe('parseRuleFrontmatter quoted comma-separated lists', () => {
+  it('splits double-quoted items', () => {
+    expect(parseRuleFrontmatter('---\nglobs: "src/**/*.ts", "lib/**/*.ts"\n---\nbody').metadata.globs).toEqual([
+      'src/**/*.ts',
+      'lib/**/*.ts',
+    ]);
+  });
+
+  it('splits single-quoted items', () => {
+    expect(parseRuleFrontmatter("---\npaths: 'a/*.py', 'b/*.py'\n---\nbody").metadata.globs).toEqual(['a/*.py', 'b/*.py']);
+  });
+
+  it('keeps an apostrophe inside a single quoted string as part of the value', () => {
+    expect(parseRuleFrontmatter("---\nglobs: 'docs/what's-new.md, src/*.ts'\n---\nbody").metadata.globs).toEqual([
+      "docs/what's-new.md",
+      'src/*.ts',
+    ]);
+  });
+
+  it('keeps an apostrophe inside a quoted list item', () => {
+    expect(parseRuleFrontmatter("---\nglobs: 'docs/what's', 'src/*.ts'\n---\nbody").metadata.globs).toEqual([
+      "docs/what's",
+      'src/*.ts',
+    ]);
+  });
+
+  it('keeps braces inside a quoted list item', () => {
+    expect(parseRuleFrontmatter('---\nglobs: "src/**/*.{ts,tsx}", "lib/*.ts"\n---\nbody').metadata.globs).toEqual([
+      'src/**/*.{ts,tsx}',
+      'lib/*.ts',
+    ]);
+  });
+
+  it('splits a list that mixes quoted and unquoted items', () => {
+    expect(parseRuleFrontmatter('---\nglobs: "src/*.ts", lib/*.ts\n---\nbody').metadata.globs).toEqual([
+      'src/*.ts',
+      'lib/*.ts',
+    ]);
+  });
+});

@@ -104,6 +104,7 @@ const gateRepoSchema = z
   .string()
   .max(200)
   .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/, "must be owner/repo");
+const GATE_TIMEOUT_DEFAULT_MS = 604_800_000;
 export const gateSpecSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("timer"), wait_ms: z.number().int().min(1_000).max(2_592_000_000) }).strict(),
   z
@@ -126,7 +127,7 @@ export const graphGateNodeSchema = z
     ...nodeBase,
     kind: z.literal("gate"),
     gate: gateSpecSchema,
-    timeout_ms: z.number().int().min(100).max(2_592_000_000).default(604_800_000),
+    timeout_ms: z.number().int().min(100).max(2_592_000_000).default(GATE_TIMEOUT_DEFAULT_MS),
     poll_interval_ms: z.number().int().min(5_000).max(86_400_000).default(30_000),
     escalate: z.boolean().default(false),
   })
@@ -227,7 +228,28 @@ export const graphApprovalDecisionSchema = z
 
 /** Strict shape parse; throws `ZodError` by documented contract. */
 export function parseGraphDescriptorShape(input: unknown): GraphDescriptor {
-  return graphDescriptorSchema.parse(input);
+  return graphDescriptorSchema.parse(withTimerGateTimeouts(input));
+}
+
+/**
+ * A timer gate node that omits timeout_ms gets the default timeout, raised to its wait when the wait is longer,
+ * so that the wait can end before the deadline. An explicit timeout_ms is kept and checked by the validation.
+ */
+function withTimerGateTimeouts(input: unknown): unknown {
+  if (typeof input !== "object" || input === null || !Array.isArray((input as { nodes?: unknown }).nodes)) {
+    return input;
+  }
+  const nodes = (input as { nodes: unknown[] }).nodes.map((node) => {
+    if (typeof node !== "object" || node === null) return node;
+    const candidate = node as { kind?: unknown; timeout_ms?: unknown; gate?: unknown };
+    if (candidate.kind !== "gate" || candidate.timeout_ms !== undefined) return node;
+    const gate = candidate.gate as { type?: unknown; wait_ms?: unknown } | null | undefined;
+    if (typeof gate !== "object" || gate === null || gate.type !== "timer" || typeof gate.wait_ms !== "number") {
+      return node;
+    }
+    return { ...node, timeout_ms: Math.max(GATE_TIMEOUT_DEFAULT_MS, gate.wait_ms) };
+  });
+  return { ...(input as object), nodes };
 }
 
 /** Strict shape parse; throws `ZodError` by documented contract. */

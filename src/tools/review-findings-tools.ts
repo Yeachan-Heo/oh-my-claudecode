@@ -8,15 +8,19 @@
  * qwen-code (Apache-2.0).
  */
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { loadSecretLiterals } from '../../scripts/lib/secret-literals.mjs';
+import { maskSecretLiterals } from '../../scripts/lib/secret-mask.mjs';
+import { getOmcRoot, resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import { roundsEnabled } from '../features/review-rounds/switch.js';
 
 /** A review id is the id of the session that saved it: a file name without a path. */
 export const REVIEW_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
+/** The full SHA of a commit: 40 hexadecimal characters. */
+export const HEAD_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const SHORT_SUMMARY_MAX = 60;
 
 export const REVIEW_SCHEMA_VERSION = 1;
@@ -68,6 +72,11 @@ function reportFindingsShape(roundsOn: boolean) {
   return {
     level: z.enum(REVIEW_LEVELS).optional().describe('The review effort the findings came from.'),
     session: z.string().max(200).optional().describe('Session to save under; default: the session the server started in'),
+    headSha: z
+      .string()
+      .regex(HEAD_SHA_PATTERN)
+      .optional()
+      .describe('Full 40-character SHA of the reviewed commit. For a pull request, the pull request head. omc review submit publishes only a review that names the current head.'),
     findings: z
       .array(roundsOn ? findingSchema : findingSchemaWithoutAxes)
       .describe('The complete list. An empty array means nothing was found.'),
@@ -97,6 +106,8 @@ export interface StoredReview {
   schemaVersion: typeof REVIEW_SCHEMA_VERSION;
   reviewId: string;
   level?: (typeof REVIEW_LEVELS)[number];
+  /** Full SHA of the reviewed commit, as given to report_findings; absent when the review does not name one. */
+  headSha?: string;
   updatedAt: string;
   verdict: ReviewVerdict;
   openQuestions: StoredFinding[];
@@ -126,6 +137,7 @@ const storedReviewSchema = z.object({
   schemaVersion: z.literal(REVIEW_SCHEMA_VERSION),
   reviewId: z.string(),
   level: z.enum(REVIEW_LEVELS).optional(),
+  headSha: z.string().regex(HEAD_SHA_PATTERN).optional(),
   updatedAt: z.string(),
   verdict: z.enum(['APPROVE', 'REQUEST CHANGES', 'COMMENT']),
   openQuestions: z.array(storedFindingSchema),
@@ -154,9 +166,12 @@ type ToolReply = { content: Array<{ type: 'text'; text: string }>; isError?: boo
 const ok = (text: string): ToolReply => ({ content: [{ type: 'text', text }] });
 const fail = (text: string): ToolReply => ({ content: [{ type: 'text', text }], isError: true });
 
-/** The file that holds the review of a session: <omc root>/reviews/<review id>.json. */
+/**
+ * The file that holds the review of a session: <omc root>/reviews/<review id>.json. The omc root is the one of the worktree
+ * (resolveSessionStateAnchor), so a subdirectory reads and writes the file of the repository root.
+ */
 export function reviewFilePath(reviewId: string, cwd = process.cwd()): string {
-  return join(getOmcRoot(cwd), 'reviews', `${reviewId}.json`);
+  return join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'reviews', `${reviewId}.json`);
 }
 
 /** The summary in one line of at most 60 characters: a word boundary near the limit, else a hard cut, then an ellipsis. */
@@ -172,12 +187,13 @@ export function compressSummary(summary: string, max = SHORT_SUMMARY_MAX): strin
   return `${cut.trimEnd()}…`;
 }
 
-// Tab and line feed are part of prose fields; every other control character is refused.
+const CONTROL_CHARACTER = /\p{Cc}/u;
+
+// Tab and line feed are part of prose fields; every other control character (C0, DEL and C1) is refused.
 function hasControlCharacter(text: string, lineBreaksAllowed: boolean): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (lineBreaksAllowed && (code === 0x09 || code === 0x0a)) continue;
-    if (code < 0x20 || code === 0x7f) return true;
+  for (const character of text) {
+    if (lineBreaksAllowed && (character === '\t' || character === '\n')) continue;
+    if (CONTROL_CHARACTER.test(character)) return true;
   }
   return false;
 }
@@ -223,6 +239,21 @@ export function checkFindings(findings: FindingInput[]): string | undefined {
     return `${withOutcome} of ${findings.length} findings carry an "outcome". Outcomes account for every finding or none: add the missing outcomes (or remove them all) and call again.`;
   }
   return undefined;
+}
+
+/** The text fields of a finding with the stored secret literals masked; the enum fields are left as they are. */
+function maskFindingText(finding: FindingInput, literals: string[]): FindingInput {
+  if (literals.length === 0) return finding;
+  const mask = (text: string): string => maskSecretLiterals(text, literals);
+  return {
+    ...finding,
+    ...(finding.id !== undefined ? { id: mask(finding.id) } : {}),
+    file: mask(finding.file),
+    summary: mask(finding.summary),
+    failureScenario: mask(finding.failureScenario),
+    ...(finding.category !== undefined ? { category: mask(finding.category) } : {}),
+    ...(finding.outcomeNote !== undefined ? { outcomeNote: mask(finding.outcomeNote) } : {}),
+  };
 }
 
 function storeFinding(finding: FindingInput): StoredFinding {
@@ -304,17 +335,30 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
   const problem = checkFindings(parsed.data.findings);
   if (problem !== undefined) return fail(problem);
 
-  const findings = sortFindings(parsed.data.findings.map(storeFinding));
+  const file = reviewFilePath(reviewId);
+  // The report path that `omc review save-artifact` attached belongs to the review, not to one list of findings: it carries over.
+  // A damaged file is reported and left as it is, so the path is not lost by an overwrite.
+  let reportPath: string | undefined;
+  try {
+    reportPath = existsSync(file) ? readStoredReview(file).reportPath : undefined;
+  } catch (error) {
+    return fail(`${error instanceof Error ? error.message : String(error)}. The findings were not saved: fix or remove the file and call again.`);
+  }
+  // The stored secret literals are masked in the text fields before the save, and before the short summary is cut, so a cut cannot leave a part of a secret.
+  const { literals } = loadSecretLiterals();
+  const findings = sortFindings(parsed.data.findings.map((finding) => storeFinding(maskFindingText(finding, literals))));
   const review: StoredReview = {
     schemaVersion: REVIEW_SCHEMA_VERSION,
     reviewId,
     ...(parsed.data.level ? { level: parsed.data.level } : {}),
+    ...(parsed.data.headSha ? { headSha: parsed.data.headSha.toLowerCase() } : {}),
     updatedAt: new Date().toISOString(),
     verdict: reviewVerdict(findings),
     openQuestions: openQuestionsOf(findings),
+    ...(reportPath !== undefined ? { reportPath } : {}),
     findings,
   };
-  atomicWriteJsonSync(reviewFilePath(reviewId), review);
+  atomicWriteJsonSync(file, review);
   const saved = `Saved ${review.findings.length} finding(s) for review ${reviewId}: verdict ${review.verdict}. Nothing else changed.`;
   // /clear does not change the id the server started in: without `session` the findings may land on an old review's file.
   return ok(explicitSession ? saved : `${saved} The id is the session the server started in: after /clear, pass session with the current session id to save under it.`);
@@ -323,7 +367,7 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
 export const reportFindingsTool = {
   name: 'report_findings',
   description:
-    'Record the findings of the code review in this session as typed data. A later call replaces the whole list. Outcomes go on every finding in a call after fixes, or on none.',
+    'Record the findings of the code review in this session as typed data. A later call replaces the whole list. Pass headSha, the full SHA of the reviewed commit, so the review can be published. Outcomes go on every finding in a call after fixes, or on none.',
   /** Read on each access, so the schema offered to the agent follows OMC_REVIEW_ROUNDS. */
   get schema() {
     return reportFindingsShape(roundsEnabled());

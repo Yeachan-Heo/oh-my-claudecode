@@ -441,7 +441,7 @@ Exit codes:
   19  fenced out by another owner
   20  corrupt journal
   21  descriptor mismatch on resume
-  22  suspended: waiting for human answers (--suspend-when-blocked)
+  22  suspended: waiting for human answers or gates (--suspend-when-blocked)
   70  runtime crash (unmapped error)`,
     )
     .action(

@@ -13,6 +13,8 @@ interface IterationRow {
   kind: 'original' | 'candidate' | 'best';
   pairId: string;
   sha256: string;
+  rubricVersion?: number;
+  rubricSha256?: string;
   verdict: string;
   kept: boolean;
   reason: string;
@@ -43,9 +45,18 @@ function criterionTable(dir: string, pairId: string): string[] {
   return [header, rule, ...rows];
 }
 
-function summaryRow(row: IterationRow): string {
+// The rubric a round was scored under: its version and the first sha256 digits. A round scored under another rubric than the frozen one is marked
+// (older rubric). Whether a rescore is due is said only by the run's rescoreRequired line.
+function rubricCell(row: IterationRow, run: RunRecord): string {
+  if (row.rubricSha256 === undefined) return '-';
+  const version = row.rubricVersion === undefined ? '' : `v${row.rubricVersion} `;
+  const older = row.rubricSha256 === run.rubricSha256 ? '' : ' (older rubric)';
+  return `${version}${row.rubricSha256.slice(0, 8)}${older}`;
+}
+
+function summaryRow(row: IterationRow, run: RunRecord): string {
   const score = row.conservative === null ? '-' : String(row.conservative);
-  return `| ${row.round} | ${row.kind} | ${row.verdict} | ${score} | ${row.failing ?? '-'} | ${row.blockers ?? '-'} | ${row.kept ? 'kept' : 'not kept'} | ${row.reason} |`;
+  return `| ${row.round} | ${row.kind} | ${rubricCell(row, run)} | ${row.verdict} | ${score} | ${row.failing ?? '-'} | ${row.blockers ?? '-'} | ${row.kept ? 'kept' : 'not kept'} | ${row.reason} |`;
 }
 
 export function writeReport(runDir: string): { reportPath: string; trajectoryPath: string } {
@@ -64,13 +75,16 @@ export function writeReport(runDir: string): { reportPath: string; trajectoryPat
     `- Profile: ${run.profile}, goal ${run.goal}, rubric version ${run.rubricVersion} (sha256 ${run.rubricSha256})`,
     `- Judges: ${run.judges.join(', ')}`,
     `- Stop reason: ${run.stop ? run.stop.reason : 'none yet'}`,
+    ...(run.rescoreRequired.length > 0
+      ? [`- Rescore required: ${run.rescoreRequired.join(', ')}.`]
+      : []),
     `- Run directory: ${runDir}`,
     '',
     '## Rounds',
     '',
-    '| round | kind | verdict | conservative | failing | blockers | kept | reason |',
-    '|---|---|---|---|---|---|---|---|',
-    ...rows.map(summaryRow),
+    '| round | kind | rubric | verdict | conservative | failing | blockers | kept | reason |',
+    '|---|---|---|---|---|---|---|---|---|',
+    ...rows.map((row) => summaryRow(row, run)),
     '',
   ];
   if (original) {

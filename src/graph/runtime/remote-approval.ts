@@ -625,6 +625,8 @@ export interface GatePrompterOptions {
   readonly ghRunner?: GhRunner;
   /** Escalation hook: receives one line when an escalating gate fails or expires. Errors are swallowed. */
   readonly notifier?: (message: string) => void | Promise<void>;
+  /** Receives one line each time an open gate's check gets a new diagnosis (gh unavailable, gh call failed). Defaults to stderr. */
+  readonly reporter?: (line: string) => void;
 }
 
 function readGateRecord(runDir: RunDirHandle, activationId: string): GatePendingRecord | null {
@@ -646,6 +648,9 @@ function readGateRecord(runDir: RunDirHandle, activationId: string): GatePending
 export function createGatePrompter(options: GatePrompterOptions): GatePrompter {
   const runDirFor = (): RunDirHandle => resolveRunDirHandle(options.runsRoot, options.runId);
   const ghRunner = options.ghRunner ?? defaultGhRunner;
+  const reporter = options.reporter ?? ((line: string): void => void process.stderr.write(`${line}\n`));
+  // The diagnosis last reported per activation: an open gate reports its diagnosis once per change, not on every poll.
+  const reportedDiagnoses = new Map<string, string>();
   return {
     open(request: GateRequest, nowMs: number): void {
       assertSafeContainedFileName(request.activation_id);
@@ -684,7 +689,16 @@ export function createGatePrompter(options: GatePrompterOptions): GatePrompter {
         startedAtMs,
         ghRunner,
       );
-      if (evaluation.status === "open") return null;
+      if (evaluation.status === "open") {
+        if (evaluation.diagnosis === undefined) {
+          reportedDiagnoses.delete(request.activation_id);
+        } else if (reportedDiagnoses.get(request.activation_id) !== evaluation.diagnosis) {
+          reportedDiagnoses.set(request.activation_id, evaluation.diagnosis);
+          reporter(`Gate ${request.node_id} (${request.title}) is still open: ${evaluation.diagnosis}. Run ${request.run_id}.`);
+        }
+        return null;
+      }
+      reportedDiagnoses.delete(request.activation_id);
       if (evaluation.status !== "satisfied" && request.escalate && options.notifier !== undefined) {
         const detail = evaluation.diagnosis === undefined ? "" : `: ${evaluation.diagnosis}`;
         try {

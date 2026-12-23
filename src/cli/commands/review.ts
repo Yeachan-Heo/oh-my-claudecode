@@ -53,7 +53,9 @@ Usage:
   omc review submit <pr> --repo o/r --artifact <review-id|file> --plan <file> [--round N] [--dry-run]
                                                   Publish the saved review with the ledger marker and dismiss your
                                                   superseded CHANGES_REQUESTED reviews. Needs OMC_ENABLE_REVIEW_SUBMIT=1;
-                                                  the plan must be for the pull request head with no uncovered file
+                                                  the plan and the review (headSha) must be for the pull request head, and
+                                                  the plan must cover every file of it.
+                                                  --round defaults to one above your highest round on the pull request
 ${roundsEnabled() ? ROUNDS_HELP : ''}
 A review id is the id of the session that saved it. A file is a path to a review JSON file.
 Exit code: 0 on success, 1 when the review or the report cannot be used, 2 when submit posted the review but a superseded
@@ -75,6 +77,9 @@ function countBy<T extends string>(values: readonly T[], order: readonly T[]): s
     .map((entry) => `${entry.value} ${entry.count}`)
     .join(', ');
 }
+
+/** Control, format and line separator characters print as spaces, so a field of a review file cannot clear or add lines on the terminal. */
+const printable = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ');
 
 function describeFinding(finding: StoredFinding): string {
   const location = finding.line === undefined ? finding.file : `${finding.file}:${finding.line}`;
@@ -102,7 +107,7 @@ function showReview(file: string): void {
   if (review.openQuestions.length > 0) {
     lines.push('Open questions (not gating):', ...review.openQuestions.map(describeFinding));
   }
-  console.log(lines.join('\n'));
+  console.log(lines.map(printable).join('\n'));
 }
 
 function saveArtifact(file: string, reportArg: string, cwd: string): void {
@@ -124,7 +129,7 @@ function planText(plan: ReviewPlan): string {
   for (const unit of plan.units) lines.push(`  ${unit.name} (${unit.changedLines} lines): ${unit.files.join(', ')}`);
   for (const excluded of plan.excluded) lines.push(`Excluded ${excluded.reason}: ${excluded.path}`);
   lines.push(`Wrapper signal: ${plan.wrapperSignal ? 'yes' : 'no'}`);
-  return lines.join('\n');
+  return lines.map(printable).join('\n');
 }
 
 function submitCommand(args: string[], cwd: string): void {
@@ -135,7 +140,7 @@ function submitCommand(args: string[], cwd: string): void {
   let repo: string | undefined;
   let artifact: string | undefined;
   let plan: string | undefined;
-  let round = 1;
+  let round: number | undefined;
   let dryRun = false;
   for (let index = 0; index < rest.length; index++) {
     const arg = rest[index];
@@ -287,6 +292,10 @@ function roundsCommand(args: string[], cwd: string): void {
 export async function reviewCommand(args: string[], cwd = process.cwd()): Promise<void> {
   const [subcommand, ...rest] = args;
   try {
+    if (subcommand === 'help' || subcommand === '--help' || subcommand === '-h') {
+      console.log(reviewHelp());
+      return;
+    }
     if (subcommand === 'show' && rest.length === 1) {
       showReview(resolveReviewFile(rest[0], cwd));
       return;
@@ -310,7 +319,7 @@ export async function reviewCommand(args: string[], cwd = process.cwd()): Promis
     console.error(reviewHelp());
     process.exitCode = 1;
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
+    console.error(printable(error instanceof Error ? error.message : String(error)));
     process.exitCode = 1;
   }
 }

@@ -142,6 +142,21 @@ describe('recording an assessment', () => {
     ).toThrow(/two judge/);
   });
 
+  it('refuses a null judge result as invalid-assessment, not as a TypeError', () => {
+    const withNull: Assessment = {
+      pairId: 'p1',
+      sha256: sha(candidate),
+      judges: [null, { provider: 'codex', ok: true, criteria: allScores(4), blockers: [] }] as unknown as JudgeAssessment[],
+    };
+    let code: string | undefined;
+    try {
+      record({ runDir, round: 1, candidatePath: candidate, assessment: withNull, guardsPassed: true });
+    } catch (error) {
+      code = (error as { code?: string }).code;
+    }
+    expect(code).toBe('invalid-assessment');
+  });
+
   it('rejects an assessment whose sha256 does not match the candidate bytes', () => {
     const two: Assessment = {
       pairId: 'p1',
@@ -279,12 +294,25 @@ describe('recording an assessment', () => {
     expect(loadRun(runDir).rescoreRequired).toEqual([]);
   });
 
+  it('refuses a best that no rubric correction asked to rescore', () => {
+    expect(() =>
+      record({ runDir, round: 1, kind: 'best', candidatePath: candidate, assessment: { pairId: 'best-unrequested', sha256: sha(candidate), judges: mixedPair() }, guardsPassed: true }),
+    ).toThrow(/only after a rubric correction/);
+  });
+
+  it('refuses an assessment from providers that are not the run judges', () => {
+    const judges = mixedPair().map((judge) => ({ ...judge, provider: 'claude' }));
+    expect(() =>
+      record({ runDir, round: 0, candidatePath: candidate, assessment: { pairId: 'same-provider', sha256: sha(candidate), judges }, guardsPassed: true }),
+    ).toThrow(/run's judges/);
+  });
+
   it('refuses an assessment whose criterion entry is not an object', () => {
     const draft = writeDraft('null-criterion.md', 'null criterion\n');
     const broken: Assessment = {
       pairId: 'null-criterion',
       sha256: sha(draft),
-      judges: [{ provider: 'claude', ok: true, criteria: [null as unknown as never], blockers: [] }, ok(4)],
+      judges: [{ provider: 'claude', ok: true, criteria: [null as unknown as never], blockers: [] }, { ...ok(4), provider: 'codex' }],
     };
     expect(() => record({ runDir, round: 1, candidatePath: draft, assessment: broken, guardsPassed: true })).toThrow(/not an object/);
   });

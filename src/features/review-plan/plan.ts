@@ -38,8 +38,9 @@ const UNTRACKED_READ_LIMIT = 1024 * 1024;
 
 /**
  * `unreadable`: a directory (a nested repository), a file that cannot be read, or an untracked file over the read limit.
+ * `omc-state`: a path with a `.omc` segment, except the skills under `.omc/skills`.
  */
-export type ExclusionReason = 'lockfile' | 'binary' | 'generated' | 'vendored' | 'unreadable';
+export type ExclusionReason = 'lockfile' | 'binary' | 'generated' | 'vendored' | 'unreadable' | 'omc-state';
 
 /**
  * One changed file with the facts the plan needs. `added` and `removed` count lines; `addedLines` is the added text.
@@ -82,6 +83,8 @@ export function exclusionReason(file: ChangedFile): ExclusionReason | undefined 
   if (file.unreadable) return 'unreadable';
   if (file.generated) return 'generated';
   if (file.path.split('/').some((segment) => VENDORED_SEGMENTS.has(segment))) return 'vendored';
+  const segments = file.path.split('/');
+  if (segments.some((segment, index) => segment === '.omc' && segments[index + 1] !== 'skills')) return 'omc-state';
   return undefined;
 }
 
@@ -310,7 +313,8 @@ export function readReviewPlan(options: ReadReviewPlanOptions): ReviewPlan {
   const head = git(options.cwd, ['rev-parse', 'HEAD']).trim();
   // The change starts at the merge-base, so the commits that the base gained after the branch point stay out of the plan.
   const start = git(options.cwd, ['merge-base', options.base, 'HEAD']).trim();
-  const numstat = git(options.cwd, ['diff', '--numstat', '-z', '--no-renames', start, '--']);
+  // Run from the root with --no-relative: diff.relative would otherwise cut the change down to the working subdirectory.
+  const numstat = git(root, ['diff', '--numstat', '-z', '--no-relative', '--no-renames', start, '--']);
 
   const tracked: ChangedFile[] = parseNumstat(numstat).map((row) => ({
     path: row.path,

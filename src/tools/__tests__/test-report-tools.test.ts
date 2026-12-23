@@ -1,5 +1,5 @@
 /**
- * test_report_import and test_report_query: a Vitest JSON report becomes an immutable snapshot under .omc/test-reports/,
+ * test_report_import and test_report_query: a Vitest JSON report becomes an immutable snapshot in test-reports under the OMC state root,
  * and the query tool reads it in bounded pages. The reports come from a real Vitest run in a temporary project (the
  * JSON reporter of the repository's Vitest), plus synthetic reports in the same shape for the limits.
  */
@@ -16,7 +16,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { testReportTools } from '../test-report-tools.js';
@@ -32,6 +32,20 @@ vi.mock('../../lib/worktree-paths.js', async () => {
 const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 const VITEST_BIN = join(PROJECT_ROOT, 'node_modules/vitest/vitest.mjs');
 const REPORT_ID = /^r1_[0-9a-f]{64}$/;
+
+// Symlink tests need admin rights or Developer Mode on Windows. Same probe as worktree-paths.test.ts.
+let canSymlink = false;
+try {
+  const probe = join(tmpdir(), `omc-symlink-probe-${process.pid}`);
+  const probeTarget = join(tmpdir(), `omc-symlink-target-${process.pid}`);
+  mkdirSync(probeTarget, { recursive: true });
+  symlinkSync(probeTarget, probe, 'dir');
+  rmSync(probe);
+  rmSync(probeTarget, { recursive: true, force: true });
+  canSymlink = true;
+} catch {
+  canSymlink = false;
+}
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -132,11 +146,14 @@ function snapshotFiles(): string[] {
 }
 
 beforeAll(() => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-test-report-')));
+  // Under homedir(), not tmpdir(): OMC never anchors state under tmpdir (isSensitiveStateLocation in worktree-paths.ts).
+  base = realpathSync(mkdtempSync(join(homedir(), 'omc-test-report-')));
   outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-test-report-outside-')));
   sandbox.root = join(base, 'project');
   cacheDir = join(sandbox.root, '.omc', 'test-reports');
   mkdirSync(join(sandbox.root, 'reports'), { recursive: true });
+  // The marker anchors the OMC state root at the sandbox, so snapshots stay under its .omc/ directory.
+  writeFileSync(join(sandbox.root, '.omc-workspace'), '{}');
 
   // A real Vitest run with three files: one passing, one with two failing assertions, one that fails to load.
   const fixture = join(base, 'fixture');
@@ -184,6 +201,7 @@ describe('test_report_import with a report from Vitest', () => {
     expect(payload.summary.computed.statuses.failed).toBe(2);
     expect(payload.summary.computed.fileErrors).toBe(1);
     expect(payload.summary.reported.success).toBe(false);
+    expect(snapshotFiles()).toContain(`${payload.reportId}.json`);
   });
 
   it('returns the failures in the first page of the import', async () => {
@@ -269,6 +287,26 @@ describe('test_report_query', () => {
     expect(pages.join('')).toBe('a'.repeat(20_000));
   });
 
+  it('pages 20000 three-byte characters in fragments that fit and join to the whole', async () => {
+    writeJson(
+      join(sandbox.root, 'reports', 'wide.json'),
+      vitestReport([{ name: 'wide.test.ts', tests: [{ title: 'wide', status: 'failed', messages: ['あ'.repeat(20_000)] }] }]),
+    );
+    const wideId = payloadOf(await importPath('reports/wide.json')).reportId;
+    const pages: string[] = [];
+    let offset = 0;
+    for (;;) {
+      const result = await query(wideId, { kind: 'detail', itemId: 'f0:a0', field: 'diagnostics', offset });
+      expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(8000);
+      const payload = payloadOf(result);
+      pages.push(payload.text);
+      if (payload.nextOffset === null) break;
+      offset = payload.nextOffset;
+    }
+    expect(pages.length).toBeGreaterThan(1);
+    expect(pages.join('')).toBe('あ'.repeat(20_000));
+  });
+
   it('removes terminal escape sequences from the text it returns', async () => {
     writeJson(
       join(sandbox.root, 'reports', 'ansi.json'),
@@ -294,7 +332,10 @@ describe('test_report_query', () => {
     writeJson(join(sandbox.root, 'reports', 'corrupt.json'), vitestReport([]));
     const corruptId = payloadOf(await importPath('reports/corrupt.json')).reportId;
     const snapshotPath = join(cacheDir, `${corruptId}.json`);
-    const changed = readFileSync(snapshotPath, 'utf8').replace('"adapter"', '"adaptez"');
+    const original = readFileSync(snapshotPath, 'utf8');
+    // Only a count changes: the schema still accepts the file, so the checksum is what refuses it.
+    const changed = original.replace('"numTotalTests":0', '"numTotalTests":7');
+    expect(changed).not.toBe(original);
     writeFileSync(snapshotPath, changed);
     expect(errorCode(await query(corruptId, { kind: 'summary' }))).toBe('REPORT_UNAVAILABLE');
     const refused = await importPath('reports/corrupt.json');
@@ -310,7 +351,7 @@ describe('test_report_import refusals', () => {
     expect(errorCode(await importPath('../x.json'))).toBe('PATH_OUTSIDE_WORKSPACE');
   });
 
-  it('refuses a symlink that points outside the workspace', async () => {
+  it.skipIf(process.platform === 'win32' && !canSymlink)('refuses a symlink that points outside the workspace', async () => {
     writeJson(join(outside, 'outside.json'), vitestReport([]));
     symlinkSync(join(outside, 'outside.json'), join(sandbox.root, 'linked.json'));
     expect(errorCode(await importPath('linked.json'))).toBe('PATH_OUTSIDE_WORKSPACE');
@@ -321,6 +362,62 @@ describe('test_report_import refusals', () => {
     const before = snapshotFiles();
     expect(errorCode(await importPath('reports/dir.json'))).toBe('INVALID_REPORT');
     expect(snapshotFiles()).toEqual(before);
+  });
+
+  it('refuses 20001 assertions with REPORT_TOO_LARGE and stores no snapshot', async () => {
+    const tests = Array.from({ length: 20_001 }, (_, index) => ({ title: `case ${index}`, status: 'passed' as const }));
+    writeJson(join(sandbox.root, 'reports', 'assertions.json'), vitestReport([{ name: 'many.test.ts', tests }]));
+    const before = snapshotFiles();
+    expect(errorCode(await importPath('reports/assertions.json'))).toBe('REPORT_TOO_LARGE');
+    expect(snapshotFiles()).toEqual(before);
+  });
+
+  it('refuses a snapshot over 20 MiB from a report under 10 MiB with REPORT_TOO_LARGE', async () => {
+    // The file name is repeated in every assertion item of the snapshot, but appears once in the source report.
+    const tests = Array.from({ length: 19_000 }, (_, index) => ({ title: `case ${index}`, status: 'failed' as const }));
+    const report = vitestReport([{ name: `${'d'.repeat(1000)}.test.ts`, tests }]);
+    expect(Buffer.byteLength(JSON.stringify(report))).toBeLessThan(10 * 1024 * 1024);
+    writeJson(join(sandbox.root, 'reports', 'heavy.json'), report);
+    const before = snapshotFiles();
+    expect(errorCode(await importPath('reports/heavy.json'))).toBe('REPORT_TOO_LARGE');
+    expect(snapshotFiles()).toEqual(before);
+  }, 60_000);
+
+  it.skipIf(process.platform === 'win32' && !canSymlink)('refuses a cache directory that links outside the project with PATH_OUTSIDE_WORKSPACE and writes nothing', async () => {
+    const previous = sandbox.root;
+    sandbox.root = join(base, 'linked-project');
+    try {
+      mkdirSync(join(sandbox.root, '.omc'), { recursive: true });
+      writeFileSync(join(sandbox.root, '.omc-workspace'), '{}');
+      writeJson(join(sandbox.root, 'reports', 'vitest.json'), vitestReport([{ name: 'a.test.ts', tests: [{ title: 'ok', status: 'passed' }] }]));
+      const linked = join(outside, 'linked-cache');
+      mkdirSync(linked);
+      symlinkSync(linked, join(sandbox.root, '.omc', 'test-reports'));
+      expect(errorCode(await importPath('reports/vitest.json'))).toBe('PATH_OUTSIDE_WORKSPACE');
+      expect(readdirSync(linked)).toEqual([]);
+    } finally {
+      sandbox.root = previous;
+    }
+  });
+
+  it('keeps snapshots out of the project when OMC_STATE_DIR is set', async () => {
+    const previous = sandbox.root;
+    sandbox.root = join(base, 'central-project');
+    vi.stubEnv('OMC_STATE_DIR', join(base, 'central-state'));
+    try {
+      mkdirSync(sandbox.root, { recursive: true });
+      writeFileSync(join(sandbox.root, '.omc-workspace'), '{}');
+      writeJson(join(sandbox.root, 'reports', 'vitest.json'), vitestReport([{ name: 'a.test.ts', tests: [{ title: 'ok', status: 'passed' }] }]));
+      const imported = await importPath('reports/vitest.json');
+      expect(imported.isError).toBeFalsy();
+      expect(readdirSync(sandbox.root)).not.toContain('.omc');
+      expect(
+        (await query(payloadOf(imported).reportId, { kind: 'summary' })).isError,
+      ).toBeFalsy();
+    } finally {
+      vi.unstubAllEnvs();
+      sandbox.root = previous;
+    }
   });
 
   it('refuses a file over 10 MiB with REPORT_TOO_LARGE and stores no partial snapshot', async () => {

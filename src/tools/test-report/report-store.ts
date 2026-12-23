@@ -1,13 +1,15 @@
 /**
  * @license
  * Ported from integrations/test-failure-explorer/src/report-store.ts of qwen-code (Copyright 2026 Qwen Team,
- * Apache-2.0). Snapshots live under .omc/test-reports/ of the project; the cache keeps the bytes of a report, the
+ * Apache-2.0). Snapshots live in test-reports under the OMC state root (getOmcRoot); the cache keeps the bytes of a report, the
  * checksum of the snapshot and the publication is atomic and never replaces an existing snapshot.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileIdentityOf, sameFileIdentity } from '../../lib/atomic-write.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   ADAPTER,
   ExplorerError,
@@ -68,7 +70,7 @@ function checkSnapshotSize(snapshot: ReportSnapshot): void {
 async function readBounded(path: string, max: number, checkCtime = true): Promise<Buffer> {
   const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    const before = await file.stat();
+    const before = await file.stat({ bigint: true });
     if (!before.isFile()) throw new ExplorerError('INVALID_REPORT', 'Expected a regular JSON file.');
     if (before.size > max) throw new ExplorerError('REPORT_TOO_LARGE', 'File exceeds the byte limit.');
     const chunks: Buffer[] = [];
@@ -81,15 +83,14 @@ async function readBounded(path: string, max: number, checkCtime = true): Promis
       if (size > max) throw new ExplorerError('REPORT_TOO_LARGE', 'File exceeds the byte limit.');
       chunks.push(chunk.subarray(0, bytesRead));
     }
-    const after = await file.stat();
-    const current = await lstat(path);
+    const after = await file.stat({ bigint: true });
+    const current = await lstat(path, { bigint: true });
     if (
-      size !== before.size ||
+      BigInt(size) !== before.size ||
       after.size !== before.size ||
       after.mtimeMs !== before.mtimeMs ||
       (checkCtime && after.ctimeMs !== before.ctimeMs) ||
-      current.dev !== before.dev ||
-      current.ino !== before.ino ||
+      !sameFileIdentity(fileIdentityOf(before), fileIdentityOf(current)) ||
       current.isSymbolicLink()
     ) {
       throw new ExplorerError(
@@ -129,23 +130,24 @@ export class TestReportStore {
     return `r1_${digest(JSON.stringify([1, ADAPTER, this.workspaceRoot, relativePath, sourceHash]))}`;
   }
 
+  /**
+   * The snapshot directory under OMC's state root (getOmcRoot). Where the state root is inside the project, the root and
+   * the cache directory must be real directories, so a link cannot send snapshots out of the project.
+   */
   private async cacheDirectory(create: boolean): Promise<string> {
-    let directory = this.workspaceRoot;
-    for (const part of ['.omc', 'test-reports']) {
-      directory = join(directory, part);
-      if (create) {
-        await mkdir(directory, { mode: 0o700 }).catch((error: unknown) => {
-          if (!isCode(error, 'EEXIST')) throw error;
-        });
-      }
-      const stat = await lstat(directory);
-      if (!stat.isDirectory() || stat.isSymbolicLink()) {
-        throw new ExplorerError(
-          'PATH_OUTSIDE_WORKSPACE',
-          'The report cache must contain real project directories, not symlinks.',
-        );
+    const omcRoot = getOmcRoot(this.workspaceRoot);
+    const directory = join(omcRoot, 'test-reports');
+    const checked = inside(this.workspaceRoot, omcRoot) ? [omcRoot, directory] : [directory];
+    for (const path of checked) {
+      const stat = await lstat(path).catch((error: unknown) => {
+        if (isCode(error, 'ENOENT')) return null;
+        throw error;
+      });
+      if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) {
+        throw new ExplorerError('PATH_OUTSIDE_WORKSPACE', 'The report cache must be real directories, not symlinks.');
       }
     }
+    if (create) await mkdir(directory, { recursive: true, mode: 0o700 });
     return directory;
   }
 
@@ -236,7 +238,7 @@ export class TestReportStore {
           if (loadError instanceof ExplorerError && loadError.code === 'REPORT_UNAVAILABLE') {
             throw new ExplorerError(
               'REPORT_UNAVAILABLE',
-              `Corrupt snapshot .omc/test-reports/${reportId}.json is kept. ` +
+              `Corrupt snapshot ${target} is kept. ` +
                 'Delete that file, then import the source report again.',
             );
           }

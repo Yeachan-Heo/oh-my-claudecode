@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { GhRunner } from "../../../factory/map-ingest.js";
 import { createGatePrompter } from "../../../graph/runtime/remote-approval.js";
 import type { GateRequest } from "../../../graph/runtime/types.js";
-import { runGateCheck } from "../gate.js";
+import { renderGateCheck, runGateCheck } from "../gate.js";
 
 const MIN = 60_000;
 const START = 1_700_000_000_000;
@@ -99,6 +99,64 @@ describe("omc gate check on a gh_run gate", () => {
     const result = runGateCheck({ runsRoot, now: START + MIN, ghRunner: gh });
     expect(result.satisfied).toEqual([]);
     expect(result.still_open).toBe(1);
+  });
+});
+
+describe("omc gate check on a graph gate that gh cannot answer", () => {
+  it("keeps the gate open and reports the diagnosis in the result and in the text", () => {
+    const runsRoot = makeRunsRoot();
+    const gh: GhRunner = () => ({ status: 1, stdout: "", stderr: "boom" });
+    createGatePrompter({ runsRoot, runId: RUN, ghRunner: gh }).open(ghRequest(), START);
+    const result = runGateCheck({ runsRoot, now: START + MIN, ghRunner: gh });
+    expect(result.still_open).toBe(1);
+    expect(result.diagnoses).toEqual([{ run_id: RUN, activation_id: "ci-act0", diagnosis: "gh call failed" }]);
+    expect(renderGateCheck(result)).toContain("open, check failed: run run-gate-cli, activation ci-act0: gh call failed");
+  });
+});
+
+describe("omc gate check reports failed and expired graph gates", () => {
+  it("lists a closed pull request and a passed deadline with their run and activation", () => {
+    const runsRoot = makeRunsRoot();
+    const closed: GhRunner = () => ({ status: 0, stdout: JSON.stringify({ state: "CLOSED", mergedAt: null }), stderr: "" });
+    const prompter = createGatePrompter({ runsRoot, runId: RUN, ghRunner: closed });
+    prompter.open({ ...ghRequest(), activation_id: "pr-act0", gate: { type: "gh_pr", number: 7 } }, START);
+    prompter.open({ ...timerRequest(), timeout_ms: 5 * MIN }, START);
+    const result = runGateCheck({ runsRoot, now: START + 6 * MIN, ghRunner: closed });
+    expect(result.satisfied).toEqual([]);
+    expect(result.failed).toEqual([{ run_id: RUN, activation_id: "pr-act0" }]);
+    expect(result.expired).toEqual([{ run_id: RUN, activation_id: "wait-act0" }]);
+    const text = renderGateCheck(result);
+    expect(text).toContain("failed: run run-gate-cli, activation pr-act0");
+    expect(text).toContain("expired: run run-gate-cli, activation wait-act0");
+  });
+});
+
+describe("omc gate check --tasks keeps the stored state when gh cannot answer", () => {
+  it("does not reopen a satisfied or a failed gate after a failed gh call", () => {
+    const runsRoot = makeRunsRoot();
+    const tasksFile = join(runsRoot, "list.json");
+    writeFileSync(
+      tasksFile,
+      JSON.stringify({
+        items: [
+          { content: "Merge the pull request", status: "pending", gate: { type: "gh_pr", number: 7 } },
+          { content: "Wait for the run", status: "pending", gate: { type: "gh_run", id: "42" } },
+        ],
+      }),
+    );
+    let pr = { status: 0 as number | null, stdout: JSON.stringify({ state: "MERGED", mergedAt: "2026-12-18T10:00:00Z" }), stderr: "" };
+    let run = { status: 0 as number | null, stdout: JSON.stringify({ status: "completed", conclusion: "failure" }), stderr: "" };
+    const gh: GhRunner = (args) => (args[0] === "pr" ? pr : run);
+    const first = runGateCheck({ runsRoot, now: START, ghRunner: gh, tasksFile });
+    expect(first.tasks).toEqual({ file: tasksFile, satisfied: 1, open: 1 });
+
+    pr = { status: null, stdout: "", stderr: "" };
+    run = { status: 1, stdout: "", stderr: "boom" };
+    const second = runGateCheck({ runsRoot, now: START, ghRunner: gh, tasksFile });
+    expect(second.tasks).toEqual({ file: tasksFile, satisfied: 1, open: 1 });
+    const saved = JSON.parse(readFileSync(tasksFile, "utf8"));
+    expect(saved.items[0].gate.state).toBe("satisfied");
+    expect(saved.items[1].gate.state).toBe("failed");
   });
 });
 

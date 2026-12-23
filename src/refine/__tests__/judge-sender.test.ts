@@ -22,7 +22,9 @@ afterEach(() => {
 // A stand-in for the omc entry point that askWithOmc runs (process.argv[1]). Its body is the script after `fs` is loaded.
 function fakeOmc(body: string): string {
   const script = join(root, `fake-omc-${Math.random().toString(36).slice(2)}.cjs`);
-  writeFileSync(script, `const fs = require('node:fs');\n${body}\n`);
+  // The stand-in is the call askWithOmc makes: `ask <provider> --read-only --prompt <prompt>` with the sidecar flag set. Any other call fails.
+  const guard = "if (process.argv[2] !== 'ask' || process.argv[4] !== '--read-only' || process.argv[5] !== '--prompt' || process.env.OMC_ASK_ARTIFACT_JSON !== '1') process.exit(3);";
+  writeFileSync(script, `const fs = require('node:fs');\n${guard}\n${body}\n`);
   return script;
 }
 

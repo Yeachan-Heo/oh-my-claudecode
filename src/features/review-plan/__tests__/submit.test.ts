@@ -14,6 +14,7 @@ const HEAD = 'a'.repeat(40);
 const OTHER_HEAD = 'b'.repeat(40);
 const NEW_REVIEW_ID = 6;
 const BOT = 'omc-bot';
+const REPORT = '## Review\n\nOne finding below.';
 
 const ledger = (round: number, head: string): string => `<!-- omc-review-ledger {"round":${round},"head":"${head}"} -->`;
 
@@ -29,6 +30,10 @@ interface Hub {
   threads: unknown[];
   /** Pages of review threads; the cursor of page n is `n`. When absent, `threads` is the only page. */
   threadPages?: Array<{ nodes: unknown[]; hasNextPage: boolean; endCursor: string | null }>;
+  /** Files of the pull request; when absent, the pull request has the one file src/a.ts. */
+  prFiles?: Array<{ filename: string; previous_filename?: string }>;
+  /** The account read (GET /user) is refused, as with the token of a GitHub App installation. */
+  userFails?: boolean;
   postStatus: number;
   dismissStatus: number;
 }
@@ -43,7 +48,11 @@ function fakeGh(hub: Hub, calls: Call[]): GhRunner {
     calls.push({ args, input });
     const key = args.join(' ');
     if (key === `api repos/${REPO}/pulls/${PR}`) return reply(0, JSON.stringify({ head: { sha: HEAD } }));
-    if (key === 'api user') return reply(0, JSON.stringify({ login: BOT }));
+    if (key === 'api user') {
+      return hub.userFails
+        ? reply(1, '', 'HTTP 403: Resource not accessible by integration')
+        : reply(0, JSON.stringify({ login: BOT }));
+    }
     const reviewsPath = `api repos/${REPO}/pulls/${PR}/reviews?per_page=100&page=`;
     if (key.startsWith(reviewsPath)) {
       const pages = hub.reviewPages ?? [hub.reviews];
@@ -55,6 +64,11 @@ function fakeGh(hub: Hub, calls: Call[]): GhRunner {
       const page = pages[cursor === undefined ? 0 : Number(cursor.slice('cursor='.length))];
       const reviewThreads = { pageInfo: { hasNextPage: page.hasNextPage, endCursor: page.endCursor }, nodes: page.nodes };
       return reply(0, JSON.stringify({ data: { repository: { pullRequest: { reviewThreads } } } }));
+    }
+    const filesPath = `api repos/${REPO}/pulls/${PR}/files?per_page=100&page=`;
+    if (key.startsWith(filesPath)) {
+      const page = Number(key.slice(filesPath.length));
+      return reply(0, JSON.stringify(page === 1 ? (hub.prFiles ?? [{ filename: 'src/a.ts' }]) : []));
     }
     if (key === `api --method POST repos/${REPO}/pulls/${PR}/reviews --input -`) {
       return hub.postStatus === 0 ? reply(0, JSON.stringify({ id: NEW_REVIEW_ID })) : reply(1, '', 'HTTP 422: Unprocessable');
@@ -90,8 +104,13 @@ interface RunInput {
   verdict?: 'APPROVE' | 'COMMENT' | 'REQUEST CHANGES';
   planHead?: string;
   uncovered?: string[];
+  planFiles?: string[];
+  excluded?: string[];
   round?: number;
   dryRun?: boolean;
+  calls?: Call[];
+  /** The head that the saved review names; null for a review that names none. */
+  reviewHead?: string | null;
 }
 
 interface Run {
@@ -105,7 +124,14 @@ let reportFile: string;
 let artifactFile: string;
 let planFile: string;
 
-async function writeFixtures(verdict: 'APPROVE' | 'COMMENT' | 'REQUEST CHANGES', planHead: string, uncovered: string[]): Promise<void> {
+async function writeFixtures(
+  verdict: 'APPROVE' | 'COMMENT' | 'REQUEST CHANGES',
+  planHead: string,
+  uncovered: string[],
+  planFiles: string[] = ['src/a.ts'],
+  excluded: string[] = [],
+  reviewHead: string | null = HEAD,
+): Promise<void> {
   reportFile = join(dir, 'report.md');
   artifactFile = join(dir, 'sess-1.json');
   planFile = join(dir, 'plan.json');
@@ -128,20 +154,35 @@ async function writeFixtures(verdict: 'APPROVE' | 'COMMENT' | 'REQUEST CHANGES',
       reviewId: 'sess-1',
       updatedAt: '2026-12-18T00:00:00.000Z',
       verdict,
+      ...(reviewHead === null ? {} : { headSha: reviewHead }),
       openQuestions: [],
       findings: [finding],
       reportPath: reportFile,
     }),
   );
+  const units = planFiles.length === 0 ? [] : [{ name: 'unit-1', files: planFiles, changedLines: 1 }];
   await writeFile(
     planFile,
-    JSON.stringify({ head: planHead, units: [], excluded: [], uncovered, wrapperSignal: false }),
+    JSON.stringify({
+      head: planHead,
+      units,
+      excluded: excluded.map((path) => ({ path, reason: 'lockfile' })),
+      uncovered,
+      wrapperSignal: false,
+    }),
   );
 }
 
 async function run(input: RunInput = {}): Promise<Run> {
-  await writeFixtures(input.verdict ?? 'COMMENT', input.planHead ?? HEAD, input.uncovered ?? []);
-  const calls: Call[] = [];
+  await writeFixtures(
+    input.verdict ?? 'COMMENT',
+    input.planHead ?? HEAD,
+    input.uncovered ?? [],
+    input.planFiles,
+    input.excluded,
+    input.reviewHead === undefined ? HEAD : input.reviewHead,
+  );
+  const calls: Call[] = input.calls ?? [];
   const warnings: string[] = [];
   const options: SubmitOptions = {
     repo: REPO,
@@ -149,7 +190,7 @@ async function run(input: RunInput = {}): Promise<Run> {
     artifactFile,
     planFile,
     cwd: dir,
-    round: input.round ?? 2,
+    round: input.round,
     dryRun: input.dryRun ?? false,
     gh: fakeGh(input.hub ?? hubWith(), calls),
     warn: (message) => warnings.push(message),
@@ -207,11 +248,70 @@ describe('omc review submit', () => {
     expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
   });
 
-  it('dismisses nothing and reports unproven coverage when the plan is for another head', async () => {
-    const { result, calls } = await run({ planHead: OTHER_HEAD });
+  it.each([false, true])('refuses a plan for another head before anything is posted (dry-run %s)', async (dryRun) => {
+    const calls: Call[] = [];
+
+    await expect(run({ planHead: OTHER_HEAD, dryRun, calls })).rejects.toThrow(/the plan is for/);
+    expect(callsMatching(calls, '--method POST')).toHaveLength(0);
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it.each([false, true])('refuses a review that names another head, though the plan is for the head (dry-run %s)', async (dryRun) => {
+    const calls: Call[] = [];
+
+    await expect(run({ reviewHead: OTHER_HEAD, dryRun, calls })).rejects.toThrow(/repeat the review on the head/);
+    expect(callsMatching(calls, '--method POST')).toHaveLength(0);
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it.each([false, true])('refuses a review that names no head before anything is posted (dry-run %s)', async (dryRun) => {
+    const calls: Call[] = [];
+
+    await expect(run({ reviewHead: null, dryRun, calls })).rejects.toThrow(/does not name its head/);
+    expect(callsMatching(calls, '--method POST')).toHaveLength(0);
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it('publishes with a warning when the account cannot be read, and reuses and dismisses nothing', async () => {
+    const posted = review(8, 'COMMENTED', BOT, `${REPORT}\n\n${ledger(2, HEAD)}`);
+    const { result, calls, warnings } = await run({ hub: hubWith({ reviews: [R1, posted], userFails: true }) });
+
+    expect(result).toMatchObject({ posted: true, reused: false, reviewId: NEW_REVIEW_ID, event: 'COMMENT', staleReviewsDismissed: 0 });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('403');
+    expect(callsMatching(calls, '--method POST')).toHaveLength(1);
+    expect(JSON.parse(callsMatching(calls, '--method POST')[0].input ?? '{}').body.endsWith(`\n\n${ledger(1, HEAD)}`)).toBe(true);
+    expect(callsMatching(calls, `pulls/${PR}/reviews?`)).toHaveLength(0);
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it('dismisses nothing and reports unproven coverage when the plan has no units', async () => {
+    const { result, calls } = await run({ planFiles: [] });
 
     expect(result).toMatchObject({ posted: true, coverage: 'unproven', staleReviewsDismissed: 0 });
     expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it('dismisses nothing when a file of the pull request is not in the plan', async () => {
+    const hub = hubWith({ prFiles: [{ filename: 'src/a.ts' }, { filename: 'src/b.ts' }] });
+    const { result, calls } = await run({ hub });
+
+    expect(result).toMatchObject({ posted: true, coverage: 'unproven', staleReviewsDismissed: 0 });
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it('counts a file of the pull request that the plan excludes as covered', async () => {
+    const hub = hubWith({ prFiles: [{ filename: 'src/a.ts' }, { filename: 'package-lock.json' }] });
+    const { result } = await run({ hub, excluded: ['package-lock.json'] });
+
+    expect(result).toMatchObject({ coverage: 'proven', staleReviewsDismissed: 1 });
+  });
+
+  it('needs both sides of a renamed file in the plan', async () => {
+    const hub = hubWith({ prFiles: [{ filename: 'src/new.ts', previous_filename: 'src/a.ts' }] });
+    const { result } = await run({ hub, planFiles: ['src/new.ts'] });
+
+    expect(result).toMatchObject({ coverage: 'unproven', staleReviewsDismissed: 0 });
   });
 
   it('dismisses nothing and reports unproven coverage when the plan leaves files uncovered', async () => {
@@ -222,10 +322,11 @@ describe('omc review submit', () => {
   });
 
   it('dismisses nothing while the account has one own open thread', async () => {
-    const { result, calls } = await run({ hub: hubWith({ threads: [ownOpenThread] }) });
+    const { result, calls, warnings } = await run({ hub: hubWith({ threads: [ownOpenThread] }) });
 
     expect(result).toMatchObject({ posted: true, staleReviewsDismissed: 0, staleReviewDismissalFailures: 0 });
     expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+    expect(warnings.join('\n')).toContain('open review thread');
   });
 
   it('keeps the posted review and counts the failure when a dismissal is refused', async () => {
@@ -280,6 +381,67 @@ describe('omc review submit', () => {
     expect(result).toMatchObject({ posted: true, staleReviewsDismissed: 0, staleReviewDismissalFailures: 0 });
     expect(callsMatching(calls, 'cursor=1')).toHaveLength(1);
     expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it('reuses the review that the account already posted on this head and posts nothing', async () => {
+    const posted = review(8, 'COMMENTED', BOT, `${REPORT}\n\n${ledger(2, HEAD)}`);
+    const { result, calls } = await run({ hub: hubWith({ reviews: [R1, R2, R3, R4, posted] }) });
+
+    expect(result).toMatchObject({ posted: false, reused: true, reviewId: 8, staleReviewsDismissed: 1 });
+    expect(callsMatching(calls, '--method POST')).toHaveLength(0);
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(1);
+  });
+
+  it('reuses a REQUEST CHANGES review that is still the verdict on this head', async () => {
+    const posted = review(8, 'CHANGES_REQUESTED', BOT, `${REPORT}\n\n${ledger(2, HEAD)}`);
+    const { result, calls } = await run({ verdict: 'REQUEST CHANGES', hub: hubWith({ reviews: [posted] }) });
+
+    expect(result).toMatchObject({ posted: false, reused: true, reviewId: 8, event: 'REQUEST_CHANGES' });
+    expect(callsMatching(calls, '--method POST')).toHaveLength(0);
+  });
+
+  it('posts an APPROVE review when the posted REQUEST CHANGES review on this head has the same report', async () => {
+    const posted = review(8, 'CHANGES_REQUESTED', BOT, `${REPORT}\n\n${ledger(2, HEAD)}`);
+    const { result, calls } = await run({ verdict: 'APPROVE', hub: hubWith({ reviews: [posted] }) });
+
+    expect(result).toMatchObject({ posted: true, reused: false, reviewId: NEW_REVIEW_ID, event: 'APPROVE' });
+    expect(callsMatching(calls, '--method POST')).toHaveLength(1);
+    expect(JSON.parse(callsMatching(calls, '--method POST')[0].input ?? '{}')).toMatchObject({ event: 'APPROVE' });
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it('does not reuse a pending draft with the same report', async () => {
+    const draft = review(8, 'PENDING', BOT, `${REPORT}\n\n${ledger(2, HEAD)}`);
+    const { result, calls } = await run({ hub: hubWith({ reviews: [R1, draft] }) });
+
+    expect(result).toMatchObject({ posted: true, reused: false, reviewId: NEW_REVIEW_ID });
+    expect(callsMatching(calls, '--method POST')).toHaveLength(1);
+  });
+
+  it('takes the round after the highest round of the own reviews when none is given', async () => {
+    const earlier = review(4, 'COMMENTED', BOT, `Earlier review.\n\n${ledger(4, OTHER_HEAD)}`);
+    const { calls } = await run({ hub: hubWith({ reviews: [R1, earlier] }) });
+    const [post] = callsMatching(calls, '--method POST');
+
+    expect(JSON.parse(post.input ?? '{}').body.endsWith(`\n\n${ledger(5, HEAD)}`)).toBe(true);
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(1);
+  });
+
+  it('takes the round of the reused review when no round is given', async () => {
+    const posted = review(8, 'COMMENTED', BOT, `${REPORT}\n\n${ledger(2, HEAD)}`);
+    const { result, calls } = await run({ hub: hubWith({ reviews: [R1, R2, R3, R4, posted] }) });
+
+    expect(result).toMatchObject({ posted: false, reused: true, reviewId: 8 });
+    expect(callsMatching(calls, '--method PUT').map((call) => JSON.parse(call.input ?? '{}'))).toEqual([
+      { message: `Superseded by round 2 review at ${HEAD.slice(0, 7)}: 0 blocking findings remain.` },
+    ]);
+  });
+
+  it('uses the round given on the command line', async () => {
+    const { calls } = await run({ round: 4 });
+    const [post] = callsMatching(calls, '--method POST');
+
+    expect(JSON.parse(post.input ?? '{}').body.endsWith(`\n\n${ledger(4, HEAD)}`)).toBe(true);
   });
 
   it('posts an APPROVE review and dismisses nothing', async () => {
