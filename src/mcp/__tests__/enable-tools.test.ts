@@ -81,6 +81,7 @@ const BUDGET_BYTES: Record<string, number> = {
   hindsight: 1200,
   research: 3100,
   ssh: 1900,
+  remote: 1900,
   image: 2600,
   path: 3000,
   geoip: 600,
@@ -169,7 +170,6 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
   const GROUPS_WITHOUT_TOOLS = [
-    'conflict',
     'image',
   ];
   const toolsOfGroup = (group: string) =>
