@@ -70,6 +70,7 @@ describe('observation source of the mem index', () => {
 
     indexMemSources(store, root);
 
+    expect(searchMem(store, root, { query: 'start' })).toHaveLength(1);
     expect(searchMem(store, root, { query: 'auth', kind: 'observation' })).toEqual([]);
   });
 

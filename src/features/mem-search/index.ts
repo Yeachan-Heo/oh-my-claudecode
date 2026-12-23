@@ -28,6 +28,7 @@ import {
   closeEvents,
   eventsDbPath,
   observationRows,
+  observationsOn,
   openEventsFile,
   summaryRows,
   type EventsDb,
@@ -218,7 +219,7 @@ export function indexMemSources(store: FtsStore | null, projectRoot: string): nu
     if (!TRANSCRIPT_TARGETS.has(target.sourceType)) continue;
     added += indexReference(store, kind, target.filePath, () => readTranscript(target.filePath, roots));
   }
-  const events = process.env.OMC_OBSERVATIONS === '1' ? eventsDbPath(getOmcRoot(projectRoot)) : null;
+  const events = observationsOn(process.env) ? eventsDbPath(getOmcRoot(projectRoot)) : null;
   if (events !== null && existsSync(events)) {
     added += indexReference(store, 'observation', events, () => readEvents(events, observationMemRows));
     added += indexReference(store, 'summary', events, () => readEvents(events, summaryMemRows));
