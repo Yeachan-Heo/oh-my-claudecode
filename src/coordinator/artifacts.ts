@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { appendCoordinatorEvent } from '../../scripts/lib/coordinator-events.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
-import { getOmcRoot, getProjectOmcDir, getWorktreeRoot } from '../lib/worktree-paths.js';
+import { findWorkspaceRoot, getOmcRoot, getProjectOmcDir, getWorktreeRoot } from '../lib/worktree-paths.js';
 import { CoordinatorError } from './envelope.js';
 import { readAllEvents } from './events.js';
 import { entryOf } from './turns.js';
@@ -24,11 +24,13 @@ function sessionCwd(key: string, fallback: string): string {
 
 /**
  * OMC root (the directory holding artifacts and plans) of a session that runs in `dir`. In a repository it is the OMC root of
- * the worktree; outside one the directory is its own root, so another checkout's artifacts are never read in its place.
+ * the worktree. Outside one it is the root getOmcRoot gives when OMC_STATE_DIR or a workspace marker applies, where the session
+ * keeps its state; otherwise the directory is its own root, so another checkout's artifacts are never read in its place.
  */
 export function omcRootOf(dir: string): string {
   const worktree = getWorktreeRoot(dir);
-  return worktree ? getOmcRoot(worktree) : getProjectOmcDir(dir);
+  if (worktree) return getOmcRoot(worktree);
+  return (process.env.OMC_STATE_DIR || findWorkspaceRoot(dir)) ? getOmcRoot(dir) : getProjectOmcDir(dir);
 }
 
 function rootOf(key: string, fallback: string): string {

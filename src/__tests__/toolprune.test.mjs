@@ -432,7 +432,7 @@ describe('applyTools and restoreTools', () => {
       }
       writeFileSync(settingsPath, JSON.stringify({ model: 'opus', permissions: { deny: ['WebSearch'] } }));
 
-      restoreTools(repo);
+      restoreTools([repo]);
 
       expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebSearch']);
     });

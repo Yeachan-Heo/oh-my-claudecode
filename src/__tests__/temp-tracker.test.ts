@@ -122,6 +122,20 @@ describe('tracking state is written under the session lock', () => {
   }, 30000);
 });
 
+describe('markTempRewrite on a file that left the tracked scope', () => {
+  it('clears the mark of the row instead of throwing once the folder of the file holds a git repository', () => {
+    const file = makeFile('test_left_scope.py');
+    expect(trackTempFile({ stateDir, sessionId: 'scope', filePath: file })).toBe(true);
+    markTempRewrite({ stateDir, sessionId: 'scope', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'u1' });
+    expect(entriesOf('scope').map((entry) => entry.rewriteTag)).toEqual(['u1']);
+    initProject(join(root, 'work'));
+
+    markTempRewrite({ stateDir, sessionId: 'scope', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'u2' });
+
+    expect(entriesOf('scope').map((entry) => entry.rewriteTag)).toEqual([undefined]);
+  });
+});
+
 /** Writes the session file of `sessionId` with the given rows and an ended mark, as a previous session end would. */
 function writeTempTrackedRows(sessionId: string, entries: TempEntry[], endedAt: string): void {
   writeTempTracked(sessionFile(sessionId), { endedAt, entries });
