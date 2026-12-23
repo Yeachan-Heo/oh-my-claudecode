@@ -47,6 +47,7 @@ import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
 import { resolveHostBashSessionId } from "../lib/session-id.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
 import {
+  isTeamRoutingEnabled,
   loadTeamRoutingState,
   workerProfile,
   type TeamRoutingState,
@@ -8316,6 +8317,8 @@ export async function startTeamV2(
   config: StartTeamV2Config,
 ): Promise<TeamRuntimeV2> {
   const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
+  // Decided once at team start and stored in the team config: worker processes never receive OMC_TEAM_TRACK_RECORD.
+  const trackRecordEnabled = isTeamRoutingEnabled();
   const plan = resolveTeamStartupPlan(config, {
     pluginConfig: pluginCfg,
     env: process.env,
@@ -8715,6 +8718,7 @@ export async function startTeamV2(
       workspace_mode: workspaceMode,
       worktree_mode: worktreeMode,
       ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
+      track_record_enabled: trackRecordEnabled,
       lifecycle_state: "starting",
       service_descriptor: config.autoMerge
         ? {
@@ -8784,6 +8788,7 @@ export async function startTeamV2(
       workspace_mode: teamConfig.workspace_mode,
       worktree_mode: teamConfig.worktree_mode,
       ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
+      track_record_enabled: teamConfig.track_record_enabled,
       leader_pane_id: leaderPaneId,
       hud_pane_id: null,
       resize_hook_name: null,

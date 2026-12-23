@@ -83,7 +83,6 @@ import {
 } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
 import { workerWorktreeHead } from './git-worktree.js';
-import { isTeamRoutingEnabled } from './routing-state.js';
 import { recordTrackRecordOutcome, trackRecordKey } from './track-record.js';
 
 // Re-export types for consumers
@@ -381,6 +380,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     workspace_mode: manifest.workspace_mode,
     worktree_mode: manifest.worktree_mode,
     ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
+    ...(manifest.track_record_enabled !== undefined ? { track_record_enabled: manifest.track_record_enabled } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,
     resize_hook_name: manifest.resize_hook_name,
@@ -795,9 +795,10 @@ export async function teamTransitionTaskStatus(
     appendTeamEvent: teamAppendEvent,
     markTaskCompleted: teamMarkTaskCompleted,
     recordOutcome: async ({ owner, outcome, durationMs }) => {
-      if (!isTeamRoutingEnabled()) return;
+      // The switch is decided at team start and stored in the config: worker processes never get OMC_TEAM_TRACK_RECORD.
       const config = await teamReadConfig(teamName, cwd);
-      const worker = config?.workers.find((candidate) => candidate.name === owner);
+      if (!config || config.track_record_enabled !== true) return;
+      const worker = config.workers.find((candidate) => candidate.name === owner);
       if (!worker?.worker_cli) return;
       await recordTrackRecordOutcome(cwd, trackRecordKey(worker.worker_cli, worker.role), { kind: outcome, durationMs });
     },
