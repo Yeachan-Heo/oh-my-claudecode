@@ -3542,20 +3542,34 @@ const STORE_MAX_DEPTH = 8;
 function runsBaselineStore(src, depth = 0) {
   if (depth > STORE_MAX_DEPTH) return /hook-integrity\s+store/.test(src);
   const { tokens, heredocs, errors } = tokenizeBash(src);
-  if (errors.length) return src.includes('hook-integrity');
+  // Text the tokenizer cannot read is refused only when it names the store or the baseline directory: a commit message with an apostrophe
+  // names the checker and is no store.
+  if (errors.length) return /hook-integrity\s+store|hook-integrity[\\/]/.test(src);
   const words = [];
   const texts = heredocs.map((h) => h.body ?? '');
+  // The word after a redirection operator is its target, not an argument: `omc hook-integrity >/tmp/x store` runs the store. A here-document's
+  // delimiter is in the token itself (target), not in the token list.
   const collect = (list) => {
+    let redirTarget = false;
     for (const token of list) {
-      if (token.type !== 'word') continue;
+      if (token.type === 'redir') {
+        redirTarget = token.target === undefined;
+        continue;
+      }
+      if (token.type !== 'word') {
+        redirTarget = false;
+        continue;
+      }
       const text = bashWordText(token.parts);
-      words.push(text);
+      if (!redirTarget) words.push(text);
+      redirTarget = false;
       if (text.includes('hook-integrity') && text !== src) texts.push(text);
       for (const inner of subLists(token.parts)) collect(inner);
     }
   };
   collect(tokens);
-  if (/(?:^|\s)hook-integrity\s+(?:store|\u0000)(?=\s|$)/.test(words.join(' '))) return true;
+  // An unreadable word (NUL) after the name counts only after omc: `grep -rn hook-integrity "$DIR"` is a search, not a store.
+  if (/(?:^|\s)hook-integrity\s+store(?=\s|$)|\bomc\s+hook-integrity\s+\u0000(?=\s|$)/.test(words.join(' '))) return true;
   return texts.some((text) => text !== src && runsBaselineStore(text, depth + 1));
 }
 

@@ -1143,11 +1143,24 @@ function startHookTiming(targetPath, args) {
 // Returns null when the hook runs. A tampered hook gives one of two outcomes: under warn a
 // stderr line and the hook still runs; under enforce a PreToolUse hook is refused with a permission decision, and any other hook is
 // skipped with a systemMessage. A failed check runs the hook (fail-open).
-// The checker (scripts/lib/hook-integrity.mjs) is loaded by the gate from the tree it checks, so run.cjs compares it with the baseline first.
-// A symbolic link or a changed checker gives the file's relative path (Tampered); a missing baseline entry gives no verdict (NoBaseline).
+// The gate imports the checker (scripts/lib/hook-integrity.mjs) and every relative module it imports before it checks anything, so run.cjs
+// compares that import closure with the baseline first. A symbolic link, a non-regular file or a changed file gives its plugin-relative path
+// (Tampered); a missing baseline entry gives no verdict (NoBaseline). The source of each module is read, never run.
 const CHECKER_REL = 'scripts/lib/hook-integrity.mjs';
+// A relative module specifier: `from './x.mjs'`, `import './x.mjs'` or `import('./x.mjs')`.
+const RELATIVE_SPECIFIER_RE = /\b(?:from|import)\s*\(?\s*['"](\.\.?\/[^'"\n]+)['"]/g;
 
-function checkerTampered(pluginRoot) {
+// The version of the plugin manifest, '' when it is missing or unreadable (the checker reads it the same way).
+function manifestVersion(pluginRoot) {
+  try {
+    const manifest = JSON.parse(readFileSync(join(pluginRoot, '.claude-plugin', 'plugin.json'), 'utf8'));
+    return typeof manifest?.version === 'string' ? manifest.version : '';
+  } catch {
+    return '';
+  }
+}
+
+function closureTampered(pluginRoot) {
   const checker = join(__dirname, 'lib', 'hook-integrity.mjs');
   let stat;
   try { stat = lstatSync(checker); } catch { return null; }
@@ -1161,12 +1174,30 @@ function checkerTampered(pluginRoot) {
     // The record and the version rule mirror baselinePath and loadPattern of scripts/lib/hook-integrity.mjs.
     const key = createHash('sha256').update(realpathSync(pluginRoot)).digest('hex').slice(0, 16);
     const record = JSON.parse(readFileSync(join(probe.stdout, 'hook-integrity', `${key}.json`), 'utf8'));
-    const manifest = JSON.parse(readFileSync(join(pluginRoot, '.claude-plugin', 'plugin.json'), 'utf8'));
-    const version = typeof manifest?.version === 'string' ? manifest.version : '';
+    const version = manifestVersion(pluginRoot);
     if (version && record?.version !== version) return null;
-    const expected = record?.files?.[CHECKER_REL];
-    if (typeof expected !== 'string') return null;
-    return createHash('sha256').update(readFileSync(checker)).digest('hex') === expected ? null : CHECKER_REL;
+    const expected = record?.files ?? {};
+    if (typeof expected[CHECKER_REL] !== 'string') return null;
+    const queue = [CHECKER_REL];
+    const seen = new Set(queue);
+    while (queue.length) {
+      const rel = queue.shift();
+      if (rel.startsWith('../')) return rel;
+      const abs = join(pluginRoot, ...rel.split('/'));
+      let file;
+      try { file = lstatSync(abs); } catch { continue; } // a missing module fails its import, and the gate then gives no verdict
+      if (!file.isFile()) return rel;
+      const bytes = readFileSync(abs);
+      if (typeof expected[rel] === 'string' && createHash('sha256').update(bytes).digest('hex') !== expected[rel]) return rel;
+      for (const match of bytes.toString('utf8').matchAll(RELATIVE_SPECIFIER_RE)) {
+        const next = path.relative(pluginRoot, join(dirname(abs), match[1])).split(path.sep).join('/');
+        if (!seen.has(next)) {
+          seen.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return null;
   } catch {
     return null;
   }
@@ -1201,7 +1232,7 @@ function hookIntegrityOutcome(entryPath) {
   const mode = String(process.env.OMC_HOOK_INTEGRITY ?? '').trim();
   if (mode !== 'warn' && mode !== 'enforce') return null;
   const pluginRoot = dirname(dirname(entryPath));
-  const tampered = checkerTampered(pluginRoot);
+  const tampered = closureTampered(pluginRoot);
   const verdict = tampered
     ? { state: 'Tampered', tampered, event: hookEventOf(pluginRoot, entryPath) }
     : gateVerdict(pluginRoot, entryPath);

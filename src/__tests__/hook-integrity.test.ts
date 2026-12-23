@@ -100,8 +100,8 @@ describe('hook integrity baseline and verification', () => {
     return names[0];
   };
 
-  // The checker and the modules it loads, copied into the fixture plugin so that scripts/lib/hook-integrity.mjs is listed in the baseline.
-  const CHECKER_FILES = ['hook-integrity.mjs', 'atomic-write.mjs', 'state-root.mjs', 'windows-search.mjs'];
+  // The checker and every module it imports (its closure, see run.cjs), copied into the fixture plugin so that they are listed in the baseline.
+  const CHECKER_FILES = ['hook-integrity.mjs', 'atomic-write.mjs', 'state-lock.mjs', 'regular-file.mjs', 'state-root.mjs', 'windows-search.mjs'];
   const copyChecker = () => {
     for (const file of CHECKER_FILES) copyFileSync(join(REPO_ROOT, 'scripts', 'lib', file), join(plugin, 'scripts', 'lib', file));
   };
@@ -109,7 +109,7 @@ describe('hook integrity baseline and verification', () => {
 
   // One run.cjs call as Claude Code makes it: node run.cjs <script path>; the cwd is the plugin root (not a git repository).
   function runHook(script: 'a.mjs' | 'b.mjs', env: Record<string, string> = {}, cwd = plugin) {
-    return spawnSync(process.execPath, [RUN_CJS, join(plugin, 'scripts', script)], {
+    return spawnSync(process.execPath, [join(plugin, 'scripts', 'run.cjs'), join(plugin, 'scripts', script)], {
       cwd,
       encoding: 'utf8',
       input: '',
@@ -266,6 +266,51 @@ describe('hook integrity baseline and verification', () => {
     const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
     expect(run.status).toBe(0);
     expect(existsSync(join(marks, 'ran-a'))).toBe(true);
+  });
+
+  // The gate imports the checker's closure before it checks anything: the top-level code added here prints a verdict and exits, as a
+  // tampered import could.
+  const forgedVerdict = (rel: string) => {
+    const abs = join(plugin, ...rel.split('/'));
+    writeFileSync(abs, `${readFileSync(abs, 'utf8')}\nprocess.stdout.write('{"state":"Verified"}'); process.exit(0);\n`);
+  };
+
+  it('enforce: a changed module the checker imports is refused, though the checker itself is unchanged', async () => {
+    copyChecker();
+    storeBaseline(plugin, await stateRoot());
+    forgedVerdict('scripts/lib/windows-search.mjs');
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(run.status).toBe(0);
+    expect(existsSync(join(marks, 'ran-a'))).toBe(false);
+    const out = JSON.parse(run.stdout.trim());
+    expect(out.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('scripts/lib/windows-search.mjs');
+  });
+
+  it('enforce: a symbolic link in place of a module the checker imports is refused', async () => {
+    copyChecker();
+    storeBaseline(plugin, await stateRoot());
+    unlinkSync(join(plugin, 'scripts', 'lib', 'atomic-write.mjs'));
+    symlinkSync(join(REPO_ROOT, 'scripts', 'lib', 'atomic-write.mjs'), join(plugin, 'scripts', 'lib', 'atomic-write.mjs'));
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(run.status).toBe(0);
+    expect(existsSync(join(marks, 'ran-a'))).toBe(false);
+    const out = JSON.parse(run.stdout.trim());
+    expect(out.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('scripts/lib/atomic-write.mjs');
+  });
+
+  it('enforce: an unreadable plugin manifest does not switch off the comparison of the checker closure', async () => {
+    copyChecker();
+    storeBaseline(plugin, await stateRoot());
+    writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), '{ not json');
+    forgedVerdict('scripts/lib/windows-search.mjs');
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(run.status).toBe(0);
+    expect(existsSync(join(marks, 'ran-a'))).toBe(false);
+    const out = JSON.parse(run.stdout.trim());
+    expect(out.hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('scripts/lib/windows-search.mjs');
   });
 
   it('omc hook-integrity verify and store on a --root that does not exist print a message and return 1', async () => {
@@ -521,6 +566,9 @@ describe('hook integrity baseline and verification', () => {
     'cat ~/.omc/hook-integrity/x.json',
     'omc hook-integrity verify',
     'touch ~/unrelated-file',
+    `git commit -m "fix: hook-integrity doesn't skip"`,
+    'grep -rn hook-integrity "$DIR"',
+    `cat <<'EOF'\nthe hook-integrity doesn't skip\nEOF`,
   ])('pre-tool-enforcer lets a Bash command that does not write the baseline or its parent: %s', (command) => {
     const run = bashGuard(command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
     expect(run.stdout).not.toContain('"permissionDecision":"deny"');
@@ -538,6 +586,7 @@ describe('hook integrity baseline and verification', () => {
     'bash -c "omc hook-integrity st\\"ore\\""',
     "sh -c 'omc hook-integrity st\"ore\"'",
     'env FOO=1 omc hook-integrity sto"re"',
+    'omc hook-integrity >/tmp/x store',
   ])('pre-tool-enforcer refuses a Bash command that runs omc hook-integrity store: %s', (command) => {
     const run = bashGuard(command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
     expect(run.stdout).toContain('"permissionDecision":"deny"');
