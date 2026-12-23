@@ -1112,11 +1112,12 @@ describe('git-guardrails hook', () => {
     expect(result.code).toBe(2);
   });
 
-  it('refuses a commit under xargs with a message to run git commit as its own command, not through xargs', async () => {
+  it('refuses a commit under xargs with a message to run it as its own command, not through xargs', async () => {
     const result = await runHook('echo --no-verify | xargs git commit -m msg', enabled);
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('blocked "git commit --no-verify"');
-    expect(result.stderr).toContain('Run git commit as its own command, not through xargs');
+    expect(result.stderr).toContain('Run the commit without --no-verify or -n');
+    expect(result.stderr).toContain('Run it as its own command, not through xargs');
   });
 
   // The body of a here-document that a shell runs is read with the variables of the text, so an alias the text exports is read in it.
