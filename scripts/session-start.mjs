@@ -14,6 +14,7 @@ import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
+import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 import { markMediaJobsDelivered } from './lib/media-jobs.mjs';
@@ -24,7 +25,8 @@ import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
 import { escalationStartContext } from './lib/escalation-start.mjs';
-import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
+import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
+import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
@@ -54,7 +56,8 @@ import { batchDeliver } from './lib/batch-deliver.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
-const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
+// The 2 s registry poll plus the 1.5 s telemetry flush must fit; the hook's own 5 s budget never covers either.
+const REFRESH_UPDATE_CACHE_DEADLINE_MS = 4500;
 // Detached star-reminder check: argv flag. The gh call inside has its own 10 s limit.
 const CHECK_STAR_REMINDER_FLAG = '--check-star-reminder';
 // Detached MCP health refresh: argv flag, then the project directory.
@@ -409,8 +412,7 @@ function hasActiveOlderPluginRoot(lifetimeDeadline = Infinity) {
 
 function resolveSessionPluginOccupancy(deadline) {
   if (!process.env.CLAUDE_PLUGIN_ROOT) return null;
-  const configuredOwnerPid = Number(process.env.OMC_SESSION_OWNER_PID);
-  const ownerPid = Number.isSafeInteger(configuredOwnerPid) && configuredOwnerPid > 1 ? configuredOwnerPid : process.ppid;
+  const ownerPid = resolveHostPid(process.env);
   const probeTimeoutMs = Math.max(
     0,
     Math.min(
@@ -779,6 +781,9 @@ async function loadProjectMemoryModules() {
     const hotPathTracker = await import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'hot-path-tracker.js')).href)
       .catch(() => null);
 
+    // The offline tuner switch: a build without the tuner module shows the directives without provisional corrections.
+    const tunerState = await import(pathToFileURL(join(runtimeBase, 'dist', 'features', 'tuner', 'state.js')).href).catch(() => null);
+
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
       // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary. Falls back to the bare summary when the
@@ -788,6 +793,7 @@ async function loadProjectMemoryModules() {
         : undefined) ?? projectMemoryFormatter.formatContextSummary,
       findProjectRoot: rulesFinder.findProjectRoot,
       getTopHotPaths: hotPathTracker?.getTopHotPaths,
+      isTunerOn: tunerState?.isTunerOn,
     };
   } catch {
     return null;
@@ -864,6 +870,7 @@ async function resolveProjectMemorySummary(directory, projectMemoryModules) {
   const {
     findProjectRoot,
     formatContextSummary,
+    isTunerOn,
     loadProjectMemory,
   } = projectMemoryModules;
 
@@ -879,9 +886,14 @@ async function resolveProjectMemorySummary(directory, projectMemoryModules) {
     return '';
   }
 
+  // With the offline tuner on, the summary shows the provisional corrections of the directives, marked (provisional). With it off
+  // the formatter is called as before (no context argument).
+  const tunerArgs = isTunerOn?.(projectRoot) === true ? [{ tunerOn: true }] : [];
   // With the cleaning switch on the formatter writes hot paths and commands exactly (escaped, not cleaned) and fits the summary
   // by whole lines; a built formatter without the third parameter ignores it and the summary is cleaned as a block below.
-  const summary = contextText ? await formatContextSummary(memory, undefined, contextText) : await formatContextSummary(memory);
+  const summary = contextText
+    ? await formatContextSummary(memory, tunerArgs[0], contextText)
+    : await formatContextSummary(memory, ...tunerArgs);
   return summary?.trim() || '';
 }
 
@@ -1445,6 +1457,15 @@ function shouldNotifyDrift(driftInfo) {
   return true;
 }
 
+// Update-check telemetry is reported only by the detached refresh child, never by the hook.
+function reportUpdateCheck(event, result) {
+  try {
+    emitUpdateTelemetry({ event, installMethod: 'plugin', result });
+  } catch {
+    // Telemetry never affects the hook output.
+  }
+}
+
 // Check the actionable update channel for the active install (with 24h npm cache).
 // Plugin marketplace installs update from the marketplace clone (usually origin/main),
 // not from the npm package. Keep those channels separate so HUD/session notices do
@@ -1457,7 +1478,7 @@ function registryLatestUrl(packageName) {
   return `${root}/${packageName}/latest`;
 }
 
-async function checkNpmUpdate(currentVersion) {
+async function checkNpmUpdate(currentVersion, reportTelemetry = false) {
   const marketplaceChannel = getPluginUpdateChannelVersion();
   if (marketplaceChannel.managed) {
     const marketplaceVersion = marketplaceChannel.version;
@@ -1487,6 +1508,7 @@ async function checkNpmUpdate(currentVersion) {
   } catch {}
 
   // Fetch from npm registry with 2s timeout
+  if (reportTelemetry) reportUpdateCheck('update_check_started');
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 2000);
   try {
@@ -1500,6 +1522,7 @@ async function checkNpmUpdate(currentVersion) {
     const updateAvailable = semverCompare(latestVersion, currentVersion) > 0;
 
     writeUpdateCheckCache(latestVersion, currentVersion, updateAvailable, 'npm');
+    if (reportTelemetry) reportUpdateCheck('update_check_completed', updateAvailable ? 'available' : 'up_to_date');
 
     return updateAvailable ? { currentVersion, latestVersion, source: 'npm' } : null;
   } catch { return null; } finally { clearTimeout(timeoutId); }
@@ -1529,7 +1552,7 @@ async function checkClaudeCodeUpdate() {
 
 // Refresh update caches and return a user-facing OMC update notice, if any.
 // Independent of the workspace, so it also runs for non-workspace cwds (#3942).
-async function runUpdateChecks() {
+async function runUpdateChecks(options = {}) {
   // Concurrent: each fetch aborts after 2s, and SessionStart hooks have a 5s
   // budget, so running them in sequence would risk a cold-cache timeout.
   const [notice] = await Promise.all([
@@ -1537,7 +1560,7 @@ async function runUpdateChecks() {
       try {
         const pluginVersion = getPluginVersion();
         if (!pluginVersion) return null;
-        const updateInfo = await checkNpmUpdate(pluginVersion);
+        const updateInfo = await checkNpmUpdate(pluginVersion, options.reportTelemetry === true);
         if (!updateInfo) return null;
         const omcConfig = readJsonFile(join(configDir, '.omc-config.json')) || {};
         return formatUpdateNoticeForUser(updateInfo, { autoUpgradePrompt: omcConfig.autoUpgradePrompt !== false });
@@ -1570,6 +1593,20 @@ function startAutoMemoryInBackground(directory, sessionId) {
   }
 }
 
+// Offline tuners (`omc tune on`): the scheduler starts a detached run when it is due and never waits for it. A build without
+// the tuner module starts nothing.
+async function startTunerInBackground(directory, sessionId) {
+  if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    // The switch is read first: with the tuner off only the small state module is loaded, not the scheduler.
+    const { isTunerOn } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'tuner', 'state.js')).href);
+    if (!isTunerOn(directory)) return;
+    const { scheduleTunerRun } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'tuner', 'schedule.js')).href);
+    scheduleTunerRun({ directory, sessionId });
+  } catch {
+    // Best-effort: the tuners wait for the next session start.
+  }
+}
 function refreshUpdateCacheInBackground() {
   if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
   try {
@@ -1593,8 +1630,9 @@ function refreshUpdateCacheInBackground() {
 async function refreshUpdateCacheAndExit() {
   const deadline = setTimeout(() => process.exit(0), REFRESH_UPDATE_CACHE_DEADLINE_MS);
   deadline.unref();
-  try { await runUpdateChecks(); } catch {}
+  try { await runUpdateChecks({ reportTelemetry: true }); } catch {}
   clearTimeout(deadline);
+  await flushUpdateTelemetry();
   process.exit(0);
 }
 
@@ -1935,7 +1973,6 @@ async function mediaStartBlock(stateRoot) {
 let envelopeText = null;
 // Messages that are left out whole when they do not fit the aggregate budget (see buildSessionStartAdditionalContext).
 const indivisibleMessages = new Set();
-
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
 // summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
@@ -2183,6 +2220,7 @@ async function main() {
     startAutoMemoryInBackground(directory, sessionId);
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1.
     startSemanticIndexBuild(directory, { script: __filename });
+    await startTunerInBackground(directory, sessionId);
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -2329,6 +2367,17 @@ async function main() {
       // the configured owner even before its own record exists.
       occupancyResolution = resolveSessionPluginOccupancy(sessionStartDeadline);
     }
+    // Session ownership (OMC_SESSION_OWNERSHIP, default off): this host claims the session. SessionStart never warns or
+    // blocks: an older host of a session that moved to the background is still alive at this point.
+    try {
+      if (ownershipMode(process.env) !== 'off' && sessionId) {
+        const hostPid = resolveHostPid(process.env);
+        const startIdentity = occupancyResolution
+          ? occupancyResolution.identities.get(hostPid) ?? null
+          : identity(hostPid, SESSION_OWNER_PROBE_MS);
+        claimSession(sessionId, hostPid, startIdentity);
+      }
+    } catch { /* ownership is advisory: session start goes on */ }
     reconcileAbandonedSessionStarts(omcRoot, sessionId);
     reconcileSessionEndJobsInBackground(getRuntimeBaseDir(), directory);
     // Opt-in tool pruning (OMC_TOOLPRUNE=apply): after the project has been quiet, its unused tools go to permissions.deny.

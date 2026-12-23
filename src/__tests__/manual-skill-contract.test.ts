@@ -40,6 +40,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'healthcheck', maxBytes: 3600 },
   { name: 'instructions-promote', maxBytes: 3072 },
   { name: 'learner', maxBytes: 700 },
+  { name: 'mcp-call', maxBytes: 4096 },
   { name: 'mcp-setup', maxBytes: 700 },
   { name: 'merge-readiness', maxBytes: 700 },
   { name: 'mobile-qa', maxBytes: 3072 },
