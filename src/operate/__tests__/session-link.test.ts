@@ -264,7 +264,7 @@ describe('session link', () => {
   });
 
   it('continues a respawned pane without asking tmux for the program start, so the marker of the same session is kept', () => {
-    // The atrapa answers the one call a respawn makes. Any other call, such as a question about the program's pid, throws.
+    // The mock answers the one call a respawn makes. Any other call, such as a question about the program's pid, throws.
     tmuxExecMock.mockImplementation((rawArgs: string[]) => {
       const args = withoutSocket(rawArgs);
       if (args[0] === 'respawn-pane') return '';

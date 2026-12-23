@@ -2,8 +2,10 @@ import {
   existsSync,
   mkdtempSync, realpathSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -30,6 +32,7 @@ import {
   withContainedOperations,
   withContainedSubdirectoryOperations,
   readOperationFileNoFollow,
+  removeOrphanedRollbackLinks,
   withContainedPathForPlatform,
 } from "../../runtime/safe-fs.js";
 
@@ -74,6 +77,67 @@ describe("graph runtime safe filesystem", () => {
       expect(readOperationFileNoFollow(ops, "renamed.txt")).toBe("after");
       ops.unlink("renamed.txt");
       expect(ops.readDir()).toEqual([]);
+    });
+  });
+
+  describe("removeOrphanedRollbackLinks", () => {
+    const FILE = "owner.epoch";
+    const LINK_A = `${FILE}.rollback.11111111-1111-4111-8111-111111111111`;
+    const LINK_B = `${FILE}.rollback.22222222-2222-4222-8222-222222222222`;
+
+    function seedOrphanedLinks() {
+      const { handle } = makeRunDir();
+      writeFileSync(join(handle.path, FILE), "epoch");
+      linkSync(join(handle.path, FILE), join(handle.path, LINK_A));
+      linkSync(join(handle.path, FILE), join(handle.path, LINK_B));
+      return handle;
+    }
+
+    it("continues past a link its owner removes between readDir and lstat", () => {
+      const handle = seedOrphanedLinks();
+      withContainedOperations(handle, (ops) => {
+        const racing: DirectoryOperations = {
+          ...ops,
+          readDir: () => {
+            const names = ops.readDir();
+            ops.unlink(LINK_A);
+            return names;
+          },
+        };
+        expect(() => removeOrphanedRollbackLinks(racing, FILE)).not.toThrow();
+      });
+      expect(readdirSync(handle.path)).toEqual([FILE]);
+      expect(statSync(join(handle.path, FILE)).nlink).toBe(1);
+    });
+
+    it("continues past a link its owner removes between lstat and unlink", () => {
+      const handle = seedOrphanedLinks();
+      withContainedOperations(handle, (ops) => {
+        const racing: DirectoryOperations = {
+          ...ops,
+          unlink: (name) => {
+            if (name === LINK_A) ops.unlink(name);
+            ops.unlink(name);
+          },
+        };
+        expect(() => removeOrphanedRollbackLinks(racing, FILE)).not.toThrow();
+      });
+      expect(readdirSync(handle.path)).toEqual([FILE]);
+      expect(statSync(join(handle.path, FILE)).nlink).toBe(1);
+    });
+
+    it("rethrows a link lstat failure other than ENOENT", () => {
+      const handle = seedOrphanedLinks();
+      withContainedOperations(handle, (ops) => {
+        const denied: DirectoryOperations = {
+          ...ops,
+          lstat: (name) => {
+            if (name === LINK_A) throw Object.assign(new Error("EACCES: denied"), { code: "EACCES" });
+            return ops.lstat(name);
+          },
+        };
+        expect(() => removeOrphanedRollbackLinks(denied, FILE)).toThrow("EACCES: denied");
+      });
     });
   });
 
