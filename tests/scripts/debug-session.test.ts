@@ -1,5 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -68,6 +69,45 @@ describe('debug-session.sh in a provider session', () => {
     expect(result.status).toBe(3);
     expect(result.stderr).toContain('provider session: use the script mode (cdp-break.mjs, pdb -c)');
     expect(listSessions().filter((name) => name.startsWith('omc-dbg-t2-'))).toEqual([]);
+  });
+});
+
+/** A tmux stand-in on PATH: every call is logged, and new-session prints FAKE_ID and exits with FAKE_STATUS. */
+function fakeTmux(id: string, status: number): { dir: string; log: string; env: Record<string, string> } {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-fake-tmux-'));
+  const log = join(dir, 'calls.log');
+  writeFileSync(
+    join(dir, 'tmux'),
+    '#!/bin/sh\necho "$*" >> "$FAKE_LOG"\ncase "$*" in\n  *new-session*) echo "$FAKE_ID"; exit "$FAKE_STATUS" ;;\nesac\nexit 0\n',
+    { mode: 0o755 },
+  );
+  return {
+    dir,
+    log,
+    env: { PATH: `${dir}:${process.env.PATH ?? ''}`, FAKE_LOG: log, FAKE_ID: id, FAKE_STATUS: String(status) },
+  };
+}
+
+describe('debug-session.sh start when new-session fails', () => {
+  it('kills nothing when the name is a duplicate and new-session prints no id', () => {
+    const fake = fakeTmux('', 1);
+    try {
+      expect(run(['start', 't4', 'python3 -V'], fake.env).status).toBe(1);
+      expect(readFileSync(fake.log, 'utf8')).toContain('new-session');
+      expect(readFileSync(fake.log, 'utf8')).not.toContain('kill-session');
+    } finally {
+      rmSync(fake.dir, { recursive: true, force: true });
+    }
+  });
+
+  it('kills the session it created when the chained set-option fails', () => {
+    const fake = fakeTmux('$3', 1);
+    try {
+      expect(run(['start', 't4', 'python3 -V'], fake.env).status).toBe(1);
+      expect(readFileSync(fake.log, 'utf8')).toContain('kill-session -t $3');
+    } finally {
+      rmSync(fake.dir, { recursive: true, force: true });
+    }
   });
 });
 

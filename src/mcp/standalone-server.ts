@@ -189,7 +189,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Best-effort — do not block exit
   }
   try {
-    await closeAllSkillMcp();
+    await closeAllSkillMcp({ final: true });
   } catch {
     // Best-effort — do not block exit
   }

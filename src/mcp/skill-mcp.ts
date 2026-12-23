@@ -60,6 +60,8 @@ const starting = new Map<string, Promise<Client>>();
 const launching = new Set<Client>();
 /** Bumped by closeAllSkillMcp. A start that began in an earlier epoch does not spawn, retry or register its server. */
 let closeEpoch = 0;
+/** Set by the final close of the standalone server: no skill server starts again in this process. */
+let closedForGood = false;
 
 function errorResult(text: string): ToolResult {
   return { content: [{ type: 'text', text }], isError: true };
@@ -268,6 +270,9 @@ async function startWithRetries(key: string, config: SkillMcpServerConfig): Prom
 
 /** The client of a skill server: the running one, the one that is starting, or a new one. */
 function connectionClient(key: string, config: SkillMcpServerConfig): Promise<Client> {
+  if (closedForGood) {
+    return Promise.reject(new Error(`MCP server ${key} was not started: the standalone server is shutting down`));
+  }
   const existing = connections.get(key);
   if (existing) return Promise.resolve(existing.client);
   let pending = starting.get(key);
@@ -401,8 +406,12 @@ const skillMcpCallTool: ToolDef = {
 /** The tools of the skill MCP servers. Registered by the tool registry. */
 export const skillMcpTools: ToolDef[] = [skillMcpListTool, skillMcpCallTool];
 
-/** Closes every connection of a skill server. Called when the standalone server shuts down. */
-export async function closeAllSkillMcp(): Promise<void> {
+/**
+ * Closes every connection of a skill server. Called when the standalone server shuts down. `final` also refuses any later
+ * start, because the process is about to exit.
+ */
+export async function closeAllSkillMcp(options: { final?: boolean } = {}): Promise<void> {
+  if (options.final) closedForGood = true;
   closeEpoch += 1;
   const closing = [...connections.values()];
   connections.clear();
