@@ -11,9 +11,10 @@ import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { join, relative } from 'node:path';
 import { z } from 'zod';
 import { ftsStoreUnavailableReason, replaceSource } from '../../../scripts/lib/fts-store.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
 import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { resolvePinnedAddress } from '../../utils/ssrf-guard.js';
-import { withOutputIndex } from '../output-tools.js';
+import { UNMASKABLE_REFUSAL, withOutputIndex } from '../output-tools.js';
 import { capToolText, resolveToolFile } from '../tool-output.js';
 
 const FILES_MAX = 200;
@@ -158,6 +159,9 @@ async function readUrl(url: string): Promise<Gathered> {
 async function storeAdd(label: string, path: string | undefined, url: string | undefined): Promise<Reply> {
   const unavailable = ftsStoreUnavailableReason();
   if (unavailable !== null) return errorReply(`store_add: ${unavailable}`);
+  // Checked before the document is read: a document is kept in the index with the stored secret literals masked, or not at all.
+  const secrets = loadSecretLiterals();
+  if (secrets.notice !== '') return errorReply(`store_add: ${UNMASKABLE_REFUSAL}`);
 
   let gathered: Gathered;
   try {
@@ -170,8 +174,11 @@ async function storeAdd(label: string, path: string | undefined, url: string | u
     const lines: string[] = [];
     let already = 0;
     for (const doc of gathered.docs) {
-      // One source per label and document: a changed document replaces its old version in the index.
-      const stored = replaceSource(store, { sourceKey: `doc:${label}:${doc.rel}`, kind: `doc:${label}`, tool: 'store_add', text: `[${doc.where}]\n${doc.text}` });
+      // One source per label and document: a changed document replaces its old version in the index. The key carries the document's
+      // address, which may hold a secret (a token in the query), so the key is masked too.
+      const sourceKey = maskStoredSecretsIn(`doc:${label}:${doc.rel}`, secrets.literals);
+      const text = maskStoredSecretsIn(`[${doc.where}]\n${doc.text}`, secrets.literals);
+      const stored = replaceSource(store, { sourceKey, kind: `doc:${label}`, tool: 'store_add', text });
       if (!stored) return errorReply('store_add: the output index did not keep a document');
       if (!stored.added) already += 1;
       lines.push(`sha=${stored.sha} ${doc.rel} bytes=${Buffer.byteLength(doc.text, 'utf8')}`);

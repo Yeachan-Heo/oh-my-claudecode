@@ -8,8 +8,9 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { ftsStoreUnavailableReason, replaceSource, search, type FtsStore } from '../../../scripts/lib/fts-store.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
 import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
-import { withOutputIndex } from '../output-tools.js';
+import { UNMASKABLE_REFUSAL, withOutputIndex } from '../output-tools.js';
 import { capToolText } from '../tool-output.js';
 import { resolveStoredSource, storedSourceEnabled, withSourceFile } from '../stored-source.js';
 import { RUN_TIMEOUT_MS, runProgram, type RunResult, type SandboxLanguage } from './runner.js';
@@ -188,18 +189,24 @@ async function runAndAnswer(language: SandboxLanguage, code: string, intent: str
   const whole = status === '' ? text : `${text}\n${status}`;
   if (bytes(whole) <= REPLY_MAX_BYTES && !result.cut) return reply(whole);
 
+  // The stored secret literals are masked in the output before it is kept, answered or hashed. A store that cannot be read leaves
+  // the output neither kept nor answered: it cannot be masked.
+  const secrets = loadSecretLiterals();
+  if (secrets.notice !== '') return reply(`sandbox_run: ${UNMASKABLE_REFUSAL}`, true);
+  const kept = maskStoredSecretsIn(text, secrets.literals);
+
   // The run has already happened: with the index off, its output is answered as head and tail, without a sha, not lost.
   if (ftsStoreUnavailableReason() !== null) {
-    return reply(`[sandbox_run ${language} bytes=${bytes(text)}${result.cut ? ' cut at 4 MB' : ''}${status === '' ? '' : ` ${status}`} no sha: the output index is off]\n${headAndTail(text)}`);
+    return reply(`[sandbox_run ${language} bytes=${bytes(kept)}${result.cut ? ' cut at 4 MB' : ''}${status === '' ? '' : ` ${status}`} no sha: the output index is off]\n${headAndTail(kept)}`);
   }
 
   return withOutputIndex((store) => {
-    const stored = replaceSource(store, { sourceKey: runSourceKey(text), kind: `run:${language}`, tool: 'sandbox_run', text });
+    const stored = replaceSource(store, { sourceKey: runSourceKey(kept), kind: `run:${language}`, tool: 'sandbox_run', text: kept });
     if (!stored) return reply('sandbox_run: the output index did not keep the output', true);
-    const header = `[sandbox_run ${language} sha=${stored.sha} bytes=${bytes(text)}${result.cut ? ' cut at 4 MB' : ''}${status === '' ? '' : ` ${status}`}]`;
+    const header = `[sandbox_run ${language} sha=${stored.sha} bytes=${bytes(kept)}${result.cut ? ' cut at 4 MB' : ''}${status === '' ? '' : ` ${status}`}]`;
     const budget = REPLY_MAX_BYTES - bytes(header) - 1;
     const chunks = intent === undefined ? null : bestChunks(store, intent, stored.sha, budget);
-    return reply(`${header}\n${chunks ?? headAndTail(text)}`);
+    return reply(`${header}\n${chunks ?? headAndTail(kept)}`);
   });
 }
 
@@ -227,6 +234,9 @@ const sandboxRunTool = {
 async function runBatch(commands: string[], queries: string[]): Promise<Reply> {
   const unavailable = ftsStoreUnavailableReason();
   if (unavailable !== null) return reply(`sandbox_batch: ${unavailable}`, true);
+  // Checked before any command runs: every output of the batch is kept in the index, so none of them can be kept unmasked.
+  const secrets = loadSecretLiterals();
+  if (secrets.notice !== '') return reply(`sandbox_batch: ${UNMASKABLE_REFUSAL}`, true);
 
   const runs: RunResult[] = [];
   for (const command of commands) {
@@ -242,7 +252,7 @@ async function runBatch(commands: string[], queries: string[]): Promise<Reply> {
     const lines: string[] = [];
     for (const [index, run] of runs.entries()) {
       const status = `${run.timedOut ? `timed out after ${RUN_TIMEOUT_MS / 1000} s` : `exit ${run.exitCode ?? 'signal'}`}${run.cut ? ' cut at 4 MB' : ''}`;
-      const text = fullText(run);
+      const text = maskStoredSecretsIn(fullText(run), secrets.literals);
       const body = `[${status}]\n${text}`;
       const stored = replaceSource(store, { sourceKey: runSourceKey(body), kind: 'run:bash', tool: 'sandbox_batch', text: body });
       if (!stored) return reply('sandbox_batch: the output index did not keep an output', true, BATCH_REPLY_MAX_BYTES);

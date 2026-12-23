@@ -1587,6 +1587,8 @@ mem_get(ids=["3f9c0a1b2d"])
 
 The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
 
+---
+
 ## Image
 
 Image generation through an image provider. It is registered only when the `image` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs `OMC_IMAGE_PROVIDER` and `OMC_IMAGE_MODEL`: without them, each call returns an error that names the variable. Calls are refused when `disableExternalLLM` is set in the security configuration.

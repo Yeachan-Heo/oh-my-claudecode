@@ -1607,7 +1607,8 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
  * both written by the caller. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }`
  * or null; commit runs once the text is part of the message. `stateRoot` is the OMC state root, needed by `on` mode.
  * `literals` are the stored secret values (secret-mask.mjs): they are masked in the result and in the message whenever there are any,
- * with the credential patterns off unless a switch wants them.
+ * with the credential patterns off unless a switch wants them. They are masked with either switch off too, and a failed masking
+ * then withholds the text the same way as with OMC_REDACT_TOOL_OUTPUT=1.
  */
 export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, literals = [] } = {}) {
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;

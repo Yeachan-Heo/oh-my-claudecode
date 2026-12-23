@@ -79,11 +79,14 @@ describe('the store is out of reach of the MCP file, patch and folder tools', ()
     expect(denial('artifact_publish', { dir, provider: 's3' })).not.toBeNull();
     expect(denial('repo_map', { path: home })).not.toBeNull();
     expect(denial('mcp__t__repo_map', { path: dir })).not.toBeNull();
+    expect(denial('mcp__t__store_add', { label: 'x', path: home })).not.toBeNull();
+    expect(denial('store_add', { label: 'x', path: storeFile })).not.toBeNull();
   });
 
   it('allows a folder that neither holds the store file nor lies in the store folder', () => {
     expect(denial('artifact_publish', { dir: project, provider: 's3' })).toBeNull();
     expect(denial('repo_map', { path: project })).toBeNull();
+    expect(denial('store_add', { label: 'x', path: 'notes.txt' })).toBeNull();
   });
 });
 

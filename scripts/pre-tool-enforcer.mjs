@@ -4001,6 +4001,15 @@ async function main() {
           }, data);
           return;
         }
+        // Opt-in secrets group: a run is read as a shell command, for the store and for the model's get and proxy commands. A marker
+        // is replaced in Bash only, so a run that holds one is refused.
+        const secretRunDeny = secretCommandRules && (secretCommandRules.secretStoreDenial('Bash', { command }, { cwd: sandboxCwd })
+          ?? secretCommandRules.denyModelSecretGet(command)
+          ?? (secretCommandRules.hasSecretMarker(command) ? '[SECRETS] a secret marker is replaced in Bash commands only: write the command as a Bash call' : null));
+        if (secretRunDeny) {
+          emitPreToolUseOutput(secretDenyOutput(secretRunDeny), data);
+          return;
+        }
       }
     }
 
