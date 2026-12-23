@@ -271,6 +271,7 @@ const falAdapter = {
     // The start is paid, so it waits for the attempt's window.
     const base = config.falBaseUrl;
     const reply = await falJson(`${base}/${model}`, falKeyOf(env), {
+      base,
       method: 'POST',
       body: JSON.stringify({ prompt }),
       timeoutMs: startWindowMs(deadline),
