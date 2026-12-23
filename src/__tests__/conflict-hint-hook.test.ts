@@ -68,6 +68,17 @@ describe('conflict hint of the Read hook', () => {
     }
   });
 
+  it('gives the hint for a file whose markers have no label', () => {
+    const p = project('conflict-hint-bare-', 'a.txt', 'x\n<<<<<<<\nours\n=======\ntheirs\n>>>>>>>\ny\n');
+    try {
+      const text = runRead(p.input(), p.home, SWITCH_ON);
+      expect(text.startsWith('Merge conflict markers: 1 conflict')).toBe(true);
+      expect(text).toContain('L2-6');
+    } finally {
+      rmSync(p.root, { recursive: true, force: true });
+    }
+  });
+
   it('points at the fix-merge-conflicts skill and not at conflict_resolve when the group is off', () => {
     const p = project('conflict-hint-off-', 'a.txt', CONFLICT_FILE);
     try {

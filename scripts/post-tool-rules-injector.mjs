@@ -75,7 +75,8 @@ function conflictHintFor({ toolName, filePath }, offset, displayPath) {
   } catch {
     return '';
   }
-  if (!content.includes('<<<<<<< ')) return '';
+  // A bare marker (no label) is a valid conflict too: the prefix alone is the pre-check, scanConflictLines decides the blocks.
+  if (!content.includes('<<<<<<<')) return '';
   const lines = content.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
   const blocks = scanConflictLines(lines, 1);
   if (blocks.length === 0) return '';
@@ -105,8 +106,8 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
   // even when cwd points to a parent repository.
   const hook = createRulesInjectorHook(cwd);
   const sanitize = await loadContextText();
-  // Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true): the whole rules text is framed after it is cleaned.
-  // The frame is part of what measure returns, so the packing budget counts it.
+  // Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true): the whole rules text is framed, and the frame cleans it
+  // (see untrustedEnvelopeAround). The frame is part of what measure returns, so the packing budget counts it.
   const envelope = await loadEnvelope();
   function ruleNames() {
     if (typeof hook.getRulesForFile !== 'function') return [];

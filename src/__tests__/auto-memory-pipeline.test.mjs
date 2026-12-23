@@ -130,6 +130,14 @@ describe('auto memory pipeline: switch and selection', () => {
     expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
   }, 120000);
 
+  it('does not read a top-level agent-*.jsonl as a session: a subagent transcript belongs to its session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'agent-old', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project).status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw'))).toBe(false);
+  });
+
   it('retries the summary on a later rebuild when the summary call failed, and reports the failure', () => {
     const box = sandbox();
     writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
