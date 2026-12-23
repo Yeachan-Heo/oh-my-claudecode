@@ -230,11 +230,17 @@ export function reconcileEvidence(root: string, dryRun: boolean): EvidenceReconc
         entries.push({ id: descriptor.id, path: descriptor.path, state, updated: false });
         continue;
       }
-      const bytes = readFileSync(projectFile(root, descriptor.path));
-      const next: EvidenceDescriptor = { ...descriptor, sha256: sha256Hex(bytes), reconciledAt: new Date().toISOString() };
+      const file = projectFile(root, descriptor.path);
+      // Only a file that keeps a copy is read into memory, and only within the copy cap; any other file is hashed in chunks.
+      const bytes = descriptor.copied !== undefined && statSync(file).size <= MAX_COPY_BYTES ? readFileSync(file) : null;
+      const next: EvidenceDescriptor = {
+        ...descriptor,
+        sha256: bytes ? sha256Hex(bytes) : hashFileSync(file),
+        reconciledAt: new Date().toISOString(),
+      };
       if (descriptor.copied !== undefined) {
         const copyPath = join(evidenceDir(root), descriptor.copied);
-        if (bytes.length <= MAX_COPY_BYTES) {
+        if (bytes && bytes.length <= MAX_COPY_BYTES) {
           mkdirSync(dirname(copyPath), { recursive: true });
           atomicWriteFileSync(copyPath, bytes);
         } else {

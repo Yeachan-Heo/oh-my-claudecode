@@ -116,6 +116,18 @@ describe('wiki evidence (OMC_WIKI_CLAIMS=1)', () => {
     expect(evidenceState(tempDir, stored!)).toEqual({ state: 'ok' });
   });
 
+  it('reconciles a file over 1 MiB that has no copy: the new hash is the file hash and no copy appears', () => {
+    fs.writeFileSync(path.join(tempDir, 'docs', 'big.bin'), Buffer.alloc(ONE_MIB + 1, 7));
+    const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/big.bin', privacyTier: 'internal' });
+    const changed = Buffer.alloc(ONE_MIB + 2, 9);
+    fs.writeFileSync(path.join(tempDir, 'docs', 'big.bin'), changed);
+
+    expect(reconcileEvidence(tempDir, false)).toEqual([{ id: descriptor.id, path: 'docs/big.bin', state: 'drift', updated: true }]);
+    const stored = readEvidence(tempDir, descriptor.id);
+    expect(stored?.sha256).toBe(sha256Hex(changed));
+    expect(stored?.copied).toBeUndefined();
+  });
+
   it('reports a missing file', () => {
     const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/a.md', privacyTier: 'internal' });
     fs.unlinkSync(path.join(tempDir, 'docs', 'a.md'));

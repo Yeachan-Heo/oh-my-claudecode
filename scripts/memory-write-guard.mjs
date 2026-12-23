@@ -112,6 +112,14 @@ export async function nativeMemoryWriteDecision(toolName, toolInput, cwd) {
     };
   }
 
+  // An entry the hook cannot judge makes the write unusable: the caller asks instead of passing the write.
+  if (entries.some(entry => !usableBlacklistEntry(entry))) {
+    return {
+      decision: 'ask',
+      reason: `Memory guard: a blacklist entry in ${blacklistFile} is malformed (it needs kind substring or regex and a string pattern), so the write cannot be checked. Repair or remove the entry with memory_blacklist; the write needs confirmation until then.`,
+    };
+  }
+
   for (const text of texts) {
     const hit = blacklistMatch(entries, text);
     if (hit?.unusable) {
@@ -164,20 +172,27 @@ export async function nativeMemoryWriteDecision(toolName, toolInput, cwd) {
 function allowedPairHashes(omcRoot) {
   const allowed = new Set();
   for (const entry of readJsonArray(join(omcRoot, 'memory', 'conflict-allowlist.json')) ?? []) {
-    allowed.add(`${entry.a}|${entry.b}`);
+    if (entry && typeof entry === 'object') allowed.add(`${entry.a}|${entry.b}`);
   }
   return allowed;
 }
 
-// The entries of a JSON array file: [] when the file is missing, null when it is not a JSON array.
+// The entries of a JSON array file: [] when the file is missing, null when it is not a JSON array. Entries are returned as they are.
 function readJsonArray(file) {
   if (!existsSync(file)) return [];
   try {
     const value = JSON.parse(readFileSync(file, 'utf-8'));
-    return Array.isArray(value) ? value.filter(entry => entry && typeof entry === 'object') : null;
+    return Array.isArray(value) ? value : null;
   } catch {
     return null;
   }
+}
+
+// A blacklist entry the hook can judge: an object with the kind substring or regex and a string pattern.
+function usableBlacklistEntry(entry) {
+  return entry !== null && typeof entry === 'object'
+    && (entry.kind === 'substring' || entry.kind === 'regex')
+    && typeof entry.pattern === 'string';
 }
 
 function pairKey(a, b) {

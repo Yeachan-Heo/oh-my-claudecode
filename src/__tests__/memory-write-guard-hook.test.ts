@@ -52,6 +52,20 @@ describe('memory-write-guard hook (native memory files)', () => {
     expect(out?.permissionDecisionReason).toContain('bl-badregex');
   });
 
+  it('asks when a blacklist entry lacks its kind or its string pattern, instead of passing the write', () => {
+    for (const entry of [
+      { id: 'bl-nokind', pattern: 'api_key=', reason: 'no kind', createdAt: new Date().toISOString() },
+      { id: 'bl-nopattern', kind: 'substring', reason: 'no pattern', createdAt: new Date().toISOString() },
+      'api_key=',
+    ]) {
+      writeFileSync(join(root, '.omc', 'memory', 'blacklist.json'), JSON.stringify([entry]));
+
+      const out = run({ tool_name: 'Write', tool_input: { file_path: memoryFile('a.md'), content: 'harmless text' } });
+
+      expect(out?.permissionDecision, JSON.stringify(entry)).toBe('ask');
+    }
+  });
+
   function writeDeploySchedulePage(pageDir = join(root, '.omc', 'wiki')) {
     mkdirSync(pageDir, { recursive: true });
     writeFileSync(join(pageDir, 'deploy-schedule.md'), [
