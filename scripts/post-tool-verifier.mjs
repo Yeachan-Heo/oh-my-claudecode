@@ -23,6 +23,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { pruningExcerpt } from './lib/jev-private-paths.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
@@ -803,6 +804,8 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
   const rawResponse = data.tool_response || data.toolOutput || '';
   const toolResponse = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
   const firstLine = toolResponse.split(/\r?\n/, 1)[0] || '';
+  const toolInput = data.tool_input || data.toolInput || {};
+  const filePath = typeof toolInput.file_path === 'string' ? toolInput.file_path : undefined;
   
   const jevResult = recordJevShadow({
     point: 'context-pruning',
@@ -813,7 +816,7 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory) 
       candidates: [{
         tool: String(toolName || '').toLowerCase(),
         tokens: Math.ceil(toolResponse.length / 4),
-        excerpt: firstLine,
+        excerpt: pruningExcerpt(firstLine, filePath, process.env),
       }],
     },
     questions: CONTEXT_PRUNING_QUESTIONS,

@@ -4,18 +4,19 @@
  * what is under it becomes PRIVATE_PATH_MARKER; without a usable entry nothing changes.
  *
  * A path is read in any letter case, a run of slashes and backslashes of any length is one separator, and a leading
- * ~/ also stands for the home directory. A separator may also be percent-encoded (%2F, %5C, encoded once, twice or
- * three times) or written as a JSON or JavaScript escape (a \u or \x escape of / or \, after up to eight
+ * ~/ also stands for the home directory. A path with a drive letter is also read in its Git Bash form (/c/...) and its
+ * WSL form (/mnt/c/...). A separator may also be percent-encoded (%2F, %5C, encoded once, twice or three times) or written as a JSON or JavaScript escape (a \u or \x escape of / or \, after up to eight
  * backslashes). A listed path counts only up to the end of a name (not as the start of a longer one, nor before a
  * dot and more of the name); what stands before it is not checked, so a relative entry also counts after a
  * separator ("./name/a"). An entry shorter than three characters without its trailing separators ("/", "C:", "~/")
  * is skipped: it would hide too much. The first 200 entries are read. Only the name of a path is hidden, not what
  * was read from a file under it. Not recognized: any other percent-encoded character, HTML entities, base64,
- * environment variables ($HOME, %USERPROFILE%), the MSYS and WSL forms of a Windows path, "." and ".." segments
+ * environment variables ($HOME, %USERPROFILE%), "." and ".." segments
  * inside a path and a path written relative to a directory above the listed one.
  */
 
 import { homedir } from 'node:os';
+import { driveForms } from './jev-mask.mjs';
 import { holdsPartOfKey, withheldText } from './jev-key-check.mjs';
 
 /** What a private path becomes. */
@@ -52,6 +53,7 @@ export function privatePathMask(env) {
     .map((entry) => normalize(entry.trim()))
     // Only an entry with a name after "~/" stands for a home directory: "~" and "~/" are short entries, skipped below.
     .flatMap((entry) => (entry.startsWith('~/') ? [entry, ...homeDirectories(env).map((home) => normalize(home + entry.slice(1)))] : [entry]))
+    .flatMap(driveForms)
     .filter((form) => form.length >= 3);
   if (forms.length === 0) return undefined;
   const sources = [...new Set(forms)].map((form) => {
@@ -75,6 +77,18 @@ export function privatePathMask(env) {
     return out + text.slice(done);
   };
   return (text) => text.split(PRIVATE_PATH_MARKER).map(hide).join(PRIVATE_PATH_MARKER);
+}
+
+/**
+ * The excerpt that context-pruning sends for a tool result: empty when filePath is a private path (its name and the start
+ * of its text are withheld together), otherwise the text with the private paths hidden. The mask runs before anything is
+ * cut, so a cut cannot leave a part of a path.
+ */
+export function pruningExcerpt(text, filePath, env) {
+  const hide = privatePathMask(env);
+  if (!hide) return text;
+  if (typeof filePath === 'string' && filePath !== '' && hide(filePath) !== filePath) return '';
+  return hide(text);
 }
 
 /**

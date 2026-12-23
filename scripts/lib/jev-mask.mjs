@@ -508,6 +508,20 @@ function pairParts(source) {
 }
 export { maskSplitValues };
 
+// The spellings of a path with a drive letter that name one place: "C:/x" as Windows writes it, "/c/x" as Git Bash
+// writes it and "/mnt/c/x" under WSL. The input is a path normalized as the path mask normalizes it (single slashes, none
+// at the end). A bare drive ("C:") has no other spelling that names its place, so it stays as it is. Shared by the path
+// mask (scripts/lib/jev-private-paths.mjs) and the private path check of hooks/jev-compaction.mjs.
+export function driveForms(form) {
+  const drive = /^([a-z]):(\/.+)$/i.exec(form);
+  if (drive) return [form, `/${drive[1]}${drive[2]}`, `/mnt/${drive[1]}${drive[2]}`];
+  const mounted = /^\/mnt\/([a-z])(\/.+)$/i.exec(form);
+  if (mounted) return [form, `${mounted[1]}:${mounted[2]}`, `/${mounted[1]}${mounted[2]}`];
+  const gitBash = /^\/([a-z])(\/.+)$/i.exec(form);
+  if (gitBash) return [form, `${gitBash[1]}:${gitBash[2]}`, `/mnt/${gitBash[1]}${gitBash[2]}`];
+  return [form];
+}
+
 // The narrow profile: credential shapes that are certain by their form. Unlike maskSecrets it has no long-string rule, no rule for
 // field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
 // across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).

@@ -229,6 +229,12 @@ describe('a directory is inside an entry only from a whole segment', () => {
 
   });
 
+describe('a private path of the list spelled with a drive letter in the Git Bash or WSL form', () => {
+  it('holds a Read and a Grep of such a path', async () => {
+    await expectHeld([call('Read', { file_path: '/c/data/clients/a.md' }), call('Read', { file_path: '/mnt/c/Data/Clients/b.md' }), call('Grep', { pattern: 'k', path: '/mnt/c/data/clients' })], [0, 1, 2], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\Clients' } });
+  });
+});
+
 describe('a host that never tells the directory', () => {
   it('is given only a moment', async () => {
     const session = await host({ cwd: 'hang' });

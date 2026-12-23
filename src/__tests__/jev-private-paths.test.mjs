@@ -9,7 +9,7 @@ import { parse } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { omitSecretLines } from '../../hooks/jev-compaction.mjs';
-import { PRIVATE_PATH_MARKER, privatePathMask, servedModelForLog } from '../../scripts/lib/jev-private-paths.mjs';
+import { PRIVATE_PATH_MARKER, privatePathMask, pruningExcerpt, servedModelForLog } from '../../scripts/lib/jev-private-paths.mjs';
 import { JevStateMaskError, LINE_EXTENSION, SECRET_LINE, WINDOW_MARGIN, maskJevState } from '../../scripts/lib/jev-state-mask.mjs';
 
 const maskOf = (list, extra = {}) => privatePathMask({ OMC_JEV_COMPACT_PRIVATE_PATHS: list, ...extra });
@@ -17,6 +17,56 @@ const LIST = ' /vol/Acme-Ledger/ , x:\\Acme\\Plans,/depot/zeta.books,kappa-box,\
 const hide = maskOf(LIST);
 const M = PRIVATE_PATH_MARKER;
 const B = '\\';
+
+describe('privatePathMask: a drive letter in the Windows, Git Bash and WSL spellings', () => {
+  const windows = maskOf('C:\\Users\\u\\Ledger');
+  const gitBash = maskOf('/c/data/clients');
+  it.each([
+    `open C:${B}Users${B}u${B}Ledger${B}q3.csv`,
+    'open /c/Users/u/Ledger/q3.csv',
+    'open /mnt/c/users/U/ledger/q3.csv',
+    'open c:/users/u/ledger/q3.csv',
+  ])('hides %j for an entry written as a Windows path', (text) => {
+    expect(windows(text)).toBe(`open ${M}`);
+  });
+
+  it.each([
+    `open C:${B}data${B}clients${B}x.txt`,
+    'open /mnt/c/data/clients/x.txt',
+    'open c:/data/clients/x.txt',
+  ])('hides %j for an entry written in the Git Bash form', (text) => {
+    expect(gitBash(text)).toBe(`open ${M}`);
+  });
+
+  it('does not hide a longer name that starts the same way', () => {
+    expect(windows('open /c/Users/u/Ledgers/q3.csv')).toBe('open /c/Users/u/Ledgers/q3.csv');
+  });
+});
+
+describe('pruningExcerpt: what context-pruning sends of a tool result', () => {
+  const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Users\\u\\Ledger' };
+  it.each([
+    ['a Windows path', 'C:\\Users\\u\\Ledger\\q3.csv'],
+    ['a Git Bash path', '/c/Users/u/Ledger/q3.csv'],
+    ['a WSL path', '/mnt/c/users/U/ledger/q3.csv'],
+  ])('sends nothing of a private file given as %s: neither its name nor the start of its text', (_label, filePath) => {
+    const sent = pruningExcerpt('Q3 total: 4711 EUR\nsecond line', filePath, env);
+    expect(sent).toBe('');
+    expect(sent).not.toMatch(/q3|ledger|4711/i);
+  });
+
+  it('keeps the text of another file, with the private paths in it hidden', () => {
+    expect(pruningExcerpt('see C:\\Users\\u\\Ledger\\q3.csv', '/work/readme.md', env)).toBe(`see ${M}`);
+  });
+
+  it('keeps the text when no private path is configured', () => {
+    expect(pruningExcerpt('Q3 total', 'C:\\Users\\u\\Ledger\\q3.csv', {})).toBe('Q3 total');
+  });
+
+  it('keeps the text when the call names no file', () => {
+    expect(pruningExcerpt('plain text', undefined, env)).toBe('plain text');
+  });
+});
 
 describe('privatePathMask: without a usable entry', () => {
   it.each([[undefined], [''], [' , '], ['ab, /,C:\\'], ['%2F,..'], ['~'], ['~/, ~\\ ,~//,~%2F']])('there is no mask for %j', (value) => {

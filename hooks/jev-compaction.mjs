@@ -273,7 +273,7 @@
  * src/__tests__/jev-compaction-module.test.mjs locks their parity.
  */
 
-import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
+import { driveForms, maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
 import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
 import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
 import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
@@ -1049,7 +1049,9 @@ export async function readConfig($) {
     // A leading ~ matches both as written (in a command) and expanded to the home directory.
     .flatMap((p) => (homeForPrivatePaths && /^~(?=$|[\\/])/.test(p) ? [p, slash(homeForPrivatePaths) + p.slice(1)] : [p]))
     // Runs of slashes and backslashes as one slash, as in namesSecretPath.
-    .map((p) => p.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase());
+    .map((p) => p.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase())
+    // A drive letter also in its Git Bash and WSL spellings (driveForms, shared with the path mask).
+    .flatMap((p) => driveForms(p));
   const endpoint = env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT;
   // The model the requests ask for: surrounding whitespace trimmed, empty or absent = the default alias.
   const model = String(env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL;
