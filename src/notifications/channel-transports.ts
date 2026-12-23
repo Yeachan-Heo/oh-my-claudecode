@@ -127,7 +127,7 @@ export function telegramDestination(config: { botToken: string; chatId: string }
     },
     async editText(messageId, text) {
       try {
-        await call('editMessageText', { chat_id: config.chatId, message_id: Number(messageId), text });
+        await call('editMessageText', { chat_id: config.chatId, message_id: Number(messageId), text: maskChatText(text) });
       } catch (error) {
         // An edit with the same text is not a failure: the draft already shows it.
         if (!(error instanceof ChannelApiError) || !error.message.includes('message is not modified')) throw error;
@@ -164,7 +164,7 @@ export function discordDestination(config: { botToken: string; channelId: string
       return String((JSON.parse(response.body) as { id: string }).id);
     },
     async editText(messageId, text) {
-      await send('PATCH', `${base}/messages/${messageId}`, { content: text, allowed_mentions: { parse: [] } });
+      await send('PATCH', `${base}/messages/${messageId}`, { content: maskChatText(text), allowed_mentions: { parse: [] } });
     },
     async deleteText(messageId) {
       await send('DELETE', `${base}/messages/${messageId}`);
@@ -210,7 +210,7 @@ export function slackDestination(config: { botToken: string; channelId: string }
       return String(reply.ts);
     },
     async editText(messageId, text) {
-      await call('chat.update', { channel: config.channelId, ts: messageId, text: slackEscape(text) });
+      await call('chat.update', { channel: config.channelId, ts: messageId, text: slackEscape(maskChatText(text)) });
     },
     async deleteText(messageId) {
       await call('chat.delete', { channel: config.channelId, ts: messageId });

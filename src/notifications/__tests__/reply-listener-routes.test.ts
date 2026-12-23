@@ -76,8 +76,10 @@ vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
 }));
 
 describe("routeDisposition: a message accepted into a route names its pane, and a session only for a session route", () => {
-  const previousRegistryDir = process.env.OMC_TEST_REGISTRY_DIR;
+  let previousRegistryDir: string | undefined;
   beforeEach(() => {
+    // Read per test, not when the describe is defined: the file's beforeAll sets the sandbox override after that.
+    previousRegistryDir = process.env.OMC_TEST_REGISTRY_DIR;
     mkdirSync(sandbox.root, { recursive: true });
     process.env.OMC_TEST_REGISTRY_DIR = sandbox.root;
   });
