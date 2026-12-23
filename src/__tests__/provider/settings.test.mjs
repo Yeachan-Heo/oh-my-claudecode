@@ -1,4 +1,4 @@
-/* global process */
+/* global console, performance, process */
 // Settings writer, key-helper command, shims, copy cleanup, worker arguments and the
 // compaction switch.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
