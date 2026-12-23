@@ -8,7 +8,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-// @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
 import { resolveSessionStatePathsForHook } from '../../scripts/lib/state-root.mjs';
 
 vi.unmock('child_process');
