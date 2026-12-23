@@ -149,6 +149,7 @@ function readState(path: string, now: Date): XPollState {
     saved = JSON.parse(readFileSync(path, "utf-8")) as Partial<XPollState>;
   } catch {
     oauthSeen.set(fresh, oauthKey(fresh));
+    refusalSeen.set(fresh, fresh.rejectedRefresh);
     return fresh;
   }
   const sameDay = saved.day === fresh.day;
@@ -164,11 +165,15 @@ function readState(path: string, now: Date): XPollState {
     rejectedRefresh: typeof saved.rejectedRefresh === "string" ? saved.rejectedRefresh : undefined,
   };
   oauthSeen.set(state, oauthKey(state));
+  refusalSeen.set(state, state.rejectedRefresh);
   return state;
 }
 
 /** The pair the state held when this process last read or wrote it. A pair still equal to it was not renewed here. */
 const oauthSeen = new WeakMap<XPollState, string>();
+
+/** The refusal the state held when this process last read or wrote the file. A refusal still equal to it was not set here. */
+const refusalSeen = new WeakMap<XPollState, string | undefined>();
 
 function oauthKey(state: XPollState): string {
   return JSON.stringify(state.oauth ?? null);
@@ -193,9 +198,12 @@ function adoptSavedPair(path: string, state: XPollState): void {
   if (saved !== undefined) state.oauth = saved;
 }
 
-/** Takes the refusal another process saved in the file when this state holds none. */
+/**
+ * Takes the refusal another process saved in the file, unless this process has set its own refusal since it last read or wrote
+ * the file.
+ */
 function adoptSavedRefusal(path: string, state: XPollState): void {
-  if (state.rejectedRefresh !== undefined) return;
+  if (refusalSeen.get(state) !== state.rejectedRefresh) return;
   try {
     const saved = JSON.parse(readFileSync(path, "utf-8")) as { rejectedRefresh?: unknown };
     if (typeof saved.rejectedRefresh === "string") state.rejectedRefresh = saved.rejectedRefresh;
@@ -211,6 +219,7 @@ function writeState(path: string, state: XPollState): void {
   writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
   renameSync(tmp, path);
   oauthSeen.set(state, oauthKey(state));
+  refusalSeen.set(state, state.rejectedRefresh);
 }
 
 /** One request to the X API, parsed as JSON. Rejects on a non-2xx status. */

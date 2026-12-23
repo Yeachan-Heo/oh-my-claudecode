@@ -781,6 +781,19 @@ describe("X mention adapter token renewal", () => {
     expect(JSON.parse(readFileSync(stateFile, "utf-8")).rejectedRefresh).toBe("other-refusal");
   });
 
+  it("takes the refusal another process saves over the one this poll read from the file", async () => {
+    const stateFile = join(dir, "replaced-refusal-state.json");
+    writeFileSync(stateFile, JSON.stringify({ baselined: true, sinceId: "1", rejectedRefresh: "first-refusal" }));
+    mentions = [];
+    onMentions = () => {
+      const saved = JSON.parse(readFileSync(stateFile, "utf-8")) as Record<string, unknown>;
+      writeFileSync(stateFile, JSON.stringify({ ...saved, rejectedRefresh: "second-refusal" }));
+    };
+    await pollXMentions(options({ accessToken: "config-access", refresh: REFRESH, stateFile }));
+
+    expect(JSON.parse(readFileSync(stateFile, "utf-8")).rejectedRefresh).toBe("second-refusal");
+  });
+
   it("without a refresh token, a 401 is logged as an expired token and nothing is renewed", async () => {
     accepted = "access-1";
     mentions = [mention("900", "111", "@bot hi")];
