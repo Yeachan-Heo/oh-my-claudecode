@@ -774,24 +774,41 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   }, 60000);
 
-  it('tool shim: a call quoted in a code block is text, and a closing tag inside an argument does not end the call', async () => {
+  it('tool shim: code is text by the CommonMark fence and span rules, and a call outside code is a call', async () => {
+    const readUse = expect.objectContaining({ type: 'tool_use', name: 'Read', input: { file_path: '/a' } });
     const quoted = 'Format:\n```\n<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n```\nThat is the format.';
     const writing = '<tool_call>{"name":"Write","arguments":{"file_path":"/a","content":"a </tool_call> b"}}</tool_call>';
+    const twoTicks = '<tool_call>{"name":"Bash","arguments":{"command":"echo a`b"}}</tool_call>'
+      + '<tool_call>{"name":"Read","arguments":{"file_path":"/c`d"}}</tool_call>';
+    const text = (answer) => [{ type: 'text', text: answer }];
+    const cases = [
+      { answer: quoted, content: text(quoted), stop: 'end_turn' },
+      { answer: writing, content: [expect.objectContaining({ type: 'tool_use', name: 'Write', input: { file_path: '/a', content: 'a </tool_call> b' } })], stop: 'tool_use' },
+      { answer: `Format: \`${SHIM_CALL}\` is the format.`, content: text(`Format: \`${SHIM_CALL}\` is the format.`), stop: 'end_turn' },
+      { answer: `Format: \`\`${SHIM_CALL}\`\` is the format.`, content: text(`Format: \`\`${SHIM_CALL}\`\` is the format.`), stop: 'end_turn' },
+      { answer: `\`\`\`\`\n\`\`\`\n${SHIM_CALL}\n\`\`\`\``, content: text(`\`\`\`\`\n\`\`\`\n${SHIM_CALL}\n\`\`\`\``), stop: 'end_turn' },
+      { answer: `~~~\n\`\`\`\n${SHIM_CALL}\n~~~`, content: text(`~~~\n\`\`\`\n${SHIM_CALL}\n~~~`), stop: 'end_turn' },
+      { answer: `- \`\`\`\n  ${SHIM_CALL}\n  \`\`\``, content: text(`- \`\`\`\n  ${SHIM_CALL}\n  \`\`\``), stop: 'end_turn' },
+      { answer: `> \`\`\`\n> ${SHIM_CALL}\n> \`\`\``, content: text(`> \`\`\`\n> ${SHIM_CALL}\n> \`\`\``), stop: 'end_turn' },
+      { answer: `- \`\`\`\n  x\n  \`\`\`\n${SHIM_CALL}`, content: [...text('- ```\n  x\n  ```'), readUse], stop: 'tool_use' },
+      { answer: `\`\`\`npm test\`\`\` runs the tests.\n${SHIM_CALL}`, content: [...text('```npm test``` runs the tests.'), readUse], stop: 'tool_use' },
+      { answer: twoTicks, content: [expect.objectContaining({ type: 'tool_use', name: 'Bash', input: { command: 'echo a`b' } }), expect.objectContaining({ type: 'tool_use', name: 'Read', input: { file_path: '/c`d' } })], stop: 'tool_use' },
+    ];
     const fake = await fakeProvider((rec, res, n) => json(res, 200, {
       id: `chatcmpl-q${n}`,
-      choices: [{ message: { role: 'assistant', content: n === 1 ? quoted : writing }, finish_reason: 'stop' }],
+      choices: [{ message: { role: 'assistant', content: cases[n - 1].answer }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 1, completion_tokens: 1 },
     }));
     const c = newCase('shim-parse', { models: SHIM_MODELS });
     c.env.OMC_PROVIDER_TOOL_SHIM = '1';
     const port = await startProxy(c, fake.url);
     try {
-      const quotedReply = await post(port, '/v1/messages', shimUser);
-      expect(quotedReply.json().content).toEqual([{ type: 'text', text: quoted }]);
-      expect(quotedReply.json().stop_reason).toBe('end_turn');
-      const writeReply = await post(port, '/v1/messages', shimUser);
-      expect(writeReply.json().content).toEqual([expect.objectContaining({ type: 'tool_use', name: 'Write', input: { file_path: '/a', content: 'a </tool_call> b' } })]);
-      expect(writeReply.json().stop_reason).toBe('tool_use');
+      for (const { answer, content, stop } of cases) {
+        const reply = await post(port, '/v1/messages', shimUser);
+        expect(reply.json().content, answer).toEqual(content);
+        expect(reply.json().stop_reason, answer).toBe(stop);
+      }
+      expect(JSON.parse(fake.requests[0].body).messages[0].content).toContain('A call inside a fenced code block or inside backticks is only an example');
     } finally {
       await c.stop();
     }
@@ -817,6 +834,9 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       const forced = await post(port, '/v1/messages', { ...shimUser, tool_choice: { type: 'tool', name: 'Read' } });
       expect(forced.json().stop_reason).toBe('tool_use');
       expect(JSON.parse(fake.requests[2].body).messages[0].content).toContain('You must call the tool Read in this answer.');
+      const any = await post(port, '/v1/messages', { ...shimUser, tool_choice: { type: 'any' } });
+      expect(any.json().stop_reason).toBe('tool_use');
+      expect(JSON.parse(fake.requests[3].body).messages[0].content).toContain('You must call one of the tools below in this answer.');
     } finally {
       await c.stop();
     }

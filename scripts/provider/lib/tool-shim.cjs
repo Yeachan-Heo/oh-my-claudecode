@@ -14,6 +14,7 @@ function toolShimPrompt(tools, choice) {
     'You can call the tools listed below. To call one, write a line of this form and nothing else on it:',
     '<tool_call>{"name": "<tool name>", "arguments": {<arguments as a JSON object>}}</tool_call>',
     'The client runs the call and sends its result back in a <tool_result> block. Do not describe a call instead of making it.',
+    'A call inside a fenced code block or inside backticks is only an example: the client does not run it.',
   ];
   if (isObject(choice) && choice.type === 'any') lines.push('You must call one of the tools below in this answer.');
   if (isObject(choice) && choice.type === 'tool' && typeof choice.name === 'string') {
@@ -64,33 +65,143 @@ function readCall(text, open) {
   return null;
 }
 
-// True when the text before a tag is inside a fenced code block or an inline code span, where a call is only an example.
-function inCode(before) {
-  const lineStart = before.lastIndexOf('\n') + 1;
-  if ((before.slice(lineStart).match(/`/g) ?? []).length % 2 === 1) return true;
-  let fenced = false;
-  for (const line of before.slice(0, lineStart).split('\n')) {
-    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+// Code by CommonMark, one rule for the whole answer. The block containers are the blockquote, { quote: true }, and the
+// list item, { col }, where col is the column its content starts at. A fence is a run of at least three backticks or
+// tildes indented up to three spaces; a backtick fence's info string has no backtick. A fence closes with a run of the
+// same character, at least as long, indented up to three spaces. A span is a backtick run closed by the next run of the
+// same length in its paragraph; a run with no such closer is text.
+const BLOCKQUOTE = /^ {0,3}> ?/;
+const LIST_ITEM = /^( {0,3})([-+*]|\d{1,9}[.)])( *)/;
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/;
+const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+// The containers that open on a line, outermost first, and the position where the rest of the line begins.
+function openContainers(line) {
+  const containers = [];
+  let pos = 0;
+  for (;;) {
+    const quote = BLOCKQUOTE.exec(line.slice(pos));
+    if (quote) {
+      containers.push({ quote: true });
+      pos += quote[0].length;
+      continue;
+    }
+    const item = LIST_ITEM.exec(line.slice(pos));
+    if (!item || (item[3] === '' && item[0].length < line.length - pos)) break;
+    const gap = item[3].length;
+    const col = pos + item[1].length + item[2].length + (gap >= 1 && gap <= 4 ? gap : 1);
+    containers.push({ col });
+    pos = col;
   }
-  return fenced;
+  return { containers, pos };
 }
 
-// The calls and the text of an answer. A tag inside code is quoted text, not a call. Any call that is not valid makes the
+// The position where the text of a line begins inside the containers of an open fence, or null when the line has left
+// one of them. A blockquote line needs its marker; a list item line needs its indentation, and a blank line stays in it.
+function enter(line, containers) {
+  let pos = 0;
+  for (const container of containers) {
+    if (container.quote) {
+      const quote = BLOCKQUOTE.exec(line.slice(pos));
+      if (!quote) return null;
+      pos += quote[0].length;
+    } else if (line.slice(pos).trim() === '') {
+      pos = line.length;
+    } else {
+      if (/^ */.exec(line.slice(pos))[0].length < container.col - pos) return null;
+      pos = container.col;
+    }
+  }
+  return pos;
+}
+
+// The fence that a line opens, or null.
+function fenceOpen(rest) {
+  const fence = FENCE_OPEN.exec(rest);
+  if (!fence || (fence[1][0] === '`' && fence[2].includes('`'))) return null;
+  return { ch: fence[1][0], len: fence[1].length };
+}
+
+// The code spans of the paragraph [from, to): each backtick run that has a closer of its length opens a span.
+function spanRanges(text, from, to, out) {
+  const runs = [...text.slice(from, to).matchAll(/`+/g)].map((m) => [from + m.index, m[0].length]);
+  for (let i = 0; i < runs.length; i++) {
+    const close = runs.findIndex((run, k) => k > i && run[1] === runs[i][1]);
+    if (close === -1) continue;
+    out.push([runs[i][0], runs[close][0] + runs[close][1]]);
+    i = close;
+  }
+}
+
+// The code of a text as [start, end) ranges in order: the fenced blocks, from the opening line through the closing line
+// (or to the end of the container or of the text), and the code spans of each paragraph.
+function codeRanges(text) {
+  const ranges = [];
+  let fence = null;
+  let para = -1;
+  const endPara = (end) => {
+    if (para !== -1) spanRanges(text, para, end, ranges);
+    para = -1;
+  };
+  let start = 0;
+  for (const raw of text.split('\n')) {
+    const lineStart = start;
+    start += raw.length + 1;
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (fence) {
+      const pos = enter(line, fence.containers);
+      if (pos !== null) {
+        const close = FENCE_CLOSE.exec(line.slice(pos));
+        if (close && close[1][0] === fence.ch && close[1].length >= fence.len) {
+          ranges.push([fence.start, start]);
+          fence = null;
+        }
+        continue;
+      }
+      ranges.push([fence.start, lineStart]);
+      fence = null;
+    }
+    const { containers, pos } = openContainers(line);
+    const rest = line.slice(pos);
+    const blank = rest.trim() === '';
+    const opened = blank ? null : fenceOpen(rest);
+    if (opened) {
+      endPara(lineStart);
+      fence = { ...opened, containers, start: lineStart };
+      continue;
+    }
+    if (blank || containers.some((container) => !container.quote)) endPara(lineStart);
+    if (!blank && para === -1) para = lineStart;
+  }
+  endPara(text.length);
+  if (fence) ranges.push([fence.start, text.length]);
+  return ranges;
+}
+
+// True when the position is inside one of the code ranges.
+const inCode = (ranges, at) => ranges.some(([from, to]) => at >= from && at < to);
+
+// The calls and the text of an answer. A call inside code is quoted text, not a call. Any call that is not valid makes the
 // whole answer plain text: calls: [] and text unchanged. The text is trimmed only when there are calls.
 function parseToolShim(text) {
   const calls = [];
   const spans = [];
-  // Accepted calls are blanked in masked, so their backticks and fences do not count as code around the tags after them.
+  // An accepted call is blanked in masked, line breaks kept, so its backticks and fences do not count as code for the
+  // tags after it.
   let masked = text;
+  let ranges = codeRanges(masked);
   let from = 0;
   for (let open = masked.indexOf(OPEN); open !== -1; open = masked.indexOf(OPEN, from)) {
-    from = open + OPEN.length;
-    if (inCode(masked.slice(0, open))) continue;
+    if (inCode(ranges, open)) {
+      from = open + OPEN.length;
+      continue;
+    }
     const found = readCall(text, open);
     if (!found) return { text, calls: [] };
     calls.push(found.call);
     spans.push([open, found.end]);
-    masked = masked.slice(0, open) + ' '.repeat(found.end - open) + masked.slice(found.end);
+    masked = masked.slice(0, open) + masked.slice(open, found.end).replace(/[^\n]/g, ' ') + masked.slice(found.end);
+    ranges = codeRanges(masked);
     from = found.end;
   }
   if (calls.length === 0) return { text, calls };
