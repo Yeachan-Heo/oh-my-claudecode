@@ -2381,7 +2381,8 @@ async function main() {
     // `/ask <provider> ...` delegates the remainder of the prompt to an
     // advisor process. Magic keywords inside that delegated payload must not
     // activate modes in the current Claude Code session.
-    if (isExplicitAskSlashInvocation(prompt)) {
+    // `/boss <goal>` runs its own workflow, so words in the goal must not start another mode.
+    if (isExplicitAskSlashInvocation(prompt) || /^\s*\/(?:oh-my-claudecode:)?boss(?=\s|$)/i.test(prompt)) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
