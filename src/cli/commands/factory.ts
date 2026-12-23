@@ -58,6 +58,7 @@ export function factoryCommand(): Command {
     .requiredOption('--repo <names>', 'repository whitelist, comma-separated owner/name')
     .option('--cwd <dir>', 'repository whose .omc state root the daemon writes to', process.cwd())
     .action((options: { port: number; host: string; repo: string; cwd: string }) => {
+      // The listener is long-lived: the helper gets its configured timeout, not the 1 s hook budget. The first call decides.
       const secret = secretsEnvironment(NO_HOOK_BUDGET_MS).OMC_FACTORY_HMAC_SECRET;
       if (!secret) {
         console.error(chalk.red('refused: no HMAC secret. Set OMC_FACTORY_HMAC_SECRET.'));

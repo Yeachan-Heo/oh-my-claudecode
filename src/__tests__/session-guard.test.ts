@@ -427,6 +427,12 @@ describe('standing consents: the consent log is out of the model reach', () => {
     expect(decisionOf(callTool('Bash', { command: `printf '{}' >> ${consentLog()}` }, { env: ON }))).toBe('deny');
   });
 
+  it('denies a write to the log in another letter case before the first grant creates it', () => {
+    rmSync(consentLog());
+    const upper = consentLog().replace('consents.jsonl', 'Consents.JSONL');
+    expect(decisionOf(callTool('Write', { file_path: upper, content: '{}' }, { env: ON }))).toBe('deny');
+  });
+
   it('denies a Bash or PowerShell command that names the log in another letter case', () => {
     const upper = consentLog().replace('consents.jsonl', 'Consents.JSONL');
     expect(decisionOf(callTool('Bash', { command: `printf '{}' >> ${upper}` }, { env: ON }))).toBe('deny');

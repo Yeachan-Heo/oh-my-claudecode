@@ -24,7 +24,7 @@ export const SECRETS_HELPER_SWITCH = "OMC_SECRETS_HELPER";
 export const SECRETS_OP_SWITCH = "OMC_SECRETS_OP";
 
 /** Budget for a helper run from a hook: the session-end notification budget is 2 s, the hook 1.5 s. */
-const HOOK_BUDGET_MS = 1000;
+export const HOOK_BUDGET_MS = 1000;
 /** No budget beyond the configured helperTimeoutSeconds: for tool calls (MCP), which have no hook deadline. */
 export const NO_HOOK_BUDGET_MS = Number.POSITIVE_INFINITY;
 const DEFAULT_HELPER_TIMEOUT_SECONDS = 3;
