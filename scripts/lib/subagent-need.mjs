@@ -79,11 +79,12 @@ function cutJsonBytes(text, max) {
 
 /**
  * The question of a report: the first non-empty line, when it has the form `NEED: question | option | option`.
- * Returns `{ question, options }`, or null for any other text.
+ * Returns `{ question, options }`, or null for any other text. The stored secret literals are masked before the split, so a
+ * secret that holds a `|` is one literal and cannot be cut into a question and options.
  */
-export function parseNeed(text) {
+export function parseNeed(text, literals = []) {
   if (typeof text !== 'string') return null;
-  const first = text.split('\n').map((line) => line.trim()).find((line) => line !== '');
+  const first = maskSecretLiterals(text, literals).split('\n').map((line) => line.trim()).find((line) => line !== '');
   const match = first === undefined ? null : /^NEED:(.*)$/.exec(first);
   if (!match) return null;
   const parts = match[1].split('|').map((part) => part.trim());

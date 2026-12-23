@@ -3,11 +3,13 @@
  * checks of the contract, the sort order, and the opt-in registration (OMC_ENABLE_TOOLS=review).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildOptInTools } from '../opt-in-tools.js';
-import { reportFindingsTool } from '../review-findings-tools.js';
+import * as store from '../../../scripts/lib/secret-store.mjs';
+import { reportFindingsTool, reviewFilePath } from '../review-findings-tools.js';
 
 const SAVED_SESSION = process.env.CLAUDE_CODE_SESSION_ID;
 const SAVED_HOME = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
@@ -67,6 +69,59 @@ describe('report_findings', () => {
     openQuestions: Array<{ file: string; line?: number }>;
     findings: Array<{ id?: string; severity: string; shortSummary: string; summary: string }>;
   };
+
+  it('reads and writes the review at the root of the repository from a subdirectory', async () => {
+    const repo = join(base, 'repo');
+    const sub = join(repo, 'src', 'deep');
+    mkdirSync(sub, { recursive: true });
+    execFileSync('git', ['init', '-q', repo]);
+    const file = join(repo, '.omc', 'reviews', 'sess-1.json');
+    vi.spyOn(process, 'cwd').mockReturnValue(sub);
+
+    const reply = await call({ findings: [lib] });
+
+    expect(reply.isError).toBeUndefined();
+    expect(existsSync(file)).toBe(true);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+    expect(reviewFilePath('sess-1', sub)).toBe(file);
+    expect(reviewFilePath('sess-1', repo)).toBe(file);
+  });
+
+  it('masks a stored secret in every text field before the save while the secrets group is on', async () => {
+    const savedEnv = { OMC_HOME: process.env.OMC_HOME, OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS };
+    const secret = 'pa|ss-SECRET-4471';
+    process.env.OMC_HOME = join(base, 'omc');
+    process.env.OMC_ENABLE_TOOLS = 'review,secrets';
+    try {
+      store.setSecret(store.secretsDir(), { name: 'DEPLOY_KEY', kind: 'env', value: secret });
+      const reply = await call({
+        findings: [
+          {
+            ...lib,
+            id: secret,
+            file: `lib/${secret}.ts`,
+            summary: `Token ${secret} in the log.`,
+            failureScenario: `Reader sees ${secret}.`,
+            category: secret,
+            outcomeNote: `Note ${secret}.`,
+          },
+        ],
+      });
+
+      expect(reply.isError).toBeUndefined();
+      expect(readFileSync(join(reviewsDir, 'sess-1.json'), 'utf8')).not.toContain('SECRET-4471');
+      expect(saved().findings[0].summary).toBe('Token [REDACTED] in the log.');
+
+      process.env.OMC_ENABLE_TOOLS = 'review';
+      await call({ findings: [{ ...lib, summary: `Token ${secret} in the log.` }] });
+      expect(saved().findings[0].summary).toBe(`Token ${secret} in the log.`);
+    } finally {
+      if (savedEnv.OMC_HOME === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = savedEnv.OMC_HOME;
+      if (savedEnv.OMC_ENABLE_TOOLS === undefined) delete process.env.OMC_ENABLE_TOOLS;
+      else process.env.OMC_ENABLE_TOOLS = savedEnv.OMC_ENABLE_TOOLS;
+    }
+  });
 
   it('saves the findings sorted by severity, then confidence, under the session id', async () => {
     const reply = await call({ findings: [lib, high, critical] });
