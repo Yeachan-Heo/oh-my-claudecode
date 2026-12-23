@@ -3,18 +3,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  changeWindowAdvisory,
-  changeWindowNow,
-  formatInstant,
-  hookCommand,
-  introducesCommit,
-  isBlocked,
-  nextEligibleAt,
-  normalizeConfig,
-  parseWindowSpec,
-  verifyChangeWindow,
-} from '../../scripts/lib/change-window.mjs';
+import { changeWindowAdvisory, changeWindowNow, formatInstant, hookCommand, introducesCommit, isBlocked, nextEligibleAt, normalizeConfig, parseWindowSpec, verifyChangeWindow, repoRoot } from '../../scripts/lib/change-window.mjs';
 import {
   changeWindowInstall,
   changeWindowList,
@@ -569,7 +558,7 @@ describe('change window install and uninstall', () => {
     const repo = makeRepo();
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
     chmodSync(join(repo, LOCATOR), 0o666);
-    expect(verifyChangeWindow(repo, 'win32')).toEqual([]);
+    expect(verifyChangeWindow(repoRoot(repo), 'win32')).toEqual([]);
   });
 });
 
