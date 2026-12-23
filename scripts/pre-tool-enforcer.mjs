@@ -3752,6 +3752,13 @@ async function main() {
     await recordTurnTool(data);
     await setJevHookContext(data);
     await resolveJevSessionFiles(data, directory);
+    if (process.env.OMC_KEEP_AWAKE === '1') {
+      try {
+        const { touchLease, deliverSystemMessage } = await import('./lib/keep-awake.mjs');
+        const notice = touchLease(data.session_id, 900);
+        if (notice) deliverSystemMessage(notice);
+      } catch { /* keep-awake never breaks the hook */ }
+    }
 
     // Effect acceptance guard (.omc/effect-accept.json): a protected Bash or MCP call is denied before it runs, so the
     // effect reaches the provider through effect_commit instead. A model call that writes the rules file is denied too.

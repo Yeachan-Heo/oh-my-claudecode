@@ -8,7 +8,7 @@ import { Command } from 'commander';
 import chalk from 'chalk';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../features/sandbox/local-worktree.js';
 import { SandboxError } from '../features/sandbox/spi.js';
-import { terminalText } from './commands/session-search.js';
+import { terminalText } from '../lib/terminal-text.js';
 
 function errorMessage(error: unknown): string {
   if (error instanceof SandboxError) return `${error.code}: ${error.message}`;
