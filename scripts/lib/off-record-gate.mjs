@@ -11,7 +11,8 @@
  * be read is off-record: any error other than "no such file", and "no such file" under a path that has a file as an
  * ancestor (Windows reports that as ENOENT). Switching a session off also leaves an empty trace at
  * <Jev log directory>/off-record-seen/<session id>. `omc: on-record` removes the marker but not the trace, and the
- * autonomous memory skips every session with a trace, so no part of it is read.
+ * autonomous memory skips every session with a trace (or, from before the trace existed, with a marker), so no part of
+ * it is read.
  */
 import { rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -110,12 +111,15 @@ export function offRecordMarkedSync(sessionId, env = process.env) {
 }
 
 /**
- * Whether the session was ever switched off-record: its trace stands, whatever the switch and the marker say now. The
- * autonomous memory reads it and skips the session as a whole. A trace that cannot be read counts as present.
+ * Whether the session was ever switched off-record: its trace or its marker stands, whatever the switch says now. The
+ * marker alone covers a session switched off before the trace was written. The autonomous memory reads it and skips the
+ * session as a whole. A trace or a marker that cannot be read counts as present.
  */
 export function offRecordEverSync(sessionId, env = process.env) {
-  const path = offRecordTracePath(sessionId, env);
-  return path !== undefined && markerStandsSync(path);
+  const trace = offRecordTracePath(sessionId, env);
+  if (trace !== undefined && markerStandsSync(trace)) return true;
+  const marker = offRecordMarkerPath(sessionId, env);
+  return marker !== undefined && markerStandsSync(marker);
 }
 
 function touchSync(path) {

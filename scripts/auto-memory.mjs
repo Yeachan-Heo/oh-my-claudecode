@@ -106,7 +106,7 @@ function projectTranscriptDir(memoryRoot) {
 }
 
 // Sessions of the project that are idle for MIN_IDLE_MS to MAX_IDLE_MS, newest first. The excluded session is left out, and so is
-// a session that was ever off-record (its trace, see off-record-gate.mjs, which `on-record` leaves in place): its transcript is never read.
+// a session that was ever off-record (its trace or, from before the trace, its marker, see off-record-gate.mjs; `on-record` leaves the trace in place): its transcript is never read.
 function idleSessions(dir, now, excludeSession, env) {
   if (!existsSync(dir)) return [];
   const sessions = [];
@@ -261,6 +261,8 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
       report.skipped += 1;
       continue;
     }
+    // The switch may have come during an earlier call of this run: the session is checked again before its transcript is sent.
+    if (offRecordEverSync(session.sid, env)) continue;
     renewLease(dir, owner);
     const call = await runClaudeChild({ env, role: EXTRACT_ROLE, model: MODEL, prompt: extractPrompt(condense(entries)), maxTurns: 1 });
     const answer = answerOf(call);

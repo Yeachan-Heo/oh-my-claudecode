@@ -32,6 +32,13 @@ const result = phase === 'summary'
   ? (process.env.FAKE_SUMMARY ?? 'Summary line.')
   : (process.env.FAKE_EXTRACT ?? 'Decision: keep tabs. Key sk-ant-abc123def456');
 process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result, total_cost_usd: 0.25 }) + '\\n');
+if (process.env.FAKE_SWITCH_SID && phase === 'extract') {
+  // The user switches another session off-record while this run is going on: its trace and its marker are written.
+  for (const name of ['off-record-seen', 'off-record']) {
+    fs.mkdirSync(require('node:path').join(process.env.OMC_JEV_LOG_DIR, name), { recursive: true });
+    fs.writeFileSync(require('node:path').join(process.env.OMC_JEV_LOG_DIR, name, process.env.FAKE_SWITCH_SID), '');
+  }
+}
 if (process.env.FAKE_DONE) fs.writeFileSync(process.env.FAKE_DONE, 'done');
 `;
 
@@ -275,6 +282,33 @@ describe('auto memory pipeline: off-record sessions', () => {
     expect(result.status).toBe(0);
     expect(calls(box)).toHaveLength(0);
     expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(false);
+  });
+
+  it('does not read a session switched on again, also in a run without the switch', () => {
+    const box = sandbox();
+    const logDir = join(box.root, 'jev');
+    const env = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir };
+    expect(setOffRecord({ sessionId: 'secret', offRecord: true }, env)).toBe(true);
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    expect(setOffRecord({ sessionId: 'secret', offRecord: false }, env)).toBe(true);
+    // The trace outlives the switch: a run with OMC_OFF_RECORD unset still skips the session.
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '', OMC_JEV_LOG_DIR: logDir });
+    expect(result.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(false);
+  });
+
+  it('skips a session switched off-record during the run, before its transcript is sent to the model', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'first', { idleMs: 19 * HOUR });
+    writeSession(box, box.project, 'second', { idleMs: 20 * HOUR });
+    const logDir = join(box.root, 'jev');
+    // The model call for 'first' (the newer session, read first) switches 'second' off-record.
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir, FAKE_SWITCH_SID: 'second' });
+    expect(result.status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'first.md'))).toBe(true);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'second.md'))).toBe(false);
   });
 
   it('control: the same session is read when it has no marker and the switch is on', () => {
