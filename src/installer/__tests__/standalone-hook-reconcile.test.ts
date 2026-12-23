@@ -63,6 +63,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'completion-claim.mjs',
+  'conflict-scan.mjs',
   'config-dir.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
@@ -85,6 +86,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',
+  'tool-groups.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
   'workflow-profile-runtime.mjs',
@@ -233,6 +235,91 @@ describe('install() standalone hook reconciliation', () => {
       } finally {
         rmSync(noWorkspace, { recursive: true, force: true });
       }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('wires the opt-in conflict hint into the standalone PostToolUse hook for a Read of a conflicted file', async () => {
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true, skipHud: true });
+    expect(result.success).toBe(true);
+    expect(existsSync(join(testClaudeDir, 'hooks', 'lib', 'conflict-scan.mjs'))).toBe(true);
+    expect(existsSync(join(testClaudeDir, 'hooks', 'lib', 'tool-groups.mjs'))).toBe(true);
+
+    const repo = mkdtempSync(join(tmpdir(), 'omc-standalone-conflict-'));
+    try {
+      writeFileSync(join(repo, 'merge.txt'), 'keep\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n');
+      const runHook = (toolInput: Record<string, unknown>, conflictHint: string) => spawnSync(
+        process.execPath,
+        [join(testClaudeDir, 'hooks', 'post-tool-use.mjs')],
+        {
+          cwd: repo,
+          input: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Read', tool_input: toolInput, cwd: repo }),
+          encoding: 'utf8',
+          timeout: 15_000,
+          env: {
+            ...process.env,
+            HOME: testHomeDir,
+            USERPROFILE: testHomeDir,
+            CLAUDE_CONFIG_DIR: testClaudeDir,
+            CLAUDE_PLUGIN_ROOT: '',
+            OMC_CONFLICT_HINT: conflictHint,
+          },
+        },
+      );
+      const additionalContextOf = (run: ReturnType<typeof runHook>) => {
+        expect(run.status, run.stderr).toBe(0);
+        const output = JSON.parse(run.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
+        return output.hookSpecificOutput?.additionalContext ?? '';
+      };
+
+      expect(additionalContextOf(runHook({ file_path: 'merge.txt' }, '1')))
+        .toContain('Merge conflict markers: 1 conflict in merge.txt, at L2-6.');
+      expect(additionalContextOf(runHook({ file_path: 'merge.txt', offset: 3 }, '1'))).toBe('');
+      expect(additionalContextOf(runHook({ file_path: 'merge.txt' }, ''))).toBe('');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('tells the standalone SessionStart hook that OMC_AUTO_MEMORY does nothing without the plugin', async () => {
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true, skipHud: true });
+    expect(result.success).toBe(true);
+
+    const repo = mkdtempSync(join(tmpdir(), 'omc-standalone-auto-memory-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      const runHook = (autoMemory: string) => spawnSync(
+        process.execPath,
+        [join(testClaudeDir, 'hooks', 'session-start.mjs')],
+        {
+          cwd: repo,
+          input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'standalone-auto-memory', cwd: repo }),
+          encoding: 'utf8',
+          timeout: 15_000,
+          env: {
+            ...process.env,
+            HOME: testHomeDir,
+            USERPROFILE: testHomeDir,
+            CLAUDE_CONFIG_DIR: testClaudeDir,
+            CLAUDE_PLUGIN_ROOT: '',
+            OMC_STATE_DIR: '',
+            OMC_NOTIFY: '0',
+            OMC_HOOK_BACKGROUND_CHILD: '1',
+            OMC_AUTO_MEMORY: autoMemory,
+          },
+        },
+      );
+      const notice = 'OMC_AUTO_MEMORY=1 has no effect in a standalone install';
+      const on = runHook('1');
+      expect(on.status, on.stderr).toBe(0);
+      expect((JSON.parse(on.stdout.trim()) as { systemMessage?: string }).systemMessage ?? '').toContain(notice);
+
+      const off = runHook('');
+      expect(off.status, off.stderr).toBe(0);
+      expect((JSON.parse(off.stdout.trim()) as { systemMessage?: string }).systemMessage ?? '').not.toContain(notice);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
