@@ -798,6 +798,28 @@ describe('pr-inline-review: one-word working-tree root', () => {
     expect(body).toContain('Expected: curl localhost:3000/api/app/users');
     expect(body).toContain('Actual: read src/a.ts');
   });
+
+  it('a flag glued to the root is cut: -I/app/include publishes as -Iinclude, and src/app/ is still kept', async () => {
+    const harness = track(
+      setup({ findings: [{ ...BLOCKER, command: 'gcc -I/app/include src/app/a.c', actualOutput: '/app/src/a.ts failed' }] }),
+    );
+    const out: string[] = [];
+    const code = await runInlineReview([join(harness.dir, 'findings.json'), '--pr', '7', '--repo', 'o/r'], {
+      cwd: '/app',
+      env: {},
+      gh: harness.gh,
+      git: harness.git,
+      scanText: () => [],
+      loadConfig: () => ({ orgMarkers: [], allowPrivateDocUrls: [], privatePaths: [] }),
+      out: (text: string) => out.push(text),
+      err: () => {},
+    });
+    expect(code).toBe(0);
+    const report = JSON.parse(out.join('')) as { payload: { comments: { body: string }[] } };
+    const body = report.payload.comments[0].body;
+    expect(body).toContain('Reproduction: `gcc -Iinclude src/app/a.c`');
+    expect(body).toContain('Actual: src/a.ts failed');
+  });
 });
 
 describe('pr-inline-review: local root glued to a flag or a colour code', () => {
@@ -810,6 +832,13 @@ describe('pr-inline-review: local root glued to a flag or a colour code', () => 
     expect(trial.code, trial.stderr).toBe(0);
     return (JSON.parse(trial.stdout) as { payload: { comments: { body: string }[] } }).payload.comments[0].body;
   }
+
+  it('a root at the end of a command or output, or before a dot that ends a sentence, is cut too', async () => {
+    const body = await bodyOf(`cd ${root}; make`, `read ${root}.`);
+    expect(body).toContain('Reproduction: `cd ; make`');
+    expect(body).toContain('Actual: read .');
+    expect(body).not.toContain(root);
+  });
 
   it('-I directly before the root is cut: -I<root>/include publishes as -Iinclude', async () => {
     const body = await bodyOf(`gcc -I${join(root, 'include')} t.c`, 'throws');
