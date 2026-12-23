@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { parseDocument } from "yaml";
 import { inferKind } from "../../dispatch.js";
 import { findOcPaths } from "../../find.js";
 import { parseOcPath } from "../../oc-path.js";
@@ -223,6 +224,23 @@ describe("YAML", () => {
   ])("rejects sentinel-bearing YAML before raw emit: %s at %s", (raw, address, value) => {
     expect(() => set(raw, address, value)).toThrow(OcEmitSentinelError);
   });
+  it.each([
+    "a: 1\na: 2\n",
+    "{a: 1, a: 2}\n",
+    "outer:\n  - x: 1\n    x: 2\n",
+    "n: 1\nn: 2\nm:\n  k: 1\n  k: 1\n",
+  ])("reports repeated map keys exactly as the library parses them: %j", (raw) => {
+    const errors = (doc: { errors: readonly { code: string; message: string; pos: readonly number[] }[] }) =>
+      doc.errors.map(({ code, message, pos }) => ({ code, message, pos }));
+    const library = parseDocument(raw, { prettyErrors: false });
+    expect(errors(library)).toContainEqual(expect.objectContaining({ code: "DUPLICATE_KEY" }));
+    expect(errors(parseYaml(raw).doc)).toEqual(errors(library));
+  });
+
+  it("parses a map with distinct keys without errors", () => {
+    expect(parseYaml("a: 1\nb: [1, 2]\nNaN: x\n").doc.errors).toEqual([]);
+  });
+
   it("stops recursive alias cycles without dropping the first edge", () => {
     const ast = parseYaml("root: &root\n  label: ok\n  self: *root\n");
     const matches = findOcPaths(ast, path("**/label"));
