@@ -171,15 +171,21 @@ function maskQuotedSecrets(text: string): string {
 }
 
 /**
- * The header of a block in a line, after its prefix: at the start of the line, or after the last `:"`, `["` or `,"` of a JSON text, as in
- * `{"text":"token: >-`. `start` is where the header begins in `rest`; `groups` are its named groups.
+ * The opening quote of a JSON string: a `"` after `:`, `,` or `[` and any white space. Each white space run follows one mark, so a scan
+ * for these quotes reads each character once.
+ */
+const JSON_STRING_OPEN = /[:,[]\s*"/g;
+
+/**
+ * The header of a block in a line, after its prefix: at the start of the line, or after the last JSON string that opens in the line, as in
+ * `{"text": "token: >-`. `start` is where the header begins in `rest`; `groups` are its named groups.
  */
 function findBlockHeader(rest: string): { start: number; groups: Record<string, string | undefined> } | undefined {
   const match = BLOCK_HEADER.exec(rest);
   if (match?.groups) return { start: 0, groups: match.groups };
-  const quote = Math.max(rest.lastIndexOf(':"'), rest.lastIndexOf('["'), rest.lastIndexOf(',"'));
-  if (quote < 0) return undefined;
-  const start = quote + 2;
+  let start = -1;
+  for (const open of rest.matchAll(JSON_STRING_OPEN)) start = (open.index ?? 0) + open[0].length;
+  if (start < 0) return undefined;
   const inner = BLOCK_HEADER.exec(rest.slice(start));
   return inner?.groups ? { start, groups: inner.groups } : undefined;
 }
