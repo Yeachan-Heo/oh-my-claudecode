@@ -7,7 +7,6 @@
 import { z } from 'zod';
 import { singleErrorBlock } from '../agents/prompt-helpers.js';
 import { DOCUMENT_EXTENSIONS, documentKindOf } from './document/extract.js';
-import { readDocumentPage } from './document/read-page.js';
 import { withoutControls } from './document/units.js';
 import { runInWorker } from './run-in-worker.js';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';

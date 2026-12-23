@@ -19,7 +19,11 @@ export function malformedXml(part: string): Error {
   return new MalformedXml(`Malformed XML in ${part}`);
 }
 
-/** The most elements one package may hold in all its parts together. A worksheet of about a million cells is well inside it. */
+/**
+ * The most elements one document may hold in all its parts together, counted as they are parsed. A cell with a value takes at
+ * least two elements (c and v) and a row one more, so a workbook of about a million filled cells is over the budget. The
+ * whole document is parsed before the first page is cut, so the budget applies to every page.
+ */
 export const MAX_DOCUMENT_ELEMENTS = 2_000_000;
 
 /** The elements a package may still hold: every part of the package draws on the same count. */
