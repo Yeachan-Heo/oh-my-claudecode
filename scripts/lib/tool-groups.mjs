@@ -50,6 +50,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'effect': 'effect',
   'artifact': 'artifact',
   'offload': 'offload',
+  'custom': 'custom',
+  'document': 'document',
   'media': 'media',
   'vision': 'vision',
 };
@@ -79,6 +81,8 @@ const OPT_IN_GROUPS = [
   'effect',
   'artifact',
   'offload',
+  'custom',
+  'document',
   'media',
   'vision',
 ];

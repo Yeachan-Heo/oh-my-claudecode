@@ -154,6 +154,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_COMPUTER",
+      "class": "public"
+    },
+    {
       "name": "OMC_CONFIG_PATH",
       "class": "internal"
     },
@@ -224,6 +228,10 @@
     {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CUSTOM_TOOLS_PATHS",
+      "class": "public"
     },
     {
       "name": "OMC_DAEMON_CONFIG_FILE",
@@ -352,6 +360,10 @@
     {
       "name": "OMC_FEISHU_DOMAIN",
       "class": "internal"
+    },
+    {
+      "name": "OMC_FINALIZE",
+      "class": "public"
     },
     {
       "name": "OMC_FLEET",
@@ -839,6 +851,10 @@
     },
     {
       "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROFILES_DIR",
       "class": "public"
     },
     {
@@ -1423,6 +1439,10 @@
     },
     {
       "name": "OMC_TRUST_PROJECT_SKILLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_TOOLS",
       "class": "public"
     },
     {

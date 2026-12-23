@@ -71,11 +71,11 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     const { profile: loaded } = loadProfile(env);
     const accountsDir = statePath(loaded, env, 'accounts');
     const proxyDir = statePath(loaded, env, 'proxy');
-    const run = (args, extra = {}) => {
+    const run = (args, extra = {}, options = {}) => {
       rmSync(join(home, 'fake.json'), { force: true });
       const merged = { ...env, ...extra };
       for (const key of Object.keys(merged)) if (merged[key] === undefined) delete merged[key];
-      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, ...args], { env: merged, encoding: 'utf8', timeout: 30000 });
+      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, ...args], { env: merged, cwd: options.cwd, encoding: 'utf8', timeout: 30000 });
       let seen = null;
       try { seen = JSON.parse(readFileSync(join(home, 'fake.json'), 'utf8')); } catch { /* claude not called */ }
       return { status: r.status, stdout: r.stdout, stderr: r.stderr, called: seen !== null, argv: seen?.argv ?? null, env: seen?.env ?? null };
@@ -93,6 +93,155 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     writeFileSync(join(f.proxyDir, 'client-token'), `${TOKEN}\n`, { mode: 0o600 });
     return stub;
   }
+
+  it('(U4) the resume options are read before a `--` terminator only: a prompt after it that names --session and --resume-on reaches claude intact', () => {
+    const f = fixture({ transport: 'process' });
+    const session = '11111111-2222-4333-8444-555555555555';
+    const r = f.run(['--resume-on', 'main', '--session', session, '--', '--session', 'text', '--resume-on']);
+    expect(r.status).toBe(0);
+    expect(r.argv).toEqual(['--resume', session, '--', '--session', 'text', '--resume-on']);
+  });
+
+  it('(U5) --settings and --settings= after a `--` terminator are prompt text: no settings file is read from them and claude gets them intact', () => {
+    const f = fixture({ transport: 'process' });
+    const session = '11111111-2222-4333-8444-555555555555';
+    const r = f.run(['--resume-on', 'main', '--session', session, '--', '--settings', 'missing.json', '--settings=/nope', '--bg']);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.argv).toEqual(['--resume', session, '--', '--settings', 'missing.json', '--settings=/nope', '--bg']);
+  });
+
+  it('(U6) --resume-on with the process transport: the key variables of every account leave the child environment, the leased token stays', () => {
+    const f = fixture({ transport: 'process', accounts: [
+      { id: 'main', label: 'main', type: 'oauth-token', key: { env: 'ACC_MAIN_TOKEN' } },
+      { id: 'spare', label: 'spare', type: 'oauth-token', key: { env: 'ACC_SPARE_TOKEN' } },
+    ] });
+    const session = '11111111-2222-4333-8444-555555555555';
+    const r = f.run(['--resume-on', 'main', '--session', session], { ACC_MAIN_TOKEN: 'tok-main', ACC_SPARE_TOKEN: 'tok-spare' });
+    expect(r.status).toBe(0);
+    expect(r.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('tok-main');
+    expect(r.env.ACC_MAIN_TOKEN).toBeUndefined();
+    expect(r.env.ACC_SPARE_TOKEN).toBeUndefined();
+  });
+
+  it('(U7) a config directory given only by OMC_CLAUDE_CONFIG_DIR reaches the child as CLAUDE_CONFIG_DIR, with ~ expanded', () => {
+    const f = fixture({ transport: 'process' });
+    const session = '11111111-2222-4333-8444-555555555555';
+    const r = f.run(['--resume-on', 'main', '--session', session], { CLAUDE_CONFIG_DIR: undefined, OMC_CLAUDE_CONFIG_DIR: '~/cfg-omc' });
+    expect(r.status).toBe(0);
+    expect(r.env.CLAUDE_CONFIG_DIR).toBe(join(f.home, 'cfg-omc'));
+    expect(r.env.OMC_CLAUDE_CONFIG_DIR).toBe(join(f.home, 'cfg-omc'));
+  });
+
+  it('(U4b) --resume-on given twice: exit 2, claude not called', () => {
+    const f = fixture({ transport: 'process' });
+    const r = f.run(['--resume-on', 'main', '--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+  });
+
+  it('(U5) process transport with no usable claude binary: exit 127 and the account state is not written (the session is not pinned for a start that never ran)', () => {
+    const f = fixture({ transport: 'process' });
+    const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt'], { OMC_PROVIDER_CLAUDE_BIN: join(f.dir, 'missing-claude') });
+    expect(r.status).toBe(127);
+    expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+  });
+
+  it('(U2) process transport with a custom CLAUDE_CONFIG_DIR: the child gets OMC_CLAUDE_CONFIG_DIR with that directory, so its hooks resolve it under the scrub', () => {
+    const f = fixture({ transport: 'process' });
+    const dir = join(f.dir, 'cfg');
+    const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt'], { CLAUDE_CONFIG_DIR: dir });
+    expect(r.status).toBe(0);
+    expect(r.env.CLAUDE_CONFIG_DIR).toBe(dir);
+    expect(r.env.OMC_CLAUDE_CONFIG_DIR).toBe(dir);
+  });
+
+  it('(U8) neither CLAUDE_CONFIG_DIR nor OMC_CLAUDE_CONFIG_DIR set: the process child gets no CLAUDE_CONFIG_DIR, so Claude Code reads ~/.claude.json', () => {
+    const f = fixture({ transport: 'process' });
+    const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt'], { CLAUDE_CONFIG_DIR: undefined, OMC_CLAUDE_CONFIG_DIR: undefined });
+    expect(r.status).toBe(0);
+    expect(r.env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
+    // OMC_CLAUDE_CONFIG_DIR that names the default directory is no reason to set CLAUDE_CONFIG_DIR either.
+    const pinned = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt'], { CLAUDE_CONFIG_DIR: undefined, OMC_CLAUDE_CONFIG_DIR: join(f.home, '.claude') });
+    expect(pinned.status).toBe(0);
+    expect(pinned.env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
+  });
+
+  it('(U8c) a config directory that names the default with a trailing separator sets no CLAUDE_CONFIG_DIR', () => {
+    const f = fixture({ transport: 'process' });
+    for (const named of ['~/.claude/', `${f.home}/.claude/`]) {
+      const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt'], { CLAUDE_CONFIG_DIR: undefined, OMC_CLAUDE_CONFIG_DIR: named });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
+    }
+  });
+
+  it('(U9) a user settings file that sets a provider switch refuses the process resume: exit 2, claude not called', () => {
+    const f = fixture({ transport: 'process' });
+    mkdirSync(join(f.home, '.claude'), { recursive: true });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), json({ env: { CLAUDE_CODE_USE_BEDROCK: '1' } }), { mode: 0o600 });
+    const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toMatch(/env\.CLAUDE_CODE_USE_BEDROCK/);
+  });
+
+  it('(U9b) a user settings file that starts with a byte order mark is read as its JSON: the process resume starts', () => {
+    const f = fixture({ transport: 'process' });
+    mkdirSync(join(f.home, '.claude'), { recursive: true });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), `\uFEFF${json({ env: { SESSION_ROLE: 'lane' } })}`, { mode: 0o600 });
+    const r = f.run(['--resume-on', 'main', '--session', '11111111-2222-4333-8444-555555555555', 'prompt']);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+  });
+
+  it('(U8g) gateway start with neither variable: the child gets no CLAUDE_CONFIG_DIR, so Claude Code reads ~/.claude.json', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', '--settings', f.original, 'prompt'], { CLAUDE_CONFIG_DIR: undefined, OMC_CLAUDE_CONFIG_DIR: undefined });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
+      expect(r.env.OMC_CLAUDE_CONFIG_DIR).toBe(join(f.home, '.claude'));
+    } finally {
+      try { process.kill(stub.pid); } catch { /* already ended */ }
+    }
+  });
+
+  it('(U9c) a --settings file that starts with a byte order mark is read as its JSON: an apiKeyHelper in it still refuses', () => {
+    const f = fixture();
+    writeFileSync(f.original, `\uFEFF${json({ apiKeyHelper: '/usr/bin/true', env: {} })}`);
+    const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toMatch(/apiKeyHelper/);
+    expect(r.stderr).not.toMatch(/not valid JSON/);
+  });
+
+  it('(U9d) a --settings file that starts with a byte order mark is read as its JSON: the gateway start goes on', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      writeFileSync(f.original, `\uFEFF${json({ env: { SESSION_ROLE: 'lane' } })}`);
+      const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.called).toBe(true);
+    } finally {
+      try { process.kill(stub.pid); } catch { /* already ended */ }
+    }
+  });
+
+  it('(U2b) gateway start with a custom CLAUDE_CONFIG_DIR: the child gets OMC_CLAUDE_CONFIG_DIR with that directory', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const dir = join(f.dir, 'cfg');
+      const r = f.run(['--bg', '--settings', f.original, 'prompt'], { CLAUDE_CONFIG_DIR: dir });
+      expect(r.status).toBe(0);
+      expect(r.env.OMC_CLAUDE_CONFIG_DIR).toBe(dir);
+    } finally {
+      try { process.kill(stub.pid); } catch { /* already ended */ }
+    }
+  });
 
   it('(1) a profile with the pool switched off: exit 2, claude not called, no settings copy', () => {
     const f = fixture({ pool: false });
@@ -597,6 +746,72 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
     });
 
+    it.each([
+      ['the gateway keys', { ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT}`, ANTHROPIC_CUSTOM_HEADERS: `x-omc-accounts-token: ${TOKEN}`, OMC_ACCOUNT_POOL: 'anthropic', OMC_ALLOW_LOOPBACK_PROXY_PORT: String(PORT) }],
+      ['a foreign base URL', { ANTHROPIC_BASE_URL: FOREIGN_TARGET }],
+    ])('process transport: %s of the caller environment stay out of the child, which gets the account token only', (_, extra) => {
+      const f = fixture({ transport: 'process' });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', 'prompt'], extra);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.called).toBe(true);
+      for (const name of Object.keys(extra)) expect(r.env[name], name).toBeUndefined();
+      expect(r.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(KEY);
+    });
+
+    it.each([
+      ['the --settings file', 'argument', { env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }, 'env.ANTHROPIC_BASE_URL'],
+      ['the user settings.local.json', 'user-local', { apiKeyHelper: '/usr/bin/true' }, 'apiKeyHelper'],
+      ['the project settings.json', 'project', { env: { CLAUDE_CODE_OAUTH_TOKEN: 'x-oauth' } }, 'env.CLAUDE_CODE_OAUTH_TOKEN'],
+      ['the project settings.local.json', 'project-local', { env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }, 'env.ANTHROPIC_BASE_URL'],
+    ])('process transport refuses %s: exit 2, claude not called, the message names the file and the field only', (_, where, content, field) => {
+      const f = fixture({ transport: 'process' });
+      const project = join(f.dir, 'project');
+      mkdirSync(join(project, '.claude'), { recursive: true });
+      mkdirSync(join(f.home, '.claude'), { recursive: true });
+      const target = {
+        argument: f.original,
+        'user-local': join(f.home, '.claude', 'settings.local.json'),
+        project: join(project, '.claude', 'settings.json'),
+        'project-local': join(project, '.claude', 'settings.local.json'),
+      }[where];
+      writeFileSync(target, json(content), { mode: 0o600 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', f.original, 'prompt'], {}, { cwd: project });
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toContain(field);
+      expect(r.stderr).not.toContain(FOREIGN_TARGET);
+      expect(r.stderr).not.toContain('x-oauth');
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it.each([
+      ['a --settings JSON that sets a foreign base URL', json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), 'the --settings JSON sets env.ANTHROPIC_BASE_URL'],
+      ['a --settings JSON that is not valid JSON', '{"env": {', 'the --settings JSON is not valid JSON'],
+      ['a --settings file that does not exist', '/nonexistent/provider-settings.json', 'does not exist to check'],
+    ])('process transport refuses %s: exit 2, claude not called, the message does not carry the foreign URL', (_, value, message) => {
+      const f = fixture({ transport: 'process' });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', value, 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toContain(message);
+      expect(r.stderr).not.toContain(FOREIGN_TARGET);
+    });
+
+    it('process transport: an inline --settings JSON with an Anthropic base URL passes the check, and the child gets the token', () => {
+      const f = fixture({ transport: 'process' });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', json({ env: { ANTHROPIC_BASE_URL: ANTHROPIC_TARGET } }), 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(KEY);
+    });
+
+    it('process transport: an Anthropic base URL in the --settings env block passes the check, and the child gets the token', () => {
+      const f = fixture({ transport: 'process' });
+      writeFileSync(f.original, json({ env: { ANTHROPIC_BASE_URL: ANTHROPIC_TARGET } }), { mode: 0o600 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', f.original, 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(KEY);
+    });
+
     it('(10) an unknown account or a missing session id: exit 2, claude not called', () => {
       const f = fixture({ transport: 'process' });
       expect(f.run(['--resume-on', 'nobody', '--session', 'sess-1']).status).toBe(2);
@@ -655,6 +870,48 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(r.status).toBe(2);
       expect(r.called).toBe(false);
       expect(r.stderr).toMatch(/ANTHROPIC_BASE_URL/);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(14a) process transport with a foreign ANTHROPIC_BASE_URL in the env block of a --settings file: exit 2, claude not called, nothing pinned', () => {
+      const f = fixture({ transport: 'process' });
+      const file = join(f.home, 'extra-settings.json');
+      writeFileSync(file, json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', file, 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/--settings file .* sets env\.ANTHROPIC_BASE_URL/);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(14b) process transport with a foreign ANTHROPIC_BASE_URL in the project settings of the working directory: exit 2, claude not called', () => {
+      const f = fixture({ transport: 'process' });
+      const work = join(f.home, 'work');
+      mkdirSync(join(work, '.claude'), { recursive: true });
+      writeFileSync(join(work, '.claude', 'settings.local.json'), json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, '--resume-on', 'main', '--session', 'sess-1', 'prompt'], { env: f.env, cwd: work, encoding: 'utf8', timeout: 30000 });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/settings\.local\.json/);
+      expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(14c) process transport in a linked work tree: a foreign ANTHROPIC_BASE_URL in settings.local.json of the main checkout is refused, as in the work tree itself', () => {
+      const f = fixture({ transport: 'process' });
+      const main = join(f.home, 'main');
+      const tree = join(f.home, 'tree');
+      mkdirSync(main, { recursive: true });
+      spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: main });
+      writeFileSync(join(main, 'file.txt'), 'x\n');
+      spawnSync('git', ['add', '.'], { cwd: main });
+      spawnSync('git', ['-c', 'user.email=a@example.com', '-c', 'user.name=a', 'commit', '-q', '-m', 'base'], { cwd: main });
+      const add = spawnSync('git', ['worktree', 'add', '-q', tree, 'HEAD'], { cwd: main, encoding: 'utf8' });
+      expect(add.status, add.stderr).toBe(0);
+      mkdirSync(join(main, '.claude'), { recursive: true });
+      writeFileSync(join(main, '.claude', 'settings.local.json'), json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, '--resume-on', 'main', '--session', 'sess-1', 'prompt'], { env: f.env, cwd: tree, encoding: 'utf8', timeout: 30000 });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/settings\.local\.json sets env\.ANTHROPIC_BASE_URL/);
       expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
     });
 

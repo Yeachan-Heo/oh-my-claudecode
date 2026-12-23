@@ -770,9 +770,9 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   checkEndpoint(profile, chosen);
   checkKeylessPool(profile, chosen);
   // The process transport hands the account token to the child as CLAUDE_CODE_OAUTH_TOKEN: only a subscription (oauth-token) account has one.
-  if (profile.accountPool.enabled && profile.accountPool.transport === 'process') {
+  if (profile.accountPool.transport === 'process') {
     const other = accountsOf(profile).find((entry) => entry.type !== 'oauth-token');
-    if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes oauth-token accounts only; account ${other.id} is ${other.type}`);
+    if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes only oauth-token accounts; account ${other.id} is ${other.type}`);
   }
   checkRouter(profile, chosen);
   profile.name = chosen;

@@ -44,7 +44,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 6,
-  PreToolUse: 2,
+  PreToolUse: 3,
   PermissionRequest: 1,
   PostToolUse: 6, // five entries; two are not in the trusted Worker list (media-wake, and vision-bridge unless OMC_VISION_BRIDGE is 1)
   PostToolUseFailure: 2,
@@ -60,7 +60,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 9,
-  PreToolUse: 2,
+  PreToolUse: 3,
   PermissionRequest: 1,
   PostToolUse: 7, // five entries; two are not in the trusted Worker list (media-wake, and vision-bridge unless OMC_VISION_BRIDGE is 1)
   PostToolUseFailure: 3,

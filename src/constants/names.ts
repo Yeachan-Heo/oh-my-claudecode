@@ -49,6 +49,8 @@ export const TOOL_CATEGORIES = {
   EFFECT: 'effect',
   ARTIFACT: 'artifact',
   OFFLOAD: 'offload',
+  CUSTOM: 'custom',
+  DOCUMENT: 'document',
   MEDIA: 'media',
   VISION: 'vision',
 } as const;
