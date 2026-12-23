@@ -8,13 +8,13 @@ import { join } from 'path';
 import { toolpruneCommand } from '../toolprune.js';
 import { TOOLPRUNE_CANDIDATES } from '../../../../scripts/lib/toolprune.mjs';
 
-const LSP_RENAME = 'mcp__plugin_oh-my-claudecode_t__lsp_rename';
+const LSP_CODE_ACTIONS = 'mcp__plugin_oh-my-claudecode_t__lsp_code_actions';
 const NOW = Math.floor(Date.now() / 1000);
 
-// Every candidate is used by the sessions except NotebookEdit and lsp_rename.
+// Every candidate is used by the sessions except NotebookEdit and lsp_code_actions.
 const USAGE: Record<string, number> = Object.fromEntries([
   ['Read', 20],
-  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== LSP_RENAME).map((tool) => [tool, 1]),
+  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== LSP_CODE_ACTIONS).map((tool) => [tool, 1]),
 ]);
 
 function statsFor(project: string, count: number, updatedAgo: number) {
@@ -70,7 +70,7 @@ describe('omc toolprune', () => {
     expect(await run(['propose'], { OMC_TOOLPRUNE: 'propose' })).toBe(0);
     const printed = logs.join('\n');
     expect(printed).toContain('NotebookEdit');
-    expect(printed).toContain(LSP_RENAME);
+    expect(printed).toContain(LSP_CODE_ACTIONS);
     expect(printed).not.toContain('Read');
     expect(printed).not.toContain('Bash');
   });
@@ -102,9 +102,9 @@ describe('omc toolprune', () => {
     writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['WebFetch'] } }));
 
     expect(await run(['apply'], { OMC_TOOLPRUNE: 'apply' })).toBe(0);
-    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', LSP_RENAME]);
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', LSP_CODE_ACTIONS]);
     const state = JSON.parse(readFileSync(join(project, '.omc', 'state', 'toolprune.json'), 'utf8'));
-    expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
+    expect(state.tools).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
 
     // restore needs no switch: it only undoes what apply added.
     expect(await run(['restore'], {})).toBe(0);
@@ -165,7 +165,7 @@ describe('omc toolprune', () => {
     mkdirSync(sub, { recursive: true });
     expect(toolpruneCommand(['apply'], { env: { OMC_TOOLPRUNE: 'apply' }, cwd: sub, statsFile })).toBe(0);
     const settingsPath = join(project, '.claude', 'settings.local.json');
-    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_RENAME]);
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
     expect(existsSync(join(sub, '.claude'))).toBe(false);
     expect(logs.join('\n')).toContain(settingsPath);
   });

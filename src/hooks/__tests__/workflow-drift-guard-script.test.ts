@@ -302,6 +302,9 @@ describe('workflow-drift-guard Stop hook', () => {
     }
   });
 
+  // This test runs the whole file again under a nested vitest, so it costs the file plus vitest startup: 32.8 s on a loaded
+  // CI runner, past the 30 s default testTimeout in vitest.config.ts. Only this test gets a longer limit (120 s). The child
+  // is killed at 100 s, below that limit, so a hung nested run fails with the execFileSync error instead of a bare timeout.
   it.skipIf(process.env[AMBIENT_PARENT_LANE_SENTINEL] === '1')('passes the complete suite with disabled ambient parent variables', () => {
     const cleanEnv = { ...process.env };
     delete cleanEnv.DISABLE_OMC;
@@ -315,8 +318,9 @@ describe('workflow-drift-guard Stop hook', () => {
         [AMBIENT_PARENT_LANE_SENTINEL]: '1',
       },
       stdio: 'pipe',
+      timeout: 100000,
     })).not.toThrow();
-  });
+  }, 120000);
 
   it('blocks completion claims when changed code adds skipped tests', () => {
     const cwd = makeRepo();
