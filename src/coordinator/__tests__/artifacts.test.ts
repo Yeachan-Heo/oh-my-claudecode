@@ -95,6 +95,37 @@ describe('read_artifacts', () => {
     expect(await callCoordinatorTool('read_artifacts', { session: KEY, path: 'artifacts/big.bin' }, CALL)).toMatchObject({ error: { code: 'file_too_large' } });
     rmSync(join(repo, '.omc', 'artifacts', 'big.bin'));
   });
+
+  it('a symbolic link in plans that points to another file of the root is path_not_allowed', async () => {
+    mkdirSync(join(repo, '.omc', 'state'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'state', 'plik'), 'state body\n');
+    symlinkSync('../state/plik', join(repo, '.omc', 'plans', 'x'));
+    try {
+      expect(await callCoordinatorTool('read_artifacts', { session: KEY, path: 'plans/x' }, CALL)).toMatchObject({ error: { code: 'path_not_allowed' } });
+    } finally {
+      rmSync(join(repo, '.omc', 'plans', 'x'), { force: true });
+      rmSync(join(repo, '.omc', 'state'), { recursive: true, force: true });
+    }
+  });
+
+  it('listing skips symbolic links: a loop back into artifacts and links to files and directories outside the root', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'coordinator-artifacts-outside-'));
+    writeFileSync(join(outside, 'secret.txt'), 'secret\n');
+    symlinkSync('.', join(repo, '.omc', 'artifacts', 'loop'));
+    symlinkSync(outside, join(repo, '.omc', 'artifacts', 'ext'));
+    symlinkSync(join(outside, 'secret.txt'), join(repo, '.omc', 'artifacts', 'secret-link.txt'));
+    try {
+      const result = await callCoordinatorTool('read_artifacts', { session: KEY }, CALL);
+      expect(result).toMatchObject({ ok: true });
+      const paths = (result as { data: { files: Array<{ path: string }> } }).data.files.map((file) => file.path).sort();
+      expect(paths).toEqual(['artifacts/report.txt', 'plans/plan.md']);
+    } finally {
+      rmSync(join(repo, '.omc', 'artifacts', 'loop'), { force: true });
+      rmSync(join(repo, '.omc', 'artifacts', 'ext'), { force: true });
+      rmSync(join(repo, '.omc', 'artifacts', 'secret-link.txt'), { force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('report_status', () => {
