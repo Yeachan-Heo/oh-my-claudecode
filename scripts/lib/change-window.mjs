@@ -664,6 +664,9 @@ function pushLanded(root, entry) {
       if (trackedSha === sha) return false;
       return trackedShaOf(root, entry.remote, ref) === sha;
     }
+    // The tracking ref already held the sent commit when the push was refused, so that refusal says nothing about this push. A branch
+    // deleted on the remote keeps its stale tracking ref, and the entry then waits for resolve, as in the branch above.
+    if (trackedSha && isAncestor(root, sha, trackedSha)) return false;
     const holders = gitOptional(root, ['for-each-ref', '--contains', sha, '--format=%(refname)', tracking]);
     return holders !== null && holders.split('\n').includes(tracking);
   });

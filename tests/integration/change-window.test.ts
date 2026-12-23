@@ -1079,6 +1079,29 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     expect(ledgerEntries(repo)[0].state).toBe('pending');
   });
 
+  it('keeps a refused fast forward pending when its branch is gone on the remote and the stale tracking ref holds the sent commit', () => {
+    const repo = makeRepo();
+    const remote = mkdtempSync(join(tmpdir(), 'omc-change-window-remote-'));
+    dirs.push(remote);
+    git(remote, ['init', '-q', '--bare']);
+    git(repo, ['remote', 'add', 'origin', remote]);
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/x']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    // The branch is deleted on the remote without a fetch: refs/remotes/origin/x still holds the commit that is pushed next.
+    git(remote, ['update-ref', '-d', 'refs/heads/x']);
+    setNow(INSIDE);
+    expect(gitResult(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/x']).status).not.toBe(0);
+    expect(ledgerEntries(repo)).toHaveLength(1);
+
+    setNow(AFTER);
+    expect(changeWindowReconcile({ cwd: repo, out: captured().out })).toBe(0);
+    expect(ledgerEntries(repo)[0].state).toBe('pending');
+  });
+
   it('does not land a recorded change on a clean checkout at reconcile', () => {
     const repo = makeRepo();
     stageFile(repo, 'a.txt');
