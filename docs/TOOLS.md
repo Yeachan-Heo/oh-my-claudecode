@@ -834,7 +834,7 @@ wiki_ingest(title="Alice", content="Alice wrote the billing retry logic.", tags=
 
 #### `wiki_graph`
 
-Queries the relations. `op` is `neighbors`, `backlinks` (relations and `[[links]]`), `traverse` (`hops` 1 or 2), `path` (up to 2 hops), `timeline` (relations by `since`), `communities` (connected components over relations), or `export` (`format` json, graphml or jsonld). The graph is built from the live pages on each call. A relation whose evidence is gone from its page is hidden unless `includeStale=true`. Results are cut at 4 KB, at a line break, except `export`: `export` writes the whole graph to `.omc/wiki/graph.<format>` (overwriting the previous one) and returns the path and the size.
+Queries the relations. `op` is `neighbors`, `backlinks` (relations and `[[links]]`), `traverse` (`hops` 1 or 2), `path` (up to 2 hops), `timeline` (relations by `since`), `communities` (connected components over relations), or `export` (`format` json, graphml or jsonld). The graph is built from the live pages on each call. A relation from or to a withdrawn or superseded page is left out. A relation whose evidence is gone from its page is hidden unless `includeStale=true`. Results are cut at 4 KB, at a line break, except `export`: `export` writes the whole graph to `.omc/wiki/graph.<format>` (overwriting the previous one) and returns the path and the size.
 
 ```
 wiki_graph(op="traverse", from="alice", hops=2)
@@ -856,7 +856,7 @@ With the switch on, these changes apply to the tools:
 
 | Tool | Change |
 | --- | --- |
-| `wiki_query` | `mode` takes `any` (default), `all` or `phrase`. Each hit has an `Id` line (`wiki:<slug>` or `global:<slug>`) that `wiki_read` takes as `id`, and a `Preview` of at most 500 characters, a `Truncated` flag with the `Full length`, and a `Citation` with `path`, `line_start`, `line_end`, `offset`, a snippet of at most 480 characters, and the file's `sha256`. |
+| `wiki_query` | `mode` takes `any` (default), `all` or `phrase`. Each hit has an `Id` line (`wiki:<slug>` or `global:<slug>`) that `wiki_read` takes as `id`, and a `Preview` of at most 500 characters, a `Truncated` flag with the `Full length`, and a `Citation` with `path`, `line_start`, `line_end`, `offset`, a snippet of at most 480 characters, and the file's `sha256`. For a `note:` or `directive:` hit, `line_start` and `line_end` are the lines of its entry in the project memory file, and `sha256` is that file's hash. |
 | `wiki_read` | Takes `id` as well as `page`: `wiki:<slug>`, `global:<slug>`, `note:<timestamp>`, `directive:<timestamp>` or `notepad:main`. |
 | `wiki_lookup` | `name` finds one page by exact slug, title or alias, ignoring case. An active page answers before an inactive one. A miss or several matches are reported. |
 | `wiki_add`, `wiki_ingest` | Take `aliases`, which `wiki_lookup` also matches. Aliases are trimmed, and blanks and repeats (ignoring case) are dropped. |
@@ -916,7 +916,7 @@ With the switch on:
 - `wiki_timeline` lists the live claims, except confirmations, by `occurred_at`, `recorded_at`, `updated_at` or `due_at`, grouped by day or by source.
 - `wiki_status` returns the ontology fingerprint, the counts, and the evidence that drifted or went missing.
 - `wiki_lint` adds `claim-contradiction` (a `contradicts` annotation and the claim it annotates, both live), `claim-health` (no evidence, drift, missing file, missing subject or relation target page, or past `expires_at`) and `privacy-review` (a claim with recall fields that rests on private evidence). `wiki_lint {writeReports: true}` and `omc memory report` write `.omc/wiki/reports/lint.md`.
-- With `OMC_WIKI_GRAPH=1`, active relation claims are edges of `wiki_graph`; a `reaffirms` or `contradicts` annotation is not an edge of its own.
+- With `OMC_WIKI_GRAPH=1`, active relation claims are edges of `wiki_graph`, except claims whose `from` or `to` page is missing, withdrawn or superseded; a `reaffirms` or `contradicts` annotation is not an edge of its own.
 
 ## Task List
 
@@ -1655,7 +1655,7 @@ Limits of a wrapped command: it runs as `bash -c` in a child of `omc secret prox
 
 ### Masking
 
-While the group is on, the value of every stored secret and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text.
+While the group is on, the value of every stored secret and its base64, base64url, hex, URL-encoded and JSON-escaped forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top. The same values are masked in the prompt that memory recall sends (judge, reranker, external memory search) and in the candidates that memory capture writes, where a candidate that holds a stored value is not kept. While the store cannot be read, memory recall sends nothing for the turn and memory capture writes nothing. Not masked: the output of a failed Bash call (PostToolUseFailure), and encodings other than those listed, such as a value inside a larger base64 text.
 
 ### Owner probe
 

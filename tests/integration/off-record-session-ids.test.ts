@@ -62,8 +62,10 @@ describe("PreToolUse refusal of the egress tools follows the session of the hook
     "mcp__plugin_omc_t__artifact_publish",
     "mcp__plugin_omc_t__hindsight_retain",
     "mcp__plugin_omc_t__semantic_search",
+    "mcp__plugin_omc_t__external_memory_search",
     "mcp__plugin_omc_t__acp_run",
     "mcp__plugin_omc_t__effect_commit",
+    "mcp__plugin_omc_t__generate_image",
   ])("refuses %s when the hook input session is off-record, whatever CLAUDE_CODE_SESSION_ID says", (tool) => {
     expect(hookOutput(OFF, ON, tool)).toContain('"permissionDecision":"deny"');
   });

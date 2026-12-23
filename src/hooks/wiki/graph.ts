@@ -81,6 +81,11 @@ function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): Wik
   const byFilename = new Map(pages.map(page => [page.filename, page]));
   const edges: GraphEdge[] = [];
   const links: GraphLink[] = [];
+  // A relation from or to a missing, withdrawn or superseded page is not a fact the graph serves.
+  const isLiveEnd = (filename: string): boolean => {
+    const page = byFilename.get(filename);
+    return page !== undefined && isActivePage(page);
+  };
   if (claimsEnabled()) {
     // Active relation claims are edges too; their evidence and their expires_at are checked by the claim-health lint, not here,
     // so an expired claim still gives its edge. One edge per from, to and relation: a reaffirm adds a claim with the same triple.
@@ -92,7 +97,7 @@ function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): Wik
       if (fm.from === undefined || fm.to === undefined || fm.relation_type === undefined) continue;
       // A merge can make both ends one page; a page related to itself is not an edge.
       if (fm.from === fm.to) continue;
-      if (!byFilename.has(fm.from) || !byFilename.has(fm.to)) continue;
+      if (!isLiveEnd(fm.from) || !isLiveEnd(fm.to)) continue;
       const key = `${fm.from}\n${fm.to}\n${fm.relation_type}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -106,10 +111,9 @@ function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): Wik
     }
   }
   for (const page of pages) {
-    // Relations of a withdrawn or superseded page are not facts the graph serves.
-    const relations = isActivePage(page) ? page.frontmatter.relations ?? [] : [];
+    const relations = isLiveEnd(page.filename) ? page.frontmatter.relations ?? [] : [];
     for (const relation of relations) {
-      if (!byFilename.has(relation.to)) continue;
+      if (!isLiveEnd(relation.to)) continue;
       if (!includeStale && !page.content.includes(relation.evidence)) continue;
       edges.push({
         from: page.filename,

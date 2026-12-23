@@ -16,6 +16,7 @@ import {
   readSnapshotBytes,
   recordedSince,
   sha256Hex,
+  unsafePageFilename,
 } from './history.js';
 import type { WikiPage } from './types.js';
 
@@ -218,14 +219,17 @@ export function readPastPage(
   return finish('value', selected, page, []);
 }
 
-/** Every page name in the wiki or with history, sorted. A page archived or withdrawn still counts. */
+/**
+ * Every page name in the wiki or with history, sorted. A page archived or withdrawn still counts. A name with path parts
+ * has no history directory, so it is skipped: one such file must not fail a read of every page.
+ */
 export function allPageFilenames(root: string): string[] {
   const names = new Set(listPages(root));
   const historyRoot = join(getWikiDir(root), HISTORY_DIR);
   if (existsSync(historyRoot)) {
     for (const slug of readdirSync(historyRoot)) names.add(filenameFromHistorySlug(slug));
   }
-  return [...names].sort();
+  return [...names].filter(filename => !unsafePageFilename(filename)).sort();
 }
 
 /** The pages that answer a value verdict at the given times; with includeInactive, withdrawn ones too. */

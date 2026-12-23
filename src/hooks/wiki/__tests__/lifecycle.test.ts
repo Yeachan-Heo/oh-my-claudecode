@@ -292,6 +292,45 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(JSON.parse(fs.readFileSync(wikiPath('.receipts/req-correct-undo-end.json'), 'utf-8')).undoneBy).toBe('req-undo-end');
   });
 
+  it('returns the stored undo when a crash came after the target was marked undone and before the undo receipt', () => {
+    const wiki = path.join(tempDir, '.omc', 'wiki');
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-between',
+      reason: 'same university',
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-between',
+      requestId: 'req-undo-between',
+      reason: 'merged by mistake',
+    });
+    // The crash came between the target's undoneBy write and the undo's own receipt: only that receipt is gone.
+    fs.unlinkSync(wikiPath('.receipts/req-undo-between.json'));
+    const rowsBefore = readHistoryRows(wiki, 'southeast-university.md');
+
+    const retried = runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-between',
+      requestId: 'req-undo-between',
+      reason: 'merged by mistake',
+    });
+
+    expect(retried.action).toBe('undo');
+    expect(retried.target).toBe('req-merge-between');
+    // The steps ran once: no new history row, and the page is back with its text.
+    expect(readHistoryRows(wiki, 'southeast-university.md')).toEqual(rowsBefore);
+    expect(readPage(tempDir, 'southeast-university.md')?.content).toContain('The same university.');
+    const undoReceipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-undo-between.json'), 'utf-8'));
+    expect(undoReceipt.requestId).toBe('req-undo-between');
+    const target = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-merge-between.json'), 'utf-8'));
+    expect(target.undoneBy).toBe('req-undo-between');
+  });
+
   // The replacement of an interrupted correct, written as the interrupted run left it.
   function leftReplacement(extra: Record<string, unknown> = {}, content = 'new text'): void {
     writePage(tempDir, {
@@ -1471,6 +1510,76 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       expect(readClaim(tempDir, toId)?.frontmatter).toMatchObject({ subject: 'ana.md', to: 'southeast-university.md' });
       expect(readClaim(tempDir, fromId)?.frontmatter).toMatchObject({ subject: 'southeast-university.md', from: 'southeast-university.md', to: 'ana.md' });
       expect(JSON.parse(fs.readFileSync(wikiPath('.receipts/req-merge-claims-undo.json'), 'utf-8')).undoneBy).toBe('req-undo-claims');
+    }));
+
+    it('finishes an undo of a merge that an earlier undo stopped after it restored a claim', () => withClaims(() => {
+      const { toId, fromId } = seedMergeRelations();
+      const toBefore = readClaim(tempDir, toId)!;
+      runWikiLifecycle(tempDir, {
+        action: 'merge',
+        page: 'seu.md',
+        other: 'southeast-university.md',
+        requestId: 'req-merge-claim-stopped',
+        reason: 'same university',
+      });
+      // The stopped undo had written one claim back and had not reached the other claim or the pages.
+      writeClaimUnsafe(tempDir, toBefore);
+
+      runWikiLifecycle(tempDir, {
+        action: 'undo',
+        target: 'req-merge-claim-stopped',
+        requestId: 'req-undo-claim-stopped',
+        reason: 'merged by mistake',
+      });
+
+      expect(readClaim(tempDir, toId)?.frontmatter).toMatchObject({ subject: 'ana.md', to: 'southeast-university.md' });
+      expect(readClaim(tempDir, fromId)?.frontmatter).toMatchObject({ subject: 'southeast-university.md', from: 'southeast-university.md', to: 'ana.md' });
+      const receipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-merge-claim-stopped.json'), 'utf-8'));
+      expect(receipt.undoneBy).toBe('req-undo-claim-stopped');
+    }));
+
+    it('gives no graph edge for a relation claim whose from or to page is withdrawn', () => withClaims(() => {
+      seedMergeRelations();
+      // One claim names the page as to, the other as from.
+      expect(liveRelations(tempDir).map(edge => `${edge.from}>${edge.to}`).sort())
+        .toEqual(['ana.md>southeast-university.md', 'southeast-university.md>ana.md']);
+
+      runWikiLifecycle(tempDir, {
+        action: 'withdraw',
+        page: 'southeast-university.md',
+        expectedRevision: 1,
+        requestId: 'req-withdraw-page',
+        reason: 'wrong page',
+      });
+
+      expect(liveRelations(tempDir)).toEqual([]);
+    }));
+
+    it('returns the stored undo of a merge with claims when a crash came after undoneBy was written', () => withClaims(() => {
+      const { toId, fromId } = seedMergeRelations();
+      runWikiLifecycle(tempDir, {
+        action: 'merge',
+        page: 'seu.md',
+        other: 'southeast-university.md',
+        requestId: 'req-merge-claim-between',
+        reason: 'same university',
+      });
+      const request = {
+        action: 'undo' as const,
+        target: 'req-merge-claim-between',
+        requestId: 'req-undo-claim-between',
+        reason: 'merged by mistake',
+      };
+      runWikiLifecycle(tempDir, request);
+      // The crash came between the target's undoneBy write and the undo's own receipt: only that receipt is gone.
+      fs.unlinkSync(wikiPath('.receipts/req-undo-claim-between.json'));
+
+      expect(runWikiLifecycle(tempDir, request)).toMatchObject({ action: 'undo', target: 'req-merge-claim-between' });
+
+      expect(readClaim(tempDir, toId)?.frontmatter).toMatchObject({ subject: 'ana.md', to: 'southeast-university.md' });
+      expect(readClaim(tempDir, fromId)?.frontmatter).toMatchObject({ subject: 'southeast-university.md', from: 'southeast-university.md', to: 'ana.md' });
+      const receipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-merge-claim-between.json'), 'utf-8'));
+      expect(receipt.undoneBy).toBe('req-undo-claim-between');
     }));
 
     it('refuses an undo whose restored text is blacklisted before any page is restored', () => {
