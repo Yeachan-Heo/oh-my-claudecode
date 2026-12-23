@@ -260,6 +260,17 @@ function restoreLocalConfig(root, key, value) {
   }
 }
 
+// Restores a key that the window replaced, but only while the key still holds the window's value. A value set after the install
+// belongs to someone else: it is left in place and the user is told.
+function restoreWindowConfig(root, key, windowValue, previous) {
+  const current = localConfig(root, key);
+  if (current !== windowValue) {
+    process.stderr.write(`change window: ${key} is ${current === null ? 'unset' : `"${current}"`}, not the window's value; left unchanged\n`);
+    return;
+  }
+  restoreLocalConfig(root, key, previous);
+}
+
 // The hooks directory git uses without the window: the configured one, or the default of the repository.
 function effectiveHooksDir(root) {
   return resolve(root, git(root, ['rev-parse', '--git-path', HOOKS_NAME]).replace(/\n$/, ''));
@@ -411,7 +422,7 @@ function syncSshWiring(root, locator, entry) {
     git(root, ['config', '--local', 'core.sshCommand', shellQuote(sshWrapperOf(root))]);
     locator.sshManaged = true;
   } else if (locator.sshManaged) {
-    restoreLocalConfig(root, 'core.sshCommand', locator.sshLocal);
+    restoreWindowConfig(root, 'core.sshCommand', shellQuote(sshWrapperOf(root)), locator.sshLocal);
     rmSync(sshWrapperOf(root), { force: true });
     locator.sshManaged = false;
   }
@@ -433,8 +444,8 @@ export function uninstallChangeWindow(root) {
     atomicWriteFileSync(locatorOf(root), `${JSON.stringify(locator, null, 2)}\n`);
     return { installed, remaining: [...locator.worktrees] };
   }
-  restoreLocalConfig(root, 'core.hooksPath', locator.hooksPath);
-  if (locator.sshManaged) restoreLocalConfig(root, 'core.sshCommand', locator.sshLocal);
+  restoreWindowConfig(root, 'core.hooksPath', hooksDirOf(root), locator.hooksPath);
+  if (locator.sshManaged) restoreWindowConfig(root, 'core.sshCommand', shellQuote(sshWrapperOf(root)), locator.sshLocal);
   rmSync(wiringDirOf(root), { recursive: true, force: true });
   return { installed, remaining: [] };
 }

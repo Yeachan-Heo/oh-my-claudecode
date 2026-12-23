@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   changeWindowAdvisory,
   changeWindowNow,
@@ -150,6 +150,26 @@ describe('change window install and uninstall', () => {
     expect(git(repo, ['config', '--get', 'core.hooksPath']).trim()).toBe(join(repo, '.git', 'omc-change-window', 'hooks'));
     expect(changeWindowUninstall({ cwd: repo, out: captured().out })).toBe(0);
     expect(git(repo, ['config', '--get', 'core.hooksPath']).trim()).toBe('old/hooks');
+  });
+
+  it('leaves a core.hooksPath and a core.sshCommand that were changed after the install, and warns about them', () => {
+    const repo = makeRepo();
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, mode: 'strict', out: captured().out })).toBe(0);
+    git(repo, ['config', 'core.hooksPath', '.husky/_']);
+    git(repo, ['config', 'core.sshCommand', 'echo later']);
+
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    let stderr = '';
+    try {
+      expect(changeWindowUninstall({ cwd: repo, out: captured().out })).toBe(0);
+    } finally {
+      stderr = write.mock.calls.map(([text]) => String(text)).join('');
+      write.mockRestore();
+    }
+    expect(stderr).toContain('core.hooksPath is ".husky/_", not the window\'s value; left unchanged');
+    expect(stderr).toContain('core.sshCommand is "echo later", not the window\'s value; left unchanged');
+    expect(git(repo, ['config', '--get', 'core.hooksPath']).trim()).toBe('.husky/_');
+    expect(git(repo, ['config', '--get', 'core.sshCommand']).trim()).toBe('echo later');
   });
 
   it('removes core.hooksPath on uninstall when none was set before', () => {
