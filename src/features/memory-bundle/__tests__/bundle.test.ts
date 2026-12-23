@@ -9,7 +9,7 @@ import { skillPathOf } from '../collect.js';
 import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { deletePage, readAllPages, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { renderConcept } from '../bundle.js';
+import { parseDocument, renderConcept } from '../bundle.js';
 import { readBundleDir } from '../index.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
@@ -577,7 +577,10 @@ describe('omc memory export, lint and import', () => {
     writeFileSync(file, readFileSync(file, 'utf8').replace(/\n/g, '\r\n'));
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
     expect(errored.join('\n')).not.toContain('unreadable');
-    expect(readBundleDir(bundle).get('skills/agents--skills--lint.md')?.endsWith('\n---\n# lint\n')).toBe(true);
+    const files = readBundleDir(bundle);
+    const skillPath = 'skills/agents--skills--lint.md';
+    expect([...files.keys()]).toContain(skillPath);
+    expect(parseDocument(files.get(skillPath) ?? '').body).toBe('# lint\n');
   });
 
   it.skipIf(process.platform === 'win32')('carries a skill of an earlier bundle whose file cannot be stat-ed for a reason other than a missing file, and keeps it', async () => {
