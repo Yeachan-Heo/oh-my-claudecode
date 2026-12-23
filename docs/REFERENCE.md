@@ -17,7 +17,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (171 Total)](#skills-171-total)
+- [Skills (172 Total)](#skills-172-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1451,7 +1451,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (171 Total)
+## Skills (172 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1497,6 +1497,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `configure-notifications` | Configure Telegram, Discord, and Slack notification integrations               | `/oh-my-claudecode:configure-notifications` |
 | `connectors`              | Read-only source routing, evidence cards, ops brief, publish-gate audit record, reply monitor; needs OMC_CONNECTORS=1; manual only | `/oh-my-claudecode:connectors` |
 | `correct`                 | Make repeated agent mistakes impossible at the highest enforcing level         | `/oh-my-claudecode:correct`                 |
+| `council`                 | Manual multi-model council: several provider CLIs answer one task, check each other's quotes against the evidence, and a chair synthesises; needs `OMC_COUNCIL=1`; manual only | `/oh-my-claudecode:council` |
 | `create-formal-verification-skill` | Generate a project-local skill that formally verifies one high-risk property (TLA+/Lean/Kani) | `/oh-my-claudecode:create-formal-verification-skill` |
 | `create-verification-skill` | Generate the project's own verify skill: commands discovered by execution, with a feature map | `/oh-my-claudecode:create-verification-skill` |
 | `maintain-formal-verification-skill` | Re-sync an existing formal verification skill after the covered code changed | `/oh-my-claudecode:maintain-formal-verification-skill` |

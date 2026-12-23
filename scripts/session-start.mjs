@@ -17,6 +17,8 @@ import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mj
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+import { markMediaJobsDelivered } from './lib/media-jobs.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
@@ -1947,6 +1949,25 @@ function batchCollectMessage(directory) {
   return runAbsorbedStep('batch', { directory }, BATCH_COLLECT_BUDGET_MS);
 }
 
+// Finished media jobs (OMC_ENABLE_TOOLS=media) under one state root, as a start block. The notice is read in a child step, so it is
+// the same in the workspace and the no-workspace path. The caller marks the jobs delivered (commit) only once the notice is in its
+// final context. Without the media group nothing is forked and the result is null.
+// The media group switch. The no-workspace path reads it before it resolves a state root, so a disabled group resolves nothing.
+function mediaGroupEnabled() {
+  return isToolGroupEnabled('media', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS);
+}
+
+async function mediaStartBlock(stateRoot) {
+  if (!mediaGroupEnabled()) return null;
+  const step = await settledStep(runAbsorbedStep('media', { stateRoot }));
+  if (!step) return null;
+  return {
+    id: 'media',
+    full: envelopeText ? envelopeText.untrustedEnvelopeAround(step.text, 'file-content') : step.text,
+    commit: () => markMediaJobsDelivered(stateRoot, step.jobIds),
+  };
+}
+
 // Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true), loaded in main(). Only the wiki index is framed: the project
 // memory has its own frame (OMC_PROJECT_MEMORY_FRAME) and the notepad is the user's own words.
 let envelopeText = null;
@@ -2165,11 +2186,14 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
-      const additionalContext = buildSessionStartAdditionalContext([
-        compaction.context ? cleanBlock(compaction.context) : '',
-        ...advisories,
-        await whatsNewNoticeMessage(),
-      ].filter(Boolean));
+      // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
+      const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
+      const beforeMedia = [compaction.context ? cleanBlock(compaction.context) : '', ...advisories].filter(Boolean);
+      const afterMedia = [await whatsNewNoticeMessage()].filter(Boolean);
+      // The media notice is delivered only when it fits the final context, as in the workspace path.
+      const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
+      const additionalContext = buildSessionStartAdditionalContext([...beforeMedia, ...mediaDelivered, ...afterMedia]);
+      if (mediaDelivered.length > 0) commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
           continue: true,
@@ -2853,6 +2877,15 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       }
     }
 
+    // Finished media jobs (OMC_ENABLE_TOOLS=media): a child step reads the notice. Its jobs are marked delivered below only once the
+    // notice is in the final context; otherwise the next start reports them again. Without the media group nothing is forked.
+    const mediaBlock = isTopLevelSession(data) ? await mediaStartBlock(omcRoot) : null;
+    const mediaDelivered = mediaBlock ? fitStartBlocks(messages, [mediaBlock], resolveSessionStartContextBudget()) : [];
+    if (mediaDelivered.length > 0) {
+      messages = [...messages, ...mediaDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
     // Project registers (opt-in OMC_PROJECT_REGISTERS=1): the design revisions of this branch and the open-issue counts.
     // The block is read in a child step with its own budget, so a slow git call or a large designs folder cannot hold up
     // this hook. It is fitted after the advisories and before the workspace layout block, so it never displaces the restore
@@ -2901,6 +2934,9 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
+    }
+    if (mediaDelivered.length > 0) {
+      commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
     }
     // The audit pointer is consumed only when its complete block is still present in the final context.
     if (auditBlock && additionalContext.includes(auditBlock.block)) {
