@@ -37,7 +37,7 @@ beforeEach(() => {
 
 describe('admitMail without the optional mailauth package', () => {
   it('admits from the pinned header at min asserted, without a DMARC check', async () => {
-    const raw = mail(['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass', fresh()]);
+    const raw = mail(['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass header.from=firma.pl', fresh()]);
     await expect(
       admitMail(raw, config({ authservId: 'mx.example', min: 'asserted', mailauth: missingMailauth }), NOW),
     ).resolves.toEqual({
@@ -82,7 +82,7 @@ describe('admitMail', () => {
   it('gives asserted for a dmarc pass from the pinned server only, and refuses it at min verified', async () => {
     const raw = mail([
       'From: szef@firma.pl',
-      'Authentication-Results: mx.example; dmarc=pass',
+      'Authentication-Results: mx.example; dmarc=pass header.from=firma.pl',
       fresh(),
     ]);
     const pinned = config({ authservId: 'mx.example' });
@@ -233,7 +233,7 @@ describe('admitMail', () => {
       dmarc: { status: { result: 'none' } },
       dkim: { results: [{ status: { result: 'temperror' } }] },
     });
-    const raw = mail(['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass', fresh()]);
+    const raw = mail(['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass header.from=firma.pl', fresh()]);
     await expect(admitMail(raw, config({ authservId: 'mx.example', min: 'asserted' }), NOW)).resolves.toMatchObject({
       admitted: true,
       level: 'asserted',
@@ -245,7 +245,7 @@ describe('admitMail', () => {
       dmarc: { status: { result: 'none' } },
       dkim: { results: [{ status: { result: 'temperror' } }] },
     });
-    const raw = mail(['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass', fresh()]);
+    const raw = mail(['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass header.from=firma.pl', fresh()]);
     await expect(admitMail(raw, config({ authservId: 'mx.example' }), NOW)).rejects.toBeInstanceOf(DmarcTemporaryError);
   });
 

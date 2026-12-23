@@ -56,7 +56,10 @@ function mail(headers: string[], body: string): string {
 }
 
 function listing(entries: Array<{ id: number }>): string {
-  return JSON.stringify(entries.map((entry) => ({ id: entry.id, from: 'x@x.pl', subject: '' })));
+  return JSON.stringify({
+    envelopes: entries.map((entry) => ({ id: entry.id, from: [{ name: null, email: 'x@x.pl' }], subject: '', hasAttachment: false })),
+    nextPage: null,
+  });
 }
 
 function runsOf(root: string): string[] {
@@ -87,7 +90,7 @@ function holdLease(trigger: MailTrigger): void {
 async function mailboxPoll(root: string, trigger: MailTrigger, entries: Array<{ id: number }>): Promise<void> {
   writeFileSync(join(root, 'envelopes.json'), listing(entries));
   holdLease(trigger);
-  const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--output', 'json']));
+  const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--page-size', '100', '--has-attachment', '--json']));
   await runTriggerPoll(trigger, envelopes, runHimalaya);
 }
 
@@ -220,18 +223,21 @@ describe('mail trigger', () => {
       `${new Date(Date.now() - minutesAgo * 60_000).toISOString().slice(0, 16).replace('T', ' ')}+00:00`;
     writeFileSync(
       join(root, 'envelopes.json'),
-      JSON.stringify([
-        { id: 1, from: 'szef@firma.pl', subject: 'old', has_attachment: false, date: when(240) },
-        { id: 2, from: 'szef@firma.pl', subject: 'new', has_attachment: false, date: when(5) },
-      ]),
+      JSON.stringify({
+        envelopes: [
+          { id: 1, from: [{ name: null, email: 'szef@firma.pl' }], subject: 'old', hasAttachment: false, date: when(240) },
+          { id: 2, from: [{ name: null, email: 'szef@firma.pl' }], subject: 'new', hasAttachment: false, date: when(5) },
+        ],
+        nextPage: null,
+      }),
     );
     writeMessage(2, [`From: szef@firma.pl`, 'Subject: Zrób kopię', fresh()], 'Zrób kopię proszę.');
     verified();
     holdLease(trigger);
-    const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--output', 'json']));
+    const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--page-size', '100', '--has-attachment', '--json']));
     await runTriggerPoll(trigger, envelopes, runHimalaya);
-    await waitFor(() => callsOf(root).includes('message export 2 --full'));
-    expect(callsOf(root).some((call) => call.startsWith('message export 1 '))).toBe(false);
+    await waitFor(() => callsOf(root).includes('message read 2 --raw'));
+    expect(callsOf(root).some((call) => call.startsWith('message read 1 '))).toBe(false);
   });
 
   it('sets the cursor on the first poll, runs claude once per new mail, and never twice for one UID', async () => {
@@ -394,7 +400,7 @@ describe('mail trigger', () => {
     await mailboxPoll(root, other, [{ id: 1 }, { id: 2 }]);
     await waitFor(() => readHandled(handledFile(trigger.stateDir, ACCOUNT)).includes('mid:<jeden@firma.pl>'));
     expect(runsOf(root)).toHaveLength(1);
-    expect(callsOf(root).filter((call) => call === 'message export 2 --full')).toHaveLength(1);
+    expect(callsOf(root).filter((call) => call === 'message read 2 --raw')).toHaveLength(1);
   });
 
   it('a push to a session that does not hold the account lease answers 503 and runs nothing there', async () => {
@@ -451,10 +457,10 @@ describe('mail trigger', () => {
     rmSync(leaseFile(trigger.stateDir, ACCOUNT), { force: true });
     await mailboxPoll(root, holder, envelopes);
     await waitFor(() => readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 7);
-    expect(callsOf(root).filter((call) => call.startsWith('message export'))).toEqual([
-      'message export 5 --full',
-      'message export 6 --full',
-      'message export 7 --full',
+    expect(callsOf(root).filter((call) => call.startsWith('message read'))).toEqual([
+      'message read 5 --raw',
+      'message read 6 --raw',
+      'message read 7 --raw',
     ]);
   });
 
@@ -496,7 +502,7 @@ describe('mail trigger', () => {
     await expect(poll()).rejects.toThrow(/envelope list/);
     expect(holdsLease(lease, owner)).toBe(false);
     expect(runsOf(root)).toHaveLength(1);
-    expect(callsOf(root).filter((call) => call === 'message export 2 --full')).toHaveLength(1);
+    expect(callsOf(root).filter((call) => call === 'message read 2 --raw')).toHaveLength(1);
   });
 
   it('a queued mail poll whose UID the cursor has already passed is not run', async () => {
@@ -513,9 +519,9 @@ describe('mail trigger', () => {
     writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 6 });
     await waitFor(() => readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 7);
     expect(logged.some((line) => line.includes('mail 6 skipped'))).toBe(true);
-    expect(callsOf(root).filter((call) => call.startsWith('message export'))).toEqual([
-      'message export 5 --full',
-      'message export 7 --full',
+    expect(callsOf(root).filter((call) => call.startsWith('message read'))).toEqual([
+      'message read 5 --raw',
+      'message read 7 --raw',
     ]);
   });
 
@@ -690,7 +696,7 @@ describe('mail trigger', () => {
     } as unknown as AuthenticateResult);
     trigger.config = { ...trigger.config, admit: { ...trigger.config.admit, min: 'asserted', authservId: 'mx.example' } };
     await mailboxPoll(root, trigger, [{ id: 1 }]);
-    writeMessage(2, ['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass', fresh()], 'Przy błędzie DKIM.');
+    writeMessage(2, ['From: szef@firma.pl', 'Authentication-Results: mx.example; dmarc=pass header.from=firma.pl', fresh()], 'Przy błędzie DKIM.');
     await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
     await waitFor(() => runsOf(root).length === 1 && readCursor(cursorFile(trigger.stateDir, ACCOUNT))?.lastUid === 2);
     expect(passed).toEqual([]);
