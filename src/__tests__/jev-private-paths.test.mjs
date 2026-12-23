@@ -481,6 +481,18 @@ describe('pruningExcerpt: a drive entry in another spelling of the directory, re
   it('sends nothing of a Read of a listed relative entry that is a link, read from the directory of the call', () => {
     expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(priv, 'q3.csv') }, cwd: project }, { OMC_JEV_COMPACT_PRIVATE_PATHS: 'link' })).toBe('');
   });
+  it('sends nothing of a Read of a listed relative entry that is a link in a directory above the call', () => {
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(priv, 'q3.csv') }, cwd: join(project, 'sub') }, { OMC_JEV_COMPACT_PRIVATE_PATHS: 'link' })).toBe('');
+  });
+  it('sends nothing of any tool, nor of a Read under the home directory, when the list holds only "~" (the mask skips it)', () => {
+    const home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, 'notes.md'), 'Q3 total: 4711 EUR\n');
+    const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: '~', HOME: home };
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(home, 'notes.md') }, cwd: project }, env)).toBe('');
+    expect(pruningExcerpt(text, { tool: 'Bash', input: { command: 'ls' }, cwd: project }, env)).toBe('');
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(root, 'readme.md') }, cwd: project }, env)).toBe(text);
+  });
   it('withholds a Read while a relative entry is listed and the directory of the call is not known', () => {
     expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(root, 'readme.md') } }, { OMC_JEV_COMPACT_PRIVATE_PATHS: 'link' })).toBe('');
   });
@@ -501,6 +513,9 @@ describe('privatePathMask and omitSecretLines: the drive forms both read', () =>
   it('hides a WSL form and a file URL of a Windows entry', () => {
     expect(windowsSrc('open /mnt/c/src/a')).toBe(`open ${M}`);
     expect(windowsSrc('open file:///C:/src/a')).toBe(`open file:///${M}`);
+  });
+  it('hides a file URL of a Git Bash entry, the drive letter in capitals', () => {
+    expect(maskOf('/c/Users/u/Ledger')('open file:///C:/Users/u/Ledger/q3.csv')).toBe(`open file:///${M}`);
   });
   it.each(['open /mnt/c/users/U/ledger/q3.csv', 'x\\n/c/Users/u/Ledger/q3.csv', 'file:///C:/Users/u/Ledger/q3.csv'])('omits the line %j for an entry given in lower case as the hook reads it', (text) => {
     expect(omitSecretLines(text, ['c:/users/u/ledger'])).not.toBe(text);
@@ -531,6 +546,17 @@ describe('privatePathMask: time', () => {
     const start = performance.now();
     own(text);
     own(`/vol/acme-ledger${text}x`);
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+});
+
+describe('privatePathMask: time with an entry of a drive', () => {
+  it.each(['C:\\src', '/c/src', '/mnt/c/src', 'x:/acme'].flatMap((entry) => ['/', B, '%2F'].map((piece) => [entry, piece])))('grows linearly for the entry %j with a long run of %j', (entry, piece) => {
+    const own = maskOf(entry);
+    const text = piece.repeat(Math.ceil(300_000 / piece.length));
+    const start = performance.now();
+    own(text);
+    own(`${entry}${text}x`);
     expect(performance.now() - start).toBeLessThan(2000);
   });
 });

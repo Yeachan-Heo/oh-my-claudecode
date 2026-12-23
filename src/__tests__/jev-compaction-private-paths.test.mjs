@@ -230,6 +230,12 @@ describe('a directory is inside an entry only from a whole segment', () => {
   });
 
 describe('a private path of the list spelled with a drive letter in the Git Bash or WSL form', () => {
+  it('holds a relative Read of the listed folder from its Git Bash or WSL directory, and a Grep of the folder above it', async () => {
+    const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Users\\u\\Ledger' };
+    await expectHeld([call('Read', { file_path: 'Ledger/q3.csv' })], [0], { cwd: '/mnt/c/Users/u', env });
+    await expectHeld([call('Read', { file_path: 'Ledger/q3.csv' })], [0], { cwd: '/c/Users/u', env });
+    await expectHeld([call('Grep', { pattern: 'k', path: '/c/Users/u' })], [0], { env });
+  });
   it('holds a Read and a Grep of such a path', async () => {
     await expectHeld([call('Read', { file_path: '/c/data/clients/a.md' }), call('Read', { file_path: '/mnt/c/Data/Clients/b.md' }), call('Grep', { pattern: 'k', path: '/mnt/c/data/clients' })], [0, 1, 2], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\Clients' } });
   });

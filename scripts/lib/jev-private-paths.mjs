@@ -23,7 +23,7 @@
  * text of a tool result only for a Read of an explicit file path that lies outside the list: the path is read with ~,
  * ".." and the directory of the call resolved, a drive-less rooted path on the drive of the call, and the file and each
  * listed path with its links resolved (realpath; an error other than a missing path withholds). A relative listed path is read
- * from the directory of the call, so a relative entry that is a link counts too; while that directory is not known, Read withholds. While any entry is set
+ * from the directory of the call and from each directory above it, so a relative entry that is a link in a parent counts too; while the directory of the call is not known, Read withholds. A `~` or `~/` entry lists the home directory for this excerpt, though the mask skips it. While any entry is set
  * it sends nothing of any other tool.
  *
  * Not recognized by the mask: any other percent-encoded character, HTML entities, base64, environment variables ($HOME,
@@ -95,8 +95,11 @@ export function privatePathMask(env, { bareDrives = false, extra = [] } = {}) {
     // "/..." starts at the first separator of a run only, so the scan of a long run is linear; any other entry may
     // follow one ("./name", "file:///C:/...").
     if (written.has(form)) return form.startsWith('/') ? `(?<!/)${body}` : body;
-    // A form derived from a drive letter has the left boundary of jev-mask.mjs (derivedFormLeft), the same one the hook reads.
-    return `${derivedFormLeft(form)}${body}`;
+    // A form derived from a drive letter has the left boundary of jev-mask.mjs (derivedFormLeft), the same one the hook reads. A "/..."
+    // form without one ("/mnt/c/...") starts at the first separator of a run only, as a typed "/..." entry does: without it every position
+    // of a long run is tried, which is quadratic.
+    const left = derivedFormLeft(form);
+    return `${left || (form.startsWith('/') ? '(?<!/)' : '')}${body}`;
   });
   // The path, what is under it to the end of the token, and never a part of a longer name.
   const listed = new RegExp(
@@ -186,12 +189,25 @@ function fileRealPaths(paths) {
   return out;
 }
 
-// A relative listed path as it is spelled from the directory of the call; undefined when that directory is not known.
+// The directory and each directory above it, as dotSegments spells them ("C:/a/b", "C:/a", "C:/", "/a", "/"). A relative entry names
+// a path in any of them, so a link that a parent holds counts too.
+function directoryChain(dir) {
+  const path = dotSegments(dir);
+  const drive = /^[a-z]:/i.exec(path)?.[0] ?? '';
+  const parts = path.slice(drive.length).split('/').filter(Boolean);
+  const chain = [];
+  for (let n = parts.length; n >= 0; n--) chain.push(`${drive}/${parts.slice(0, n).join('/')}`.replace(/\/{2,}/g, '/'));
+  return chain;
+}
+// The list holds a home entry ("~" or "~/"): the mask skips it, the excerpt lists the home directory for it.
+const homeListed = (env) => String(env.OMC_JEV_COMPACT_PRIVATE_PATHS ?? '').split(',').slice(0, MAX_ENTRIES).some((entry) => /^~\/?$/.test(entry.trim()));
+// A relative listed path as it is spelled from the directory of the call and from each directory above it; undefined when that directory
+// is not known.
 function relativeTo(cwd, entry, env) {
   const dirs = typeof cwd === 'string' ? expandHome(cwd, env) : undefined;
   if (!dirs || !dirs.every((dir) => ABSOLUTE_PATH.test(dir))) return undefined;
-  return dirs.flatMap((dir) => {
-    const joined = `${dir}/${entry}`;
+  return dirs.flatMap(directoryChain).flatMap((base) => {
+    const joined = `${base}/${entry}`;
     return [joined, dotSegments(joined)];
   });
 }
@@ -202,9 +218,11 @@ function relativeTo(cwd, entry, env) {
 function listedRealPaths(env, cwd) {
   const out = [];
   for (const entry of String(env.OMC_JEV_COMPACT_PRIVATE_PATHS ?? '').split(',').slice(0, MAX_ENTRIES).map((e) => e.trim())) {
+    // A home entry ("~", "~/") lists the home directory here, whatever its length: the mask skips it, the excerpt does not.
+    const tilde = entry.startsWith('~');
     const short = normalize(entry);
-    if (short.length < 3 || BARE_DRIVE.test(short)) continue;
-    const spellings = entry.startsWith('~') ? expandHome(entry, env) ?? [] : ABSOLUTE_PATH.test(entry) ? [entry] : relativeTo(cwd, entry, env);
+    if (!tilde && (short.length < 3 || BARE_DRIVE.test(short))) continue;
+    const spellings = tilde ? expandHome(entry, env) ?? [] : ABSOLUTE_PATH.test(entry) ? [entry] : relativeTo(cwd, entry, env);
     if (spellings === undefined) return undefined;
     for (const path of spellings) {
       const real = realPathOf(path);
@@ -217,7 +235,7 @@ function listedRealPaths(env, cwd) {
 
 /**
  * The excerpt that context-pruning sends for a tool result of `call` ({ tool, input, cwd }): the text with the private
- * paths hidden, or nothing. While an entry is set (a bare drive counts) nothing is sent but the result of a Read whose
+ * paths hidden, or nothing. While an entry counts (a bare drive and a `~` count, a short entry alone does not) nothing is sent but the result of a Read whose
  * explicit file_path, read with ~ and ".." resolved against the directory of the call, lies outside every listed path,
  * with its links resolved on both sides. A Read of a path that is listed, relative while the directory of the call is
  * unknown, drive-relative, or written with an environment variable, an encoded character or a URL scheme is withheld, and
@@ -225,7 +243,7 @@ function listedRealPaths(env, cwd) {
  * a private file. With no entry the text comes back as it is.
  */
 export function pruningExcerpt(text, call, env) {
-  if (!privatePathMask(env, { bareDrives: true })) return text;
+  if (!privatePathMask(env, { bareDrives: true }) && !homeListed(env)) return text;
   if (String(call?.tool ?? '').toLowerCase() !== 'read') return '';
   const file = call?.input?.file_path;
   const written = typeof file === 'string' && file !== '' ? readPaths(file, call.cwd, env) : undefined;
@@ -233,7 +251,7 @@ export function pruningExcerpt(text, call, env) {
   const real = fileRealPaths(written);
   const listed = listedRealPaths(env, call.cwd);
   if (!real || !listed) return '';
-  const listing = privatePathMask(env, { bareDrives: true, extra: listed });
+  const listing = privatePathMask(env, { bareDrives: true, extra: listed }) ?? ((path) => path);
   if ([...written, ...real].some((path) => listing(path) !== path)) return '';
   // The text of a file outside the list: its listed names hidden (a bare drive alone hides no text; see the mask).
   const hide = privatePathMask(env) ?? ((value) => value);
