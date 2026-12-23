@@ -45,6 +45,16 @@ are summarized once per upstream source here rather than file-by-file.
 | `technical-writing` skill | idea | pstack technical-writing | layered prose standard for shipping surfaces |
 | `typescript-best-practices` skill | idea | pstack typescript-best-practices | TS syntax grounding for type-system discipline |
 | `compress-file` skill | text | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT; copyright Mario Zechner, Can Bölük and Stencil Labs, Inc.; notice in `skills/compress-file/reference.md`) `packages/coding-agent/src/compress/prompts/system.md` and `request.md` | compression rules carried into `reference.md` (system.md); the nonce-tagged inert-data wrap of `compress-check.mjs` (system.md and request.md); the structural checks in `compress-check.mjs` (fences, placeholders, tags, numbers, modals) are OMC's own |
+| `test-audit` skill | text | [openclaw](https://github.com/openclaw/openclaw) `.agents/skills/test-audit/CAMPAIGN.md` (MIT) | eight-step campaign procedure in `references/campaign.md`, wording adapted to OMC |
+| `adversarial-qa` skill | mechanism | [oh-my-codex](https://github.com/Yeachan-Heo/oh-my-codex) `plugins/oh-my-codex/skills/ultraqa/SKILL.md` (MIT) | cycle, status lines and report contract of `ultraqa` |
+| `adversarial-qa` skill | text | [openclaw](https://github.com/openclaw/openclaw) `.agents/skills/auto-qa/SKILL.md` (MIT) | repair campaign and ledger in `references/campaign.md`, adapted to OMC |
+| `prompt-craft` skill | text | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT; copyright Mario Zechner, Can Bölük and Stencil Labs, Inc.; notice in `NOTICE-qwen-code.md`) `.omp/skills/system-prompts/SKILL.md` and `.omp/skills/tool-prompt-optimization/SKILL.md` | prompt-writing rules of `SKILL.md` adapted from system-prompts; `references/tool-prompts.md` adapted from both; Probe section adapted from tool-prompt-optimization; method of `scripts/tool-prompt-probe.mjs` (its implementation is OMC's own and calls the provider CLIs directly) |
+| `refactor` skill | idea | oh-my-openagent | refactor procedure, idea only; text written for OMC |
+| `tech-debt-audit` skill | idea | oh-my-openagent | |
+| `repo-hygiene` skill | text | [qwen-code](https://github.com/QwenLM/qwen-code) `.qwen/skills/repo-hygiene/` (Apache-2.0) | ported skill, see `NOTICE-qwen-code.md` |
+| `find-simplifications` skill | text | [qwen-code](https://github.com/QwenLM/qwen-code) `.qwen/skills/find-simplifications/` (Apache-2.0) | ported skill, see `NOTICE-qwen-code.md` |
+| `agent-reproduce-feature` skill | text | [qwen-code](https://github.com/QwenLM/qwen-code) `.qwen/skills/agent-reproduce-feature/` (Apache-2.0) | capture scripts ported; changes listed in `NOTICE-qwen-code.md` |
+| `agent-reproduce-align` skill | text | [qwen-code](https://github.com/QwenLM/qwen-code) `.qwen/skills/agent-reproduce-align/` (Apache-2.0) | paired runner and trace comparison ported; changes listed in `NOTICE-qwen-code.md` |
 | `teach` skill | idea | pstack teach | how+why composition with a landing check |
 | `bro` skill | idea | pstack bro | plain-language restatement keeping every fact |
 | `sharpen` skill | idea | pstack sharpen | task aiming: consumer, done-check, non-goals, expert lens |

@@ -50,6 +50,8 @@
     ".mcp.json",
     "README.md",
     "LICENSE",
+    "NOTICE-qwen-code.md",
+    "LICENSES/Apache-2.0.txt",
     "native"
   ],
   "scripts": {
