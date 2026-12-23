@@ -331,6 +331,46 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(direct.text).toBe('{"type":"message","model":"acme-small"}');
   });
 
+  // A routed answer is read whole before it is rewritten: its body may come after the headers, in parts, with silence between them.
+  it('(f) a routed JSON answer whose body comes in two parts with a gap is answered whole, bare and with the account pool', async () => {
+    const body = '{"type":"message","model":"acme-small"}';
+    const fake = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.flushHeaders();
+      res.write(body.slice(0, 12));
+      setTimeout(() => res.end(body.slice(12)), 60);
+    });
+    for (const pool of [false, true]) {
+      const c = newCase(`split-${pool ? 'pool' : 'bare'}`, {});
+      if (pool) {
+        const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+        doc.profiles.acme.accountPool = { enabled: true };
+        writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+      }
+      setRoute(c, { model: 'acme-small' });
+      const port = await startGateway(c, fake.url);
+      const answer = await post(port, JSON.stringify(text('split')), `sess-split-${pool}`);
+      expect(answer.status).toBe(200);
+      expect(JSON.parse(answer.text).model).toBe(VIRTUAL);
+    }
+  });
+
+  it('(f) a 4xx answer to a routed request, its body in two parts with a gap, stays 4xx with its body', async () => {
+    const body = '{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}';
+    const fake = await fakeProvider((record, res) => {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.flushHeaders();
+      res.write(body.slice(0, 20));
+      setTimeout(() => res.end(body.slice(20)), 60);
+    });
+    const c = newCase('split-4xx', {});
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, fake.url);
+    const answer = await post(port, JSON.stringify(text('bad')), 'sess-split-4xx');
+    expect(answer.status).toBe(400);
+    expect(answer.text).toBe(body);
+  });
+
   it('(a) a router profile without models.haiku routes: the haiku tier takes the sonnet id', async () => {
     const fake = await fakeProvider();
     const c = newCase('nohaiku', {}, { opus: MODELS.opus, sonnet: MODELS.sonnet, default: 'sonnet' });

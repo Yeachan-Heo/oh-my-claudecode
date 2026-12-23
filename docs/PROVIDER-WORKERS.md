@@ -60,7 +60,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `rescue.mode`, `rescue.threshold`, `rescue.advisorLimit` | `off`, `shadow`, `active`; integers | `off`, `2`, `2` | Rescue hooks. |
 | `batch.baseUrl`, `batch.wireApi`, `batch.apiKeyEnv` | https URL, or http URL for a loopback host, or null; string or null; variable name or null | null, null, null | Batch engine (see the batch chapter). |
 | `router.enabled`, `router.module`, `router.virtualModels`, `router.timeoutMs` | boolean; absolute path or null; model ids; integer | `false`, `null`, `[]`, `2000` | Request router for virtual model ids, see "Request router". |
-| `offload.tasks` | object of named tasks | `{}` | Tasks of the offload worker (`provider-offload.cjs`). Each task has `kind` (`summarize`, `digest`, `generate`), `model` (`opus`, `sonnet` or `haiku`; the tier must be defined in `models`), optional `temperature` (0 to 2), `instructions` (string), `maxFileBytes` (64 to 1048576, default `65536`) and `maxResultChars` (1 to 16384, default `4000`). |
+| `offload.tasks` | object of named tasks | `{}` | Tasks of the offload worker (`provider-offload.cjs`). Each task has `kind` (`summarize`, `digest`, `generate`), `model` (`opus`, `sonnet` or `haiku`; the tier must be defined in `models` and must not use `wireApi` `kiro`: offload refuses a Kiro tier before any provider call), optional `temperature` (0 to 2), `instructions` (string), `maxFileBytes` (64 to 1048576, default `65536`) and `maxResultChars` (1 to 16384, default `4000`). |
 
 Key sources are read only by `provider-key-helper.cjs`, in memory, and are never printed. Error messages name fields, never key values or key file paths.
 

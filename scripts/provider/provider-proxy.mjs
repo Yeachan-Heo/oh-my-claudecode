@@ -752,7 +752,8 @@ const wireErrorBody = (status, message) => ({ type: 'error', error: { type: stat
 
 // The model entries of a profile as the wire translation reads them: the tiers, and the extra models only while the vision
 // bridge is on (lib/wire.cjs entriesOf). With the switch off an extra model changes no request.
-const routeModels = (profile) => ({ ...profile.models, extra: profile.router.visionModel ? profile.extraModels : {} });
+// bridgeOn defaults to the profile's own vision switch; the fallback route also passes the main profile's switch, because toFallback runs the fallback's bridge when the main one is on.
+const routeModels = (profile, bridgeOn = profile.router.visionModel) => ({ ...profile.models, extra: bridgeOn ? profile.extraModels : {} });
 
 // The translation of one client request, or null when the request goes to the provider unchanged.
 function wireRoute(models, method, pathOnly, body, ids) {
@@ -1111,7 +1112,7 @@ function forward(res, upstreamRes, heldChunks, complete) {
 // Answers a success of a routed request. The model the provider named is replaced by the virtual id the client asked for
 // (see lib/router.cjs). An uncompressed event stream is rewritten as it passes; other answers are read whole, decoded and sent
 // again, and an answer whose text cannot be rewritten is sent as it came.
-function forwardRouted(res, upstreamRes, virtualModel, maxBytes) {
+function forwardRouted(res, upstreamRes, virtualModel, maxBytes, idleMs) {
   const statusCode = upstreamRes.statusCode;
   if (String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream') && !upstreamRes.headers['content-encoding']) {
     return new Promise((done) => {
@@ -1121,7 +1122,7 @@ function forwardRouted(res, upstreamRes, virtualModel, maxBytes) {
       pipeline(upstreamRes, new routerLib.FirstEventRewriter(virtualModel), res, () => done());
     });
   }
-  return collectBody(upstreamRes, maxBytes).then((buffer) => {
+  return collectBody(upstreamRes, maxBytes, idleMs).then((buffer) => {
     if (buffer === null) {
       sendJson(res, 502, errorBody('upstream answer is too large or broke off'));
       return;
@@ -1178,7 +1179,7 @@ function startServer(opts, auth, clientToken, onReady) {
     gateOf: accountGateOf(fallback.profile.accountPool.maxConcurrencyPerAccount),
     upstream: fallback.upstream,
     env: fallback.env,
-    models: routeModels(fallback.profile),
+    models: routeModels(fallback.profile, opts.profile.router.visionModel || fallback.profile.router.visionModel),
     name: fallback.profile.name,
     extraHeaders: fallback.profile.extraHeaders,
     extraBody: fallback.profile.extraBody,
@@ -1759,7 +1760,7 @@ function startServer(opts, auth, clientToken, onReady) {
             status = code;
             if (wasRetried) counters.retry_successes++;
             if (route) await answerTranslated(res, upstreamRes, route, opts, secretsOf());
-            else if (virtualModel !== null) await forwardRouted(res, upstreamRes, virtualModel, opts.maxBufferedBodyBytes);
+            else if (virtualModel !== null) await forwardRouted(res, upstreamRes, virtualModel, opts.maxBufferedBodyBytes, opts.responseHeaderTimeoutMs);
             else await forward(res, upstreamRes, [], false);
             return;
           }
@@ -1864,7 +1865,7 @@ function startServer(opts, auth, clientToken, onReady) {
       const usage = accountsLib.usageFromHeaders(upstreamRes.headers);
       accountsLib.markSuccess(pool.view(), env, { session, account, usedPercent: usage.usedPercent, resetAt: usage.resetAt, now: Date.now() });
       if (xlate) await answerTranslated(res, upstreamRes, xlate, options, secretsOf());
-      else if (virtualModel !== null) await forwardRouted(res, upstreamRes, virtualModel, options.maxBufferedBodyBytes);
+      else if (virtualModel !== null) await forwardRouted(res, upstreamRes, virtualModel, options.maxBufferedBodyBytes, options.responseHeaderTimeoutMs);
       else await forward(res, upstreamRes, [], false);
       return { kind: 'success', status: code };
     }

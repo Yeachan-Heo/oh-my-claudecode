@@ -114,6 +114,8 @@ async function run(request) {
   if (!Object.hasOwn(profile.offload.tasks, name)) return refuse(`offload task "${name}" is not defined in offload.tasks of the profile`);
   const task = profile.offload.tasks[name];
   if (!profile.models[task.model]) return refuse(`offload.tasks.${name}.model names the tier "${task.model}", which the profile does not define`);
+  // callModel has no Kiro wire (lib/model-call.cjs): a Kiro tier is refused here, before any provider call.
+  if (profile.models[task.model].wireApi === 'kiro') return refuse(`offload.tasks.${name}.model names the tier "${task.model}", which uses wireApi kiro: offload does not run on a Kiro tier`);
 
   const files = Array.isArray(request.files) ? request.files : [];
   if (files.some((f) => typeof f !== 'string' || f === '')) return refuse('files must be non-empty strings');

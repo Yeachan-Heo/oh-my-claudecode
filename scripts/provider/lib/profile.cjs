@@ -805,10 +805,6 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
     profile.accounts = [singleAccount(profile.apiKey)];
     delete profile.apiKey;
   }
-  // The process transport puts the account token into the child as CLAUDE_CODE_OAUTH_TOKEN: an api-key account there would be sent as a login token.
-  if (profile.accountPool.transport === 'process' && accountsOf(profile).some((entry) => entry.type !== 'oauth-token')) {
-    throw new ProfileError('bad_field', `provider profile "${chosen}": accountPool.transport "process" takes only oauth-token accounts; an api-key account cannot be its login token`);
-  }
   for (const field of warnings) warn(`provider profile: unknown field ${field} ignored`);
 
   for (const [variable, dotted, check] of ENV_OVERRIDES) {
@@ -832,7 +828,8 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   checkEndpoint(profile, chosen);
   checkKeylessPool(profile, chosen);
   // The process transport hands the account token to the child as CLAUDE_CODE_OAUTH_TOKEN: only a subscription (oauth-token) account has one.
-  if (profile.accountPool.enabled && profile.accountPool.transport === 'process') {
+  // Checked after the key-file override, so it covers the account the child would get.
+  if (profile.accountPool.transport === 'process') {
     const other = accountsOf(profile).find((entry) => entry.type !== 'oauth-token');
     if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes oauth-token accounts only; account ${other.id} is ${other.type}`);
   }
