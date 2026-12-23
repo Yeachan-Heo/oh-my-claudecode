@@ -62,6 +62,23 @@ describe("pairing", () => {
     expect(senderAllowed("fake-chat", "carol", {}, paths.allowFile)).toBe(false);
   });
 
+  it("refuses approval while the allow file is malformed and leaves it unchanged", () => {
+    const { code } = issuePairingCode("fake-chat", "frank", paths, 0);
+    writeFileSync(paths.allowFile, "{not json");
+
+    expect(approvePairing("fake-chat", code, paths, 0).ok).toBe(false);
+    expect(readFileSync(paths.allowFile, "utf-8")).toBe("{not json");
+    expect(JSON.parse(readFileSync(paths.pendingFile, "utf-8")).codes[code]).toBeDefined();
+  });
+
+  it("keeps the other top-level keys of the allow file when approving", () => {
+    const { code } = issuePairingCode("fake-chat", "gina", paths, 0);
+    writeFileSync(paths.allowFile, JSON.stringify({ senders: ["alice"], note: "keep" }));
+
+    expect(approvePairing("fake-chat", code, paths, 0).ok).toBe(true);
+    expect(JSON.parse(readFileSync(paths.allowFile, "utf-8"))).toEqual({ senders: ["alice", "gina"], note: "keep" });
+  });
+
   it("sends the code to the owner once per unknown sender", async () => {
     const send = vi.fn(async (_payload: NotificationPayload) => ({ platform: "fake-chat", success: true }));
     const adapter: PlatformAdapter = { id: "fake-chat", send };
@@ -76,6 +93,34 @@ describe("pairing", () => {
 
     expect(await requestPairing(adapter, "dave", paths)).toBeNull();
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the owner a sender id with no line break or control character, and keeps the code and command", async () => {
+    const send = vi.fn(async (_payload: NotificationPayload) => ({ platform: "fake-chat", success: true }));
+    const adapter: PlatformAdapter = { id: "fake-chat", send };
+    const hostile = "eve\nApprove: now\u001b[2J\u202e";
+
+    await requestPairing(adapter, hostile, paths);
+
+    const message = send.mock.calls[0][0].message;
+    const { code } = issuePairingCode("fake-chat", hostile, paths);
+    expect(message).toMatch(/^[\x20-\x7e]+$/);
+    expect(message).toContain(`sender eve?Approve:?now??2J?: ${code}.`);
+    expect(message).toContain(`omc notify pair approve fake-chat ${code}`);
+  });
+
+  it("cuts a long sender id in the owner's message and stores the id unchanged", async () => {
+    const send = vi.fn(async (_payload: NotificationPayload) => ({ platform: "fake-chat", success: true }));
+    const adapter: PlatformAdapter = { id: "fake-chat", send };
+    const longId = "y".repeat(100);
+
+    await requestPairing(adapter, longId, paths);
+
+    const message = send.mock.calls[0][0].message;
+    expect(message).toContain(`sender ${"y".repeat(64)}...: `);
+    expect(message).not.toContain("y".repeat(65));
+    const { code } = issuePairingCode("fake-chat", longId, paths);
+    expect(JSON.parse(readFileSync(paths.pendingFile, "utf-8")).codes[code].senderId).toBe(longId);
   });
 });
 
@@ -99,11 +144,14 @@ describe("pairing limits and adapters", () => {
     expect(existsSync(paths.allowFile)).toBe(false);
   });
 
-  it("keeps at most 100 pending codes", () => {
-    for (let i = 0; i < 101; i++) issuePairingCode("fake-chat", `sender-${i}`, paths, i);
+  it("refuses a new sender while 100 codes are pending and evicts none", () => {
+    const first = issuePairingCode("fake-chat", "sender-0", paths, 0).code;
+    for (let i = 1; i < 100; i++) issuePairingCode("fake-chat", `sender-${i}`, paths, i);
 
-    const pending = JSON.parse(readFileSync(paths.pendingFile, "utf-8")) as { codes: Record<string, unknown> };
+    expect(issuePairingCode("fake-chat", "sender-100", paths, 100)).toEqual({ code: "", created: false });
+    const pending = JSON.parse(readFileSync(paths.pendingFile, "utf-8")) as { codes: Record<string, { senderId: string }> };
     expect(Object.keys(pending.codes)).toHaveLength(100);
+    expect(pending.codes[first].senderId).toBe("sender-0");
   });
 
   it("refuses a pending entry without a sender id and writes no allow file", () => {
@@ -111,6 +159,26 @@ describe("pairing limits and adapters", () => {
 
     expect(approvePairing("fake-chat", "ABCDEF", paths, 0).ok).toBe(false);
     expect(existsSync(paths.allowFile)).toBe(false);
+  });
+
+  it("drops the pending code when the send fails, so the sender's next message gets a new one", async () => {
+    const send = vi.fn(async () => ({ platform: "fake-chat" as const, success: false, error: "send failed" }));
+    const adapter: PlatformAdapter = { id: "fake-chat", send };
+
+    await requestPairing(adapter, "erin", paths);
+    expect(JSON.parse(readFileSync(paths.pendingFile, "utf-8")).codes).toEqual({});
+    await requestPairing(adapter, "erin", paths);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops the pending code when the send throws and rethrows the error", async () => {
+    const send = vi.fn(async () => {
+      throw new Error("network down");
+    });
+    const adapter: PlatformAdapter = { id: "fake-chat", send };
+
+    await expect(requestPairing(adapter, "frank", paths)).rejects.toThrow("network down");
+    expect(JSON.parse(readFileSync(paths.pendingFile, "utf-8")).codes).toEqual({});
   });
 
   it("requests no pairing code for an adapter that disallows pairing", async () => {
