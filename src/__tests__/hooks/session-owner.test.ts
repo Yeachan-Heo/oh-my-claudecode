@@ -42,8 +42,9 @@ beforeEach(() => {
   execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
 });
 
-// Processes whose environment names this test's OMC_HOME (Linux only: read from /proc). The test process itself is excluded.
-function sandboxProcesses(): number[] {
+// Processes whose environment names this test's OMC_HOME (Linux only: read from /proc), each with its start identity.
+// The test process itself is excluded.
+function sandboxProcesses(): { pid: number; start: string | null }[] {
   const needle = `OMC_HOME=${join(sandbox, 'omc-home')}\0`;
   return readdirSync('/proc').map(Number).filter((pid) => {
     if (!Number.isInteger(pid) || pid === process.pid) return false;
@@ -52,13 +53,30 @@ function sandboxProcesses(): number[] {
     } catch {
       return false;
     }
-  });
+  }).map((pid) => ({ pid, start: identity(pid) }));
 }
 
-// One hook, so the order of hooks does not matter: the hosts go first, then the sandbox is removed. A SessionStart host leaves
-// a rescan child running: runAbsorbedStep disconnects the rescan and wiki children instead of killing them, and the rescan writes
-// into OMC_HOME until its 1000 ms budget ends. On Linux the removal waits until no process names the sandbox. Elsewhere there is
-// no process listing, so the removal retries instead.
+// Stops the sandbox processes still alive, each by PID and start identity: a PID whose start identity changed after it was
+// listed now belongs to another process and is left alone.
+function killSandboxProcesses(): void {
+  for (const { pid, start } of sandboxProcesses()) {
+    if (start !== null && identity(pid) === start) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Exited between the identity check and the kill.
+      }
+    }
+  }
+}
+
+// One hook, so the order of hooks does not matter: the hosts go first, then the sandbox processes, then the sandbox is removed.
+// A SessionStart host leaves a rescan child running: runAbsorbedStep disconnects the rescan and wiki children instead of killing
+// them, and the rescan writes into OMC_HOME until its 1000 ms budget ends. A SessionEnd hook leaves a detached session-end worker
+// (src/hooks/session-end/worker.ts) that waits out its producer grace (30 s by default, cleanup-manifest.ts PRODUCER_GRACE_MS) and
+// then writes into OMC_HOME, so it outlives the test by design. Its own limit is longer than this hook, so it is stopped here by
+// identity instead of waited for. On Linux the sandbox processes are stopped first. Elsewhere there is no process listing, so the
+// removal retries instead.
 afterEach(async () => {
   vi.unstubAllEnvs();
   for (const child of hosts) child.kill();
@@ -66,9 +84,10 @@ afterEach(async () => {
   const linux = process.platform === 'linux';
   try {
     if (linux) {
-      // Well below the default 10000 ms hookTimeout (vitest.config.ts sets none), so a leftover
-      // process fails this expect instead of timing out the hook.
-      const deadline = Date.now() + 5_000;
+      killSandboxProcesses();
+      // SIGKILL ends a process at once; this bounded wait only covers /proc dropping its environment. Well below the default
+      // 10000 ms hookTimeout (vitest.config.ts sets none), so a surviving process fails this expect instead of timing out the hook.
+      const deadline = Date.now() + 2_000;
       while (sandboxProcesses().length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
       expect(sandboxProcesses()).toEqual([]);
     }
