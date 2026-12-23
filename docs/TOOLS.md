@@ -42,6 +42,9 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Custom Tools](#custom-tools) — Tools from user files in the custom tool directories (opt-in with `OMC_ENABLE_TOOLS=custom`, standalone server only)
 - [Secrets](#secrets-opt-in-group-secrets) — Stored secrets kept out of the conversation (opt-in with `OMC_ENABLE_TOOLS=secrets`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
+- [X](#x) — Reads an X page through the hosted x_search tool of xAI (opt-in with `OMC_ENABLE_TOOLS=x`)
+- [GitLab](#gitlab) — Reads and changes GitLab through the `glab` CLI (opt-in with `OMC_ENABLE_TOOLS=gitlab`)
+- [Media Frames](#media-frames) — `media_frame` tool, with media understanding before a turn (`OMC_MEDIA_UNDERSTANDING=1`)
 
 ---
 
@@ -1420,8 +1423,8 @@ Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUG
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
-| `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). |
+| `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. Also used for `gitlab_view`. |
+| `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). Also used for `gitlab_view`. |
 
 ---
 
@@ -1494,6 +1497,29 @@ Deletes the objects that an artifact's receipt lists, then the receipt. Data the
 artifact_delete(id="demo")
 ```
 
+## Conflict
+
+Git merge conflicts in a file. Registered only when `OMC_ENABLE_TOOLS` names `conflict`.
+
+### Tools
+
+#### `conflict_list`
+
+Lists the conflict blocks of a file, numbered from 1 in file order on each call. Each line gives the block number, its line range (from the `<<<<<<<` line to the `>>>>>>>` line), the number of lines in the `ours`, `base` and `theirs` sides (`base=none` for a 2-way block), and an 8-character hash of the block. Scans the first 10 MB of the file.
+
+```
+conflict_list(path="src/app.ts")
+```
+
+#### `conflict_resolve`
+
+Replaces one block, markers included, with one side (`take`: `ours`, `theirs`, `base` or `both`) or with `content`. Give the block number and the hash from `conflict_list`; when the block no longer has that hash, the call is refused and `conflict_list` has to run again. In `content`, a line that is exactly `@ours`, `@theirs`, `@base` or `@both` is replaced by that side. `base` works only on a 3-way block. The reply counts the conflicts left. Keeps CRLF line endings and the file mode. A symbolic link stays a link, and its target gets the new text. The path must be inside the project. The file must be valid UTF-8 and writable: a file that is not is refused and left as it is. The rewrite replaces the file's inode, so hard links keep the old text and the owner and extended attributes are not kept.
+
+```
+conflict_resolve(path="src/app.ts", block=1, hash="3f9a1c2e", take="ours")
+conflict_resolve(path="src/app.ts", block=2, hash="b04d7e11", content="@ours\n@theirs")
+```
+
 ---
 
 ## IP Lookup
@@ -1523,6 +1549,80 @@ With `OMC_GEOIP_DB` set, the tool reads that MMDB file as it is: it is never dow
 | `OMC_GEOIP_ATTRIBUTION_URL` | `https://db-ip.com` | Attribution link returned with every answer. |
 
 The DB-IP City Lite data is licensed under CC BY 4.0. Keep the attribution when you show results.
+
+## X
+
+Reads an X (Twitter) page through the hosted `x_search` tool of xAI. It is registered only when the `x` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs an xAI API key: without one, each call returns an error that names `OMC_X_API_KEY`. The tool sends the URL to xAI, so it is refused under `OMC_SECURITY=strict` and whenever `disableExternalLLM` is set.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_X_API_KEY` | none | xAI API key, sent as `Authorization: Bearer`. `XAI_API_KEY` is used when this is not set. Masked in error text. |
+| `OMC_X_MODEL` | `grok-4.5` | Model of the `x_search` call. |
+| `OMC_X_BASE_URL` | `https://api.x.ai/v1` | Base URL of the API. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
+
+### Tools
+
+#### `x_read`
+
+Reads a post with its thread and replies (`https://x.com/<handle>/status/<id>`), a profile (`https://x.com/<handle>`, with `/with_replies` or `/media`), a search (`https://x.com/search?q=term`, with `f=live` for the latest posts, `f=user` for accounts and `f=media` for media), or a hashtag (`https://x.com/hashtag/<tag>`). The URL must be on `x.com`, `twitter.com` or their `www.` and `mobile.` hosts. The first line of the result names the model and the number of posts and profiles fetched. The answer is returned as untrusted text, cut to 24 KB.
+
+A reply larger than 4 MiB is an error. The request times out after 60 seconds.
+
+---
+
+## GitLab
+
+Opt-in group `gitlab`, see [Enabling Tool Groups](#enabling-tool-groups). It reads and changes GitLab through the `glab` CLI, which must be installed and logged in (`glab auth status`). Without `glab`, the tools answer an error.
+
+### Tools
+
+#### `gitlab_view`
+
+Reads GitLab. `op` selects the operation:
+
+| `op` | Reads | Needs |
+|------|-------|-------|
+| `mr` | a merge request | `iid` |
+| `mr_diff` | the diff of a merge request | `iid` |
+| `mr_discussions` | the discussions of a merge request; system notes only with `include_system: true` | `iid` |
+| `issue` | an issue | `iid` |
+| `repo` | the project | |
+| `file` | a file at `ref` (default `HEAD`) | `path` |
+| `pipeline_list` | the newest pipelines of the project | |
+| `pipeline_view` | a pipeline with its jobs and trigger (bridge) jobs; every job is listed, whatever its `allow_failure` | `pipeline_id`, or `iid` for the newest pipeline of the merge request |
+| `pipeline_watch` | waits for that pipeline; `done:false` when it still runs after `timeout_s` (5 to 1800, default 100) | `pipeline_id`, or `iid` |
+| `job_log` | the end of a job trace, at most 24 KB; the whole redacted trace is kept in `.omc/artifacts/gitlab/` with mode `0600` | `job_id` |
+| `search_mrs`, `search_issues`, `search_code`, `search_commits` | a search in the project | `query` |
+| `search_projects` | a search in all projects | `query` |
+
+`project` is `group/project` (nested groups allowed); without it, the origin remote of the working directory is used. `host` names another GitLab host. The host is fixed once per call, in this order: `host`; the host of the origin remote, when the project is taken from it (no `project` given, and not a search over all projects, which takes no project); the environment (`GITLAB_HOST` and its siblings); the origin remote of the working directory, when its host says GitLab (its user, port and path do not count) or is one under `hosts:` in glab's `config.yml`; the top-level `host:` of glab's `config.yml`. When none of these gives a host and the environment, the config, or an origin on a host that no forge claims names a host other than gitlab.com, the call is refused and asks for `host` or `GITLAB_HOST`. gitlab.com is used only when nothing names another server; an origin on github.com, bitbucket.org or another known forge names no GitLab host. Every request is sent to that host.
+
+`mr`, `mr_diff` and `issue` are kept in the view memory like `github_view`, with the same `OMC_GITHUB_CACHE_*` variables; `refresh: true` skips the stored view. The first line of a stored view says how fresh it is. The rest is GitLab text, framed as untrusted data and cut to 40 KB.
+
+Lists are read page by page, up to 2000 entries; a list cut at that limit says so in its answer. `mr_diff` names the files GitLab leaves out (too large or collapsed) and says when GitLab's diff limits were reached.
+
+When `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN` or `OAUTH_TOKEN` is set, requests go only to the hosts of `GITLAB_HOST`, `GITLAB_URI`, `GITLAB_URL` and `GL_HOST`, to the hosts under `hosts:` in glab's `config.yml`, and to the host of the origin remote when that remote is GitLab, and to gitlab.com only when none of these, nor an origin on a host that no forge claims, names another host. Any other host is refused before glab runs, including the host of an origin on another forge.
+
+#### `gitlab_write`
+
+Changes GitLab, or a worktree of a merge request. `op` selects the operation:
+
+| `op` | Does | Needs |
+|------|------|-------|
+| `mr_create` | creates a merge request with `glab mr create --push=false --yes`; `body` is then set as its description through the API; if that fails, the error gives the URL and the number of the merge request, to finish it with `mr_update` | `title` |
+| `mr_update` | updates the title, target branch or draft state with `glab mr update`; `body` becomes the description through the API; a call with neither a field nor `body` is refused | `iid` |
+| `mr_note` | a reply to a discussion (`discussion_id`, at least 8 characters of its id), a comment on a diff line (`path` with `line` or `old_line`), or a general note; `internal: true` only for a general note: with `discussion_id` it is refused before anything is sent, because GitLab would publish the reply | `iid`, `body` |
+| `mr_discussion_resolve` | resolves the discussion, or reopens it with `resolved: false` | `iid`, `discussion_id` |
+| `job_retry` | retries a job | `job_id` |
+| `ci_lint` | lints the CI configuration in `body` | `body` |
+| `mr_checkout` | makes a git worktree of the merge request under `.omc/state/gitlab-worktrees/<host>/<project>/<iid>`. An existing worktree is fetched and moved to the head of the merge request by fast forward when that is possible; otherwise it is left as it is and the answer says so. A branch of the source name is created only for a source branch of the same project; a fork's branch is checked out detached. The head is fetched into `refs/omc/mr/<iid>` and that commit is used, never `FETCH_HEAD` | `iid` |
+| `mr_push` | pushes HEAD of that worktree to the source branch, only when origin's push remote is the source project of the merge request on the same host; never forced | `iid` |
+
+Text (`body`) goes to glab or to the API on stdin, never into an argument list. The git calls of `mr_checkout` and `mr_push` use `GIT_SSH_COMMAND` when it is set, else `core.sshCommand`, with `-o BatchMode=yes` added, and never wait for a terminal prompt. The result is framed as untrusted data; a failure is framed too, and cut to 2 KB.
+
+---
 
 ## Image
 
@@ -1655,6 +1755,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `archive` | `archive_read` |
 | `conflict` | `conflict_list`, `conflict_resolve` |
 | `github` | `github_view` |
+| `gitlab` | `gitlab_view`, `gitlab_write` |
 | `telegram` | `telegram_send_file` |
 | `codegraph` | `codegraph` |
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
@@ -1673,6 +1774,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+| `x` | `x_read` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
 | `review` | `report_findings` |
@@ -1734,6 +1836,31 @@ Run Python in the Ghidra worker on the current binary. The script can change the
 binary_script(code="print(currentProgram.getName())")
 ```
 
+## Media Frames
+
+With `OMC_MEDIA_UNDERSTANDING=1` the prompt hook (`UserPromptSubmit`) reads the media files the prompt names, up to three, which must be existing regular files under the working directory or absolute files owned by the user. A symbolic link counts only when its target lies under the working directory or the home directory.
+
+- Audio (`mp3 wav m4a ogg opus flac aac`) is transcribed by `OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL` when set, then by the first of `parakeet-mlx` and `whisper` found on the PATH. A local recognizer runs in an empty scratch directory and writes `<file name>.txt`; that file is its transcript. A recognizer that prints no text hands the file to the next one. On Windows a `.exe` or `.com` program on the PATH is found; a `.cmd` or `.bat` wrapper is not run. The first run of `whisper` downloads its default model. The transcript is added as untrusted data, cut to `OMC_MEDIA_MAX_CHARS` (default 6000), and cached by file hash; an empty transcript is not cached. Files over `OMC_MEDIA_MAX_BYTES` (default 20 MB) are refused before they are read, and files under 1024 bytes are not transcribed.
+- Video (`mp4 mov webm mkv avi`, up to 50 MB) gets a 4x4 contact sheet of 16 frames from `ffmpeg`, written under `.omc/artifacts/media`. Its path is given in the context for the Read tool.
+- The hook stops at `OMC_MEDIA_DEADLINE_MS` (default 110000, never more than 110000) and says so in one line, because the host drops a hook's whole output at its own timeout.
+- The media text shares the hook's one context field with the learned skills and the top-of-mind block. It takes only the room they leave, and while the top-of-mind switch is on, 4000 characters stay free for that block. A transcript is cut to fit that room, with room kept for the short lines of the files after it; a file with no room left is not recognized and is named in a short line.
+- A file is named by its path or with a leading `@`, as Claude Code writes a file mention. UNC names (`\\host\share`, `//host/share`) are never read.
+
+`media_frame` writes one frame of a video as a PNG under `.omc/artifacts/media` and returns its path. `at` is a frame number (`412`), a time (`1h5m42s`) or seconds (`12.5`).
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `OMC_MEDIA_UNDERSTANDING` | off | Set to `1` to turn the hook and `media_frame` on |
+| `OMC_VOICE_STT_CMD` | none | Recognizer argv template with `{audio_path}`; prints the text on stdout; run without a shell |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint |
+| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL` |
+| `OMC_VOICE_LANG` | `en` | Language sent to the recognizer |
+| `OMC_MEDIA_MAX_BYTES` | 20971520 | Largest audio file that is transcribed |
+| `OMC_MEDIA_MAX_CHARS` | 6000 | Transcript characters kept in the context per file |
+| `OMC_MEDIA_DEADLINE_MS` | 110000 | Time the hook may run before it stops (capped at 110000) |
+
+---
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -1773,6 +1900,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `binary` | all `binary_*` tools |
 | `review` | `report_findings` |
 | `secrets` | all `secret_*` tools |
+| `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
