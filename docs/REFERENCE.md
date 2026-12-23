@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (160 Total)](#skills-160-total)
+- [Skills (161 Total)](#skills-161-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -779,6 +779,26 @@ omc memory directives remove dir-1a2b3c4d
 - `remove <id>` deletes one directive by id and exits with 1 when the id is not found
 - Directives added with `ttl` (for example `2h`) or `expiresAt` stop applying when they expire; expired entries are removed when a new directive is added
 
+### `omc memory` index commands
+
+The memory index (see `OMC_MEMORY_INDEX=1` in `docs/TOOLS.md`) has its own subcommands. They work without the switch. `index` and `search` send the text of wiki pages, notes, directives and the notepad to `OMC_EMBED_URL` whenever that variable is set, switch or not, so set it only for an endpoint you trust with that text.
+
+```bash
+omc memory status
+omc memory index [--force]
+omc memory search "deploy" [--kind wiki,note,directive,notepad] [--limit 10] [--json]
+omc memory forget --session <id> [--dry-run]
+omc memory diagnose
+omc memory reset
+```
+
+- `status` prints the switch, the index file, the searched root, the scopes it reads (`project`, `global` or `project, global`, from `OMC_MEMORY_SCOPE`; an unknown value falls back to `project` with a warning) and the vector state: `off`, the stored model name when vectors work, `paused (stored <model>, configured <model>)`, `empty (configured <model>)`, or `unavailable` when better-sqlite3 or FTS5 is missing
+- `index` builds or refreshes the index and fills missing vectors; `--force` rebuilds from nothing, which also re-embeds after a model change. It exits with 1 when FTS5 or better-sqlite3 is missing
+- `search` covers wiki pages, notes, directives and the notepad; each hit names its kind and id. Plain output prints titles and ids on one line, without escape sequences or control characters. `--json` prints an object: `vector_paused` (true while vector search is paused) and `hits`, where each hit also has the score and the citation (`path`, lines, `offset`, snippet, `sha256`). An unknown `--kind` exits with 2; a `--limit` that is not a positive whole number is a usage error and exits with 1, as the other integer options do
+- `forget --session <id>` deletes the wiki pages whose `sources` are only that session; `--dry-run` lists them. Each deletion is recorded in `log.md`. The scan, the deletions and the `index.md` refresh run under one wiki lock, and a page that gained a source from another session is kept. After a deletion the index file is removed as well, because it keeps the text of the deleted pages; the next `index` or `search` rebuilds it. Notes and directives have no session id and are not affected. A page that a later `wiki_ingest` merged into without `sources` keeps the list it had, so it is deleted with the session that created it
+- `diagnose` says whether `better-sqlite3` and FTS5 load, and the vector state; it never prints an embedding key
+- `reset` deletes the index file, its journal and the temporary copies a rebuild leaves behind; wiki pages and notes are kept
+
 ### `omc session import`
 
 ```bash
@@ -1385,7 +1405,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (160 Total)
+## Skills (161 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1480,6 +1500,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `loft`                    | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions | `/oh-my-claudecode:loft`              |
 | `map`                     | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes | `/oh-my-claudecode:map`                  |
 | `mcp-setup`               | Retired in 5.0.0; stub points to Claude Code MCP configuration                 | `/oh-my-claudecode:mcp-setup`               |
+| `mem-search`              | Manual three-step search of prior session transcripts (search, timeline, get) through the opt-in `mem` tool group | `/oh-my-claudecode:mem-search`              |
 | `merge-readiness`         | Retired in 5.0.0; stub points to `omc-review`                                      | `/oh-my-claudecode:merge-readiness`         |
 | `minimal-code-discipline` | YAGNI-ladder writing-time discipline: reuse first, shortest correct diff        | `/oh-my-claudecode:minimal-code-discipline` |
 | `minimal-prose-discipline` | Writing-time discipline for the agent's own prose: protected core, no filler, close on the action | `/oh-my-claudecode:minimal-prose-discipline` |
@@ -2023,6 +2044,33 @@ stopomc
 | `codegraph` | ✅ Implemented (off by default) | Questions about the project's code graph through the local [CodeGraph](https://github.com/colbymchenry/codegraph) CLI: `explore` context, `search` symbols, `callers`, `callees`, `impact` of a symbol, and `status` of the index. Read-only; it never indexes. |
 
 > **Note**: `codegraph` is registered only when `OMC_ENABLE_TOOLS=codegraph` is set; `OMC_DISABLE_TOOLS=codegraph` hides it again. Install the CLI with `npm i -g @colbymchenry/codegraph` and run `codegraph init` in the project, or point `OMC_CODEGRAPH_BIN` at the executable (a native `codegraph.exe` on Windows; a `.cmd` or `.bat` shim is refused). Operations, output and limits: [TOOLS.md](./TOOLS.md#codegraph).
+
+---
+
+## Tool-Result Compression Rules
+
+Rules change how the PostToolUse hook cuts a tool result before the model reads it. They run with `OMC_COMPRESS_OUTPUT=1` or `shadow`, which are both off by default.
+
+Two files hold rules:
+
+- `<state root>/compress-rules.json` (the OMC state root of the working directory, so a call from a subdirectory finds the file of the root) applies only after `omc compress trust`. The trust is the sha256 of the file, so one changed byte needs a new trust; it is stored in `claude-omc/compress-trust.json` in the user config directory. Until then the rules are ignored and the model gets one notice line per session (in `on` mode only, not in `shadow`).
+- `~/.config/claude-omc/compress-rules.json` (`$XDG_CONFIG_HOME` is honored) always applies.
+
+User rules come first, and the first matching rule applies to a result. A rule matches a tool and, for Bash, a command regex:
+
+```json
+{"rules": [{"match": {"tool": "Bash", "command": "^make "}, "chain": ["ansi", "dedup", {"cap": {"head": 5, "tail": 5}}]}]}
+```
+
+Methods: `ansi` (strips colour codes), `dedup` (collapses repeated lines), `grep-group` (writes the path of a run of search hits once), `cap` (`{"head": n, "tail": n}`, keeps the first and last lines), `errors-only` (a regex; when no line matches, the rule changes nothing and the filter and the generic cut run). A rule with `"passthrough": true` and no chain leaves the result unchanged.
+
+Commands:
+
+- `omc compress rules validate` checks both files. Exit 1 names the rule and the method or key that fails.
+- `omc compress rules explain "<command>"` prints the rule that a Bash command matches.
+- `omc compress trust` shows the rules of the project file and, after a `yes` typed in an interactive terminal, trusts the file as it is now. Without a terminal it changes nothing; the model is told to ask the user to run it.
+
+A saving row in `savings.jsonl` names the rule in its `rule` field, for example `project#1`.
 
 ---
 

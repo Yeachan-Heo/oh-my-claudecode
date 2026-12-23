@@ -22,6 +22,8 @@ export const TOOL_CATEGORIES = {
   TASK_LIST: 'task-list',
   AGENT_RESULT: 'agent-result',
   REPO_MAP: 'repo-map',
+  OUTPUT: 'output',
+  RECALL: 'recall',
   SQLITE: 'sqlite',
   MERMAID: 'mermaid',
   ARCHIVE: 'archive',
@@ -46,10 +48,14 @@ export const TOOL_CATEGORIES = {
   ACP: 'acp',
   BINARY: 'binary',
   SANDBOX: 'sandbox',
+  SANDBOX_RUN: 'sandbox-run',
   EFFECT: 'effect',
   ARTIFACT: 'artifact',
   CUSTOM: 'custom',
   DOCUMENT: 'document',
+  MEM: 'mem',
+  REVIEW: 'review',
+  SECRETS: 'secrets',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 
