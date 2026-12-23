@@ -2,6 +2,14 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
+      "name": "OMC_ACCOUNTS_GUARD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_PROFILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACCOUNTS_STATE_DIR",
       "class": "public"
     },
@@ -119,6 +127,10 @@
     },
     {
       "name": "OMC_CHANNEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
       "class": "public"
     },
     {
@@ -464,6 +476,22 @@
     {
       "name": "OMC_HUD_UNBUILT_VERSION",
       "class": "internal"
+    },
+    {
+      "name": "OMC_IMAGE_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_PROVIDER",
+      "class": "public"
     },
     {
       "name": "OMC_INTEGRATION_BRANCH",
@@ -818,6 +846,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROFILES_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROJECT_MEMORY_FRAME",
       "class": "public"
     },
@@ -946,6 +978,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RESEARCH_MIN_RUNS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
@@ -984,6 +1020,10 @@
     {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SECRETS_PROBE",
+      "class": "public"
     },
     {
       "name": "OMC_SECURITY",
@@ -1391,6 +1431,14 @@
     },
     {
       "name": "OMC_TODO_STOP_REASON_FIELDS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TOOLS_HTTP_ALLOW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TOOLS_HTTP_TOKEN",
       "class": "public"
     },
     {
