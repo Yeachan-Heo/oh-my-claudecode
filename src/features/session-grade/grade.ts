@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
 import { basename, dirname, join } from 'path';
-import { readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
+import { readTranscript, type TranscriptEntry, type TranscriptRead } from '../../../scripts/lib/transcript-reader.mjs';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { runGraders, type GradeSource, type GraderOutcome, type Grader } from './graders.js';
 
@@ -93,6 +93,22 @@ function writeGradeRecord(gradesDir: string, record: GradeRecord): void {
   atomicWriteJsonSync(recordPath(gradesDir, record.sessionId), record);
 }
 
+// The entries of all transcripts in time order. The sort is stable: an entry without a timestamp takes the time of the entry
+// before it in its file, so it stays after that entry, and entries of equal time keep the order of the files.
+function entriesInTimeOrder(reads: TranscriptRead[]): TranscriptEntry[] {
+  const timed: Array<{ entry: TranscriptEntry; time: number }> = [];
+  for (const read of reads) {
+    let time = Number.NEGATIVE_INFINITY;
+    for (const entry of read.entries) {
+      const parsed = entry.ts === null ? Number.NaN : Date.parse(entry.ts);
+      if (!Number.isNaN(parsed)) time = parsed;
+      timed.push({ entry, time });
+    }
+  }
+  timed.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  return timed.map(({ entry }) => entry);
+}
+
 // The main transcript first, then the subagent transcripts of the session in name order.
 function sessionFilesOf(file: string): string[] {
   const dir = join(dirname(file), basename(file, '.jsonl'), 'subagents');
@@ -127,7 +143,7 @@ async function readSession(files: string[]): Promise<SessionRead> {
   for (const file of files) digest.update(readFileSync(file));
   return {
     source: {
-      entries: reads.flatMap((read) => read.entries),
+      entries: entriesInTimeOrder(reads),
       lastAssistantText: reads[0].lastAssistantText,
       filesTouched: [...new Set(reads.flatMap((read) => read.filesTouched))],
     },

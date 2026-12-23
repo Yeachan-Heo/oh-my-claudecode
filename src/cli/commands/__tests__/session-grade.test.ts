@@ -593,3 +593,25 @@ describe('omc session grade', () => {
     expect(parseJsonLog(logger)).toEqual({ sessionId: SESSION, graders: null, external: null });
   });
 });
+
+describe('grade order across transcripts', () => {
+  it('judges the last bash call of the session by time, not by the order of the files', async () => {
+    // The subagent passes npm test first; the main thread runs npm test last and it fails. The main file is read first,
+    // so without time order the subagent call would be the last one and the grader would pass.
+    writeJsonl(transcriptPath(), [
+      userText(T0, 'run the tests'),
+      assistantContent(T3, [toolUse('m1', 'Bash', { command: 'npm test' })]),
+      toolResult(T3, 'm1', 'FAIL', true),
+    ]);
+    writeJsonl(join(projectDir, SESSION, 'subagents', 'agent-x.jsonl'), [
+      assistantContent(T1, [toolUse('s1', 'Bash', { command: 'npm test' })]),
+      toolResult(T2, 's1', 'all green'),
+    ]);
+    ageFile(transcriptPath(), HOUR_MS);
+    ageFile(join(projectDir, SESSION, 'subagents', 'agent-x.jsonl'), HOUR_MS);
+    const logger = newLogger();
+
+    expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'bash_exit', input_match: 'npm test' }]), json: true, workingDirectory: repoRoot }, logger)).toBe(1);
+    expect(parseJsonLog(logger)).toMatchObject({ graded: [SESSION] });
+  });
+});
