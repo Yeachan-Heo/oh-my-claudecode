@@ -2458,7 +2458,7 @@ async function main() {
         let disciplineNote = "";
         const spendDiscipline = () => {
           if (!finalizeGate?.discipline || finalizeGate.count()) return true;
-          finalizeGate = finalizeGate.fallback;
+          finalizeGate = finalizeGate.fallback?.() ?? null;
           disciplineNote = DISCIPLINE_UNWRITTEN_MESSAGE;
           finalizeBlocks = finalizeGate?.decision === "block";
           finalizeText = [finalizeGate?.reason ?? finalizeGate?.systemMessage, disciplineNote].filter(Boolean).join("\n");
@@ -2470,10 +2470,17 @@ async function main() {
           return `${reason}\n${finalizeGate.reason}`;
         };
         // A hard release ends the Stop. A finalize block takes its place: no release row is written and no release text is sent.
-        // Returns false when the block does not go out (its discipline counter is not written): the caller releases instead.
+        // Returns false when the block does not go out (its discipline counter or its finalize counter is not written): the caller
+        // releases instead, with the release text that carries the discipline note.
         const finalizeBlock = () => {
           if (!spendDiscipline()) return false;
-          if (!finalizeGate.discipline) finalizeGate.count();
+          if (!finalizeGate.discipline) {
+            try {
+              finalizeGate.count();
+            } catch {
+              return false;
+            }
+          }
           emit(ultragoalBlock(finalizeGate.reason));
           return true;
         };
