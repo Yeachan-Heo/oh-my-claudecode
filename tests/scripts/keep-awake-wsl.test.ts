@@ -331,8 +331,10 @@ describe.skipIf(!LINUX)('keep-awake on WSL with a fake powershell.exe (Linux)', 
 
 describe.skipIf(!WINDOWS)('keep-awake on WSL with the real Windows PowerShell (win32)', () => {
   it('stays up while lines keep coming on stdin, then exits 0 at the end of stdin', async () => {
-    // 500 ms polls: the script waits 30 s (the floor) for each line, and the lines come every 500 ms.
-    const argv = inhibitorCommand('wsl', 0, 500) ?? [];
+    // 500 ms polls and a 3 s floor: the silence limit is max(3 s, six polls) = 3 s, and a line comes every 500 ms,
+    // so the script has to read each line to stay up through the 8 s feed. A script that ignores stdin exits at the
+    // limit and fails the expect below.
+    const argv = inhibitorCommand('wsl', 0, 500, 3000) ?? [];
     const child = spawn(argv[0], argv.slice(1), { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
     let stderr = '';
     child.stderr?.on('data', (chunk) => {
