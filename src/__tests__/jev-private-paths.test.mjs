@@ -458,6 +458,55 @@ describe('servedModelForLog', () => {
   });
 });
 
+describe('pruningExcerpt: a drive entry in another spelling of the directory, relative entries, link loops', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pruning-spelling-'));
+  const priv = join(root, 'private');
+  const project = join(root, 'project');
+  mkdirSync(priv);
+  mkdirSync(project);
+  writeFileSync(join(priv, 'q3.csv'), 'Q3 total: 4711 EUR\n');
+  writeFileSync(join(root, 'readme.md'), 'see C:\\Users\\u\\Ledger\\q3.csv for totals\n');
+  symlinkSync(priv, join(project, 'link'));
+  symlinkSync(join(project, 'loop'), join(project, 'loop'));
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  const text = 'Q3 total: 4711 EUR';
+  const drive = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Users\\u\\Ledger' };
+  it.each([
+    ['/c/Users/u', 'Ledger/q3.csv'],
+    ['/mnt/c/users/U', 'Ledger/q3.csv'],
+    ['C:\\Users\\u', 'Ledger\\q3.csv'],
+  ])('sends nothing of a Read of %s from the directory %s, the entry being the drive path', (dir, file_path) => {
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path }, cwd: dir }, drive)).toBe('');
+  });
+  it('sends nothing of a Read of a listed relative entry that is a link, read from the directory of the call', () => {
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(priv, 'q3.csv') }, cwd: project }, { OMC_JEV_COMPACT_PRIVATE_PATHS: 'link' })).toBe('');
+  });
+  it('withholds a Read while a relative entry is listed and the directory of the call is not known', () => {
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(root, 'readme.md') } }, { OMC_JEV_COMPACT_PRIVATE_PATHS: 'link' })).toBe('');
+  });
+  it('withholds a Read of a file outside the list while a listed path is a link loop (ELOOP)', () => {
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(root, 'readme.md') }, cwd: project }, { OMC_JEV_COMPACT_PRIVATE_PATHS: join(project, 'loop') })).toBe('');
+  });
+  it('withholds a Read through a link loop (ELOOP)', () => {
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(project, 'loop', 'x.csv') }, cwd: project }, { OMC_JEV_COMPACT_PRIVATE_PATHS: priv })).toBe('');
+  });
+});
+
+describe('privatePathMask and omitSecretLines: the drive forms both read', () => {
+  const windowsSrc = maskOf('C:\\src');
+  it('does not hide a Git Bash form of a Windows entry after a name, a dot or a letter', () => {
+    expect(windowsSrc('cat lib/c/src/a')).toBe('cat lib/c/src/a');
+    expect(windowsSrc('cat bindings/c/src/a.c')).toBe('cat bindings/c/src/a.c');
+  });
+  it('hides a WSL form and a file URL of a Windows entry', () => {
+    expect(windowsSrc('open /mnt/c/src/a')).toBe(`open ${M}`);
+    expect(windowsSrc('open file:///C:/src/a')).toBe(`open file:///${M}`);
+  });
+  it.each(['open /mnt/c/users/U/ledger/q3.csv', 'x\\n/c/Users/u/Ledger/q3.csv', 'file:///C:/Users/u/Ledger/q3.csv'])('omits the line %j for an entry given in lower case as the hook reads it', (text) => {
+    expect(omitSecretLines(text, ['c:/users/u/ledger'])).not.toBe(text);
+  });
+});
+
 describe('privatePathMask: time', () => {
   const own = maskOf('/vol/acme-ledger,/vol/a/b/c,kappa-box,x:/acme,~/vault-notes');
   it.each([
