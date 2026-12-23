@@ -9,6 +9,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { extname } from 'node:path';
 import type { SgNode } from '@ast-grep/napi';
+import { addGlobalNodeModulesToPath } from '../../../scripts/lib/global-node-modules.mjs';
 
 export const MAX_FILE_BYTES = 512 * 1024;
 
@@ -29,7 +30,9 @@ export type EnclosingResult =
   | { status: 'unavailable'; reason: string }
   | { status: 'error'; reason: string };
 
-export type AstGrepStatus = { available: true } | { available: false; reason: string };
+export const AST_GREP_INSTALL_COMMAND = 'npm install -g @ast-grep/napi@0.31';
+
+export type AstGrepStatus = { available: true } | { available: false; reason: string; notInstalled: boolean };
 
 type AstGrepModule = typeof import('@ast-grep/napi');
 type LanguageName = 'JavaScript' | 'Tsx' | 'TypeScript' | 'Python' | 'Go' | 'Rust' | 'Java';
@@ -80,24 +83,30 @@ const LANGUAGE_BY_EXTENSION: Record<string, LanguageRule> = {
 
 let astGrep: AstGrepModule | null = null;
 let astGrepError: string | null = null;
+let astGrepNotInstalled = false;
 
 function loadAstGrep(): AstGrepModule | null {
   if (astGrep) return astGrep;
   if (astGrepError !== null) return null;
   try {
+    // The global node_modules joins NODE_PATH first, as the MCP server bundle does; npm runs only when no global root holds it.
+    addGlobalNodeModulesToPath();
     // CommonJS resolution, as src/tools/ast-tools.ts does: it honours NODE_PATH in the bundled context.
     const require = createRequire(import.meta.url);
     astGrep = require('@ast-grep/napi') as AstGrepModule;
     return astGrep;
   } catch (error) {
     astGrepError = error instanceof Error ? error.message : String(error);
+    astGrepNotInstalled = (error as { code?: unknown } | null)?.code === 'MODULE_NOT_FOUND';
     return null;
   }
 }
 
 /** Whether ast-grep loads in this process, and the load error when it does not. */
 export function astGrepStatus(): AstGrepStatus {
-  return loadAstGrep() ? { available: true } : { available: false, reason: astGrepError ?? 'unknown load error' };
+  return loadAstGrep()
+    ? { available: true }
+    : { available: false, reason: astGrepError ?? 'unknown load error', notInstalled: astGrepNotInstalled };
 }
 
 interface Candidate extends EnclosingSymbol {
