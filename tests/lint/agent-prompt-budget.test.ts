@@ -21,7 +21,7 @@ const BUDGET_BYTES: Readonly<Record<string, number>> = {
   'git-master.md': 8320,
   'planner.md': 10856,
   'qa-tester.md': 7741,
-  'scientist.md': 8902,
+  'scientist.md': 8843,
   'security-reviewer.md': 11500,
   'test-engineer.md': 8071,
   'tracer.md': 13130,
