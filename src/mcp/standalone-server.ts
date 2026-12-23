@@ -62,6 +62,7 @@ const customToolsEnabled = isToolGroupEnabled(
 );
 
 // Create the MCP server
+const sessionResources = sessionResourcesEnabled();
 const server = new Server(
   {
     name: 't',
