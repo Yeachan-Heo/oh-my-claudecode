@@ -8,7 +8,8 @@
  * `tools` and `call` start the server or connect to it, so they need OMC_MCP_CALL=1.
  */
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { Command } from 'commander';
 import chalk from 'chalk';
@@ -36,11 +37,23 @@ interface ServerEntry {
   headers?: Record<string, string>;
 }
 
+/** The variables Claude Code gives a stdio server of a plugin, and substitutes in its entry. */
+interface PluginVariables {
+  /** CLAUDE_PLUGIN_ROOT: the install path of the plugin. */
+  root: string;
+  /** CLAUDE_PLUGIN_DATA: ~/.claude/plugins/data/<id>, where <id> has every character outside [A-Za-z0-9_-] replaced by '-'. */
+  data: string;
+  /** CLAUDE_PROJECT_DIR: the project root. */
+  projectDir: string;
+}
+
 /** A server the command can run: a config entry, or an ad hoc --stdio or --url target. */
 interface ServerTarget {
   name: string;
   entry: ServerEntry;
   adHoc?: true;
+  /** Set for a plugin's server only. */
+  pluginVariables?: PluginVariables;
 }
 
 interface ConfiguredServer extends ServerTarget {
@@ -177,21 +190,10 @@ function disabledServersOf(parsed: unknown, projectDir: string): Set<string> {
   return new Set(Array.isArray(stored) ? stored.filter((name): name is string => typeof name === 'string') : []);
 }
 
-/** Plugins with an enabledPlugins flag of true: the user settings, then the project settings, which override them. */
-function enabledPluginIds(configDir: string, projectDir: string): Set<string> {
-  const flags = new Map<string, boolean>();
-  for (const path of [
-    join(configDir, 'settings.json'),
-    join(projectDir, '.claude', 'settings.json'),
-    join(projectDir, '.claude', 'settings.local.json'),
-  ]) {
-    const settings = readOptionalJson(path);
-    const enabled = isRecord(settings) && isRecord(settings.enabledPlugins) ? settings.enabledPlugins : {};
-    for (const [id, flag] of Object.entries(enabled)) {
-      if (typeof flag === 'boolean') flags.set(id, flag);
-    }
-  }
-  return new Set([...flags.entries()].filter(([, on]) => on).map(([id]) => id));
+/** The scope order of an install record: a local install wins over a project one, which wins over a user one, as Claude Code resolves them. */
+function scopeRankOf(record: Record<string, unknown>): number {
+  if (record.scope === 'local') return 0;
+  return record.scope === 'project' ? 1 : 2;
 }
 
 /** A user install applies in every directory; a project or local install only in the project it names. */
@@ -200,30 +202,63 @@ function appliesHere(record: Record<string, unknown>, keys: string[]): boolean {
   return typeof record.projectPath === 'string' && keys.includes(normalizeKey(record.projectPath));
 }
 
-/** The servers of a plugin: its .mcp.json, then the mcpServers of its manifest (a path to a file, or the servers inline), which overrides a file entry of the same name. */
+/** Whether the root of a repository holds this project's local settings. Claude Code uses the root unless the repository is the home directory, the platform is Windows, or the root, its .git or its .claude is owned by another user. */
+function rootLocalApplies(root: string): boolean {
+  if (process.platform === 'win32' || root === homedir()) return false;
+  const owned = (path: string): boolean => statSync(path).uid === process.getuid?.();
+  return owned(root) && owned(join(root, '.git')) && (!existsSync(join(root, '.claude')) || owned(join(root, '.claude')));
+}
+
+/** The files that hold this project's local settings. Claude Code keeps them at the repository root when it started in a subdirectory of one. A file that an earlier version left in the working directory is read too, and the root file wins over it. */
+function localSettingsPaths(projectDir: string): string[] {
+  const paths = [join(projectDir, '.claude', 'settings.local.json')];
+  const root = repositoryRootOf(projectDir);
+  if (root !== undefined && root !== projectDir && rootLocalApplies(root)) paths.push(join(root, '.claude', 'settings.local.json'));
+  return paths;
+}
+
+/** The enabledPlugins flags: the user settings, then the project's shared settings, then its local settings, each overriding the ones before. */
+function enabledFlags(configDir: string, projectDir: string): Map<string, boolean> {
+  const flags = new Map<string, boolean>();
+  for (const path of [join(configDir, 'settings.json'), join(projectDir, '.claude', 'settings.json'), ...localSettingsPaths(projectDir)]) {
+    const settings = readOptionalJson(path);
+    const enabled = isRecord(settings) && isRecord(settings.enabledPlugins) ? settings.enabledPlugins : {};
+    for (const [id, flag] of Object.entries(enabled)) {
+      if (typeof flag === 'boolean') flags.set(id, flag);
+    }
+  }
+  return flags;
+}
+
+/** A plugin with no enabledPlugins flag starts enabled, unless its manifest sets defaultEnabled to false. The marketplace entry's override is not read. An unreadable manifest counts as enabled here; reading the plugin's servers reports it. */
+function defaultEnabledOf(installPath: string): boolean {
+  try {
+    const manifest = readJsonFile(join(installPath, '.claude-plugin', 'plugin.json'));
+    return !(isRecord(manifest) && manifest.defaultEnabled === false);
+  } catch {
+    return true;
+  }
+}
+
+/** The servers of a plugin: its .mcp.json, then the mcpServers of its manifest, which is a path to a file, an inline map, or an array of both. A later entry overrides an earlier one of the same name. An MCP bundle (.mcpb, .dxt) or a URL is not read; it is skipped with a warning. */
 function pluginMcpServers(installPath: string): Record<string, ServerEntry> {
   const manifest = readJsonFile(join(installPath, '.claude-plugin', 'plugin.json'));
   const declared = isRecord(manifest) ? manifest.mcpServers : undefined;
-  const servers = serversInFile(readJsonFile(join(installPath, '.mcp.json')));
-  if (typeof declared === 'string') return { ...servers, ...serversInFile(readJsonFile(join(installPath, declared))) };
-  return isRecord(declared) ? { ...servers, ...(declared as Record<string, ServerEntry>) } : servers;
-}
-
-/** Claude Code substitutes ${CLAUDE_PLUGIN_ROOT} with the install path of the plugin; so does this, in every string field of the entry. */
-function withPluginRoot(entry: ServerEntry, root: string): ServerEntry {
-  if (!isRecord(entry)) return entry;
-  const variable = '${CLAUDE_PLUGIN_ROOT}';
-  const replace = (value: string): string => value.split(variable).join(root);
-  const replaceAll = (record: Record<string, string> | undefined): Record<string, string> | undefined =>
-    record && Object.fromEntries(Object.entries(record).map(([key, value]) => [key, typeof value === 'string' ? replace(value) : value]));
-  return {
-    ...entry,
-    command: typeof entry.command === 'string' ? replace(entry.command) : entry.command,
-    args: Array.isArray(entry.args) ? entry.args.map((arg) => (typeof arg === 'string' ? replace(arg) : arg)) : entry.args,
-    url: typeof entry.url === 'string' ? replace(entry.url) : entry.url,
-    env: replaceAll(entry.env),
-    headers: replaceAll(entry.headers),
-  };
+  let servers = serversInFile(readJsonFile(join(installPath, '.mcp.json')));
+  for (const item of Array.isArray(declared) ? declared : [declared]) {
+    if (typeof item === 'string') {
+      if (item.endsWith('.json') && !/^[a-z]+:\/\//i.test(item)) {
+        servers = { ...servers, ...serversInFile(readJsonFile(join(installPath, item))) };
+      } else {
+        warn(`skipped ${item} in ${installPath}: only .json server files are read`);
+      }
+    } else if (isRecord(item)) {
+      servers = { ...servers, ...(item as Record<string, ServerEntry>) };
+    } else if (item !== undefined) {
+      warn(`skipped an mcpServers entry in ${installPath}: it is neither a path nor a map`);
+    }
+  }
+  return servers;
 }
 
 /** The servers of one plugin. A plugin whose files cannot be read is skipped with a warning, so the other plugins and the config still load. */
@@ -237,21 +272,28 @@ function pluginMcpServersOrWarn(id: string, installPath: string): Record<string,
 }
 
 /** The servers of the enabled plugins that apply here, named plugin:<plugin>:<server> as Claude Code names them, so they never share a name with a config entry. */
-function pluginServers(configDir: string, projectDir: string): Array<[string, ServerEntry]> {
+function pluginServers(configDir: string, projectDir: string): Array<[string, ServerEntry, PluginVariables]> {
   const installed = readOptionalJson(join(configDir, 'plugins', 'installed_plugins.json'));
   const plugins = isRecord(installed) && isRecord(installed.plugins) ? installed.plugins : {};
-  const enabled = enabledPluginIds(configDir, projectDir);
+  const flags = enabledFlags(configDir, projectDir);
   const keys = projectKeys(projectDir).map(normalizeKey);
-  const found: Array<[string, ServerEntry]> = [];
+  const found: Array<[string, ServerEntry, PluginVariables]> = [];
   for (const [id, records] of Object.entries(plugins)) {
-    if (!enabled.has(id) || !Array.isArray(records)) continue;
-    const record = records.find((item): item is Record<string, unknown> =>
+    if (!Array.isArray(records)) continue;
+    const applying = records.filter((item): item is Record<string, unknown> =>
       isRecord(item) && typeof item.installPath === 'string' && appliesHere(item, keys));
+    const record = applying.sort((a, b) => scopeRankOf(a) - scopeRankOf(b))[0];
     if (record === undefined) continue;
     const installPath = record.installPath as string;
+    if (!(flags.get(id) ?? defaultEnabledOf(installPath))) continue;
     const pluginName = id.split('@')[0] ?? id;
+    const variables: PluginVariables = {
+      root: installPath,
+      data: join(configDir, 'plugins', 'data', id.replace(/[^A-Za-z0-9_-]/g, '-')),
+      projectDir,
+    };
     for (const [server, entry] of Object.entries(pluginMcpServersOrWarn(id, installPath))) {
-      found.push([`plugin:${pluginName}:${server}`, withPluginRoot(entry, installPath)]);
+      found.push([`plugin:${pluginName}:${server}`, entry, variables]);
     }
   }
   return found;
@@ -262,8 +304,10 @@ function configuredServers(projectDir: string): Map<string, ConfiguredServer> {
   const claudeConfig = readJsonFile(getClaudeMcpConfigPath());
   const disabled = disabledServersOf(claudeConfig, projectDir);
   const servers = new Map<string, ConfiguredServer>();
-  const add = (source: ConfiguredServer['source'], found: Iterable<[string, ServerEntry]>): void => {
-    for (const [name, entry] of found) servers.set(name, { name, entry, source, disabled: disabled.has(name) });
+  const add = (source: ConfiguredServer['source'], found: Iterable<[string, ServerEntry, PluginVariables?]>): void => {
+    for (const [name, entry, pluginVariables] of found) {
+      servers.set(name, { name, entry, source, disabled: disabled.has(name), pluginVariables });
+    }
   };
   add('user', Object.entries(mcpServersOf(claudeConfig)));
   add('project', Object.entries(mcpServersOf(readOptionalJson(join(projectDir, '.mcp.json')))));
@@ -283,10 +327,24 @@ function resolveTransport(name: string, entry: ServerEntry): ResolvedTransport {
   throw new McpUsageError(`Server ${name} needs a command (stdio) or a url (http or sse)`);
 }
 
-/** A ${VAR:-default} takes the default when VAR is unset or empty, as in POSIX shells. */
-function expandVariables(name: string, value: string): string {
+/** The value of a plugin variable for a plugin's server; undefined for any other name. */
+function pluginVariableOf(variable: string, pluginVariables: PluginVariables | undefined): string | undefined {
+  switch (variable) {
+    case 'CLAUDE_PLUGIN_ROOT':
+      return pluginVariables?.root;
+    case 'CLAUDE_PLUGIN_DATA':
+      return pluginVariables?.data;
+    case 'CLAUDE_PROJECT_DIR':
+      return pluginVariables?.projectDir;
+    default:
+      return undefined;
+  }
+}
+
+/** A ${VAR:-default} takes the default when VAR is unset or empty, as in POSIX shells. The plugin variables resolve for a plugin's server, and any other name from the environment. */
+function expandVariables(name: string, value: string, pluginVariables: PluginVariables | undefined): string {
   return value.replace(VARIABLE, (_match, variable: string, fallback: string | undefined) => {
-    const resolved = process.env[variable];
+    const resolved = pluginVariableOf(variable, pluginVariables) ?? process.env[variable];
     if (fallback !== undefined && (resolved === undefined || resolved === '')) return fallback;
     if (resolved === undefined) {
       throw new McpUsageError(`Server ${name} uses \${${variable}}, which is not set`);
@@ -295,19 +353,26 @@ function expandVariables(name: string, value: string): string {
   });
 }
 
-function createTransport(name: string, entry: ServerEntry): Transport {
+function createTransport(name: string, entry: ServerEntry, pluginVariables: PluginVariables | undefined): Transport {
   const target = resolveTransport(name, entry);
-  const expand = (value: string): string => expandVariables(name, value);
+  const expand = (value: string): string => expandVariables(name, value, pluginVariables);
   if (target.kind === 'ws') {
     throw new McpUsageError(`Server ${name} uses the ws transport, which omc mcp does not support; use stdio, http or sse`);
   }
   const headers = Object.fromEntries(Object.entries(entry.headers ?? {}).map(([key, value]) => [key, expand(value)]));
   if (target.kind === 'stdio') {
     const env = Object.fromEntries(Object.entries(entry.env ?? {}).map(([key, value]) => [key, expand(value)]));
+    // Claude Code exports the plugin variables to a plugin's stdio server, overriding an env entry of the same name.
+    const exported = pluginVariables === undefined ? {} : {
+      CLAUDE_PLUGIN_ROOT: pluginVariables.root,
+      CLAUDE_PLUGIN_DATA: pluginVariables.data,
+      CLAUDE_PROJECT_DIR: pluginVariables.projectDir,
+    };
+    if (pluginVariables !== undefined) mkdirSync(pluginVariables.data, { recursive: true });
     return new StdioClientTransport({
       command: expand(target.command),
       args: (entry.args ?? []).map(expand),
-      env: { ...getDefaultEnvironment(), ...env },
+      env: { ...getDefaultEnvironment(), ...env, ...exported },
     });
   }
   // The same switch that stops `omc mcp add`: a remote url is a connection out, so it is refused before any dial.
@@ -432,7 +497,7 @@ function reportFailure(error: unknown, target?: ServerTarget): number {
 async function withClient<T>(target: ServerTarget, action: (client: Client) => Promise<T>): Promise<T> {
   const client = new Client({ name: 'omc', version: getRuntimePackageVersion() });
   try {
-    await client.connect(createTransport(target.name, target.entry));
+    await client.connect(createTransport(target.name, target.entry, target.pluginVariables));
     return await action(client);
   } finally {
     await client.close();

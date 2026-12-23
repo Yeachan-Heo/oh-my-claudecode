@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,7 @@ import { buildToolArguments } from '../mcp-call.js';
 
 const STUB_PATH = fileURLToPath(new URL('../../__tests__/fixtures/stub-mcp-server.mjs', import.meta.url));
 const STUB_ENTRY = { command: process.execPath, args: [STUB_PATH] };
+const ENV_STUB_PATH = fileURLToPath(new URL('../../__tests__/fixtures/stub-mcp-env-server.mjs', import.meta.url));
 // The ad hoc --stdio value is split on spaces, so it is only exercised when the paths contain none.
 const PLAIN_PATHS = !/\s/.test(`${process.execPath}${STUB_PATH}`);
 
@@ -393,6 +394,107 @@ describe('omc mcp servers, tools and call', () => {
       logSpy.mockClear();
       expect(await run(['call', 'plugin:pkg:fromFile', 'echo'])).toBe(1);
       expect(seen[0]).toBe(plugin);
+    });
+
+    it('exports CLAUDE_PLUGIN_ROOT, CLAUDE_PLUGIN_DATA and CLAUDE_PROJECT_DIR to a plugin stdio server, and substitutes them in its entry', async () => {
+      const plugin = join(root, 'plugin-env');
+      mkdirSync(plugin);
+      writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({
+        mcpServers: {
+          envy: { command: process.execPath, args: [ENV_STUB_PATH], env: { STUB_FROM_CONFIG: '${CLAUDE_PLUGIN_DATA}/cache' } },
+        },
+      }));
+      writePluginRegistry({ 'envy@market': [{ scope: 'user', installPath: plugin }] }, { 'envy@market': true });
+      const data = join(root, 'claude-config', 'plugins', 'data', 'envy-market');
+
+      expect(await run(['call', 'plugin:envy:envy', 'env'])).toBe(0);
+      expect(JSON.parse(String(logSpy.mock.calls[0]?.[0]))).toEqual({
+        CLAUDE_PLUGIN_ROOT: plugin,
+        CLAUDE_PLUGIN_DATA: data,
+        CLAUDE_PROJECT_DIR: process.cwd(),
+        STUB_FROM_CONFIG: `${data}/cache`,
+      });
+      expect(existsSync(data)).toBe(true);
+    });
+
+    it('reads every file of a plugin manifest mcpServers array, and skips an MCP bundle with a warning', async () => {
+      const plugin = join(root, 'plugin-array');
+      mkdirSync(join(plugin, '.claude-plugin'), { recursive: true });
+      mkdirSync(join(plugin, 'config'));
+      writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), JSON.stringify({
+        name: 'arr',
+        mcpServers: ['./config/one.json', './bundle.mcpb', { two: STUB_ENTRY }],
+      }));
+      writeFileSync(join(plugin, 'config', 'one.json'), JSON.stringify({ one: STUB_ENTRY }));
+      writePluginRegistry({ 'arr@market': [{ scope: 'user', installPath: plugin }] }, { 'arr@market': true });
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'plugin:arr:one', source: 'plugin', transport: 'stdio' },
+        { name: 'plugin:arr:two', source: 'plugin', transport: 'stdio' },
+      ]);
+      expect(printedOutput()).toContain('skipped ./bundle.mcpb');
+    });
+
+    it('takes the local install of a plugin over its user install, whatever their order', async () => {
+      const userCopy = join(root, 'plugin-user-copy');
+      const localCopy = join(root, 'plugin-local-copy');
+      mkdirSync(userCopy);
+      mkdirSync(localCopy);
+      writeFileSync(join(userCopy, '.mcp.json'), JSON.stringify({ mcpServers: { s: STUB_ENTRY } }));
+      writeFileSync(join(localCopy, '.mcp.json'), JSON.stringify({ mcpServers: { s: { command: join(root, 'no-such-server') } } }));
+      writePluginRegistry(
+        {
+          'pick@market': [
+            { scope: 'user', installPath: userCopy },
+            { scope: 'local', projectPath: process.cwd(), installPath: localCopy },
+          ],
+        },
+        { 'pick@market': true },
+      );
+
+      expect(await run(['call', 'plugin:pick:s', 'echo', 'text=x'])).toBe(1);
+    });
+
+    it('starts a plugin that has no enabledPlugins flag unless its manifest sets defaultEnabled to false', async () => {
+      const on = join(root, 'plugin-default-on');
+      const off = join(root, 'plugin-default-off');
+      mkdirSync(join(on, '.claude-plugin'), { recursive: true });
+      mkdirSync(join(off, '.claude-plugin'), { recursive: true });
+      writeFileSync(join(on, '.mcp.json'), JSON.stringify({ mcpServers: { live: STUB_ENTRY } }));
+      writeFileSync(join(off, '.mcp.json'), JSON.stringify({ mcpServers: { hidden: STUB_ENTRY } }));
+      writeFileSync(join(off, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'off', defaultEnabled: false }));
+      writePluginRegistry(
+        {
+          'on@market': [{ scope: 'user', installPath: on }],
+          'off@market': [{ scope: 'user', installPath: off }],
+        },
+        {},
+      );
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'plugin:on:live', source: 'plugin', transport: 'stdio' },
+      ]);
+    });
+
+    it('reads the local settings at the repository root when started in a subdirectory of it', async () => {
+      const repo = join(root, 'repo-local');
+      mkdirSync(join(repo, '.git'), { recursive: true });
+      mkdirSync(join(repo, '.claude'));
+      const sub = join(repo, 'packages', 'app');
+      mkdirSync(sub, { recursive: true });
+      process.chdir(sub);
+      writeFileSync(join(repo, '.claude', 'settings.local.json'), JSON.stringify({ enabledPlugins: { 'loc@market': false } }));
+      const plugin = join(root, 'plugin-loc');
+      mkdirSync(plugin);
+      writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({ mcpServers: { stub: STUB_ENTRY } }));
+      writePluginRegistry({ 'loc@market': [{ scope: 'user', installPath: plugin }] }, { 'loc@market': true });
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([{ name: 'stub', source: 'user', transport: 'stdio' }]);
     });
 
     it('prints no secret value from any source, in text or JSON', async () => {
