@@ -44,6 +44,20 @@ describe('collectRules', () => {
     expect(multiline.text).not.toContain('<!--');
   });
 
+  it('keeps ordinary words after Bot and Bearer, and still masks a token-shaped value', () => {
+    const memory = memoryFixture('/project', [
+      directiveFixture('The Bot account must not push', 'dir-1a2b3c4d'),
+      directiveFixture('Bearer authentication is required', 'dir-aaaaaaaa'),
+      directiveFixture(`Send Bearer ${'b'.repeat(24)} to the API`, 'dir-bbbbbbbb'),
+    ]);
+
+    const [bot, bearer, token] = collectRules(memory, NOW);
+
+    expect(bot.text).toBe('The Bot account must not push');
+    expect(bearer.text).toBe('Bearer authentication is required');
+    expect(token.text).toBe('Send Bearer **** to the API');
+  });
+
   it('strips nested comment delimiters so no marker survives in the rule text', () => {
     const memory = memoryFixture('/project', [
       directiveFixture('Keep strict mode <!<!---->-- omc:spoofed --<!---->>', 'dir-real'),
