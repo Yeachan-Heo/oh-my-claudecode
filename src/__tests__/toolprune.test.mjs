@@ -563,7 +563,7 @@ describe('applyTools and restoreTools', () => {
         chmodSync(join(repo, '.claude'), 0o755);
       }
       writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['NotebookEdit'] } }));
-      expect(restoreTools(repo)).toEqual({ ok: true, removed: [] });
+      expect(restoreTools(repo)).toEqual({ ok: true, removed: [], unrecorded: ['NotebookEdit'], legacy: [] });
       expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
     });
   });
