@@ -64,6 +64,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'cache-occupancy.mjs',
   'completion-claim.mjs',
   'config-dir.mjs',
+  'discipline.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',
@@ -86,7 +87,10 @@ const STANDALONE_HOOK_LIB_FILES = [
   'state-root.mjs',
   'stdin.mjs',
   'utf8-bom.mjs',
+  'whats-new-manifest.mjs',
+  'whats-new-notice.mjs',
   'windows-search.mjs',
+  'work-context.mjs',
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',
 ];
