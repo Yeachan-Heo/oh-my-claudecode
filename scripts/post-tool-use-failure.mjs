@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { Buffer } from 'node:buffer';
 /* global process, setTimeout, clearTimeout */
 // OMC Post-Tool-Use-Failure Hook (Node.js)
 // Tracks tool failures for retry guidance in Stop hook
@@ -14,6 +15,9 @@ import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, td
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+// Opt-in computer use (OMC_COMPUTER=1): the note after a failed call of the qwen-cua-driver tools.
+import { computerUseEnabled } from './lib/computer-use.mjs';
+import { computerFailureNote } from './computer-observe.mjs';
 import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 import { loadSecretLiterals, maskedCallData } from './lib/secret-literals.mjs';
 
@@ -620,6 +624,9 @@ async function main() {
     if (pageRecoveryHint) guidance = `${guidance} ${pageRecoveryHint}`;
     // An unreadable secret store: the output is not masked, and the model is told so here (the PostToolUse notice reaches it only later).
     if (secretNotice) guidance = `${guidance} ${secretNotice}`;
+
+    const computerNote = computerUseEnabled() ? computerFailureNote(toolName, error) : '';
+    if (computerNote) guidance = `${guidance} ${computerNote}`;
 
     console.log(JSON.stringify({
       continue: true,
