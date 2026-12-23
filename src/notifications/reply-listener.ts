@@ -2187,7 +2187,7 @@ export async function discordMessageText(
 ): Promise<string> {
   if (!mapping.projectPath) {
     log(`Discord files of message ${message.id} dropped: the session has no project path`);
-    return message.content;
+    return composeInboundText(message.content, []);
   }
   const parts = await renderInboundParts(discordInboundFiles(message.attachments ?? []), {
     inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", message.id),
@@ -2210,7 +2210,7 @@ export async function slackMessageText(
 ): Promise<string> {
   if (!mapping?.projectPath) {
     log(`Slack files of message ${event.ts} dropped: the session has no project path`);
-    return event.text;
+    return composeInboundText(event.text, []);
   }
   const parts = await renderInboundParts(slackInboundFiles(event.files ?? [], botToken), {
     inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", event.ts),

@@ -5,6 +5,8 @@ import { join } from "node:path";
 import type { EventEmitter } from "node:events";
 import type { ReplyListenerDaemonConfig, ReplyListenerState } from "../reply-listener.js";
 import type { SessionMapping } from "../session-registry.js";
+import type { ChannelStreamConfig } from "../channel-stream.js";
+import { recordChannelStreamRow } from "../../../scripts/lib/progress-draft.mjs";
 
 // The recognizer is the transport. Like src/voice/stt.ts it refuses when neither OMC_VOICE_STT_CMD nor OMC_VOICE_STT_URL is set.
 const stt = vi.hoisted(() => ({ text: "run tests", calls: [] as string[] }));
@@ -105,6 +107,7 @@ type RegistryModule = typeof import("../session-registry.js");
 type RouterModule = typeof import("../inbound-router.js");
 type RoomsModule = typeof import("../room-events.js");
 type WorktreePathsModule = typeof import("../../lib/worktree-paths.js");
+type ChannelStreamModule = typeof import("../channel-stream.js");
 
 // Fixtures in the shape the config parser accepts: a Discord user id is 17 to 20 digits, a Slack user id is U or W
 // followed by 8 to 11 of A-Z0-9. The same constant is used in the config, the messages and the events.
@@ -139,6 +142,7 @@ let registry: RegistryModule;
 let router: RouterModule;
 let rooms: RoomsModule;
 let worktree: WorktreePathsModule;
+let channelStream: ChannelStreamModule;
 
 type FakeFile = { body: string; type: string };
 let fetchHandler: (url: string) => Response;
@@ -240,6 +244,7 @@ beforeAll(async () => {
   router = await import("../inbound-router.js");
   rooms = await import("../room-events.js");
   worktree = await import("../../lib/worktree-paths.js");
+  channelStream = await import("../channel-stream.js");
 });
 
 beforeEach(() => {
@@ -434,6 +439,128 @@ describe("a Slack file from the sender reaches the session through Socket Mode",
       expect(readFileSync(path, "utf-8")).toBe("TXT-BYTES");
     } finally {
       // The loop ends only through its shutdown handler: call it, with exit stubbed, so no listener outlives the test.
+      await vi.waitFor(() => expect(onSpy.mock.calls.some(([signal]) => signal === "SIGTERM")).toBe(true), { timeout: 10_000 });
+      const shutdown = onSpy.mock.calls.find(([signal]) => signal === "SIGTERM")?.[1] as (() => void) | undefined;
+      shutdown?.();
+      await loop;
+      for (const [signal, listener] of onSpy.mock.calls) {
+        if (signal === "SIGTERM" || signal === "SIGINT") process.removeListener(signal, listener as () => void);
+      }
+      onSpy.mockRestore();
+      exitSpy.mockRestore();
+    }
+  });
+});
+
+describe("a reply to a progress draft the channel stream sent reaches the project of its turn", () => {
+  it("gives the session the path of a file replied to the draft", async () => {
+    const draftId = "700000000000000001";
+    const messageId = "800000000000000001";
+    const savedPane = process.env.TMUX_PANE;
+    process.env.TMUX_PANE = "%9";
+    process.env.OMC_CHANNEL_STREAM = "progress";
+    try {
+      const stream = channelStream.createDaemonChannelStream({ discordBotToken: "discord-token", discordChannelId: "C1" } as ChannelStreamConfig);
+      if (!stream) throw new Error("the channel stream has no destination");
+      // The chat answers the draft's send with its id. The draft goes out after the first tool row, as in the stream's own tests.
+      fetchHandler = () => json({ id: draftId });
+      recordChannelStreamRow("UserPromptSubmit", { session_id: "s-draft", cwd: project }, project);
+      await stream.tick(0);
+      for (const at of [500, 1000, 2000]) {
+        recordChannelStreamRow("PostToolUse", { session_id: "s-draft", cwd: project, tool_name: "Bash", tool_input: { command: "ls" } }, project);
+        await stream.tick(at);
+      }
+    } finally {
+      delete process.env.OMC_CHANNEL_STREAM;
+      if (savedPane === undefined) delete process.env.TMUX_PANE;
+      else process.env.TMUX_PANE = savedPane;
+    }
+
+    const url = `${DISCORD_CDN}/A8/shot.png`;
+    serve(
+      [discordMessage(messageId, draftId, "zobacz", [{ id: "A8", filename: "shot.png", size: 9, url, content_type: "image/png" }])],
+      { [url]: { body: "PNG-BYTES", type: "image/png" } },
+    );
+
+    await reply.pollDiscord(discordConfig(), daemonState(), new reply.RateLimiter(60));
+
+    const path = join(worktree.getOmcRoot(project), "inbox", messageId, "shot.png");
+    expect(firstSentText()).toContain(`[attachment: ${path}]`);
+    expect(readFileSync(path, "utf-8")).toBe("PNG-BYTES");
+  });
+});
+
+describe("a sender's text cannot pass maxMessageLength through the separator when the mapping has no project path", () => {
+  it("cuts a Discord message with a file at maxMessageLength", async () => {
+    registry.registerMessage({
+      platform: "discord-bot",
+      messageId: "ref-9",
+      sessionId: "session-ref-9",
+      tmuxPaneId: "%42",
+      tmuxSessionName: "main",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+    } satisfies SessionMapping);
+    const url = `${DISCORD_CDN}/A9/shot.png`;
+    serve(
+      [discordMessage("M9", "ref-9", `${"x".repeat(30)}\uE000tail`, [{ id: "A9", filename: "shot.png", size: 9, url, content_type: "image/png" }])],
+      { [url]: { body: "PNG-BYTES", type: "image/png" } },
+    );
+
+    await reply.pollDiscord({ ...discordConfig(), includePrefix: false, maxMessageLength: 20 }, daemonState(), new reply.RateLimiter(60));
+
+    expect(firstSentText()).toBe("x".repeat(20));
+  });
+
+  it("cuts a Slack file message at maxMessageLength", async () => {
+    writeConfig({
+      enabled: true,
+      "slack-bot": { enabled: true, appToken: "xapp-test", botToken: "xoxb-test", channelId: "CH1" },
+      reply: { enabled: true, authorizedSlackUserIds: [SLACK_USER], pollIntervalMs: 10, maxMessageLength: 20, includePrefix: false },
+    });
+    registry.registerMessage({
+      platform: "slack-bot",
+      messageId: "1700000000.000100",
+      sessionId: "session-slack-ref",
+      tmuxPaneId: "%42",
+      tmuxSessionName: "main",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+    } satisfies SessionMapping);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const onSpy = vi.spyOn(process, "on");
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+    const loop = reply.pollLoop();
+    try {
+      await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1), { timeout: 10_000 });
+      const socket = FakeWebSocket.instances[0];
+      socket.emit("open");
+      socket.emit("message", { data: JSON.stringify({ type: "hello" }) });
+      socket.emit("message", {
+        data: JSON.stringify({
+          type: "events_api",
+          envelope_id: "E5",
+          payload: {
+            event: {
+              type: "message",
+              subtype: "file_share",
+              channel: "CH1",
+              user: SLACK_USER,
+              ts: "1700000005.000600",
+              thread_ts: "1700000000.000100",
+              text: `${"x".repeat(30)}\uE000tail`,
+              files: [{ id: "F5", name: "notes.txt", mimetype: "text/plain", size: 7, url_private_download: "https://files.slack.com/files-pri/T1-F5/notes.txt" }],
+            },
+          },
+        }),
+      });
+
+      await vi.waitFor(() => expect(mockSendToPane).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      const text = String(mockSendToPane.mock.calls[0][1]);
+      expect(text).not.toContain("tail");
+      expect(text.endsWith("x")).toBe(true);
+    } finally {
       await vi.waitFor(() => expect(onSpy.mock.calls.some(([signal]) => signal === "SIGTERM")).toBe(true), { timeout: 10_000 });
       const shutdown = onSpy.mock.calls.find(([signal]) => signal === "SIGTERM")?.[1] as (() => void) | undefined;
       shutdown?.();
