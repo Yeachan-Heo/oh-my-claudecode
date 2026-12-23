@@ -2119,6 +2119,19 @@ planCmd
     planAttestCommand({ ...options, file });
   });
 
+program
+  .command('presence')
+  .description('Show the user presence (active, away or unknown) and the source it was read from')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc presence                                 Show the presence of this machine
+  $ omc presence --json                         Output the presence as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await presenceCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
 // Authority-surface precheck of a pull request, read through gh (exit 3: a maintainer decides before review).
 program
   .command('pr-precheck <pr>')
@@ -2133,19 +2146,6 @@ Examples:
   $ omc pr-precheck 7 --json                   Output the assessment as JSON`)
   .action(async (pr: string, options: { repo?: string; json?: boolean }) => {
     process.exit(await prPrecheckCommand({ pr, repo: options.repo, json: options.json }));
-  });
-
-program
-  .command('presence')
-  .description('Show the user presence (active, away or unknown) and the source it was read from')
-  .option('--json', 'Output as JSON')
-  .addHelpText('after', `
-Examples:
-  $ omc presence                                 Show the presence of this machine
-  $ omc presence --json                         Output the presence as JSON`)
-  .action(async (_options, command) => {
-    const exitCode = await presenceCommand({ json: command.optsWithGlobals().json ?? false });
-    process.exit(exitCode);
   });
 
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
