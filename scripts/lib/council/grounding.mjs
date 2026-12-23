@@ -16,9 +16,12 @@ function normalize(text) {
   return text.replace(/\s+/g, ' ');
 }
 
+// Every inline span is paired from left to right, so a span of any length cannot shift the pairs of the spans after it.
+// Only spans of 4 to 200 characters are checked; the prose between spans is never a quote.
 function codeQuotes(text) {
   const quotes = [];
-  for (const match of text.matchAll(/`([^`\n]{4,200})`/g)) {
+  for (const match of text.matchAll(/`([^`\n]*)`/g)) {
+    if (match[1].length < 4 || match[1].length > 200) continue;
     const quote = normalize(match[1]).trim();
     if (CODE_SHAPE.test(quote)) quotes.push(quote);
   }

@@ -30,16 +30,34 @@ export function requestHashOf(kind, prompt) {
   return createHash('sha256').update(JSON.stringify([kind, prompt])).digest('hex');
 }
 
-/** The job with this id, or null when there is none or its file cannot be parsed. An id that is not a UUID is never read. */
+const JOB_STATUSES = ['queued', 'running', 'succeeded', 'failed'];
+
+/** A stored job has the fields that the tool, the worker and the notice read. Any other file in the directory is not a job. */
+function isJobShape(job, id) {
+  return (
+    job !== null &&
+    typeof job === 'object' &&
+    job.id === id &&
+    MEDIA_KINDS.includes(job.kind) &&
+    JOB_STATUSES.includes(job.status) &&
+    typeof job.delivered === 'boolean' &&
+    typeof job.createdAt === 'number' &&
+    typeof job.updatedAt === 'number'
+  );
+}
+
+/** The job with this id, or null when there is none, its file cannot be parsed or its shape is not a job. An id that is not a UUID is never read. */
 export function readJob(omcRoot, id) {
   if (typeof id !== 'string' || !ID_PATTERN.test(id)) return null;
   const file = jobFileOf(omcRoot, id);
   if (!existsSync(file)) return null;
+  let job;
   try {
-    return JSON.parse(readFileSync(file, 'utf8'));
+    job = JSON.parse(readFileSync(file, 'utf8'));
   } catch {
     return null;
   }
+  return isJobShape(job, id) ? job : null;
 }
 
 /** Writes the job atomically: a temporary file in the same directory, then rename. */
@@ -106,26 +124,50 @@ function undeliveredJobs(omcRoot, limit) {
     .slice(0, limit);
 }
 
-/** The notice text for these jobs, or null when there are none. */
+const DETAIL_MAX_CHARS = 300;
+
+/** One line of at most `max` characters. Control characters and line breaks become spaces, so a stored value cannot add lines. */
+function plainText(value, max) {
+  return String(value ?? '').replace(/\p{Cc}+/gu, ' ').trim().slice(0, max);
+}
+
+/** The notice text for these jobs, or null when there are none. The stored error and output path are flattened and bounded. */
 function noticeOf(jobs) {
   if (jobs.length === 0) return null;
   const lines = jobs.map((job) => {
-    const detail = job.status === 'succeeded' ? (job.outputPath ?? 'no output path') : job.error;
+    const detail =
+      job.status === 'succeeded'
+        ? plainText(job.outputPath, DETAIL_MAX_CHARS) || 'no output path'
+        : plainText(job.error, DETAIL_MAX_CHARS) || 'no error';
     return `- media job ${job.id} (${job.kind}) ${job.status}: ${detail}`;
   });
   return ['Finished media jobs not yet reported:', ...lines].join('\n');
 }
 
-/** The notice without side effects. */
-export function undeliveredSummary(omcRoot, limit = 5) {
-  return noticeOf(undeliveredJobs(omcRoot, limit));
+/** The notice and the ids of the jobs it lists, without side effects. null when there is none. */
+export function undeliveredNotice(omcRoot, limit = 5) {
+  const jobs = undeliveredJobs(omcRoot, limit);
+  const text = noticeOf(jobs);
+  return text === null ? null : { text, jobIds: jobs.map((job) => job.id) };
 }
 
-/** The notice, and each job it lists is marked delivered, so the next session start does not report it again. */
-export function reportUndelivered(omcRoot, limit = 5) {
-  const jobs = undeliveredJobs(omcRoot, limit);
-  for (const job of jobs) updateJob(omcRoot, job.id, { delivered: true });
-  return noticeOf(jobs);
+/** The notice text without side effects. */
+export function undeliveredSummary(omcRoot, limit = 5) {
+  return undeliveredNotice(omcRoot, limit)?.text ?? null;
+}
+
+/**
+ * Marks these jobs delivered. The caller does this only once their notice is in the SessionStart output. A job whose mark cannot
+ * be written stays undelivered, so the next start reports it again; the other jobs are still marked.
+ */
+export function markMediaJobsDelivered(omcRoot, jobIds) {
+  for (const id of jobIds) {
+    try {
+      updateJob(omcRoot, id, { delivered: true });
+    } catch {
+      // Left undelivered: the notice repeats at the next start.
+    }
+  }
 }
 
 /**

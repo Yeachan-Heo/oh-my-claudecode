@@ -31,8 +31,9 @@ process.once('message', async ({ step, options, deadline }) => {
         const { runsReconciliationContext } = await import('../runs-reconciler.mjs');
         result = await runsReconciliationContext(options);
       } else if (step === 'media') {
-        const { reportUndelivered } = await import('./media-jobs.mjs');
-        result = reportUndelivered(options.stateRoot);
+        // Reads the notice only. The parent marks the jobs delivered once the notice is in its output (session-start.mjs).
+        const { undeliveredNotice } = await import('./media-jobs.mjs');
+        result = undeliveredNotice(options.stateRoot);
       }
     }
   } catch {
