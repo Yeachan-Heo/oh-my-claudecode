@@ -14,17 +14,36 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   externalWorkerPushGuardEnv,
   installExternalPushGuard,
-  unlockExternalPushGuards,
+  removeTeamStateTree,
 } from "../external-push-guard.js";
 
 const OWN = "omc-team/t/w1";
 const roots: string[] = [];
 afterAll(() => {
-  for (const root of roots) rmSync(root, { recursive: true, force: true });
+  for (const root of roots) {
+    makeDirsWritable(root);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
+
+// Guard directories are read-only (0555), and root ignores the mode. A root that holds them is removed only
+// after every directory in it is writable again, as a worker that is not root would need.
+function makeDirsWritable(path: string): void {
+  let entries;
+  try {
+    entries = readdirSync(path, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  chmodSync(path, 0o755);
+  for (const entry of entries) {
+    if (entry.isDirectory()) makeDirsWritable(join(path, entry.name));
+  }
+}
 
 const BASE_ENV: NodeJS.ProcessEnv = Object.fromEntries(
   Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
@@ -362,7 +381,7 @@ describe("external worker push guard", () => {
     ).not.toThrow();
   });
 
-  it.skipIf(skipProtection)("removes a team state root with a read-only guard directory only after it is unlocked", () => {
+  it.skipIf(skipProtection)("removes a team state root that holds a read-only guard directory", async () => {
     const f = fixture();
     const teamRoot = join(f.root, "team");
     installExternalPushGuard({
@@ -370,9 +389,9 @@ describe("external worker push guard", () => {
       guardDir: join(teamRoot, "external-push-guard", "w1"),
       inherited: {},
     });
+    // A plain removal fails on the read-only guard directory, as it did for a worker that is not root.
     expect(() => rmSync(teamRoot, { recursive: true, force: true })).toThrow();
-    unlockExternalPushGuards(teamRoot);
-    rmSync(teamRoot, { recursive: true, force: true });
+    await removeTeamStateTree(teamRoot);
     expect(existsSync(teamRoot)).toBe(false);
   });
 
@@ -403,5 +422,56 @@ describe("external worker push guard", () => {
       }
       Object.assign(process.env, saved);
     }
+  });
+
+  it("runs the user's hooks from a core.hooksPath that reaches the worker through GIT_CONFIG_*", () => {
+    const f = fixture();
+    git(f.work, ["config", "--unset", "core.hooksPath"]);
+    const passed = join(f.root, "passed-hooks");
+    mkdirSync(passed);
+    const marker = join(f.root, "passed-ran");
+    hook(join(passed, "pre-commit"), `echo ran >> '${posix(marker)}'`);
+    const env = {
+      ...BASE_ENV,
+      ...installExternalPushGuard({
+        worktree: f.work,
+        guardDir: f.guardDir,
+        inherited: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: passed },
+      }),
+    };
+    const committed = git(f.work, ["commit", "-q", "--allow-empty", "-m", "passed"], env);
+    expect(committed.status, committed.stderr).toBe(0);
+    expect(readFileSync(marker, "utf8")).toBe("ran\n");
+  });
+
+  it("refuses the PR-flow push when origin has more than one pushurl", () => {
+    const f = fixture();
+    const other = join(f.root, "other.git");
+    git(f.root, ["init", "-q", "--bare", other]);
+    git(f.work, ["config", "--add", "remote.origin.pushurl", other]);
+    git(f.work, ["config", "--add", "remote.origin.pushurl", f.origin]);
+    const pushed = git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], guardFor(f, OWN));
+    expect(pushed.status).not.toBe(0);
+    expect(remoteRefs(other)).toBe("");
+    expect(remoteRefs(f.origin)).toBe("");
+  });
+});
+
+describe("external worker push guard wiring", () => {
+  // Source check: the launch environments of a worker start, a recovery pane and a scale-up take the guard's
+  // GIT_CONFIG_* entries from externalWorkerPushGuardEnv. A launch test needs tmux; this pins the call sites.
+  const source = (file: string): string =>
+    readFileSync(fileURLToPath(new URL(`../${file}`, import.meta.url)), "utf8");
+
+  it("spreads the guard environment into the worker start and the recovery pane", () => {
+    const runtime = source("runtime-v2.ts");
+    expect(runtime).toMatch(/Object\.assign\(\s*envVars,\s*externalWorkerPushGuardEnv\(/);
+    expect(runtime).toMatch(/Object\.assign\(\s*providerEnv,\s*externalWorkerPushGuardEnv\(/);
+  });
+
+  it("hands the guard environment to the scale-up worker before it is launched", () => {
+    const scaling = source("scaling.ts");
+    expect(scaling).toMatch(/guardEnv = externalWorkerPushGuardEnv\(/);
+    expect(scaling).toMatch(/Object\.assign\(extraEnv, guardEnv\)/);
   });
 });

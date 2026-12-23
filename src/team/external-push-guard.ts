@@ -7,6 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { teamStateRoot } from "./state-paths.js";
 import { buildProviderEnvironment } from "./worker-launch-ack.js";
@@ -25,8 +26,8 @@ import { buildProviderEnvironment } from "./worker-launch-ack.js";
  *
  * The guard directory and its shims are read-only (mode 0555), so a tool that installs hooks into the
  * directory git reads cannot replace pre-push (lefthook's postinstall runs `lefthook install -f`, for one;
- * its write then fails). OMC makes the directory writable again only to replace it or remove it, through
- * unlockExternalPushGuards. Windows does not enforce these modes, and root ignores them.
+ * its write then fails). OMC makes the directory writable again only to replace it or remove it: removeTeamStateTree
+ * calls unlockExternalPushGuards before every removal of a team state root. Windows does not enforce these modes, and root ignores them.
  *
  * pre-push of the team repository refuses, except under the team PR flow, where it lets through only
  * `omc-team/<team>/<worker>` pushed to `origin` as a fast-forward (no force, no delete, no other URL, no
@@ -94,8 +95,8 @@ export function installExternalPushGuard(options: {
   for (const name of HOOK_NAMES) {
     const script =
       name === "pre-push"
-        ? prePushShim(teamRepo, options.ownBranch)
-        : forwardShim(name);
+        ? prePushShim(teamRepo, options.ownBranch, options.guardDir)
+        : forwardShim(name, options.guardDir);
     const path = join(options.guardDir, name);
     writeFileSync(path, script, { mode: 0o755 });
     chmodSync(path, 0o555);
@@ -151,6 +152,20 @@ export function unlockExternalPushGuards(teamStateRootDir: string): void {
   const root = join(teamStateRootDir, GUARD_ROOT_NAME);
   if (!existsSync(root)) return;
   for (const name of readdirSync(root)) unlockGuardDir(join(root, name));
+}
+
+/**
+ * Removes a team state root, or a detached copy of one. Every removal of a team state root goes through here,
+ * because a guard directory inside it is read-only and must be unlocked before its files can be removed.
+ * `removeTree` replaces the plain removal (tests inject one).
+ */
+export async function removeTeamStateTree(
+  path: string,
+  removeTree?: (path: string) => Promise<void> | void,
+): Promise<void> {
+  unlockExternalPushGuards(path);
+  if (removeTree) await removeTree(path);
+  else await rm(path, { recursive: true, force: true });
 }
 
 /** Makes one guard directory and its files writable, so that it can be replaced or removed. */
@@ -221,23 +236,27 @@ function shellQuote(value: string): string {
 }
 
 /**
- * Sets `dir` to the user's hooks directory as git reads it now. The command-scope entry that points git
- * at the guard is skipped; with no hooksPath in the user's configuration, the default is the common
- * directory's hooks. `--type=path` expands `~` and `%(prefix)/` as git does for hooksPath. A relative
- * hooksPath is relative to the worktree top, where git runs hooks.
+ * Sets `dir` to the user's hooks directory as git reads it now. Only the command-scope entry that points git
+ * at this guard directory is skipped; other command-scope entries (passed to the worker through GIT_CONFIG_*)
+ * are kept, and the last one wins, as in git. With no hooksPath in the user's configuration, the default is
+ * the common directory's hooks. `--type=path` expands `~` and `%(prefix)/` as git does for hooksPath. A
+ * relative hooksPath is relative to the worktree top, where git runs hooks.
  */
-const RESOLVE_HOOKS_DIR = [
-  "dir=",
-  "while IFS= read -r line; do",
-  "  case $line in",
-  "    command*) ;;",
-  "    *) dir=${line#*\t} ;;",
-  "  esac",
-  "done <<OMC_CONFIG",
-  "$(git config --type=path --show-scope --get-all core.hooksPath)",
-  "OMC_CONFIG",
-  '[ -n "$dir" ] || dir=$(git rev-parse --git-common-dir)/hooks',
-];
+function resolveHooksDir(guardDir: string): string[] {
+  return [
+    "dir=",
+    `guard=${shellQuote(guardDir)}`,
+    "while IFS= read -r line; do",
+    "  case $line in",
+    '    "command\t$guard") ;;',
+    "    *) dir=${line#*\t} ;;",
+    "  esac",
+    "done <<OMC_CONFIG",
+    "$(git config --type=path --show-scope --get-all core.hooksPath)",
+    "OMC_CONFIG",
+    '[ -n "$dir" ] || dir=$(git rev-parse --git-common-dir)/hooks',
+  ];
+}
 
 /**
  * The user's hook runs only where git would run it: an existing file that, on POSIX, is executable.
@@ -250,11 +269,11 @@ const HOOK_IS_RUNNABLE = [
   "fi",
 ];
 
-function forwardShim(name: string): string {
+function forwardShim(name: string, guardDir: string): string {
   return [
     "#!/bin/sh",
     `# Written by OMC for an external team worker: runs the user's ${name} hook as it is when git calls this.`,
-    ...RESOLVE_HOOKS_DIR,
+    ...resolveHooksDir(guardDir),
     `hook="$dir/${name}"`,
     ...HOOK_IS_RUNNABLE,
     'exec "$hook" "$@"',
@@ -262,13 +281,17 @@ function forwardShim(name: string): string {
   ].join("\n");
 }
 
-function prePushShim(teamRepo: string, ownBranch: string | undefined): string {
+function prePushShim(
+  teamRepo: string,
+  ownBranch: string | undefined,
+  guardDir: string,
+): string {
   const own = ownBranch === undefined ? "" : `refs/heads/${ownBranch}`;
   return [
     "#!/bin/sh",
     "# Written by OMC for an external team worker. pre-push refuses in the team repository, except the",
     "# worker's own branch to origin under the PR flow. Other repositories get the user's hook unchanged.",
-    ...RESOLVE_HOOKS_DIR,
+    ...resolveHooksDir(guardDir),
     `team=${shellQuote(teamRepo)}`,
     `own=${shellQuote(own)}`,
     'hook="$dir/pre-push"',
@@ -276,7 +299,7 @@ function prePushShim(teamRepo: string, ownBranch: string | undefined): string {
     "  input=$(cat; printf x)",
     "  input=${input%x}",
     "  refuse=1",
-    "  pushurl=$(git config --get remote.origin.pushurl)",
+    "  pushurl=$(git config --get-all remote.origin.pushurl)",
     // $2 is the URL git pushes to, after pushInsteadOf and pushurl; `get-url --push` gives the same URL.
     '  if [ -n "$own" ] && [ "$1" = origin ] && { [ -z "$pushurl" ] || [ "$pushurl" = "$(git config --get remote.origin.url)" ]; } && [ "$2" = "$(git remote get-url --push origin)" ]; then',
     "    refuse=0",
