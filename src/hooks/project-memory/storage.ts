@@ -96,9 +96,15 @@ async function loadLegacySharedMemory(projectRoot: string): Promise<ProjectMemor
 
 /**
  * Save project memory to disk
- * Creates .omc directory if it doesn't exist
+ * Creates .omc directory if it doesn't exist.
+ * With options.throwOnError, a failed write rejects instead of being swallowed, so callers that report a mutation can
+ * report the failure.
  */
-export async function saveProjectMemory(projectRoot: string, memory: ProjectMemory): Promise<void> {
+export async function saveProjectMemory(
+  projectRoot: string,
+  memory: ProjectMemory,
+  options: { throwOnError?: boolean } = {},
+): Promise<void> {
   const memoryPath = getMemoryPath(projectRoot);
   const omcDir = path.dirname(memoryPath);
 
@@ -109,6 +115,7 @@ export async function saveProjectMemory(projectRoot: string, memory: ProjectMemo
     // Write memory file atomically to prevent corruption on crash
     await atomicWriteJson(memoryPath, memory);
   } catch (error) {
+    if (options.throwOnError) throw error;
     // Silently fail - we don't want to break the session
     console.error('Failed to save project memory:', error);
   }
