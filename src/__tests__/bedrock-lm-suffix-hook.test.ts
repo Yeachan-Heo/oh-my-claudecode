@@ -346,3 +346,65 @@ describe('hook integration — force-inherit + [1m] scenarios', () => {
     expect(result.reason).toMatch(/model="sonnet"/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Padded model IDs and non-string model params under forceInherit
+// ---------------------------------------------------------------------------
+describe('hook integration - force-inherit model gate: padded and non-string model', () => {
+  const SUFFIXED = 'anthropic.claude-sonnet-4-6[1m]';
+  const SAFE = 'anthropic.claude-sonnet-4-6';
+  // Blank session vars: the host environment must not decide these cases.
+  const NO_SESSION = { ANTHROPIC_MODEL: '', CLAUDE_MODEL: '' };
+
+  it.each([' ', '\t', '\n'])('denies a [1m] model param with trailing %j', (pad) => {
+    const result = runHook({ model: `${SUFFIXED}${pad}` }, NO_SESSION);
+    expect(result.denied).toBe(true);
+    expect(result.reason).toMatch(/\[1m\]/);
+  });
+
+  it.each([' ', '\t', '\n'])('denies a session model with trailing %j in ANTHROPIC_MODEL or CLAUDE_MODEL', (pad) => {
+    const fromAnthropic = runHook({}, { ...NO_SESSION, ANTHROPIC_MODEL: `${SUFFIXED}${pad}` });
+    expect(fromAnthropic.denied).toBe(true);
+    expect(fromAnthropic.reason).toMatch(/model="sonnet"/);
+    const fromClaude = runHook({}, { ...NO_SESSION, CLAUDE_MODEL: `${SUFFIXED}${pad}` });
+    expect(fromClaude.denied).toBe(true);
+    expect(fromClaude.reason).toMatch(/model="sonnet"/);
+  });
+
+  it.each([1, ['sonnet'], { id: SUFFIXED }])('refuses a model param that is not a string (%j)', (model) => {
+    const result = runHook({ model }, NO_SESSION);
+    expect(result.denied).toBe(true);
+    expect(result.reason).toMatch(/MODEL ROUTING/);
+  });
+
+  it.each([' ', '\t', '\n'])('denies a whitespace-only model param (%j) as before', (pad) => {
+    const result = runHook({ model: pad, subagent_type: 'x' }, NO_SESSION);
+    expect(result.denied).toBe(true);
+    expect(result.reason).toMatch(/MODEL ROUTING/);
+  });
+
+  it.each([' ', '\t', '\n'])('allows a padded tier alias (%j) when a safe model is mapped for that tier', (pad) => {
+    const result = runHook(
+      { model: `sonnet${pad}` },
+      { ...NO_SESSION, ANTHROPIC_DEFAULT_SONNET_MODEL: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0' },
+    );
+    expect(result.denied).toBe(false);
+  });
+
+  it('denies a padded tier alias with no mapping, with the alias trimmed in the reason', () => {
+    const result = runHook({ model: 'sonnet ' }, NO_SESSION);
+    expect(result.denied).toBe(true);
+    expect(result.reason).toMatch(/model "sonnet" is not valid/);
+    expect(result.reason).toMatch(/ANTHROPIC_DEFAULT_SONNET_MODEL/);
+  });
+
+  it('still refuses a non-Claude model param and a [1m] model param without padding', () => {
+    expect(runHook({ model: 'deepseek-chat' }, NO_SESSION).denied).toBe(true);
+    expect(runHook({ model: SUFFIXED }, NO_SESSION).denied).toBe(true);
+  });
+
+  it('still allows a safe provider model param, with or without trailing whitespace', () => {
+    expect(runHook({ model: SAFE }, NO_SESSION).denied).toBe(false);
+    expect(runHook({ model: `${SAFE}\n` }, NO_SESSION).denied).toBe(false);
+  });
+});
