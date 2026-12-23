@@ -276,6 +276,7 @@ export const ntfyAdapter: PlatformAdapter = {
       return;
     }
     log(NTFY_INBOUND_TOPIC_WARNING);
+    log("ntfy adapter listener started");
     await runNtfyInbound({ settings, onMessage, signal, log });
   },
 };

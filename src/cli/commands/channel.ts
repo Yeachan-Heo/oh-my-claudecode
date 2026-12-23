@@ -178,7 +178,7 @@ interface ChannelStatusReport {
   };
   queue: Record<IngressState, number>;
   startupFailures: StartupFailure[];
-  startupVerdict: StartupVerdict;
+  startupVerdict: StartupVerdict | 'unconfigured';
   partial: boolean;
   platforms: PlatformProbes;
   liveness: LivenessResult | null;
@@ -206,7 +206,9 @@ async function runStatus(options: StatusOptions): Promise<void> {
   // Read without a probe too: only failures of configured platforms count toward the verdict. Nothing is sent here.
   const config = await buildDaemonConfig();
   const startupFailures = daemon?.startupFailures ?? [];
-  const verdict = startupVerdict(config ? configuredPlatforms(config) : [], startupFailures);
+  // With no configured platform nothing was started, so the verdict is never ok.
+  const configured = config ? configuredPlatforms(config) : [];
+  const verdict = configured.length === 0 ? 'unconfigured' : startupVerdict(configured, startupFailures);
   const liveness =
     options.probe && daemon?.isRunning === true
       ? await probeLiveness(livenessDeps(), config?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS)
@@ -235,8 +237,8 @@ async function runStatus(options: StatusOptions): Promise<void> {
   }
   console.log(`daemon: ${report.daemon.running ? 'running' : 'stopped'}, injected ${report.daemon.messagesInjected}, errors ${report.daemon.errors}`);
   console.log(`queue: pending ${report.queue.pending}, done ${report.queue.done}, dead ${report.queue.dead}`);
-  if (report.partial) {
-    console.log(`partial: ${report.startupFailures.map((failure) => failure.platform).join(', ')} refused at startup`);
+  if (report.startupFailures.length > 0) {
+    console.log(`${report.startupVerdict}: ${report.startupFailures.map((failure) => failure.platform).join(', ')} refused at startup`);
   }
   for (const [name, probe] of Object.entries(report.platforms)) {
     console.log(`${name}: ${probe?.ok ? 'ok' : `failed (${probe?.ok === false ? probe.reason : 'unknown'})`}`);

@@ -182,7 +182,7 @@ describe('omc channel status', () => {
 
     await channelCommand().parseAsync(['status', '--json'], { from: 'user' });
 
-    expect(JSON.parse(String(log.mock.calls[0][0]))).toMatchObject({ startupVerdict: 'ok', partial: false });
+    expect(JSON.parse(String(log.mock.calls[0][0]))).toMatchObject({ startupVerdict: 'unconfigured', partial: false });
   });
 
   it('is not partial when every configured platform failed at startup', async () => {
@@ -201,6 +201,24 @@ describe('omc channel status', () => {
     await channelCommand().parseAsync(['status', '--json'], { from: 'user' });
 
     expect(JSON.parse(String(log.mock.calls[0][0]))).toMatchObject({ startupVerdict: 'all-failed', partial: false });
+  });
+
+  it('prints the refusals in text mode when every configured platform failed', async () => {
+    status.config = { pollIntervalMs: 3000, discordBotToken: 'd', discordChannelId: 'c', authorizedDiscordUserIds: ['u'] };
+    status.daemon = {
+      isRunning: false,
+      pid: null,
+      lastPollAt: null,
+      messagesInjected: 0,
+      errors: 0,
+      lastError: null,
+      startupFailures: [{ platform: 'discord', reason: 'HTTP 401' }],
+    };
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await channelCommand().parseAsync(['status'], { from: 'user' });
+
+    expect(log).toHaveBeenCalledWith('all-failed: discord refused at startup');
   });
 
   it('exits with 1 when the probe refuses a platform token', async () => {

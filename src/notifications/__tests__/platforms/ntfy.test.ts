@@ -183,6 +183,7 @@ describe("ntfy inbound start", () => {
       delete process.env.OMC_NTFY_TOKEN;
     }
     expect(log).toHaveBeenCalledWith(expect.stringContaining("Reserve the topic"));
+    expect(log).toHaveBeenCalledWith("ntfy adapter listener started");
   });
 });
 

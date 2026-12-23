@@ -2610,7 +2610,7 @@ async function pollLoop(): Promise<void> {
     }
   }
 
-  // Chat adapters that take input (platforms/): each runs until shutdown.
+  // Chat adapters that take input (platforms/): each runs until shutdown and logs its own start line once it listens.
   const adapterAbort = new AbortController();
   for (const adapter of platformAdapters()) {
     if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
@@ -2625,7 +2625,6 @@ async function pollLoop(): Promise<void> {
         log,
       )
       .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
-    log(`${adapter.id} adapter listener started`);
   }
 
   // Graceful shutdown handlers
