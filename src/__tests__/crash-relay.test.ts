@@ -49,7 +49,7 @@ function listen(): Promise<void> {
 }
 
 // The relay that session start spawns is detached: after the second post it still writes crash-index.json and removes its
-// claim. Done means both signatures carry relayed_at and no claim is left; nothing writes to the directory after that.
+// claim. Done means both signatures carry relayed_at and no claim is left; after that the relay itself writes nothing.
 function relayFinished(): boolean {
   try {
     const index = JSON.parse(readFileSync(join(logDir, 'crash-index.json'), 'utf8')) as Record<string, { relayed_at?: string }>;
@@ -146,7 +146,7 @@ describe('crash relay to Sentry', () => {
     execFileSync(process.execPath, [SCRIPT_PATH], {
       input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'relay-session', cwd: project }),
       encoding: 'utf-8',
-      env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_PLUGIN_ROOT: join(directory, 'plugin'), ...env(), OMC_HOOK_BACKGROUND_CHILD: '1' },
+      env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_PLUGIN_ROOT: join(directory, 'plugin'), ...env() },
     });
     const deadline = Date.now() + 8000;
     while (!relayFinished() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
@@ -171,7 +171,7 @@ describe('crash relay to Sentry', () => {
     execFileSync(process.execPath, [SCRIPT_PATH], {
       input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'relay-off-session', cwd: project }),
       encoding: 'utf-8',
-      env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_PLUGIN_ROOT: join(directory, 'plugin'), ...env({ OMC_CRASH_LOG: '' }), OMC_HOOK_BACKGROUND_CHILD: '1' },
+      env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_PLUGIN_ROOT: join(directory, 'plugin'), ...env({ OMC_CRASH_LOG: '' }) },
     });
     await new Promise((resolve) => setTimeout(resolve, 1000));
     expect(existsSync(join(logDir, 'crash-index.json'))).toBe(false);
