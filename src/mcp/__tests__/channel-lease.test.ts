@@ -99,6 +99,23 @@ describe('channel singleton lease', () => {
     expect(refreshLease(leasePath, holder)).toBe(false);
   });
 
+  it('does not overwrite a takeover that lands between the read and the refresh', () => {
+    planChannelSources(['fake-singleton'], { omcRoot: dir, owner: session(1001, clock, alive) });
+    const leasePath = join(dir, 'state', 'channel', 'fake-singleton.lease');
+    const holder: LeaseOwner = {
+      pid: 1001,
+      isAlive: () => true,
+      // refreshLease reads the lease, then asks for the time: session 1002 takes the lease in that window.
+      now: () => {
+        writeFileSync(leasePath, JSON.stringify({ pid: 1002, refreshedAt: clock.now }));
+        return clock.now;
+      },
+    };
+
+    expect(refreshLease(leasePath, holder)).toBe(false);
+    expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(1002);
+  });
+
   it('starts a singleton source once when its name is listed twice', () => {
     const plan = planChannelSources(['fake-singleton', 'fake-singleton'], {
       omcRoot: dir,

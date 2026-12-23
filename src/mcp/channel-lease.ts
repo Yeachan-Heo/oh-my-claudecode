@@ -54,8 +54,10 @@ export function acquireLease(path: string, owner: LeaseOwner): boolean {
 export function refreshLease(path: string, owner: LeaseOwner): boolean {
   const current = readLease(path);
   if (!current || current.pid !== owner.pid) return false;
-  writeLease(path, { pid: owner.pid, refreshedAt: owner.now() });
-  return true;
+  const next: LeaseRecord = { pid: owner.pid, refreshedAt: owner.now() };
+  // The lease read above must still be in place when it is taken aside, so a takeover made after the read is not overwritten.
+  if (!takeLeaseAside(path, current)) return false;
+  return createLease(path, next);
 }
 
 export function releaseLease(path: string, owner: LeaseOwner): void {
@@ -67,15 +69,23 @@ export function releaseLease(path: string, owner: LeaseOwner): void {
  * session wrote after that read is put back instead of being removed.
  */
 function removeStaleLease(path: string, stale: LeaseRecord | null): void {
+  takeLeaseAside(path, stale);
+}
+
+/**
+ * Takes the lease at `path` aside and deletes it when it is still `expected`. Otherwise the lease goes back in place,
+ * unless another session has written the path since, and this returns false.
+ */
+function takeLeaseAside(path: string, expected: LeaseRecord | null): boolean {
   const moved = stagePath(path);
   try {
     renameSync(path, moved);
   } catch {
-    return; // gone already
+    return false; // gone already
   }
-  if (sameRecord(readLease(moved), stale)) {
+  if (sameRecord(readLease(moved), expected)) {
     rmSync(moved, { force: true });
-    return;
+    return true;
   }
   try {
     linkSync(moved, path); // back in place, unless another session has written the path since
@@ -83,6 +93,7 @@ function removeStaleLease(path: string, stale: LeaseRecord | null): void {
     // the path is taken again: that lease is the live one
   }
   rmSync(moved, { force: true });
+  return false;
 }
 
 function sameRecord(a: LeaseRecord | null, b: LeaseRecord | null): boolean {
@@ -106,12 +117,6 @@ function createLease(path: string, record: LeaseRecord): boolean {
   } finally {
     rmSync(staged, { force: true });
   }
-}
-
-function writeLease(path: string, record: LeaseRecord): void {
-  const staged = stagePath(path);
-  writeFileSync(staged, JSON.stringify(record), { mode: 0o600 });
-  renameSync(staged, path);
 }
 
 function readLease(path: string): LeaseRecord | null {
