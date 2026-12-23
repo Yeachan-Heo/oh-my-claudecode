@@ -473,7 +473,7 @@ describe("buzz backlog after a restart", () => {
     expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home returned 120 events"))).toHaveLength(1);
   }, 30_000);
 
-  it("reads with the live limit after three resumes refused in a row, and resumes again when that read is refused too", async () => {
+  it("reads with the live limit after three resumes refused in a row, and delivers from that read", async () => {
     const fake = fakeBuzz({ rejectLimitAbove: 50 });
     const fakeEnv = env(fake);
     await runSweeps(fakeEnv, 1, () => {});
