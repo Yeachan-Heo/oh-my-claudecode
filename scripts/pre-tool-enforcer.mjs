@@ -3561,6 +3561,18 @@ async function bashCommandChecks(command, data, cwd, stateDir) {
   return { notes };
 }
 
+// The PR authority gate of a sandbox_batch command that follows another command of the batch (OMC_PR_AUTHORITY_GATE=1). The gate reads each
+// command alone, so the check happens here, at the split of the batch, where the position of the command is known. Fail-open, as the gate above.
+async function batchPrCreateDenial(command) {
+  if (process.env.OMC_PR_AUTHORITY_GATE !== '1') return null;
+  try {
+    const { evaluatePrCreateAfterOtherCommand } = await import('./lib/pr-authority-gate.mjs');
+    return evaluatePrCreateAfterOtherCommand(command)?.reason ?? null;
+  } catch {
+    return null;
+  }
+}
+
 // Sandbox guard (sandbox_run and sandbox_batch of this server, judged while the sandbox-run group is enabled). A python or node program that
 // imports a module on the deny list is refused. A bash run gets the checks of the Bash tool (bashCommandChecks), the Bash intercept
 // (OMC_BASH_INTERCEPT) included; the role profiles of a bash run are in evaluateRoleBashGuard. Returns the hook output of a deny, or null;
@@ -3578,8 +3590,9 @@ async function evaluateSandboxGuard(toolName, data, stateDir, sessionGuard, dire
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const notes = [];
     let careful = null;
-    for (const run of sandboxRuns(toolName, data.tool_input ?? data.toolInput)) {
+    for (const [index, run] of sandboxRuns(toolName, data.tool_input ?? data.toolInput).entries()) {
       let reason = sandboxImportDenial(run.language, run.code);
+      if (!reason && run.language === 'bash' && index > 0) reason = await batchPrCreateDenial(run.code);
       if (!reason && run.language === 'bash') {
         reason = denyBashCommand(run.code, rules)?.reason ?? null;
         if (!reason) {

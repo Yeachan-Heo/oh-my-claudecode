@@ -8,6 +8,7 @@
 // A command that cannot be split is searched for the text of gh pr create. With exactly one such create, its literal --base and --head (long
 // form) on the same line are compared; otherwise only the current branch is compared, and the refusal asks for a separate call or the ACK.
 // Exports: evaluatePrAuthorityGate(command, cwd, tool) -> null (no decision) or { reason } for a deny; tool is Bash (default) or PowerShell.
+// evaluatePrCreateAfterOtherCommand(command) -> the same shape, for a bash command of a sandbox_batch that follows another command of the batch.
 
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -567,6 +568,18 @@ function powerShellPaths(command) {
     .replace(POWERSHELL_GH_PATH, (match, before, dir, name) => `${before}${dir.replace(/\\/g, '/')}${name}`)
     .replace(POWERSHELL_QUOTED_GH_PATH, (match, quote, inner) =>
       /(?:^|[\\/])gh(?:\.exe)?$/i.test(inner) ? `${quote}${inner.replace(/\\/g, '/')}${quote}` : match);
+}
+
+// A bash command of a sandbox_batch after the first one. The batch runs its commands in order and the gate reads each command alone, so a settings
+// change made by an earlier command is not seen by the check of a gh pr create after it. Any gh pr create in such a command is refused, except
+// one with the ACK in front of it: the ACK confirms its own command only. The pull request then goes in a separate call.
+export function evaluatePrCreateAfterOtherCommand(command) {
+  const text = readableText(command);
+  const creates = [...text.matchAll(PR_CREATE_TEXT)].filter(
+    (match) => !ISSUE_CREATE_START.test(match[0]) && !ackBefore(text, match.index),
+  );
+  if (creates.length === 0) return null;
+  return { reason: `[PR AUTHORITY] gh pr create comes after another command of this sandbox_batch, and that command may change the settings files before it, so gh pr create is refused. ${SEPARATE_CALL}` };
 }
 
 export function evaluatePrAuthorityGate(command, cwd, tool = 'Bash') {
