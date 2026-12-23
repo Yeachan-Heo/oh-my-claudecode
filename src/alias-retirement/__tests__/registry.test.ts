@@ -165,6 +165,7 @@ describe('alias-retirement registry', () => {
       // directories; additions, not alias retirements.
       // Raised 163 -> 165 canonical when ux-adversary and web-dogfood shipped as real skill
       // directories; additions, not alias retirements.
+      const all = createBuiltinSkills();
       expect(all).toHaveLength(167);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
