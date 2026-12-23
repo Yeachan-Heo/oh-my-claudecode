@@ -22,7 +22,8 @@ describe('attach-debugger python-pdb-debugpy fragment', () => {
   it.skipIf(!hasPython3)('the literal pdb recipe prints the local value at the breakpoint', () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-pdb-recipe-'));
     try {
-      writeFileSync(join(dir, 'fix.py'), 'x = 41\ny = x + 1\nprint(y)\n');
+      // The value 42 is not in the source, so the pdb start line "-> x = 6 * 7" cannot satisfy the check.
+      writeFileSync(join(dir, 'fix.py'), 'x = 6 * 7\ny = x + 1\nprint(y)\n');
       // Same argv as RECIPE in the fragment, without a shell.
       const run = spawnSync(
         'python3',
@@ -30,7 +31,7 @@ describe('attach-debugger python-pdb-debugpy fragment', () => {
         { cwd: dir, encoding: 'utf8', timeout: 30_000 },
       );
       expect(run.status, run.stderr).toBe(0);
-      expect(run.stdout).toContain('41');
+      expect(run.stdout).toMatch(/^42$/m);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

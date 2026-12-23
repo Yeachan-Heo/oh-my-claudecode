@@ -35,7 +35,7 @@ const BLOCK_FIXTURE = [
 
 const SECRET_FIXTURE = [
   'function handle() {',
-  '  const token = "abc123";',
+  '  const token = "abc123", credentials = "c1", pwd = "p1", jwt = "j1", dsn = "d1", connectionString = "s1", databaseUrl = "u1", DATABASE_URL = "u2", database_url = "u3", CONNECTION_STRING = "s2", connection_string = "s3";',
   `  const body = "${'x'.repeat(3000)}";`,
   '  const count = 2;',
   '  return count + body.length + token.length;',
@@ -48,6 +48,21 @@ const USER_FIXTURE = ['const user = { isAdmin: false };', 'console.log(user.isAd
 
 // Keeps the target alive after the probe resumes it, so the snapshot is taken from a live process.
 const LIVE_FIXTURE = 'setInterval(() => {}, 1000);\n';
+
+// A named function that runs for two seconds: a CPU profile of the target must sample it.
+const CPU_FIXTURE = [
+  'function hotLoopTarget() {',
+  '  const end = Date.now() + 2000;',
+  '  let n = 0;',
+  '  while (Date.now() < end) n++;',
+  '  return n;',
+  '}',
+  'hotLoopTarget();',
+  '',
+].join('\n');
+
+// Breakpoint and eval cases: a cycle makes the value of `a` impossible to return by value.
+const CYCLE_FIXTURE = ['const a = {};', 'a.self = a;', 'console.log(a.self === a);', ''].join('\n');
 
 const children: ChildProcess[] = [];
 const dirs: string[] = [];
@@ -174,11 +189,11 @@ describe('attach-debugger cdp-break.mjs (real Node inspector, no fake)', () => {
     await expectHeapSnapshotReadable('--inspect=0');
   });
 
-  it.skipIf(NODE_BELOW_22)('writes a V8 CPU profile that perf-profile inspect reads', async () => {
-    const dir = fixtureDir();
-    const { port } = await startInspectedTarget(dir);
+  it.skipIf(NODE_BELOW_22)('profiles the code of a target started with --inspect-brk', async () => {
+    const dir = fixtureDir('cpu.mjs', CPU_FIXTURE);
+    const { port } = await startInspectedTarget(dir, 'cpu.mjs');
 
-    const run = spawnSync(process.execPath, [CDP_BREAK, '--port', String(port), '--cpu-profile', '200', 'p.cpuprofile'], {
+    const run = spawnSync(process.execPath, [CDP_BREAK, '--port', String(port), '--cpu-profile', '500', 'p.cpuprofile'], {
       cwd: dir,
       encoding: 'utf8',
       timeout: 60_000,
@@ -186,11 +201,14 @@ describe('attach-debugger cdp-break.mjs (real Node inspector, no fake)', () => {
     expect(run.status, run.stderr).toBe(0);
 
     const profile = JSON.parse(readFileSync(join(dir, 'p.cpuprofile'), 'utf8')) as {
-      nodes: unknown[];
-      samples: unknown[];
+      nodes: Array<{ id: number; callFrame: { functionName: string } }>;
+      samples: number[];
     };
-    expect(Array.isArray(profile.nodes)).toBe(true);
-    expect(Array.isArray(profile.samples)).toBe(true);
+    // The target is paused by --inspect-brk until the probe resumes it, so hotLoopTarget only appears in the
+    // profile when the probe resumes the target.
+    const hot = new Set(profile.nodes.filter((node) => node.callFrame.functionName === 'hotLoopTarget').map((node) => node.id));
+    expect(hot.size).toBeGreaterThan(0);
+    expect(profile.samples.some((id) => hot.has(id))).toBe(true);
 
     const inspect = spawnSync(
       process.execPath,
@@ -219,9 +237,25 @@ describe('attach-debugger cdp-break.mjs (real Node inspector, no fake)', () => {
     expect(run.status, run.stderr).toBe(0);
     const locals = JSON.parse(run.stdout).locals as Record<string, unknown>;
     expect(locals.token).toBe('<redacted>');
+    for (const name of ['credentials', 'pwd', 'jwt', 'dsn', 'connectionString', 'databaseUrl', 'DATABASE_URL', 'database_url', 'CONNECTION_STRING', 'connection_string']) {
+      expect(locals[name], name).toBe('<redacted>');
+    }
     expect(locals.count).toBe(2);
     expect(String(locals.body)).toContain('[truncated');
     expect(String(locals.body).length).toBeLessThan(2100);
+  });
+
+  it.skipIf(NODE_BELOW_22)('keeps the frames and the other results when one --eval value cannot be returned', async () => {
+    const dir = fixtureDir('cycle.mjs', CYCLE_FIXTURE);
+    const { port } = await startInspectedTarget(dir, 'cycle.mjs');
+
+    const run = await runProbe(dir, ['--port', String(port), '--break', 'cycle.mjs:3', '--eval', 'a', '--eval', '1 + 1', '--timeout', '20']);
+
+    expect(run.status, run.stderr).toBe(0);
+    const out = JSON.parse(run.stdout) as { frames: unknown[]; eval: unknown[] };
+    expect(out.frames.length).toBeGreaterThan(0);
+    expect(out.eval).toHaveLength(2);
+    expect(out.eval[1]).toBe(2);
   });
 
   it.skipIf(NODE_BELOW_22)('refuses an --eval with side effects by default', async () => {
@@ -272,10 +306,11 @@ describe('attach-debugger cdp-break.mjs (real Node inspector, no fake)', () => {
       const { port } = server.address() as AddressInfo;
       const dir = fixtureDir();
 
-      const run = await runProbe(dir, ['--port', String(port), '--break', 'fix.mjs:2', '--timeout', '2'], 15_000);
+      const run = await runProbe(dir, ['--port', String(port), '--cpu-profile', '10000', 'p.cpuprofile', '--timeout', '2'], 15_000);
 
       expect(run.status, run.stderr).toBe(1);
-      expect(run.stderr).toContain('timed out after 2s');
+      // The run deadline is 12 s here, so the per-request timeout of Profiler.enable is the one that fires.
+      expect(run.stderr).toContain('Profiler.enable timed out after 2s');
     } finally {
       server.close();
       server.closeAllConnections();

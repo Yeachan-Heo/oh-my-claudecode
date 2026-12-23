@@ -33,7 +33,8 @@ Set explicit timeouts on every probe. `--connect-timeout` bounds the handshake, 
 ## Layer 3: TLS
 
 ```bash
-openssl s_client -connect api.example.test:443 -servername api.example.test </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -enddate
+openssl s_client -connect api.example.test:443 -servername api.example.test -verify_hostname api.example.test -verify_return_error </dev/null 2>&1 | grep -E 'verify|Verify return code'
+openssl s_client -connect api.example.test:443 -servername api.example.test </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -enddate -ext subjectAltName
 ```
 
 Check the certificate name, the issuer chain, and the expiry date. An expired or mismatched certificate is a TLS failure; do not add `-k` to the curl command to get past it. Report it.
@@ -56,11 +57,13 @@ curl -sS -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/json" htt
 
 ## Layer 5: request format
 
-Compare what you sent with the documented contract: method, path, query encoding, `Content-Type`, body schema, and required headers. Capture the request with `curl -v` and redact the credential headers in the same pipeline, so the live token never reaches a file:
+Compare what you sent with the documented contract: method, path, query encoding, `Content-Type`, body schema, and required headers. Capture the request with `curl -v` and redact the credential headers and token query parameters in the same pipeline, so the live token never reaches a file:
 
 ```bash
-curl -sS -v -o /dev/null -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/json" https://api.example.test/v1/me 2>&1 | sed -E 's/(authorization|cookie): .*/\1: <redacted>/I' > request.txt
+curl -sS -v -o /dev/null -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/json" https://api.example.test/v1/me 2>&1 | sed -E -e 's/(authorization|cookie|x-api-key|api-key|x-auth-token|private-token): .*/\1: <redacted>/I' -e 's/([?&](access_token|token|api_key|apikey)=)[^& ]*/\1<redacted>/Ig' > request.txt
 ```
+
+If the API sends the token in another header or parameter, add its name to the pattern before the run.
 
 ## Layer 6: response parsing
 

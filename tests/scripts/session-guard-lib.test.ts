@@ -25,8 +25,12 @@ const UNREADABLE = 'a command the guard cannot read';
 let root = '';
 let base = '';
 let stateDir = '';
+let savedProjectDir: string | undefined;
 
 beforeEach(() => {
+  // freezeVerdict resolves the project root from CLAUDE_PROJECT_DIR before the cwd, so a value inherited from the shell would change the expected root.
+  savedProjectDir = process.env.CLAUDE_PROJECT_DIR;
+  delete process.env.CLAUDE_PROJECT_DIR;
   root = mkdtempSync(join(tmpdir(), 'session-guard-lib-'));
   base = realpathSync(root);
   stateDir = join(base, 'state');
@@ -35,6 +39,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  if (savedProjectDir === undefined) delete process.env.CLAUDE_PROJECT_DIR;
+  else process.env.CLAUDE_PROJECT_DIR = savedProjectDir;
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -178,6 +184,39 @@ describe('freezeVerdict', () => {
     });
   });
 
+  it('judges every file an edit_file call names: hashline headers and find sections', () => {
+    const tool = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const edit = (text: string) => ({ input: text });
+    expect(freezeVerdict(tool, edit('[src/a.ts#AB]\n[README.md#CD]'), base, guard())).toEqual({
+      path: 'README.md',
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict('edit_file', edit('@@:open README.md'), base, guard())).not.toBeNull();
+    expect(freezeVerdict(tool, edit('[src/a.ts#AB]'), base, guard())).toBeNull();
+    expect(freezeVerdict('edit_file', edit('@@:open src/a.ts'), base, guard())).toBeNull();
+  });
+
+  it('judges an edit_file target by the path the writer takes: `..` before a link is followed', () => {
+    mkdirSync(join(base, 'src', 'inner'));
+    symlinkSync(join(base, 'src', 'inner'), join(base, 'alias'));
+    expect(freezeVerdict('edit_file', { input: '[alias/../x.ts#AB]' }, base, guard())).toEqual({
+      path: 'alias/../x.ts',
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict('edit_file', { input: '[alias/x.ts#AB]' }, base, guard())).toBeNull();
+  });
+
+  it('judges the MV destination of an edit_file call the same way', () => {
+    mkdirSync(join(base, 'src', 'inner'));
+    symlinkSync(join(base, 'src', 'inner'), join(base, 'alias'));
+    const tool = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    expect(freezeVerdict(tool, { input: '[src/a.ts#AB]\nMV alias/../b.ts' }, base, guard())).toEqual({
+      path: 'alias/../b.ts',
+      frozen: join(base, 'src'),
+    });
+    expect(freezeVerdict(tool, { input: '[src/a.ts#AB]\nMV src/b.ts' }, base, guard())).toBeNull();
+  });
+
   it('judges every path field of a call, not only the first', () => {
     expect(freezeVerdict('Write', { file_path: join(base, 'src', 'a.ts'), path: join(base, 'README.md') }, base, guard())).toEqual({
       path: join(base, 'README.md'),
@@ -210,6 +249,55 @@ describe('patch root of the freeze in the hook (pre-tool-enforcer.mjs, OMC_SESSI
     const outside = hook('*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** Move to: README.md\n*** End Patch');
     expect(outside.denied, 'a move out of the frozen directory is refused').toBe(true);
     expect(outside.reason).toContain('Writes are frozen');
+  });
+});
+
+describe('edit_file target in the hook (pre-tool-enforcer.mjs, OMC_SESSION_GUARD=1)', () => {
+  const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
+  const SID = 'ses_edit_root';
+
+  function runHook(input: string, extraEnv: Record<string, string>) {
+    const run = spawnSync(process.execPath, ['scripts/run.cjs', 'scripts/pre-tool-enforcer.mjs'], {
+      cwd: REPO,
+      encoding: 'utf8',
+      input: JSON.stringify({
+        session_id: SID,
+        cwd: join(base, 'src'),
+        tool_name: 'mcp__plugin_oh-my-claudecode_t__edit_file',
+        tool_input: { input },
+      }),
+      env: {
+        PATH: process.env.PATH ?? '',
+        HOME: base,
+        OMC_JEV_LOG_DIR: base,
+        OMC_JEV_QUIET: '1',
+        OMC_SESSION_GUARD: '1',
+        OMC_STATE_DIR: join(base, 'omc'),
+        CLAUDE_PROJECT_DIR: base,
+        ...extraEnv,
+      },
+      timeout: 30000,
+    });
+    const output = JSON.parse(run.stdout.trim()) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
+    return { denied: output.hookSpecificOutput?.permissionDecision === 'deny', reason: output.hookSpecificOutput?.permissionDecisionReason ?? '' };
+  }
+
+  it('judges an edit_file target against the project root, not the cwd of the call', async () => {
+    await writeGuardState(join(base, 'omc'), SID, { careful: false, freeze: join(base, 'src'), since: 'now' });
+    // The writer resolves [a.ts] against the project root: base/a.ts is outside the frozen src, whatever the cwd is.
+    const outside = runHook('[a.ts#AB]', {});
+    expect(outside.denied, 'a target outside the freeze is refused').toBe(true);
+    expect(outside.reason).toContain('Writes are frozen');
+    const inside = runHook('[src/a.ts#AB]', {});
+    expect(inside.denied, inside.reason).toBe(false);
+  });
+
+  it('reads an edit_file target for the generated-file guard where the writer writes it', async () => {
+    await writeGuardState(join(base, 'omc'), SID, { careful: false, freeze: base, since: 'now' });
+    writeFileSync(join(base, 'gen.ts'), '// DO NOT EDIT: written by gen.sh\nexport const value = 1;\n');
+    const run = runHook('[gen.ts#AB]', { OMC_GENERATED_FILE_GUARD: '1' });
+    expect(run.denied, run.reason).toBe(true);
+    expect(run.reason).toContain('GENERATED FILE GUARD');
   });
 });
 

@@ -11,7 +11,7 @@ Give a verdict for each item in `checklist.md` under A, B, C, D, E, and F: A1, A
 - CJK copy: when a surface has Korean, Japanese, or Chinese text, check that line breaks do not split a word or phrase in a meaningless place. A bad CJK break is a FAIL on C1 and blocks completion.
 - Fidelity: when a reference image is given, compare each capture with it item by item. A difference in layout or color is a finding tagged `product`.
 - Terminal captures: `terminal.png` is the proof for color and layout. `terminal.txt` and `tui-check` output support the verdict but do not replace the image.
-- Design system: when `DESIGN.md` is missing, the items that need it (B1, B2, F1 and F2) are UNVERIFIED with reason `blocked_capability`, not PASS.
+- Design system: when `DESIGN.md` is missing, judge from the captures alone. B1 and B2 need no design system. E1 uses the 4.5:1 body-text ratio and D1 the 44 by 44 point minimum. F1 and F2 check that the captures of this run use the same component, icon, corner radius, and elevation for the same role; the clause about recording a variant in `DESIGN.md` is N/A. Mark an item UNVERIFIED with reason `blocked_capability` only when a capture needed to judge it is missing, never because `DESIGN.md` is absent.
 
 ## Output
 

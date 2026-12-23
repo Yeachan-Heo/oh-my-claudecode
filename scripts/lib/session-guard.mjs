@@ -2,12 +2,13 @@
 // of a Bash command. The state file is written by scripts/session-guard-cli.mjs and read by the PreToolUse hook
 // (pre-tool-enforcer.mjs, OMC_SESSION_GUARD=1). It guards against mistakes; a model that runs the CLI itself can switch it off.
 
+import { editFileTargets, isEditFileTool } from './edit-file-targets.mjs';
 import process from 'node:process';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { WRITE_PATH_FIELDS, WRITE_TOOLS, walkKernelPath } from './kernel-path.mjs';
-import { patchTargetsOf, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL } from './patch-targets.mjs';
+import { patchTargetsOf, patchWriterRoot, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL } from './patch-targets.mjs';
 import { ansiValue, MAX_NESTING, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 import {
   envSplitWords,
@@ -97,19 +98,21 @@ function writeTargetsOf(toolName, toolInput) {
   if (toolInput === null || typeof toolInput !== 'object' || Array.isArray(toolInput)) return [];
   const fields = WRITE_PATH_FIELDS.map((field) => toolInput[field]).filter((value) => typeof value === 'string' && value.trim() !== '');
   if (PATCH_WRITE_TOOL.test(toolName)) return [...fields, ...patchTargetsOf(toolInput)];
+  if (isEditFileTool(toolName)) return typeof toolInput.input === 'string' ? [...fields, ...editFileTargets(toolInput.input)] : fields;
   return WRITE_TOOLS.has(toolName) ? fields : [];
 }
 
 // For a write call with a frozen directory: the first path of the call that the kernel does not reach inside that directory
 // ({ path, frozen }), or null. A path that cannot be resolved is outside. apply_patch_undo names no path, so it is refused. Other
-// tools, and calls without a path, are not judged. The paths resolve against cwd (the writer's root for the patch and text tools).
+// tools, and calls without a path, are not judged. The paths resolve against cwd; the patch, text and edit_file tools resolve them against the writer's project root (patchWriterRoot of cwd).
 export function freezeVerdict(toolName, toolInput, cwd, guard) {
   if (!guard?.freeze) return null;
   if (PATCH_UNDO_TOOL.test(toolName)) return { path: 'apply_patch_undo', frozen: guard.freeze };
-  // The patch and text tools write to resolve(cwd, value), the path the writer takes: `..` is taken before a link is followed.
-  const lexical = PATCH_WRITE_TOOL.test(toolName);
+  // The patch, text and edit_file tools write to resolve(root, value), the path the writer takes: `..` is taken before a link is followed.
+  const lexical = PATCH_WRITE_TOOL.test(toolName) || isEditFileTool(toolName);
+  const base = lexical ? patchWriterRoot(cwd) : cwd;
   for (const value of writeTargetsOf(toolName, toolInput)) {
-    const real = walkKernelPath(lexical ? resolve(cwd, value) : value, cwd);
+    const real = walkKernelPath(lexical ? resolve(base, value) : value, base);
     if (real === null || !insideDirectory(real, guard.freeze)) return { path: value, frozen: guard.freeze };
   }
   return null;
