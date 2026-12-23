@@ -387,6 +387,18 @@ describe('build-timeline.mjs', () => {
     expect(readFileSync(join(out, 'timeline.md'), 'utf-8')).not.toContain('Removed worktree work');
   });
 
+  it('titles a slash command by the arguments the owner typed, without the command markup', () => {
+    writeTranscript('-parent-proj', 'c1.jsonl', [
+      userPrompt('2026-12-16T12:00:00Z', parent, 'c1', '<command-message>plan</command-message>\n<command-name>/plan</command-name>\n<command-args>MARKER-ARGS tidy the release notes</command-args>'),
+    ]);
+    const out = join(root, 'out');
+    const result = run(TIMELINE, ['--out', out], parent);
+    expect(result.status, result.stderr).toBe(0);
+    const timeline = readFileSync(join(out, 'timeline.md'), 'utf-8');
+    expect(timeline).toContain('MARKER-ARGS tidy the release notes');
+    expect(timeline).not.toContain('<command-');
+  });
+
   it('counts every commit of a long history without a git output error', () => {
     manyCommits(parent, 20_000);
     const out = join(root, 'out');
