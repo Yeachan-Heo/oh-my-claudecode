@@ -100,6 +100,43 @@ function readState(): Record<string, unknown> {
   return JSON.parse(readFileSync(join(omcRootOfState(), 'state', 'sessions', SID, 'discipline.json'), 'utf8')) as Record<string, unknown>;
 }
 
+// The standalone template loads its lib from ./lib: that is the installed shape, a copy of scripts/lib next to the template.
+const installed = new Set<string>();
+function installTemplate(): string {
+  const hooks = join(dir, 'hooks');
+  if (!installed.has(dir)) {
+    mkdirSync(hooks, { recursive: true });
+    cpSync(join(REPO, 'scripts', 'lib'), join(hooks, 'lib'), { recursive: true });
+    cpSync(join(REPO, 'templates', 'hooks', 'persistent-mode.mjs'), join(hooks, 'persistent-mode.mjs'));
+    installed.add(dir);
+  }
+  return join(hooks, 'persistent-mode.mjs');
+}
+
+// The state lock's line when it cannot verify the owner of the counter's lock file (scripts/lib/state-lock.mjs).
+const LOCK_UNVERIFIABLE_LINE = /^\[omc-lock\] state_mutation_lock_unverifiable: .+discipline\.json\.mutation\.lock$/;
+
+/** One Stop of the hook in the project `ws` with a completion claim: its last JSON line and its stderr lines. Shared by the counter and the ultragoal describes. */
+function stopRun(which: 'scripts' | 'template', payload: Record<string, unknown>, env: Record<string, string> = {}): { out: Record<string, unknown>; stderr: string[]; stdout: string[] } {
+  const argv = which === 'scripts' ? [RUN_CJS, join('scripts', 'persistent-mode.mjs')] : [installTemplate()];
+  const run = spawnSync(process.execPath, argv, {
+    cwd: REPO,
+    encoding: 'utf8',
+    input: JSON.stringify({ session_id: SID, cwd: ws, hook_event_name: 'Stop', last_assistant_message: 'Fixed the bug.', ...payload }),
+    env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_JEV_QUIET: '1', ...ON, ...env },
+    timeout: CHILD_TIMEOUT_MS,
+  });
+  expect(run.error?.message ?? '', 'the hook ends cleanly').toBe('');
+  const lines = run.stdout.trim().split('\n').filter(Boolean);
+  return { out: JSON.parse(lines[lines.length - 1]) as Record<string, unknown>, stderr: run.stderr.split('\n').filter(Boolean), stdout: lines };
+}
+
+/** stderr is the state lock's unverifiable line and nothing else. */
+function expectOnlyLockLine(stderr: string[]): void {
+  expect(stderr.some((line) => LOCK_UNVERIFIABLE_LINE.test(line)), 'stderr names the unverifiable counter lock').toBe(true);
+  expect(stderr.filter((line) => !LOCK_UNVERIFIABLE_LINE.test(line)), 'stderr has no other line').toEqual([]);
+}
+
 describe('discipline switch', () => {
   it('is off by default', () => {
     expect(disciplineOn({})).toBe(false);
@@ -344,43 +381,6 @@ describe('Stop hook (persistent-mode.mjs) with discipline mode', () => {
 });
 
 describe('Stop hook discipline counter (persistent-mode.mjs and its standalone template)', () => {
-  // The standalone template loads its lib from ./lib: that is the installed shape, a copy of scripts/lib next to the template.
-  const installed = new Set<string>();
-  function installTemplate(): string {
-    const hooks = join(dir, 'hooks');
-    if (!installed.has(dir)) {
-      mkdirSync(hooks, { recursive: true });
-      cpSync(join(REPO, 'scripts', 'lib'), join(hooks, 'lib'), { recursive: true });
-      cpSync(join(REPO, 'templates', 'hooks', 'persistent-mode.mjs'), join(hooks, 'persistent-mode.mjs'));
-      installed.add(dir);
-    }
-    return join(hooks, 'persistent-mode.mjs');
-  }
-
-  // The state lock's line when it cannot verify the owner of the counter's lock file (scripts/lib/state-lock.mjs).
-  const LOCK_UNVERIFIABLE_LINE = /^\[omc-lock\] state_mutation_lock_unverifiable: .+discipline\.json\.mutation\.lock$/;
-
-  /** One Stop of the hook in the project `ws` with a completion claim: its last JSON line and its stderr lines. */
-  function stopRun(which: 'scripts' | 'template', payload: Record<string, unknown>, env: Record<string, string> = {}): { out: Record<string, unknown>; stderr: string[]; stdout: string[] } {
-    const argv = which === 'scripts' ? [RUN_CJS, join('scripts', 'persistent-mode.mjs')] : [installTemplate()];
-    const run = spawnSync(process.execPath, argv, {
-      cwd: REPO,
-      encoding: 'utf8',
-      input: JSON.stringify({ session_id: SID, cwd: ws, hook_event_name: 'Stop', last_assistant_message: 'Fixed the bug.', ...payload }),
-      env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_JEV_QUIET: '1', ...ON, ...env },
-      timeout: CHILD_TIMEOUT_MS,
-    });
-    expect(run.error?.message ?? '', 'the hook ends cleanly').toBe('');
-    const lines = run.stdout.trim().split('\n').filter(Boolean);
-    return { out: JSON.parse(lines[lines.length - 1]) as Record<string, unknown>, stderr: run.stderr.split('\n').filter(Boolean), stdout: lines };
-  }
-
-  /** stderr is the state lock's unverifiable line and nothing else. */
-  function expectOnlyLockLine(stderr: string[]): void {
-    expect(stderr.some((line) => LOCK_UNVERIFIABLE_LINE.test(line)), 'stderr names the unverifiable counter lock').toBe(true);
-    expect(stderr.filter((line) => !LOCK_UNVERIFIABLE_LINE.test(line)), 'stderr has no other line').toEqual([]);
-  }
-
   /** One Stop: its output. With `lockStderr` its stderr is the lock line only; otherwise stderr is empty. */
   function stopOutput(which: 'scripts' | 'template', payload: Record<string, unknown>, lockStderr = false): Record<string, unknown> {
     const { out, stderr } = stopRun(which, payload);
