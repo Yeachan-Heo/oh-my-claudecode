@@ -181,6 +181,21 @@ describe('refreshMcpHealth', () => {
     expect(readFileSync(cwdFile, 'utf-8').trim()).toBe(realpathSync(project));
   });
 
+  it('keys the record and runs claude in the project root, so a subdirectory shares the root record', () => {
+    mkdirSync(join(project, '.git'));
+    const sub = join(project, 'src');
+    mkdirSync(sub);
+    const cwdFile = join(root, 'cwd-root.txt');
+    const bin = fakeClaude(root, 'bin-root', `pwd -P > "${cwdFile}"\ncat "${FIXTURE}"\nexit 0`);
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+
+    const record = refreshMcpHealth(sub, NOW);
+    expect(record?.servers).toHaveLength(7);
+    expect(readFileSync(cwdFile, 'utf-8').trim()).toBe(realpathSync(project));
+    expect(readMcpHealth(project, MCP_HEALTH_MAX_AGE_MS, NOW)).toEqual(record);
+    expect(readMcpHealth(sub, MCP_HEALTH_MAX_AGE_MS, NOW)).toEqual(record);
+  });
+
   it('stores nothing and returns null when claude exits non-zero', () => {
     const bin = fakeClaude(root, 'bin-fail', 'echo "boom" >&2\nexit 3');
     vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);

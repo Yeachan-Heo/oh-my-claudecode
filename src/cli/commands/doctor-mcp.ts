@@ -8,7 +8,7 @@
 
 import { join } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { readRequiredServers, refreshMcpHealth } from '../../../scripts/lib/mcp-health.mjs';
+import { mcpProjectRoot, readRequiredServers, refreshMcpHealth } from '../../../scripts/lib/mcp-health.mjs';
 
 interface DoctorRow {
   name: string;
@@ -46,12 +46,13 @@ export function doctorMcpCommand(cwd: string = process.cwd()): number {
     health = null;
   }
   if (health === null) {
-    console.error('[OMC] claude mcp list did not return a server list: check that the claude CLI is on PATH, can run in this directory, and answers before the refresh time limit.');
+    console.error('[OMC] claude mcp list did not return a server list: check that the claude CLI is on PATH, can run in the project root, and answers before the refresh time limit.');
     return 1;
   }
 
+  const root = mcpProjectRoot(cwd);
   const rows = rowsOf(health.servers, required);
-  console.log(`MCP servers in ${cwd} (checked ${health.checkedAt}):`);
+  console.log(`MCP servers in ${root} (checked ${health.checkedAt}):`);
   if (rows.length === 0) {
     console.log('  no MCP servers listed');
     return 0;

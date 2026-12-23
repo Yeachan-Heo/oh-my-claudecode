@@ -10,13 +10,14 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 import { isTruthyProviderFlag } from './provider-env-helpers.mjs';
-import { findOnPath } from './browser-profiles.mjs';
+import { findOnPath } from './browser-detect.mjs';
 import { childEnv } from './windows-search.mjs';
 
 // claude's own MCP startup limit is 30 s by default (MCP_TIMEOUT), so claude gives up on a slow server first and reports
@@ -61,8 +62,27 @@ const LIST_EMPTY = /^No MCP servers configured\b/;
 const STATUS_SEPARATOR = ' - ';
 const NAME_LIMIT = 100;
 
+/**
+ * The project root of cwd: the nearest directory at or above it that holds `.git` or `.omc-workspace`, searched below the
+ * home folder as SessionStart validates a workspace. The resolved cwd itself when there is none. The record and the claude
+ * run both use this root, so a subdirectory and its repository root share one record.
+ */
+export function mcpProjectRoot(cwd) {
+  const start = resolve(cwd);
+  let home = null;
+  try { home = homedir(); } catch { home = null; }
+  let dir = start;
+  while (!(home && dir === home)) {
+    if (existsSync(join(dir, '.omc-workspace')) || existsSync(join(dir, '.git'))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return start;
+}
+
 function digestOf(cwd) {
-  return createHash('sha1').update(resolve(cwd)).digest('hex');
+  return createHash('sha1').update(mcpProjectRoot(cwd)).digest('hex');
 }
 
 function healthPath(cwd) {
@@ -123,17 +143,18 @@ function mcpChildEnv(env) {
 }
 
 /**
- * Runs `claude mcp list` in cwd and stores the result. Returns the record, or null when the list could not be read
- * (no claude, a non-zero exit, a timeout, or output with text but no row the parser reads); nothing is stored then.
+ * Runs `claude mcp list` in the project root of cwd (see mcpProjectRoot) and stores the result. Returns the record, or
+ * null when the list could not be read (no claude, a non-zero exit, a timeout, or output with text but no row the parser reads); nothing is stored then.
  * Blocking: call only from the detached refresh child or the doctor command.
  */
 export function refreshMcpHealth(cwd, nowMs = Date.now()) {
+  const root = mcpProjectRoot(cwd);
   let result = null;
   for (const list of mcpListCommands()) {
     // cmd.exe cannot run in a UNC directory: its output would come from another directory, so nothing is run or stored.
-    if (list.viaShell && cwd.startsWith('\\')) return null;
+    if (list.viaShell && root.startsWith('\\')) return null;
     result = spawnSync(list.command, list.args, {
-      cwd,
+      cwd: root,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: MCP_HEALTH_REFRESH_TIMEOUT_MS,
