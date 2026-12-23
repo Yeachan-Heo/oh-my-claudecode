@@ -45,8 +45,9 @@ export function projectRootOf(cwd) {
   // falls through to its top level even when its git directory lies apart: git worktree list names that directory, not the working tree.
   if (gitIn(dir, ['rev-parse', '--show-superproject-working-tree']) === '') {
     if (gitIn(dir, ['rev-parse', '--is-bare-repository']) === 'true') return realpathSync(commonDir);
-    const gitDir = gitIn(dir, ['rev-parse', '--path-format=absolute', '--git-dir']);
-    if (gitDir !== null && realpathSync(gitDir) !== realpathSync(commonDir)) return realpathSync(mainWorktreeOf(dir) ?? commonDir);
+    // --path-format needs git 2.31: the git directory is resolved here, relative to the directory git ran in, as git printed it.
+    const gitDir = gitIn(dir, ['rev-parse', '--git-dir']);
+    if (gitDir !== null && realpathSync(resolve(dir, gitDir)) !== realpathSync(commonDir)) return realpathSync(mainWorktreeOf(dir) ?? commonDir);
   }
   const top = gitIn(dir, ['rev-parse', '--show-toplevel']);
   return top === null ? null : realpathSync(top);

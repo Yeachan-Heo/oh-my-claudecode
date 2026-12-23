@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { storeDir as storeDirOf } from '../../skills/owner-goals/scripts/lib/store.mjs';
 
@@ -213,6 +213,46 @@ describe('owner-goals save-goals: store location', () => {
 
     expect(source).toContain("import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';");
     expect(source).toMatch(/^hardenWindowsExeSearch\(\);$/m);
+  });
+});
+
+// Runs the body with a git that prints an unknown --path-format flag before it runs the command, as git before 2.31 does.
+function withGitBefore231<T>(body: () => T): T {
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+  const shimDir = mkdtempSync(join(root, 'old-git-'));
+  writeFileSync(
+    join(shimDir, 'git'),
+    [
+      '#!/bin/sh',
+      'for arg in "$@"; do',
+      '  case "$arg" in --path-format=*) printf \'%s\\n\' "$arg" ;; esac',
+      'done',
+      `exec '${realGit}' "$@"`,
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  const path = process.env.PATH ?? '';
+  process.env.PATH = `${shimDir}${delimiter}${path}`;
+  try {
+    return body();
+  } finally {
+    process.env.PATH = path;
+  }
+}
+
+describe.skipIf(process.platform === 'win32')('owner-goals save-goals: store location on git before 2.31', () => {
+  it('resolves the git directory of a separate git directory and of its worktree', () => {
+    const separate = join(root, 'separate.git');
+    git(root, ['init', '-q', `--separate-git-dir=${separate}`, project]);
+    git(project, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    const worktree = join(root, 'worktree');
+    git(project, ['worktree', 'add', '-q', '--detach', worktree]);
+
+    withGitBefore231(() => {
+      expect(storeDirOf(project)).toBe(join(realpathSync(project), '.omc', 'owner-goals'));
+      expect(storeDirOf(worktree)).toBe(join(realpathSync(separate), '.omc', 'owner-goals'));
+    });
   });
 });
 
