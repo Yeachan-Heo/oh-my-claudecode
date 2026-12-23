@@ -1469,7 +1469,7 @@ function destructiveCommandLabel(command, cwd) {
     if (oversized) return { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true };
     activeBudget = freshBudget();
     // The second detector starts from the variables of the whole command, here-document lines included, as the first one reads them. A nested body
-    // then inherits the same variables on every path that reaches it, so it is read once, not once per set of enclosing bodies.
+    // is read once for each set of variables it inherits, and each reading is charged to the text budget (see parsedDestructiveLabel).
     const label = parsedDestructiveLabel(command, new Set(), assigned, true);
     return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
   } finally {
