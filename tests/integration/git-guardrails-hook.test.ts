@@ -306,6 +306,28 @@ describe('git-guardrails hook', () => {
     ['git commit -c HEAD -n', 'git commit --no-verify'],
     ['git commit -t msg.txt -n', 'git commit --no-verify'],
     ['git commit --author x --no-verify', 'git commit --no-verify'],
+    // Hook bypass by config: a -c, --config-env or GIT_CONFIG_* setting that names core.hooksPath skips the hooks, whatever the subcommand is.
+    ['git -c core.hooksPath=/dev/null commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c user.name=x -c core.hooksPath=/dev/null status', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c Core.HooksPath=/dev/null push origin feature', 'git hook bypass by config (core.hooksPath)'],
+    ['git --config-env core.hooksPath=HOOKS commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['git --config-env=core.hooksPath=HOOKS status', 'git hook bypass by config (core.hooksPath)'],
+    ['HOOKS=/dev/null git --config-env core.hooksPath=HOOKS commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null; git status', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_PARAMETERS="\'core.hooksPath=/dev/null\'" git commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['GIT_CONFIG_PARAMETERS="\'core.hookspath\'=\'/dev/null\'" git status', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c "core.$X=/dev/null" commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c "$K=/dev/null" commit -m msg', 'git hook bypass by config (core.hooksPath)'],
+    ['git -c alias.s=\'status\' -c core.hooksPath=/dev/null s', 'git hook bypass by config (core.hooksPath)'],
+    // Merge with its hooks skipped: --no-verify, or an unambiguous prefix of it, after any option that takes no value.
+    ['git merge --no-verify feature', 'git merge --no-verify'],
+    ['git merge feature --no-verify', 'git merge --no-verify'],
+    ['git merge -m "msg" --no-verify feature', 'git merge --no-verify'],
+    ['git merge -s ours --no-verify feature', 'git merge --no-verify'],
+    ['git merge -Xours --no-verify feature', 'git merge --no-verify'],
+    ['git merge --no-v feature', 'git merge --no-verify'],
+    ['git -c alias.h=\'merge --no-verify\' h feature', 'git merge --no-verify'],
     // A hook-bypass commit does not hide a destructive command later in the same line: the second detector reads the commit, the search goes on.
     ['git commit -n -m x && git reset --hard', 'git reset --hard'],
     // A commit option word that does not decode may be the flag: refused with its own label, as the flag itself is.
@@ -993,6 +1015,21 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).not.toContain('destroys or publishes');
   });
 
+  it('refuses a hook bypass by config with a message to run the command without the setting', async () => {
+    const result = await runHook('git -c core.hooksPath=/dev/null status', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git hook bypass by config (core.hooksPath)"');
+    expect(result.stderr).toContain('Run the command without a core.hooksPath setting');
+    expect(result.stderr).not.toContain('destroys or publishes');
+  });
+
+  it('refuses a merge with --no-verify with a message to run the merge without the flag', async () => {
+    const result = await runHook('git merge --no-verify feature', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git merge --no-verify"');
+    expect(result.stderr).toContain('Run the merge without --no-verify');
+  });
+
   // Forty substitutions nested in unquoted here-document bodies, each with an assignment of its own: the innermost git commit -n is read, and the guard answers
   // within the hook's time limit (hooks/hooks.json: 20 s for git-guardrails.mjs). The commit label is decided by the second detector, which reads the whole text
   // once: parsedSubcommands collects the substitutions of every unquoted body from that one parse, so git commit -n is found in the loop over the subcommands,
@@ -1106,6 +1143,21 @@ describe('git-guardrails hook', () => {
     'git -c user.name=x lfs pull',
     'GIT_CONFIG_PARAMETERS="\'user.name\'=\'x\'" git lfs pull',
     'git -c alias.log=\'reset --hard\' log',
+    // Config settings that are not core.hooksPath pass, as -c, --config-env and GIT_CONFIG_* settings; a name the guard cannot read is refused only where
+    // its readable start may be core.hooksPath, so alias.$N passes.
+    'git -c user.name=agent commit -m msg',
+    'git -c user.email=agent@example.invalid -c user.name=agent merge feature',
+    'git --config-env=user.name=GIT_USER commit -m msg',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=agent git commit -m msg',
+    'GIT_CONFIG_PARAMETERS="\'user.name=agent\'" git commit -m msg',
+    'git -c core.hooksPathX=/dev/null status',
+    'git -c "alias.$N=x" commit -m msg',
+    // A merge that names no --no-verify, or whose --no-verify is the value of an option (-m "--no-verify" is a message), or is -n (--no-stat), passes.
+    'git merge feature',
+    'git merge --no-ff feature',
+    'git merge -n feature',
+    'git merge -m "--no-verify" feature',
+    'git merge --no-verify-signatures feature',
     // The contrasts of the earlier assignments: the alias they define is not destructive, or the git command does not run it.
     'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=\'log --oneline\'; find . -exec git l \\;',
     'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\'; find . -exec git status \\;',

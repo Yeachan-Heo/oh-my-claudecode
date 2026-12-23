@@ -73,6 +73,8 @@ const LABELS = {
   checkout: 'git checkout . (working-tree discard)',
   restore: 'git restore . (working-tree discard)',
   commit: 'git commit --no-verify',
+  merge: 'git merge --no-verify',
+  hookConfig: 'git hook bypass by config (core.hooksPath)',
   omcRollback: 'omc checkpoint rollback --force',
   omcUndo: 'omc undo',
 };
@@ -137,13 +139,24 @@ const REPLACEMENT_LONG = ['replace', 'rpl', 'er', 'extensionreplace', 'bnr', 'ba
 
 const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 
+// What a refused hook bypass runs instead: the same command without the bypass.
+function hookAdvice(label) {
+  if (label === LABELS.hookConfig) {
+    return 'Run the command without a core.hooksPath setting (-c, --config-env or GIT_CONFIG_*): the guard blocks skipping the hooks, not the command.';
+  }
+  if (label === LABELS.merge || label === MERGE_UNDECODED_LABEL) {
+    return 'Run the merge without --no-verify: the guard blocks skipping the hooks, not the merge.';
+  }
+  return 'Run the commit without --no-verify or -n: the guard blocks skipping the hooks, not the commit.';
+}
+
 function guardMessage(label, activeMode) {
-  // A commit label is a hook bypass, not a destructive operation: the commit runs without the flag.
-  if (COMMIT_LABELS.has(label)) {
+  // A hook-bypass label is not a destructive operation: the command runs with its hooks.
+  if (HOOK_LABELS.has(label)) {
     return [
       `Git guardrail: blocked "${label}".`,
-      'You do not have authority to skip the commit hooks. Run the commit without --no-verify or -n: the guard blocks skipping the hooks, not the commit.',
-      'Run git commit as its own command, not through xargs: under xargs the input can add the flag, and the guard does not read that input.',
+      `You do not have authority to skip the git hooks. ${hookAdvice(label)}`,
+      'Run it as its own command, not through xargs: under xargs the input can add the flag or the setting, and the guard does not read that input.',
     ].join('\n');
   }
   const lines = [
@@ -898,7 +911,7 @@ function expandGitAliases(tokens, assigned, depth = 0) {
   // A builtin, or a dashed command that git ships, runs in place of an alias of its name: the words are read as written.
   if (runsBeforeAlias(invocation.subcommand)) return [tokens];
   // A setting this guard cannot read, or a config write or source of this command (CONFIG_WRITTEN), may define the subcommand as an alias: refused.
-  if (assigned.has(CONFIG_WRITTEN) || unreadableConfig(invocation, assigned)) return [tokens, unknownAlias(tokens, invocation)];
+  if (assigned.has(CONFIG_WRITTEN) || unreadableConfig(invocation, assigned)) return [unknownAlias(tokens, invocation)];
   const aliases = aliasValues(invocation, assigned);
   const values = aliases.get(invocation.subcommand.toLowerCase());
   if (values === undefined) return [tokens];
@@ -1207,12 +1220,14 @@ const COMMIT_VALUE_OPTIONS = new Set([
 const COMMIT_VALUE_LETTERS = 'mFCct';
 // A git commit whose option words do not decode: one of them may be the hook-bypass flag (commitLabel).
 const COMMIT_UNDECODED_LABEL = 'git commit with an ambiguous ANSI-C word to inspect';
-// git commit is checked only when OMC_GIT_GUARDRAILS=1 is set, and that is the only switch that blocks it: without it no commit label is
-// computed, so the search for the first destructive label goes on to the later commands of the line (an unattended mode blocks those).
-// Read once: the hook runs as one process per call.
-const COMMIT_CHECKS = process.env.OMC_GIT_GUARDRAILS === '1';
-// The labels of git commit. A commit is never snapshotted: it discards no work.
-const COMMIT_LABELS = new Set([LABELS.commit, COMMIT_UNDECODED_LABEL]);
+// The hook bypasses (git commit and git merge without their hooks, a core.hooksPath setting) are checked only when OMC_GIT_GUARDRAILS=1 is set, and that
+// is the only switch that blocks them: without it no hook label is computed, so the search for the first destructive label goes on to the later commands
+// of the line (an unattended mode blocks those). Read once: the hook runs as one process per call.
+const HOOK_CHECKS = process.env.OMC_GIT_GUARDRAILS === '1';
+// The labels of a merge with its undecoded word (mergeLabel).
+const MERGE_UNDECODED_LABEL = 'git merge with an ambiguous ANSI-C word to inspect';
+// The labels of a hook bypass. It discards no work, so it is never snapshotted.
+const HOOK_LABELS = new Set([LABELS.commit, COMMIT_UNDECODED_LABEL, LABELS.merge, MERGE_UNDECODED_LABEL, LABELS.hookConfig]);
 
 // A word of git commit that holds an ANSI-C part which does not decode. The letters before that part are read: -m, -am and --message= take the rest of
 // the word as the message, so the word is not the flag (null). A flag letter read before the part is the flag. Otherwise the word cannot be read.
@@ -1232,7 +1247,7 @@ function undecodedCommitArg(arg) {
 // The hook-bypass flag of git commit among its options (before --): --no-verify, any unambiguous prefix of it from --no-v, or -n, also in a short cluster
 // before a value letter (-an, -nm). -mn is -m with the value n, not the flag. Under xargs the input can add the flag, so any commit is refused.
 function commitLabel(args, xargs) {
-  if (!COMMIT_CHECKS) return null;
+  if (!HOOK_CHECKS) return null;
   if (xargs) return LABELS.commit;
   for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
     const arg = args[index];
@@ -1256,6 +1271,69 @@ function commitLabel(args, xargs) {
         break;
       }
       if (letter === 'u' || letter === 'S') break;
+    }
+  }
+  return null;
+}
+
+// The hook-bypass flag of git merge among its options (before --): --no-verify or any unambiguous prefix of it from --no-v. Merge's -n is --no-stat,
+// not the flag. A value option takes the next word, so -m "--no-verify" is a message. Under xargs the input can add the flag, so any merge is refused.
+const MERGE_VALUE_OPTIONS = new Set(['--message', '--strategy', '--strategy-option', '--into-name', '--cleanup']);
+const MERGE_VALUE_LETTERS = 'FmsX';
+function mergeLabel(args, xargs) {
+  if (!HOOK_CHECKS) return null;
+  if (xargs) return LABELS.merge;
+  for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
+    const arg = args[index];
+    if (arg.includes(UNDECODED) && (arg.startsWith('-') || arg.startsWith(UNDECODED))) return MERGE_UNDECODED_LABEL;
+    if (arg.length >= 6 && '--no-verify'.startsWith(arg)) return LABELS.merge;
+    if (MERGE_VALUE_OPTIONS.has(arg)) {
+      index += 1;
+      continue;
+    }
+    if (!/^-[^-]+$/.test(arg)) continue;
+    for (let i = 1; i < arg.length; i += 1) {
+      const letter = arg[i];
+      if (MERGE_VALUE_LETTERS.includes(letter)) {
+        if (i === arg.length - 1) index += 1;
+        break;
+      }
+      if (letter === 'S') break;
+    }
+  }
+  return null;
+}
+
+// The name of a setting: the text before its '=', or the whole text when it has none.
+const settingName = (text) => (text.includes('=') ? text.slice(0, text.indexOf('=')) : text);
+// The characters a shell may change in a name before git reads it: a $, a backtick, a brace (brace expansion), or an undecoded word.
+const UNREADABLE_NAME_CHARS = new Set(['$', '`', '{', '}', UNDECODED]);
+const HOOKS_PATH_NAME = 'core.hookspath';
+// Whether a config name may be core.hooksPath (git reads a name without case). A name the guard reads in full is compared. A name a shell may change is
+// suspect when its readable start may still be core.hooksPath (core.$X, $X); a name whose readable start already differs (alias.$N) is not.
+function hooksPathName(name) {
+  const end = name.split('').findIndex((c) => UNREADABLE_NAME_CHARS.has(c));
+  if (end === -1) return name.toLowerCase() === HOOKS_PATH_NAME;
+  return HOOKS_PATH_NAME.startsWith(name.slice(0, end).toLowerCase());
+}
+
+// A -c, --config-env or GIT_CONFIG_* setting that names core.hooksPath skips the hooks of the command. It is refused whatever the subcommand is, since a
+// hook runs for several of them. The names are read as written: a -c or --config-env setting, each GIT_CONFIG_KEY_n the text assigns, and each entry of
+// GIT_CONFIG_PARAMETERS. A GIT_CONFIG_PARAMETERS value the guard cannot split is refused when it names core.hooksPath or holds a word that may change.
+function hookConfigLabel(invocation, assigned) {
+  if (!HOOK_CHECKS) return null;
+  for (const { setting, env } of invocation.configs) {
+    if (hooksPathName(settingName(setting ?? env))) return LABELS.hookConfig;
+  }
+  for (const [name, keys] of assigned) {
+    if (/^GIT_CONFIG_KEY_\d+$/.test(name) && keys.some(hooksPathName)) return LABELS.hookConfig;
+  }
+  for (const value of assigned.get('GIT_CONFIG_PARAMETERS') ?? []) {
+    const items = configParameterItems(value);
+    if (items === null) {
+      if (/hookspath/i.test(value) || /[$`]/.test(value) || value.includes(UNDECODED)) return LABELS.hookConfig;
+    } else if (items.some((item) => hooksPathName(settingName(item)))) {
+      return LABELS.hookConfig;
     }
   }
   return null;
@@ -1329,6 +1407,8 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
   const invocation = gitInvocation(tokens, inherited);
   if (!invocation) return null;
   if (invocation.label) return invocation.label;
+  const configLabel = hookConfigLabel(invocation, inherited);
+  if (configLabel) return configLabel;
 
   const { subcommand, args, xargs, plain } = invocation;
   // Under xargs a word of the input completes these subcommands into the destructive form, so the form is refused whatever the static words are.
@@ -1352,6 +1432,7 @@ function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
   }
 
   if (subcommand === 'commit') return commitLabel(args, xargs);
+  if (subcommand === 'merge') return mergeLabel(args, xargs);
 
   if (subcommand === 'reset') {
     const options = optionsBeforeSeparator(args, [], RESET_LONGS);
@@ -1456,9 +1537,9 @@ function destructiveCommandLabel(command, cwd) {
         }
         // Only the words as written are a command of the command line: the command an alias expands to is not exempt under the team PR flow.
         const label = destructiveLabel(tokens, own, index < topLevel && tokens === commands[index]);
-        // A commit label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
+        // A hook-bypass label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
         // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
-        if (label && !COMMIT_LABELS.has(label)) {
+        if (label && !HOOK_LABELS.has(label)) {
           return index < topLevel
             ? destructiveTarget(label, tokens, location)
             : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
@@ -1860,7 +1941,7 @@ async function main() {
   }
   // A push and a commit are never snapshotted: neither discards work (a push publishes history, a commit records the index).
   const snapshot =
-    preserve === 'off' || label === LABELS.push || COMMIT_LABELS.has(label) ? null : snapshotTarget(target, directory, label === LABELS.clean);
+    preserve === 'off' || label === LABELS.push || HOOK_LABELS.has(label) ? null : snapshotTarget(target, directory, label === LABELS.clean);
   const incomplete = snapshot !== null && !snapshot.snapshotComplete ? snapshot.incompleteReasons.join(', ') : null;
   if (preserve === 'require' && incomplete !== null) {
     process.stderr.write(
