@@ -1,4 +1,4 @@
-import { closeSync, fchmodSync, fstatSync, openSync, writeFileSync } from 'fs';
+import { closeSync, fchmodSync, fstatSync, ftruncateSync, openSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
 import { exportTurns, toMarkdown } from '../../features/session-history-search/export.js';
 import {
@@ -36,10 +36,14 @@ export async function sessionExportCommand(
     const path = resolve(options.out);
     let fd: number | undefined;
     try {
-      fd = openSync(path, options.force === true ? 'w' : 'wx', 0o600);
+      // 'a' does not truncate: an existing file keeps its old text until the mode is set, so a failed mode change leaves it intact.
+      fd = openSync(path, options.force === true ? 'a' : 'wx', 0o600);
+      const regular = fstatSync(fd).isFile();
       // The export holds the conversation: the file ends with mode 0600, also when it already existed. The mode is set on the
       // descriptor the text is written to, never on the path; a special file (not a regular file) keeps its mode.
-      if (fstatSync(fd).isFile()) fchmodSync(fd, 0o600);
+      if (regular) fchmodSync(fd, 0o600);
+      // Only now the old text goes. Writes on 'a' land at the end, which is the start of an empty file.
+      if (regular) ftruncateSync(fd, 0);
       writeFileSync(fd, text);
     } catch (error) {
       if (error instanceof Error && 'code' in error && error.code === 'EEXIST') {

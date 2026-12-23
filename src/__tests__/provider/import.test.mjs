@@ -3,7 +3,7 @@
 // Covers the gate, the refusals (keys in the input, private addresses, unsupported protocols), the preview and consent, and the write
 // with a backup and a rollback when the written profile does not load.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { createRequire } from 'node:module';
 import { ReadableStream } from 'node:stream/web';
@@ -26,6 +26,27 @@ const EXISTING = [
   '      "baseUrl": "https://a.example.test/anthropic",',
   '      "apiKey": { "env": "A_KEY" },',
   '      "models": { "opus": { "id": "a-big" }, "sonnet": { "id": "a-mid" } }',
+  '    }',
+  '  }',
+  '}',
+  '',
+].join('\n');
+
+// Profile "a" falls back to "example-ai", which therefore needs accountPool.enabled true; a --replace of "example-ai" without the pool breaks "a".
+const FALLBACK_CHAIN = [
+  '{',
+  '  "profiles": {',
+  '    "a": {',
+  '      "baseUrl": "https://a.example.test/anthropic",',
+  '      "apiKey": { "env": "A_KEY" },',
+  '      "models": { "opus": { "id": "a-big" }, "sonnet": { "id": "a-mid" } },',
+  '      "accountPool": { "enabled": true, "fallbackProfile": "example-ai" }',
+  '    },',
+  '    "example-ai": {',
+  '      "baseUrl": "https://api.example.test/anthropic",',
+  '      "apiKey": { "env": "EXAMPLE_KEY" },',
+  '      "models": { "opus": { "id": "ex-big" }, "sonnet": { "id": "ex-mid" } },',
+  '      "accountPool": { "enabled": true }',
   '    }',
   '  }',
   '}',
@@ -315,6 +336,39 @@ describe.skipIf(process.platform === 'win32')('provider import', () => {
     const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env });
     expect(result.code).toBe(2);
     expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('a --replace that breaks a profile which loaded before (its fallback names the replaced one) is rolled back: the file is restored and the exit is 2', async () => {
+    const s = setup('fallback', FALLBACK_CHAIN);
+    expect(() => loadProfile(s.env, { name: 'a' })).not.toThrow();
+    const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes', '--replace'], { env: s.env });
+    expect(result.code, result.all).toBe(2);
+    expect(result.all).toContain('a profile does not load after the write');
+    expect(readFileSync(s.file, 'utf8')).toBe(FALLBACK_CHAIN);
+  });
+
+  it('writes through a symbolic link: the link stays, the file it points to gets the profile and the backup', async () => {
+    const s = setup('symlink');
+    const target = join(s.dir, 'real-providers.jsonc');
+    writeFileSync(target, EXISTING, { mode: 0o600 });
+    symlinkSync(target, s.file);
+    const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env: s.env });
+    expect(result.code, result.all).toBe(0);
+    expect(lstatSync(s.file).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(s.file)).toBe(target);
+    expect(parsed(target).profiles['example-ai'].models.sonnet.id).toBe('ex-mid');
+    expect(statSync(target).mode & 0o777).toBe(0o600);
+    expect(readFileSync(`${target}.bak`, 'utf8')).toBe(EXISTING);
+    expect(() => loadProfile(s.env, { name: 'example-ai' })).not.toThrow();
+  });
+
+  it('refuses a dangling symbolic link: exit 2, and the link is left as it is', async () => {
+    const s = setup('dangling');
+    symlinkSync(join(s.dir, 'missing.jsonc'), s.file);
+    const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env: s.env });
+    expect(result.code).toBe(2);
+    expect(result.all).toContain('dangling symbolic link');
+    expect(lstatSync(s.file).isSymbolicLink()).toBe(true);
   });
 
   it('refuses a control or format character in the address or the models, and a base_url that is not ASCII: the preview is not overwritten, nothing is written', async () => {

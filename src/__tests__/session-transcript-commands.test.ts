@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { execFileSync } from 'child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, fchmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
@@ -9,6 +9,12 @@ import { sessionTurnsCommand } from '../cli/commands/session-turns.js';
 import { sessionUsageCommand } from '../cli/commands/session-usage.js';
 import { sessionCompareCommand } from '../cli/commands/session-compare.js';
 import { sessionExportCommand } from '../cli/commands/session-export.js';
+
+// fchmodSync is a spy that runs the real call; one test makes it fail to check that --force keeps the old file.
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return { ...actual, fchmodSync: vi.fn(actual.fchmodSync) };
+});
 
 const SESSION = 'session-a';
 const repoRoot = process.cwd();
@@ -505,7 +511,7 @@ describe('omc session turns and timeline rows', () => {
       resultRow(SESSION, '2026-03-09T10:00:02.000Z', 't1', 'a.ts'),
       {
         type: 'user', sessionId: SESSION, cwd: repoRoot, timestamp: '2026-03-09T10:00:03.000Z',
-        origin: { kind: 'task-notification' }, message: { role: 'user', content: '<task-notification>agent finished</task-notification>' },
+        origin: { kind: 'task-notification' }, message: { role: 'user', content: 'agent finished' },
       },
       assistant(SESSION, '2026-03-09T10:00:04.000Z', 'm2', [toolUse('t2', 'Read', { file_path: 'a.ts' })]),
     ]);
@@ -550,6 +556,21 @@ describe('omc session turns and timeline rows', () => {
 });
 
 describe('omc session export', () => {
+  it('--force keeps the old file text when the mode of the file cannot be set', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());
+    const out = join(root, 'export.md');
+    writeFileSync(out, 'OLD-EXPORT-TEXT', { mode: 0o600 });
+    vi.mocked(fchmodSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+    });
+    const logger = newLogger();
+
+    const code = await sessionExportCommand(SESSION, { workingDirectory: repoRoot, out, force: true }, logger);
+
+    expect(code).toBe(1);
+    expect(readFileSync(out, 'utf8')).toBe('OLD-EXPORT-TEXT');
+  });
+
   it('writes markdown with one heading per turn, no thinking text and tool results cut at 2000 characters', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), exportRows());
     const logger = newLogger();

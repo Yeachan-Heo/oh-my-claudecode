@@ -617,6 +617,20 @@ describe('session audit bundle', () => {
     expect(textOf(bundle.taskNotifications[0].text)).toContain('Background agent finished.');
   });
 
+  it('takes a task notification from its origin alone: a record without the envelope is evidence, not a user request', () => {
+    const sid = 'sess-notify-origin';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Pierwsza prosba.' } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(2), origin: { kind: 'task-notification' }, message: { role: 'user', content: 'Background agent finished without an envelope.' } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: 'Druga prosba.' } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-notify-origin') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(bundle.userRequests.map((q) => textOf(q.text))).toEqual(['Pierwsza prosba.', 'Druga prosba.']);
+    expect(bundle.taskNotifications.map((n) => textOf(n.text))).toEqual(['Background agent finished without an envelope.']);
+  });
+
   it('does not take the compact summary or a meta record for a user request', () => {
     const sid = 'sess-compact';
     writeSessionTranscript(sid, [
