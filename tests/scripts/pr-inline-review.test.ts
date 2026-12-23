@@ -820,6 +820,15 @@ describe('pr-inline-review: one-word working-tree root', () => {
     expect(body).toContain('Reproduction: `gcc -Iinclude src/app/a.c`');
     expect(body).toContain('Actual: src/a.ts failed');
   });
+
+  it('a one-word root standing alone is not cut outside a path: GET /app 404 stays', async () => {
+    const harness = track(setup({ findings: [{ ...BLOCKER, command: 'ls /app', actualOutput: 'GET /app 404' }] }));
+    const trial = await run(harness, [], { cwd: '/app' });
+    expect(trial.code, trial.stderr).toBe(0);
+    const body = (JSON.parse(trial.stdout) as { payload: { comments: { body: string }[] } }).payload.comments[0].body;
+    expect(body).toContain('Reproduction: `ls /app`');
+    expect(body).toContain('Actual: GET /app 404');
+  });
 });
 
 describe('pr-inline-review: local root glued to a flag or a colour code', () => {
@@ -833,11 +842,22 @@ describe('pr-inline-review: local root glued to a flag or a colour code', () => 
     return (JSON.parse(trial.stdout) as { payload: { comments: { body: string }[] } }).payload.comments[0].body;
   }
 
-  it('a root at the end of a command or output, or before a dot that ends a sentence, is cut too', async () => {
-    const body = await bodyOf(`cd ${root}; make`, `read ${root}.`);
-    expect(body).toContain('Reproduction: `cd ; make`');
-    expect(body).toContain('Actual: read .');
+  it('a root standing alone becomes `.`, also at the end of a text or before a sentence dot', async () => {
+    const body = await bodyOf(`cd ${root} && rm -rf build`, `read ${root}.`);
+    expect(body).toContain('Reproduction: `cd . && rm -rf build`');
+    // The sentence dot after the root stays, so the output reads `..` where the root stood.
+    expect(body).toContain('Actual: read ..');
     expect(body).not.toContain(root);
+  });
+
+  it('a name that goes on after the root is another name: @, ~, _, -, a digit and a letter stay', async () => {
+    const names = ['@fix/a', '~/b', '_x/c', '-old/d', '1/e', 'é/f'];
+    const body = await bodyOf(
+      `ls ${names.map((name) => root + name).join(' ')}`,
+      `read ${root}é/g`,
+    );
+    for (const name of names) expect(body).toContain(root + name);
+    expect(body).toContain(`Actual: read ${root}é/g`);
   });
 
   it('-I directly before the root is cut: -I<root>/include publishes as -Iinclude', async () => {

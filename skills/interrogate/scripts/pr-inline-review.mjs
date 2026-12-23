@@ -319,15 +319,24 @@ function relativeToRoot(cwd, path) {
 // Free text (a command, an output) loses the working-tree prefix, which may be written with either separator.
 // A one-word root such as /app is a common name, so it is cut only where a whole path starts (src/app/ stays) or right after
 // a short flag (-I/app/include). A longer root is cut wherever it occurs, so a flag (-I/home/..), a colour code (ESC[31m/home/..)
-// or a drive after a flag (-IC:\Users\..) cannot keep the local root in published text. A root also ends at the end of a name:
-// the end of text, a space, a quote or a sentence dot (`read /home/a/proj.`) is cut too; `proj-old` and `proj.ts` are not the root.
+// or a drive after a flag (-IC:\Users\..) cannot keep the local root in published text.
+// A root followed by a separator goes; a root standing alone becomes `.`. A name that goes on after the root (a letter, a digit,
+// `_`, `-`, `@`, `~`, or `.` before a word) is another name: `proj-old`, `proj@fix` and `proj.ts` are not the root. A root at the
+// end of a text, before a space, a quote or a sentence dot (`read /home/a/proj.`), is cut too.
 function stripRoot(text, cwd) {
   const root = rootPrefix(cwd);
   if (root.length <= 1) return text;
   const segments = root.slice(0, -1).split('/');
   const body = segments.map(escapeRegExp).join('[\\\\/]');
-  const boundary = segments.filter(Boolean).length === 1 ? '(?:(?<![\\w.-])|(?<=(?:^|[\\s"\'=(])-[A-Za-z]{1,2}))' : '';
-  return text.replace(new RegExp(`${boundary}${body}(?:[\\\\/]|(?![\\w-]|\\.\\w))`, process.platform === 'win32' ? 'gi' : 'g'), '');
+  const separator = '[\\\\/]';
+  const end = '(?![\\p{L}\\p{N}_@~-]|\\.\\w)';
+  const pattern =
+    segments.filter(Boolean).length === 1
+      ? `(?:(?<![\\w.-])${body}${separator}|(?<=(?:^|[\\s"'=(])-[A-Za-z]{1,2})${body}(?:${separator}|${end}))`
+      : `${body}(?:${separator}|${end})`;
+  return text.replace(new RegExp(pattern, process.platform === 'win32' ? 'giu' : 'gu'), (match) =>
+    /[/\\]$/.test(match) ? '' : '.',
+  );
 }
 
 function escapeRegExp(text) {
