@@ -28,7 +28,9 @@ describe('mcp-call skill', () => {
     expect(body.indexOf('omc mcp call')).toBeLessThan(body.indexOf('command -v mcporter'));
     expect(body).toContain('command -v mcporter');
     expect(body).toContain('mcporter auth');
-    expect(body).toContain('claude mcp login');
+    expect(body).toContain('keeps no OAuth tokens');
+    expect(body).toContain('make the call from a Claude Code session');
+    expect(body).not.toContain('claude mcp login');
   });
 
   it('never installs mcporter itself; the install command appears only as a line for the user', () => {

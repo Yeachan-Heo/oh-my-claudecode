@@ -141,6 +141,7 @@ export function startContainer(options: {
   const name = `omc-verify-${context.pr}-${basename(context.roundDir)}`;
   const [subcommand, ...rest] = buildContainerRunArgv({
     name,
+    runtime,
     image,
     workspace: join(context.roundDir, 'clone'),
     envNames: FORWARDED_ENV,
@@ -149,6 +150,7 @@ export function startContainer(options: {
     maskGit: false,
     uid: options.uid,
     gid: options.gid,
+    tty: false,
     providerArgv: ['sleep', 'infinity'],
   });
   // Detached: a foreground `run` holds this call until the container ends, and the sleeping container never ends.
