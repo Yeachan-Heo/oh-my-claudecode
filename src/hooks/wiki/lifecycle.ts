@@ -506,6 +506,12 @@ function merge(
   effects.push({ kind: 'archive', filename: other.filename, sha256: sha256Hex(bytes), revision });
 }
 
+/** True when two versions have the same frontmatter and content; the revision and the update time do not count. */
+function sameVersion(a: Pick<WikiPage, 'frontmatter' | 'content'>, b: Pick<WikiPage, 'frontmatter' | 'content'>): boolean {
+  const withoutVersion = (page: Pick<WikiPage, 'frontmatter'>) => canonical({ ...page.frontmatter, updated: undefined, revision: undefined });
+  return withoutVersion(a) === withoutVersion(b) && a.content.trim() === b.content.trim();
+}
+
 /** True when the last history row of a page was written by this undo request. */
 function wroteByUndo(wikiDir: string, filename: string, undoRequestId: string): boolean {
   const rows = readHistoryRows(wikiDir, filename);
@@ -540,7 +546,7 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
       if (restoredExists) {
         // An undo that stopped after it wrote the page back finds the same content here; another page of that name is a refusal.
         const current = readPage(root, effect.filename);
-        if (!current || current.content.trim() !== page.content.trim()) {
+        if (!current || !sameVersion(current, page)) {
           throw new Error(`a page named ${effect.filename} exists; undo refused`);
         }
       }

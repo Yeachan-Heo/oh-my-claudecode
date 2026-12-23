@@ -668,6 +668,28 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(readPage(tempDir, 'southeast-university.md')?.content).toContain('second text');
   });
 
+  it('refuses to undo a merge onto another page of that name that has the same content and other tags', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-foreign',
+      reason: 'same university',
+    });
+    seed('southeast-university.md', 'Southeast University', 'The same university.', { tags: ['other'] });
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-foreign',
+      requestId: 'req-undo-foreign',
+      reason: 'merged by mistake',
+    })).toThrow(/a page named southeast-university\.md exists; undo refused/);
+    expect(readPage(tempDir, 'southeast-university.md')?.frontmatter.tags).toEqual(['other']);
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(true);
+  });
+
   it('deletes a page that an undo of its merge put back, with its whole history', () => {
     seed('seu.md', 'seu', 'SEU is a university.');
     seed('southeast-university.md', 'Southeast University', 'first text');
