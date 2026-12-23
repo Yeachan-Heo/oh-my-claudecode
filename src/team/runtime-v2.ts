@@ -2319,7 +2319,7 @@ async function spawnV2Worker(
     );
   }
 
-  const envVars = {
+  const envVars: Record<string, string> = {
     ...getModelWorkerEnv(
       opts.teamName,
       opts.workerName,
@@ -3549,7 +3549,7 @@ export async function buildRecoveryPaneContext(
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
   const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
-  const providerEnv = {
+  const providerEnv: Record<string, string> = {
     ...getModelWorkerEnv(
       input.teamName,
       sagaInput.workerName,
