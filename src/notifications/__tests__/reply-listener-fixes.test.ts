@@ -311,7 +311,7 @@ function startDaemonInbound(
   registerFakeChat();
   fakeChatStarted.handler = undefined;
   startAdapterInbound(config, state, new RateLimiter(100), new AbortController().signal, () => {});
-  const onMessage = fakeChatStarted.handler;
+  const onMessage = fakeChatStarted.handler as InboundHandler | undefined;
   if (onMessage === undefined) throw new Error("the fake adapter did not start its inbound loop");
   return async (message) => (await onMessage(message)) as InboundDisposition;
 }
