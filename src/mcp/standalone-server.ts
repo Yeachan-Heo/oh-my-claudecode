@@ -286,6 +286,8 @@ async function main() {
         stateDir: getGlobalOmcStatePath('mcp-tasks'),
         taskContext: pythonTaskContext,
       },
+    }, {
+      onerror: (error: Error) => console.error(`OMC MCP transport error: ${error.message}`),
     });
     if (sshGroupEnabled) {
       onSshHostsChanged(() => sdk2?.notifyToolListChanged());
