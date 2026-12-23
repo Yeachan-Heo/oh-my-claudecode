@@ -7,7 +7,7 @@
  * The text it reads goes in the untrusted-content envelope (frameUntrusted).
  */
 
-import { spawn, type ChildProcess } from 'child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -60,7 +60,7 @@ export function runIsolatedClaude(options: IsolatedClaudeOptions): Promise<strin
     // mkdtemp picks a fresh random name and creates it with mode 0700, so no other user can pre-create or write into it.
     const dir = mkdtempSync(join(tmpdir(), 'omc-isolated-claude-'));
     const removeDir = (): void => rmSync(dir, { recursive: true, force: true });
-    let child: ChildProcess;
+    let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn('claude', args, {
         cwd: dir,
