@@ -47,7 +47,6 @@ function cursor(): number {
 
 /** The mailbox state directory the poll gets: the threads live in it. */
 const mailboxDir = (): string => join(omcRoot, 'mailbox');
-}
 
 function mail(extraHeaders: string): string {
   return `From: ${SENDER}\r\nSubject: hi\r\nMessage-ID: <m@example.org>\r\n${extraHeaders}\r\nhello\r\n`;
