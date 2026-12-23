@@ -139,10 +139,11 @@ Fires when a new session begins.
 | Script | Matcher | Role | Timeout |
 |--------|---------|------|---------|
 | `session-start.mjs` | `*` | Session initialization, state restoration, project memory rescan and summary, wiki index, run advisories | 5s |
+| `beads-prime.mjs` | `*` | Beads task-memory context: `bd prime` output for `taskTool: beads`, static instructions for `beads-rust`, the `.beads/` hint with `OMC_BEADS_DETECT=1`; optional `bd` install in web sessions with `OMC_BEADS_WEB_INSTALL=1` | 10s |
 | `setup-init.mjs` | `init` | Initial setup wizard | 30s |
 | `setup-maintenance.mjs` | `maintenance` | Maintenance tasks | 60s |
 
-The `init` and `maintenance` matchers only run in special cases. For normal session starts, only `session-start.mjs` (matcher `*`) executes.
+The `init` and `maintenance` matchers only run in special cases. For normal session starts, `session-start.mjs` and `beads-prime.mjs` (matcher `*`) execute.
 
 ### PreToolUse
 
@@ -291,13 +292,14 @@ Retention keeps a record while one of two floors protects it: the newest `OMC_TA
 
 `omc tasks events tail [--since N] [--limit N] [--follow] [--exit-on-stdin-eof]` prints the records after a checkpoint, `export [file]` writes them after `--since N` (default 0), and `serve [--port N]` serves them on 127.0.0.1 (port 0 picks a free one). A checkpoint below the oldest retained record is refused with `events_journal_truncated` on stderr and exit code 2, which names the window; a pruned journal is never handed over as if it were whole. A record missing from the middle of the journal is refused with `events_journal_hole` on stderr and exit code 2 (`tail` prints the records before it first). A missing newest record is the same hole: a number at or below the head with no record after it. A checkpoint right before a hole is refused as `events_journal_truncated`, not as a hole, with `floor` the number after the hole (`head + 1` when no record follows it); a reader that takes that loss reads from `since=floor-1`, the number before the first record left. A number above the head that is not on disk yet only ends the read before it. With the switch off the `events` subcommands exit 1 with `events_journal_disabled`.
 
-`omc tasks events serve` (on `127.0.0.1` only) answers `GET` requests and no others (405 `method_not_allowed`). A request is served only when its `Host` is `127.0.0.1:<port>` or `localhost:<port>` and it carries no `Origin` header; otherwise it gets 403 (`forbidden_host`, `forbidden_origin`). Two paths:
+`omc tasks events serve` (on `127.0.0.1` only) answers `GET` requests and no others (405 `method_not_allowed`). A request is served only when its `Host` is `127.0.0.1:<port>` or `localhost:<port>` and it carries no `Origin` header; otherwise it gets 403 (`forbidden_host`, `forbidden_origin`), so a web page cannot read the journal even when it rebinds a name to the loopback address. A port forwarded under another Host name (an SSH tunnel or a container port map) is refused by the same rule. Two paths:
 
 - `/v0/tasks/events?since=N&limit=M` returns `{"records": [...], "head": H}`: the records after the checkpoint `N` (required, a whole number of 0 or more), at most `M` of them (1 to 10000, default 1000). `head` is the highest number ever assigned.
 - `/v0/tasks/events:watch?since=N` opens a server-sent event stream of the same records. Each record is an `id: <seq>` line followed by its `data:` JSON, and a `: heartbeat` comment is sent every 20 seconds. A reconnecting client sends `Last-Event-ID: <seq>`, which takes the place of `since`. At most 48 streams are open; the 49th gets 503 `events_watch_saturated`. A stream whose checkpoint a prune passed gets one `event: truncated` event and is closed.
 
 A checkpoint below the oldest retained record is refused with 410 `events_journal_truncated`, with `floor` and `head` in the body. A checkpoint right before a hole gets the same 410, with `floor` the number after the hole. A page that reaches a hole returns the records before it; the next page, from the last of them, gets that 410. A `since`, `limit` or `Last-Event-ID` that is not a valid number gets 400 (`invalid_since`, `invalid_limit`, `invalid_last_event_id`). With the switch off both paths answer 409 `events_journal_disabled`.
 
+With `OMC_TASK_ADO=1` (and `OMC_TASK_LIST=1`) the main list of a session syncs with Azure DevOps work items: `omc tasks ado status|projects` show the connection, `omc tasks ado push|pull|sync` send and bring the tasks (`--dry-run`, `--pull-only`, `--push-only`, `--reconcile`, `--prefer-ado|--prefer-local|--prefer-newer`, and the `--area-path`, `--iteration-path`, `--types`, `--states` filters of the pull). The connection comes from `AZURE_DEVOPS_URL` or `AZURE_DEVOPS_ORG`, `AZURE_DEVOPS_PROJECT` or `AZURE_DEVOPS_PROJECTS`, and the token from `AZURE_DEVOPS_PAT` or the `pat` key of `~/.omc/ado.json` (mode 0600). A reconciliation scan runs every `reconcile_interval` syncs (default 10) and abandons the tasks of deleted work items; a sync with `--pull-only` or `--push-only` runs no scan and `--reconcile` is refused with either. The links to the work items are kept in `<state>/task-list/ado/<session>/main.links.json`; the token is never written there.
 
 #### Model Overlay (`scripts/model-overlay.mjs`)
 

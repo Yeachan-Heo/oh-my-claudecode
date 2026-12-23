@@ -34,7 +34,8 @@ export type HookEvent = (typeof HOOK_EVENTS)[number];
 
 /**
  * One declarative hook registration. `order` is the execution order within
- * its (event, matcher) group, mirroring hooks.json array position.
+ * its (event, matcher) pair: the position among hooks sharing that pair, in
+ * hooks.json array order.
  */
 export interface HookRegistryEntry {
   /** Stable identifier: `<event>:<matcher>:<entrypoint>[:<args>]`. */
@@ -42,7 +43,7 @@ export interface HookRegistryEntry {
   event: HookEvent;
   /** hooks.json matcher ('*', 'init', 'maintenance', 'Bash', ...). */
   matcher: string;
-  /** Execution order within the same event+matcher group (0-based). */
+  /** Position among the hooks sharing this event+matcher, in array order (0-based). */
   order: number;
   /** Position of the matcher group in hooks.json for this event (0-based); absent means 0. */
   groupIndex?: number;
