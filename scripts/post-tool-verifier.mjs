@@ -1627,6 +1627,8 @@ async function main() {
     // its output cannot be masked: data carries the notice in place of the output, so no sink receives it.
     const { literals: secretLiterals, notice: secretNotice, withheld: secretWithheld } = loadSecretLiterals(parsed.tool_input || parsed.toolInput);
     const data = secretWithheld ? withheldCallData(parsed, secretWithheld) : parsed;
+    // The TDD verdict reads the real result in memory; the files and the messages get `data` or `maskedData` only.
+    const realResponse = parsed.tool_response || parsed.toolOutput || '';
     const maskedData = maskedCallData(data, secretLiterals);
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
     if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, maskedData);
@@ -1826,7 +1828,7 @@ async function main() {
               backgroundLaunch = { taskId, command, outputPath };
             }
           } else {
-            const outcome = tddBashOutcome(rawResponse, clippedToolOutput);
+            const outcome = tddBashOutcome(realResponse, clippedToolOutput);
             if (!outcome.interrupted) fields = tddFieldsOfBash(command, { failed: outcome.failed, output: outcome.text });
           }
         } else if (isTaskOutputTool) {

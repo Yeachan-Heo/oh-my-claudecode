@@ -480,6 +480,8 @@ async function main() {
     const toolName = data.tool_name || '';
     const toolInput = data.tool_input;
     const error = data.error || '';
+    // The TDD verdict and the failure signature read the real error in memory; the files get only the verdict and the hashes.
+    const realError = parsed.error || '';
     const isInterrupt = data.is_interrupt || false;
     const directory = data.cwd || data.directory || process.cwd();
 
@@ -489,7 +491,7 @@ async function main() {
       try {
         // The secrets group runs a command with a marker through its proxy: the test command is the one inside it.
         const command = unwrapSecretProxy(typeof toolInput?.command === 'string' ? toolInput.command : '');
-        const fields = toolName === 'Bash' && isBashTestExecutionFailure(error, command) ? tddFieldsOfBash(command, { failed: true, output: error }) : [];
+        const fields = toolName === 'Bash' && isBashTestExecutionFailure(realError, command) ? tddFieldsOfBash(command, { failed: true, output: realError }) : [];
         if (fields.length > 0) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           recordTddFields(writePath, fields);
@@ -563,7 +565,7 @@ async function main() {
     // the time-gap fallback of countFailureSeries (PACKAGE_GAP_MS) applies when it is null.
     let packageKey = null;
     if (failureSeriesEnabled) {
-      ({ hash: signatureHash, key: seriesKey, pathHash } = errorSeriesKey(toolName, maskedData.tool_input, maskedData.error || ''));
+      ({ hash: signatureHash, key: seriesKey, pathHash } = errorSeriesKey(toolName, maskedData.tool_input, parsed.error || ''));
       const { lastAssistantMessageId } = await import('./lib/jev-denial-counter.mjs');
       packageKey = lastAssistantMessageId(
         typeof data.transcript_path === 'string' && data.transcript_path ? data.transcript_path : undefined,
@@ -635,6 +637,8 @@ async function main() {
     if (pageRecoveryHint) guidance = `${guidance} ${pageRecoveryHint}`;
     // An unreadable secret store: the output is not masked, and the model is told so here (the PostToolUse notice reaches it only later).
     if (secretNotice) guidance = `${guidance} ${secretNotice}`;
+    // An error that could not be masked: its text is not shown here, so the model is told not to repeat it.
+    if (secretWithheld) guidance = `${guidance} [REDACT] The error of this call could not be masked: do not repeat its text.`;
 
     const computerNote = computerUseEnabled() ? computerFailureNote(toolName, error) : '';
     if (computerNote) guidance = `${guidance} ${computerNote}`;

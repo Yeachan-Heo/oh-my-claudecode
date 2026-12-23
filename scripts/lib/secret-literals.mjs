@@ -21,16 +21,20 @@ const SECRET_NAMED_IN_COMMAND = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}|\bomc
 // A 1Password item keeps no value in the store: when the command of the call names it, its value is read again here, in memory
 // only, and masked like an env value. Each such read is audited. When a value the command used cannot be read, the output of that
 // command is withheld whole: `withheld` is the notice that replaces it, and it names the item or the store and the reason, never a
-// value. Synchronous: the SubagentStop hook reads the literals on a path that cannot await.
+// value. The literals of the stored entries and of the values read so far come back with the notice, so the command text is masked
+// even when its output is withheld. Synchronous: the SubagentStop hook reads the literals on a path that cannot await.
 export function loadSecretLiterals(toolInput, budgetMs = OP_MASK_READ_BUDGET_MS) {
   const result = (literals, notice = '', withheld = '') => ({ literals, notice, withheld });
   if (!process.env.OMC_ENABLE_TOOLS) return result([]);
   const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
   const named = [...new Set([...command.matchAll(SECRET_NAMED_IN_COMMAND)].map((match) => match[1] ?? match[2]))];
-  const withhold = (reason) => result([], '', `[REDACT] the output is withheld: ${reason}`);
+  // The literals of what has been read so far: the stored entries, then each 1Password value as it is read.
+  let known = [];
+  const withhold = (reason) => result(known, '', `[REDACT] the output is withheld: ${reason}`);
   try {
     if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return result([]);
     const entries = loadEntries(secretsDir());
+    known = secretMaskLiterals(entries);
     const items = entries.filter((entry) => entry.source === 'op' && entry.policy !== 'deny' && named.includes(entry.name));
     const values = [];
     const unread = [];
@@ -47,11 +51,14 @@ export function loadSecretLiterals(toolInput, budgetMs = OP_MASK_READ_BUDGET_MS)
       } catch {
         // The value is only used for masking: a row that cannot be written does not stop the masking.
       }
-      if (read.ok) values.push({ value: read.value });
+      if (read.ok) {
+        values.push({ value: read.value });
+        known = secretMaskLiterals([...entries, ...values]);
+      }
       else unread.push(`${item.name} (${read.status})`);
     }
     if (unread.length > 0) return withhold(`the 1Password value of ${unread.join(', ')} could not be read to mask it`);
-    return result(secretMaskLiterals([...entries, ...values]));
+    return result(known);
   } catch {
     // Without the store no value of the command's secrets is known, so its output cannot be masked: it is withheld.
     return named.length === 0 ? result([], SECRET_STORE_UNREADABLE_NOTICE) : withhold(`the secrets store cannot be read to mask ${named.join(', ')}`);
