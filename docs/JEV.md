@@ -773,6 +773,7 @@ Once the request budget is exhausted, all remaining points run heuristic twins.
 - The server tools read `CLAUDE_CODE_SESSION_ID` at their own start, so after `/clear` or a resume the server can hold the id of an off-record session: a new, unmarked session is then refused by the server. The hook cannot change that refusal (it has no channel to the server); the refusal fails closed.
 - Subagents inherit the off-record state of their main session: their hook calls carry the main session id, so the refusal applies to them. Team workers, sessions started by the launcher (`scripts/jev-session.mjs`) and `claude -p` have their own session ids: they are on record, and nothing passes the off-record state to them.
 - `ssh_exec` and the start of CLI workers through the team are not refused: they act like Bash on request.
+- The tuner reads no transcript of a marked session (`projectTranscriptFiles`), and the SessionStart tuner run does not start for one.
 - A session without an id is on record for the gates. For the compaction module a session without a readable id counts as off-record: the module passes it on without sending and writes no reason to its log.
 - `omc: on-record` removes the marker. The gates read only the current marker, so the work after it, including the Jev requests and the compaction that follow, covers the history of the off-record period.
 - The embedding provider is refused also for a loopback address (for example a local Ollama).

@@ -1571,6 +1571,15 @@ conflict_resolve(path="src/app.ts", block=2, hash="b04d7e11", content="@ours\n@t
 ```
 
 ---
+## Meetings
+
+### Tool
+
+The `meetings` tool is in the `meetings` opt-in group. It is registered only with `OMC_ENABLE_TOOLS` naming `meetings` and `OMC_MEETINGS=1`. Its actions add a spoken line to a meeting transcript, report the line count and whether the meeting ended, stop the meeting, and return the notes so far.
+
+#### `meetings`
+
+Actions: `add` (speaker, text), `status`, `stop`, `notes`. The meeting id is letters, digits, `-` or `_`. Recording runs in `omc meet transcript start <id>`, which writes the notes every five minutes until `omc meet transcript stop <id>`.
 
 ## IP Lookup
 
@@ -1860,6 +1869,7 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `review` | `report_findings` |
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
 | `media` | `video_generate`, `music_generate` (only with a configured provider) |
+| `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 
 ### Review findings (`review`)
 
@@ -1979,6 +1989,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
+| `meetings` | `meetings` |
 | `review` | `report_findings` |
 | `secrets` | all `secret_*` tools |
 | `media` | `media_frame` (registered only with `OMC_MEDIA_UNDERSTANDING=1`) |

@@ -16,15 +16,19 @@ const doc = readFileSync(join(PROJECT_ROOT, 'docs/TOOLS.md'), 'utf-8');
 const SAVED = process.env.OMC_TASK_LIST;
 const SAVED_ENABLE = process.env.OMC_ENABLE_TOOLS;
 const SAVED_WIKI_GRAPH = process.env.OMC_WIKI_GRAPH;
+const SAVED_MEETINGS = process.env.OMC_MEETINGS;
 const SAVED_SEMANTIC = process.env.OMC_SEMANTIC_INDEX;
 
-async function loadRegistry(taskList: string | undefined, enableTools?: string, wikiGraph?: string) {
+// OMC_MEETINGS=1 is the switch of the meetings group: documented tools are the registered ones with it on.
+async function loadRegistry(taskList: string | undefined, enableTools?: string, wikiGraph?: string, meetings: string | null = '1') {
   if (taskList === undefined) delete process.env.OMC_TASK_LIST;
   else process.env.OMC_TASK_LIST = taskList;
   if (enableTools === undefined) delete process.env.OMC_ENABLE_TOOLS;
   else process.env.OMC_ENABLE_TOOLS = enableTools;
   if (wikiGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
   else process.env.OMC_WIKI_GRAPH = wikiGraph;
+  if (meetings === null) delete process.env.OMC_MEETINGS;
+  else process.env.OMC_MEETINGS = meetings;
   vi.resetModules();
   return import('../mcp/tool-registry.js');
 }
@@ -36,6 +40,8 @@ afterEach(() => {
   else process.env.OMC_ENABLE_TOOLS = SAVED_ENABLE;
   if (SAVED_WIKI_GRAPH === undefined) delete process.env.OMC_WIKI_GRAPH;
   else process.env.OMC_WIKI_GRAPH = SAVED_WIKI_GRAPH;
+  if (SAVED_MEETINGS === undefined) delete process.env.OMC_MEETINGS;
+  else process.env.OMC_MEETINGS = SAVED_MEETINGS;
   if (SAVED_SEMANTIC === undefined) delete process.env.OMC_SEMANTIC_INDEX;
   else process.env.OMC_SEMANTIC_INDEX = SAVED_SEMANTIC;
   vi.resetModules();
@@ -64,6 +70,13 @@ describe('docs/TOOLS.md', () => {
     const rows = doc.slice(start, end).split('\n').filter((line) => line.startsWith('|'));
     expect(rows.length).toBeGreaterThan(2);
     for (const row of rows) expect(row.split('|'), row).toHaveLength(4);
+  });
+
+  it('registers the meetings tool only with OMC_MEETINGS=1, as TOOLS.md says', async () => {
+    const on = await loadRegistry('1', 'meetings', undefined, '1');
+    expect(on.allTools.map((t) => t.name)).toContain('meetings');
+    const off = await loadRegistry('1', 'meetings', undefined, null);
+    expect(off.allTools.map((t) => t.name)).not.toContain('meetings');
   });
 
   it('lists every OMC_DISABLE_TOOLS group in the disabling table', () => {

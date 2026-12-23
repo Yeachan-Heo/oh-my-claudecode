@@ -1953,8 +1953,8 @@ const wholeTexts = [];
 // that no branch (a delegation to the bridge, a fallback, a tool error notice, a workflow stage prompt) can skip it. With the
 // switch off the output is written as it is.
 // A release (an output that lets the Stop through) ends the turn, and the turn is recorded in the session coordinator's log from
-// here, so every release path records it, not only the last one. A block never ends the turn. turnEnds: false is for the one
-// release that leaves the turn open (owned async work still running). Before stopInput is read (skip path, safety timer during
+// here, so every release path records it, not only the last one. A block never ends the turn. turnEnds: false is for the releases
+// that leave the turn open (owned async work still running, the Stop background wait). Before stopInput is read (skip path, safety timer during
 // module load) it is null, so nothing is recorded and no ReferenceError is thrown.
 function recordTurnEnd() {
   if (turnRecorded || !stopInput) return;
@@ -2317,9 +2317,9 @@ async function main() {
       childRalphRelease = null;
     };
     // A release (continue: true) of this Stop writes the deferred child Ralph row; a block or a halt does not.
-    const emitStop = (output) => {
+    const emitStop = (output, options) => {
       if (output.continue === true) writeChildRalphRelease();
-      emit(output);
+      emit(output, options);
     };
 
     // Priority 1: Ralph Loop (explicit persistence mode)
@@ -2540,8 +2540,8 @@ async function main() {
           return emitStop({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined });
         };
         // A soft release (acknowledged blocked exit, human_blocked, background wait) is never a block: the finalize text goes to its system message.
-        const ultragoalSoftRelease = (systemMessage) =>
-          emitStop({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined });
+        const ultragoalSoftRelease = (systemMessage, options) =>
+          emitStop({ continue: true, suppressOutput: true, systemMessage: [systemMessage, finalizeText].filter(Boolean).join("\n") || undefined }, options);
         if (stopProgressEnabled()) {
           // Progress release (opt-in): the acknowledged blocked exit and a block
           // series with the progress condition replace the silent reinforcement
@@ -2556,10 +2556,10 @@ async function main() {
           const progressState = readStopProgressState(ultragoal.state);
 
           // Waiting on the session's own background work is neither done nor a counted block: the Stop is released
-          // and the block counter and the progress state are left as they are.
+          // and the block counter and the progress state are left as they are. The turn stays open: turnEnds: false, so no turn_completed.
           if (stopBackgroundWaitEnabled() && waitsOnBackgroundWork(data)) {
             writeStopReleaseRow({ action: "stop-background-wait", totalBlocks: progressState.totalBlocks }, sessionId, stateDir, maxReinforcements);
-            ultragoalSoftRelease("[ULTRAGOAL] Stop released: the session waits on its own background work (background_tasks/session_crons); the block counter is not spent.");
+            ultragoalSoftRelease("[ULTRAGOAL] Stop released: the session waits on its own background work (background_tasks/session_crons); the block counter is not spent.", { turnEnds: false });
             return;
           }
 
