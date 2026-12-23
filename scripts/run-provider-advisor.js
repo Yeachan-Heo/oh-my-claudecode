@@ -79,6 +79,12 @@ function shouldPipePromptViaStdin(provider, prompt) {
     return prompt.includes('\n') || prompt.length > 500 || /^\s*-/.test(prompt);
   }
 
+  // copilot on Windows: the prompt goes on stdin, as the Copilot CLI documents (`echo "..." | copilot`). Through cmd.exe the prompt
+  // text would be split at spaces, and its & | < > " characters and newlines would be interpreted.
+  if (provider === 'copilot') {
+    return SHOULD_USE_WINDOWS_SHELL;
+  }
+
   // grok and muse (prompt file), cursor-agent (interactive stdin), and any other
   // provider never pipe the prompt.
   return false;
@@ -233,7 +239,7 @@ function resolveOriginalTask(prompt) {
   return prompt;
 }
 
-async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, exitCode }) {
+async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, exitCode, stdout, stderr }) {
   const root = process.cwd();
   const artifactDir = join(await resolveOmcStateRoot(root), 'artifacts', 'ask');
   const slug = slugify(originalTask);
@@ -276,6 +282,11 @@ async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, e
 
   await mkdir(artifactDir, { recursive: true });
   await writeFile(artifactPath, body, 'utf8');
+  // Same name with .json: the provider's own stdout and stderr, unwrapped, for callers that parse the answer. Written only
+  // when the caller asks for it (the extragoal gate sets OMC_ASK_ARTIFACT_JSON=1); plain `omc ask` runs leave no sidecar.
+  if (process.env.OMC_ASK_ARTIFACT_JSON === '1') {
+    await writeFile(artifactPath.replace(/\.md$/, '.json'), JSON.stringify({ provider, exitCode, stdout, stderr }), 'utf8');
+  }
   return artifactPath;
 }
 
@@ -294,6 +305,12 @@ async function main() {
   }
   guardProviderPlatform(provider);
   ensureBinary(provider, binary);
+  const model = provider === 'copilot' ? resolveCopilotModel() : undefined;
+  // The model is an argv value, and on Windows argv goes through cmd.exe: only plain model ids pass there.
+  if (SHOULD_USE_WINDOWS_SHELL && model !== undefined && !/^[A-Za-z0-9._:/-]+$/.test(model)) {
+    console.error(`[ask-copilot] model "${model}" has characters cmd.exe would interpret; use a plain model id on Windows.`);
+    process.exit(1);
+  }
 
   const pipePromptViaStdin = shouldPipePromptViaStdin(provider, prompt);
   // Antigravity on Windows: spawn without a shell to avoid cmd.exe prompt parsing.
@@ -313,7 +330,6 @@ async function main() {
         promptFile = `"${promptFile}"`;
       }
     }
-    const model = provider === 'copilot' ? resolveCopilotModel() : undefined;
     const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly, model });
     run = spawnSync(binary, providerArgs, {
       encoding: 'utf8',
@@ -373,6 +389,8 @@ async function main() {
     finalPrompt: prompt,
     rawOutput,
     exitCode,
+    stdout,
+    stderr,
   });
 
   console.log(artifactPath);

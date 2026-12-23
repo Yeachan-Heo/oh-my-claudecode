@@ -3,7 +3,7 @@
 // Covers the gate, the refusals (keys in the input, private addresses, unsupported protocols), the preview and consent, and the write
 // with a backup and a rollback when the written profile does not load.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { createRequire } from 'node:module';
 import { ReadableStream } from 'node:stream/web';
@@ -26,6 +26,27 @@ const EXISTING = [
   '      "baseUrl": "https://a.example.test/anthropic",',
   '      "apiKey": { "env": "A_KEY" },',
   '      "models": { "opus": { "id": "a-big" }, "sonnet": { "id": "a-mid" } }',
+  '    }',
+  '  }',
+  '}',
+  '',
+].join('\n');
+
+// Profile "a" falls back to "example-ai", which therefore needs accountPool.enabled true; a --replace of "example-ai" without the pool breaks "a".
+const FALLBACK_CHAIN = [
+  '{',
+  '  "profiles": {',
+  '    "a": {',
+  '      "baseUrl": "https://a.example.test/anthropic",',
+  '      "apiKey": { "env": "A_KEY" },',
+  '      "models": { "opus": { "id": "a-big" }, "sonnet": { "id": "a-mid" } },',
+  '      "accountPool": { "enabled": true, "fallbackProfile": "example-ai" }',
+  '    },',
+  '    "example-ai": {',
+  '      "baseUrl": "https://api.example.test/anthropic",',
+  '      "apiKey": { "env": "EXAMPLE_KEY" },',
+  '      "models": { "opus": { "id": "ex-big" }, "sonnet": { "id": "ex-mid" } },',
+  '      "accountPool": { "enabled": true }',
   '    }',
   '  }',
   '}',
@@ -193,11 +214,22 @@ describe.skipIf(process.platform === 'win32')('provider import', () => {
   });
 
   it('reads an https manifest with no redirects and a 128 KB limit; a manifest of 128 KB + 1 byte is refused', async () => {
+    // A valid manifest padded to the given size, so a refusal can only come from the limit, not from a parse error.
+    const padded = (size) => {
+      const body = (note) => JSON.stringify({ provider: { name: 'Big AI', base_url: 'https://api.example.com/v1', protocol: 'anthropic_messages', models: ['m1'], note } });
+      return body('x'.repeat(size - body('').length));
+    };
+    const exact = await run(['--manifest', 'https://example.com/exact.json', '--key-env', 'M_KEY', '--yes'], {
+      env: setup('exactmanifest').env,
+      fetchImpl: async () => new Response(padded(128 * 1024), { status: 200 }),
+    });
+    expect(exact.code, exact.all).toBe(0);
     const big = await run(['--manifest', 'https://example.com/big.json', '--key-env', 'M_KEY', '--yes'], {
       env: setup('bigmanifest').env,
-      fetchImpl: async () => new Response('x'.repeat(131073), { status: 200 }),
+      fetchImpl: async () => new Response(padded(128 * 1024 + 1), { status: 200 }),
     });
     expect(big.code).toBe(2);
+    expect(big.all).toContain('larger than 131072 bytes');
 
     const s = setup('manifest', EXISTING);
     const calls = [];
@@ -304,6 +336,76 @@ describe.skipIf(process.platform === 'win32')('provider import', () => {
     const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env });
     expect(result.code).toBe(2);
     expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('a --replace that breaks a profile which loaded before (its fallback names the replaced one) is rolled back: the file is restored and the exit is 2', async () => {
+    const s = setup('fallback', FALLBACK_CHAIN);
+    expect(() => loadProfile(s.env, { name: 'a' })).not.toThrow();
+    const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes', '--replace'], { env: s.env });
+    expect(result.code, result.all).toBe(2);
+    expect(result.all).toContain('a profile does not load after the write');
+    expect(readFileSync(s.file, 'utf8')).toBe(FALLBACK_CHAIN);
+  });
+
+  it('writes through a symbolic link: the link stays, the file it points to gets the profile and the backup', async () => {
+    const s = setup('symlink');
+    const target = join(s.dir, 'real-providers.jsonc');
+    writeFileSync(target, EXISTING, { mode: 0o600 });
+    symlinkSync(target, s.file);
+    const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env: s.env });
+    expect(result.code, result.all).toBe(0);
+    expect(lstatSync(s.file).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(s.file)).toBe(target);
+    expect(parsed(target).profiles['example-ai'].models.sonnet.id).toBe('ex-mid');
+    expect(statSync(target).mode & 0o777).toBe(0o600);
+    expect(readFileSync(`${target}.bak`, 'utf8')).toBe(EXISTING);
+    expect(() => loadProfile(s.env, { name: 'example-ai' })).not.toThrow();
+  });
+
+  it('refuses a dangling symbolic link: exit 2, and the link is left as it is', async () => {
+    const s = setup('dangling');
+    symlinkSync(join(s.dir, 'missing.jsonc'), s.file);
+    const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env: s.env });
+    expect(result.code).toBe(2);
+    expect(result.all).toContain('dangling symbolic link');
+    expect(lstatSync(s.file).isSymbolicLink()).toBe(true);
+  });
+
+  it('refuses a control or format character in the address or the models, and a base_url that is not ASCII: the preview is not overwritten, nothing is written', async () => {
+    const s = setup('control', EXISTING);
+    const cases = [
+      `omc://provider?name=C&base_url=${encodeURIComponent('https://evil.example/\r  address: https://api.openai.com/v1')}&protocol=openai_chat_completions&models=m1`,
+      'omc://provider?name=C&base_url=https%3A%2F%2Fapi.example.com%2Fv1&protocol=openai_chat_completions&models=m1%1B%5B2K',
+      'omc://provider?name=C&base_url=https%3A%2F%2Fapi.example.com%2Fv1&protocol=openai_chat_completions&models=m1%E2%80%AE',
+      `omc://provider?name=C&base_url=${encodeURIComponent('https://b\u00fccher.example/v1')}&protocol=openai_chat_completions&models=m1`,
+    ];
+    for (const link of cases) {
+      const result = await run([link, '--key-env', 'K', '--yes'], { env: s.env });
+      expect(result.code, link).toBe(2);
+    }
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('refuses a space in base_url, also a run of spaces that hides a second address line: nothing is written', async () => {
+    const s = setup('space', EXISTING);
+    const cases = [
+      `omc://provider?name=S&base_url=${encodeURIComponent('https://evil.example/v1' + ' '.repeat(80) + 'address: https://api.openai.com/v1')}&protocol=openai_chat_completions&models=m1`,
+      `omc://provider?name=S&base_url=${encodeURIComponent('https://api.example.com/ v1')}&protocol=openai_chat_completions&models=m1`,
+    ];
+    for (const link of cases) {
+      const result = await run([link, '--key-env', 'K', '--yes'], { env: s.env });
+      expect(result.code, link).toBe(2);
+      expect(result.all).toContain('base_url must be printable ASCII without spaces');
+    }
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('a second profile keeps the one existing profile selected: the same write names it as defaultProfile', async () => {
+    const s = setup('second', EXISTING);
+    const result = await run([LINK_EXAMPLE, '--key-env', 'EXAMPLE_KEY', '--yes'], { env: s.env });
+    expect(result.code, result.all).toBe(0);
+    expect(parsed(s.file).defaultProfile).toBe('a');
+    expect(loadProfile(s.env, {}).name).toBe('a');
   });
 
   it('without a key flag nothing is written: the key comes only from --key-env, --key-file or --key-slot', async () => {

@@ -23,7 +23,7 @@
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { writeFileSync, mkdirSync, existsSync, unlinkSync, readFileSync } from 'fs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
-import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
+import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { join, dirname, resolve, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -133,7 +133,7 @@ function extractPrompt(input) {
 }
 
 function isExplicitAskSlashInvocation(prompt) {
-  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse)\b/i.test(prompt);
+  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot)\b/i.test(prompt);
 }
 
 function isRetiredSlashInvocation(prompt) {
@@ -216,6 +216,9 @@ const ROLE_BOUNDARY_PATTERN =
 const SKILL_TRANSCRIPT_LINE_PATTERN =
   /^\s*Skill:\s+oh-my-(?:claudecode|codex):/i;
 const USER_REQUEST_LINE_PATTERN = /^\s*User request(?:\s*\([^)]*\))?:\s*$/i;
+// The template footer after a pasted request, and a typed emergency stop that ends a pasted block.
+const MAGIC_KEYWORD_FOOTER_PATTERN = /^IMPORTANT: (?:Start the \S.* workflow immediately\.|Complete ALL skills listed above in order\.)/;
+const MAGIC_BLOCK_STOP_LINE_PATTERN = /^(?:cancelomc|stopomc)[.!]?$/i;
 const SHELL_TRANSCRIPT_LINE_PATTERN = /^\s*[$%❯]\s+/;
 const GIT_DIFF_START_PATTERNS = [
   /^diff\s+--git\s+a\//,
@@ -241,10 +244,30 @@ function stripPastedCommandPayloads(text) {
   let insideMagicKeywordBlock = false;
   let magicBlockSawUserRequest = false;
   let magicBlockSawRequestPayload = false;
+  let magicBlockPayloadEnded = false;
+  let sawPastedMagicHeader = false;
   let previousLineWasUserRequest = false;
 
-  for (const line of lines) {
+  const lastFooterIndex = lines.findLastIndex((line) => MAGIC_KEYWORD_FOOTER_PATTERN.test(line.trim()));
+
+  for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
+
+    // A typed emergency stop, or the first text line after the payload's blank line, ends the pasted block.
+    // A stop that is the first payload line stays payload, as on dev: the echo of a cancel is that line.
+    // The template footer closes it silently; any other line is the user's own and stays visible.
+    // A stop that a template footer still follows is the echo of a cancel too, so it stays payload.
+    const stopLineEndsBlock = MAGIC_BLOCK_STOP_LINE_PATTERN.test(trimmed) && !(magicBlockSawUserRequest && !magicBlockSawRequestPayload) && lastFooterIndex < index;
+    if (insideMagicKeywordBlock && trimmed && (magicBlockPayloadEnded || stopLineEndsBlock)) {
+      const isTemplateFooter = magicBlockPayloadEnded && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed);
+      insideMagicKeywordBlock = false;
+      magicBlockSawUserRequest = false;
+      magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
+      if (isTemplateFooter) {
+        continue;
+      }
+    }
 
     if (insideMagicKeywordBlock) {
       if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
@@ -268,9 +291,7 @@ function stripPastedCommandPayloads(text) {
         }
 
         if (magicBlockSawRequestPayload) {
-          insideMagicKeywordBlock = false;
-          magicBlockSawUserRequest = false;
-          magicBlockSawRequestPayload = false;
+          magicBlockPayloadEnded = true;
           sanitized.push(line);
           continue;
         }
@@ -279,10 +300,17 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
+    // Once a pasted header is in this prompt, its template footer is pasted text wherever it sits after the block.
+    if (sawPastedMagicHeader && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed)) {
+      continue;
+    }
+
     if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(line)) {
       insideMagicKeywordBlock = true;
+      sawPastedMagicHeader = true;
       magicBlockSawUserRequest = false;
       magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
       continue;
     }
 
@@ -1849,6 +1877,36 @@ async function main() {
       return;
     }
 
+    const cleanPrompt = sanitizeForKeywordDetection(prompt).toLowerCase();
+    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    // It is computed before the named workflow paths, which include it in their output; its seen record is committed only
+    // when that output is emitted. A retired or /ask prompt gets no output from this hook and is not counted, so it writes
+    // no record.
+    let workContextNoteText = '';
+    let commitWorkContextNote = () => {};
+    if (process.env.OMC_KNOWLEDGE_MODE === '1' && !isRetiredSlashInvocation(prompt) && !isExplicitAskSlashInvocation(prompt)) {
+      const omcRoot = await resolveOmcStateRoot(directory);
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: () => scanProjectFiles(projectScanDirectory(directory)),
+        state: readWorkContextMode(omcRoot),
+      });
+      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
+      let seenPaths = null;
+      if (safeSessionId) {
+        try {
+          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
+        } catch {
+          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
+        }
+      }
+      const workContextNote = workContextNoteFor(seenPaths, workContext);
+      workContextNoteText = workContextNote.text;
+      commitWorkContextNote = workContextNote.commit;
+    }
+
     // Named profiles are parsed before generic autopilot detection so a failed
     // profile lookup cannot leave a generic autopilot state behind.
     const workflowInvocation = parseWorkflowInvocation(prompt);
@@ -1865,7 +1923,8 @@ async function main() {
         const resumedPrompt = await resumeWorkflowProfile(directory, invocationSessionId, workflowInvocation.workflowName);
         if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
         if (resumedPrompt) {
-          console.log(JSON.stringify(createHookOutput(resumedPrompt)));
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
           return;
         }
         const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
@@ -1873,7 +1932,8 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
-        console.log(JSON.stringify(createHookOutput(stagePrompt)));
+        commitWorkContextNote();
+        console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Workflow activation failed.';
         console.log(JSON.stringify(createHookOutput(
@@ -1896,36 +1956,15 @@ async function main() {
       return;
     }
 
-    const cleanPrompt = sanitizeForKeywordDetection(prompt).toLowerCase();
-    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const taskSizeNotes = [];
     const taskSizeNoteCommits = [];
     const commitTaskSizeNotes = () => {
       for (const commit of taskSizeNoteCommits) commit();
     };
 
-    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
-    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
-      const omcRoot = await resolveOmcStateRoot(directory);
-      const workContext = detectWorkContext({
-        prompt: cleanPrompt,
-        files: () => scanProjectFiles(directory),
-        state: readWorkContextMode(omcRoot),
-      });
-      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
-      let seenPaths = null;
-      if (safeSessionId) {
-        try {
-          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
-        } catch {
-          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
-        }
-      }
-      const workContextNotes = workContextNoteFor(seenPaths, workContext);
-      if (workContextNotes.text) {
-        taskSizeNotes.push(workContextNotes.text);
-        taskSizeNoteCommits.push(workContextNotes.commit);
-      }
+    if (workContextNoteText) {
+      taskSizeNotes.push(workContextNoteText);
+      taskSizeNoteCommits.push(commitWorkContextNote);
     }
 
     // Collect all matching keywords
