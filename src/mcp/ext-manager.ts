@@ -67,20 +67,12 @@ function errorResult(text: string): ToolResult {
 /**
  * What ext_search shows of a registry entry, and matches: the file name of its command, or the host of its URL. The
  * arguments and the rest of a URL (userinfo, path, query) are never shown, so a query cannot find a secret in them.
- * A URL that does not parse shows nothing.
+ * A command with a space in it shows no file name: its text may carry arguments or secrets, so only the registry name
+ * finds it. A URL that does not parse shows nothing.
  */
-/** Where the arguments of a command line start: a space, then a word that begins with a dash. */
-const ARGUMENTS_START = /\s-/;
-
-/** The command as it is shown: the part before its arguments. A path with spaces and no arguments is kept whole. */
-function shownCommand(command: string): string {
-  const start = command.search(ARGUMENTS_START);
-  return start === -1 ? command : command.slice(0, start);
-}
-
 function describeEntry(entry: UnifiedMcpRegistryEntry): string {
   // Both separators, so a Windows command path also gives its file name.
-  if (entry.command) return shownCommand(entry.command).split(/[\\/]/).pop() ?? '';
+  if (entry.command) return /\s/.test(entry.command) ? '' : (entry.command.split(/[\\/]/).pop() ?? '');
   try {
     return new URL(entry.url ?? '').host;
   } catch {
@@ -131,6 +123,17 @@ function frameProxiedResult(text: string, tool: string): string {
 /** An error that came from a server (a call or a start): framed and capped like a result, and still an error. */
 function frameError(text: string, tool: string): ToolResult {
   return { content: [{ type: 'text', text: frameProxiedResult(text, tool) }], isError: true };
+}
+
+/**
+ * The reason a server did not start. A spawn error repeats the command it was given, and a command with a space may carry
+ * arguments or secrets: for such a command the error code is given, or a placeholder when the error has none.
+ */
+function startFailure(command: string, error: unknown): string {
+  if (!/\s/.test(command)) return errorMessage(error);
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === 'string') return `the command of this server cannot be run (${code})`;
+  return errorMessage(error).split(command).join('<command>');
 }
 
 function proxiedTool(client: Client, remote: Tool, hostName: string): ToolDef {
@@ -259,9 +262,7 @@ const extEnableTool: ToolDef = {
     try {
       server = await startServer(name, entry);
     } catch (error) {
-      // The start error names the command as it was passed to spawn: its arguments are cut as in ext_search.
-      const message = errorMessage(error).split(entry.command).join(shownCommand(entry.command));
-      return frameError(`Error: ${name} did not start: ${message}`, 'ext_enable');
+      return frameError(`Error: ${name} did not start: ${startFailure(entry.command, error)}`, 'ext_enable');
     } finally {
       starting.delete(name);
     }

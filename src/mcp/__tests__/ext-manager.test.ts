@@ -325,19 +325,27 @@ describe('extension manager', () => {
     expect(onChange).toHaveBeenCalledTimes(1);
   });
 
-  it('shows only the program of a command line with arguments, in ext_search and in the start error', async () => {
+  it('shows no part of a command with a space, in ext_search or in the start error', async () => {
     writeRegistry({
       tok: { command: 'tool --token=abc', dormant: true },
+      pgs: { command: 'mcp-server postgresql://admin:PASS@db', dormant: true },
+      envc: { command: 'API_KEY=abc tool', dormant: true },
       sp: { command: '/opt/my dir/tool', dormant: true },
     });
-    const found = textOf(await toolNamed('ext_search').handler({ query: 'tool' }));
-    expect(found).toContain('- tok: tool (dormant)');
-    expect(found).toContain('- sp: tool (dormant)');
-    expect(found).not.toContain('token');
-    const started = await toolNamed('ext_enable').handler({ name: 'tok' });
-    expect(started.isError).toBe(true);
-    expect(textOf(started)).toContain('tok did not start');
-    expect(textOf(started)).not.toContain('token=abc');
+    for (const name of ['tok', 'pgs', 'envc', 'sp']) {
+      expect(textOf(await toolNamed('ext_search').handler({ query: name }))).toContain(`- ${name}:`);
+    }
+    for (const probe of ['tool', 'token', 'PASS', 'admin', 'API_KEY', 'my dir']) {
+      expect(textOf(await toolNamed('ext_search').handler({ query: probe }))).toContain('No dormant servers match');
+    }
+    for (const name of ['tok', 'pgs', 'envc', 'sp']) {
+      const started = await toolNamed('ext_enable').handler({ name });
+      expect(started.isError).toBe(true);
+      const text = textOf(started);
+      expect(text).toContain(`${name} did not start`);
+      expect(text).toContain('ENOENT');
+      for (const part of ['token', 'postgresql', 'PASS', 'API_KEY', 'my dir']) expect(text).not.toContain(part);
+    }
   });
 
   it('refuses to disable a server that is not enabled', async () => {
