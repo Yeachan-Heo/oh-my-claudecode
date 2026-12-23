@@ -22,6 +22,7 @@ export function offRecordSwitchOn(env = process.env) {
 // and `help` take nothing else on that line; `no-recall` takes the prompt text after it.
 const RECORD_LINE = /^omc: (off-record|on-record|help|no-recall)(?=\s|$)/;
 const RECORD_COMMAND_OF_WORD = { "off-record": "off", "on-record": "on", help: "help", "no-recall": "no-recall" };
+const OFF_RECORD_PREFIX = "omc: off-record";
 
 /**
  * The record command of a prompt, read from its first line: "off", "on", "no-recall" or "help", else null.
