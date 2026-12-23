@@ -24,10 +24,11 @@ import {
   readBundleDir,
   refreshBundleIndex,
   renderConcept,
+  unreadableEntryNote,
   versionOf,
   writeBundleDir,
 } from './bundle.js';
-import { buildMemoryBundle, collectElements, maskElement, skillPathOf } from './collect.js';
+import { buildMemoryBundle, collectElements, hasSkillLink, maskElement, skillPathOf } from './collect.js';
 import { importMemoryBundle, unreadableReason } from './import.js';
 import { lintBundle } from './lint.js';
 
@@ -289,13 +290,17 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
   if (options.push) {
     const deviceDir = join(shared, device);
     const skipped: string[] = [];
-    // The earlier bundle of this device folder is passed, so a skill under a folder left out now stays in the folder.
+    // The earlier bundle of this device folder is read only while a skill folder holds a link. Then it is passed, so a skill under a folder left
+    // out now stays in the folder; an entry of it that cannot be read is skipped with a warning.
+    const previous = existsSync(deviceDir) && hasSkillLink(options.projectRoot)
+      ? readBundleDir(deviceDir, (path, reason) => skipped.push(unreadableEntryNote(path, reason)))
+      : undefined;
     const files = await buildMemoryBundle({
       projectRoot: options.projectRoot,
       bundleId: device,
       now,
       skipped,
-      previous: existsSync(deviceDir) ? readBundleDir(deviceDir) : undefined,
+      previous,
     });
     report.warnings.push(...skipped.map((item) => `push: skipped: ${item}`));
     const written = writeBundleDir(deviceDir, files).written;

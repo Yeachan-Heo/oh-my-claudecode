@@ -322,7 +322,7 @@ function carriedSkillsOf(projectRoot: string, previous: Map<string, string> | un
     try {
       elements = elementsOf(new Map([[path, text]]));
     } catch (error) {
-      skipped.push(`${path}: unreadable skill in the earlier bundle: ${error instanceof Error ? error.message : String(error)}`);
+      skipped.push(`${path}: unreadable skill in the earlier bundle, skipped and removed from the bundle: ${error instanceof Error ? error.message : String(error)}`);
       continue;
     }
     for (const element of elements) {
@@ -330,7 +330,7 @@ function carriedSkillsOf(projectRoot: string, previous: Map<string, string> | un
       if (element.kind !== 'skill' || typeof location !== 'string') continue;
       const file = join(projectRoot, location);
       const links = linksOnWayOf(projectRoot, location);
-      if (links.length > 0 && (existsSync(file) || links.some((link) => isBrokenLink(link, file)))) carried.push(element);
+      if (links.length > 0 && (!isGone(file) || links.some((link) => isBrokenLink(link, file)))) carried.push(element);
     }
   }
   return carried;
@@ -354,6 +354,20 @@ function linksOnWayOf(projectRoot: string, location: string): string[] {
 }
 
 /**
+ * Whether a path is known to be gone: its stat says the file or a folder on the way is missing. Any other stat failure leaves it unknown, and
+ * the skill it names keeps its copy.
+ */
+function isGone(path: string): boolean {
+  try {
+    statSync(path);
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  }
+}
+
+/**
  * Whether a link on the way to a skill file is broken, so the skills behind it stay in the bundle. A folder link is broken when its target is
  * gone. A link to the skill file itself is broken when the folder of its target is gone or when it loops; a file gone from an existing folder
  * is not a broken link, so its skill leaves the bundle.
@@ -370,7 +384,7 @@ function isBrokenLink(link: string, file: string): boolean {
 }
 
 /** Whether a symbolic link stands in a skill folder now: a skill folder itself, or a link at any depth the learner searches. */
-function hasSkillLink(projectRoot: string): boolean {
+export function hasSkillLink(projectRoot: string): boolean {
   const linkBelow = (dir: string, depth: number): boolean => {
     if (depth > SKILL_DEPTH || !existsSync(dir)) return false;
     return readdirSync(dir, { withFileTypes: true }).some((entry) => entry.isSymbolicLink() || (entry.isDirectory() && linkBelow(join(dir, entry.name), depth + 1)));

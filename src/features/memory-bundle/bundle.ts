@@ -128,7 +128,8 @@ export interface ParsedDocument {
 
 /** Parses a bundle document. Each value is JSON; a key with no value opens a block of two-space keys. Throws on any malformed line. */
 export function parseDocument(text: string): ParsedDocument {
-  const { block, body } = splitFrontmatter(text);
+  // A file checked out with CRLF line endings is read as the LF text it was written as.
+  const { block, body } = splitFrontmatter(text.replace(/\r\n/g, '\n'));
   const data: Record<string, unknown> = {};
   let nested: Record<string, unknown> | null = null;
   for (const line of block.split('\n')) {
@@ -247,7 +248,9 @@ export function writeBundleDir(dir: string, files: Map<string, string>): { writt
   let unchanged = 0;
   for (const [path, text] of files) {
     const target = join(dir, ...path.split('/'));
-    if (existsSync(target) && withoutGenerated(readFileSync(target, 'utf8')) === withoutGenerated(text)) {
+    // A file that cannot be read is replaced, as a file that differs is.
+    const current = existsSync(target) ? readTextOrNull(target) : null;
+    if (current !== null && withoutGenerated(current) === withoutGenerated(text)) {
       unchanged++;
       continue;
     }
@@ -262,15 +265,37 @@ export function writeBundleDir(dir: string, files: Map<string, string>): { writt
   return { written, unchanged };
 }
 
-/** Every regular file under a bundle directory, by its path relative to the directory, with '/' separators. */
-export function readBundleDir(dir: string): Map<string, string> {
+/** The text of a file, or null when it cannot be read. */
+function readTextOrNull(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/** The warning for an entry of an earlier bundle that cannot be read: it is skipped, and the new bundle does not carry it. */
+export function unreadableEntryNote(path: string, reason: unknown): string {
+  return `${path}: unreadable in the earlier bundle, skipped and not carried: ${reason instanceof Error ? reason.message : String(reason)}`;
+}
+
+/**
+ * Every regular file under a bundle directory, by its path relative to the directory, with '/' separators. An entry that cannot be read throws,
+ * unless `unreadable` is given: then it is reported there with its path and left out, and the read goes on.
+ */
+export function readBundleDir(dir: string, unreadable?: (path: string, reason: unknown) => void): Map<string, string> {
   const files = new Map<string, string>();
   const walk = (current: string, prefix: string): void => {
     for (const entry of readdirSync(current).sort()) {
       const path = join(current, entry);
       const relative = prefix === '' ? entry : `${prefix}/${entry}`;
-      if (statSync(path).isDirectory()) walk(path, relative);
-      else files.set(relative, readFileSync(path, 'utf8'));
+      try {
+        if (statSync(path).isDirectory()) walk(path, relative);
+        else files.set(relative, readFileSync(path, 'utf8'));
+      } catch (error) {
+        if (unreadable === undefined) throw error;
+        unreadable(relative, error);
+      }
     }
   };
   walk(dir, '');

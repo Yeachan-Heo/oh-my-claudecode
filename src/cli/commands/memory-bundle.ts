@@ -19,6 +19,7 @@ import {
   lintBundle,
   readBundleDir,
   syncMemory,
+  unreadableEntryNote,
   watchRootsFromEnv,
   writeBundleDir,
 } from '../../features/memory-bundle/index.js';
@@ -33,11 +34,11 @@ function projectRootOf(project: string | undefined): string {
   return resolveToWorktreeRoot(resolve(project ?? process.cwd()));
 }
 
-/** Reads a bundle given as a directory or as the one-file JSON form. Throws when there is nothing there. */
-function readBundleTarget(target: string): Map<string, string> {
+/** Reads a bundle given as a directory or as the one-file JSON form. Throws when there is nothing there. An unreadable entry of a folder is reported to `unreadable` when it is given, and left out. */
+function readBundleTarget(target: string, unreadable?: (path: string, reason: unknown) => void): Map<string, string> {
   const path = resolve(target);
   const stat = statSync(path);
-  return stat.isFile() ? bundleFromJson(readFileSync(path, 'utf8')) : readBundleDir(path);
+  return stat.isFile() ? bundleFromJson(readFileSync(path, 'utf8')) : readBundleDir(path, unreadable);
 }
 
 /** The bundle id in the root index of a bundle folder, or null when the files hold no bundle id. */
@@ -65,11 +66,14 @@ export async function memoryExportCommand(options: MemoryExportOptions): Promise
     // An export keeps the bundle id of the folder or JSON file it writes over, so the journal of the imports of its earlier export applies.
     const out = options.out === undefined ? undefined : resolve(options.out);
     const target = out ?? (options.jsonFile === undefined ? undefined : resolve(options.jsonFile));
-    const existing = target !== undefined && existsSync(target) ? readBundleTarget(target) : new Map<string, string>();
-    const priorId = bundleIdOf(existing);
-    if (existing.size > 0 && priorId === null) throw new Error(`${target} holds files that are not a memory bundle; give an empty folder or a new file`);
-    const bundleId = priorId ?? randomUUID();
     const skipped: string[] = [];
+    // An unreadable entry of the folder is skipped with a warning; the bundle id still comes from the root index when that is readable.
+    const existing = target !== undefined && existsSync(target)
+      ? readBundleTarget(target, (path, reason) => skipped.push(unreadableEntryNote(path, reason)))
+      : new Map<string, string>();
+    const priorId = bundleIdOf(existing);
+    if ((existing.size > 0 || skipped.length > 0) && priorId === null) throw new Error(`${target} holds files that are not a memory bundle; give an empty folder or a new file`);
+    const bundleId = priorId ?? randomUUID();
     // The bundle the export writes over is passed, so skills under a skill folder left out now stay in it, as the sync push keeps them.
     const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId, skipped, previous: existing });
     for (const item of skipped) console.error(`skipped: ${item}`);
