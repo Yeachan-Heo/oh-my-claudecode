@@ -67,7 +67,7 @@ export function releaseLock(filePath: string, options: ReleaseLockOptions = {}):
       console.log(`no claim on ${target}`);
       return 0;
     case 'refused':
-      console.error(`refused: ${result.record?.owner.agent_id ?? 'the owner'} still runs; the claim stays. Use --force to remove it.`);
+      console.error(`refused: the claim of ${result.record?.owner.agent_id ?? 'the owner'} is still within its lease; the claim stays. Use --force to remove it.`);
       return 1;
     default:
       console.error(`claim record of ${target} is locked by another writer; try again`);

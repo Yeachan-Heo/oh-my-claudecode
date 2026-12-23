@@ -1040,7 +1040,7 @@ export function processSubagentStop(
   const preLockDeadline = now() + SUBAGENT_STOP_PRE_LOCK_BUDGET_MS;
   const sessionId = resolveSessionId({ context: 'hook', hookPayload: input });
   // The file edit claims of a stopped agent end with it (OMC_FILE_LOCKS=1). Best-effort: a claim left behind
-  // is taken over by the next writer once its owner stops running.
+  // is taken over by the next writer once its lease ends.
   if (input.agent_id) {
     try {
       // The state root of the hook (no fallback to the process directory, which may be another repository).
