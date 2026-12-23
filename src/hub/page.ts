@@ -38,15 +38,16 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
 <label>Name <input id="new-name"></label>
 <label>Permission mode <select id="new-permission"><option>default</option><option>acceptEdits</option><option>plan</option><option>auto</option><option>dontAsk</option></select></label>
 <label>First prompt <textarea id="new-prompt" rows="3" required></textarea></label>
-<button type="submit">Start</button>
+<button type="submit" id="start-button">Start</button>
 </form>
 </section>
 <section>
 <h2 id="selected">No session selected</h2>
 <pre id="tail"></pre>
+<p id="actionline"></p>
 <form id="send">
 <textarea id="send-prompt" rows="3" placeholder="Message to the selected session"></textarea>
-<button type="submit">Send</button>
+<button type="submit" id="send-button">Send</button>
 <button type="button" id="stop">Stop session</button>
 </form>
 </section>
@@ -65,6 +66,8 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
   var lastSessions = [];
   var chosen = {};
   var lastQuestions = '';
+  var startAttempt = null;
+  var lastPermissions = '';
 
   function $(id) { return document.getElementById(id); }
   function el(tag, text, className) {
@@ -92,8 +95,21 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
       });
     });
   }
-  function run(action) {
-    return action().then(refresh).catch(function (error) { say(error.message || String(error)); });
+  function newKey() { return 'hub-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2); }
+  /** A failed action stays in #actionline until the next action; the periodic refresh only writes #statusline. */
+  function fail(text) { $('actionline').textContent = text; }
+  function run(action, done) {
+    fail('');
+    return action().then(function (data) {
+      if (done) done(data);
+      return refresh();
+    }).catch(function (error) { fail(error.message || String(error)); });
+  }
+  /** One press at a time: the button is disabled until the action settles. */
+  function locked(button, action, done) {
+    if (button.disabled) return;
+    button.disabled = true;
+    return run(action, done).then(function () { button.disabled = false; });
   }
 
   function renderSessions(data) {
@@ -106,6 +122,11 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
       item.appendChild(el('span', ' ' + (row.state || 'unknown')));
       list.appendChild(item);
     });
+  }
+
+  /** The values of the options that are selected, in the order they are listed. */
+  function picked(nodes) {
+    return nodes.filter(function (node) { return node.selected; }).map(function (node) { return node.value; });
   }
 
   function renderQuestions(data) {
@@ -124,23 +145,30 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
       var fields = [];
       (item.questions || []).forEach(function (question) {
         card.appendChild(el('p', question.question));
+        var multi = question.multiSelect === true;
         var choice = el('select');
+        choice.multiple = multi;
         var key = item.question_id + '\\n' + question.question;
-        var kept = before[key] ? before[key].value : '';
+        // A refresh every 3 s rebuilds this box: keep what the person picked, for the options that still exist.
+        var kept = before[key] ? picked(before[key].nodes) : [];
+        var nodes = [];
         (question.options || []).forEach(function (option) {
           var node = el('option', option.label);
           node.value = option.label;
+          node.selected = kept.indexOf(option.label) >= 0;
           choice.appendChild(node);
+          nodes.push(node);
         });
-        // A refresh every 3 s rebuilds this box: keep the option the person picked, when it still exists.
-        if (kept && (question.options || []).some(function (option) { return option.label === kept; })) choice.value = kept;
-        chosen[key] = choice;
+        chosen[key] = { nodes: nodes };
         card.appendChild(choice);
-        fields.push({ question: question.question, choice: choice, multi: question.multiSelect === true });
+        fields.push({ question: question.question, multi: multi, nodes: nodes });
       });
       card.appendChild(button('Answer', function () {
         var answers = {};
-        fields.forEach(function (field) { answers[field.question] = field.multi ? [field.choice.value] : field.choice.value; });
+        fields.forEach(function (field) {
+          var values = picked(field.nodes);
+          answers[field.question] = field.multi ? values : values[0];
+        });
         run(function () { return api('POST', '/api/questions/' + encodeURIComponent(item.question_id) + '/answer', { answers: answers }); });
       }));
       box.appendChild(card);
@@ -148,6 +176,10 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
   }
 
   function renderPermissions(data) {
+    // As for questions: a refresh with the same requests leaves the cards alone, so a long tool_input keeps its scroll and the buttons keep their place.
+    var content = JSON.stringify(data.requests || []);
+    if (content === lastPermissions) return;
+    lastPermissions = content;
     var box = $('permissions');
     box.textContent = '';
     if (!(data.requests || []).length) box.appendChild(el('p', 'No open permission requests.'));
@@ -189,21 +221,39 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
     event.preventDefault();
     var body = { cwd: $('new-cwd').value, prompt: $('new-prompt').value, permission_mode: $('new-permission').value };
     if ($('new-name').value) body.name = $('new-name').value;
-    run(function () { return api('POST', '/api/sessions', body); });
+    // The same form keeps one idempotency key until a start succeeds, so a repeated start cannot make a second session.
+    var content = JSON.stringify(body);
+    if (!startAttempt || startAttempt.content !== content) startAttempt = { content: content, key: newKey() };
+    body.idempotency_key = startAttempt.key;
+    var sent = { cwd: body.cwd, name: body.name || '', prompt: body.prompt };
+    locked($('start-button'), function () { return api('POST', '/api/sessions', body); }, function () {
+      startAttempt = null;
+      // Clear only the fields that still hold what was sent: text typed while the start was pending stays.
+      if ($('new-cwd').value === sent.cwd) $('new-cwd').value = '';
+      if ($('new-name').value === sent.name) $('new-name').value = '';
+      if ($('new-prompt').value === sent.prompt) $('new-prompt').value = '';
+    });
   });
   $('send').addEventListener('submit', function (event) {
     event.preventDefault();
-    if (!selected) return say('Select a session first.');
+    if (!selected) return fail('Select a session first.');
     var prompt = $('send-prompt').value;
-    run(function () { return api('POST', '/api/sessions/' + encodeURIComponent(selected) + '/prompt', { prompt: prompt }); });
+    locked($('send-button'), function () { return api('POST', '/api/sessions/' + encodeURIComponent(selected) + '/prompt', { prompt: prompt }); }, function () {
+      // Clear only the message that was sent: text typed while the send was pending stays.
+      if ($('send-prompt').value === prompt) $('send-prompt').value = '';
+      fail('Message sent.');
+    });
   });
   $('stop').addEventListener('click', function () {
-    if (!selected) return say('Select a session first.');
-    run(function () { return api('POST', '/api/sessions/' + encodeURIComponent(selected) + '/stop', {}); });
+    if (!selected) return fail('Select a session first.');
+    locked($('stop'), function () { return api('POST', '/api/sessions/' + encodeURIComponent(selected) + '/stop', {}); });
   });
 
-  refresh();
-  setInterval(refresh, 3000);
+  // The next refresh is armed once this one settles, so a slow host call never queues another behind it.
+  function loop() {
+    refresh().then(function () { setTimeout(loop, 3000); });
+  }
+  loop();
 })();
 </script>
 </body>

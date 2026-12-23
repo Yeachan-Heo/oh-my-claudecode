@@ -137,7 +137,8 @@ export function checkBackgroundNotifications(
  */
 export function processBackgroundNotification(
   input: BackgroundNotificationHookInput,
-  config?: BackgroundNotificationHookConfig
+  config?: BackgroundNotificationHookConfig,
+  manager?: BackgroundManager
 ): BackgroundNotificationHookOutput {
   const sessionId = input.sessionId;
 
@@ -145,11 +146,11 @@ export function processBackgroundNotification(
     return { continue: true };
   }
 
-  // Get background manager
-  const manager = getBackgroundManager();
+  // The injected manager, or the global singleton when none is given
+  const backgroundManager = manager ?? getBackgroundManager();
 
   // Check for notifications
-  const result = checkBackgroundNotifications(sessionId, manager, config);
+  const result = checkBackgroundNotifications(sessionId, backgroundManager, config);
 
   if (!result.hasNotifications) {
     return { continue: true };
@@ -158,7 +159,7 @@ export function processBackgroundNotification(
   // Clear notifications if auto-clear is enabled (default: true)
   const autoClear = config?.autoClear ?? true;
   if (autoClear) {
-    manager.clearNotifications(sessionId);
+    backgroundManager.clearNotifications(sessionId);
   }
 
   return {
@@ -215,7 +216,7 @@ export function createBackgroundNotificationHook(
       }
 
       // Process notifications
-      return processBackgroundNotification(input, config);
+      return processBackgroundNotification(input, config, manager);
     },
 
     /**

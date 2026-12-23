@@ -34,6 +34,7 @@ import {
   stripRetiredTeamMcpServers,
 } from '../installer/mcp-registry.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { resolveLaunchProfileDir } from './commands/profile.js';
 import {
   resolveLaunchPolicy,
   buildTmuxSessionName,
@@ -767,6 +768,39 @@ export function extractDiscordFlag(args: string[]): { discordEnabled: boolean | 
 }
 
 /**
+ * Extract the OMC-specific --profile <name> (or --profile=<name>, -P <name>) flag.
+ * Selects the omc profile directory for this launch and is stripped before Claude CLI.
+ * Throws when the flag has no value. Stops at the `--` terminator: it and every argument after it
+ * pass through unchanged, so task text after `--` is never read as an OMC option.
+ */
+export function extractProfileFlag(args: string[]): { profileName: string | undefined; remainingArgs: string[] } {
+  let profileName: string | undefined = undefined;
+  const remainingArgs: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') {
+      remainingArgs.push(...args.slice(i));
+      break;
+    }
+    if (arg === '--profile' || arg === '-P') {
+      const value = args[i + 1];
+      if (value === undefined || value.startsWith('-')) throw new Error(`${arg} needs a profile name`);
+      profileName = value;
+      i++;
+      continue;
+    }
+    if (arg.startsWith('--profile=')) {
+      const value = arg.slice('--profile='.length);
+      if (!value) throw new Error('--profile needs a profile name');
+      profileName = value;
+      continue;
+    }
+    remainingArgs.push(arg);
+  }
+  return { profileName, remainingArgs };
+}
+
+/**
  * Extract the OMC-specific --slack flag from launch args.
  * Purely presence-based:
  *   --slack        -> enable Slack notifications (OMC_SLACK=1)
@@ -859,12 +893,16 @@ export function extractModelProfileFlag(args: string[]): {
 
 /**
  * Add `--model <main>` for the profile's main model, unless the call already
- * names a model. Without a main model the args are returned unchanged.
+ * names a model. Without a main model the args are returned unchanged. The flag
+ * goes before a bare `--`: claude reads everything after it as positional text.
  */
 export function withProfileMainModel(args: string[], main: string | undefined): string[] {
   if (!main) return args;
-  if (args.some((arg) => arg === '--model' || arg.startsWith('--model='))) return args;
-  return [...args, '--model', main];
+  const end = args.indexOf('--');
+  const flags = end === -1 ? args : args.slice(0, end);
+  if (flags.some((arg) => arg === '--model' || arg.startsWith('--model='))) return args;
+  const at = end === -1 ? args.length : end;
+  return [...args.slice(0, at), '--model', main, ...args.slice(at)];
 }
 
 /**
@@ -1698,6 +1736,14 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.OMC_WEBHOOK = '0';
   }
 
+  let profileFlag: { profileName: string | undefined; remainingArgs: string[] };
+  try {
+    profileFlag = extractProfileFlag(argsAfterWebhook);
+  } catch (err) {
+    console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  }
+
   const cwd = process.cwd();
 
   // Pre-flight: check for nested session
@@ -1713,7 +1759,14 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const launchConfigDir = prepareOmcLaunchConfigDir();
+  let profileDir: string | undefined;
+  try {
+    profileDir = resolveLaunchProfileDir(profileFlag.profileName);
+  } catch (err) {
+    console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  }
+  const launchConfigDir = prepareOmcLaunchConfigDir(profileDir);
   if (isDefaultClaudeConfigDirPath(launchConfigDir)) {
     delete process.env.CLAUDE_CONFIG_DIR;
   } else {
@@ -1721,7 +1774,7 @@ export async function launchCommand(args: string[]): Promise<void> {
   }
 
   // --model-profile selects the profile for this launch; its main model fills --model
-  const { modelProfile, missingName, remainingArgs: argsAfterProfile } = extractModelProfileFlag(argsAfterWebhook);
+  const { modelProfile, missingName, remainingArgs: argsAfterProfile } = extractModelProfileFlag(profileFlag.remainingArgs);
   if (missingName) {
     console.error('[omc] Error: --model-profile requires a profile name.');
     process.exit(1);

@@ -550,9 +550,8 @@ export function resolveJevEndpoint(env = process.env) {
  * OMC_JEV_SESSION_STRICT=1 turns on the stricter reading of OMC_JEV in every channel (the switch of the session launcher): the suffix rule,
  * the last entry of a name deciding, and a case-insensitive `off` for the whole variable. By default the released reading runs.
  */
-export function jevSessionStrict(env = process.env) {
-  return String(env.OMC_JEV_SESSION_STRICT ?? "").trim() === "1";
-}
+import { jevSessionStrict } from "./lib/jev-session-strict.mjs";
+export { jevSessionStrict };
 
 /**
  * Whether a Jev request may be sent at all: a key, or a literal loopback endpoint, which needs none. Mirror of

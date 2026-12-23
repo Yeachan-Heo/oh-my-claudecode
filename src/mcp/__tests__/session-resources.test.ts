@@ -8,7 +8,7 @@
  */
 
 import { execFileSync, spawn, type ChildProcess } from 'child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
@@ -146,6 +146,22 @@ describe('session resources: listing', () => {
       .toBe('inne pytanie od użytkownika');
   });
 
+  it('lists the 30 newest sessions, newest first, whatever the order of the directory', async () => {
+    const sessionId = (i: number) => `${i.toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`;
+    const base = Date.UTC(2026, 0, 1) / 1000;
+    for (let i = 0; i < 31; i++) {
+      const filePath = writeTranscript(projectDir, sessionId(i), [user(`pytanie ${i}`)]);
+      utimesSync(filePath, base + i, base + i);
+    }
+    const client = await connect(true);
+
+    const { resources } = await client.listResources();
+
+    expect(resources.map((resource) => resource.uri)).toEqual(
+      Array.from({ length: 30 }, (_, k) => `omc-session://${sessionId(30 - k)}`),
+    );
+  });
+
   it('does not list sessions of another project', async () => {
     writeTranscript(otherProjectDir, SESSION_OTHER, [user('cudzy projekt')]);
     const client = await connect(true);
@@ -243,6 +259,29 @@ describe('session resources: reading', () => {
 
     expect(text).toContain('[tool] Bash: ');
     expect(text).not.toContain('B'.repeat(9));
+  });
+
+  it('keeps the tail of a single turn longer than the budget', async () => {
+    writeTranscript(projectDir, SESSION_A, [user(`${'A'.repeat(40_000)}KONIEC`)]);
+    const client = await connect(true);
+
+    const text = await readText(client, SESSION_A);
+
+    expect(text.length).toBeLessThanOrEqual(MAX_CHARS);
+    expect(text.endsWith('KONIEC')).toBe(true);
+  });
+
+  it('leaves out a meta entry, which is not conversation', async () => {
+    writeTranscript(projectDir, SESSION_A, [
+      user('zwykla wiadomosc'),
+      { ...user('TRESC-META'), isMeta: true },
+    ]);
+    const client = await connect(true);
+
+    const text = await readText(client, SESSION_A);
+
+    expect(text).toContain('zwykla wiadomosc');
+    expect(text).not.toContain('TRESC-META');
   });
 
   it('names a session from its first 64 KB only, so an ai-title further in is not read', async () => {
@@ -378,5 +417,35 @@ describe('session resources: the standalone server', () => {
 
     const list = await server.request(2, 'resources/list');
     expect(list.error).toBeDefined();
+  }, 150_000);
+
+  it('lists and reads the sessions of CLAUDE_PROJECT_DIR when it is a subdirectory of the repo, but not of its siblings', async () => {
+    const realProject = realpathSync(project);
+    execFileSync('git', ['init', '-q'], { cwd: realProject });
+    const subdir = join(realProject, 'packages', 'app');
+    const sibling = join(realProject, 'packages', 'web');
+    mkdirSync(subdir, { recursive: true });
+    const subdirTranscripts = join(root, 'claude', 'projects', encodeProjectPath(subdir));
+    const siblingTranscripts = join(root, 'claude', 'projects', encodeProjectPath(sibling));
+    mkdirSync(subdirTranscripts, { recursive: true });
+    mkdirSync(siblingTranscripts, { recursive: true });
+    writeTranscript(subdirTranscripts, SESSION_A, [user('pytanie z podkatalogu')]);
+    writeTranscript(siblingTranscripts, SESSION_OTHER, [user('pytanie z innego podkatalogu')]);
+    server = new StandaloneServer(
+      { HOME: root, CLAUDE_CONFIG_DIR: join(root, 'claude'), CLAUDE_PROJECT_DIR: subdir, OMC_SESSION_RESOURCES: '1' },
+      subdir,
+    );
+
+    await server.request(1, 'initialize', {
+      protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+    });
+    server.notifyInitialized();
+
+    const list = await server.request(2, 'resources/list');
+    expect(list.result?.resources?.map((resource) => resource.uri)).toEqual([`omc-session://${SESSION_A}`]);
+    const read = await server.request(3, 'resources/read', { uri: `omc-session://${SESSION_A}` });
+    expect(read.result?.contents?.[0]?.text).toContain('pytanie z podkatalogu');
+    const hidden = await server.request(4, 'resources/read', { uri: `omc-session://${SESSION_OTHER}` });
+    expect(hidden.error).toBeDefined();
   }, 150_000);
 });

@@ -17,7 +17,7 @@ const at = (extra = {}, p = {}) => responseClass({ status: 429, headers: {}, bod
 describe.skipIf(process.platform === 'win32')('provider response classes', () => {
   it('reason vocabulary holds exactly the reasons added for the account gate', () => {
     expect(Object.values(ACCOUNT_REASONS).sort()).toEqual([
-      'auth_rejected', 'billing', 'body_pattern', 'fallback_profile', 'forbidden', 'retry_after', 'throttle_limit', 'unified_rejected',
+      'auth_rejected', 'billing', 'body_pattern', 'fallback_profile', 'forbidden', 'rate_limit', 'retry_after', 'throttle_limit', 'unified_rejected',
     ]);
   });
 
