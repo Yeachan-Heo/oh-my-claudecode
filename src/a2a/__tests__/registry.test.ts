@@ -41,6 +41,19 @@ describe('a2a registry files', () => {
     expect(projectAgentsFile(join(cwd, 'src'))).toBe(join(realpathSync(root), '.omc', 'a2a-agents.json'));
   });
 
+  it('keeps the project file in the worktree when OMC_STATE_DIR moves the state dir, from a subdirectory', () => {
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    mkdirSync(join(cwd, 'src'), { recursive: true });
+    const saved = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(root, 'central-state');
+    try {
+      expect(projectAgentsFile(join(cwd, 'src'))).toBe(join(realpathSync(root), '.omc', 'a2a-agents.json'));
+    } finally {
+      if (saved === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = saved;
+    }
+  });
+
   it('loads entries from both files and tags each with its source', () => {
     writeJson(projectAgentsFile(cwd), [{ name: 'proj-agent', agent_card_url: 'https://a.example/card.json' }]);
     writeJson(userAgentsFile(userDir), [{ name: 'user-agent', agent_card_url: 'https://b.example/card.json' }]);

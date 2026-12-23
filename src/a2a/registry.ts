@@ -15,7 +15,7 @@ import { execFile } from 'child_process';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { join, resolve } from 'path';
 import { z } from 'zod';
-import { getWorktreeRoot } from '../lib/worktree-paths.js';
+import { getProjectOmcDir, getWorktreeRoot } from '../lib/worktree-paths.js';
 import { getOmcConfigDir } from '../utils/config-dir.js';
 
 export type SecretSource = 'project' | 'user';
@@ -101,10 +101,14 @@ export interface A2aRegistry {
   diagnostics: string[];
 }
 
-/** The project file sits at the worktree root, so a run from a subdirectory reads the same file. */
+/**
+ * The project file sits at the worktree root, so a run from a subdirectory reads the same file.
+ * The file is committed with the project, so it is read from `<root>/.omc` even when OMC_STATE_DIR
+ * moves the state dir: getProjectOmcDir ignores that variable, getOmcRoot would not.
+ */
 export function projectAgentsFile(cwd: string): string {
   const start = resolve(cwd);
-  return join(getWorktreeRoot(start) ?? start, '.omc', 'a2a-agents.json');
+  return join(getProjectOmcDir(getWorktreeRoot(start) ?? start), 'a2a-agents.json');
 }
 
 /** https, or plain http on loopback: the only transports a credential or an OAuth endpoint may use. */
