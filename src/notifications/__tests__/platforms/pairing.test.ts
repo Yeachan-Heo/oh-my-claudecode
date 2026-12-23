@@ -99,11 +99,14 @@ describe("pairing limits and adapters", () => {
     expect(existsSync(paths.allowFile)).toBe(false);
   });
 
-  it("keeps at most 100 pending codes", () => {
-    for (let i = 0; i < 101; i++) issuePairingCode("fake-chat", `sender-${i}`, paths, i);
+  it("refuses a new sender while 100 codes are pending and evicts none", () => {
+    const first = issuePairingCode("fake-chat", "sender-0", paths, 0).code;
+    for (let i = 1; i < 100; i++) issuePairingCode("fake-chat", `sender-${i}`, paths, i);
 
-    const pending = JSON.parse(readFileSync(paths.pendingFile, "utf-8")) as { codes: Record<string, unknown> };
+    expect(issuePairingCode("fake-chat", "sender-100", paths, 100)).toEqual({ code: "", created: false });
+    const pending = JSON.parse(readFileSync(paths.pendingFile, "utf-8")) as { codes: Record<string, { senderId: string }> };
     expect(Object.keys(pending.codes)).toHaveLength(100);
+    expect(pending.codes[first].senderId).toBe("sender-0");
   });
 
   it("refuses a pending entry without a sender id and writes no allow file", () => {
@@ -111,6 +114,26 @@ describe("pairing limits and adapters", () => {
 
     expect(approvePairing("fake-chat", "ABCDEF", paths, 0).ok).toBe(false);
     expect(existsSync(paths.allowFile)).toBe(false);
+  });
+
+  it("drops the pending code when the send fails, so the sender's next message gets a new one", async () => {
+    const send = vi.fn(async () => ({ platform: "fake-chat" as const, success: false, error: "send failed" }));
+    const adapter: PlatformAdapter = { id: "fake-chat", send };
+
+    await requestPairing(adapter, "erin", paths);
+    expect(JSON.parse(readFileSync(paths.pendingFile, "utf-8")).codes).toEqual({});
+    await requestPairing(adapter, "erin", paths);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops the pending code when the send throws and rethrows the error", async () => {
+    const send = vi.fn(async () => {
+      throw new Error("network down");
+    });
+    const adapter: PlatformAdapter = { id: "fake-chat", send };
+
+    await expect(requestPairing(adapter, "frank", paths)).rejects.toThrow("network down");
+    expect(JSON.parse(readFileSync(paths.pendingFile, "utf-8")).codes).toEqual({});
   });
 
   it("requests no pairing code for an adapter that disallows pairing", async () => {
