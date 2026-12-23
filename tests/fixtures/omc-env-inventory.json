@@ -706,11 +706,11 @@
       "class": "public"
     },
     {
-      "name": "OMC_MEMORY_UTILITY",
+      "name": "OMC_MEMORY_RERANK_URL",
       "class": "public"
     },
     {
-      "name": "OMC_MEMORY_RERANK_URL",
+      "name": "OMC_MEMORY_UTILITY",
       "class": "public"
     },
     {
