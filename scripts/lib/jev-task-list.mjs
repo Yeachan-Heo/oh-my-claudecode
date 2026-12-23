@@ -261,8 +261,9 @@ function publishJson(path, value, stillCurrent, env = process.env) {
 // Narrow masking for the task texts: the full secret masking of the shell checks also hides long words and plain "name: value"
 // pairs, which destroys task names ("Passed: 26 tests"). Here: private key blocks (PEM, PGP, SSH2), known key prefixes, a Bearer token,
 // and the value after "=" or ":" only when a segment of the name (split by _ . -) is KEY, TOKEN, SECRET, PASS (PASSWD, PASSWORD) or PWD.
+// The private key blocks, masked before the split rule reads a value after a name (see maskListText).
+const LIST_PRIVATE_KEY = /(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g;
 const LIST_SECRET_RULES = [
-  [/(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***'],
   // The prefixes below are read behind an underscore too (`env_<key>`): a word boundary sees no start there, a character that is no letter or digit does.
   [/(?<![A-Za-z0-9])(sk-(?:ant-)?)[A-Za-z0-9_-]{8,}/g, '$1***'],
   [/(?<![A-Za-z0-9])(gh[pousr]_)[A-Za-z0-9_]{8,}/g, '$1***'],
@@ -311,8 +312,9 @@ function maskAssignments(text) {
 // names, so a word that only contains one (`Keys:`, `Passed:`, `monkey:`) names no secret, as in maskAssignments. The line has no value after its separator.
 const SEGMENT_NAME = new RegExp(String.raw`(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]*[_.-])?(?:key|token|secret|pass|passwd|password|pwd)(?![A-Za-z0-9])[A-Za-z0-9_.-]*["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'i');
 export function maskListText(text) {
-  // A value on the line after a whole secret name is read before the other rules (the split rule of scripts/lib/jev-mask.mjs).
-  let s = maskSplitValues(String(text ?? ''), SEGMENT_NAME);
+  // The key blocks first, then a value on the line after a whole secret name (the split rule of scripts/lib/jev-mask.mjs), where a key
+  // header is no value (the rule skips it).
+  let s = maskSplitValues(String(text ?? '').replace(LIST_PRIVATE_KEY, '$1***$2'), SEGMENT_NAME);
   for (const [re, to] of LIST_SECRET_RULES) s = s.replace(re, to);
   return maskAssignments(s);
 }

@@ -102,6 +102,62 @@ describe('maskSecrets: a value on the line after its name', () => {
   });
 });
 
+describe('maskSecrets: a quoted private key on the line after its name', () => {
+  // A key as source code: each `\n` is two characters, as in a JS string. The body has no digit, so no other rule reads it.
+  const quotedKey = (q) => `const privateKey =\n  ${q}-----BEGIN PRIVATE KEY-----\\n${q} +\n  ${q}MIIEabc\\n${q} +\n  ${q}-----END PRIVATE KEY-----\\n${q};`;
+  const BODY = 'MIIEabc';
+
+  it.each([
+    ['a double quote', '"'],
+    ['a single quote', "'"],
+    ['a backtick', '`'],
+  ])('masks the key with %s, and a second pass changes nothing', (_label, q) => {
+    const out = maskSecrets(quotedKey(q));
+    expect(out).not.toContain(BODY);
+    expect(out).toContain('PRIVATE KEY-----***-----END PRIVATE KEY-----');
+    expect(maskSecrets(out)).toBe(out);
+  });
+
+  it('masks the key when a blank line comes between the name and the key', () => {
+    const out = maskSecrets(quotedKey('"').replace('=\n  "', '=\n\n  "'));
+    expect(out).not.toContain(BODY);
+    expect(maskSecrets(out)).toBe(out);
+  });
+
+  it('masks a key that is cut before its END line, and a second pass changes nothing', () => {
+    const out = maskSecrets('const privateKey =\n  "-----BEGIN PRIVATE KEY-----\\n" +\n  "MIIEabc\\n');
+    expect(out).not.toContain(BODY);
+    expect(out).toContain('PRIVATE KEY-----***');
+    expect(maskSecrets(out)).toBe(out);
+  });
+
+  it('still masks a value after a name line when the value starts with "---', () => {
+    expect(maskSplitValues('token:\n"---abcdef"')).toBe('token:\n"***"');
+    expect(maskSecrets('token:\n"---abcdef"')).not.toContain('abcdef');
+  });
+
+  it('keeps a quoted certificate block after a name line unchanged', () => {
+    const text = 'const build =\n  "-----BEGIN CERTIFICATE-----\\n" +\n  "MIIEabc\\n" +\n  "-----END CERTIFICATE-----\\n";';
+    expect(maskSecrets(text)).toBe(text);
+  });
+
+  it('shell-checks.mjs masks the key the same way, and a second pass changes nothing', () => {
+    const out = shellChecksMaskSecrets(quotedKey('"'));
+    expect(out).not.toContain(BODY);
+    expect(shellChecksMaskSecrets(out)).toBe(out);
+  });
+
+  it('the task list masks the key after a secret name, and a second pass changes nothing', () => {
+    const out = maskListText(quotedKey('"').replace('privateKey', 'token'));
+    expect(out).not.toContain(BODY);
+    expect(maskListText(out)).toBe(out);
+  });
+
+  it('the series mask keeps the key body out of the text', () => {
+    expect(cleanForJevLong(quotedKey('"'))).not.toContain(BODY);
+  });
+});
+
 describe('maskSecrets: provider key prefixes behind an underscore or a dash', () => {
   it('masks a gsk_ key with 20 characters behind an underscore', () => {
     expect(maskSecrets(`env_gsk_${BODY_20}`)).toBe('env_gsk_***');
