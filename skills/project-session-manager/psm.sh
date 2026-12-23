@@ -12,6 +12,7 @@ source "$SCRIPT_DIR/lib/parse.sh"
 source "$SCRIPT_DIR/lib/worktree.sh"
 source "$SCRIPT_DIR/lib/tmux.sh"
 source "$SCRIPT_DIR/lib/session.sh"
+source "$SCRIPT_DIR/lib/review-trust.sh"
 
 # Source provider files
 source "$SCRIPT_DIR/lib/providers/interface.sh"
@@ -163,11 +164,26 @@ Examples:
 EOF
 }
 
-# Authority-surface precheck of a PR: scripts/pr-safety-precheck.mjs prints the decision and exits 3 for manual_required.
+# Authority-surface precheck of a PR: prints the JSON assessment and exits 3 for manual_required, 2 when it cannot run.
+# A repository or plugin layout has scripts/pr-safety-precheck.mjs beside the skill. A standalone install has no scripts/ next to it,
+# so the installed omc command runs the same check with the same arguments and exit codes.
 psm_pr_precheck() {
     local repo="$1"
     local pr_number="$2"
-    node "$SCRIPT_DIR/../../scripts/pr-safety-precheck.mjs" "$pr_number" --repo "$repo"
+    local script="$SCRIPT_DIR/../../scripts/pr-safety-precheck.mjs"
+    if [[ -f "$script" ]]; then
+        node "$script" "$pr_number" --repo "$repo" --json
+    elif command -v omc >/dev/null 2>&1; then
+        omc pr-precheck "$pr_number" --repo "$repo" --json
+    else
+        log_error "PR precheck needs scripts/pr-safety-precheck.mjs next to the skill or the omc command on PATH; neither was found."
+        return 2
+    fi
+}
+
+# Prints the JSON assessment of psm_pr_precheck as the lines a person reads: the decision, the head SHA and the reason codes.
+psm_render_precheck() {
+    jq -r '"Decision: \(.decision)", "Head SHA: \(.head_sha)", (.reason_codes[]? | "- \(.)")' <<< "$1"
 }
 
 # Command: review
@@ -228,19 +244,69 @@ cmd_review() {
     log_info "Author: @${pr_author}"
     log_info "Branch: ${head_branch} -> ${base_branch}"
 
+    local precheck_rc=0
+
     # Opt-in precheck (OMC_PSM_PR_PRECHECK=1): a PR that changes the authority surface stops here, before any clone or worktree.
+    # The head SHA the precheck assessed is kept: the worktree is made only from that commit.
+    local precheck_sha=""
     if [[ "${OMC_PSM_PR_PRECHECK:-}" == "1" ]]; then
-        local precheck_rc=0
-        psm_pr_precheck "$repo" "$pr_number" || precheck_rc=$?
-        if [[ $precheck_rc -eq 3 && "${OMC_PSM_REVIEW_ACK:-}" == "1" ]]; then
-            log_warn "PR #${pr_number} was flagged by the precheck; reviewing anyway (OMC_PSM_REVIEW_ACK=1)"
-        elif [[ $precheck_rc -eq 3 ]]; then
-            log_error "PR #${pr_number} changes the authority surface; review stopped. Set OMC_PSM_REVIEW_ACK=1 to review it anyway."
-            return 3
-        elif [[ $precheck_rc -ne 0 ]]; then
+        local precheck_json
+        precheck_json=$(psm_pr_precheck "$repo" "$pr_number") || precheck_rc=$?
+        if [[ $precheck_rc -ne 0 && $precheck_rc -ne 3 ]]; then
             log_error "PR precheck could not run (exit ${precheck_rc}); review stopped."
             return 1
         fi
+        precheck_sha=$(jq -r '.head_sha // empty' <<< "$precheck_json")
+        if [[ -z "$precheck_sha" ]]; then
+            log_error "PR precheck returned no head SHA; review stopped."
+            return 1
+        fi
+        psm_render_precheck "$precheck_json"
+        if [[ $precheck_rc -eq 3 && "${OMC_PSM_REVIEW_ACK:-}" == "1" ]]; then
+            log_warn "PR #${pr_number} was flagged by the precheck; reviewing anyway (OMC_PSM_REVIEW_ACK=1)"
+        elif [[ $precheck_rc -eq 3 ]]; then
+            log_error "PR #${pr_number} was flagged by the precheck, see the reason codes above; review stopped. Set OMC_PSM_REVIEW_ACK=1 to review it anyway."
+            return 3
+        fi
+    fi
+
+    # Execution boundary (OMC_PSM_REVIEW_SANDBOX, default off), decided before any clone or worktree.
+    local review_mode="${OMC_PSM_REVIEW_SANDBOX:-off}"
+    local review_trust review_escalations review_decision review_status review_backend review_note
+    local review_dont_ask=0 review_skip_deps=0 review_boundary review_claude_args
+    if [[ "$review_mode" == "off" ]]; then
+        review_trust=not-checked
+    else
+        review_trust=$(psm_review_trust "$repo" "$pr_number" "$pr_info")
+    fi
+    review_previous_rc=0
+    review_previous=""
+    # The REST listing is only needed to decide the boundary; with the switch off it is not called.
+    if [[ "$review_mode" != "off" ]]; then
+        review_previous=$(psm_review_previous_paths "$repo" "$pr_number") || review_previous_rc=$?
+    fi
+    review_escalations=$(psm_review_escalations "$pr_info" "$precheck_rc" "${review_previous:-}" | sort -u)
+    if [[ "$review_previous_rc" -ne 0 ]]; then
+        # Renamed files stay unknown without the REST listing: the PR is escalated, not passed as clean.
+        review_escalations+=$'\n'files_unverified
+    fi
+    review_decision=$(psm_review_decide "$review_mode" "$review_trust" "$review_escalations")
+    IFS='|' read -r review_status review_backend review_note <<< "$review_decision"
+    if [[ "$review_status" != "ok" ]]; then
+        log_error "$review_note"
+        return 4
+    fi
+    if [[ -n "$review_note" ]]; then
+        log_warn "$review_note"
+    fi
+    log_info "Review trust: ${review_trust}; execution boundary: ${review_backend}"
+    if [[ "$review_trust" != "collaborator" || -n "$review_escalations" ]]; then
+        review_dont_ask=1
+    fi
+    # A restricted review in a sandboxed backend never gets the host node_modules: PR code must not reach host dependencies.
+    # A host review (auto without the probe) runs unsandboxed and keeps the link as before.
+    if [[ "$review_dont_ask" == "1" && "$review_backend" != "host" ]]; then
+        review_skip_deps=1
     fi
 
     # Determine alias if not set
@@ -266,7 +332,7 @@ cmd_review() {
     # Create worktree
     log_info "Creating worktree..."
     local worktree_result worktree_rc=0
-    worktree_result=$(psm_create_pr_worktree "$local_path" "$alias" "$pr_number" "$head_branch") || worktree_rc=$?
+    worktree_result=$(psm_create_pr_worktree "$local_path" "$alias" "$pr_number" "$head_branch" "$precheck_sha" "$review_skip_deps") || worktree_rc=$?
 
     local worktree_status
     local worktree_path
@@ -286,6 +352,8 @@ cmd_review() {
     fi
 
     log_success "Worktree created at $worktree_path"
+
+    review_claude_args=$(psm_review_claude_args "$review_backend" "$review_dont_ask" "$alias" "$pr_number")
 
     # Render PR review context file into the worktree so Claude starts with full task context
     local context_rel=".psm/review.md"
@@ -312,16 +380,19 @@ cmd_review() {
     # Create tmux session
     local session_id="${alias}:pr-${pr_number}"
     local session_name=$(psm_tmux_name_from_id "$session_id")
+    local review_started=0
 
     if [[ "$no_tmux" != "true" ]]; then
         log_info "Creating tmux session..."
         local tmux_result
-        tmux_result=$(psm_create_tmux_session "$session_name" "$worktree_path")
+        # The function returns 1 on error or an existing session; the status is read from its output below, so set -e must not end the review here.
+        tmux_result=$(psm_create_tmux_session "$session_name" "$worktree_path") || true
 
         local tmux_status
         IFS='|' read -r tmux_status _ <<< "$tmux_result"
 
         if [[ "$tmux_status" == "error" ]]; then
+            session_name=""
             log_warn "Could not create tmux session. Continuing without tmux."
         elif [[ "$tmux_status" == "exists" ]]; then
             log_warn "Tmux session already exists"
@@ -331,9 +402,30 @@ cmd_review() {
             # Launch Claude Code with review context so it starts on the PR task
             if [[ "$no_claude" != "true" ]]; then
                 log_info "Launching Claude Code..."
-                psm_launch_claude "$session_name" "$context_rel" || log_warn "Review prompt not sent; the session is kept. Attach with: tmux attach -t $session_name"
+                local launch_result launch_status launch_session launch_prompt
+                launch_result=$(psm_launch_claude "$session_name" "$context_rel" "$review_claude_args") || log_warn "Review prompt not sent; the session is kept. Attach with: tmux attach -t $session_name"
+                IFS='|' read -r launch_status launch_session launch_prompt <<< "$launch_result"
+                # Without a context file nothing waits for Claude's prompt, so the start is not confirmed.
+                if [[ "$launch_status" == "launched" && "$launch_prompt" != "prompt-timeout" && -n "$context_rel" ]]; then
+                    review_started=1
+                else
+                    log_warn "Claude's prompt was not confirmed for PR #${pr_number}"
+                fi
             fi
         fi
+    fi
+
+    # A sandboxed backend whose Claude start is not confirmed is recorded as none with that note: the sandbox may still run.
+    if [[ "$review_backend" == "cc-sandbox" || "$review_backend" == "container" ]] && [[ "$review_started" -ne 1 ]]; then
+        review_backend=none
+        review_note="${review_note:+${review_note}; }sandbox not confirmed"
+        log_warn "$review_note"
+    fi
+    # Session record in the worktree: where the PR code runs and why (executionBoundary). Not written with the switch off.
+    # The worktree holds PR code, so a record that cannot be written only warns: the session is still registered for psm kill.
+    if [[ "$review_mode" != "off" ]]; then
+        review_boundary=$(psm_review_boundary_json "$review_mode" "$review_trust" "$review_backend" "$review_note" "$review_escalations")
+        psm_write_session_metadata "$worktree_path" "$(jq -n --arg id "${alias}:pr-${pr_number}" --argjson boundary "$review_boundary" '{id: $id, type: "review", executionBoundary: $boundary}')" || log_warn "Could not write the session record for PR #${pr_number}"
     fi
 
     # Create session metadata
@@ -356,10 +448,12 @@ cmd_review() {
     echo "  Type:     review"
     echo "  PR:       #${pr_number} - ${pr_title}"
     echo "  Worktree: $worktree_path"
-    echo "  Tmux:     $session_name"
+    echo "  Tmux:     ${session_name:-none}"
     echo ""
     echo "Commands:"
-    echo "  Attach:   tmux attach -t $session_name"
+    if [[ -n "$session_name" ]]; then
+        echo "  Attach:   tmux attach -t $session_name"
+    fi
     echo "  Kill:     psm kill $session_id"
     echo "  Cleanup:  psm cleanup"
     echo ""

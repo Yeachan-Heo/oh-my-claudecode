@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isProtectedPath } from '../../../scripts/pr-safety-precheck.mjs';
+import { isProtectedPath } from '../../../scripts/lib/pr-protected-paths.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
