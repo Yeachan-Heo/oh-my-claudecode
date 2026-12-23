@@ -22,10 +22,14 @@ import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { telegramTools } from './telegram-tools.js';
+import { remoteTools } from './remote-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
-import { telegramTools } from './telegram-tools.js';
-import { sqliteTools } from './sqlite-tools.js';
+import { documentTools } from './document-tools.js';
+import { getCustomTools } from './custom/state.js';
+import { customToolsReloadTool } from './custom/reload-tool.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 
@@ -67,11 +71,11 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.RESEARCH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([researchLedgerTool as unknown as ToolDef], TOOL_CATEGORIES.RESEARCH)
       : []),
-    ...(groupOn(TOOL_CATEGORIES.MERMAID, env)
-      ? tagCategory([createRenderMermaidTool()] as unknown as ToolDef[], TOOL_CATEGORIES.MERMAID)
-      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
+      : []),
+    ...(groupOn(TOOL_CATEGORIES.MERMAID, env)
+      ? tagCategory([createRenderMermaidTool()] as unknown as ToolDef[], TOOL_CATEGORIES.MERMAID)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CODEGRAPH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([codegraphTool], TOOL_CATEGORIES.CODEGRAPH)
@@ -91,7 +95,24 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.REMOTE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(remoteTools as unknown as ToolDef[], TOOL_CATEGORIES.REMOTE)
+      : []),
   ];
+}
+
+/**
+ * Tools of the custom group: custom_tools_reload and the custom tools loaded by the standalone server. The group is served by
+ * the standalone registry only (tool-registry.ts buildAllTools). Only the standalone server configures the custom tool source
+ * (standalone-server.ts main), so the in-process server (omc-tools-server.ts) and the SDK aggregate (tools/index.ts) leave it out.
+ */
+export function buildCustomTools(env: OptInEnv = process.env): ToolDef[] {
+  return isToolGroupEnabled(TOOL_CATEGORIES.CUSTOM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+    ? tagCategory([customToolsReloadTool, ...getCustomTools()], TOOL_CATEGORIES.CUSTOM)
+    : [];
 }
 
 /** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
