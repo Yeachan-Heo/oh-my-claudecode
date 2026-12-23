@@ -193,11 +193,13 @@ function readonlyArgv(words, table, top) {
 // The team API of a team worker (`omc team api ...`): the protocol calls that claim tasks and write the worker's status. Only a team worker
 // gets it (options.teamApi); a role that runs as a subagent does not change the team state.
 // The bridge form of the same call, which OMC writes when `omc` is not on PATH (formatOmcCliInvocation, src/utils/omc-cli-rendering.ts):
-// `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api ...`. The word is read with its expansion as written. Nothing else counts as the team API.
-const TEAM_API_BRIDGE_PROGRAM = '$CLAUDE_PLUGIN_ROOT/bridge/cli.cjs';
-const teamApiCommand = (words) => {
+// `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api ...`. The program word must be spelled that way in the source text (rawWords): a single-quoted
+// or unquoted spelling names a file called `$CLAUDE_PLUGIN_ROOT` in the working directory, not the plugin, and is refused. Nothing else counts as the team API.
+const TEAM_API_BRIDGE_PROGRAM_TEXT = '"$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs';
+const teamApiCommand = (segment) => {
+  const { words, rawWords } = segment;
   if (words.length >= 3 && commandPathAllowed(words[0]) && commandName(words[0]) === 'omc' && words[1] === 'team' && words[2] === 'api') return true;
-  return words.length >= 4 && words[0] === 'node' && words[1] === TEAM_API_BRIDGE_PROGRAM && words[2] === 'team' && words[3] === 'api';
+  return words.length >= 4 && words[0] === 'node' && rawWords[1] === TEAM_API_BRIDGE_PROGRAM_TEXT && words[2] === 'team' && words[3] === 'api';
 };
 
 // The protocol file of a team worker: an Edit under its own worker directory (the read profile writes its status and heartbeat there).
@@ -211,7 +213,7 @@ function readonlySegment(segment, options) {
       return refuse(`redirection ${r.operator}${r.target}`);
     }
   }
-  if (options.teamApi && teamApiCommand(segment.words)) return ALLOW;
+  if (options.teamApi && teamApiCommand(segment)) return ALLOW;
   return readonlyArgv(segment.words, READONLY_COMMANDS, true);
 }
 

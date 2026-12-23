@@ -97,6 +97,15 @@ export function readOnlyAgentRoles(): ReadonlySet<string> {
   return readOnlyRoles;
 }
 
+/**
+ * Whether a team worker runs as a read role: a Claude worker whose explicit role is one of readOnlyAgentRoles(). Such a worker
+ * cannot run mkdir or touch (the read guard refuses them), so the leader creates its protocol files before the launch and the
+ * worker changes them with Edit (writeWorkerOverlay in worker-bootstrap.ts). Other providers have no Edit tool and keep the old overlay.
+ */
+export function isReadOnlyTeamWorker(agentType: string, role: string | undefined): boolean {
+  return agentType === 'claude' && role !== undefined && readOnlyAgentRoles().has(role);
+}
+
 export function parseWorkerPermissionSwitch(value: string | undefined): WorkerPermissionSwitch {
   const trimmed = value?.trim() ?? '';
   const normalized = trimmed.toLowerCase();

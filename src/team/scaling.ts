@@ -92,7 +92,7 @@ import {
   canonicalTeamStatePath,
   teamStateRoot as resolveTeamStateRoot,
 } from "./state-paths.js";
-import { parseWorkerPermissionSwitch } from "./worker-permissions.js";
+import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
 import { writeWorkerOverlay } from "./worker-bootstrap.js";
 import {
   prFlowPublishBase,
@@ -1494,6 +1494,7 @@ export async function scaleUpOwned(
                 ...(canonical && shouldInjectContract(canonical, workerAgentType)
                   ? { reviewerRole: true }
                   : {}),
+                readOnlyRole: isReadOnlyTeamWorker(workerAgentType, permissionRole),
               };
               const overlayPath = await writeWorkerOverlay(workerOverlayParams);
               const overlayContent = await readFile(overlayPath, "utf-8");

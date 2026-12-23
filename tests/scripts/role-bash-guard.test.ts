@@ -274,6 +274,11 @@ describe('readonly profile: file writers, Monitor, PowerShell and the team worke
     expect(evaluateRoleBash(`${bridge}; rm -rf x`, 'readonly', team).ok).toBe(false);
     expect(evaluateRoleBash('node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs ask codex x', 'readonly', team).ok).toBe(false);
     expect(evaluateRoleBash('node ./bridge/cli.cjs team api claim-task', 'readonly', team).ok).toBe(false);
+    // The program word is judged as written: single quotes make a literal file name, and an unquoted expansion is another spelling.
+    expect(evaluateRoleBash("node '$CLAUDE_PLUGIN_ROOT/bridge/cli.cjs' team api claim-task", 'readonly', team).ok).toBe(false);
+    expect(evaluateRoleBash('node $CLAUDE_PLUGIN_ROOT/bridge/cli.cjs team api claim-task', 'readonly', team).ok).toBe(false);
+    expect(evaluateRoleBash('node "$CLAUDE_PLUGIN_ROOT/bridge/cli.cjs" team api claim-task', 'readonly', team).ok).toBe(false);
+    expect(evaluateRoleBash('node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api claim-task', 'readonly', team).ok).toBe(true);
     const noPlugin = formatOmcCliInvocation('team api read-task --input \'{}\'', { omcAvailable: false, env: {} as NodeJS.ProcessEnv });
     expect(noPlugin).toBe('omc team api read-task --input \'{}\'');
     expect(evaluateRoleBash(noPlugin, 'readonly', team).ok).toBe(true);
