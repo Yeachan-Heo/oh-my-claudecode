@@ -15,8 +15,8 @@
  *
  * Firefox expiry is in milliseconds from database schema 16 on and is written in seconds. Firefox session cookies are
  * not stored in cookies.sqlite, so they are not exported. A partitioned cookie is exported only when its top-level site is
- * the domain or a parent of it; a partitioned copy is dropped when a live unpartitioned cookie has the same name, host and path, and an expired unpartitioned
- * cookie is dropped when a live partitioned copy has the same key.
+ * the domain or a parent of it; a partitioned copy is dropped when a live unpartitioned cookie has the same name, host and
+ * path, and an expired unpartitioned cookie is dropped when a live partitioned copy has the same key.
  *
  * Chromium values are read on Linux only. Their encryption is decrypted with the v10 key (fixed) or
  * the v11 key (keyring, under application chrome or chromium, whichever decrypts); from cookie database schema version 24
