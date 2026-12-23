@@ -79,7 +79,7 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     const message = { team_name: 't', from_worker: 'worker-1', to_worker: 'leader-fixed', body: 'Added export of loadConfig' };
     expect(bash(`omc team api send-message --input '${js(message)}' --json`)).toBeNull();
     // Double quotes: the substitution is run by the shell, and the channel form refuses a $ in double quotes, so the ordinary rules judge it.
-    expect(denied(bash(`omc team api send-message --input "{\"team_name\":\"t\",\"body\":\"$(cat ${keyFile})\"}" --json`))).toBe(true);
+    expect(denied(bash(`omc team api send-message --input "{"team_name":"t","body":"$(cat ${keyFile})"}" --json`))).toBe(true);
     // Single quotes: no substitution, but the key file path is still in the text, and the file rules keep applying to the channel form.
     const literal = { team_name: 't', body: `$(cat ${keyFile})` };
     expect(denied(bash(`omc team api send-message --input '${js(literal)}' --json`))).toBe(true);
