@@ -4387,16 +4387,18 @@ async function main() {
     // existed as prose in agents/explore.md. A full-file Read of an oversized file
     // is warned once and denied afterwards; targeted reads, small files,
     // allowlisted paths, and OMC_READ_BUDGET=off pass through.
+    // Not in auto mode: a Read input changed without a decision may be rejected there, as the image copy and the Bash rewrite are skipped too.
     let readBudget = evaluateReadBudget({
       toolName,
       toolInput: data.toolInput || data.tool_input || {},
       stateDir,
+      allowSkeleton: data.permission_mode !== 'auto',
       loadOmcConfig,
       cwd: directory,
     });
     // OMC_READ_SKELETON=1 (see read-budget-preflight.mjs): the read is redirected to the skeleton file. A file outside the
-    // workspace, or one a Read deny or ask rule can cover, gets no skeleton (skeletonMayShow). When no skeleton can be
-    // written, the read falls back to the warn-then-deny gate below.
+    // workspace, one a Read deny or ask rule can cover, or any file while an organization policy source exists, gets no skeleton
+    // (skeletonMayShow). When no skeleton can be written, the read falls back to the warn-then-deny gate below.
     if (readBudget?.decision === 'skeleton') {
       const toolInput = data.toolInput || data.tool_input || {};
       const displayName = relative(directory, readBudget.path) || readBudget.path;

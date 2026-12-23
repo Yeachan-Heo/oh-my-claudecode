@@ -199,7 +199,8 @@ function parseSingleShellWord(text) {
  * deny or ask rule of the user or managed settings, or of the project settings of `cwd` and of CLAUDE_PROJECT_DIR with the
  * directories above them up to the work tree root (readGateSettingSources), can cover it. The rules are read with the readers
  * of the provider worker (settings.cjs), and the cover test is readRuleCovers (instructions.cjs), which answers yes whenever
- * it cannot tell. Fails closed: any error returns false, and the caller falls back to the budget gate.
+ * it cannot tell. An organization policy source of the host (orgPolicyPresent) also refuses it: its Read rules are not read here,
+ * so the presence of one, whatever it holds, gives up the judgment. Fails closed: any error returns false, and the caller falls back to the budget gate.
  *
  * @param {string} absolutePath - File the Read tool names, absolute.
  * @param {string} cwd - Working directory of the session, the workspace.
@@ -214,6 +215,7 @@ export function skeletonMayShow(absolutePath, cwd, configDir, env = process.env)
     const { readRuleCovers } = require('../provider/lib/instructions.cjs');
     const real = realpathSync(absolutePath);
     if (!pathWithin(real, realpathSync(cwd))) return false;
+    if (settings.orgPolicyPresent(configDir, env)) return false;
     const rules = [
       ...settings.projectRestrictions(settings.readGateSettingSources([cwd, env.CLAUDE_PROJECT_DIR?.trim()].filter(Boolean)), cwd).read,
       ...settings.settingsReadRules(join(configDir, 'settings.json'), 'user'),
