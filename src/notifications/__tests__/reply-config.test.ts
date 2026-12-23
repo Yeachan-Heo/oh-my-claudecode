@@ -471,6 +471,39 @@ describe("reply config", () => {
     expect(readOff()?.x).toBeUndefined();
   });
 
+  it("does not read X when only the ntfy adapter is active", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.OMC_NTFY = "1";
+    process.env.OMC_NTFY_TOPIC = "omc-topic";
+    process.env.OMC_REPLY_ENABLED = "true";
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        reply: { enabled: true, x: { enabled: true, botUserId: "777", accessToken: "token", allowFrom: ["111"] } },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+    const config = getReplyConfig();
+    expect(config).not.toBeNull();
+    expect(config?.x).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("X reply adapter disabled"));
+  });
+
+  it("reads X next to a chat bot and the ntfy adapter", async () => {
+    process.env.OMC_NTFY = "1";
+    process.env.OMC_NTFY_TOPIC = "omc-topic";
+    process.env.OMC_REPLY_ENABLED = "true";
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        telegram: { enabled: true, botToken: "123:abc", chatId: "999" },
+        reply: { enabled: true, x: { enabled: true, botUserId: "777", accessToken: "token", allowFrom: ["111"] } },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()?.x).toMatchObject({ botUserId: "777", allowFrom: ["111"] });
+  });
+
   it("warns when reply.x is enabled without a chat bot, and returns no reply config", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     mockConfigFile({
