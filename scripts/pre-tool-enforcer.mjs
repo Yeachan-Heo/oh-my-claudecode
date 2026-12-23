@@ -31,13 +31,6 @@ import { evaluateReadBudget, skeletonMayShow } from './lib/read-budget-preflight
 import { readDedupDenial } from './lib/read-dedup.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import {
-  EFFECT_ACCEPT_RULES_FILE,
-  findProtectedRule,
-  isEffectRulesWrite,
-  isGuardedToolName,
-  loadEffectAcceptRules,
-} from './lib/effect-accept.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
@@ -4060,9 +4053,6 @@ async function main() {
         emitPreToolUseOutput(planPhaseDeny, data);
         return;
       }
-    }
-
-    if (process.env.OMC_EFFECT_ACCEPT === '1') {
     }
 
     // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD): the read-only and verify profiles for the roles in OMC_ROLE_BASH_GUARD_ROLES.
