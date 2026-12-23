@@ -2020,8 +2020,9 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
     }
   }
 
-  // Wake OpenClaw gateway for keyword-detector (non-blocking, fires for all prompts)
-  if (input.sessionId) {
+  // Wake OpenClaw gateway for keyword-detector (non-blocking, fires for all prompts). The off-record command
+  // prompt itself sends nothing, so the prompt is passed to the gate; the wake gate sees no prompt.
+  if (input.sessionId && !isOffRecordEgress({ sessionId: input.sessionId, prompt: promptText })) {
     _openclaw.wake("keyword-detector", {
       sessionId: input.sessionId,
       projectPath: directory,
