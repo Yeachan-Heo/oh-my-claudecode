@@ -413,7 +413,7 @@ describe('code-wiki verify-wiki.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
-  it('does not check a README module link inside a closed fenced code block', () => {
+  it('skips a README module link inside a closed fenced code block and reports one outside it', () => {
     writeWiki({ readme: '# Demo\n\n```md\n[Billing](modules/billing.md)\n```\n\n- [Invoices](modules/invoices.md)\n' });
     const { status, report } = run();
     expect(status).toBe(1);
