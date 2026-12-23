@@ -212,7 +212,7 @@ describe('team leader handover on /clear and /resume', () => {
     expect(fs.existsSync(markerPath())).toBe(false);
   });
 
-  it('a team name from mode state is not handed over when the team has no config or manifest', async () => {
+  it('a team name from mode state is not handed over when the team has no directory', async () => {
     const teamStatePath = resolveSessionStatePaths('team', OLD_SESSION, dir).sessionScoped;
     fs.mkdirSync(path.dirname(teamStatePath), { recursive: true });
     fs.writeFileSync(teamStatePath, JSON.stringify({ active: true, session_id: OLD_SESSION, team_name: 'ghost-team', current_phase: 'team-exec' }));
@@ -220,6 +220,17 @@ describe('team leader handover on /clear and /resume', () => {
 
     await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
     expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('a team directory without config or manifest counts, so its hand-over fails and the marker stays', async () => {
+    fs.mkdirSync(path.join(dir, '.omc', 'state', 'team', 'bare-team'), { recursive: true });
+    const teamStatePath = resolveSessionStatePaths('team', OLD_SESSION, dir).sessionScoped;
+    fs.mkdirSync(path.dirname(teamStatePath), { recursive: true });
+    fs.writeFileSync(teamStatePath, JSON.stringify({ active: true, session_id: OLD_SESSION, team_name: 'bare-team', current_phase: 'team-exec' }));
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+    expect(fs.existsSync(markerPath())).toBe(true);
   });
 
   it('a consumed marker does not act a second time', async () => {

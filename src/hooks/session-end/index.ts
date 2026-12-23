@@ -755,19 +755,26 @@ export async function findSessionOwnedTeams(directory: string, sessionId: string
   return (await scanSessionOwnedTeams(directory, sessionId)).teamNames;
 }
 
+/**
+ * The team that this session's mode state names, counted only when that team's directory exists.
+ * A native /team leaves state that names a team with no directory; production creates the directory on reservation.
+ * Every path that turns this state into a team name goes through here, so the rule is defined once.
+ */
+function sessionStateTeamName(directory: string, sessionId: string): string | null {
+  const teamState = readModeStateWithMeta<Record<string, unknown>>('team', directory, sessionId);
+  const name = canClearStateForSession(teamState, sessionId) ? extractTeamNameFromState(teamState) : null;
+  if (!name) return null;
+  const teamDir = path.join(getOmcRoot(directory), 'state', 'team', name);
+  return fs.statSync(teamDir, { throwIfNoEntry: false })?.isDirectory() ? name : null;
+}
+
 /** The teams that name this session as leader, and the teams whose config is unreadable and not matched by the manifest. */
 async function scanSessionOwnedTeams(directory: string, sessionId: string): Promise<{ teamNames: string[]; unreadable: string[] }> {
   const teamNames = new Set<string>();
   const unreadable: string[] = [];
-  const teamState = readModeStateWithMeta<Record<string, unknown>>('team', directory, sessionId);
-  const stateTeamName = canClearStateForSession(teamState, sessionId)
-    ? extractTeamNameFromState(teamState)
-    : null;
+  const stateTeamName = sessionStateTeamName(directory, sessionId);
+  if (stateTeamName) teamNames.add(stateTeamName);
   const teamRoot = path.join(getOmcRoot(directory), 'state', 'team');
-  // The mode state may name a team that no longer exists (a native /team leaves such state): it counts only when its team directory is on disk, as production creates it.
-  if (stateTeamName && fs.statSync(path.join(teamRoot, stateTeamName), { throwIfNoEntry: false })?.isDirectory()) {
-    teamNames.add(stateTeamName);
-  }
   if (!fs.existsSync(teamRoot)) {
     return { teamNames: [...teamNames], unreadable };
   }
@@ -1130,10 +1137,7 @@ export async function prepareSessionEndWorkerInput(directory: string, input: Ses
 
 /** Foreground path: only durable local state and worker launch; deferred adapters are worker-owned. */
 function buildDurableSessionEndPayload(directory: string, input: SessionEndInput, metrics: SessionMetrics): Record<string, unknown> {
-  const teamState = readModeStateWithMeta<Record<string, unknown>>('team', directory, input.session_id);
-  const teamName = teamState && canClearStateForSession(teamState, input.session_id)
-    ? extractTeamNameFromState(teamState)
-    : undefined;
+  const teamName = sessionStateTeamName(directory, input.session_id);
   // Keep only routing identifiers and booleans: credentials remain in the inherited worker environment.
   return {
     transcriptPath: input.transcript_path,

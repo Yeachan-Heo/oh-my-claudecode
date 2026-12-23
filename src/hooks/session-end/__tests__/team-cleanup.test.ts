@@ -57,7 +57,13 @@ vi.mock('../../../lib/worktree-paths.js', async () => {
   };
 });
 
-import { cleanupSessionOwnedTeams } from '../index.js';
+vi.mock('../worker.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../worker.js')>()),
+  spawnSessionEndWorker: vi.fn(() => true),
+}));
+
+import { cleanupSessionOwnedTeams, processSessionEnd } from '../index.js';
+import { readSessionEndJob } from '../cleanup-manifest.js';
 
 describe('processSessionEnd team cleanup (#1632)', () => {
   const INSTANCE_A = '11111111-1111-4111-8111-111111111111';
@@ -508,5 +514,47 @@ describe('processSessionEnd team cleanup (#1632)', () => {
     });
     expect(teamCleanupMocks.teamReadConfig).not.toHaveBeenCalled();
     expect(teamCleanupMocks.shutdownTeamV2).not.toHaveBeenCalled();
+  });
+
+  const writeStateTeam = (sessionId: string, teamName: string): void => {
+    const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
+    fs.mkdirSync(teamSessionDir, { recursive: true });
+    fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'), JSON.stringify({
+      active: true, session_id: sessionId, team_name: teamName, current_phase: 'team-exec',
+    }), 'utf-8');
+  };
+  const runSessionEnd = async (sessionId: string): Promise<void> => {
+    await processSessionEnd({
+      session_id: sessionId, transcript_path: path.join(tmpDir, 'missing.jsonl'), cwd: tmpDir, reason: 'other',
+    } as Parameters<typeof processSessionEnd>[0]);
+  };
+
+  it('a state team named without a directory is left out of the durable session-end payload', async () => {
+    const sessionId = 'pid-1632-durable-ghost';
+    writeStateTeam(sessionId, 'ghost-team');
+
+    await runSessionEnd(sessionId);
+
+    // The worker runs team-cleanup with these names and throws team-cleanup-incomplete on any failed entry.
+    const names = readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].payload.initialTeamNames as string[];
+    expect(names).toEqual([]);
+    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId, names)).resolves.toEqual({
+      attempted: [], cleaned: [], failed: [],
+    });
+  });
+
+  it('a state team with a directory but no config is still reported incomplete through session end', async () => {
+    const sessionId = 'pid-1632-durable-dir';
+    makeTeamDir('dir-only-team');
+    writeStateTeam(sessionId, 'dir-only-team');
+
+    await runSessionEnd(sessionId);
+
+    const names = readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].payload.initialTeamNames as string[];
+    expect(names).toEqual(['dir-only-team']);
+    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId, names)).resolves.toEqual({
+      attempted: ['dir-only-team'], cleaned: [],
+      failed: [{ teamName: 'dir-only-team', error: 'team-shutdown-preserved:config_missing_cleanup_evidence' }],
+    });
   });
 });
