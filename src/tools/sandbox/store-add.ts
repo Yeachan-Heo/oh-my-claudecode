@@ -8,7 +8,7 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest, type RequestOptions } from 'node:https';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { ftsStoreUnavailableReason, replaceSource } from '../../../scripts/lib/fts-store.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
@@ -54,7 +54,8 @@ function collectFiles(dir: string, found: string[]): void {
 
 function readProjectPath(path: string, workingDirectory?: string): Gathered {
   const root = realpathSync(toolProjectRoot(workingDirectory));
-  const real = resolveToolFile(path, { insideProject: true, workingDirectory });
+  // A relative path is relative to the project root sandbox_run runs in, the same base for both tools.
+  const real = resolveToolFile(resolve(root, path), { insideProject: true, workingDirectory });
   const files: string[] = [];
   if (statSync(real).isDirectory()) collectFiles(real, files);
   else files.push(real);

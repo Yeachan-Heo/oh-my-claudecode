@@ -614,4 +614,13 @@ describe('the secrets group: a stored value is masked before the output index ke
     expect(replyText(batch)).toContain('nothing is stored and the content is not shown');
     expect(existsSync(marker)).toBe(false);
   });
+
+  it('runs no program while the secret store cannot be read, and says so', async () => {
+    writeFileSync(join(secrets.home, 'secrets', 'store.json'), 'not json');
+    const marker = join(secrets.home, 'run-ran');
+    const run = await call('sandbox_run', { language: 'bash', code: `touch ${marker}` });
+    expect(run.isError).toBe(true);
+    expect(replyText(run)).toContain('nothing is stored and the content is not shown');
+    expect(existsSync(marker)).toBe(false);
+  });
 });

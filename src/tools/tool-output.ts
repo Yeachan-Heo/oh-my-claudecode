@@ -7,7 +7,7 @@ import { realpathSync } from 'fs';
 import { isAbsolute, relative, resolve, sep } from 'path';
 import { wrapUntrustedCliResponse } from '../agents/prompt-helpers.js';
 import { isToolPathRestricted } from '../lib/security-config.js';
-import { toolProjectRoot } from '../lib/worktree-paths.js';
+import { toolProjectRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 
 // The closing marker of the untrusted frame (wrapUntrustedCliResponse), and the form that replaces it inside the text.
 // They have the same length, so escaping never makes the frame longer than the cap allowed.
@@ -43,10 +43,12 @@ export function capToolText(text: string, maxBytes: number, dropped = 0): string
  * @throws Error when the path is outside the project, or does not exist.
  */
 export function resolveToolFile(path: string, options: { insideProject: boolean; workingDirectory?: string }): string {
-  // A relative path is relative to the session directory when one is bound, else to the process directory.
-  const resolved = options.workingDirectory === undefined ? resolve(path) : resolve(options.workingDirectory, path);
+  // A relative path of a bound session is relative to its project, the root its sandbox runs in; unbound, to the process directory.
+  const bound = options.workingDirectory === undefined ? null : toolProjectRoot(options.workingDirectory);
+  const resolved = bound === null ? resolve(path) : resolve(bound, path);
   if (!options.insideProject && !isToolPathRestricted()) return resolved;
-  const root = realpathSync(toolProjectRoot(options.workingDirectory));
+  // Unbound, the project is the host's trusted root through the imported validateWorkingDirectory.
+  const root = realpathSync(bound ?? validateWorkingDirectory());
   const real = realpathSync(resolved);
   const rel = relative(root, real);
   if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {

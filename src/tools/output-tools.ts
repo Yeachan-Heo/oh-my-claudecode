@@ -17,7 +17,7 @@ import {
   type SearchHit,
 } from '../../scripts/lib/fts-store.mjs';
 import { OUTPUT_INDEX_NAME, OUTPUT_RETENTION_DAYS } from '../../scripts/lib/tool-output-compress.mjs';
-import { getOmcRoot, toolProjectRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor, toolProjectRoot } from '../lib/worktree-paths.js';
 import { frameUntrusted } from './tool-output.js';
 
 /** The longest reply of either tool, in bytes. */
@@ -84,8 +84,10 @@ const invalidArguments = (tool: string, error: z.ZodError) =>
 export function withOutputIndex(action: (store: FtsStore) => Reply, workingDirectory?: string): Reply {
   let store: FtsStore | null = null;
   try {
+    // The index keeps the state root of the session's directory: a submodule's superproject, where the hooks write their state.
+    const project = toolProjectRoot(workingDirectory);
     store = openStore(OUTPUT_INDEX_NAME, {
-      stateRoot: getOmcRoot(toolProjectRoot(workingDirectory)),
+      stateRoot: getOmcRoot(workingDirectory === undefined ? project : resolveSessionStateAnchor(project)),
       retentionDays: OUTPUT_RETENTION_DAYS,
     });
     if (!store) return reply(ftsStoreUnavailableReason() ?? 'the output index is unavailable', true);
