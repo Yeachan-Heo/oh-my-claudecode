@@ -278,6 +278,11 @@ describe('T1c the page holds no secret of the Jev masks, of the Cookie and Autho
     ['a quoted password and a quoted token whose second line holds the secret', 'connect(password=pw, token="aaa\nZmyslone99")', 'Zmyslone99'],
     ['a bot token with a quoted value and a word after it', 'set bot token="<your token>" in .env', 'your token'],
     ['a quoted password flag with spaces', 'mysql --password "correct horse battery"', 'horse battery'],
+    ['a Key and Value pair with a password name', '{"Key":"DB_PASSWORD","Value":"hunter2zz"}', 'hunter2zz'],
+    ['a ParameterKey and ParameterValue pair with a password name', '{"ParameterKey":"DBPassword","ParameterValue":"Zmyslone77"}', 'Zmyslone77'],
+    ['a password label with a trailing space and its value on the next line', 'password: \nZmyslone77', 'Zmyslone77'],
+    ['a YAML block password whose value is on the next line', 'password: |\n  Zmyslone77', 'Zmyslone77'],
+    ['a private key built from concatenated string lines', 'const privateKey = "-----BEGIN PRIVATE KEY-----\\n" +\n"MIIEfakeZmyslone1234\\n" +\n"-----END PRIVATE KEY-----"', 'MIIEfakeZmyslone1234'],
   ];
 
   it.each(cases)('masks %s on the page, and the final check passes', async (_label, text, secret) => {
