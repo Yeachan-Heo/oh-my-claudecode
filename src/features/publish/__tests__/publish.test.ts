@@ -263,6 +263,7 @@ describe('T1c the page holds no secret of the Jev masks, of the Cookie and Autho
     ['a password with spaces', 'password: correct horse battery', 'horse battery'],
     ['a passwd with an equals sign and spaces', 'passwd=correct horse', 'horse'],
     ['a quoted token whose second line holds the secret', 'token="fakeline one\nZmyslone88" tail', 'Zmyslone88'],
+    ['a quoted password with a space after the colon, whose second line holds the secret', 'password: "fakeline one\nZmyslone88"', 'Zmyslone88'],
   ];
 
   it.each(cases)('masks %s on the page, and the final check passes', async (_label, text, secret) => {

@@ -63,7 +63,7 @@ function escapedLine(text: string): string {
 }
 
 /** A password, passwd or passphrase with a value of no quotes: the rest of its line is masked, spaces included. */
-const PASSWORD_LINE = /(password|passwd|passphrase)(["']?[ \t]*[:=][ \t]*)(?!["'])[^\r\n]+/gi;
+const PASSWORD_LINE = /(password|passwd|passphrase)(["']?[ \t]*[:=][ \t]*)(?![ \t]*["'])[^\r\n]+/gi;
 /** A secret label before a quoted value: the value is masked up to its closing quote, which may be on a later line. */
 const SECRET_LABEL_QUOTE = /(key|token|secret|password|passwd|passphrase|pwd|pass|credentials?)["']?[ \t]*[:=][ \t]*(["'])/gi;
 /** The most characters of a quoted value that are masked. A value that does not close within the limit is masked up to it. */
