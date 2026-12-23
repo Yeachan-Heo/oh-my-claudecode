@@ -9,7 +9,7 @@ if [ ! -x @NODE@ ] || [ ! -f @ENTRY@ ]; then
     @PREVIOUS@/@HOOK@ "$@" || exit $?
   fi
   case @HOOK@ in
-    pre-commit|pre-push)
+    pre-commit|pre-merge-commit|pre-push)
       echo "change window: the hook entry is missing; run omc change-window uninstall" >&2
       exit 1
       ;;

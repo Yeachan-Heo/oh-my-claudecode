@@ -519,6 +519,17 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     expect(commit.stderr).toContain('change window');
   });
 
+  it('refuses a merge commit with the way out when the entry is missing, as it does for a commit', () => {
+    const repo = makeRepo();
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+    const wrapper = join(repo, '.git', 'omc-change-window', 'hooks', 'pre-merge-commit');
+    writeFileSync(wrapper, readFileSync(wrapper, 'utf8').split(process.execPath).join('/nonexistent/node'));
+
+    const run = spawnSync('sh', [wrapper], { cwd: repo, encoding: 'utf8', input: '', env: isolatedGitEnv() });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain('omc change-window uninstall');
+  });
+
   it('lets a non-guarded hook through, after the replaced hook, when the entry is missing', () => {
     const repo = makeRepo();
     writeExecutable(join(repo, '.git', 'hooks', 'post-checkout'), '#!/bin/sh\necho ran > marker\n');
