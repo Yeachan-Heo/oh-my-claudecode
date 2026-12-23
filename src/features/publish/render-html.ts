@@ -78,8 +78,12 @@ const SECRET_LABEL_QUOTE =
   /(?:(?:key|token|secret|password|passwd|passphrase|pwd|pass|credentials?)["']?[ \t]*[:=]|--(?:password|passwd|passphrase|token|secret|pwd|pass)[ \t]+)[ \t]*(?<quote>["'])/gi;
 /** The most characters of a quoted value that are masked. A value that does not close within the limit is masked to the end of the text. */
 const QUOTED_SECRET_LIMIT = 2000;
-/** What may stand after a closing quote: a closing bracket, a comma, a semicolon, a plus or a white space. */
-const AFTER_CLOSING_QUOTE = /[)\]},;+\s]/;
+/**
+ * What may stand after a closing quote: a closing bracket, a comma, a semicolon, a plus or a white space, or a run of asterisks that ends
+ * the line or the text. The Jev masks run before this scan and replace what stands after a quote with `***` (`input("API key: ")` becomes
+ * `input("API key: "***`), so the asterisks stand where the bracket was. The regex is sticky: the caller sets lastIndex to the end of the quote.
+ */
+const AFTER_CLOSING_QUOTE = /[)\]},;+\s]|\*+(?=[\r\n]|$)/y;
 
 /** The most passes of the assigned-value and token rules over one text: a pass can expose a value that the next one masks. */
 const MASK_PASSES = 8;
@@ -121,9 +125,9 @@ function maskQuotedSecrets(text: string): string {
       slashes = char === '\\' ? slashes + 1 : 0;
     }
     // A quote opens a value when an even number of its kind stands before it on its line. An odd number makes it a closing quote, as in
-    // `input("API key: ")`, when a character that may follow a closing quote stands after it, or the text ends; otherwise it still opens.
-    const after = text[start];
-    const closes = (quote === "'" ? singles : doubles) % 2 !== 0 && (after === undefined || AFTER_CLOSING_QUOTE.test(after));
+    // `input("API key: ")`, when a character or a run of asterisks that may follow a closing quote stands after it, or the text ends; otherwise it still opens.
+    AFTER_CLOSING_QUOTE.lastIndex = start;
+    const closes = (quote === "'" ? singles : doubles) % 2 !== 0 && (start === text.length || AFTER_CLOSING_QUOTE.test(text));
     // A flag value opens whatever stands before it on its line: a quote in the prose of the same line does not change that.
     if (!match[0].startsWith('--') && closes) continue;
     let end = start;

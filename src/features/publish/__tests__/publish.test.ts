@@ -1117,8 +1117,10 @@ describe('the staging folder', () => {
 });
 
 describe('T8 code after a label quote stays, and a masked value runs to its closing quote', () => {
-  it('keeps the code that follows a label quote in a line of code, and writes no class on the messages', async () => {
-    const code = 'k = input("API key: ")\nif not k:\n    raise SystemExit\nprint("ok")';
+  it.each([
+    'k = input("API key: ")\nif not k:\n    raise SystemExit\nprint("ok")',
+    'k = input("API key: ").strip()\nif not k:\n    raise SystemExit\nprint("ok")',
+  ])('keeps the code that follows a label quote in a line of code, and writes no class on the messages: %j', async (code) => {
     const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
     const result = await publishSession({
       projectRoot: root,
