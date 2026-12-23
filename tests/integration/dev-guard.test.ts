@@ -408,6 +408,11 @@ describe('/dev guard: device commands and wrappers', () => {
     'flock /tmp/lock rm /dev/null', 'flock -n /tmp/lock mkswap /dev/sdb1', 'flock -w 5 /tmp/lock blkdiscard /dev/sdb', 'flock /tmp/lock -c "blkdiscard /dev/sdb"', 'flock /tmp/lock -c "mkswap /dev/sdb1"',
     'runuser -u root -- rm /dev/null', 'runuser -u root rm /dev/null', 'runuser root rm /dev/null', 'runuser -- root rm /dev/null', 'runuser - root rm /dev/null', 'runuser -l root -c "mkswap /dev/sdb1"', 'runuser -u root -c "rm /dev/null"',
     'echo /dev/null | xargs -rI {} rm {}', 'echo /dev/null | xargs -0rn1 rm', 'echo /dev/null | xargs -ri{} rm {}', 'echo /dev/null | xargs -rd, rm',
+    'runuser -c "cp /tmp/a.img /dev/sdb" root', 'runuser -c "cp /tmp/a /dev/sda" root', 'runuser -c "rm /dev/null" root', 'runuser -c "losetup -d /dev/loop0" root', 'runuser -u root -c "cp /tmp/a /dev/sdb" extra',
+    'flock --wait 5 /tmp/lock mkswap /dev/sdb1', 'flock --wait=5 /tmp/lock blkdiscard /dev/sdb',
+    'losetup -d -O NAME /dev/loop0', 'cryptsetup -h sha512 luksFormat /dev/sdb1', 'cryptsetup -v -h sha512 -s 512 luksFormat /dev/sda3', 'cryptsetup -M luks2 luksFormat /dev/sdb1',
+    'cryptsetup -o 0 luksFormat /dev/sdb1', 'cryptsetup --header /dev/sdb2 luksFormat disk.img', 'cryptsetup --header=/dev/sdb2 luksHeaderRestore disk.img',
+    'cryptsetup luksUUID --uuid 1234 /dev/sdb1', 'cryptsetup luksUUID --uuid=1234 /dev/sdb1',
   ])('refuses %j', (command) => {
     const v = verdict(command);
     expect(v.decision, `not refused: ${JSON.stringify(command)}`).toBe('deny');
@@ -421,6 +426,12 @@ describe('/dev guard: device commands and wrappers', () => {
     'flock /tmp/lock true', 'flock -n /tmp/lock -c "ls /dev"', 'flock /tmp/lock ls /dev', 'flock /dev/null true',
     'runuser -u root -- ls /dev', 'runuser -u root -c "ls /dev/shm"', 'runuser -l root -c "echo ok"', 'runuser root -c "cat /dev/sda"',
     'echo /dev/null | xargs -rn1 ls', 'echo x | xargs -rI {} ls /dev/null', 'echo /dev/null | xargs -ri{} ls {}', 'echo /dev/null | xargs -0rn1 cat',
+    'runuser -c "losetup /dev/loop0" root', 'runuser -u root -c "losetup /dev/loop0"', 'runuser -c "ls /dev/shm" root',
+    'losetup -n -O BACK-FILE /dev/loop0', 'losetup -l --output NAME,BACK-FILE /dev/loop0', 'losetup -O NAME /dev/loop0',
+    'cryptsetup luksUUID /dev/sdb1', 'cryptsetup bitlkDump /dev/sdb1', 'cryptsetup fvault2Dump /dev/sdb1',
+    'cryptsetup --header /tmp/h.img luksDump /dev/sdb1', 'cryptsetup -M luks2 luksDump /dev/sdb1', 'cryptsetup --type luks2 luksDump /dev/sdb1',
+    'cryptsetup luksFormat disk.img /dev/urandom', 'cryptsetup luksAddKey disk.img /dev/stdin', 'cryptsetup luksFormat disk.img',
+    'mkswap swap.img', 'blkdiscard disk.img', 'losetup -f disk.img', 'flock --wait 5 /tmp/lock true',
   ])('allows %j', (command) => {
     const v = verdict(command);
     expect(v.checks, `false refusal: ${JSON.stringify(command)} -> ${v.reason}`).not.toContain('dev-path');

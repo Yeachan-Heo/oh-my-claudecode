@@ -44,13 +44,13 @@ const DEV_MAX_DEPTH = 6; // nested bash -c, eval, ssh, here-documents and find -
 const DEV_SHELLS = new Set(['bash', 'sh', 'dash', 'zsh', 'ksh', 'ash']);
 const DEV_FEEDERS = new Set(['echo', 'printf', 'ls', 'find', 'readlink', 'realpath']); // commands whose arguments become the input of the next command in a pipe (xargs)
 const FIND_REFERENCE = /^-(?:newer|anewer|cnewer|samefile|newer[acmBt][acmBt])$/; // find tests whose argument is a file to compare with, not a file found
-const CRYPTSETUP_READ = new Set(['isLuks', 'luksDump', 'luksHeaderBackup', 'status', 'benchmark', 'tcryptDump']); // the actions that only read a device (luksHeaderBackup writes only its --header-backup-file, which is checked)
+const CRYPTSETUP_READ = new Set(['isLuks', 'luksDump', 'luksHeaderBackup', 'status', 'benchmark', 'tcryptDump', 'bitlkDump', 'fvault2Dump']); // the actions that only read a device (luksHeaderBackup writes only its --header-backup-file, which is checked; luksUUID reads too, without --uuid)
 
 // The wrappers the dev guard reads: DEV_WRAPPERS, and flock and runuser, whose -c TEXT is a shell text read as eval. They are not in DEV_WRAPPERS, which the
 // role and verify guards unwrap too, so the verdicts of those guards do not change with them.
 const DEV_GUARD_WRAPPERS = {
   ...DEV_WRAPPERS,
-  flock: { val: ['-E', '--conflict-exit-code', '-w', '--timeout'], skip: 1, text: ['-c', '--command'] }, // flock [OPTION] FILE COMMAND, or FILE -c TEXT
+  flock: { val: ['-E', '--conflict-exit-code', '-w', '--timeout', '--wait'], skip: 1, text: ['-c', '--command'] }, // flock [OPTION] FILE COMMAND, or FILE -c TEXT
   runuser: { val: ['-u', '--user', '-g', '--group', '-G', '--supp-group', '-s', '--shell', '-w', '--whitelist-environment'], skip: 1, text: ['-c', '--command'], user: ['-u', '--user'] }, // the user is the first operand, unless -u names it
 };
 
@@ -234,10 +234,10 @@ const shellTextOption = (a, next, spec) => {
     const eq = a.indexOf('=');
     const name = eq > 0 ? a.slice(0, eq) : a;
     if (!spec.text.some((o) => longIs(name, o, 3))) return undefined;
-    return eq > 0 ? { text: a.slice(eq + 1), takesNext: false } : { text: next ?? '', takesNext: true };
+    return eq > 0 ? a.slice(eq + 1) : next ?? '';
   }
   for (let k = 1; k < a.length; k++) {
-    if (spec.text.includes(`-${a[k]}`)) return k + 1 < a.length ? { text: a.slice(k + 1), takesNext: false } : { text: next ?? '', takesNext: true };
+    if (spec.text.includes(`-${a[k]}`)) return k + 1 < a.length ? a.slice(k + 1) : next ?? '';
     if (spec.val.includes(`-${a[k]}`)) return undefined;
   }
   return undefined;
@@ -294,7 +294,7 @@ export function devUnwrap(values, keywords = new Set(), wrappers = DEV_WRAPPERS)
       if (spec.assign && isAssignment(a)) continue;
       if (!a.startsWith('-') || (a === '-' && name !== 'env' && name !== 'runuser')) break; // for env and runuser a lone dash is an option (-i, -l)
       const sh = spec.text ? shellTextOption(a, values[i + 1], spec) : undefined; // flock -c TEXT, runuser -c TEXT: a shell text, and the words after it are its arguments
-      if (sh) return { name: 'eval', args: [sh.text, ...values.slice(i + (sh.takesNext ? 2 : 1))], xargs, replace, dir };
+      if (sh !== undefined) return { name: 'eval', args: [sh], xargs, replace, dir }; // the words after the text are no part of it: runuser's user, or the arguments of the shell
       if (spec.user && userOptionIn(a, spec)) user = true; // runuser -u USER: the first operand is the command
       const envS = name === 'env' && !a.startsWith('--') ? /^-[^uCaS-]*S/.exec(a) : null; // -S inside a cluster, before any letter that takes a value
       if (envS || (name === 'env' && longIs(a.split('=')[0], '--split-string', 3))) { // the text to split follows, attached or as the next argument
@@ -336,7 +336,7 @@ export function devUnwrap(values, keywords = new Set(), wrappers = DEV_WRAPPERS)
     let j = i + (spec.user && user ? 0 : (spec.skip ?? 0));
     while (spec.text && j < values.length && values[j].startsWith('-') && values[j] !== '-' && values[j] !== '--') {
       const after = shellTextOption(values[j], values[j + 1], spec);
-      if (after) return { name: 'eval', args: [after.text, ...values.slice(j + (after.takesNext ? 2 : 1))], xargs, replace, dir };
+      if (after !== undefined) return { name: 'eval', args: [after], xargs, replace, dir };
       j += wrapperTakesValue(spec.val, values[j]) ? 2 : 1;
     }
     if (spec.text && values[j] === '--') j++;
@@ -624,17 +624,19 @@ function devExtraCommand(name, args) {
     return hit(firstChanged(operands));
   }
   if (name === 'losetup') { // -a, -l, -j and a status of one device (losetup /dev/loop0) only read; detaching, and attaching a file to a device, change it
-    const { shorts, longs, operands } = parseGetopt(args, 'bjo', ['--offset', '--sector-size', '--associated']);
+    const { shorts, longs, operands } = parseGetopt(args, 'bjoO', ['--offset', '--sector-size', '--associated', '--output', '--sizelimit', '--loop-ref']);
     const detaching = shorts.some((c) => c === 'c' || c === 'd' || c === 'D') || longs.some((l) => longIs(l, '--detach', 3) || longIs(l, '--detach-all', 3) || longIs(l, '--set-capacity', 3));
     const attaching = operands.length >= 2 || (operands.length >= 1 && (shorts.includes('f') || longs.some((l) => longIs(l, '--find', 3))));
     return detaching || attaching ? hit(firstChanged(operands)) : null;
   }
   if (name === 'cryptsetup') { // the first operand is the action: the actions that only read pass, but the header backup file they write is checked; any other action changes the devices it is given
-    const { shorts, longs, operands, values } = parseGetopt(args, 'cshdiSt', ['--cipher', '--key-size', '--hash', '--iter-time', '--key-slot', '--key-file', '--type', '--timeout', '--header-backup-file']);
-    if (shorts.some((c) => c === 'h' || c === 'V') || longs.some((l) => longIs(l, '--help', 3) || longIs(l, '--version', 3))) return null;
+    const { shorts, longs, operands, values } = parseGetopt(args, 'cshdiStMoblT', ['--cipher', '--key-size', '--hash', '--iter-time', '--key-slot', '--key-file', '--type', '--timeout', '--header-backup-file', '--header', '--offset', '--size', '--keyfile-size', '--tries']);
+    if (shorts.some((c) => c === 'V') || longs.some((l) => longIs(l, '--help', 3) || longIs(l, '--version', 3))) return null; // -h is the hash here, a value letter
+    const read = CRYPTSETUP_READ.has(operands[0]) || (operands[0] === 'luksUUID' && !longs.some((l) => longIs(l, '--uuid', 3)));
+    const keyFile = operands[0] === 'luksFormat' || operands[0] === 'luksAddKey' ? 2 : operands.length; // their third operand is a key file, only read
+    const headers = values.filter(([key]) => key === '--header').map(([, value]) => value); // a detached header the action writes
     const backups = values.filter(([key]) => key === '--header-backup-file').map(([, value]) => value);
-    const targets = CRYPTSETUP_READ.has(operands[0]) ? [] : operands.slice(1);
-    return hit(firstChanged([...targets, ...backups]));
+    return hit(firstChanged([...(read ? [] : [...operands.slice(0, keyFile), ...headers]), ...backups]));
   }
   if (name === 'unzip') {
     // the options come before the archive (the first word that is no option); after it every word is a pattern for a member, even one that looks like an option,
