@@ -181,7 +181,7 @@ describe('channelMcpConfig', () => {
         'omc-channel': {
           command: process.execPath,
           args: [bundle],
-          env: { OMC_CHANNEL: '1', OMC_CHANNEL_SOURCES: 'inbox' },
+          env: { OMC_CHANNEL_SOURCES: 'inbox' },
         },
       },
     });
@@ -209,7 +209,8 @@ describe('channelMcpConfig', () => {
       mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
     };
     expect(printed.mcpServers['omc-channel'].args[0]).toMatch(/channel-mcp\.cjs$/);
-    // The entry starts the inbox source, so a session launched from it still gets the AI comments.
-    expect(printed.mcpServers['omc-channel'].env).toEqual({ OMC_CHANNEL: '1', OMC_CHANNEL_SOURCES: 'inbox' });
+    // The entry starts the inbox source. It does not set OMC_CHANNEL: the shell that starts Claude Code does, so the
+    // project's .mcp.json does not start the inbox in every session.
+    expect(printed.mcpServers['omc-channel'].env).toEqual({ OMC_CHANNEL_SOURCES: 'inbox' });
   });
 });

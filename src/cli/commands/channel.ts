@@ -44,7 +44,8 @@ export function channelCommand(): Command {
 
 function runLaunch(options: ChannelOptions, claudeArgs: string[]): void {
   if (!requireChannelSwitch('omc channel launch')) return;
-  const config = mcpConfig(options.sources);
+  // Only the private launch config sets the switch: the entry that print-config prints leaves it to the shell that starts claude.
+  const config = mcpConfig(options.sources, { OMC_CHANNEL: '1' });
   if (config === null) return;
   const configPath = writeMcpConfig(config);
   // The flag takes its value after '=': claude reads a space-separated value as a list of servers, which would take the arguments after it.
@@ -125,14 +126,14 @@ function requireChannelSwitch(command: string): boolean {
 }
 
 /** The MCP config for the sources, or null (with the error printed) when the omc-channel bundle is missing. */
-function mcpConfig(sources: string): McpConfig | null {
+function mcpConfig(sources: string, env: Record<string, string> = {}): McpConfig | null {
   const entry = channelServerEntry(parseChannelSourceList(sources));
   if (entry === null) {
     console.error('The omc-channel bundle (bridge/channel-mcp.cjs) is missing from this installation.');
     process.exitCode = 1;
     return null;
   }
-  return { mcpServers: { [CHANNEL_SERVER_NAME]: entry } };
+  return { mcpServers: { [CHANNEL_SERVER_NAME]: { ...entry, env: { ...entry.env, ...env } } } };
 }
 
 /** Writes the config to the channel state directory, mode 0600, and returns its path. */

@@ -1,16 +1,29 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { channelInboxDir } from '../../features/ai-comments/channel-inbox.js';
+import { frameUntrusted } from '../../tools/tool-output.js';
 import { createChannelServer } from '../channel-server.js';
 import { PendingChannelStore } from '../channel-pending.js';
-import { planChannelSources, planChannelSourcesFromEnv, startChannelSources } from '../channel-runtime.js';
+import {
+  planChannelSources,
+  planChannelSourcesFromEnv,
+  registerInboxSource,
+  runChannelSources,
+  startChannelSources,
+} from '../channel-runtime.js';
 import { channelSourceNames, getChannelSource, parseChannelSourceList, registerChannelSource } from '../channel-sources.js';
 
 const owner = { pid: 1001, now: () => 0, isAlive: () => true };
+
+beforeAll(() => {
+  registerInboxSource();
+});
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -46,7 +59,6 @@ describe('channel source registry', () => {
   });
 
   it('plans the inbox when OMC_CHANNEL_SOURCES is unset, and no source when it is empty', () => {
-    registerChannelSource('inbox', () => {});
     expect(planChannelSourcesFromEnv({ OMC_CHANNEL: '1' }, { omcRoot: tmpdir(), owner }).started.map((source) => source.name)).toEqual([
       'inbox',
     ]);
@@ -57,6 +69,36 @@ describe('channel source registry', () => {
     const plan = planChannelSourcesFromEnv({ OMC_CHANNEL_SOURCES: 'inbox' }, { omcRoot: tmpdir(), owner });
     expect(plan.started).toEqual([]);
     expect(plan.unknown).toEqual([]);
+  });
+});
+
+describe('channel inbox source', () => {
+  it('delivers an inbox entry through runChannelSources and removes it from the inbox', async () => {
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-channel-inbox-'));
+    try {
+      const inbox = channelInboxDir(omcRoot);
+      mkdirSync(inbox, { recursive: true });
+      writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'fine', meta: { kind: 'note' } }));
+      const plan = planChannelSources(['inbox'], { omcRoot, owner });
+      const client = new Client({ name: 'channel-test', version: '1.0.0' });
+      const received: Notification[] = [];
+      client.fallbackNotificationHandler = async (notification) => {
+        received.push(notification);
+      };
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+      const stopped = runChannelSources({ plan, transport: serverTransport, allowedSenders: new Set(), processRef });
+      await client.connect(clientTransport);
+
+      await waitFor(() => received.length === 1);
+      expect((received[0].params as { content: string }).content).toBe(frameUntrusted('fine', { tool: 'channel', source: 'inbox' }));
+      expect(existsSync(join(inbox, 'a.json'))).toBe(false);
+
+      processRef.stdin.emit('end');
+      await expect(stopped).resolves.toBe('stdin end');
+    } finally {
+      rmSync(omcRoot, { recursive: true, force: true });
+    }
   });
 });
 

@@ -463,7 +463,7 @@ describe('omc-channel server', () => {
 
     expect(await deliverChannelInbox(server, inbox)).toBe(1);
     await waitFor(() => received.length === 1);
-    expect((received[0].params as { content: string }).content).toContain('fine');
+    expect((received[0].params as { content: string }).content).toBe(framed('fine'));
   });
 
   it('does not reclaim a live claim just because the queued entry waited past the stale bound', async () => {

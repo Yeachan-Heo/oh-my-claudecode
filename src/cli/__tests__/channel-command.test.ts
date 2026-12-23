@@ -174,7 +174,7 @@ describe('omc channel', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     await channelCommand().parseAsync(['print-config', '--sources', 'fake,inbox'], { from: 'user' });
     const printed = JSON.parse(String(log.mock.calls[0][0])) as ChannelConfig;
-    expect(printed.mcpServers['omc-channel'].env).toEqual({ OMC_CHANNEL: '1', OMC_CHANNEL_SOURCES: 'fake,inbox' });
+    expect(printed.mcpServers['omc-channel'].env).toEqual({ OMC_CHANNEL_SOURCES: 'fake,inbox' });
     expect(() => readFileSync(argvFile)).toThrow();
   });
 

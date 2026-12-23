@@ -1,6 +1,7 @@
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
 import { ChannelGate } from './channel-gate.js';
 import {
   acquireLease,
@@ -13,6 +14,7 @@ import {
 import { PendingChannelStore, channelAckTool } from './channel-pending.js';
 import {
   createChannelServer,
+  pollChannelInbox,
   type RunChannelServerOptions,
   registerChannelTool,
   runChannelServer,
@@ -23,6 +25,7 @@ import {
   channelSourceNames,
   getChannelSource,
   type RegisteredChannelSource,
+  registerChannelSource,
 } from './channel-sources.js';
 
 /** Which registered sources this process starts. Built before the server exists, so the instructions can name them. */
@@ -190,6 +193,14 @@ export function startChannelSources(
       releasePlanLeases(plan);
     },
   };
+}
+
+/**
+ * Registers the inbox source: the file queue that `omc watch comments --sink channel` writes. It starts unless OMC_CHANNEL_SOURCES
+ * is set without it. It is delivered directly, not through emit, so the sender gate does not see its events. Call once per process.
+ */
+export function registerInboxSource(): void {
+  registerChannelSource('inbox', (ctx) => pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal));
 }
 
 /**
