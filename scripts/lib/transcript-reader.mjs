@@ -1,15 +1,16 @@
 // Reader of Claude Code session transcripts (JSONL). Shared by the session audit bundle (scripts/session-audit-bundle.mjs)
-// and the session history commands and autonomous memory that come after it.
+// and the omc session commands (src/features/session-history-search/transcript.ts).
 //
 // The file is streamed line by line. A line that is not a JSON object is counted in `skipped` and left out.
 // Each record gives one entry per content block:
 //   { ts, role, model, kind, tool, toolUseId, target, targetKey, text, chars, usage, messageId, isSidechain, agent, line }
 // A tool_result entry also has `isError`: the is_error flag of its block (a failed tool call).
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
-// such as command caveats and injected context, the interruption row (INTERRUPT_ROW), or isCompactSummary, the summary
-// written by /compact; the summary is written by the assistant), 'notification' (background task notifications: user-role
-// records of origin kind task-notification, and native task-notification envelopes in user-role text), 'text' (assistant
-// text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
+// such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
+// written by the assistant; or a system notice: promptSource system, or the interruption marker unless promptSource is typed),
+// 'notification' (task-notification envelopes in user-role text: origin task-notification, a bare envelope, or an envelope in
+// a system notice, wherever it sits in the text), 'text' (assistant text), 'thinking', 'tool_use',
+// 'tool_result', 'image', 'compaction'.
 // `target` of a tool_use entry is the first target field of its input, and `targetKey` names that field (file_path, path,
 // notebook_path, command, pattern, url or description); both are null for other entries.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
@@ -26,8 +27,17 @@ import { resolve } from 'node:path';
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-// The whole text of the row Claude Code writes when the user interrupts a turn. A prompt that quotes these words is not this row.
-const INTERRUPT_ROW = /^\[Request interrupted by user(?: for tool use)?\]$/;
+// User-role text that Claude Code writes for the system: background task notifications and the interruption marker.
+// A row marks a system notice with its prompt source; the text starts with the marker otherwise. A typed prompt is the
+// user's text, whatever it starts with.
+const SYSTEM_NOTICE_PREFIXES = ['<task-notification>', '[SYSTEM NOTIFICATION - NOT USER INPUT]', '[Request interrupted by user'];
+
+function isSystemNotice(record, text) {
+  if (record.promptSource === 'system') return true;
+  if (record.promptSource === 'typed') return false;
+  const body = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trimStart();
+  return SYSTEM_NOTICE_PREFIXES.some((prefix) => body.startsWith(prefix));
+}
 
 // Input fields that name what a tool call acts on; the first one present is the target.
 const TARGET_KEYS = ['file_path', 'path', 'notebook_path', 'command', 'pattern', 'url', 'description'];
@@ -38,15 +48,19 @@ function targetOf(input) {
   return null;
 }
 
-// Native background-task notification envelopes arrive as user-role text without isMeta; they are evidence, not user requests.
-function isTaskNotificationText(text) {
+// Background task notifications arrive as user-role text without isMeta; they are evidence, not user requests. The envelope
+// is a notification by itself, or it sits in a system notice (under a system header, possibly after a long preface, or in a
+// row with promptSource system). A typed prompt that holds an envelope is not a notification unless it is a bare envelope.
+const TASK_NOTIFICATION_ENVELOPE = /<task-notification(?:\s[^>]*)?>[\s\S]*<\/task-notification>/;
+const SYSTEM_NOTIFICATION_HEADER = /\[(?:SYSTEM NOTIFICATION|Background task)/i;
+
+function isTaskNotification(record, text) {
+  if (isObject(record.origin) && record.origin.kind === 'task-notification') return true;
   const trimmed = text.trim();
   if (/^<task-notification(?:\s[^>]*)?>[\s\S]*<\/task-notification>$/.test(trimmed)) return true;
   if (/^<(?:task[-_]id)>[^<]+<\/(?:task[-_]id)>[\s\S]*<status>/i.test(trimmed)) return true;
-  const nativeAt = trimmed.indexOf('<task-notification');
-  return nativeAt > 0 && nativeAt <= 100
-    && /^\[(?:SYSTEM NOTIFICATION|Background task)/i.test(trimmed)
-    && /<\/task-notification>\s*$/.test(trimmed);
+  if (!TASK_NOTIFICATION_ENVELOPE.test(trimmed)) return false;
+  return record.promptSource === 'system' || (record.promptSource !== 'typed' && SYSTEM_NOTIFICATION_HEADER.test(trimmed));
 }
 
 // Text of a tool result: a plain string, or the text blocks of a content array.
@@ -71,8 +85,6 @@ export function entriesOf(record, agent = null) {
   const model = typeof message.model === 'string' ? message.model : null;
   const messageId = typeof message.id === 'string' ? message.id : null;
   const usage = isObject(message.usage) ? message.usage : null;
-  // A background task notification is a user-role record that nobody typed, so it is never a user request.
-  const notification = isObject(record.origin) && record.origin.kind === 'task-notification';
   const meta = record.isMeta === true || record.isCompactSummary === true;
   const blocks = typeof message.content === 'string'
     ? [{ type: 'text', text: message.content }]
@@ -82,10 +94,7 @@ export function entriesOf(record, agent = null) {
     if (!isObject(block)) continue;
     const base = { ts, role, model, tool: null, toolUseId: null, target: null, targetKey: null, text: null, chars: 0, messageId, isSidechain, agent };
     if (block.type === 'text' && typeof block.text === 'string') {
-      const kind = role !== 'user' ? 'text'
-        : meta ? 'meta'
-          : notification || isTaskNotificationText(block.text) ? 'notification'
-            : INTERRUPT_ROW.test(block.text) ? 'meta' : 'user';
+      const kind = role === 'user' ? (meta ? 'meta' : isTaskNotification(record, block.text) ? 'notification' : isSystemNotice(record, block.text) ? 'meta' : 'user') : 'text';
       entries.push({ ...base, kind, text: block.text, chars: block.text.length });
     } else if (block.type === 'thinking' || block.type === 'redacted_thinking') {
       entries.push({ ...base, kind: 'thinking' });
