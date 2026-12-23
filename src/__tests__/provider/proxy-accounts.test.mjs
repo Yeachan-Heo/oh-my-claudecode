@@ -50,7 +50,8 @@ function serverProcesses(dir) {
 }
 
 // SIGKILL is delivered asynchronously: the process can still be listed for a moment after kill() returns. The
-// wait is bounded, and a server that outlives it is still listed, so the check in afterAll fails on it.
+// wait is bounded. Only the wait in afterAll is checked: a server that outlives it is still listed there, so the
+// check in afterAll fails on it. The wait in afterEach is not checked.
 const KILL_WAIT_MS = 5000;
 
 async function killServers(dir) {
