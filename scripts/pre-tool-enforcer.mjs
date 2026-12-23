@@ -483,7 +483,7 @@ function toSafeSkillName(name) {
  * loadSkillsFromDirectory's entitlement filter. Hidden skills must never be
  * suggested as invocable, even when their directory exists on disk.
  */
-let cachedCanonicalSkillRegistry = null;
+const canonicalSkillRegistryByDirectory = new Map();
 
 /**
  * Build the canonical bundled-skill registry exactly like the runtime loader
@@ -495,10 +495,12 @@ let cachedCanonicalSkillRegistry = null;
  * - the first claim of a name wins (seenNames dedup), so a directory whose
  *   name is claimed as another skill's alias is not registered under its own
  *   name.
+ * Skill states are read for `directory`, the working directory of the hook call, and the registry is cached per directory.
  * Returns Map<lowercaseName, primaryName>.
  */
-function buildCanonicalSkillRegistry() {
-  if (cachedCanonicalSkillRegistry) return cachedCanonicalSkillRegistry;
+function buildCanonicalSkillRegistry(directory) {
+  const cached = canonicalSkillRegistryByDirectory.get(directory);
+  if (cached) return cached;
   const registry = new Map();
   for (const skillsDir of getPluginSkillsDirs()) {
     let entries = [];
@@ -526,7 +528,7 @@ function buildCanonicalSkillRegistry() {
       }
       const primary = toSafeSkillName(parsed.primary || entry.name);
       // Opt-in skill states: a skill that is off under its registered name is left out, aliases included.
-      if (isSkillOffByState(primary)) continue;
+      if (isSkillOffByState(primary, directory)) continue;
       const allNames = [primary, ...parsed.aliases.map(toSafeSkillName)];
       for (const candidate of allNames) {
         const key = candidate.toLowerCase();
@@ -535,7 +537,7 @@ function buildCanonicalSkillRegistry() {
       }
     }
   }
-  cachedCanonicalSkillRegistry = registry;
+  canonicalSkillRegistryByDirectory.set(directory, registry);
   return registry;
 }
 
@@ -635,7 +637,7 @@ function resolveBundledSkill(subagentType, directory) {
   if (agentDefinitionExists(foldedName, directory, namespaced)) return null;
   // Canonical registry first: covers primaries and aliases (incl. collisions
   // like learner -> skillify, cancel-ralph -> cancel).
-  const canonicalPrimary = buildCanonicalSkillRegistry().get(foldedName);
+  const canonicalPrimary = buildCanonicalSkillRegistry(directory).get(foldedName);
   if (canonicalPrimary) return { primary: canonicalPrimary };
   // Bare identifiers stop here: the directory shortcut is reserved for the
   // pinned plugin namespace so native/session-defined agents (e.g. `Plan`)
@@ -658,7 +660,7 @@ function resolveBundledSkill(subagentType, directory) {
       }
       const safePrimary = toSafeSkillName(primary);
       // Opt-in skill states: an off skill is not suggested under its registered name.
-      if (isSkillOffByState(safePrimary)) return null;
+      if (isSkillOffByState(safePrimary, directory)) return null;
       return { primary: safePrimary };
     }
   }
@@ -2708,8 +2710,8 @@ function skillStateListsForHook(cwd) {
   return cachedSkillStateLists;
 }
 
-function isSkillOffByState(name) {
-  return skillStatesEnabled() && skillStateOf(name, skillStateListsForHook()).state === 'off';
+function isSkillOffByState(name, directory) {
+  return skillStatesEnabled() && skillStateOf(name, skillStateListsForHook(directory)).state === 'off';
 }
 
 // The skill name a Skill tool call gives, as the call gives it; undefined when it gives none.

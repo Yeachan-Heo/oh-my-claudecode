@@ -24,7 +24,7 @@ async function main() {
   if (!key) return;
   const state = skillStateOf(key, resolveSkillStatesFailOpen({ cwd: data?.cwd }));
   if (state.state !== 'off') return;
-  console.log(JSON.stringify({ decision: 'block', reason: skillStateDenialReason(key, state.by) }));
+  console.log(JSON.stringify({ decision: 'block', reason: skillStateDenialReason(key, state.by, { cwd: data?.cwd }) }));
 }
 
 // A failing hook must not hold the prompt: an error here leaves the command allowed.
