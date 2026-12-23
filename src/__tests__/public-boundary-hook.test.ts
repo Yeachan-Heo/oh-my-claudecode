@@ -214,6 +214,45 @@ describe('public boundary guard: gh write commands', () => {
   });
 });
 
+describe('public boundary guard: sandbox runs', () => {
+  // A bash program of sandbox_run or sandbox_batch is judged as the Bash command it is. The commands of a batch run in order,
+  // so the check reads them as one command, one per line.
+  const SANDBOX_RUN = 'mcp__t__sandbox_run';
+  const SANDBOX_BATCH = 'mcp__t__sandbox_batch';
+
+  beforeEach(() => {
+    git(['reset', '-q', '--hard', base]);
+    git(['branch', `--set-upstream-to=origin/${branch}`]);
+    writeConfig({});
+  });
+
+  it('denies a GitHub issue body with a local path in a sandbox_run bash program', () => {
+    const reason = reasonOf(runHook(SANDBOX_RUN, { language: 'bash', code: 'gh issue create --title t --body "log in /home/ala/proj"' }));
+    expect(reason).toContain('local_path');
+    expect(reason).not.toContain('/home/ala');
+  });
+
+  it('denies a GitHub issue body with a local path in a sandbox_batch command', () => {
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: ['ls', 'gh issue create --title t --body "log in /home/ala/proj"'] }))).toContain('local_path');
+  });
+
+  it('allows the same sandbox calls without private text', () => {
+    expect(reasonOf(runHook(SANDBOX_RUN, { language: 'bash', code: 'gh issue create --title t --body "see docs"' }))).toBeNull();
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: ['gh issue create --title t --body "see docs"'] }))).toBeNull();
+  });
+
+  it('denies a push of a commit with a local path in a sandbox_batch command', () => {
+    git(['commit', '-q', '--allow-empty', '-m', 'fix the path /home/ala/x']);
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: [`git push origin ${branch}`] }))).toContain('local_path');
+  });
+
+  it('refuses a push after a commit in the same sandbox call, when the upstream is public', () => {
+    writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
+    expect(reasonOf(runHook(SANDBOX_RUN, { language: 'bash', code: 'git commit -q -m x && git push' }))).toContain('in the same command');
+    expect(reasonOf(runHook(SANDBOX_BATCH, { commands: ['git commit -q -m x', 'git push'] }))).toContain('in the same command');
+  });
+});
+
 describe('public boundary guard: git push', () => {
   // Each push test starts from the same base commit, with the default configuration and the origin address.
   beforeEach(() => {
