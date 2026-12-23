@@ -9,7 +9,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { extname } from 'node:path';
 import type { SgNode } from '@ast-grep/napi';
-import { addGlobalNodeModulesToPath } from '../../../scripts/lib/global-node-modules.mjs';
+import { addGlobalNodeModulesToPath, globalSearchNote } from '../../../scripts/lib/global-node-modules.mjs';
 
 export const MAX_FILE_BYTES = 512 * 1024;
 
@@ -32,7 +32,9 @@ export type EnclosingResult =
 
 export const AST_GREP_INSTALL_COMMAND = 'npm install -g @ast-grep/napi@0.31';
 
-export type AstGrepStatus = { available: true } | { available: false; reason: string; notInstalled: boolean };
+export type AstGrepStatus =
+  | { available: true }
+  | { available: false; reason: string; notInstalled: boolean; searched: string };
 
 type AstGrepModule = typeof import('@ast-grep/napi');
 type LanguageName = 'JavaScript' | 'Tsx' | 'TypeScript' | 'Python' | 'Go' | 'Rust' | 'Java';
@@ -84,29 +86,43 @@ const LANGUAGE_BY_EXTENSION: Record<string, LanguageRule> = {
 let astGrep: AstGrepModule | null = null;
 let astGrepError: string | null = null;
 let astGrepNotInstalled = false;
+let astGrepSearched = '';
 
-function loadAstGrep(): AstGrepModule | null {
+// The message of a require when the package itself is absent. A missing platform binary names `@ast-grep/napi-<platform>` instead.
+const PACKAGE_ABSENT = "Cannot find module '@ast-grep/napi'";
+
+function loadAstGrep(npmTimeoutMs?: number): AstGrepModule | null {
   if (astGrep) return astGrep;
   if (astGrepError !== null) return null;
   try {
     // The global node_modules joins NODE_PATH first, as the MCP server bundle does; npm runs only when no global root holds it.
-    addGlobalNodeModulesToPath();
+    addGlobalNodeModulesToPath({ timeoutMs: npmTimeoutMs });
     // CommonJS resolution, as src/tools/ast-tools.ts does: it honours NODE_PATH in the bundled context.
     const require = createRequire(import.meta.url);
     astGrep = require('@ast-grep/napi') as AstGrepModule;
     return astGrep;
   } catch (error) {
     astGrepError = error instanceof Error ? error.message : String(error);
-    astGrepNotInstalled = (error as { code?: unknown } | null)?.code === 'MODULE_NOT_FOUND';
+    astGrepNotInstalled =
+      (error as { code?: unknown } | null)?.code === 'MODULE_NOT_FOUND' && astGrepError.startsWith(PACKAGE_ABSENT);
+    astGrepSearched = astGrepNotInstalled ? globalSearchNote() : '';
     return null;
   }
 }
 
-/** Whether ast-grep loads in this process, and the load error when it does not. */
-export function astGrepStatus(): AstGrepStatus {
-  return loadAstGrep()
+/**
+ * Whether ast-grep loads in this process, and the load error when it does not. npmTimeoutMs bounds the npm root -g lookup of the first
+ * load in this process (the hook keeps its 1 s default).
+ */
+export function astGrepStatus(options: { npmTimeoutMs?: number } = {}): AstGrepStatus {
+  return loadAstGrep(options.npmTimeoutMs)
     ? { available: true }
-    : { available: false, reason: astGrepError ?? 'unknown load error', notInstalled: astGrepNotInstalled };
+    : {
+        available: false,
+        reason: astGrepError ?? 'unknown load error',
+        notInstalled: astGrepNotInstalled,
+        searched: astGrepSearched,
+      };
 }
 
 interface Candidate extends EnclosingSymbol {

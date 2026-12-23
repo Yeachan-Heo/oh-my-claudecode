@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import Module from 'node:module';
 import { tmpdir } from 'node:os';
@@ -6,6 +6,7 @@ import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   addGlobalNodeModulesToPath,
+  globalSearchNote,
   nodeInstallGlobalRoots,
 } from '../../scripts/lib/global-node-modules.mjs';
 
@@ -31,6 +32,11 @@ afterEach(() => {
   initPaths();
   rmSync(tmp, { recursive: true, force: true });
 });
+
+/** The memory file of the test: the real one lives in the grep context state directory of the user. */
+function memoryFile(): string {
+  return join(tmp, 'state', 'napi-root.json');
+}
 
 /** A root that holds @ast-grep/napi the way a global install does: <root>/@ast-grep/napi/package.json. */
 function stubNapi(root: string): void {
@@ -64,7 +70,7 @@ describe('addGlobalNodeModulesToPath', () => {
       throw new Error('npm root -g must not run when the install prefix holds the package');
     });
 
-    const added = addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [join(tmp, 'missing'), root], npmRoot });
+    const added = addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [join(tmp, 'missing'), root], npmRoot, memoryFile: memoryFile() });
 
     expect(added).toBe(root);
     expect(npmRoot).not.toHaveBeenCalled();
@@ -75,34 +81,82 @@ describe('addGlobalNodeModulesToPath', () => {
 
   it('changes nothing when @ast-grep/napi already resolves', () => {
     const npmRoot = vi.fn(() => null);
-    const added = addGlobalNodeModulesToPath({ resolvable: () => true, candidates: [], npmRoot });
+    const added = addGlobalNodeModulesToPath({ resolvable: () => true, candidates: [], npmRoot, memoryFile: memoryFile() });
     expect(added).toBeNull();
     expect(npmRoot).not.toHaveBeenCalled();
     expect(process.env.NODE_PATH).toBeUndefined();
   });
 
-  it('asks npm root -g only as the backup, within the time it is given', () => {
+  it('asks npm root -g only as the backup, within the time it is given, and the hook keeps its 1 s by default', () => {
     const root = join(tmp, 'npm-global');
     stubNapi(root);
     const npmRoot = vi.fn(() => root);
 
-    const added = addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [join(tmp, 'missing')], npmRoot, timeoutMs: 700 });
+    const added = addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [join(tmp, 'missing')], npmRoot, timeoutMs: 700, memoryFile: memoryFile() });
 
     expect(added).toBe(root);
     expect(npmRoot).toHaveBeenCalledTimes(1);
     expect(npmRoot).toHaveBeenCalledWith(700);
     expect(process.env.NODE_PATH?.split(delimiter)).toContain(root);
+
+    const defaults = vi.fn(() => null);
+    addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [], npmRoot: defaults, memoryFile: memoryFile() });
+    expect(defaults).toHaveBeenCalledWith(1000);
   });
 
   it('changes nothing when npm names a root that holds no @ast-grep/napi', () => {
     const empty = join(tmp, 'npm-empty');
     mkdirSync(empty, { recursive: true });
-    const added = addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [], npmRoot: () => empty });
+    const added = addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [], npmRoot: () => empty, memoryFile: memoryFile() });
     expect(added).toBeNull();
     expect(process.env.NODE_PATH).toBeUndefined();
   });
 
-  it('reads npm root -g from the real npm command under a private prefix', async () => {
+  it('says where it looked when npm does not answer in time', () => {
+    const prefix = join(tmp, 'prefix', 'lib', 'node_modules');
+    const added = addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [prefix], npmRoot: () => null, memoryFile: memoryFile() });
+    expect(added).toBeNull();
+    expect(globalSearchNote()).toBe(`looked in Node install roots ${prefix}; npm root -g: did not answer within 1000 ms`);
+  });
+
+  it('remembers the root that npm named, and uses it without asking npm again', () => {
+    const root = join(tmp, 'npm-global');
+    stubNapi(root);
+    addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [], npmRoot: () => root, memoryFile: memoryFile() });
+    expect(JSON.parse(readFileSync(memoryFile(), 'utf8'))).toEqual({ root });
+
+    // A later process: the install prefix holds nothing and npm must not run.
+    process.env.NODE_PATH = '';
+    const npmRoot = vi.fn(() => {
+      throw new Error('npm root -g must not run when the remembered root holds the package');
+    });
+    expect(addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [], npmRoot, memoryFile: memoryFile() })).toBe(root);
+    expect(npmRoot).not.toHaveBeenCalled();
+  });
+
+  it('asks npm again when the remembered root no longer holds the package', () => {
+    const stale = join(tmp, 'removed');
+    const root = join(tmp, 'npm-global');
+    stubNapi(root);
+    mkdirSync(join(tmp, 'state'), { recursive: true });
+    writeFileSync(memoryFile(), JSON.stringify({ root: stale }));
+
+    const npmRoot = vi.fn(() => root);
+    expect(addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [], npmRoot, memoryFile: memoryFile() })).toBe(root);
+    expect(npmRoot).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(readFileSync(memoryFile(), 'utf8'))).toEqual({ root });
+  });
+
+  it('reads no memory when its state directory is not a directory of its own', () => {
+    // The state directory is a file here: nothing is read from it, and the search goes on to npm.
+    writeFileSync(join(tmp, 'state'), 'not a directory');
+    const npmRoot = vi.fn(() => null);
+    expect(addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [], npmRoot, memoryFile: memoryFile() })).toBeNull();
+    expect(npmRoot).toHaveBeenCalledTimes(1);
+    expect(process.env.NODE_PATH).toBeUndefined();
+  });
+
+  it('reads npm root -g from the real npm command under a private prefix, with a 5 s budget passed in', async () => {
     // A fresh module instance: the npm root is cached per module, and the tests above do not ask npm.
     vi.resetModules();
     const prefix = join(tmp, 'prefix');
@@ -111,8 +165,8 @@ describe('addGlobalNodeModulesToPath', () => {
     process.env.npm_config_prefix = prefix;
     const fresh = await import('../../scripts/lib/global-node-modules.mjs');
 
-    expect(fresh.npmGlobalRoot(5000)).toBe(expected);
-    expect(fresh.addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [] })).toBe(expected);
+    expect(fresh.npmGlobalRoot(5000, 5000)).toBe(expected);
+    expect(fresh.addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [], timeoutMs: 5000, memoryFile: memoryFile() })).toBe(expected);
     expect(process.env.NODE_PATH?.split(delimiter)).toContain(expected);
   }, 20_000);
 });

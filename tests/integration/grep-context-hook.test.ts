@@ -113,6 +113,32 @@ describe('grep context hook', () => {
     expect(run.updated).toBe(false);
   });
 
+  it('adds nothing, and does not renew its status, while a search within 10 minutes found no ast-grep', () => {
+    const cwd = project();
+    const tmp = tempDir('omc-grep-tmp-');
+    const state = join(tmp, `omc-grep-context-${process.getuid?.() ?? 'user'}`);
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    const recorded = JSON.stringify({ status: 'unavailable', tool: 'Grep', at: new Date().toISOString() });
+    writeFileSync(join(state, 'last.json'), recorded);
+
+    const run = runHook(grepTool('a.ts:3:  return needle(x);'), { cwd, tmp });
+    expect(run.context).toBe('');
+    expect(readFileSync(join(state, 'last.json'), 'utf8')).toBe(recorded);
+  });
+
+  it('tries ast-grep again once 10 minutes have passed since the search that found none', () => {
+    const cwd = project();
+    const tmp = tempDir('omc-grep-tmp-');
+    const state = join(tmp, `omc-grep-context-${process.getuid?.() ?? 'user'}`);
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    const old = new Date(Date.now() - 11 * 60_000).toISOString();
+    writeFileSync(join(state, 'last.json'), JSON.stringify({ status: 'unavailable', tool: 'Grep', at: old }));
+
+    runHook(grepTool('a.ts:3:  return needle(x);'), { cwd, tmp });
+    const after = JSON.parse(readFileSync(join(state, 'last.json'), 'utf8')) as { at: string };
+    expect(after.at).not.toBe(old);
+  });
+
   it('adds the same block for a Grep tool result in content mode', () => {
     const cwd = project();
     const run = runHook(grepTool('a.ts:3:  return needle(x);'), { cwd });

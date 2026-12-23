@@ -21,6 +21,8 @@ const BUDGET_MS = 2500;
 const MAX_LINES = 40;
 const BLOCK_MAX_BYTES = 2000;
 const REPEAT_WINDOW_MS = 10 * 60 * 1000;
+// After a search that found no usable @ast-grep/napi, the hook adds nothing for this long and does not ask npm again.
+const MISSING_WINDOW_MS = 10 * 60 * 1000;
 const SWEEP_AGE_MS = 24 * 60 * 60 * 1000;
 const SEARCH_COMMANDS = new Set(['grep', 'rg', 'ugrep']);
 const MOVE_COMMANDS = new Set(['cd', 'pushd', 'popd']);
@@ -369,6 +371,12 @@ function rememberSearch(file, key, now) {
   }
 }
 
+/** True when the last search ended unavailable (ast-grep did not load) within MISSING_WINDOW_MS: its status is not renewed, so the window ends. */
+function unavailableRecently(now) {
+  const last = readJson(join(stateDirectory(), 'last.json'), null);
+  return last?.status === 'unavailable' && now - Date.parse(last.at) < MISSING_WINDOW_MS;
+}
+
 /** Writes the status of the last search, read by `omc doctor grep-context`. Fails open. */
 function recordLast(status, toolName, now) {
   try {
@@ -394,6 +402,7 @@ async function main() {
   if (hits.length === 0) return emit(null);
 
   const now = Date.now();
+  if (unavailableRecently(now)) return emit(null);
   const file = sessionFile(data);
   if (isRepeat(file, search.key, now)) {
     recordLast('skipped-repeat', data.tool_name, now);
