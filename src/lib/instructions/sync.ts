@@ -7,6 +7,8 @@
  *   `<!-- omc-instructions:declined id1,id2 -->`; only a comment by the trusted login counts. The decline holds while
  *   the rule's line is the one the bot wrote. Once a person writes that line on the branch (adds or edits it), the rule
  *   is accepted again. Closing a PR leaves its branch as it is, so the bot's own lines do not end the decline.
+ * - A rule whose line the committed instruction file already holds was merged, so it is accepted; this holds also once
+ *   its branch is deleted after the merge.
  *
  * Follows ClickHouse/loom integrations/instructions-ci/README.md (Apache-2.0), where the same rules are kept
  * by hidden markers that only the workflow's identity may write. No code was copied from it.
@@ -72,6 +74,9 @@ export function syncInstructionDecisions(root: string, target: string): Instruct
   for (const pr of listPrs(root, 'closed')) {
     closed = addDeclined(closed, declinedIdsFromComments(listPrComments(root, pr.number), trustedBotLogin()));
   }
+
+  const merged = new Set(instructionBlockIds(showFile(root, 'HEAD', target)?.toString('utf8') ?? ''));
+  closed = closed.filter((id) => !merged.has(id));
 
   let removed = stored.removed;
   if (fetchInstructionBranch(root)) {
