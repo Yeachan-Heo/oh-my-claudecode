@@ -3908,11 +3908,15 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 
 // Opt-in standing consents (OMC_STANDING_CONSENTS=1): the consent log is out of the model's reach. It sits in the Claude config
 // directory, which acceptEdits writes without a prompt, so a write there could grant a consent. The name is the one of
-// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash, PowerShell or Monitor command that names
+// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash, PowerShell or Monitor command, or a sandbox_run or sandbox_batch program of any language, that names
 // it in any letter case or runs `consent grant` (through any entry point, and by design also as text of another command),
 // is denied. These are name checks: a write that reaches the log without naming it (a glob, a variable, a script the model
 // writes and runs) is not caught. The log path is resolved as the kernel reaches it (walkKernelPath).
 const CONSENT_LOG_NAME = 'consents.jsonl';
+// The text names the consent log in any letter case, or runs `consent grant`.
+function namesConsentLog(text) {
+  return text.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(text);
+}
 function evaluateConsentLogGuard(toolName, data, directory) {
   if (process.env.OMC_STANDING_CONSENTS !== '1') return null;
   try {
@@ -3925,7 +3929,10 @@ function evaluateConsentLogGuard(toolName, data, directory) {
       hit = writeTargetPaths(toolName, data, directory).some((target) => walkKernelPath(target, cwd)?.toLowerCase() === logPath.toLowerCase());
     } else if (toolName === 'Bash' || toolName === 'PowerShell' || toolName === 'Monitor') {
       const command = (data.tool_input ?? data.toolInput)?.command;
-      hit = typeof command === 'string' && (command.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(command));
+      hit = typeof command === 'string' && namesConsentLog(command);
+    } else if (SANDBOX_TOOL_PATTERN.test(toolName)) {
+      // Each program of a sandbox call (bash, python or node) is text, read by the same rule.
+      hit = sandboxRuns(toolName, data.tool_input ?? data.toolInput).some((run) => namesConsentLog(run.code));
     }
     if (!hit) return null;
     return {
