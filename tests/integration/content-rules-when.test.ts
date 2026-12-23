@@ -292,14 +292,14 @@ describe('content rules, call conditions (when) on tool output', () => {
   it('a PreToolUse deny whose when does not hold does not refuse a call whose text was cut', async () => {
     resetRules();
     writeRule('.omc/rules/deny-migrations.md', ['action: deny', 'on: tool-input', 'tools: Write', 'condition: "DROP TABLE"', 'when: { path: "migrations/**" }'].join('\n'), 'Denied for migrations.');
-    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: 'docs/x.md', content: 'x'.repeat(70 * 1024) } }));
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(projectDir, 'docs', 'x.md'), content: 'x'.repeat(70 * 1024) } }));
     expect(out.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });
 
   it('a PreToolUse deny whose when holds refuses a call whose text was cut', async () => {
     resetRules();
     writeRule('.omc/rules/deny-migrations-cut.md', ['action: deny', 'on: tool-input', 'tools: Write', 'condition: "DROP TABLE"', 'when: { path: "migrations/**" }'].join('\n'), 'Denied for migrations.');
-    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: 'migrations/x.sql', content: 'x'.repeat(70 * 1024) } }));
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(projectDir, 'migrations', 'x.sql'), content: 'x'.repeat(70 * 1024) } }));
     expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
   });
 
