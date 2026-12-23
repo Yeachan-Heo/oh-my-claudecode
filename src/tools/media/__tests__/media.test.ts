@@ -825,6 +825,37 @@ describe('media notice at SessionStart (session-start.mjs)', () => {
     expect(readJob(stateRoot, job.id)?.delivered).toBe(false);
   });
 
+  /** A directory under `root` that is not a checkout, so the hook takes the no-workspace path for it. */
+  function makeOutside(name: string): string {
+    const dir = join(root, name);
+    mkdirSync(dir);
+    return dir;
+  }
+
+  it('a team worker start outside a checkout reports no media notice and leaves the job undelivered', async () => {
+    const outside = makeOutside('outside-team-worker');
+    const home = join(root, 'home-outside-team-worker');
+    mkdirSync(home);
+    const stateRoot = await stateRootOf(outside, home);
+    const job = createJob(stateRoot, { kind: 'video', prompt: 'p', candidates: ['fal'] }, 1_000);
+    updateJob(stateRoot, job.id, { status: 'succeeded', outputPath: '/x.mp4', finishedAt: 1_000 });
+
+    expect(sessionStart(outside, home, true, { OMC_TEAM_WORKER: '1' })).not.toContain(job.id);
+    expect(readJob(stateRoot, job.id)?.delivered).toBe(false);
+  });
+
+  it('a notice of more than 200 characters outside a checkout does not fit the SessionStart budget and its jobs stay undelivered', async () => {
+    const outside = makeOutside('outside-budget');
+    const home = join(root, 'home-outside-budget');
+    mkdirSync(home);
+    const stateRoot = await stateRootOf(outside, home);
+    const job = createJob(stateRoot, { kind: 'video', prompt: 'p', candidates: ['fal'] }, 1_000);
+    updateJob(stateRoot, job.id, { status: 'succeeded', outputPath: `/x/${'a'.repeat(300)}.mp4`, finishedAt: 1_000 });
+
+    expect(sessionStart(outside, home, true, { OMC_SESSION_START_CONTEXT_BUDGET: '200' })).not.toContain(job.id);
+    expect(readJob(stateRoot, job.id)?.delivered).toBe(false);
+  });
+
   it('reads the job from the state root of the tool when HOME is a repository and OMC_STATE_DIR is set', async () => {
     const stateDir = join(root, 'state-dir');
     // A checkout under the working directory, not under tmpdir(): OMC does not anchor state in tmpdir (isSensitiveStateLocation).
