@@ -27,6 +27,7 @@ export function offRecordSwitchOn(env = process.env) {
 // and `help` take nothing else on that line; `no-recall` takes the prompt text after it.
 const RECORD_LINE = /^omc: (off-record|on-record|help|no-recall)(?=\s|$)/;
 const RECORD_COMMAND_OF_WORD = { "off-record": "off", "on-record": "on", help: "help", "no-recall": "no-recall" };
+const OFF_RECORD_PREFIX = "omc: off-record";
 
 /**
  * The record command of a prompt, read from its first line: "off", "on", "no-recall" or "help", else null.
@@ -54,6 +55,15 @@ export function isNoRecallPrompt(prompt) {
 export function offRecordCommand(prompt) {
   const { command } = parseRecordSwitch(prompt);
   return command === "off" || command === "on" ? command : undefined;
+}
+
+/**
+ * True when the first line starts like the off-record command but is not it (`omc: off-record.`, `omc: off-record please`).
+ * Such a prompt records nothing, so the caller says that the switch did not start.
+ */
+export function offRecordNearMiss(prompt) {
+  if (typeof prompt !== "string" || offRecordCommand(prompt) !== undefined) return false;
+  return prompt.split(/\r?\n/, 1)[0].trim().toLowerCase().startsWith(OFF_RECORD_PREFIX);
 }
 
 // The session id as a file name, the same rule the compaction module applies (safeName).
