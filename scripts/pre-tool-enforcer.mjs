@@ -48,7 +48,7 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
-import { isGuardedSource, isTddSkill, isTddWriteCall, readTddState, recordTddFields, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { isGuardedWrite, isTddSkill, isTddWriteCall, readTddState, recordTddFields, tddProjectRoot, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
@@ -2640,11 +2640,12 @@ const SKILL_PROTECTION_MAP = {
   'deep-interview': 'heavy',
   review: 'medium', 'external-context': 'medium',
   'ai-slop-cleaner': 'medium',
-  sciomc: 'medium', learner: 'medium', 'omc-setup': 'medium',
+  // The retired-name stubs (sciomc, learner, mcp-setup, writer-memory, ...) are absent on purpose: they keep no state.
+  'omc-setup': 'medium',
   setup: 'medium',        // alias for omc-setup
-  'mcp-setup': 'medium', 'project-session-manager': 'medium',
+  'project-session-manager': 'medium',
   psm: 'medium',          // alias for project-session-manager
-  'writer-memory': 'medium', 'ralph-init': 'medium',
+  'ralph-init': 'medium',
   release: 'medium',
 
   // === Heavy protection (long-running, 10 reinforcements) ===
@@ -3390,9 +3391,9 @@ async function evaluateTddGuard(toolName, data, directory) {
       if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
       return null;
     }
-    if (!isTddWriteCall(toolName, data.toolInput || data.tool_input)) return null;
+    if (!isTddWriteCall(toolName, data.tool_input ?? data.toolInput)) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-    const sources = tddWriteTargets(toolName, data, cwd).filter(isGuardedSource);
+    const sources = tddWriteTargets(toolName, data, cwd).filter((rel) => isGuardedWrite(toolName, rel, tddProjectRoot(cwd)));
     if (sources.length === 0) return null;
     const state = readTddState(readPath);
     let refusal = mode === null ? null : tddWriteRefusal(mode, state);

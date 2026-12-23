@@ -10,7 +10,7 @@ import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
+import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
@@ -386,6 +386,8 @@ function isBashTestExecutionFailure(failure, command = '') {
     || /\bexit\s+(?:code|status)\s*[:=]?\s*[1-9]\d*\b/i.test(text);
   // Explicit test evidence wins even when assertion output mentions EACCES/ENOENT/permission denied.
   if (hasTestFailure) return true;
+  // The runner found nothing to run (no package script, no test files): no test ran, so this is not a red run.
+  if (tddTestNotRun(text)) return false;
   if (hasExitFailure) {
     if (isAcceptedCdPrefix(command) && isCdSetupFailure(text)) return false;
     // Shell exit 126/127 without a test failure summary is a launch error (not executable / not found).
@@ -467,7 +469,7 @@ async function main() {
     if (!isInterrupt && (toolName === 'Bash' || toolName === 'TaskOutput') && tddStateOn(process.env)) {
       try {
         const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
-        const fields = toolName === 'Bash' && isBashTestExecutionFailure(error, command) ? tddFieldsOfBash(command, { failed: true }) : [];
+        const fields = toolName === 'Bash' && isBashTestExecutionFailure(error, command) ? tddFieldsOfBash(command, { failed: true, output: error }) : [];
         if (fields.length > 0) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           recordTddFields(writePath, fields);

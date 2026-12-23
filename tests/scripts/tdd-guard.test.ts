@@ -44,7 +44,7 @@ function runHook(script: string, payload: Record<string, unknown>, env: Record<s
     env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_JEV_QUIET: '1', ...env },
     timeout: CHILD_TIMEOUT_MS,
   });
-  const detail = run.error?.message ?? run.stderr;
+  const detail = run.error?.message ?? (run.status === 0 ? run.stderr : `hook exited with status ${run.status}: ${run.stderr}`);
   let output: { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } = {};
   try {
     output = JSON.parse(run.stdout.trim());
@@ -445,6 +445,15 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
   const STRICT_TEXT = 'run the test and watch it fail';
   const editTest = () => POST_EDIT_OK('src/a.test.ts', STRICT);
   const preEditSource = () => runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, STRICT);
+  /** A new red in the background: a fresh test edit, the run started (denied until its output is read), then the failing output records red. */
+  const PROVE_BACKGROUND_RED = (command: string, taskId: string, failingOutput: string) => {
+    editTest();
+    expect(preEditSource().denied, `${command}: the new test edit needs a red run`).toBe(true);
+    START_BACKGROUND_BASH(command, taskId, STRICT);
+    expect(preEditSource().denied, `${command}: the background run is still pending`).toBe(true);
+    READ_FILE(`/tmp/${taskId}.output`, failingOutput, STRICT);
+    expect(preEditSource().denied, `${command}: the failing output records red`).toBe(false);
+  };
 
   it('refuses a source write after a test edit until a red run, and the refusal says to run the test without a pipe', () => {
     editTest();
@@ -635,6 +644,25 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the Go ok summary records green').toBe(true);
   });
 
+  it('a background go test whose redirection 2>&1 is not a package target counts only the package', () => {
+    editTest();
+    FAIL_BASH('go test ./pkg 2>&1', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('go test ./pkg 2>&1', 'bg-go-redirect', STRICT);
+    READ_FILE('/tmp/bg-go-redirect.output', 'ok  \texample.com/pkg\t0.002s\n', STRICT);
+    expect(preEditSource().denied, 'the single package summary records green').toBe(true);
+  });
+
+  it('a background go test ./... 2>&1 counts its packages without the redirection target', () => {
+    editTest();
+    writeFileSync(join(ws, 'main.go'), 'package main\n');
+    FAIL_BASH('go test ./... 2>&1', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('go test ./... 2>&1', 'bg-go-redirect-all', STRICT);
+    READ_FILE('/tmp/bg-go-redirect-all.output', 'ok  \texample.com/root\t0.002s\n', STRICT);
+    expect(preEditSource().denied, 'the one package of the module records green').toBe(true);
+  });
+
   it('preserves Go package targets after value-less build flags', () => {
     editTest();
     FAIL_BASH('go test -trimpath ./...', STRICT);
@@ -644,6 +672,7 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the first package does not record green').toBe(false);
     READ_FILE('/tmp/bg-go-trimpath.output', 'ok  \texample.com/a\t0.002s\n--- FAIL: TestB (0.00s)\nFAIL\texample.com/b\t0.003s\n', STRICT);
     expect(preEditSource().denied, 'the remaining package failure records red').toBe(false);
+    PROVE_BACKGROUND_RED('go test -trimpath ./...', 'bg-go-trimpath-red', 'ok  \texample.com/a\t0.002s\n--- FAIL: TestB (0.00s)\nFAIL\texample.com/b\t0.003s\n');
   });
 
   it('excludes Go option values from expected package targets', () => {
@@ -722,6 +751,7 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the wildcard package alone does not record green').toBe(false);
     READ_FILE('/tmp/bg-go-mixed-targets.output', 'ok  \texample.com/m/fast\t0.002s\n--- FAIL: TestSlow (0.00s)\nFAIL\texample.com/m/slow\t0.003s\n', STRICT);
     expect(preEditSource().denied, 'the explicit target failure still records red').toBe(false);
+    PROVE_BACKGROUND_RED('go test ./fast/... ./slow', 'bg-go-mixed-red', 'ok  \texample.com/m/fast\t0.002s\n--- FAIL: TestSlow (0.00s)\nFAIL\texample.com/m/slow\t0.003s\n');
   });
 
   it('retains a Cargo background mapping until all Cargo test summaries complete', () => {
@@ -736,8 +766,13 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     START_BACKGROUND_BASH('cargo test --offline', 'bg-cargo-multi', STRICT);
     READ_FILE('/tmp/bg-cargo-multi.output', 'running 1 test\ntest result: ok. 1 passed; 0 failed; finished in 0.00s\n', STRICT);
     expect(preEditSource().denied, 'the library summary alone does not record green').toBe(false);
-    READ_FILE('/tmp/bg-cargo-multi.output', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n', STRICT);
+    READ_FILE('/tmp/bg-cargo-multi.output', [
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      'test result: failed. 1 passed; 1 failed; finished in 0.00s',
+      '',
+    ].join('\n'), STRICT);
     expect(preEditSource().denied, 'the integration failure still records red').toBe(false);
+    PROVE_BACKGROUND_RED('cargo test --offline', 'bg-cargo-multi-red', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n');
   });
 
   it('counts Cargo unit-test targets with --tests', () => {
@@ -759,7 +794,12 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
       '',
     ].join('\n'), STRICT);
     expect(preEditSource().denied, 'the library and one integration target are not all targets').toBe(false);
-    READ_FILE('/tmp/bg-cargo-tests.output', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n', STRICT);
+    READ_FILE('/tmp/bg-cargo-tests.output', [
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      'test result: failed. 1 passed; 1 failed; finished in 0.00s',
+      '',
+    ].join('\n'), STRICT);
     expect(preEditSource().denied, 'the remaining target failure records red').toBe(false);
   });
 
@@ -774,7 +814,13 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     START_BACKGROUND_BASH('cargo test --offline', 'bg-cargo-lib-path', STRICT);
     READ_FILE('/tmp/bg-cargo-lib-path.output', 'running 1 test\ntest result: ok. 1 passed; 0 failed; finished in 0.00s\n', STRICT);
     expect(preEditSource().denied, 'the library summary alone does not record green').toBe(false);
-    READ_FILE('/tmp/bg-cargo-lib-path.output', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n', STRICT);
+    READ_FILE('/tmp/bg-cargo-lib-path.output', [
+      'running 1 test',
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      'running 1 test',
+      'test result: failed. 1 passed; 1 failed; finished in 0.00s',
+      '',
+    ].join('\n'), STRICT);
     expect(preEditSource().denied, 'the integration failure records red').toBe(false);
   });
 
@@ -845,7 +891,12 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
       '',
     ].join('\n'), STRICT);
     expect(preEditSource().denied, 'two workspace members are not all members').toBe(false);
-    READ_FILE('/tmp/bg-cargo-workspace.output', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n', STRICT);
+    READ_FILE('/tmp/bg-cargo-workspace.output', [
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      'test result: failed. 1 passed; 1 failed; finished in 0.00s',
+      '',
+    ].join('\n'), STRICT);
     expect(preEditSource().denied, 'the final workspace member failure records red').toBe(false);
   });
 
@@ -866,7 +917,12 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
       '',
     ].join('\n'), STRICT);
     expect(preEditSource().denied, 'the second example is still pending').toBe(false);
-    READ_FILE('/tmp/bg-cargo-all-targets.output', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n', STRICT);
+    READ_FILE('/tmp/bg-cargo-all-targets.output', [
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      'test result: ok. 1 passed; 0 failed; finished in 0.00s',
+      'test result: failed. 1 passed; 1 failed; finished in 0.00s',
+      '',
+    ].join('\n'), STRICT);
     expect(preEditSource().denied, 'the example failure records red').toBe(false);
   });
 
@@ -951,11 +1007,13 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the first package ok does not record green yet').toBe(false);
     READ_FILE('/tmp/bg-go-multi.output', 'ok  \texample.com/a\t0.002s\n--- FAIL: TestX (0.00s)\nFAIL\texample.com/b\t0.003s\n', STRICT);
     expect(preEditSource().denied, 'the eventual failing package records red').toBe(false);
+    PROVE_BACKGROUND_RED('go test ./...', 'bg-go-multi-red', 'ok  \texample.com/a\t0.002s\n--- FAIL: TestX (0.00s)\nFAIL\texample.com/b\t0.003s\n');
   });
 
   it('recognizes completed Rust test failures in background output', () => {
     editTest();
     START_BACKGROUND_BASH('cargo test', 'bg-rust-fail', STRICT);
+    expect(preEditSource().denied, 'the background run is still pending').toBe(true);
     runHook('post-tool-verifier.mjs', {
       hook_event_name: 'PostToolUse',
       tool_name: 'Read',
@@ -969,6 +1027,17 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
       },
     }, STRICT);
     expect(preEditSource().denied, 'the Rust terminal failure summary records red').toBe(false);
+  });
+
+  it.each([
+    ['cargo test --offline', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n'],
+    ['cargo test --offline --tests', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n'],
+    ['cargo test --offline --workspace', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n'],
+    ['cargo test --offline --all-targets', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n'],
+    ['go test ./...', '--- FAIL: TestX (0.00s)\nFAIL\texample.com/b\t0.003s\n'],
+    ['go test -run TestA ./...', '--- FAIL: TestA (0.00s)\nFAIL\texample.com/root\t0.003s\n'],
+  ])('a background %s whose output reports a failure records red after a new test edit', (command, output) => {
+    PROVE_BACKGROUND_RED(command, `bg-red-${command.replace(/[^a-z]+/g, '-')}`, output);
   });
 
   it('classifies TAP failures before accepting a pass-count summary', () => {
@@ -1147,6 +1216,27 @@ describe('TDD guard, arming by the tdd skill (OMC_TDD_GUARD=1)', () => {
     expect(run.denied, `refused with the skill; ${run.detail}`).toBe(true);
     expect(run.reason).toContain(ORDER_REFUSAL);
   });
+
+  it('arms with the plugin-prefixed skill name oh-my-claudecode:tdd', () => {
+    runHook('pre-tool-enforcer.mjs', { tool_name: 'Skill', tool_input: { skill: 'oh-my-claudecode:tdd' } }, TDD_ORDER);
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, TDD_ORDER);
+    expect(run.denied, `refused with the prefixed skill; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(ORDER_REFUSAL);
+  });
+
+  it('does not arm on another skill', () => {
+    runHook('pre-tool-enforcer.mjs', { tool_name: 'Skill', tool_input: { skill: 'brainstorm' } }, TDD_ORDER);
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, TDD_ORDER);
+    expect(run.denied, `no tdd skill, no refusal; ${run.detail}`).toBe(false);
+  });
+
+  it('the tdd skill arms only its own session', () => {
+    PRE_SKILL_TDD(TDD_ORDER);
+    const other = runHook('pre-tool-enforcer.mjs', { session_id: 'tdd-guard-other-session', tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, TDD_ORDER);
+    expect(other.denied, `another session is not armed; ${other.detail}`).toBe(false);
+    const own = runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, TDD_ORDER);
+    expect(own.denied, `the arming session is refused; ${own.detail}`).toBe(true);
+  });
 });
 
 describe('TDD guard, switch off (OMC_TDD_GUARD unset, empty, true or 0)', () => {
@@ -1188,5 +1278,358 @@ describe('TDD guard, switch off (OMC_TDD_GUARD unset, empty, true or 0)', () => 
     POST_EDIT_OK('src/a.test.ts', TDD_ORDER);
     POST_BASH('npx vitest run', PASS, TDD_ORDER);
     expect(stateFiles(dir).length, 'the state file is written when the switch is on').toBeGreaterThan(0);
+  });
+});
+
+describe('TDD guard, redirections, test layouts and MCP writes (order and strict modes)', () => {
+  const STRICT = { OMC_TDD_GUARD: 'always-strict' };
+  const PASS = 'Test Files 1 passed (1)\n Tests 6 passed (6)';
+  const FAILED = 'Error: Exit code 1\n FAIL  src/a.test.ts > a > adds\n Tests 1 failed (1)';
+  const editTest = () => POST_EDIT_OK('src/a.test.ts', STRICT);
+  const preSource = () => runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, STRICT);
+
+  it.each<[string, string]>([
+    ['2>&1 after the command', 'npx vitest run 2>&1'],
+    ['>&2 after the command', 'npx vitest run >&2'],
+  ])('a failing run with %s records red, so the source write is allowed', (_label, command) => {
+    editTest();
+    FAIL_BASH(command, STRICT);
+    expect(preSource().denied, `${command} records red`).toBe(false);
+  });
+
+  it('a passing run with 2>&1 in order mode records green, so the source write is refused', () => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'before the run the source write is allowed').toBe(false);
+    POST_BASH('npx vitest run 2>&1', PASS, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the green run with 2>&1 refuses the source write').toBe(true);
+  });
+
+  it.each<[string, string]>([
+    ['a redirect to a file', 'npx vitest run > out.log'],
+    ['an append to a file', 'npx vitest run >> out.log'],
+    ['a pipe after 2>&1', 'npx vitest run 2>&1 | tee out.log'],
+  ])('a failing run with %s records no red, so the source write stays refused', (_label, command) => {
+    editTest();
+    FAIL_BASH(command, STRICT);
+    expect(preSource().denied, `${command} is not a test run`).toBe(true);
+  });
+
+  it.each<[string]>([
+    ['src/MyApp.Tests/Calc.cs'],
+    ['src/MyApp.UnitTests/Calc.cs'],
+    ['Tests/CalcTests.swift'],
+    ['app/src/androidTest/java/com/x/CalcInstrumentedTest.kt'],
+    ['src/main/java/x/CalcTest.java'],
+    ['src/CalcTests.kt'],
+    ['src/CalcTest.php'],
+    ['src/CalcTests.cs'],
+  ])('an edit of %s is a test edit that opens the source write', (file) => {
+    expect(POST_EDIT_OK(file, TDD_ALWAYS).detail, 'the PostToolUse hook ends').toBe('');
+    expect(PRE_EDIT('src/a.ts').denied, `${file} is a test edit`).toBe(false);
+  });
+
+  it.each<[string]>([
+    ['src/Latest.cs'],
+    ['src/Contest.java'],
+  ])('an edit of %s is a source edit and opens nothing', (file) => {
+    POST_EDIT_OK(file, TDD_ALWAYS);
+    const run = PRE_EDIT('src/a.ts');
+    expect(run.denied, `${file} did not open the way`).toBe(true);
+    expect(run.reason).toContain(ORDER_REFUSAL);
+  });
+
+  it.each([
+    'timeout 60 npx vitest run',
+    'poetry run pytest -q',
+    'bundle exec rspec',
+    'uv run pytest',
+    'yarn vitest run',
+    'npm --silent test',
+    'pnpm --filter web test',
+    'mvn -q test',
+    'npx -y vitest run',
+    'gradle test',
+    'gradle -q test',
+    'gradle --no-daemon test',
+    'dotnet test',
+    './gradlew test',
+  ])('%s is a test run that records red', (command) => {
+    editTest();
+    FAIL_BASH(command, STRICT);
+    expect(preSource().denied, `${command} records red`).toBe(false);
+  });
+
+  it.each([
+    'npx vitest --version',
+    'npx vitest list',
+  ])('%s is not a test run, so its failure records no red', (command) => {
+    editTest();
+    FAIL_BASH(command, STRICT);
+    expect(preSource().denied, `${command} is not a run`).toBe(true);
+  });
+
+  it('a missing script or missing test files records no red, and a real npm run failure still does', () => {
+    editTest();
+    runHook('post-tool-use-failure.mjs', {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: 'npm run test:unit' },
+      error: 'Error: Exit code 1\nnpm ERR! Missing script: "test:unit"',
+      is_interrupt: false,
+    }, STRICT);
+    expect(preSource().denied, 'a missing script is not a red run').toBe(true);
+    runHook('post-tool-use-failure.mjs', {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: 'npx vitest run' },
+      error: 'Error: Exit code 1\nNo test files found, exiting with code 1',
+      is_interrupt: false,
+    }, STRICT);
+    expect(preSource().denied, 'no test files is not a red run').toBe(true);
+    FAIL_BASH('npm run test:unit', STRICT);
+    expect(preSource().denied, 'the same runner with a failing test records red').toBe(false);
+  });
+
+  it.each([
+    ['bun run test', 'error: Script not found "test"'],
+    ['yarn test', 'error Command "test" not found.'],
+    ['npx jest', 'No tests found, exiting with code 1'],
+  ])('%s without a test script or test files records no red (%s)', (command, message) => {
+    editTest();
+    runHook('post-tool-use-failure.mjs', {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command },
+      error: `Error: Exit code 1\n${message}`,
+      is_interrupt: false,
+    }, STRICT);
+    expect(preSource().denied, `${command} is not a red run`).toBe(true);
+  });
+
+  it('a background run whose output file says no test ran records no red', () => {
+    editTest();
+    START_BACKGROUND_BASH('bun run test', 'bg-bun-missing', STRICT);
+    READ_FILE('/tmp/bg-bun-missing.output', 'Error: Exit code 1\nerror: Script not found "test"\n', STRICT);
+    expect(preSource().denied, 'the output file of a run without a test script is not a red run').toBe(true);
+  });
+
+  it('a TaskOutput result of a run that found no test records no red', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx jest', 'bg-jest-none', STRICT);
+    READ_BACKGROUND_OUTPUT('bg-jest-none', 'Error: Exit code 1\nNo tests found, exiting with code 1', STRICT);
+    expect(preSource().denied, 'a TaskOutput without tests is not a red run').toBe(true);
+  });
+
+  it('an output file with a failed test records red even when another package in it found no test', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-mixed-red', STRICT);
+    READ_FILE('/tmp/bg-mixed-red.output', 'No tests found, exiting with code 0\n\n Test Files 1 failed (1)\n Tests 1 failed (1)\n', STRICT);
+    expect(preSource().denied, 'a failed test is a red run whatever another package printed').toBe(false);
+  });
+
+  it('an output file with passed tests records green even when another package in it found no test', () => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    START_BACKGROUND_BASH('npx vitest run', 'bg-mixed-green', TDD_ALWAYS);
+    READ_FILE('/tmp/bg-mixed-green.output', 'No test files found, exiting with code 0\n\n Test Files 1 passed (1)\n Tests 6 passed (6)\n', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the passed tests are a green run, so the source write is refused').toBe(true);
+  });
+
+  it('a TaskOutput result of a run with a failed test and a package without tests records red', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-mono-red', STRICT);
+    READ_BACKGROUND_OUTPUT('bg-mono-red', '<task_id>bg-mono-red</task_id>\n<status>failed</status>\n<output>No tests found, exiting with code 0\n Tests 1 failed (1)</output>', STRICT);
+    expect(preSource().denied, 'a failed TaskOutput is a red run whatever another package printed').toBe(false);
+  });
+
+  it.each<[string, string]>([
+    ['npx jest', 'No tests found, exiting with code 0'],
+    ['npx vitest run --passWithNoTests', 'No test files found, exiting with code 0'],
+  ])('a foreground %s with exit 0 that found no test records no green', (command, message) => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    POST_BASH(command, message, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, `${command} is not a green run`).toBe(false);
+  });
+
+  it('lsp_replace_symbol is not a write without OMC_LSP_APPLY=1', () => {
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'mcp__t__lsp_replace_symbol', tool_input: { file: 'src/a.ts', symbol: 'a', new_body: 'b' } }, TDD_ALWAYS);
+    expect(run.denied, run.detail).toBe(false);
+  });
+
+  it('ast_grep_replace with dryRun false on a directory whose name has a dot is refused by the order rule', () => {
+    mkdirSync(join(ws, 'src', 'MyApp.Core'), { recursive: true });
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'mcp__t__ast_grep_replace', tool_input: { path: 'src/MyApp.Core', dryRun: false } }, TDD_ALWAYS);
+    expect(run.denied, `a directory is a write target: ${run.detail}`).toBe(true);
+  });
+
+  it.each<[string, boolean]>([
+    ['with run_in_background', true],
+    ['without run_in_background', false],
+  ])('a Bash launch answering with backgroundTaskId %s is tracked until its TaskOutput result', (_label, background) => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    const launch = runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: background ? { command: 'npx vitest run', run_in_background: true } : { command: 'npx vitest run' },
+      tool_response: { backgroundTaskId: 'bg-task-id' },
+    }, TDD_ALWAYS);
+    expect(launch.detail, `launch hook ends: ${launch.detail}`).toBe('');
+    expect(PRE_EDIT('src/a.ts').denied, 'the launch is not a result: the source file stays allowed').toBe(false);
+    READ_BACKGROUND_OUTPUT('bg-task-id', PASS, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the TaskOutput pass records green').toBe(true);
+  });
+
+  it('a TaskOutput poll that still runs records nothing, and a completed object result records green', () => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    START_BACKGROUND_BASH('npx vitest run', 'bg-poll', TDD_ALWAYS);
+    READ_BACKGROUND_OUTPUT('bg-poll', '<task_id>bg-poll</task_id>\n<status>running</status>\n<result></result>', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'a running task is not a result').toBe(false);
+    runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'TaskOutput',
+      tool_input: { task_id: 'bg-poll' },
+      tool_response: { task: { task_id: 'bg-poll', status: 'completed' }, output: PASS },
+    }, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the completed object result records green').toBe(true);
+  });
+
+  it('a failed TaskOutput of a background test records red in the PostToolUseFailure hook', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-failure-branch', STRICT);
+    expect(preSource().denied, 'the launch alone is not red').toBe(true);
+    FAIL_BACKGROUND_OUTPUT('bg-failure-branch', FAILED, STRICT);
+    expect(preSource().denied, 'the failed TaskOutput records red').toBe(false);
+  });
+
+  it.each<[string, string]>([
+    ['dotnet test', 'Passed!  - Failed: 0, Passed: 3, Skipped: 0, Total: 3'],
+    ['gradle test', 'BUILD SUCCESSFUL in 3s'],
+    ['npx jest', 'Tests: 0 failed, 6 passed, 6 total'],
+  ])('%s with a passing summary records green', (command, output) => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    POST_BASH(command, output, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, `${command} records green`).toBe(true);
+  });
+
+  it.each<[string, string]>([
+    ['dotnet test', 'Failed!  - Failed: 1, Passed: 2, Skipped: 0, Total: 3'],
+    ['gradle test', 'BUILD FAILED in 3s'],
+  ])('%s with a failing summary records red', (command, output) => {
+    editTest();
+    POST_BASH(command, output, STRICT);
+    expect(preSource().denied, `${command} records red`).toBe(false);
+  });
+
+  it.each<[string, string]>([
+    ['dotnet test', 'Passed!  - Failed: 0, Passed: 3, Skipped: 0, Total: 3'],
+    ['gradle test', 'BUILD SUCCESSFUL in 3s'],
+  ])('a background %s with a passing summary records green through TaskOutput and through its output file', (command, output) => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    START_BACKGROUND_BASH(command, 'bg-green-task', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the launch alone is not a result').toBe(false);
+    READ_BACKGROUND_OUTPUT('bg-green-task', output, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, `${command} records green through TaskOutput`).toBe(true);
+    POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    START_BACKGROUND_BASH(command, 'bg-green-file', TDD_ALWAYS);
+    READ_FILE('/tmp/bg-green-file.output', output, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, `${command} records green from its output file`).toBe(true);
+  });
+
+  it.each<[string, string]>([
+    ['dotnet test', 'Failed!  - Failed: 1, Passed: 2, Skipped: 0, Total: 3'],
+    ['gradle test', 'BUILD FAILED in 3s'],
+  ])('a background %s with a failing summary records red through TaskOutput and through its output file', (command, output) => {
+    editTest();
+    expect(preSource().denied, 'no red run since the test edit').toBe(true);
+    START_BACKGROUND_BASH(command, 'bg-red-task', STRICT);
+    READ_BACKGROUND_OUTPUT('bg-red-task', `Error: Exit code 1\n${output}`, STRICT);
+    expect(preSource().denied, `${command} background TaskOutput records red`).toBe(false);
+    editTest();
+    expect(preSource().denied, 'a new test edit needs a new red run').toBe(true);
+    START_BACKGROUND_BASH(command, 'bg-red-file', STRICT);
+    READ_FILE('/tmp/bg-red-file.output', `Error: Exit code 1\n${output}`, STRICT);
+    expect(preSource().denied, `${command} background output file records red`).toBe(false);
+  });
+
+  it('an interrupted test run (is_interrupt true) records no red', () => {
+    editTest();
+    runHook('post-tool-use-failure.mjs', {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: 'npx vitest run' },
+      error: 'Error: Exit code 1\n FAIL  src/a.test.ts > a > adds\n Tests 1 failed (1)',
+      is_interrupt: true,
+    }, STRICT);
+    expect(preSource().denied, 'a user interrupt is not a red run').toBe(true);
+  });
+
+  it('a Write of a source file is refused before a test write, and passes after a Write of a test file', () => {
+    const writeSource = () => runHook('pre-tool-enforcer.mjs', { tool_name: 'Write', tool_input: { file_path: 'src/a.ts', content: 'export const a = 2;\n' } }, TDD_ALWAYS);
+    const refused = writeSource();
+    expect(refused.denied, `refused Write; ${refused.detail}`).toBe(true);
+    expect(refused.reason).toContain(ORDER_REFUSAL);
+    const post = runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Write',
+      tool_input: { file_path: 'src/a.test.ts', content: 'export {};\n' },
+      tool_response: { success: true },
+    }, TDD_ALWAYS);
+    expect(post.detail, `the PostToolUse hook ends: ${post.detail}`).toBe('');
+    expect(writeSource().denied, 'the test Write opens the way for the source Write').toBe(false);
+  });
+
+  it.each<[string, string, Record<string, unknown>, boolean]>([
+    ['ast_grep_replace with dryRun false', 'mcp__t__ast_grep_replace', { path: 'src/a.ts', dryRun: false }, true],
+    ['ast_grep_replace with its default dry run', 'mcp__t__ast_grep_replace', { path: 'src/a.ts' }, false],
+    ['ast_grep_replace with dryRun true', 'mcp__t__ast_grep_replace', { path: 'src/a.ts', dryRun: true }, false],
+    ['lsp_rename with apply true', 'mcp__t__lsp_rename', { file: 'src/a.ts', apply: true }, true],
+    ['lsp_rename without apply', 'mcp__t__lsp_rename', { file: 'src/a.ts' }, false],
+    ['ast_grep_replace with dryRun false, plugin server name', 'mcp__plugin_oh-my-claudecode_t__ast_grep_replace', { path: 'src/a.ts', dryRun: false }, true],
+    ['ast_grep_replace with its default dry run, plugin server name', 'mcp__plugin_oh-my-claudecode_t__ast_grep_replace', { path: 'src/a.ts' }, false],
+    ['lsp_rename with apply true, plugin server name', 'mcp__plugin_oh-my-claudecode_t__lsp_rename', { file: 'src/a.ts', apply: true }, true],
+    ['lsp_rename without apply, plugin server name', 'mcp__plugin_oh-my-claudecode_t__lsp_rename', { file: 'src/a.ts' }, false],
+    ['ast_grep_replace on the project root with dryRun false', 'mcp__t__ast_grep_replace', { path: '.', dryRun: false }, true],
+    ['ast_grep_replace on a directory with dryRun false', 'mcp__t__ast_grep_replace', { path: 'src', dryRun: false }, true],
+    ['ast_grep_replace without a path with dryRun false', 'mcp__t__ast_grep_replace', { dryRun: false }, true],
+    ['ast_grep_replace on a test directory with dryRun false', 'mcp__t__ast_grep_replace', { path: 'tests', dryRun: false }, false],
+    ['Edit of a Vitest setup file', 'Edit', { file_path: 'vitest.setup.ts', old_string: 'a', new_string: 'b' }, false],
+    ['Edit of an application setup module', 'Edit', { file_path: 'app.setup.ts', old_string: 'a', new_string: 'b' }, true],
+    ['another server\'s lsp_rename with apply true is still a write by bare name', 'mcp__other__lsp_rename', { file: 'src/a.ts', apply: true }, true],
+    ['ast_grep_replace on a pattern with a star with dryRun false', 'mcp__t__ast_grep_replace', { path: 'src/*.Core', dryRun: false }, true],
+    ['ast_grep_replace on a file that is no directory with dryRun false', 'mcp__t__ast_grep_replace', { path: 'src/notes.json', dryRun: false }, false],
+    ['lsp_replace_symbol with OMC_LSP_APPLY=1', 'mcp__t__lsp_replace_symbol', { file: 'src/a.ts', symbol: 'a', new_body: 'b' }, true],
+    ['lsp_replace_symbol with OMC_LSP_APPLY=1, plugin server name', 'mcp__plugin_oh-my-claudecode_t__lsp_replace_symbol', { file: 'src/a.ts', symbol: 'a', new_body: 'b' }, true],
+    ['Edit of a Playwright setup file', 'Edit', { file_path: 'playwright.setup.ts', old_string: 'a', new_string: 'b' }, false],
+    ['Edit of a Mocha setup file', 'Edit', { file_path: 'mocha.setup.js', old_string: 'a', new_string: 'b' }, false],
+    ['Edit of a global setup file', 'Edit', { file_path: 'global.setup.ts', old_string: 'a', new_string: 'b' }, false],
+  ])('%s is refused by the order rule only when it writes', (_label, tool, input, writes) => {
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: tool, tool_input: input }, { ...TDD_ALWAYS, OMC_LSP_APPLY: '1' });
+    expect(run.denied, `${tool} is a write: ${writes}; ${run.detail}`).toBe(writes);
+  });
+
+  it('lsp_rename with apply true is not a write without OMC_LSP_APPLY=1', () => {
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'mcp__t__lsp_rename', tool_input: { file: 'src/a.ts', line: 1, character: 1, newName: 'b', apply: true } }, TDD_ALWAYS);
+    expect(run.denied, run.detail).toBe(false);
+  });
+
+  it('an ast_grep_replace with dryRun false of a test file records the test edit', () => {
+    const post = runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'mcp__t__ast_grep_replace',
+      tool_input: { path: 'src/a.test.ts', dryRun: false },
+      tool_response: { success: true },
+    }, TDD_ALWAYS);
+    expect(post.detail, `the PostToolUse hook ends: ${post.detail}`).toBe('');
+    expect(PRE_EDIT('src/a.ts').denied, 'the MCP write of a test file opens the way').toBe(false);
+  });
+
+  it('an ast_grep_replace with dryRun false of a test file under the plugin server name records the test edit', () => {
+    const post = runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'mcp__plugin_oh-my-claudecode_t__ast_grep_replace',
+      tool_input: { path: 'src/a.test.ts', dryRun: false },
+      tool_response: { success: true },
+    }, TDD_ALWAYS);
+    expect(post.detail, `the PostToolUse hook ends: ${post.detail}`).toBe('');
+    expect(PRE_EDIT('src/a.ts').denied, 'the plugin-named MCP write of a test file opens the way').toBe(false);
   });
 });

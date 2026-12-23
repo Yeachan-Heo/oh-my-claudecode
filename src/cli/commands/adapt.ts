@@ -16,7 +16,7 @@ import {
   resolveTrustedHerdrBin,
 } from '../../../scripts/lib/herdr-bridge.mjs';
 import { loadOpenClawConfigFile } from '../../openclaw/config.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 
 export const ADAPT_TARGETS = ['herdr', 'openclaw'] as const;
@@ -132,6 +132,15 @@ function printValue(value: unknown, json: boolean | undefined): void {
 }
 
 /**
+ * The state root the herdr bridge writes to for a directory: the same choice as resolveDistStateRoot in scripts/lib/state-root.mjs,
+ * the git top level under OMC_STATE_DIR and the worktree root otherwise, so a subdirectory reads the root the bridge wrote.
+ */
+function stateRootFor(directory: string): string {
+  const worktree = (process.env.OMC_STATE_DIR ? getGitTopLevel(directory) : getWorktreeRoot(directory)) ?? directory;
+  return getOmcRoot(worktree);
+}
+
+/**
  * Run one `omc adapt` op. Returns the process exit code: 0 for a report, 2 when OMC_ADAPT is not 1 (nothing is read), and
  * 2 for an unknown target or op. Output goes to stdout as JSON with --json.
  */
@@ -149,7 +158,7 @@ export async function adaptCommand(target: string, op: string, options: AdaptOpt
     return 2;
   }
   const adaptTarget = target as AdaptTarget;
-  const stateRoot = getOmcRoot(options.cwd ?? process.cwd());
+  const stateRoot = stateRootFor(options.cwd ?? process.cwd());
   const report = reportFor(adaptTarget, process.env, stateRoot);
   const { capabilities, ...summary } = report;
 
