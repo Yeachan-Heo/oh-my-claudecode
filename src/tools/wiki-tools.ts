@@ -36,7 +36,7 @@ import {
   runWikiLifecycle,
   type WikiLifecycleInput,
 } from '../hooks/wiki/lifecycle.js';
-import { historyEnabled } from '../hooks/wiki/history.js';
+import { historyEnabled, unsafePageFilename } from '../hooks/wiki/history.js';
 import {
   formatPageHistory,
   isTimeText,
@@ -1049,10 +1049,12 @@ export const wikiHistoryTool: ToolDefinition<{
           isError: true,
         };
       }
-      const filename = resolvePageReference(resolved.root, args.page, true);
-      if (/[\\/]|\.\./.test(filename)) {
+      // A name with a path part is refused before it is resolved: resolution turns a title into a safe name, so
+      // "../../../x" would read x.md.
+      if (unsafePageFilename(args.page)) {
         return { content: [{ type: 'text' as const, text: `Wiki page not found: ${args.page}` }], isError: true };
       }
+      const filename = resolvePageReference(resolved.root, args.page, true);
       const versions = listPageVersions(resolved.root, filename);
       if (versions.length === 0) {
         return {
