@@ -82,6 +82,7 @@ const BUDGET_BYTES: Record<string, number> = {
   hindsight: 1200,
   research: 3100,
   ssh: 1900,
+  remote: 1900,
   image: 5000,
   path: 3000,
   geoip: 600,
@@ -176,7 +177,6 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
   const GROUPS_WITHOUT_TOOLS = [
     'conflict',
-    'image',
   ];
   const toolsOfGroup = (group: string) =>
     buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);

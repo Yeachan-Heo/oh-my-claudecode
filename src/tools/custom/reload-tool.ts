@@ -1,7 +1,5 @@
 /**
  * custom_tools_reload: loads the custom tools again from their directories and tells the host the tool list changed.
- * It runs the module files again (they are code in this server process) and the command files, so it is marked
- * destructive: a host that auto-approves non-destructive tools must not run a file the agent wrote after start-up.
  */
 
 import type { ToolDef } from '../../mcp/tool-registry.js';
