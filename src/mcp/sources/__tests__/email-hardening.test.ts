@@ -48,8 +48,8 @@ function cursor(): number {
 /** The mailbox state directory the poll gets: the threads live in it. */
 const mailboxDir = (): string => join(omcRoot, 'mailbox');
 
-function mail(extraHeaders: string): string {
-  return `From: ${SENDER}\r\nSubject: hi\r\nMessage-ID: <m@example.org>\r\n${extraHeaders}\r\nhello\r\n`;
+function mail(extraHeaders: string, id: number | string = 'm'): string {
+  return `From: ${SENDER}\r\nSubject: hi\r\nMessage-ID: <${id}@example.org>\r\n${extraHeaders}\r\nhello\r\n`;
 }
 
 /** A himalaya 3.0.0 stand-in: one envelope with the given id, and the raw message for `message read`. */
@@ -215,7 +215,7 @@ describe('one poll per account', () => {
       if (args[0] === 'envelope') {
         return JSON.stringify({ envelopes: [{ id: '2', from: [{ name: null, email: SENDER }], subject: 'hi', hasAttachment: false }], nextPage: null });
       }
-      return mail('');
+      return mail('', args[2]);
     });
     const holding: MailboxPoll['emit'] = async (event) => {
       emitted.push(event);
@@ -234,7 +234,7 @@ describe('one poll per account', () => {
     await first;
     expect(emitted).toHaveLength(1);
     expect(cursor()).toBe(2);
-    expect(run.mock.calls.filter((call) => call[0][0] === 'envelope')).toHaveLength(1);
+    expect(run.mock.calls.filter((call) => call[0][0] === 'envelope')).toHaveLength(2);
   });
 
   it('keeps the lease after a poll and gives it up when the source stops', async () => {
@@ -339,7 +339,7 @@ describe('himalaya is checked at start and the listing is read page by page', ()
     setCursor(20);
     const newestFirst = Array.from({ length: 250 }, (_, index) => 250 - index);
     const run = vi.fn(async (args: readonly string[]) => {
-      if (args[0] !== 'envelope') return mail('');
+      if (args[0] !== 'envelope') return mail('', args[2]);
       const at = args.indexOf('--page-token');
       const token = at === -1 ? 1 : Number(args[at + 1]);
       const page = newestFirst.slice((token - 1) * 100, token * 100);
@@ -377,7 +377,7 @@ describe('a listing with an entry it cannot list, and a mail deleted while the p
           }),
         );
       }
-      return mail('');
+      return mail('', args[2]);
     });
     const emitted: ChannelEvent[] = [];
     await poll(config({ trustFrom: true }), run, emitted);
@@ -387,7 +387,7 @@ describe('a listing with an entry it cannot list, and a mail deleted while the p
 
   it('sets the cursor at the first start from a listing that exits 3, past the unlisted entry', async () => {
     const run = vi.fn(async (args: readonly string[]) => {
-      if (args[0] !== 'envelope') return mail('');
+      if (args[0] !== 'envelope') return mail('', args[2]);
       throw new HimalayaPartial(
         'envelope list',
         JSON.stringify({
@@ -408,7 +408,7 @@ describe('a listing with an entry it cannot list, and a mail deleted while the p
     const ids = Array.from({ length: 250 }, (_, index) => 250 - index);
     let listings = 0;
     const run = vi.fn(async (args: readonly string[]) => {
-      if (args[0] !== 'envelope') return mail('');
+      if (args[0] !== 'envelope') return mail('', args[2]);
       listings += 1;
       // One mail is deleted after the first page was read.
       if (listings === 2) ids.splice(ids.indexOf(200), 1);
@@ -452,7 +452,7 @@ function changingMailbox(ids: (call: number) => number[]): { run: HimalayaRunner
         nextPage: null,
       });
     }
-    return mail('');
+    return mail('', args[2]);
   });
   return { run, listings: () => listings };
 }
