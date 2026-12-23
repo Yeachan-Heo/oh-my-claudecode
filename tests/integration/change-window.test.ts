@@ -172,6 +172,39 @@ describe('change window install and uninstall', () => {
     expect(git(repo, ['config', '--get', 'core.sshCommand']).trim()).toBe('echo later');
   });
 
+  it('keeps the core.hooksPath and core.sshCommand set after the first install as the values to restore', () => {
+    const repo = makeRepo();
+    writeExecutable(join(repo, 'user-hooks', 'pre-commit'), '#!/bin/sh\necho ran > marker\n');
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, mode: 'strict', out: captured().out })).toBe(0);
+    git(repo, ['config', 'core.hooksPath', 'user-hooks']);
+    git(repo, ['config', 'core.sshCommand', 'echo user-ssh']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, mode: 'strict', out: captured().out })).toBe(0);
+
+    setNow(AFTER);
+    stageFile(repo, 'a.txt');
+    git(repo, ['commit', '-q', '-m', 'first']);
+    expect(readFileSync(join(repo, 'marker'), 'utf8')).toBe('ran\n');
+
+    expect(changeWindowUninstall({ cwd: repo, out: captured().out })).toBe(0);
+    expect(git(repo, ['config', '--get', 'core.hooksPath']).trim()).toBe('user-hooks');
+    expect(git(repo, ['config', '--get', 'core.sshCommand']).trim()).toBe('echo user-ssh');
+  });
+
+  it('does not report the git settings as restored when uninstall leaves a value that the user set', () => {
+    const repo = makeRepo();
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+    git(repo, ['config', 'core.hooksPath', '.husky/_']);
+
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const lines = captured();
+    try {
+      expect(changeWindowUninstall({ cwd: repo, out: lines.out })).toBe(0);
+    } finally {
+      write.mockRestore();
+    }
+    expect(lines.lines).toEqual(['change window uninstalled; core.hooksPath was changed after the install and is not restored']);
+  });
+
   it('removes core.hooksPath on uninstall when none was set before', () => {
     const repo = makeRepo();
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
@@ -622,6 +655,83 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     expect(ledgerEntries(repo)[0].state).toBe('pending');
   });
 
+  it('keeps the address of a push out of the ledger and of stderr when the address names no configured remote', () => {
+    const repo = makeRepo();
+    const remote = mkdtempSync(join(tmpdir(), 'omc-change-window-remote-'));
+    dirs.push(remote);
+    git(remote, ['init', '-q', '--bare']);
+    // The address is rewritten to a local path, so the push needs no network; git still passes the address to the hook.
+    const address = 'https://x-access-token:TOKEN@host/repo.git';
+    git(repo, ['config', `url.${remote}.insteadOf`, address]);
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    setNow(INSIDE);
+    const push = gitResult(repo, ['push', '-q', address, 'HEAD:refs/heads/main']);
+    expect(push.status).not.toBe(0);
+    expect(push.stderr).not.toContain('TOKEN');
+    expect(ledgerEntries(repo)).toHaveLength(1);
+    expect(ledgerEntries(repo)[0].remote).toBeNull();
+    expect(readFileSync(join(repo, LEDGER), 'utf8')).not.toContain('TOKEN');
+  });
+
+  it('lands a push that is not a fast forward only when the remote-tracking ref equals the sent commit', () => {
+    const repo = makeRepo();
+    const remote = mkdtempSync(join(tmpdir(), 'omc-change-window-remote-'));
+    dirs.push(remote);
+    git(remote, ['init', '-q', '--bare']);
+    git(repo, ['remote', 'add', 'origin', remote]);
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+    // `sent` is a root commit that does not descend from the remote main. The tracking ref then moves on to a commit above it.
+    git(repo, ['checkout', '-q', '--orphan', 'other']);
+    stageFile(repo, 'x.txt');
+    git(repo, ['commit', '-q', '-m', 'sent']);
+    const sent = git(repo, ['rev-parse', 'HEAD']).trim();
+    stageFile(repo, 'z.txt');
+    git(repo, ['commit', '-q', '-m', 'above']);
+    git(repo, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    setNow(INSIDE);
+    expect(gitResult(repo, ['push', '-q', 'origin', `${sent}:refs/heads/main`]).status).not.toBe(0);
+    expect(ledgerEntries(repo)).toHaveLength(1);
+    expect(changeWindowReconcile({ cwd: repo, out: captured().out })).toBe(0);
+    expect(ledgerEntries(repo)[0].state).toBe('pending');
+
+    git(repo, ['update-ref', 'refs/remotes/origin/main', sent]);
+    expect(changeWindowReconcile({ cwd: repo, out: captured().out })).toBe(0);
+    expect(ledgerEntries(repo)[0].state).toBe('landed');
+  });
+
+  it('keeps a push that also deletes a branch pending after its other branch lands', () => {
+    const repo = makeRepo();
+    const remote = mkdtempSync(join(tmpdir(), 'omc-change-window-remote-'));
+    dirs.push(remote);
+    git(remote, ['init', '-q', '--bare']);
+    git(repo, ['remote', 'add', 'origin', remote]);
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/main', 'HEAD:refs/heads/old']);
+    stageFile(repo, 'b.txt');
+    git(repo, ['commit', '-q', '-m', 'second']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    setNow(INSIDE);
+    expect(gitResult(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/main', ':refs/heads/old']).status).not.toBe(0);
+    expect(ledgerEntries(repo)).toHaveLength(1);
+
+    setNow(AFTER);
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+    expect(changeWindowReconcile({ cwd: repo, out: captured().out })).toBe(0);
+    expect(ledgerEntries(repo)[0].state).toBe('pending');
+  });
+
   it('does not land a recorded change on a clean checkout at reconcile', () => {
     const repo = makeRepo();
     stageFile(repo, 'a.txt');
@@ -692,7 +802,7 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     }
   });
 
-  it('a refused SSH push gets one entry per new commit, and a closed entry is pending again when refused again', () => {
+  it('a refused SSH push gets its own entry on every attempt, from the same HEAD too', () => {
     const repo = makeRepo();
     stageFile(repo, 'a.txt');
     setNow(AFTER);
@@ -706,17 +816,11 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     const first = ledgerEntries(repo)[0].change_id as string;
     expect(changeWindowResolve({ cwd: repo, id: first, as: 'landed', out: captured().out })).toBe(0);
 
-    setNow(AFTER);
-    stageFile(repo, 'b.txt');
-    git(repo, ['commit', '-q', '-m', 'second']);
-    setNow(INSIDE);
+    // The route sees no commits: a second refusal from the same HEAD is a second entry.
     expect(push().status).toBe(1);
     expect(ledgerEntries(repo)).toHaveLength(2);
-    const second = ledgerEntries(repo)[1].change_id as string;
-    expect(second).not.toBe(first);
-
-    expect(changeWindowResolve({ cwd: repo, id: second, as: 'dropped', out: captured().out })).toBe(0);
-    expect(push().status).toBe(1);
+    expect(ledgerEntries(repo).map((entry) => entry.heads)).toEqual([[], []]);
+    expect(ledgerEntries(repo)[1].change_id).not.toBe(first);
     expect(ledgerEntries(repo).map((entry) => entry.state)).toEqual(['landed', 'pending']);
   });
 

@@ -56,7 +56,8 @@ export function deferredLine(sources) {
  * a stopReason, such as a workflow that failed its integrity check) wins over the blocks and is passed through as it is,
  * so the agent does not go on; the first such source in PRIMARY_ORDER is the one. One block is passed through with the
  * joined system messages of all sources. Several blocks give the block of the highest-priority source, the reason of each
- * other block in full, and the deferred line. System messages of all sources are joined.
+ * other block in full, and the deferred line. A budget or context stop leaves out the persistent-mode reason: that source is only
+ * named in the deferred line. System messages of all sources are joined.
  */
 export function combineStopOutputs(results) {
   const stop = results.find((result) => result.output?.continue === false);
@@ -79,8 +80,11 @@ export function combineStopOutputs(results) {
   }
   const [winner, ...deferred] = blocks;
   const winnerReason = typeof winner.output.reason === 'string' ? winner.output.reason : '';
-  // A deferred block has already written its state, so its reason reaches the host with the winner's.
+  // A deferred block has already written its state, so its reason reaches the host with the winner's, except persistent-mode under
+  // a budget or context stop.
+  const dropsPersistent = winner.source === 'budget-guard' || winner.source === 'context-guard-stop';
   const deferredReasons = deferred
+    .filter((block) => !(dropsPersistent && block.source === 'persistent-mode'))
     .map((block) => block.output.reason)
     .filter((text) => typeof text === 'string' && text.length > 0);
   const reason = [winnerReason, ...deferredReasons, deferredLine([...deferred.map((block) => block.source), ...held])].join('\n');

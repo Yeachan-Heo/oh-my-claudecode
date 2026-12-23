@@ -4,7 +4,7 @@
 // This module is hook-safe: it has no top-level await and imports only Node built-ins and the atomic writer.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -266,9 +266,26 @@ function restoreWindowConfig(root, key, windowValue, previous) {
   const current = localConfig(root, key);
   if (current !== windowValue) {
     process.stderr.write(`change window: ${key} is ${current === null ? 'unset' : `"${current}"`}, not the window's value; left unchanged\n`);
-    return;
+    return false;
   }
   restoreLocalConfig(root, key, previous);
+  return true;
+}
+
+// Reinstall and partial uninstall: a git value that the user set after the install is neither the window's value nor the saved
+// one. It becomes the saved value, so the window runs it and the last uninstall gives it back.
+function adoptUserWiring(root, locator) {
+  const hooksPath = localConfig(root, 'core.hooksPath');
+  if (hooksPath !== hooksDirOf(root) && hooksPath !== locator.hooksPath) {
+    locator.hooksPath = hooksPath;
+    locator.previousHooksDir = previousHooksDirOf(root);
+  }
+  const sshCommand = localConfig(root, 'core.sshCommand');
+  if (sshCommand !== shellQuote(sshWrapperOf(root)) && sshCommand !== locator.sshLocal) {
+    locator.sshLocal = sshCommand;
+    const effective = gitOptional(root, ['config', '--get', 'core.sshCommand']);
+    locator.sshPrevious = effective === null ? null : effective.replace(/\n$/, '');
+  }
 }
 
 // The hooks directory git uses without the window: the configured one, or the default of the repository.
@@ -386,6 +403,8 @@ export function installChangeWindow(root, config) {
       sshPrevious: sshEffective === null ? null : sshEffective.replace(/\n$/, ''),
       worktrees: [],
     };
+  } else {
+    adoptUserWiring(root, locator);
   }
   const template = readFileSync(scriptPath('change-window-hooks', WRAPPER_NAME), 'utf8');
   const entry = scriptPath(ENTRY_NAME);
@@ -431,23 +450,28 @@ function syncSshWiring(root, locator, entry) {
 /**
  * Removes the window of `root`. The wiring stays while another worktree still has the window installed, and is removed with
  * the git values restored once no worktree has it. `installed` tells whether `root` was in the install, and `remaining` lists
- * the worktrees that still have the window. Both are empty or false when none is installed.
+ * the worktrees that still have the window. Both are empty or false when none is installed. `left` names the git settings that
+ * were changed after the install and are kept, so the caller must not report them as restored.
  */
 export function uninstallChangeWindow(root) {
   const locator = readLocator(root);
-  if (locator === null) return { installed: false, remaining: [] };
+  if (locator === null) return { installed: false, remaining: [], left: [] };
   const installed = locator.worktrees.includes(root);
   rmSync(configOf(root), { force: true });
   locator.worktrees = locator.worktrees.filter((worktree) => worktree !== root && existsSync(configOf(worktree)));
   if (locator.worktrees.length > 0) {
+    adoptUserWiring(root, locator);
     syncSshWiring(root, locator, scriptPath(ENTRY_NAME));
     atomicWriteFileSync(locatorOf(root), `${JSON.stringify(locator, null, 2)}\n`);
-    return { installed, remaining: [...locator.worktrees] };
+    return { installed, remaining: [...locator.worktrees], left: [] };
   }
-  restoreWindowConfig(root, 'core.hooksPath', hooksDirOf(root), locator.hooksPath);
-  if (locator.sshManaged) restoreWindowConfig(root, 'core.sshCommand', shellQuote(sshWrapperOf(root)), locator.sshLocal);
+  const left = [];
+  if (!restoreWindowConfig(root, 'core.hooksPath', hooksDirOf(root), locator.hooksPath)) left.push('core.hooksPath');
+  if (locator.sshManaged && !restoreWindowConfig(root, 'core.sshCommand', shellQuote(sshWrapperOf(root)), locator.sshLocal)) {
+    left.push('core.sshCommand');
+  }
   rmSync(wiringDirOf(root), { recursive: true, force: true });
-  return { installed, remaining: [] };
+  return { installed, remaining: [], left };
 }
 
 function wrapperIsIntact(path, entry) {
@@ -579,15 +603,26 @@ function commitLanded(root, entry) {
 }
 
 // A push is landed when the remote-tracking ref of each branch it sent holds the commit it sent. The target is the remote and the
-// remote ref of the pre-push line. A push without a known target (the SSH route, a deletion, a tag) stays pending.
+// remote ref of the pre-push line. A push that is not a fast forward lands only when that ref equals the sent commit. A push
+// without a known target (the SSH route, a tag) and a push with a deletion stay pending.
 function pushLanded(root, entry) {
   if (!entry.remote || entry.pushes.length === 0) return false;
-  return entry.pushes.every(({ ref, sha }) => {
-    if (!ref.startsWith('refs/heads/')) return false;
+  return entry.pushes.every(({ ref, sha, remoteSha }) => {
+    if (ZERO_OID.test(sha) || !ref.startsWith('refs/heads/')) return false;
     const tracking = `refs/remotes/${entry.remote}/${ref.slice('refs/heads/'.length)}`;
+    if (!isFastForward(root, remoteSha, sha)) {
+      return gitOptional(root, ['rev-parse', '-q', '--verify', tracking])?.trim() === sha;
+    }
     const holders = gitOptional(root, ['for-each-ref', '--contains', sha, '--format=%(refname)', tracking]);
     return holders !== null && holders.split('\n').includes(tracking);
   });
+}
+
+// A push creates its ref (zero remote sha) or moves it forward when the replaced sha is an ancestor of the sent one. An unknown
+// remote sha is not a fast forward.
+function isFastForward(root, remoteSha, sha) {
+  if (ZERO_OID.test(remoteSha)) return true;
+  return OBJECT_ID.test(remoteSha ?? '') && gitOptional(root, ['merge-base', '--is-ancestor', remoteSha, sha]) !== null;
 }
 
 function changeLanded(root, entry) {
@@ -630,7 +665,7 @@ export function runSshRoute({ args }) {
   const now = changeWindowNow(root);
   if (!isBlocked(now, config)) return 0;
   // git sends the ref lines to the remote through this route, not to the hook, so the commits of the push are not known here.
-  return refuse(root, 'push', sshPushIdentity(root, args), nextEligibleAt(now, config), now);
+  return refuse(root, 'push', sshPushIdentity(), nextEligibleAt(now, config), now);
 }
 
 /**
@@ -697,35 +732,42 @@ function commitIdentity(root) {
 
 // The identity of a push: the commits that the ref lines of pre-push send, and the ref lines themselves. A push that sends no
 // commit (it deletes a ref) has no heads, so its entry stays pending until it is resolved.
-function pushIdentity(root, remote, input) {
+function pushIdentity(root, target, input) {
   const pushes = pushedRefs(input);
+  const remote = configuredRemote(root, target);
   return {
-    heads: pushes.map((push) => push.sha),
+    heads: pushes.filter((push) => !ZERO_OID.test(push.sha)).map((push) => push.sha),
     branch: gitOptional(root, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() ?? null,
     indexTree: null,
-    diffSha256: digest(`${remote}\n${input}`),
+    // An address is hashed without its credentials, and the ledger keeps neither the address nor a secret.
+    diffSha256: digest(`${remote ?? withoutCredentials(target)}\n${input}`),
     remote,
     pushes,
   };
 }
 
-// The identity of a push on the SSH route: the checked-out HEAD and the ssh arguments, which name the target of the push.
-function sshPushIdentity(root, args) {
-  const head = gitOptional(root, ['rev-parse', '-q', '--verify', 'HEAD'])?.trim() ?? null;
-  return {
-    heads: head === null ? [] : [head],
-    branch: gitOptional(root, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() ?? null,
-    indexTree: null,
-    diffSha256: digest(JSON.stringify(args)),
-  };
+// The name of a configured remote, or null: a push to an address names no remote.
+function configuredRemote(root, target) {
+  const names = gitOptional(root, ['remote']);
+  return names !== null && names.split('\n').includes(target) ? target : null;
 }
 
-// The new values of the ref lines ("<local ref> <local sha> <remote ref> <remote sha>") that name a commit. Deletions send none.
+function withoutCredentials(address) {
+  return String(address ?? '').replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/]*@/i, '$1');
+}
+
+// The identity of a push on the SSH route. The route sees no commits, so each refusal is its own entry: the identity is unique.
+function sshPushIdentity() {
+  return { heads: [], branch: null, indexTree: null, diffSha256: digest(randomUUID()) };
+}
+
+// The ref lines ("<local ref> <local sha> <remote ref> <remote sha>") of a push: the sha sent, the remote ref and the remote sha it
+// replaces. A deletion sends the zero sha and is kept, so that the push stays pending.
 function pushedRefs(input) {
   const pushes = [];
   for (const line of input.split('\n')) {
-    const [, sha = '', ref = ''] = line.trim().split(' ');
-    if (OBJECT_ID.test(sha) && !ZERO_OID.test(sha) && ref !== '') pushes.push({ ref, sha });
+    const [, sha = '', ref = '', remoteSha = ''] = line.trim().split(' ');
+    if (OBJECT_ID.test(sha) && ref !== '') pushes.push({ ref, sha, remoteSha });
   }
   return pushes;
 }
