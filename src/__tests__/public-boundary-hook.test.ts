@@ -476,7 +476,7 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     try {
       expect(reasonOf(bash(`git push origin -o ci.skip ${branch}`))).toContain('local_path');
       expect(reasonOf(bash('git push origin tag v0-leak'))).toContain('local_path');
-      expect(reasonOf(bash('git push origin tag v0-none'))).toBeNull();
+      expect(reasonOf(bash('git push origin tag v0-none'))).toContain('cannot be read');
       expect(reasonOf(bash('git push origin HEAD:"$B"'))).toContain('local_path');
     } finally {
       git(['tag', '-d', 'v0-leak']);
@@ -500,6 +500,85 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     } finally {
       git(['remote', 'remove', 'pub']);
     }
+  });
+
+  it('refuses a push whose source names no commit yet, a pattern or a brace list, and a ref the same command makes', () => {
+    writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
+    expect(reasonOf(bash('git push origin tag v9-none'))).toContain('cannot be read');
+    expect(reasonOf(bash("git push origin 'refs/heads/*:refs/heads/*'"))).toContain('cannot be read');
+    expect(reasonOf(bash("git push origin '{main,x}'"))).toContain('cannot be read');
+    expect(reasonOf(bash('git tag v1 && git push origin v1'))).toContain('in the same command');
+    expect(reasonOf(bash('git branch kopia && git push origin kopia'))).toContain('in the same command');
+    expect(reasonOf(bash('git worktree add ../wt x && cd ../wt && git push origin HEAD'))).toContain('cannot be read');
+  });
+
+  it('maps a push to a URL onto its remote when publicRemotes is empty, and leaves out that remote refs', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    git(['remote', 'add', 'pub', 'https://github.com/pub/r']);
+    try {
+      expect(reasonOf(bash('git push https://github.com/pub/r HEAD'))).toContain('local_path');
+      git(['update-ref', 'refs/remotes/pub/main', 'HEAD']);
+      expect(reasonOf(bash('git push https://github.com/pub/r HEAD'))).toBeNull();
+    } finally {
+      git(['remote', 'remove', 'pub']);
+    }
+  });
+
+  it('reads the only remote of a bare push with no upstream when that remote is not named origin', () => {
+    git(['branch', '--unset-upstream']);
+    git(['remote', 'rename', 'origin', 'github']);
+    writeConfig({ publicRemotes: ['git@example.org:priv/*'] });
+    try {
+      commitNotes('clean\n/home/ala/x\n');
+      expect(reasonOf(bash('git push'))).toContain('local_path');
+    } finally {
+      git(['remote', 'rename', 'github', 'origin']);
+      git(['branch', `--set-upstream-to=origin/${branch}`]);
+    }
+  });
+
+  it('reads the remote that --repo names when no repository argument is given, and the argument when one is', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    git(['remote', 'add', 'pub', 'https://github.com/pub/r']);
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    try {
+      expect(reasonOf(bash('git push --repo=pub'))).toContain('local_path');
+      expect(reasonOf(bash('git push --repo pub'))).toContain('local_path');
+      expect(reasonOf(bash(`git push --repo=pub origin ${branch}`))).toBeNull();
+    } finally {
+      git(['remote', 'remove', 'pub']);
+    }
+  });
+
+  it('leaves out the refs of another remote only when its fetch URL and its push URLs are public', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    git(['remote', 'add', 'pub', 'https://github.com/pub/r']);
+    git(['remote', 'add', 'mirror', 'git@example.org:priv/x']);
+    git(['remote', 'set-url', '--push', 'mirror', 'https://github.com/pub/m']);
+    git(['update-ref', 'refs/remotes/mirror/main', 'HEAD']);
+    writeConfig({ publicRemotes: ['https://github.com/pub/*'] });
+    try {
+      expect(reasonOf(bash('git push pub HEAD'))).toContain('local_path');
+    } finally {
+      git(['remote', 'remove', 'pub']);
+      git(['remote', 'remove', 'mirror']);
+    }
+  });
+
+  it('refuses an xargs command whose action the input fills in: a replace string in a gh, git or eval action, or input with no action', () => {
+    expect(reasonOf(bash("ls | xargs -I{} sh -c 'gh pr {} 1'"))).toContain('cannot be read');
+    expect(reasonOf(bash("ls | xargs -I{} sh -c 'git {} origin HEAD'"))).toContain('cannot be read');
+    expect(reasonOf(bash("ls | xargs -I{} sh -c 'eval {}'"))).toContain('cannot be read');
+    expect(reasonOf(bash('ls | xargs -I{} git {} origin HEAD'))).toContain('cannot be read');
+    expect(reasonOf(bash('echo push origin main | xargs git'))).toContain('cannot be read');
+    expect(reasonOf(bash("echo 'git push' | xargs eval"))).toContain('cannot be read');
+    expect(reasonOf(bash('ls | xargs -I{} gh issue view {}'))).toBeNull();
+    expect(reasonOf(bash('echo x | xargs git log'))).toBeNull();
+  });
+
+  it('refuses a command name that an expansion sets, when a slash inside the expansion leaves no name', () => {
+    expect(reasonOf(bash("bash -c '${GH:-/usr/bin/gh} issue create --title t --body x'"))).toContain('cannot be read');
+    expect(reasonOf(bash("bash -c '$(cat /x/tool) issue create --title t --body x'"))).toContain('cannot be read');
   });
 
   it('allows xargs and shell texts that send nothing, and refuses a shell text without text under xargs', () => {
