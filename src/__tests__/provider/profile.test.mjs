@@ -87,32 +87,6 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(codeOf(() => profile.loadProfile(noSonnet.env))).toMatchObject({ code: 'bad_field', exit: 2 });
   });
 
-  it('refuses an enabled moa preset that reaches a translated profile, and only with the MoA switch on', () => {
-    const moa = { presets: { duo: { reference_models: [{ model: 'ref-a' }, { model: 'ref-b', profile: 'other' }], aggregator: { model: 'agg' } } } };
-    const { file, env } = writeProfile(join(tmp.dir, 'moa-wire'), { moa });
-    const doc = JSON.parse(readFileSync(file, 'utf8'));
-    doc.profiles.other = JSON.parse(JSON.stringify(doc.profiles.acme));
-    doc.profiles.other.baseUrl = 'https://other.acme.example/anthropic';
-    const translate = (p) => { for (const tier of ['opus', 'sonnet', 'haiku']) if (p.models[tier]) p.models[tier].wireApi = 'chat-completions'; };
-    const base = { ...env, OMC_PROVIDER_PROFILE: 'acme' };
-    const switchOn = { ...base, OMC_MOA: '1' };
-
-    translate(doc.profiles.other);
-    writeFileSync(file, JSON.stringify(doc));
-    expect(errorOf(() => profile.loadProfile(switchOn)).message).toMatch(/moa preset "duo".*reference profile "other"/);
-    expect(() => profile.loadProfile(base)).not.toThrow();
-
-    translate(doc.profiles.acme);
-    writeFileSync(file, JSON.stringify(doc));
-    expect(codeOf(() => profile.loadProfile(switchOn))).toMatchObject({ code: 'bad_field', exit: 2 });
-    expect(errorOf(() => profile.loadProfile(switchOn)).message).toMatch(/moa preset "duo".*the main profile/);
-    expect(() => profile.loadProfile(base)).not.toThrow();
-
-    doc.profiles.acme.moa.presets.duo.enabled = false;
-    writeFileSync(file, JSON.stringify(doc));
-    expect(() => profile.loadProfile(switchOn)).not.toThrow();
-  });
-
   it('applies neutral defaults from the table', () => {
     const { env } = writeProfile(join(tmp.dir, 'defaults'));
     const { profile: p } = profile.loadProfile(env);

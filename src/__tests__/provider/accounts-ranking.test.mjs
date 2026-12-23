@@ -53,6 +53,7 @@ describe.skipIf(process.platform === 'win32')('account pool ranking', () => {
   it('an account over its own threshold drops behind the others: 80 % against a threshold of 75 % is last', () => {
     const f = fixture(join(tmp.dir, 'threshold'), [account('a', { maxUsedPercent: 75 }), account('b')]);
     accounts.markSuccess(f.profile, f.env, { account: 'a', usedPercent: 80, now: T0 });
+    accounts.markSuccess(f.profile, f.env, { account: 'b', usedPercent: 90, now: T0 });
     expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 }).account).toBe('b');
     // The same account is still chosen when it is the only free one.
     accounts.markFailure(f.profile, f.env, { account: 'b', reason: 'quota', resetAt: T0 + HOUR, now: T0 });

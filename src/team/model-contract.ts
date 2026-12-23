@@ -631,6 +631,7 @@ export function getWorkerEnv(
         workerEnv[key] = value;
       }
     }
+    // The account session list is iterated on its own, as a literal list: the env inventory scanner reads literal lists only.
     if (env.OMC_ACCOUNT_POOL === 'anthropic') {
       for (const key of ACCOUNT_SESSION_ENV_ALLOWLIST) {
         const value = env[key];

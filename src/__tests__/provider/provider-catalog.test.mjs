@@ -160,6 +160,7 @@ describe.skipIf(process.platform === 'win32')('provider catalog', () => {
       const oversize = fakeFetch(ok(`{"schema":1,"providers":{},"pad":"${'x'.repeat(Math.floor(1.5 * MIB))}"}`));
       const result = await catalog.refreshProviderCatalog({ stateDir: dir, url: HTTPS, fetchImpl: oversize.fetchImpl, now: T0 + 30 * HOUR });
       expect(result.status).toBe('failed');
+      expect(result.reason).toMatch(/too large/);
       expect(readFileSync(files.providers, 'utf8')).toBe(before);
     });
 
