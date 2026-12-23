@@ -14,6 +14,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { offRecordEverSync } from './lib/off-record-gate.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn } from './lib/secret-literals.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { projectSkillsDir, resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -63,9 +64,11 @@ const clip = (text, max) => {
 };
 
 // The transcript as lines: user text, assistant text, tool calls and short tool results. Only the newest CONDENSED_CHARS are kept.
-export function condense(entries) {
+// The stored secret literals are masked before a text is cut, so a cut does not leave part of a value.
+export function condense(entries, literals = []) {
   const lines = [];
-  for (const entry of entries) {
+  for (const raw of entries) {
+    const entry = { ...raw, text: maskStoredSecretsIn(raw.text, literals), target: maskStoredSecretsIn(raw.target, literals) };
     const tag = entry.agent ? `[${entry.agent}] ` : '';
     if (entry.kind === 'user') lines.push(`${tag}USER: ${clip(entry.text, 2000)}`);
     else if (entry.kind === 'text') lines.push(`${tag}ASSISTANT: ${clip(entry.text, 1500)}`);
@@ -264,7 +267,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     // The switch may have come during an earlier call of this run: the session is checked again before its transcript is sent.
     if (offRecordEverSync(session.sid, env)) continue;
     renewLease(dir, owner);
-    const call = await runClaudeChild({ env, role: EXTRACT_ROLE, model: MODEL, prompt: extractPrompt(condense(entries)), maxTurns: 1 });
+    const call = await runClaudeChild({ env, role: EXTRACT_ROLE, model: MODEL, prompt: extractPrompt(condense(entries, loadSecretLiterals().literals)), maxTurns: 1 });
     const answer = answerOf(call);
     if (!answer && callFailed(call)) {
       report.unavailable = true;
