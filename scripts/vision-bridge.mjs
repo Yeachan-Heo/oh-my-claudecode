@@ -9,9 +9,12 @@
 // has its own timeout in hooks/hooks.json.
 
 import { Buffer } from 'node:buffer';
+import { existsSync, readFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { stripJsoncComments } from './lib/agent-model-config.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -66,6 +69,27 @@ async function originalPdfBytes(filePath) {
   return bytes.subarray(0, 5).toString('latin1') === '%PDF-' ? bytes : null;
 }
 
+// The security section of one config file says disableExternalLLM: true. A file that cannot be read or parsed says nothing, as in
+// src/lib/security-config.ts loadSecurityFromConfigFiles.
+function hasDisabledExternalLlm(path) {
+  if (!existsSync(path)) return false;
+  try {
+    return JSON.parse(stripJsoncComments(readFileSync(path, 'utf8')))?.security?.disableExternalLLM === true;
+  } catch {
+    return false;
+  }
+}
+
+// Mirrors isExternalLLMDisabled() in src/lib/security-config.ts, the setting vision_describe refuses on: OMC_SECURITY=strict, or
+// disableExternalLLM true in the user config (claude-omc/config.jsonc) or the project config (.claude/omc.jsonc).
+function externalLlmDisabled(env) {
+  if (env.OMC_SECURITY === 'strict') return true;
+  const configDir = process.platform === 'win32'
+    ? env.APPDATA || join(homedir(), 'AppData', 'Roaming')
+    : env.XDG_CONFIG_HOME || join(homedir(), '.config');
+  return [join(configDir, 'claude-omc', 'config.jsonc'), join(process.cwd(), '.claude', 'omc.jsonc')].some(hasDisabledExternalLlm);
+}
+
 // OMC_SKIP_HOOKS names the hooks to skip: post-tool-use skips every PostToolUse script, vision-bridge skips this one.
 function skipsVisionBridge(env) {
   return String(env.OMC_SKIP_HOOKS ?? '').split(',').some((token) => ['post-tool-use', 'vision-bridge'].includes(token.trim()));
@@ -93,6 +117,8 @@ export async function visionReplacement(data, env = process.env) {
   const pdf = image === null ? pdfOfReadResult(data.tool_response) : null;
   const parts = image === null && pdf === null && isPdfPartsReadResult(data.tool_response);
   if (image === null && pdf === null && !parts) return null;
+  // With external LLM use disabled the file never leaves the machine: the result is kept, as vision_describe refuses.
+  if (externalLlmDisabled(env)) return null;
   // The provider modules load only past the switch and the shape checks, so a Read that is kept costs no module load.
   const { loadProfile } = await import('./provider/lib/profile.cjs');
   let profile;

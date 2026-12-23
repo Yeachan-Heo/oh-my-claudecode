@@ -40,6 +40,21 @@ import {
   timeoutFor,
 } from '../../../../scripts/lib/media-providers.mjs';
 
+// The name lookups of the download guard. A name listed here answers with its addresses (or fails with its error); any other
+// name is looked up for real.
+const dnsAnswers = vi.hoisted(() => new Map<string, Array<{ address: string; family: number }> | Error>());
+vi.mock('node:dns/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:dns/promises')>();
+  return {
+    ...actual,
+    lookup: (hostname: string, options: never) => {
+      const answer = dnsAnswers.get(hostname);
+      if (answer === undefined) return actual.lookup(hostname, options);
+      return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer);
+    },
+  };
+});
+
 const WORKER = fileURLToPath(new URL('../../../../scripts/media-worker.mjs', import.meta.url));
 const WAKE = fileURLToPath(new URL('../../../../scripts/media-wake.mjs', import.meta.url));
 const HOOKS_JSON = fileURLToPath(new URL('../../../../hooks/hooks.json', import.meta.url));
@@ -449,6 +464,54 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     ).rejects.toThrow('The output URL is not allowed.');
     expect(hits).toEqual([]);
     expect(readdirSync(mediaDir).filter((name) => name.startsWith('foreign'))).toEqual([]);
+  });
+
+  it('refuses an https output whose name resolves to loopback or link-local metadata, and fetches nothing', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not run'));
+    try {
+      for (const address of ['127.0.0.1', '169.254.169.254']) {
+        const host = `clip-${address}.example.test`;
+        dnsAnswers.set(host, [{ address, family: 4 }]);
+        await expect(
+          saveDownload({ url: `https://${host}/a.mp4`, trustedBase: 'https://queue.fal.run' }, join(omcRoot, 'media', `dns-${address}`), 1024),
+        ).rejects.toThrow('The output URL is not allowed.');
+      }
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      dnsAnswers.clear();
+    }
+  });
+
+  it('refuses a redirect to a name that resolves to link-local metadata, and does not follow it', async () => {
+    dnsAnswers.set('hop.example.test', [{ address: '169.254.169.254', family: 4 }]);
+    const base = await localServer((_req, res) => {
+      res.writeHead(302, { location: 'https://hop.example.test/meta.mp4' }).end();
+    });
+    const spy = vi.spyOn(globalThis, 'fetch');
+    try {
+      await expect(
+        saveDownload({ url: `${base}/start`, trustedBase: base }, join(omcRoot, 'media', 'hop'), 1024),
+      ).rejects.toThrow('The output URL is not allowed.');
+      expect(spy.mock.calls.map(([url]) => String(url))).toEqual([`${base}/start`]);
+    } finally {
+      spy.mockRestore();
+      dnsAnswers.clear();
+    }
+  });
+
+  it('refuses an https output whose name does not resolve, and fetches nothing', async () => {
+    dnsAnswers.set('gone.example.test', Object.assign(new Error('getaddrinfo ENOTFOUND gone.example.test'), { code: 'ENOTFOUND' }));
+    const spy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not run'));
+    try {
+      await expect(
+        saveDownload({ url: 'https://gone.example.test/a.mp4', trustedBase: 'https://queue.fal.run' }, join(omcRoot, 'media', 'gone'), 1024),
+      ).rejects.toThrow('The output URL is not allowed.');
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      dnsAnswers.clear();
+    }
   });
 });
 

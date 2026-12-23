@@ -10,7 +10,9 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lookup } from 'node:dns/promises';
 import { createHash, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import { dirname, extname, isAbsolute, join } from 'node:path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 
@@ -452,15 +454,90 @@ function fileTypeOf(contentType, name) {
 
 /**
  * A URL output is fetched when the adapter's own origin serves it (the fal or gateway base the operator configured). Any other
- * output must be an https URL that validateUrlForSSRF (src/utils/ssrf-guard.ts) accepts. That check reads the host name only and
- * does not resolve it, so a public name that points at a private address passes it. The guard is loaded from dist/ when a
- * download needs it; a missing build fails the download with ssrf_guard_missing.
+ * output must be an https URL that validateUrlForSSRF (src/utils/ssrf-guard.ts) accepts, and whose host name resolves only to
+ * public addresses (isPublicHost). validateUrlForSSRF reads the name alone, so the resolution is checked here as well. Both
+ * checks run for the output and for every redirect target. The name check is loaded from dist/ when a download needs it; a
+ * missing build fails the download with ssrf_guard_missing. dist/ exports no address check, so the one in src/utils/ssrf-guard.ts
+ * (validatePublicHttpUrl) is repeated below. fetch resolves the name again when it connects: a name that answers differently
+ * then is not caught here.
  */
 async function isDownloadAllowed(url, trustedBase) {
   if (trustedBase !== undefined && sameOrigin(url, trustedBase)) return true;
   if (!isAllowedMediaUrl(url) || new URL(url).protocol !== 'https:') return false;
   const { validateUrlForSSRF } = await loadSsrfGuard();
-  return validateUrlForSSRF(url).allowed;
+  if (!validateUrlForSSRF(url).allowed) return false;
+  return isPublicHost(new URL(url).hostname);
+}
+
+// Non-public IPv4 blocks of src/utils/ssrf-guard.ts (NON_PUBLIC_IPV4_RANGES), as [first address, size].
+const NON_PUBLIC_IPV4_RANGES = [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12],
+  ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24],
+  ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4],
+].map(([network, prefix]) => [ipv4Value(network), 2 ** (32 - prefix)]);
+const DNS_LOOKUP_TIMEOUT_MS = 5_000;
+
+function ipv4Value(address) {
+  return address.split('.').reduce((value, octet) => value * 256 + Number(octet), 0);
+}
+
+/** The eight 16-bit groups of an IPv6 address that isIP accepted, or null. An embedded dotted IPv4 tail becomes two groups. */
+function ipv6Groups(address) {
+  let text = address.toLowerCase();
+  const tail = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (tail) {
+    const value = ipv4Value(tail[1]);
+    text = `${text.slice(0, text.length - tail[1].length)}${Math.floor(value / 65536).toString(16)}:${(value % 65536).toString(16)}`;
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const rest = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const fill = halves.length === 2 ? 8 - head.length - rest.length : 0;
+  if (fill < 0) return null;
+  const groups = [...head, ...new Array(fill).fill('0'), ...rest].map((part) => Number.parseInt(part, 16));
+  return groups.length === 8 && groups.every(Number.isInteger) ? groups : null;
+}
+
+/**
+ * IPv6 is public only inside 2000::/3 and outside 6to4 (2002::/16), Teredo (2001::/32), 2001:db8::/32 and 3fff::/20 (the
+ * last two are documentation). That refuses every address that embeds an IPv4 one, mapped or compatible, as the TypeScript check does.
+ */
+function isPublicIpv6(groups) {
+  if (groups[0] >> 13 !== 1) return false;
+  if (groups[0] === 0x2002 || groups[0] >> 4 === 0x3ff) return false;
+  return !(groups[0] === 0x2001 && (groups[1] === 0 || groups[1] === 0x0db8));
+}
+
+function isPublicAddress(address) {
+  const family = isIP(address);
+  if (family === 4) {
+    const value = ipv4Value(address);
+    return !NON_PUBLIC_IPV4_RANGES.some(([base, size]) => value >= base && value < base + size);
+  }
+  const groups = family === 6 ? ipv6Groups(address) : null;
+  return groups !== null && isPublicIpv6(groups);
+}
+
+/**
+ * True when every address the host name resolves to is public. A failed lookup, a lookup over DNS_LOOKUP_TIMEOUT_MS and an
+ * empty answer are refused.
+ */
+async function isPublicHost(hostname) {
+  const name = hostname.replace(/^\[(.*)\]$/, '$1');
+  let timer;
+  const timedOut = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('lookup timed out')), DNS_LOOKUP_TIMEOUT_MS);
+  });
+  let records;
+  try {
+    records = await Promise.race([lookup(name, { all: true, verbatim: true }), timedOut]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+  return records.length > 0 && records.every((record) => isPublicAddress(record.address));
 }
 
 async function loadSsrfGuard() {

@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { makeTmp, writeProfile } from './_helpers.mjs';
 import { CLI_END, CLI_END_ESCAPED } from '../../../scripts/vision-bridge.mjs';
 import { CLI_END as TOOL_OUTPUT_CLI_END, CLI_END_ESCAPED as TOOL_OUTPUT_CLI_END_ESCAPED } from '../../tools/tool-output.ts';
@@ -208,6 +208,21 @@ describe('vision bridge hook (Read of an image)', () => {
     const out = await runHook(sessionEnv(), READ_INPUT);
     expect(out).toEqual({ continue: true });
     expect(requests).toHaveLength(2);
+  });
+
+  it('keeps the image and sends nothing when OMC_SECURITY=strict turns external LLM use off', async () => {
+    const out = await runHook(sessionEnv({ OMC_SECURITY: 'strict' }), READ_INPUT);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+  });
+
+  it('keeps the image and sends nothing when the user config sets disableExternalLLM (comments and trailing commas allowed)', async () => {
+    const xdg = join(tmp.dir, `xdg-${Math.random().toString(36).slice(2, 8)}`);
+    mkdirSync(join(xdg, 'claude-omc'), { recursive: true });
+    writeFileSync(join(xdg, 'claude-omc', 'config.jsonc'), '{\n  // no external models\n  "security": { "disableExternalLLM": true, },\n}\n');
+    const out = await runHook(sessionEnv({ XDG_CONFIG_HOME: xdg }), READ_INPUT);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
   });
 
   it('changes nothing without a provider profile', async () => {
