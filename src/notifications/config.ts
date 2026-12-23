@@ -621,16 +621,16 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
     }
   }
 
-  // Priority 2: Environment variables (zero-config)
+  // Priority 2: Environment variables (zero-config). A chat adapter switch alone is not a platform: when env sets only
+  // an adapter, the legacy stopHookCallbacks migration comes first, and the adapter-only config is the fallback.
   const envConfig = buildConfigFromEnv();
-  if (envConfig) return envConfig;
+  if (envConfig && Object.keys(envConfig).some((key) => key !== "enabled")) return envConfig;
 
   // Priority 3: Legacy stopHookCallbacks migration
-  if (raw) {
-    return migrateStopHookCallbacks(raw);
-  }
+  const migrated = raw ? migrateStopHookCallbacks(raw) : null;
+  if (migrated) return migrated;
 
-  return null;
+  return envConfig;
 }
 
 /**

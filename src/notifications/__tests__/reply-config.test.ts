@@ -102,6 +102,33 @@ describe("reply config", () => {
     expect(runtime.telegramChatId).toBe("tg-chat-legacy");
   });
 
+  it("keeps the legacy Telegram callback when only the ntfy adapter is switched on", async () => {
+    mockConfigFile({
+      stopHookCallbacks: { telegram: { enabled: true, botToken: "tg-token-legacy", chatId: "tg-chat-legacy" } },
+    });
+    process.env.OMC_NTFY = "1";
+
+    const { getNotificationConfig, getReplyListenerPlatformConfig } = await import("../config.js");
+    const runtime = getReplyListenerPlatformConfig(getNotificationConfig());
+    expect(runtime.telegramBotToken).toBe("tg-token-legacy");
+    expect(runtime.telegramChatId).toBe("tg-chat-legacy");
+  });
+
+  it("uses the env Telegram platform, and the legacy callback is not read, when ntfy is switched on too", async () => {
+    mockConfigFile({
+      stopHookCallbacks: { telegram: { enabled: true, botToken: "tg-token-legacy", chatId: "tg-chat-legacy" } },
+    });
+    process.env.OMC_NTFY = "1";
+    process.env.OMC_TELEGRAM = "1";
+    process.env.OMC_TELEGRAM_BOT_TOKEN = "tg-token-env";
+    process.env.OMC_TELEGRAM_CHAT_ID = "tg-chat-env";
+
+    const { getNotificationConfig, getReplyListenerPlatformConfig } = await import("../config.js");
+    const runtime = getReplyListenerPlatformConfig(getNotificationConfig());
+    expect(runtime.telegramBotToken).toBe("tg-token-env");
+    expect(runtime.telegramChatId).toBe("tg-chat-env");
+  });
+
   it("returns null when reply is enabled but no reply-capable platform is configured", async () => {
     mockConfigFile({
       notifications: {
