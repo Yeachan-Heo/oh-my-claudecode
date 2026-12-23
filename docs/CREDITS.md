@@ -22,6 +22,8 @@ are summarized once per upstream source here rather than file-by-file.
 | OMC surface | Kind | Source | Notes |
 | ----------- | ---- | ------ | ----- |
 | `agent-quality` skill | text | [hermes-agent](https://github.com/NousResearch/hermes-agent) (Nous Research, MIT) | troubleshooting checklist from `apps/docs/content/en/guides/troubleshooting-agent-quality.md`, rewritten for Claude Code and OMC commands |
+| `code-wiki` skill | text | [hermes-agent](https://github.com/NousResearch/hermes-agent) `optional-skills/software-development/code-wiki/SKILL.md` (MIT) | page list, Mermaid pitfalls and state-file fields carried over and adapted; verifier written for OMC |
+| `code-wiki` citations (`scripts/lib/citations.mjs`) | port | [claude-mem](https://github.com/thedotmack/claude-mem) `plugin/skills/pathfinder/SKILL.md` (Apache-2.0) | citation rules ported in approach; repository checks written for OMC |
 | `pr` summary visuals | idea | [show-me](https://github.com/humanlayer/skills/blob/main/plugins/show-me/skills/show-me/SKILL.md) (Dex Horthy, Humanlayer) | smallest visual that proves the change |
 | `pr` merge-danger framing | idea | [mattpocock/skills](https://github.com/mattpocock/skills) | |
 | `arena` skill | idea | pstack arena | N-candidate bakeoff re-expressed on OMC's Task fan-out and `omc team` worktree isolation |
@@ -91,6 +93,8 @@ are summarized once per upstream source here rather than file-by-file.
 | `semantic-grep-install` skill | text | qwen-code `zvec-grep-install` skill (Apache-2.0) | wording adapted to Claude Code: consent question before any install, `claude mcp get` check, connect step only when the zg help lists a Claude Code target |
 | `scripts/lib/root-search.mjs` refusal text | text | oh-my-pi `packages/coding-agent/src/prompts/tools/root-search-refused.md` (MIT) | refusal wording of the root search guard (OMC_ROOT_SEARCH_GUARD) |
 | `src/tools/debug/adapters.ts` defaults and selection | mechanism | oh-my-pi `dap/defaults.json` and `dap/config.ts` (MIT) | built-in debug adapter defaults and the file-type and attach selection rules, reimplemented in OMC's codebase |
+| `moonshot` skill | idea / mechanism | gjc-superkit (idea); speed lens adapted from loopx (Apache-2.0) | four-mode plan wording; the speed lens text is adapted from loopx |
+| `skills/perf-diagnosis/references/heap-leak.md` | mechanism | qwen-code `.qwen/skills/memory-leak-debug/SKILL.md` (Apache-2.0) | method adapted; the text is rewritten |
 | `scripts/lib/edit-apply.mjs` edit formats | mechanism | oh-my-pi `crates/edit` prompts (hashline and find edit formats, MIT) | hashline and find block operations reimplemented in OMC's codebase |
 | Native capability contract and quality modes | idea / mechanism | [pstack](https://github.com/cursor/plugins/tree/c6a1d764ee9eb0308ee099e17c04e566c76128b9/pstack), Lauren Tan, MIT | Design re-expression of capability constraints, comment/prose audit boundaries and stable prose-rule IDs. `docs/pstack-native-capabilities.json` records the exact 0.15.51 source manifest and deferred work; deterministic validation does not establish semantic parity. |
 

@@ -6,7 +6,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -233,7 +233,25 @@ describe('learn-codebase list-sources.mjs --done', () => {
       (p) => p.includes('learn-codebase') && p.endsWith('progress.json'),
     );
     expect(written).toHaveLength(1);
+    // The state root is the workspace's identifier, <basename>-<hash>, not the shared non-git directory.
+    expect(written[0]).toContain(`${basename(workspace)}-`);
+    expect(written[0]).not.toContain('non-git');
     expect(existsSync(join(repo, 'src', '.omc'))).toBe(false);
+  });
+
+  it('leaves the whole state root of a directory out of the listing, not only the progress file', () => {
+    const dir = makeRepo();
+    // Outside git the state root is OMC_STATE_DIR/non-git, and it sits inside the directory the script walks. Only the progress
+    // file used to be left out, so the other files of the root were listed as sources.
+    const root = join(stateOf(dir), 'non-git');
+    mkdirSync(join(root, 'other'), { recursive: true });
+    writeFileSync(join(root, 'session-state.json'), '{}\n');
+    writeFileSync(join(root, 'other', 'note.md'), 'x\n');
+
+    const n = nextOf(dir);
+
+    expect(n.next.map((f) => f.path)).toEqual(['a.ts', 'c.md', 'my notes.md']);
+    expect(n.files_text).toBe(3);
   });
 
   it('keeps progress separate for sibling repositories sharing a workspace state root', () => {
