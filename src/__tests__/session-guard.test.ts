@@ -509,6 +509,18 @@ describe('session guard in the standalone pre-tool-use template', () => {
     }
   });
 
+  it('judges an edit_file target against the writer root when the call runs in a frozen subdirectory', () => {
+    setState(SESSION, { careful: false, freeze: join(projectDir, 'src') });
+    const cwd = join(projectDir, 'src');
+    const env = { CLAUDE_PROJECT_DIR: projectDir };
+    const editFile = (input: string) => callTool('mcp__plugin_oh-my-claudecode_t__edit_file', { input }, { hookPath: standaloneHook, cwd, env });
+    // The writer resolves [a.ts] against the project root: projectDir/a.ts is outside the frozen src, whatever the cwd is.
+    const outside = editFile('[a.ts#AB]');
+    expect(decisionOf(outside)).toBe('deny');
+    expect(reasonOf(outside)).toContain('Writes are frozen');
+    expect(reasonOf(editFile('[src/a.ts#AB]'))).not.toContain('Writes are frozen');
+  });
+
   it('asks instead of failing open when the guard helper is missing from an older install', () => {
     const legacyRoot = realpathSync(mkdtempSync(join(tmpdir(), 'session-guard-legacy-')));
     try {

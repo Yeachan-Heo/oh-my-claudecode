@@ -380,5 +380,28 @@ describe('SessionEnd action runner', () => {
 
       expect(env.UNRELATED_VAR).toBeUndefined();
     });
+
+    it('forwards the presence switches and reading inputs to notification actions only', () => {
+      const keys = ['OMC_PRESENCE_GATE', 'OMC_PRESENCE_PROFILE_AWAY', 'TMUX'];
+      const saved = keys.map((key) => process.env[key]);
+      process.env.OMC_PRESENCE_GATE = '1';
+      process.env.OMC_PRESENCE_PROFILE_AWAY = 'tel';
+      process.env.TMUX = '/tmp/tmux-1000/default,1,0';
+      try {
+        const directory = '/tmp/omc-runner-presence';
+        const notification = runnerEnvironment({ ...context(directory), actionName: 'notification' });
+        expect(notification).toMatchObject({
+          OMC_PRESENCE_GATE: '1',
+          OMC_PRESENCE_PROFILE_AWAY: 'tel',
+          TMUX: '/tmp/tmux-1000/default,1,0',
+        });
+        expect(runnerEnvironment({ ...context(directory), actionName: 'spawn-next' })).not.toHaveProperty('OMC_PRESENCE_GATE');
+      } finally {
+        keys.forEach((key, index) => {
+          if (saved[index] === undefined) delete process.env[key];
+          else process.env[key] = saved[index];
+        });
+      }
+    });
   });
 });

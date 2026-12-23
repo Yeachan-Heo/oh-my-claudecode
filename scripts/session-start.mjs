@@ -23,11 +23,13 @@ import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
 import { escalationStartContext } from './lib/escalation-start.mjs';
 import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import {
@@ -196,6 +198,8 @@ const POST_TOOL_FAILURE_PROCESS_PROBE_MAX_MS = 2000;
 const SESSION_START_HOOK_TIMEOUT_MS = 5000;
 const SESSION_START_OCCUPANCY_PROBE_MAX_MS = 2000;
 const SESSION_START_OUTPUT_RESERVE_MS = 750;
+// The presence line is the least important context, so its read gets a short share of the inner budget.
+const SESSION_START_PRESENCE_BUDGET_MS = 1000;
 const ABSORBED_STEP_BUDGET_MS = 1000;
 const WORKSPACE_TREE_BUDGET_MS = 400;
 // The batch collect talks to the provider, so it gets a longer budget than the local advisories.
@@ -1994,7 +1998,8 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   let refreshOffNotice = null;
   if (repoMapEnabled) {
     try {
-      const { astGrepResolves, npmGlobalRoot, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      const { astGrepResolves, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      const { npmGlobalRoot } = await import('./lib/global-node-modules.mjs');
       const runtimeBase = getRuntimeBaseDir();
       const globalRoot = () => npmGlobalRoot(npmRootTimeoutMs());
       refreshRepoMapInBackground(directory, runtimeBase, { stateRoot: omcRoot, globalRoot });
@@ -2218,9 +2223,11 @@ async function main() {
       await clearReadDedupSession(directory, sessionId);
     }
     startAutoMemoryInBackground(directory, sessionId);
-    // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1.
-    startSemanticIndexBuild(directory, { script: __filename });
-    await startTunerInBackground(directory, sessionId);
+    // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
+    // off-record session sends nothing to the embedding provider.
+    if (!offRecordMarkedSync(sessionId)) startSemanticIndexBuild(directory, { script: __filename });
+    // Nor does it start a tuner run: the run sends session transcripts to a model.
+    if (!offRecordMarkedSync(sessionId)) await startTunerInBackground(directory, sessionId);
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -2433,8 +2440,11 @@ async function main() {
       } catch { /* best-effort */ }
       try {
         // Sends the unsent crash signatures to the configured Sentry project, in a detached process (no DSN: nothing starts).
-        const { startCrashRelayInBackground } = await import(pathToFileURL(join(__dirname, 'lib', 'crash-relay.mjs')).href);
-        startCrashRelayInBackground();
+        // An off-record session starts no send; the signatures stay for a later session.
+        if (!offRecordMarkedSync(sessionId)) {
+          const { startCrashRelayInBackground } = await import(pathToFileURL(join(__dirname, 'lib', 'crash-relay.mjs')).href);
+          startCrashRelayInBackground();
+        }
       } catch { /* best-effort */ }
     }
 
@@ -2497,6 +2507,22 @@ async function main() {
         // The MCP notice is advisory and must never affect hook output.
       }
     }
+
+    // The record is committed only after the output carries the line (see below).
+    let commitPresenceLine = () => {};
+    const presenceBudgetMs = Math.min(SESSION_START_PRESENCE_BUDGET_MS, SESSION_START_INNER_MS - performance.now() - SESSION_START_OUTPUT_RESERVE_MS);
+    const presence = presenceBudgetMs > 0
+      ? await presenceHintCheck(join(omcRoot, 'state'), sessionId, true, presenceBudgetMs)
+      : { line: '', commit() {} };
+    const presenceLine = presence.line;
+    commitPresenceLine = presence.commit;
+    if (presenceLine) messages.push(presenceLine);
+
+    // Opt-in discipline mode: the gate directive, loaded only when the switch is on (lib/discipline.mjs).
+    try {
+      const discipline = await import(new URL('./lib/discipline.mjs', import.meta.url));
+      if (discipline.disciplineOn()) messages.push(discipline.DISCIPLINE_DIRECTIVE);
+    } catch { /* the directive is advisory: a failed load starts the session without it */ }
 
     // Check for ralph loop state
     // Session-scoped ONLY when session_id exists — no legacy fallback
@@ -2957,6 +2983,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         };
       }
       console.log(JSON.stringify(output));
+      if (presenceLine && additionalContext.includes(presenceLine)) commitPresenceLine();
       // Recorded only after the line reached the output: a cut line is asked again at the next startup.
       if (starReminderLine && output.systemMessage?.includes(starReminderLine)) {
         try { markStarReminderShown(Date.now()); } catch { /* the request repeats next session */ }
