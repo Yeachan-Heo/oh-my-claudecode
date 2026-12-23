@@ -4,7 +4,7 @@
 // away from processes that must use the default provider, and the allow-list that
 // builds a worker's environment from scratch.
 
-const { isAbsolute, join } = require('node:path');
+const { isAbsolute, join, normalize, parse } = require('node:path');
 const { ADVISOR_EVENTS } = require('./vocab.cjs');
 
 const CREDENTIAL_ENV = Object.freeze(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']);
@@ -209,8 +209,13 @@ function executorEnv(env, { explicit = {}, session = false, profile } = {}) {
 // `env`: CLAUDE_CONFIG_DIR, otherwise OMC_CLAUDE_CONFIG_DIR, otherwise .claude under home (the same rule as scripts/lib/config-dir.mjs). This is the one rule
 // for it: the wrapper judges the environment it builds for the child with it (not its own), so the pre-read of the user rules and the child see
 // the same directory, whichever way the variable reached the child (the session allow-list, an envPassthrough name of the profile, or not at all).
+// A leading ~ is the home directory, as in scripts/lib/config-dir.mjs (the same expansion for the wrapper and the child).
 function configDirOf(env, home) {
-  return env.CLAUDE_CONFIG_DIR || env.OMC_CLAUDE_CONFIG_DIR || join(home, '.claude');
+  const configured = (env.CLAUDE_CONFIG_DIR ?? '').trim() || (env.OMC_CLAUDE_CONFIG_DIR ?? '').trim();
+  if (!configured) return join(home, '.claude');
+  if (configured === '~') return home;
+  if (configured.startsWith('~/') || configured.startsWith('~\\')) return join(home, configured.slice(2));
+  return configured;
 }
 
 // The loopback gateway of the account pool: the session carries OMC_ACCOUNT_POOL=anthropic (set only by the account session starter), the port of
@@ -248,6 +253,49 @@ function isForeignProvider(env) {
   return !isAnthropicUrl(base);
 }
 
+// The keys of the account gateway in an environment: the gateway address, the client token header and the markers of the account session. A child that
+// carries a leased account token takes none of them: the token would go through the gateway or to another address (the default is Anthropic).
+const GATEWAY_ENV = Object.freeze(['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT']);
+
+// The keys of `object` that name one of `names`. On win32 a name matches a variable of any letter case: the environment of Windows is case-insensitive,
+// and a copy of it keeps the case the variable was set with (a settings env block is read the same way).
+function keysNaming(object, names) {
+  const same = process.platform === 'win32' ? (a, b) => a.toUpperCase() === b.toUpperCase() : (a, b) => a === b;
+  return Object.keys(object).filter((key) => names.some((name) => same(name, key)));
+}
+
+// `env` without the gateway keys; the same object when it holds none of them.
+function withoutGatewayEnv(env) {
+  return withoutVariables(env, GATEWAY_ENV);
+}
+
+// `env` without the named variables (the account key variables of a profile); the same object when it holds none of them. A name matches as keysNaming
+// matches it.
+function withoutVariables(env, names) {
+  const present = keysNaming(env, names);
+  if (present.length === 0) return env;
+  const copy = { ...env };
+  for (const key of present) delete copy[key];
+  return copy;
+}
+
+// The CLAUDE_CONFIG_DIR of a child the wrapper starts, as an object to spread into its environment ({} for none). It is set only when CLAUDE_CONFIG_DIR or
+// OMC_CLAUDE_CONFIG_DIR names a directory: Claude Code reads <dir>/.claude.json, while the default ~/.claude reads ~/.claude/.claude.json once the variable
+// is set, which loses the user's MCP servers and project trust. So the default that no variable names is left unset, and so is the default that only
+// OMC_CLAUDE_CONFIG_DIR names.
+// `dir` normalized, without a trailing separator, so one directory compares equal however it is written (a root stays as it is).
+function withoutTrailingSeparator(dir) {
+  const normal = normalize(dir);
+  const root = parse(normal).root;
+  return normal.length > root.length && /[\\/]$/.test(normal) ? normal.slice(0, -1) : normal;
+}
+
+function claudeConfigDirEnvOf(env, home) {
+  const configDir = configDirOf(env, home);
+  if ((env.CLAUDE_CONFIG_DIR ?? '').trim() === '' && withoutTrailingSeparator(configDir) === withoutTrailingSeparator(join(home, '.claude'))) return {};
+  return { CLAUDE_CONFIG_DIR: configDir };
+}
+
 module.exports = {
   providerEnv,
   PROVIDER_ENV_KEYS,
@@ -262,7 +310,11 @@ module.exports = {
   stripOverrides,
   executorEnv,
   configDirOf,
+  claudeConfigDirEnvOf,
   isAccountPoolGateway,
   isAnthropicUrl,
   isForeignProvider,
+  withoutGatewayEnv,
+  withoutVariables,
+  keysNaming,
 };

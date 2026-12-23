@@ -712,6 +712,43 @@ describe('file-lock', () => {
       }
     });
 
+    it.skipIf(process.platform === 'win32' || getProcessStartIdentitySync(process.pid) === null)('should reap an old lock whose PID another process has taken', () => {
+      const lockPath = join(testDir, 'test.lock');
+
+      // This process is alive, but the recorded start identity is not its own: the holder is gone.
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: 0, start: 'another-process', ...(ownPidNs ? { ns: ownPidNs } : {}) }));
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+
+      const handle = acquireFileLockSync(lockPath, { staleLockMs: 1000 });
+      expect(handle).not.toBeNull();
+
+      releaseFileLockSync(handle!);
+    });
+
+    it.skipIf(getProcessStartIdentitySync(process.pid) === null)('should not reap an old lock whose recorded start identity matches its live PID', () => {
+      const lockPath = join(testDir, 'test.lock');
+
+      writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: process.pid, timestamp: 0, start: getProcessStartIdentitySync(process.pid), ...(ownPidNs ? { ns: ownPidNs } : {}) }),
+      );
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+
+      expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+
+      rmSync(lockPath, { force: true });
+    });
+
+    it('should record the holder start identity in a lock acquired without options', () => {
+      const ownedPath = join(testDir, 'owned.lock');
+      const ownedHandle = acquireFileLockSync(ownedPath);
+      const expected = process.platform === 'win32' ? null : getProcessStartIdentitySync(process.pid);
+      expect(JSON.parse(readFileSync(ownedPath, 'utf-8')).start ?? null).toBe(expected);
+      releaseFileLockSync(ownedHandle!);
+    });
+
     it('should retry with timeout and acquire stale lock', () => {
       const lockPath = join(testDir, 'test.lock');
 
