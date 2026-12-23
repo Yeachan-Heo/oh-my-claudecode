@@ -223,6 +223,21 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('mcp__t__oc_path', set, SCIENTIST))).toBe('allow');
   });
 
+  it('deny: the debug tool of the read-only profile allows only the inspection actions', () => {
+    for (const name of ['mcp__t__debug', 'mcp__plugin_oh-my-claudecode_t__debug', 'debug']) {
+      expect(verdictOf(callTool(name, { action: 'launch', program: 'x' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'evaluate', expression: '1' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'continue' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'terminate' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'set_breakpoint', file: 'a.ts', line: 1 }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'remove_breakpoint' }, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, {}, EXPLORE))).toBe('deny');
+      expect(verdictOf(callTool(name, { action: 'variables', variable_ref: 1 }, EXPLORE))).toBe('allow');
+      expect(verdictOf(callTool(name, { action: 'stack_trace' }, EXPLORE))).toBe('allow');
+    }
+    expect(verdictOf(callTool('mcp__t__debug', { action: 'launch', program: 'x' }, VERIFIER))).toBe('allow');
+  });
+
   it('deny: python_repl stays allowed (the bridge refuses open() without the strict sandbox)', () => {
     expect(verdictOf(callTool('mcp__t__python_repl', { code: "open('x.txt','w').write('1')" }, EXPLORE))).toBe('allow');
     expect(verdictOf(callTool('mcp__t__python_repl', { code: '1+1' }, SCIENTIST))).toBe('allow');
