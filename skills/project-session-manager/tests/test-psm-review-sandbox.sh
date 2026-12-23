@@ -360,7 +360,7 @@ metadata_through_symlink() {
     mkdir -p "$wt"
     echo 'host settings' > "$target"
     ln -sf "$target" "${wt}/.psm-session.json"
-    ( source "${SCRIPT_DIR}/../lib/session.sh" && psm_write_session_metadata "$wt" '{"id":"x"}' ) || return 1
+    ( source "${SCRIPT_DIR}/../lib/worktree.sh" && source "${SCRIPT_DIR}/../lib/session.sh" && psm_write_session_metadata "$wt" '{"id":"x"}' ) || return 1
     [[ "$(cat "$target")" == "host settings" ]] || return 1
     [[ ! -L "${wt}/.psm-session.json" ]] || return 1
     jq -e '.id == "x"' "${wt}/.psm-session.json" >/dev/null
@@ -371,7 +371,7 @@ metadata_into_directory() {
     local wt="${TMPDIR_TEST}/meta-dir-wt" dir="${TMPDIR_TEST}/meta-dir"
     mkdir -p "$wt" "$dir"
     ln -sf "$dir" "${wt}/.psm-session.json"
-    if ( source "${SCRIPT_DIR}/../lib/session.sh" && psm_write_session_metadata "$wt" '{"id":"x"}' ) 2>/dev/null; then return 1; fi
+    if ( source "${SCRIPT_DIR}/../lib/worktree.sh" && source "${SCRIPT_DIR}/../lib/session.sh" && psm_write_session_metadata "$wt" '{"id":"x"}' ) 2>/dev/null; then return 1; fi
     [[ -z "$(ls -A "$dir")" ]]
 }
 check "session record is refused when its path is a directory" metadata_into_directory

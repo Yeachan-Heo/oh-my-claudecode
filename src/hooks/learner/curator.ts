@@ -138,6 +138,14 @@ function newUsageRecord(now: number): SkillUsageRecord {
 }
 
 /**
+ * The usage record of the file at a path. An archived record belongs to the file archived there, so a skill recreated
+ * at that path starts without it.
+ */
+export function liveUsageRecord(record: SkillUsageRecord | undefined): SkillUsageRecord | undefined {
+  return record?.state === 'archived' ? undefined : record;
+}
+
+/**
  * Counts one injection for each path once per session. Called by markSkillsInjected, and starts or continues the
  * observation run, so the idle clock has a start after the first injection. Without a session ID every call counts,
  * which keeps direct callers working.
@@ -147,7 +155,7 @@ export function recordSkillUsage(paths: string[], now: number, sessionId?: strin
   noteObservation(now);
   updateUsage((usage) => {
     for (const path of paths) {
-      const record = usage[path] ?? newUsageRecord(now);
+      const record = liveUsageRecord(usage[path]) ?? newUsageRecord(now);
       const sessionIds = record.sessionIds ?? [];
       if (sessionId !== undefined && sessionIds.includes(sessionId)) {
         // The count is once per session, but the skill was used just now: keep idle time and state current.
@@ -216,7 +224,7 @@ export function planCuration(
   config: CurationConfig = DEFAULT_CURATION_CONFIG,
 ): CurationEntry[] {
   return skills.map((skill): CurationEntry => {
-    const record = usage[skill.path];
+    const record = liveUsageRecord(usage[skill.path]);
     const lastUsed = record?.lastInjected ?? null;
     // A file written after the last injection is a new generation at this path; the old use must not archive it.
     const newGeneration = lastUsed === null || skill.mtimeMs > lastUsed;
@@ -247,6 +255,7 @@ export function planCuration(
 // Ledger and archive
 // ---------------------------------------------------------------------------
 
+/** One ledger row. `action` is archive, restore, purge, flag, or archive-rollback, which voids the archive row of a copy an archive moved back to its path. */
 export interface LedgerRow {
   action: string;
   path: string;
@@ -338,6 +347,7 @@ export function archiveStamp(now: number): string {
 const ARCHIVE_NAME = /^\d{4}-\d{2}-\d{2}T[\d-]+Z(?:-\d+)?_(.+\.md)$/;
 
 export function listArchived(): string[] {
+  settleStagedPurgesBeforeLookup();
   const { archiveDir } = skillCuratorPaths();
   try {
     return readdirSync(archiveDir).filter((name) => ARCHIVE_NAME.test(name)).sort();
@@ -351,8 +361,10 @@ export function listArchived(): string[] {
  * the path, not by the archive file name: nested skills (`<name>/SKILL.md`) all share the basename SKILL.md.
  * A copy that a purge removed is skipped, so an older surviving copy stays reachable; a copy a restore consumed is
  * still returned, so the command can report that the skill already exists instead of claiming there is no archive.
+ * A copy an archive rolled back is not on disk and has no restore row, so it is skipped as well.
  */
 export function latestArchiveOf(path: string): { path: string; archive: string } | null {
+  settleStagedPurgesBeforeLookup();
   const rows = readLedger();
   const consumedByRestore = new Set(rows.flatMap((row) =>
     row.action === 'restore' && row.archive !== undefined ? [row.archive] : []));
@@ -385,6 +397,7 @@ export function withSkillLifecycleLock<T>(fn: () => T): T {
 /** Moves an archived skill back to the path it was archived from. Never overwrites, and the move is retryable. */
 export function restoreSkill(archive: string, path: string, now: number): void {
   withCuratorLock(() => {
+    settleStagedPurges(archive);
     if (existsSync(path)) throw new Error(`already exists: ${path}`);
     moveFileNoClobber(archive, path);
     try {
@@ -409,19 +422,88 @@ export function restoreSkill(archive: string, path: string, now: number): void {
   });
 }
 
+const PURGE_STAGE_SUFFIX = '.purging';
+
+/**
+ * Archive paths whose purge was staged under the suffix and not settled yet. Only regular files count, and only when the
+ * name without the suffix is an archive name: a directory or a foreign file with the suffix is not a staged copy.
+ */
+function stagedPurgeArchives(): string[] {
+  const { archiveDir } = skillCuratorPaths();
+  try {
+    return readdirSync(archiveDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith(PURGE_STAGE_SUFFIX))
+      .map((entry) => entry.name.slice(0, -PURGE_STAGE_SUFFIX.length))
+      .filter((name) => ARCHIVE_NAME.test(name))
+      .map((name) => join(archiveDir, name));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Settles a purge that stopped after its archive was staged. The ledger decides: a purge row for the archive means the
+ * purge was recorded, so the staged copy is removed. Without that row the staged copy goes back to the archive, unless
+ * the archive name already holds a copy with the same bytes, which makes the staged copy a duplicate. Different bytes
+ * under the same name are an error and nothing is overwritten.
+ */
+function settleStagedPurge(archive: string): void {
+  const staged = `${archive}${PURGE_STAGE_SUFFIX}`;
+  if (!existsSync(staged)) return;
+  if (readLedger().some((row) => row.action === 'purge' && row.archive === archive)) {
+    unlinkSync(staged);
+    return;
+  }
+  if (existsSync(archive) && readFileSync(staged).equals(readFileSync(archive))) {
+    unlinkSync(staged);
+    return;
+  }
+  moveFileNoClobber(staged, archive);
+}
+
+/**
+ * Settles every staged purge. Call under the lifecycle lock. An error stays with its own archive: the archive an operation
+ * acts on (`target`) gets it, and any other staged copy that cannot be settled is left as it is.
+ */
+function settleStagedPurges(target?: string): void {
+  for (const archive of stagedPurgeArchives()) {
+    try {
+      settleStagedPurge(archive);
+    } catch (error) {
+      if (archive === target) throw error;
+    }
+  }
+}
+
+/**
+ * Settles staged purges before a lookup, so the copies a lookup sees are the ones on disk. The lock is taken only when a
+ * purge is staged, so a plain lookup creates no lock file.
+ */
+function settleStagedPurgesBeforeLookup(): void {
+  if (stagedPurgeArchives().length > 0) withCuratorLock(() => settleStagedPurges());
+}
+
 /** Removes an archived file for good. The only operation that deletes learned skill content. */
 export function purgeArchived(archive: string, path: string, now: number): void {
   withCuratorLock(() => {
+    settleStagedPurges(archive);
+    // A purge already recorded for this archive has nothing left to delete, unless a file has come back under its name.
+    if (!existsSync(archive) && readLedger().some((row) => row.action === 'purge' && row.archive === archive)) return;
     const sha256 = sha256Hex(readFileSync(archive));
-    unlinkSync(archive);
-    appendLedger({ action: 'purge', path, archive, sha256, at: now });
-  });
-}
-
-export function setUsageState(path: string, state: SkillUsageRecord['state']): void {
-  updateUsage((usage) => {
-    const record = usage[path];
-    if (record) record.state = state;
+    // The archive leaves its name until the purge is recorded, so a failed ledger write can put the file back.
+    const staged = `${archive}${PURGE_STAGE_SUFFIX}`;
+    renameSync(archive, staged);
+    try {
+      appendLedger({ action: 'purge', path, archive, sha256, at: now });
+    } catch (error) {
+      try {
+        moveFileNoClobber(staged, archive);
+      } catch {
+        // The staged copy stays; the next purge of this archive settles it.
+      }
+      throw error;
+    }
+    unlinkSync(staged);
   });
 }
 
@@ -432,7 +514,7 @@ export function setUsageState(path: string, state: SkillUsageRecord['state']): v
 export function archiveSkill(path: string, now: number, options: { requireIdle?: boolean; trackingStartedAt?: number } = {}): string {
   return withCuratorLock(() => {
     // Recheck the protection flags under the lifecycle lock: a pin or lock that lands after planning must win.
-    const record = readSkillUsage()[path];
+    const record = liveUsageRecord(readSkillUsage()[path]);
     if (record?.pinned) throw new Error(`pinned skills are not archived: ${path}`);
     if (record?.locked) throw new Error(`locked skills are not archived: ${path}`);
     if (options.requireIdle) {
@@ -460,25 +542,65 @@ export function archiveSkill(path: string, now: number, options: { requireIdle?:
       candidate = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
     }
     moveFile(path, candidate);
+    const compatName = omcLearnedCompatName(path);
+    // The archive row is written first: once the file has left its path, a failure or interruption below leaves a copy
+    // that restore can find.
+    let ledgerWritten = false;
+    const previous: { state?: SkillUsageRecord['state'] } = {};
+    let usageUpdated = false;
     try {
       appendLedger({ action: 'archive', path, archive: candidate, sha256, at: now });
+      ledgerWritten = true;
+      // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
+      if (compatName !== null) {
+        removeClaudeCodeUserSkillCompat(compatName, path, candidate);
+        removeEmptyOmcLearnedSourceDir(path);
+      }
+      updateUsage((usage) => {
+        const record = usage[path];
+        previous.state = record?.state;
+        if (record) record.state = 'archived';
+      });
+      usageUpdated = true;
     } catch (error) {
-      // An archive the ledger does not record cannot be restored, so the file goes back where it was. A skill that a
+      // A failed archive leaves the skill where it was: usage state, compat entry and file go back. A skill that a
       // concurrent learner recreated at that path is never overwritten; the archive copy is kept when the path is taken.
+      const restoredState = previous.state;
+      if (usageUpdated) {
+        try {
+          updateUsage((usage) => {
+            const record = usage[path];
+            if (record?.state === 'archived' && restoredState !== undefined) record.state = restoredState;
+          });
+        } catch {
+          // Best-effort rollback; the original error is reported below.
+        }
+      }
+      let restored = false;
       try {
         moveFileNoClobber(candidate, path);
+        restored = true;
       } catch {
-        // The path is occupied again: keep the archived copy and report the ledger failure.
+        // The path is occupied again: keep the archived copy and report the failure.
+      }
+      if (restored && compatName !== null) {
+        try {
+          ensureClaudeCodeUserSkillCompat(compatName, path);
+        } catch {
+          // Best-effort rollback; the original error is reported below.
+        }
+      }
+      // The file is back at its path, so the archive row that was written is voided by an archive-rollback row. A copy left in the archive keeps
+      // its row, so restore still finds it.
+      if (restored && ledgerWritten) {
+        try {
+          appendLedger({ action: 'archive-rollback', path, archive: candidate, at: now });
+        } catch {
+          // Best-effort: the file is back at its path and the archive name stays reserved in the ledger.
+        }
       }
       throw error;
     }
-    // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
-    const compatName = omcLearnedCompatName(path);
-    if (compatName !== null) {
-      removeClaudeCodeUserSkillCompat(compatName, path, candidate);
-      removeEmptyOmcLearnedSourceDir(path);
-    }
-    setUsageState(path, 'archived');
     return candidate;
   });
 }
@@ -492,10 +614,13 @@ export function applyCuration(entries: CurationEntry[], now: number, trackingSta
   if (entries.some((entry) => entry.decision === 'stale' || entry.decision === 'active')) {
     updateUsage((usage) => {
       for (const entry of entries) {
-        const record = usage[entry.path];
-        if (!record) continue;
+        const current = usage[entry.path];
+        // A missing file keeps its record as it is, archived or not; only a file still at its path gets a new state.
+        if (!current || !existsSync(entry.path)) continue;
+        const record = liveUsageRecord(current) ?? newUsageRecord(now);
         if (entry.decision === 'stale') record.state = 'stale';
         else if (entry.decision === 'active') record.state = 'active';
+        usage[entry.path] = record;
       }
     });
   }
@@ -519,17 +644,43 @@ export function setSkillFlag(
   now: number,
 ): void {
   withCuratorLock(() => {
+    const snapshot: { before?: SkillUsageRecord; createdJson?: string } = {};
     updateUsage((usage) => {
-      const record = usage[path] ?? newUsageRecord(now);
+      const current = usage[path];
+      snapshot.before = current ? { ...current } : undefined;
+      const record = liveUsageRecord(current) ?? newUsageRecord(now);
       record[flag] = value;
       usage[path] = record;
+      snapshot.createdJson = JSON.stringify(record);
     });
-    appendLedger({ action: 'flag', path, at: now, flag, value });
+    try {
+      appendLedger({ action: 'flag', path, at: now, flag, value });
+    } catch (error) {
+      try {
+        updateUsage((usage) => {
+          const { before, createdJson } = snapshot;
+          const record = usage[path];
+          if (before?.state === 'archived' && record && JSON.stringify(record) === createdJson) {
+            // The change replaced an archived record and nothing has touched the record since: it goes back as it was.
+            usage[path] = before;
+          } else if (before) {
+            // Only the flag this change set goes back; the rest of the record may have moved on.
+            if (record) record[flag] = before[flag];
+          } else if (record && JSON.stringify(record) === createdJson) {
+            // No record existed before, and the one this change created is untouched: remove it.
+            delete usage[path];
+          }
+        });
+      } catch {
+        // Best-effort rollback; the original error is reported below.
+      }
+      throw error;
+    }
   });
 }
 
 export function isSkillLocked(path: string): boolean {
-  return readSkillUsage()[path]?.locked === true;
+  return liveUsageRecord(readSkillUsage()[path])?.locked === true;
 }
 
 // ---------------------------------------------------------------------------
@@ -546,6 +697,11 @@ export interface CuratorSchedule {
   lastRunAt: number | null;
   /** Epoch milliseconds of the most recent injection observation (a session start while the switch is on). */
   sessionStartAt: number | null;
+  /**
+   * Epoch milliseconds of a skill injection seen while the switch was off. Usage is not recorded then, so the
+   * observation run is broken: the next session start with the switch on begins a new one.
+   */
+  activityWhileDisabledAt?: number | null;
   /**
    * Epoch milliseconds where the current observation run starts. Usage is recorded only while the switch is on, so a
    * run ends at a gap (see isObservationGap), and the next session start with the switch on begins a new one.
@@ -616,11 +772,28 @@ export function readSchedule(): CuratorSchedule {
     return {
       lastRunAt: typeof parsed.lastRunAt === 'number' ? parsed.lastRunAt : null,
       sessionStartAt: typeof parsed.sessionStartAt === 'number' ? parsed.sessionStartAt : null,
+      activityWhileDisabledAt:
+        typeof parsed.activityWhileDisabledAt === 'number' ? parsed.activityWhileDisabledAt : null,
       trackingStartedAt: typeof parsed.trackingStartedAt === 'number' ? parsed.trackingStartedAt : null,
     };
   } catch {
-    return { lastRunAt: null, sessionStartAt: null, trackingStartedAt: null };
+    return { lastRunAt: null, sessionStartAt: null, activityWhileDisabledAt: null, trackingStartedAt: null };
   }
+}
+
+/**
+ * Records that a skill was injected while the switch was off. Nothing is counted for curation then, so the observation
+ * run cannot be trusted after this point (see isObservationGap). Best-effort and once per timestamp; the injection
+ * hook must never fail because of it.
+ */
+export function noteActivityWhileDisabled(now: number): void {
+  const { stateFile } = skillCuratorPaths();
+  mkdirSync(dirname(stateFile), { recursive: true });
+  withFileLockSync(lockPathFor(stateFile), () => {
+    const schedule = readSchedule();
+    if (typeof schedule.activityWhileDisabledAt === 'number' && schedule.activityWhileDisabledAt >= now) return;
+    writeSchedule({ ...schedule, activityWhileDisabledAt: now });
+  }, { timeoutMs: 1000 });
 }
 
 /** A session start with the switch on older than this ends the observation run: the usage since then is not observed. */
@@ -678,7 +851,10 @@ function writeCuratorSessions(sessions: CuratorSessions): void {
  * switch is on, so the time since such a gap must not count as idle time.
  */
 export function isObservationGap(schedule: CuratorSchedule, now: number): boolean {
-  return schedule.sessionStartAt === null || now - schedule.sessionStartAt > OBSERVATION_GAP_MS;
+  if (schedule.sessionStartAt === null || now - schedule.sessionStartAt > OBSERVATION_GAP_MS) return true;
+  // An injection while the switch was off was not counted. If it came after the last enabled session start, elapsed
+  // time no longer says anything about that skill's use, even when the two session starts are less than 7 days apart.
+  return typeof schedule.activityWhileDisabledAt === 'number' && schedule.activityWhileDisabledAt > schedule.sessionStartAt;
 }
 
 /**

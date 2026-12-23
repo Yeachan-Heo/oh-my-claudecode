@@ -283,12 +283,11 @@ psm_inject_prompt() {
     return 1  # Simulate failure (trust timeout or other error)
 }
 # Call with context file that exists (triggers inject)
-result=$(psm_launch_claude "test-session" ".psm/review.md" 2>&1)
-exit_code=$?
-if [[ $exit_code -eq 0 ]]; then
-    pass "psm_launch_claude returns success even when inject fails"
+result=$(psm_launch_claude "test-session" ".psm/review.md" 2>&1) && exit_code=0 || exit_code=$?
+if [[ $exit_code -eq 1 ]]; then
+    pass "psm_launch_claude returns 1 when inject fails"
 else
-    fail "psm_launch_claude returns success even when inject fails" "returned $exit_code"
+    fail "psm_launch_claude returns 1 when inject fails" "returned $exit_code"
 fi
 assert_contains "reports warning about failed injection" "warn|" "$result"
 assert_contains "prints recovery instructions" "tmux attach-session" "$result"
@@ -348,14 +347,13 @@ MOCK_PANE=$'Do you trust the files in this folder?
 ?'
 TMUX_SEND_CALLS=()
 TEST_OUTPUT_23="${TMPDIR_TEST}/test23-output.txt"
-psm_launch_claude "trust-session" "Feature in progress" > "$TEST_OUTPUT_23" 2>&1
-exit_code=$?
+psm_launch_claude "trust-session" "Feature in progress" > "$TEST_OUTPUT_23" 2>&1 && exit_code=0 || exit_code=$?
 result=$(cat "$TEST_OUTPUT_23")
-# The launch should still return 0 (success), but no literal prompt should be sent
-if [[ $exit_code -eq 0 ]]; then
-    pass "literal prompt timeout keeps session registered"
+# The session is kept, the launch returns 1 and no literal prompt is sent
+if [[ $exit_code -eq 1 ]]; then
+    pass "literal prompt timeout returns 1"
 else
-    fail "literal prompt timeout keeps session registered" "returned $exit_code"
+    fail "literal prompt timeout returns 1" "returned $exit_code"
 fi
 # Should have exactly 1 element: the initial "claude Enter" launch, with NO literal prompt send
 assert_equals "no literal keys sent while dialog pending" "1" "${#TMUX_SEND_CALLS[@]}"
