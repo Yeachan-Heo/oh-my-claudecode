@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   changeWindowAdvisory,
@@ -172,6 +172,30 @@ describe('change window install and uninstall', () => {
     expect(git(moved, ['config', '--get', 'core.hooksPath']).trim()).toBe('old/hooks');
   });
 
+  it('installs again after the repository moves without core.hooksPath, and runs the hooks of its own .git/hooks', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    writeExecutable(join(repo, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\necho ran >> hook-ran\n');
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    const moved = join(mkdtempSync(join(tmpdir(), 'omc-change-window-moved-')), 'moved');
+    dirs.push(dirname(moved));
+    renameSync(repo, moved);
+    clockRoots = [moved];
+    expect(changeWindowInstall({ cwd: moved, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+    expect(JSON.parse(readFileSync(join(moved, LOCATOR), 'utf8')).previousHooksDir).toBeNull();
+
+    stageFile(moved, 'b.txt');
+    setNow(AFTER);
+    expect(gitResult(moved, ['commit', '-q', '-m', 'second']).status).toBe(0);
+    expect(readFileSync(join(moved, 'hook-ran'), 'utf8')).toBe('ran\n');
+
+    expect(changeWindowUninstall({ cwd: moved, out: captured().out })).toBe(0);
+    expect(gitResult(moved, ['config', '--local', '--get', 'core.hooksPath']).status).toBe(1);
+  });
+
   it('does not keep a window hooks path spelled relative with a trailing slash as the previous one', () => {
     const repo = makeRepo();
     stageFile(repo, 'a.txt');
@@ -183,7 +207,7 @@ describe('change window install and uninstall', () => {
 
     const locator = JSON.parse(readFileSync(join(repo, LOCATOR), 'utf8'));
     expect(locator.hooksPath).toBeNull();
-    expect(resolve(repo, locator.previousHooksDir)).toBe(join(repo, '.git', 'hooks'));
+    expect(locator.previousHooksDir).toBeNull();
 
     expect(changeWindowUninstall({ cwd: repo, out: captured().out })).toBe(0);
     expect(gitResult(repo, ['config', '--local', '--get', 'core.hooksPath']).status).toBe(1);

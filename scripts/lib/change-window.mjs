@@ -285,7 +285,7 @@ function isWindowWiring(root, value, name) {
 
 // A saved value that names the window's own wiring is never kept as the previous one: the git default stands in for it.
 function repairLocator(root, locator) {
-  if (isWindowWiring(root, locator.previousHooksDir, HOOKS_NAME)) locator.previousHooksDir = join(commonDirOf(root), HOOKS_NAME);
+  if (isWindowWiring(root, locator.previousHooksDir, HOOKS_NAME)) locator.previousHooksDir = null;
   if (isWindowWiring(root, locator.hooksPath, HOOKS_NAME)) locator.hooksPath = null;
   if (isWindowWiring(root, locator.sshLocal, SSH_NAME)) locator.sshLocal = null;
   if (isWindowWiring(root, locator.sshPrevious, SSH_NAME)) locator.sshPrevious = null;
@@ -313,10 +313,17 @@ function effectiveHooksDir(root) {
 }
 
 // The hooks directory that the window replaces, as the locator stores it. A relative core.hooksPath is kept as written: it names
-// a directory of each worktree, so the worktree that runs the hook resolves it. Other values are resolved here.
+// a directory of each worktree, so the worktree that runs the hook resolves it. Other values are resolved here. Without a
+// core.hooksPath the value is null: the default is the hooks directory of the common directory, computed at each install and
+// verify, so a moved or copied repository never keeps the path of the old one.
 function previousHooksDirOf(root) {
   const configured = gitOptional(root, ['config', '--type=path', '--get', 'core.hooksPath']);
-  return configured === null ? effectiveHooksDir(root) : configured.replace(/\n$/, '');
+  return configured === null ? null : configured.replace(/\n$/, '');
+}
+
+// The hooks directory that the window replaces in `root`: the value the locator stores, or the default of the common directory.
+function previousHooksDirFor(root, locator) {
+  return locator.previousHooksDir ?? join(commonDirOf(root), HOOKS_NAME);
 }
 
 function stateDirOf(root) {
@@ -438,7 +445,7 @@ export function installChangeWindow(root, config) {
       NODE: process.execPath,
       ENTRY: entry,
       HOOK: name,
-      PREVIOUS: locator.previousHooksDir,
+      PREVIOUS: previousHooksDirFor(root, locator),
     });
   }
   git(root, ['config', '--local', 'core.hooksPath', hooksDir]);
@@ -513,7 +520,7 @@ export function verifyChangeWindow(root) {
     problems.push('the locator is not mode 0600');
   }
   if (!locator.worktrees.includes(root)) problems.push('this worktree is not listed as installed; run install here or uninstall');
-  const previous = resolve(root, locator.previousHooksDir);
+  const previous = resolve(root, previousHooksDirFor(root, locator));
   if (!existsSync(previous)) problems.push(`the previous hooks directory ${previous} does not exist in this worktree; its hooks do not run here`);
   try {
     if (readConfig(root) === null) problems.push('the config is missing');
