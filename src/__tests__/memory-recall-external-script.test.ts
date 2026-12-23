@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -8,11 +8,13 @@ import {
 } from '../lib/memory-provider/__tests__/fake-memory-service.js';
 import { emptyState, writeState } from '../hooks/memory-recall/state.js';
 import { observationsPath } from '../lib/memory-utility/observations.js';
+import { setSecret, secretsDir } from '../../scripts/lib/secret-store.mjs';
 
 const PACKAGE_ROOT = process.cwd();
 const SCRIPT = join(PACKAGE_ROOT, 'scripts', 'memory-recall.mjs');
 const NODE = process.execPath;
 const PAST_PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
+const SECRET_VALUE = 'SekretKlucz9137';
 const tempDirs: string[] = [];
 let service: FakeService | null = null;
 // The hook's HOME: its state and config never go to the developer's or the CI user's real home.
@@ -119,6 +121,46 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
     const context: string = out.hookSpecificOutput?.additionalContext ?? '';
     expect(context).not.toContain('untrusted_external_context');
     expect(result.elapsedMs).toBeLessThan(300 + 3000);
+  });
+
+  // An OMC_HOME of its own holds the secret store: one stored secret, or a store file that is not JSON when `broken` is set.
+  function secretHome(broken: boolean): string {
+    const home = mkdtempSync(join(tmpdir(), 'recall-secret-home-'));
+    tempDirs.push(home);
+    const dir = secretsDir({ OMC_HOME: home });
+    mkdirSync(dir, { recursive: true });
+    if (broken) writeFileSync(join(dir, 'store.json'), '{not json');
+    else setSecret(dir, { name: 'DEPLOY_KEY', value: SECRET_VALUE });
+    return home;
+  }
+
+  it('masks a stored secret value in the prompt before the external search sends the query', async () => {
+    const cwd = tempDir('recall-secret-prompt-');
+    const config = tempDir('recall-secret-prompt-config-');
+    const home = secretHome(false);
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const result = await runHook(
+      { hook_event_name: 'UserPromptSubmit', session_id: 's-secret-1', cwd, prompt: `${PAST_PROMPT} ${SECRET_VALUE}` },
+      { OMC_MEMORY_RECALL: 'on', OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: home, ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd } }) },
+    );
+    expect(result.status).toBe(0);
+    expect(service.requests).toHaveLength(1);
+    expect(service.requests[0].body).not.toContain(SECRET_VALUE);
+    expect(service.requests[0].body).toContain('[REDACTED]');
+  });
+
+  it('sends nothing and answers silently when the secret store cannot be read', async () => {
+    const cwd = tempDir('recall-secret-broken-');
+    const config = tempDir('recall-secret-broken-config-');
+    const home = secretHome(true);
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const result = await runHook(
+      { hook_event_name: 'UserPromptSubmit', session_id: 's-secret-2', cwd, prompt: PAST_PROMPT },
+      { OMC_MEMORY_RECALL: 'on', OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: home, ...writeProviderFiles(config, service.origin, { autoRecall: { repositoryRoot: cwd } }) },
+    );
+    expect(result.status).toBe(0);
+    expect(service.requests).toHaveLength(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
   });
 
   it('records an owner correction unless the utility hook is skipped by its token', async () => {
