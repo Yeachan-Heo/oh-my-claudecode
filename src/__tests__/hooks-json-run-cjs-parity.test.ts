@@ -232,6 +232,7 @@ const isSqliteLockArtifact = (path: string) => path.includes('.state-mutation-lo
 // The usage cursor records the inode and the mtime of the transcript it has read. The file system hands out the inode of each file
 // written for a sandbox, and the mtime is the time the run wrote its own transcript, so two equivalent runs differ in both. The path,
 // the size and the offset are what the scan depends on, and they stay compared.
+// It must run before normalize, which rewrites the integer part of mtimeMs to <EPOCH> and would leave this pattern unmatched.
 const withoutVolatileFields = (path: string, text: string) => (path.endsWith('.cursor.json') ? text.replace(/"(inode|mtimeMs)":[\d.]+/g, '"$1":0') : text);
 
 function snapshot(root: string): Map<string, string> {
@@ -248,7 +249,7 @@ function snapshot(root: string): Map<string, string> {
           continue;
         }
         const text = readText(path);
-        if (text !== undefined) files.set(rel, withoutVolatileFields(rel, normalize(text, root)));
+        if (text !== undefined) files.set(rel, normalize(withoutVolatileFields(rel, text), root));
       }
     }
   };
