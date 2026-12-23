@@ -3736,10 +3736,8 @@ function offRecordEgressRefusal(data) {
   const tool = offRecordEgressToolName(data?.tool_name ?? data?.toolName);
   if (!OFF_RECORD_EGRESS_TOOLS.has(tool) && !tool.startsWith('hindsight_')) return undefined;
   const sessionId = typeof data?.session_id === 'string' ? data.session_id : typeof data?.sessionId === 'string' ? data.sessionId : '';
-  // A marker that cannot be read leaves the session on record, as a missing marker does: the hook keeps running.
-  let marked = false;
-  try { marked = offRecordMarkedSync(sessionId); } catch { marked = false; }
-  if (!marked) return undefined;
+  // A marker that cannot be read counts as present, as in every other gate: the call is refused.
+  if (!offRecordMarkedSync(sessionId)) return undefined;
   return `[OFF-RECORD] this session is off-record: ${tool} sends nothing out, so the call is refused.`;
 }
 // The PreToolUse output that refuses an egress call, or undefined when the call may go on.
