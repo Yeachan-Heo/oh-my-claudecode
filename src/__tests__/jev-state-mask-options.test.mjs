@@ -1596,6 +1596,34 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asArgv(['git', 'log', '-S', 'login', '-p', 'src/auth.ts'])).toEqual(['git', 'log', '-S', 'login', '-p', 'src/auth.ts']);
     expect(asArgv(['ssh', 'login.cluster.edu', '-p', '2222'])).toEqual(['ssh', 'login.cluster.edu', '-p', '2222']);
   });
+
+  it('masks the password of a login that has global options of its tool before it, with or without a value, in text and in arrays', () => {
+    // an option with a value, in the two forms (`--context x`, `--context=x`), a cluster of several, and a short letter with its value
+    expect(asText(`docker --context x login -p ${SECRET}`)).toBe('docker --context x login -p ***');
+    expect(asText(`docker --context=x login -p ${SECRET}`)).toBe('docker --context=x login -p ***');
+    expect(asText(`docker -H tcp://h:2376 --log-level debug login -p ${SECRET} reg`)).toBe('docker -H tcp://h:2376 --log-level debug login -p *** reg');
+    expect(asText(`podman --remote --root /var/lib/containers login -p${SECRET} registry`)).toBe('podman --remote --root /var/lib/containers login -p*** registry');
+    expect(asText(`nerdctl --namespace k8s.io login -p ${SECRET} reg`)).toBe('nerdctl --namespace k8s.io login -p *** reg');
+    expect(asText(`helm --kube-context x registry login -p ${SECRET}`)).toBe('helm --kube-context x registry login -p ***');
+    expect(asText(`docker --context "work" login -p ${SECRET}`)).not.toContain(SECRET);
+    expect(asText(`docker --context 'work' login -p '${SECRET}'`)).not.toContain(SECRET);
+    expect(asText(`docker --context x login --password ${SECRET}`)).toBe('docker --context x login --password ***');
+    expect(asText(`docker --context x login --password=${SECRET}`)).toBe('docker --context x login --password=***');
+    // an option that takes no value is taken for one, so the login after it still counts (fail closed)
+    expect(asText(`docker --debug login -p ${SECRET}`)).toBe('docker --debug login -p ***');
+    // a word after the options that is no value of one ends the reading: the -p of a run is no login's
+    expect(asText(`docker --context x run --name login -p 80:80 img`)).toBe('docker --context x run --name login -p 80:80 img');
+    expect(asText(`docker --context x run -p 8080:80 img`)).toBe('docker --context x run -p 8080:80 img');
+    expect(asText(`docker --context x login`)).toBe('docker --context x login');
+    expect(asText(`docker --context x; login -p 80:80`)).toBe('docker --context x; login -p 80:80');
+    expect(asArgv(['docker', '--context', 'x', 'login', '-p', SECRET])).toEqual(['docker', '--context', 'x', 'login', '-p', '***']);
+    expect(asArgv(['docker', '--context=x', 'login', '-p', SECRET])).toEqual(['docker', '--context=x', 'login', '-p', '***']);
+    expect(asArgv(['nerdctl', '--namespace', 'k8s.io', 'login', '-p', SECRET])).toEqual(['nerdctl', '--namespace', 'k8s.io', 'login', '-p', '***']);
+    expect(asArgv(['helm', '--kube-context', 'x', 'registry', 'login', '-p', SECRET])).toEqual(['helm', '--kube-context', 'x', 'registry', 'login', '-p', '***']);
+    expect(asArgv(['docker', '--context', 'x', 'login', '-p', SECRET], { maxChars: MAX })).toEqual(['docker', '--context', 'x', 'login', '-p', '***']);
+    expect(asArgv(['docker', '--context', 'x', 'run', '--name', 'login', '-p', '80:80'])).toEqual(['docker', '--context', 'x', 'run', '--name', 'login', '-p', '80:80']);
+    expect(asArgv(['docker', '--context', 'x', 'login'])).toEqual(['docker', '--context', 'x', 'login']);
+  });
 });
 
 describe('maskJevState: random commands, each with one option, against the table', () => {

@@ -268,10 +268,9 @@ export const PROGRAMS = Object.freeze({
   'redis-cli': Object.freeze(['redis-cli']),
 });
 // The tools whose `login` subcommand takes the password after -p: docker login -p, podman, buildah, nerdctl, skopeo and oc login -p, and
-// helm registry login -p. A `login` word is a program only right after one of them, so `git log -S login -p f` and
-// `docker run --name login -p 80:80` keep their -p. In text the tool and `login` are adjacent shell words (quoted words included,
-// see maskOptions/lexShell's programSeenAt); in an array they are two elements (loginAt). A tool with an option before `login`
-// (`docker --context x login -p`) is not read: the two stand next to each other.
+// helm registry login -p. A `login` word is a program only after one of them, with the global options of the tool between them
+// (`docker --context x login -p`, read by createLoginReader), so `git log -S login -p f` and `docker run --name login -p 80:80` keep
+// their -p. In text the words are read by maskOptions/lexShell's programSeenAt; in an array by secretArguments, element by element.
 const LOGIN_TOOLS = ['docker', 'podman', 'buildah', 'nerdctl', 'skopeo', 'oc'];
 const LOGIN_TOOL_NAME = new RegExp(`^(?:${LOGIN_TOOLS.join('|')})(?![a-z0-9_])`, 'i');
 const HELM_NAME = /^helm(?![a-z0-9_])/i;
@@ -280,6 +279,58 @@ const LOGIN_TOOL_WORD = new RegExp(`(?:^|[^A-Za-z0-9_])(?:${LOGIN_TOOLS.join('|'
 const HELM_WORD = /(?:^|[^A-Za-z0-9_])helm(?:\.exe)?$/i;
 const LOGIN_WORD = /^login$/i;
 const REGISTRY_WORD = /^registry$/i;
+// The login subcommand, read one word at a time, in text and in an array alike. After its tool come the global options of the tool: an
+// option without `=` takes the next word as its value, so `docker --context x login` and `docker --context=x login` both read `login` as
+// the subcommand. A word that is neither an option nor the value of one ends the reading: `docker --context x run --name login -p 80:80`
+// is no login. Helm takes `registry` before `login`. Fail closed: an option that takes no value also takes the next word as one, so
+// `docker --debug run login -p 80:80` is masked too; the options of the tools are not listed, so the two cannot be told apart.
+// `start` is { direct, helm } for a word that starts a login tool: direct when `login` may follow it, helm when `registry` may. A word
+// with no base name is both (secretArguments). feed returns the position of the tool whose login the word is, or null; the caller
+// calls reset when two words are not adjacent in their command.
+function createLoginReader() {
+  let state = null;
+  return {
+    reset() {
+      state = null;
+    },
+    feed(value, mark, start) {
+      if (start !== null) {
+        state = { mark, direct: start.direct, helm: start.helm, takesValue: false, afterRegistry: false };
+        return null;
+      }
+      if (state === null) return null;
+      const s = state;
+      if (LOGIN_WORD.test(value) && (s.direct || s.afterRegistry)) {
+        state = null;
+        return s.mark;
+      }
+      if (s.afterRegistry) {
+        state = null;
+        return null;
+      }
+      if (value.startsWith('-')) {
+        s.takesValue = !value.includes('=');
+        return null;
+      }
+      if (s.takesValue) {
+        s.takesValue = false;
+        return null;
+      }
+      if (s.helm && REGISTRY_WORD.test(value)) {
+        s.afterRegistry = true;
+        return null;
+      }
+      state = null;
+      return null;
+    },
+  };
+}
+// The start of a login tool in text: a word that is docker, podman, ... or helm, as a shell word of its own (see createLoginReader).
+const textLoginStart = (value) => {
+  const direct = LOGIN_TOOL_WORD.test(value);
+  const helm = !direct && HELM_WORD.test(value);
+  return direct || helm ? { direct, helm } : null;
+};
 const CURL_FLAGS = '0123469aBfgGhiIjJklLMnNOpqRsSvVZ#';
 const MYSQL_FLAGS = '?ABbCcEfGHiILnNoqrstTUvVwWX';
 export const CREDENTIAL_OPTIONS = Object.freeze([
@@ -3234,12 +3285,11 @@ function lexShell(text) {
       const separated = (a, b) => !a.key && !b.key && /^\s*,\s*$/.test(text.slice(a.end, b.open));
       const adjacent = new Array(tokens.length);
       for (let k = 1; k < tokens.length; k++) adjacent[k] = separated(tokens[k - 1], tokens[k]);
-      for (let k = 1; k < tokens.length; k++) {
-        if (!adjacent[k] || !LOGIN_WORD.test(tokens[k].value)) continue;
-        let toolIndex = -1;
-        if (LOGIN_TOOL_WORD.test(tokens[k - 1].value)) toolIndex = k - 1;
-        else if (k >= 2 && REGISTRY_WORD.test(tokens[k - 1].value) && adjacent[k - 1] && HELM_WORD.test(tokens[k - 2].value)) toolIndex = k - 2;
-        if (toolIndex === -1) continue;
+      const login = createLoginReader();
+      for (let k = 0; k < tokens.length; k++) {
+        if (k === 0 || !adjacent[k]) login.reset();
+        const toolIndex = login.feed(tokens[k].value, k, textLoginStart(tokens[k].value));
+        if (toolIndex === null) continue;
         const tool = tokens[toolIndex];
         const region = innermost(tool.open);
         logins.push([tool.open, region !== -1 && regionKind[region] <= DQ]);
@@ -3259,7 +3309,7 @@ function lexShell(text) {
     const allWords = new RegExp(word.source, 'gi');
     const scan = (start, end, flat, depth = 0, serializedNewlines = false) => {
       let prev = null;
-      let prev2 = null;
+      const login = createLoginReader();
       scanContext(start, end, flat, (from, to, value) => {
         // a program of the kind at its source position in the raw word (a shell escape such as C:\\bin\\mysql.exe or
         // /opt/my\\ tools/curl keeps the program name there), or in the unescaped word when shell quoting split the name;
@@ -3271,13 +3321,9 @@ function lexShell(text) {
         }
         if (!foundRaw && word.test(value)) events.push([from, flat]);
         if (kind === 'password') {
-          const blank = prev !== null && prev.to <= from && blankBetween(prev.to, from);
-          if (blank && LOGIN_WORD.test(value)) {
-            if (LOGIN_TOOL_WORD.test(prev.value)) events.push([prev.from, flat]);
-            else if (REGISTRY_WORD.test(prev.value) && prev2 !== null && prev2.to <= prev.from
-              && blankBetween(prev2.to, prev.from) && HELM_WORD.test(prev2.value)) events.push([prev2.from, flat]);
-          }
-          prev2 = prev;
+          if (prev === null || prev.to > from || !blankBetween(prev.to, from)) login.reset();
+          const tool = login.feed(value, from, textLoginStart(value));
+          if (tool !== null) events.push([tool, flat]);
           prev = { from, to, value };
         }
       }, (at) => {
@@ -3627,19 +3673,20 @@ function programsOf(base) {
 // (the window of each one, see maskJevState) and what is no string; baseAt(i) is the base name of the whole element i (see baseNameOf),
 // which a window does not hold. The name of a pair is not looked at here (see treatment).
 function secretArguments(array, baseAt) {
-  // the `login` element is the subcommand of a login tool: the element before it is one (`docker login`, `/usr/bin/docker login`), or
-  // it is `registry` after helm (`helm registry login`)
-  const loginAt = (i) => {
-    if (!(typeof array[i] === 'string' && /^login$/i.test(array[i]))) return false;
-    if (i >= 1 && typeof array[i - 1] === 'string') {
-      const base = baseAt(i - 1);
-      if (base === null || LOGIN_TOOL_NAME.test(base)) return true;
-    }
-    if (i >= 2 && typeof array[i - 1] === 'string' && /^registry$/i.test(array[i - 1]) && typeof array[i - 2] === 'string') {
-      const base = baseAt(i - 2);
-      return base === null || HELM_NAME.test(base);
-    }
-    return false;
+  // each base name is read once (baseAt pays for it, see maskJevState)
+  const bases = new Map();
+  const baseOf = (i) => {
+    if (!bases.has(i)) bases.set(i, baseAt(i));
+    return bases.get(i);
+  };
+  // the login subcommand of a login tool (`docker login`, `/usr/bin/docker login`, `docker --context x login`), or of helm after `registry`
+  // (`helm registry login`); a base name that is unknown may be any of them (createLoginReader)
+  const login = createLoginReader();
+  const loginStart = (i) => {
+    const base = baseOf(i);
+    const direct = base === null || LOGIN_TOOL_NAME.test(base);
+    const helm = base === null || HELM_NAME.test(base);
+    return direct || helm ? { direct, helm } : null;
   };
   const whole = new Set();
   const partial = new Map();
@@ -3659,11 +3706,14 @@ function secretArguments(array, baseAt) {
   }
   for (let i = 0; i < array.length; i++) {
     const element = array[i];
-    if (typeof element !== 'string') continue;
-    if (first.size < needed.size) {
-      for (const kind of programsOf(baseAt(i))) if (needed.has(kind) && !first.has(kind)) first.set(kind, i);
-      if (needed.has('password') && !first.has('password') && loginAt(i)) first.set('password', i);
+    if (typeof element !== 'string') {
+      login.reset();
+      continue;
     }
+    if (first.size < needed.size) {
+      for (const kind of programsOf(baseOf(i))) if (needed.has(kind) && !first.has(kind)) first.set(kind, i);
+    }
+    if (needed.has('password') && !first.has('password') && login.feed(element, i, loginStart(i)) !== null) first.set('password', i);
     for (const rule of OPTION_RULES) {
       if (rule.program !== undefined && !(first.get(rule.program) < i)) continue;
       if (rule.alone.test(element)) {
