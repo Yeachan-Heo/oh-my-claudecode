@@ -20,30 +20,13 @@ import {
   installExternalPushGuard,
   removeTeamStateTree,
 } from "../external-push-guard.js";
+import { removeWithPushGuards } from "./push-guard-cleanup.js";
 
 const OWN = "omc-team/t/w1";
 const roots: string[] = [];
 afterAll(() => {
-  for (const root of roots) {
-    makeDirsWritable(root);
-    rmSync(root, { recursive: true, force: true });
-  }
+  for (const root of roots) removeWithPushGuards(root);
 });
-
-// Guard directories are read-only (0555), and root ignores the mode. A root that holds them is removed only
-// after every directory in it is writable again, as a worker that is not root would need.
-function makeDirsWritable(path: string): void {
-  let entries;
-  try {
-    entries = readdirSync(path, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  chmodSync(path, 0o755);
-  for (const entry of entries) {
-    if (entry.isDirectory()) makeDirsWritable(join(path, entry.name));
-  }
-}
 
 const BASE_ENV: NodeJS.ProcessEnv = Object.fromEntries(
   Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),

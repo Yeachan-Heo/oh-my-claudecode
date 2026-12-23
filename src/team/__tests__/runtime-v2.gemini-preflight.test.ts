@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
 import { ABSOLUTE_MAX_WORKERS } from '../types.js';
 
 const mocks = vi.hoisted(() => ({
@@ -217,7 +218,7 @@ describe('runtime-v2 Gemini preflight routing', () => {
 
   afterEach(async () => {
     vi.unstubAllEnvs();
-    if (cwd) await rm(cwd, { recursive: true, force: true });
+    if (cwd) removeWithPushGuards(cwd);
     if (home) await rm(home, { recursive: true, force: true });
   });
 
