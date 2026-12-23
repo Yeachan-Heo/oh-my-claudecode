@@ -763,11 +763,11 @@ async function scanSessionOwnedTeams(directory: string, sessionId: string): Prom
   const stateTeamName = canClearStateForSession(teamState, sessionId)
     ? extractTeamNameFromState(teamState)
     : null;
-  if (stateTeamName) {
+  const teamRoot = path.join(getOmcRoot(directory), 'state', 'team');
+  // The mode state may name a team that no longer exists (a native /team leaves such state): it counts only with a config or a manifest on disk.
+  if (stateTeamName && (fs.existsSync(path.join(teamRoot, stateTeamName, 'config.json')) || fs.existsSync(path.join(teamRoot, stateTeamName, 'manifest.json')))) {
     teamNames.add(stateTeamName);
   }
-
-  const teamRoot = path.join(getOmcRoot(directory), 'state', 'team');
   if (!fs.existsSync(teamRoot)) {
     return { teamNames: [...teamNames], unreadable };
   }
@@ -813,7 +813,7 @@ async function scanSessionOwnedTeams(directory: string, sessionId: string): Prom
 const TEAM_KEEPING_SESSION_END_REASONS = new Set(['clear', 'resume']);
 
 // The marker is written by the SessionEnd hook of a /clear or /resume (team-leader-transition.ts). The SessionStart of the successor
-// session hands the teams over; the marker's age limit is TEAM_TRANSITION_MAX_AGE_MS in that module.
+// session hands the teams over; each end in the marker expires TEAM_TRANSITION_MAX_AGE_MS after it was recorded (that module).
 // A SessionStart that finds teams of another leader waits this long in total for the SessionEnd of its host to write the marker,
 // or to change a marker left by a hand-over that failed: the SessionEnd records its marker first, before anything else.
 const TEAM_TRANSITION_MARKER_WAIT_MS = 500;
@@ -856,7 +856,7 @@ export async function rebindSessionOwnedTeamsOnTransition(directory: string, ses
   const hostStartedAt = currentProcessStartIdentity(hostPid, PROCESS_START_PROBE_TIMEOUT_MS);
   if (!hostStartedAt) return [];
   const markerBefore = readTransitionMarkerText(markerPath);
-  const namedLeaders = readPendingTransitionMarker(markerPath, hostPid, hostStartedAt)?.session_ids ?? [];
+  const namedLeaders = readPendingTransitionMarker(markerPath, hostPid, hostStartedAt)?.sessions.map((end) => end.session_id) ?? [];
   // A team led by a session the marker does not name may belong to a SessionEnd of this host that is still writing the marker.
   if (await hasTeamLedByOtherSession(root, sessionId, namedLeaders)) await waitForTransitionMarkerChange(markerPath, markerBefore);
   if (!fs.existsSync(markerPath)) return [];
@@ -871,9 +871,10 @@ export async function rebindSessionOwnedTeamsOnTransition(directory: string, ses
   // The marker is released only when every predecessor's teams are handed over. A failed hand-over leaves it whole for the next
   // SessionStart of this host, which repeats the hand-over; a hand-over that moved a team already finds no team to move then.
   const { rebindTeamLeaderSession } = await import('../../team/monitor.js');
+  const predecessors = marker.sessions.map((end) => end.session_id);
   const moved: string[] = [];
   let complete = true;
-  for (const predecessorSessionId of marker.session_ids) {
+  for (const predecessorSessionId of predecessors) {
     if (predecessorSessionId === sessionId) continue;
     const { teamNames, unreadable } = await scanSessionOwnedTeams(root, predecessorSessionId);
     for (const teamName of unreadable) {
@@ -889,7 +890,7 @@ export async function rebindSessionOwnedTeamsOnTransition(directory: string, ses
       }
     }
   }
-  if (complete) releaseHandedOverPredecessors(markerPath, hostPid, hostStartedAt, new Set(marker.session_ids));
+  if (complete) releaseHandedOverPredecessors(markerPath, hostPid, hostStartedAt, new Set(predecessors));
   return moved;
 }
 

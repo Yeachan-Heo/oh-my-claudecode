@@ -3,6 +3,7 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { resolveSessionStatePaths } from '../../../lib/worktree-paths.js';
 
 vi.mock('../callbacks.js', () => ({
   triggerStopCallbacks: vi.fn(async () => undefined),
@@ -189,11 +190,35 @@ describe('team leader handover on /clear and /resume', () => {
   it('a stale marker does not act', async () => {
     writeTeam(OLD_SESSION);
     recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
-    const marker = JSON.parse(fs.readFileSync(markerPath(), 'utf8')) as Record<string, unknown>;
-    fs.writeFileSync(markerPath(), JSON.stringify({ ...marker, created_at: new Date(Date.now() - 2 * 60 * 60_000).toISOString() }));
+    const marker = JSON.parse(fs.readFileSync(markerPath(), 'utf8')) as { sessions: Array<{ ended_at: string }> };
+    for (const end of marker.sessions) end.ended_at = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+    fs.writeFileSync(markerPath(), JSON.stringify(marker));
 
     await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
     expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('an end counts for 30 minutes from its own end, not from a later end on the host', async () => {
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    const marker = JSON.parse(fs.readFileSync(markerPath(), 'utf8')) as { sessions: Array<{ ended_at: string }> };
+    for (const end of marker.sessions) end.ended_at = new Date(Date.now() - 31 * 60_000).toISOString();
+    fs.writeFileSync(markerPath(), JSON.stringify(marker));
+    recordTeamLeaderTransition(dir, SUCCESSOR_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('a team name from mode state is not handed over when the team has no config or manifest', async () => {
+    const teamStatePath = resolveSessionStatePaths('team', OLD_SESSION, dir).sessionScoped;
+    fs.mkdirSync(path.dirname(teamStatePath), { recursive: true });
+    fs.writeFileSync(teamStatePath, JSON.stringify({ active: true, session_id: OLD_SESSION, team_name: 'ghost-team', current_phase: 'team-exec' }));
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
     expect(fs.existsSync(markerPath())).toBe(false);
   });
 

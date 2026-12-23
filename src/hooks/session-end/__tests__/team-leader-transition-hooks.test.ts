@@ -136,11 +136,14 @@ describe('team leader hand-over through the plugin hooks', () => {
 // arguments, or throws, so the test shows what the script passes to the hand-over, with no build.
 const SESSION_START_SCRIPTS = ['scripts', 'template'] as const;
 const OUTSIDE_GIT_SESSION = '55555555-5555-4555-8555-555555555551';
+// The limit the SessionStart hook runs under (SESSION_START_HOOK_TIMEOUT_MS in scripts/session-start.mjs).
+const SESSION_START_LIMIT_MS = 5_000;
 
 interface HandOverCall { directory: string; sessionId: string; source: string }
 
 interface SessionStartOutsideGit {
   status: number | null;
+  elapsedMs: number;
   stdout: string;
   stderr: string;
   call: HandOverCall | null;
@@ -170,8 +173,9 @@ function runSessionStartOutsideGit(
     }
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ type: 'module' }));
     fs.mkdirSync(path.join(root, 'dist', 'hooks', 'session-end'), { recursive: true });
+    // A hand-over that is still running holds a timer, so the hook has to exit by itself once the hand-over limit passes.
     const stubBody = stubHangs
-      ? '  await new Promise(() => {});'
+      ? '  setInterval(() => {}, 1_000);\n  await new Promise(() => {});'
       : stubThrows
         ? "  throw new Error('stub hand-over failed');"
         : `  writeFileSync(${JSON.stringify(callPath)}, JSON.stringify({ directory, sessionId, source }));`;
@@ -180,6 +184,7 @@ function runSessionStartOutsideGit(
       `import { writeFileSync } from 'node:fs';\nexport async function rebindSessionOwnedTeamsOnTransition(directory, sessionId, source) {\n${stubBody}\n}\n`,
     );
 
+    const started = Date.now();
     const run = spawnSync(process.execPath, [hookPath], {
       input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: OUTSIDE_GIT_SESSION, cwd: project, source }),
       cwd: project,
@@ -199,6 +204,7 @@ function runSessionStartOutsideGit(
     if (run.error) throw new Error(`session-start did not start: ${run.error.message}`);
     return {
       status: run.status,
+      elapsedMs: Date.now() - started,
       stdout: run.stdout,
       stderr: run.stderr,
       call: fs.existsSync(callPath) ? JSON.parse(fs.readFileSync(callPath, 'utf8')) as HandOverCall : null,
@@ -227,6 +233,7 @@ describe.each(SESSION_START_SCRIPTS)('session start hands a /clear or /resume ov
   it('stops waiting for a hand-over that does not finish, prints it on stderr and exits 0', () => {
     const result = runSessionStartOutsideGit(variant, 'clear', false, true);
     expect(result.status, result.stderr).toBe(0);
+    expect(result.elapsedMs).toBeLessThan(SESSION_START_LIMIT_MS);
     expect(result.stderr).toContain('[OMC] session-start: team leader hand-over not run: not finished in 2000 ms');
     expect(JSON.parse(result.stdout.trim()).continue).toBe(true);
   }, 120_000);

@@ -1071,6 +1071,14 @@ function normalizePath(p) {
   return normalized;
 }
 
+// Set when the hand-over passes HANDOVER_TIMEOUT_MS. The hand-over keeps running and holds the event loop, so the hook exits itself
+// once its output is written.
+let handoverAbandoned = false;
+
+function exitIfHandoverAbandoned() {
+  if (handoverAbandoned) process.stdout.write('', () => process.exit(0));
+}
+
 async function main() {
   const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
   try {
@@ -1096,7 +1104,10 @@ async function main() {
             await rebindSessionOwnedTeamsOnTransition(directory ?? rawDirectory, transitionSessionId, data.source);
           })(),
           new Promise((_, reject) => {
-            handoverTimer = setTimeout(() => reject(new Error(`not finished in ${HANDOVER_TIMEOUT_MS} ms; the marker stays for the next SessionStart`)), HANDOVER_TIMEOUT_MS);
+            handoverTimer = setTimeout(() => {
+              handoverAbandoned = true;
+              reject(new Error(`not finished in ${HANDOVER_TIMEOUT_MS} ms; the marker stays for the next SessionStart`));
+            }, HANDOVER_TIMEOUT_MS);
           }),
         ]);
       } catch (error) {
@@ -1413,5 +1424,5 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
     .catch(() => {})
     .finally(() => process.exit(0));
 } else {
-  main();
+  main().finally(exitIfHandoverAbandoned);
 }

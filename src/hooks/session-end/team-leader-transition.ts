@@ -8,17 +8,22 @@ import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../
 // foreground-bootstrap.js, so that module's graph loads before the call. This module adds no dependencies beyond the worktree
 // and process-identity helpers.
 
-// A marker older than this does not act.
+// An end older than this does not act.
 export const TEAM_TRANSITION_MAX_AGE_MS = 30 * 60_000;
+
+export interface TeamLeaderTransitionEnd {
+  session_id: string;
+  // When this session ended. Its teams are handed over only within TEAM_TRANSITION_MAX_AGE_MS of this time; a later end on the host does not extend it.
+  ended_at: string;
+}
 
 export interface TeamLeaderTransitionMarker {
   schema_version: 1;
   reason: 'clear' | 'resume';
   // The leader sessions that ended on this host with /clear or /resume and whose teams no SessionStart has handed over yet, oldest first.
-  session_ids: string[];
+  sessions: TeamLeaderTransitionEnd[];
   host_pid: number;
   host_started_at: string;
-  created_at: string;
 }
 
 // OMC_SESSION_OWNER_PID names the host (run.cjs and the standalone forwarder set it); the parent process is the fallback.
@@ -45,8 +50,9 @@ export function teamTransitionMarkerPath(directory: string, hostPid: number): st
 }
 
 /**
- * The marker at `markerPath` when it is readable, names this host and its start identity, and is not older than the age limit;
- * otherwise null. The SessionStart side hands the teams over from it, and the SessionEnd side keeps its predecessors.
+ * The marker at `markerPath` when it is readable and names this host and its start identity, without the ends older than the age
+ * limit; null when it is unreadable, names another host, or has no end left. The SessionStart side hands the teams over from it,
+ * and the SessionEnd side keeps its predecessors.
  */
 export function readPendingTransitionMarker(markerPath: string, hostPid: number, hostStartedAt: string): TeamLeaderTransitionMarker | null {
   let parsed: unknown;
@@ -57,13 +63,20 @@ export function readPendingTransitionMarker(markerPath: string, hostPid: number,
   }
   const marker = parsed as Partial<TeamLeaderTransitionMarker> | null;
   if (!marker || marker.schema_version !== 1 || (marker.reason !== 'clear' && marker.reason !== 'resume')
-    || !Array.isArray(marker.session_ids) || marker.session_ids.length === 0
-    || !marker.session_ids.every((id) => typeof id === 'string' && id !== '')
-    || marker.host_pid !== hostPid || marker.host_started_at !== hostStartedAt
-    || typeof marker.created_at !== 'string') return null;
-  const ageMs = Date.now() - Date.parse(marker.created_at);
-  if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > TEAM_TRANSITION_MAX_AGE_MS) return null;
-  return marker as TeamLeaderTransitionMarker;
+    || !Array.isArray(marker.sessions) || marker.sessions.length === 0
+    || !marker.sessions.every(isTransitionEnd)
+    || marker.host_pid !== hostPid || marker.host_started_at !== hostStartedAt) return null;
+  const now = Date.now();
+  const sessions = marker.sessions.filter((end) => {
+    const ageMs = now - Date.parse(end.ended_at);
+    return Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= TEAM_TRANSITION_MAX_AGE_MS;
+  });
+  return sessions.length === 0 ? null : { ...(marker as TeamLeaderTransitionMarker), sessions };
+}
+
+function isTransitionEnd(value: unknown): value is TeamLeaderTransitionEnd {
+  const end = value as Partial<TeamLeaderTransitionEnd> | null;
+  return !!end && typeof end.session_id === 'string' && end.session_id !== '' && typeof end.ended_at === 'string';
 }
 
 /** SessionEnd side: a /clear or /resume records the ending session for its host. Other reasons write nothing. */
@@ -81,10 +94,12 @@ export function recordTeamLeaderTransition(directory: string, sessionId: string,
   const marker: TeamLeaderTransitionMarker = {
     schema_version: 1,
     reason,
-    session_ids: [...(pending?.session_ids ?? []).filter((id) => id !== sessionId), sessionId],
+    sessions: [
+      ...(pending?.sessions ?? []).filter((end) => end.session_id !== sessionId),
+      { session_id: sessionId, ended_at: new Date().toISOString() },
+    ],
     host_pid: hostPid,
     host_started_at: hostStartedAt,
-    created_at: new Date().toISOString(),
   };
   fs.mkdirSync(path.dirname(markerPath), { recursive: true });
   atomicWriteJsonSync(markerPath, marker);
@@ -105,10 +120,10 @@ export function readTransitionMarkerText(markerPath: string): string | null {
  */
 export function releaseHandedOverPredecessors(markerPath: string, hostPid: number, hostStartedAt: string, handedOver: ReadonlySet<string>): void {
   const latest = readPendingTransitionMarker(markerPath, hostPid, hostStartedAt);
-  const remaining = latest?.session_ids.filter((id) => !handedOver.has(id)) ?? [];
+  const remaining = latest?.sessions.filter((end) => !handedOver.has(end.session_id)) ?? [];
   if (!latest || remaining.length === 0) {
     fs.rmSync(markerPath, { force: true });
     return;
   }
-  atomicWriteJsonSync(markerPath, { ...latest, session_ids: remaining });
+  atomicWriteJsonSync(markerPath, { ...latest, sessions: remaining });
 }
