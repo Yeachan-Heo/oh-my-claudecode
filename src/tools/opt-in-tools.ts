@@ -60,7 +60,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open uses Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete.',
   [TOOL_CATEGORIES.MEM]: 'mem: mem_search, _timeline, _get.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot/fork/destroy/release/list worktrees.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: worktree tools.',
   [TOOL_CATEGORIES.SANDBOX_RUN]: 'sandbox-run: sandbox_run, _batch run code (intent for big output); store_add, output_search, _fetch.',
   [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends effects.',
   [TOOL_CATEGORIES.CUSTOM]: 'custom: user-defined tools.',
