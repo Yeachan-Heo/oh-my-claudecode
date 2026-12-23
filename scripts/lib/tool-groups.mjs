@@ -32,9 +32,11 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'github': 'github',
   'telegram': 'telegram',
   'codegraph': 'codegraph',
+  'semantic': 'semantic',
   'hindsight': 'hindsight',
   'research': 'research',
   'ssh': 'ssh',
+  'remote': 'remote',
   'image': 'image',
   'path': 'path',
   'geoip': 'geoip',
@@ -47,6 +49,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'sandbox': 'sandbox',
   'effect': 'effect',
   'artifact': 'artifact',
+  'custom': 'custom',
+  'document': 'document',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -61,6 +65,7 @@ const OPT_IN_GROUPS = [
   'hindsight',
   'research',
   'ssh',
+  'remote',
   'image',
   'path',
   'geoip',
@@ -72,6 +77,8 @@ const OPT_IN_GROUPS = [
   'sandbox',
   'effect',
   'artifact',
+  'custom',
+  'document',
 ];
 
 function parseGroupList(value) {
