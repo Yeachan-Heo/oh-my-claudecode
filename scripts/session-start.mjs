@@ -2114,6 +2114,16 @@ async function main() {
     if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('SessionStart', data), () => {});
     const sessionId = data.session_id || data.sessionId || '';
     const omcRoot = await resolveOmcStateRoot(directory);
+    // Retention of the full-text indexes (scripts/lib/fts-store.mjs): loaded only when an index exists; a failure leaves session start unchanged.
+    if (existsSync(join(omcRoot, 'state', 'fts'))) {
+      try {
+        const { pruneFtsStores } = await import(pathToFileURL(join(__dirname, 'lib', 'fts-store.mjs')).href);
+        pruneFtsStores(omcRoot);
+      } catch {
+        // Retention is advisory: session start goes on.
+      }
+    }
+
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     runSkillCuratorInBackground(data.source, sessionId);
