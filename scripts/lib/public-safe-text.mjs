@@ -91,7 +91,9 @@ const CLOSING_STAR = /\*\.?$/;
  */
 function isCodeValue(run, next) {
   if (next === '(') return true;
-  if (/^(?:[0-9]{1,5}(?:[|%*]+[0-9]{0,5})*|\$[0-9]+|%[a-zA-Z])$/.test(run)) return true;
+  // Each digit group is 1 to 5 digits between operator runs, and the trailing operators are a single run. Every string
+  // has one parse, so the match is linear (an empty digit group inside the repeat made it exponential).
+  if (/^(?:[0-9]{1,5}(?:[|%*]+[0-9]{1,5})*[|%*]*|\$[0-9]+|%[a-zA-Z])$/.test(run)) return true;
   let rest = run;
   const prefix = [];
   for (let found = LEADING_OPERATOR.exec(rest); found !== null; found = LEADING_OPERATOR.exec(rest)) {
@@ -151,16 +153,16 @@ const PROVIDER_TOKEN = String.raw`\bgh[pousr]_[a-z0-9]{16,}\b|\bgithub_pat_[a-z0
 
 const SECRET_LIKE = new RegExp(
   String.raw`(?:\bbearer\s+[a-z0-9._~+/=-]{16,}|${URL_USERINFO}|` +
-    String.raw`(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)["']?\s*[=:]\s*${ASSIGNED_QUOTED_VALUE}|` +
-    String.raw`\b(?:ak|sk)["']?\s*[=:]\s*${ASSIGNED_QUOTED_VALUE}|` +
+    String.raw`(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)["']?\s*${ASSIGNMENT}\s*${ASSIGNED_QUOTED_VALUE}|` +
+    String.raw`\b(?:ak|sk)["']?\s*${ASSIGNMENT}\s*${ASSIGNED_QUOTED_VALUE}|` +
     String.raw`(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}|` +
     `(?:${PROVIDER_TOKEN})|` +
-    String.raw`(?:password|secret)["']?\s*[=:]\s*${ASSIGNED_QUOTED_VALUE}|` +
+    String.raw`(?:password|secret)["']?\s*${ASSIGNMENT}\s*${ASSIGNED_QUOTED_VALUE}|` +
     String.raw`-{3,}\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\s\S]*?(?:-{3,}\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)|` +
     // A quoted header name is code (`'x-api-key': resolvedProviderKey`): no quote may stand between the name and the colon.
     String.raw`(?<![A-Za-z0-9])x-[a-z0-9-]*(?:key|token|secret)\s*:\s*[a-z]{16,}${VALUE_END}|` +
     // A camel-case label (`botToken`, `maxToken`) carries a value only when quoted: unquoted it is code (`maxToken: 200000`).
-    String.raw`(?:(?<![A-Za-z0-9])token["']?\s*[=:]\s*${ASSIGNED_QUOTED_VALUE}|[A-Za-z0-9]token["']?\s*[=:]\s*${ASSIGNED_QUOTED_VALUE}))`,
+    String.raw`(?:(?<![A-Za-z0-9])token["']?\s*${ASSIGNMENT}\s*${ASSIGNED_QUOTED_VALUE}|[A-Za-z0-9]token["']?\s*${ASSIGNMENT}\s*${ASSIGNED_QUOTED_VALUE}))`,
   'gi',
 );
 // The unquoted value of the same key, token and password labels as SECRET_LIKE. `isUnquotedValue` drops the code runs.
@@ -199,7 +201,7 @@ const CATEGORIZED_RULES = [
   { pattern: new RegExp(String.raw`\b${LABEL}\s+(?:is\s+set\s+to|is|set\s+to)\s*(?=\x60[^\x60\s]*[0-9])\x60(?![^\x60\s]*\$\{)(?<tick>[^\x60\s]+)\x60`, 'gi'), category: CATEGORY_CREDENTIAL_LABEL, reason: 'credential label carrying a quoted value', accept: (match) => isBacktickValue(match.groups.tick) },
   { pattern: /\bAuthorization["']?\s*[:=]/gi, category: CATEGORY_CREDENTIAL, reason: 'authorization header/assignment shape' },
   { pattern: /[Bb]asic\s+(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{16,}/g, category: CATEGORY_CREDENTIAL, reason: 'basic-auth credential value' },
-  { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*[:=]\s*${ASSIGNED_QUOTED_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape' },
+  { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*${ASSIGNMENT}\s*${ASSIGNED_QUOTED_VALUE}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape' },
   { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*${ASSIGNMENT}\s*${UNQUOTED_RUN}`, 'gi'), category: CATEGORY_CREDENTIAL, reason: 'credential-word assignment shape', accept: isUnquotedValue },
   { pattern: /\bBearer\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'bearer auth scheme word' },
   { pattern: /\bpassword\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: 'password word' },
