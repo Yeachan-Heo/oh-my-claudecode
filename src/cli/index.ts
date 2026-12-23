@@ -54,10 +54,12 @@ import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { refineCommand } from './commands/refine.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
+import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { doctorMcpCommand } from './commands/doctor-mcp.js';
+import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
 import { deliveryCheckCommand } from './commands/delivery.js';
@@ -72,10 +74,12 @@ import {
   jevOnnxServeCommand,
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
+import { presenceCommand } from './commands/presence.js';
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
+import { publicCheckCommand } from './commands/public-check.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
@@ -117,6 +121,8 @@ import {
 import { sessionStuckCommand } from './commands/session-stuck.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
+import { toolPolicyList, toolPolicyReview, toolPolicySetEnabled, toolPolicyShow, toolPolicyStatus } from './commands/tool-policy.js';
+import { disciplineCommand } from './commands/discipline.js';
 import { teamCommand } from './commands/team.js';
 import { stackCommand } from './commands/stack.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -2011,6 +2017,85 @@ finalizeCmd
   });
 
 /**
+ * `omc tool-policy` — named policies that allow, ask, deny or instruct one tool call, enabled by switch files.
+ */
+const toolPolicyCmd = program
+  .command('tool-policy')
+  .description('Tool policy catalog: named policies that decide one tool call, enabled in .omc/tool-policies*.json or ~/.omc/tool-policies.json');
+
+toolPolicyCmd
+  .command('list')
+  .description('List the policies, marked on or off as the switch files enable them')
+  .action(() => {
+    process.exitCode = toolPolicyList({ cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('show <name>')
+  .description('Describe one policy, whether it is enabled, and its parameters')
+  .action((name: string) => {
+    process.exitCode = toolPolicyShow(name, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('enable <name>')
+  .description('Enable a policy in a switch file')
+  .option('--scope <scope>', 'switch file: project, local or user', 'project')
+  .action((name: string, options: { scope: string }) => {
+    process.exitCode = toolPolicySetEnabled(name, options.scope, true, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('disable <name>')
+  .description('Remove a policy from a switch file')
+  .option('--scope <scope>', 'switch file: project, local or user', 'project')
+  .action((name: string, options: { scope: string }) => {
+    process.exitCode = toolPolicySetEnabled(name, options.scope, false, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('status')
+  .description('Print the switch files, the mode, the enabled policies and the number of logged hits')
+  .action(async () => {
+    process.exitCode = await toolPolicyStatus({ cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('review')
+  .description('Summarise the hit log: the decisions per policy')
+  .action(async () => {
+    process.exitCode = await toolPolicyReview({ cwd: process.cwd() });
+  });
+
+/**
+ * `omc discipline` - switch the discipline gates (OMC_DISCIPLINE or ~/.omc/discipline.json).
+ */
+const disciplineCmd = program
+  .command('discipline')
+  .description('Discipline mode: plan, verify, review and root-cause gates, with a Stop gate on unverified edits');
+
+disciplineCmd
+  .command('on')
+  .description('Turn discipline mode on for this user (writes ~/.omc/discipline.json)')
+  .action(() => {
+    process.exitCode = disciplineCommand('on');
+  });
+
+disciplineCmd
+  .command('off')
+  .description('Turn discipline mode off for this user')
+  .action(() => {
+    process.exitCode = disciplineCommand('off');
+  });
+
+disciplineCmd
+  .command('status')
+  .description('Show whether discipline mode is on')
+  .action(() => {
+    process.exitCode = disciplineCommand('status');
+  });
+
+/**
  * Capabilities command - deterministic tool/skill/capability lockfile preflight
  */
 const capabilitiesCmd = program
@@ -2103,6 +2188,63 @@ Examples:
   .action(async () => {
     const exitCode = await tddGuardInitCommand();
     process.exit(exitCode);
+  });
+
+program
+  .command('public-check')
+  .description('Report private text (credentials, local paths, organization markers) in tracked, staged or ranged content')
+  .addHelpText('after', `
+Exit codes: 0 clean, 1 findings, 2 error.
+
+Examples:
+  $ omc public-check
+  $ omc public-check --staged --json
+  $ omc public-check --range origin/main`)
+  .option('--tracked', 'Scan tracked files (default)')
+  .option('--staged', 'Scan the added lines of the staged diff')
+  .option('--range <rev>', 'Scan the added lines of the diff against a revision')
+  .option('--json', 'Output as JSON')
+  .action((options) => {
+    process.exit(publicCheckCommand(options));
+  });
+
+/**
+ * Consent command - standing consents, granted by the user in a terminal
+ */
+const consentCmd = program
+  .command('consent')
+  .description('Grant, list and revoke standing consents for exact Bash commands')
+  .addHelpText('after', `
+Examples:
+  $ omc consent grant --bash "git push origin dev" --max-uses 2 --ttl 2h
+  $ omc consent list
+  $ omc consent revoke <id>`);
+
+consentCmd
+  .command('grant')
+  .description('Grant a standing consent after typing yes in a terminal')
+  .option('--bash <command>', 'The exact Bash command to allow')
+  .option('--edit <path>', 'One file to allow an edit of')
+  .option('--webfetch <host>', 'One host to allow WebFetch of')
+  .option('--max-uses <n>', 'How many times the command may run (default: 1)')
+  .option('--ttl <duration>', 'How long the consent lasts, for example 2h, 30m or 1d')
+  .option('--global', 'Allow the command in every project, not only this one')
+  .action(async (options) => {
+    process.exit(await consentGrantCommand(options));
+  });
+
+consentCmd
+  .command('list')
+  .description('List the standing consents and their status')
+  .action(async () => {
+    process.exit(await consentListCommand());
+  });
+
+consentCmd
+  .command('revoke <id>')
+  .description('Revoke a standing consent by id')
+  .action(async (id: string) => {
+    process.exit(await consentRevokeCommand(id));
   });
 
 /**
@@ -2199,6 +2341,19 @@ Examples:
   $ omc doctor jev --json                       Output the checks as JSON`)
   .action(async (_options, command) => {
     const exitCode = await doctorJevCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('grep-context')
+  .description('Show the state of the grep context hook: switches, ast-grep, CodeGraph binary and index, last search status')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor grep-context                     Show the state of the grep context hook
+  $ omc doctor grep-context --json              Output the state as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await doctorGrepContextCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
   });
 
@@ -2377,6 +2532,19 @@ Examples:
   $ omc delivery check --stage push --json      Output the verdict as JSON`)
   .action((options, command) => {
     const exitCode = deliveryCheckCommand({ stage: options.stage, json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+program
+  .command('presence')
+  .description('Show the user presence (active, away or unknown) and the source it was read from')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc presence                                 Show the presence of this machine
+  $ omc presence --json                         Output the presence as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await presenceCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
   });
 
@@ -2784,6 +2952,20 @@ program
   .action(async (subcommand: string | undefined, args: string[] | undefined) => {
     const { hubCommand } = await import('./commands/hub.js');
     process.exitCode = await hubCommand(subcommand, args ?? []);
+  });
+
+/**
+ * Stream Deck control of interactive cmux sessions: status | reply (see docs/STREAMDECK.md)
+ */
+program
+  .command('deck [subcommand] [args...]')
+  .description('Stream Deck control: status | reply (see docs/STREAMDECK.md)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
+    const { deckCommand } = await import('./commands/deck.js');
+    process.exitCode = await deckCommand(subcommand, args ?? []);
   });
 
 /**

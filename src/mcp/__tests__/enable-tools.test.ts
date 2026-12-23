@@ -96,10 +96,12 @@ const BUDGET_BYTES: Record<string, number> = {
   path: 3000,
   geoip: 600,
   'memory-directives': 700,
-  patch: 1700,
-  encoding: 2000,
   acp: 900,
   binary: 2500,
+  edit: 2600,
+  debug: 3800,
+  patch: 1700,
+  encoding: 2000,
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
@@ -229,6 +231,12 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
   });
 
+  it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
+    expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, gitlab, telegram, codegraph, hindsight, research, ssh, ssh-files, remote, image, path, geoip, memory-directives, acp, binary, edit, debug, patch, encoding, sandbox, effect, artifact, x, custom, document, review, secrets, media',
+    );
+  });
+
   it('names in the index exactly the opt-in groups with a registered tool, for every OMC_DISABLE_TOOLS setting', () => {
     const registry = buildAllTools(ALL_GATES);
     for (const disabled of [undefined, ...OPT_IN_GROUPS]) {
@@ -279,6 +287,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('returns undefined when the tool list holds no opt-in group', () => {
     expect(optInInstructions([tool('lsp_hover', 'lsp')])).toBeUndefined();
+    expect(optInInstructions([])).toBeUndefined();
   });
 
   it('throws a TypeError on the old environment argument, naming the new signature', () => {
@@ -340,3 +349,21 @@ function startStandaloneServer(env: Record<string, string>): Promise<string> {
     });
   });
 }
+
+describe('OMC_ENABLE_TOOLS edit group', () => {
+  const editNames = (env: Record<string, string>) =>
+    buildAllTools(env).filter((tool) => tool.category === 'edit').map((tool) => tool.name);
+
+  it('registers edit_file only when the edit group is named', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('edit_file');
+    expect(editNames({ OMC_ENABLE_TOOLS: 'edit' })).toEqual(['edit_file']);
+  });
+
+  it('removes edit_file when the edit group is also named in OMC_DISABLE_TOOLS', () => {
+    expect(editNames({ OMC_ENABLE_TOOLS: 'edit', OMC_DISABLE_TOOLS: 'edit' })).toEqual([]);
+  });
+
+  it('names the edit group in the server instructions', () => {
+    expect(optInInstructions(buildAllTools({ OMC_ENABLE_TOOLS: 'edit' }))).toBe('Opt-in tool groups on: edit');
+  });
+});

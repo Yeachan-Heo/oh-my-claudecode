@@ -90,6 +90,8 @@ are summarized once per upstream source here rather than file-by-file.
 | `co-change` skill and `skills/co-change/scripts/check.mjs` | text | loom `.claude/skills/loom-change/SKILL.md` (Apache-2.0, Copyright 2026 ClickHouse, Inc.) | companion-file table layout and procedure wording |
 | `src/lib/egress/proxy.ts` and `src/lib/egress/supervisor.ts` (`OMC_EGRESS_TUNNEL`) | port | [loopx](https://github.com/loopx-project/loopx) `examples/ssh_reverse_proxy_supervisor.py` (Apache-2.0, see NOTICE) | loopback CONNECT proxy and ssh reverse-forward supervisor, rewritten in TypeScript; the sudo branch of the cleanup is left out |
 | `omc instructions` (`src/lib/instructions/`, `templates/github/omc-instructions-closed.yml`) | mechanism | loom `integrations/instructions-ci/README.md` (Apache-2.0, Copyright 2026 ClickHouse, Inc.) | exit codes, closed-PR decline flow and the hidden-marker idea; no code was copied |
+| `one-three-one` skill | idea | hermes-agent `optional-skills/communication/one-three-one-rule/SKILL.md` (MIT) | 1-3-1 brief structure (problem, three options, recommendation, DoD, plan); wording rewritten |
+| `manager` skill | text | loopx (Apache-2.0) | routing, follow-through and reporting wording rewritten for OMC; window and coverage-gap rules from `loopx/capabilities/manager_context/templates/REPORTING.md` |
 | `repo-recap` skill | mechanism | rtk repo-recap (Apache-2.0) | recap sections, action labels and empty-state wording adapted; text rewritten |
 | `src/features/repo-recap/collect.ts` | mechanism | rtk repo-recap (Apache-2.0) | size bands, 1000-line and 10-file limits, 50% file-overlap and three-PR cluster rules; pure reimplementation |
 | `semantic-grep-install` skill | text | qwen-code `zvec-grep-install` skill (Apache-2.0) | wording adapted to Claude Code: consent question before any install, `claude mcp get` check, connect step only when the zg help lists a Claude Code target |
@@ -102,6 +104,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `moonshot` skill | idea / mechanism | gjc-superkit (idea); speed lens adapted from loopx (Apache-2.0) | four-mode plan wording; the speed lens text is adapted from loopx |
 | `skills/perf-diagnosis/references/heap-leak.md` | mechanism | qwen-code `.qwen/skills/memory-leak-debug/SKILL.md` (Apache-2.0) | method adapted; the text is rewritten |
 | `scripts/lib/edit-apply.mjs` edit formats | mechanism | oh-my-pi `crates/edit` prompts (hashline and find edit formats, MIT) | hashline and find block operations reimplemented in OMC's codebase |
+| `src/tools/debug/adapters.ts` defaults and selection | mechanism | oh-my-pi `dap/defaults.json` and `dap/config.ts` (MIT) | built-in debug adapter defaults and the file-type and attach selection rules, reimplemented in OMC's codebase |
 | Native capability contract and quality modes | idea / mechanism | [pstack](https://github.com/cursor/plugins/tree/c6a1d764ee9eb0308ee099e17c04e566c76128b9/pstack), Lauren Tan, MIT | Design re-expression of capability constraints, comment/prose audit boundaries and stable prose-rule IDs. `docs/pstack-native-capabilities.json` records the exact 0.15.51 source manifest and deferred work; deterministic validation does not establish semantic parity. |
 
 ## pstack source notice

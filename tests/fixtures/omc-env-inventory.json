@@ -306,6 +306,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_DISCIPLINE",
+      "class": "public"
+    },
+    {
       "name": "OMC_DISCORD",
       "class": "internal"
     },
@@ -499,6 +503,14 @@
     },
     {
       "name": "OMC_GRAPH_WHEN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_GRAPH",
       "class": "public"
     },
     {
@@ -978,6 +990,34 @@
       "class": "internal"
     },
     {
+      "name": "OMC_PRESENCE_ACTIVE_SECONDS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRESENCE_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRESENCE_GATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRESENCE_HINT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRESENCE_PROFILE_ACTIVE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRESENCE_PROFILE_AWAY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRESENCE_SKIP_EVENTS",
+      "class": "public"
+    },
+    {
       "name": "OMC_PRESERVE_DIRTY",
       "class": "public"
     },
@@ -1278,6 +1318,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_STANDING_CONSENTS",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
       "class": "public"
     },
@@ -1458,6 +1502,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_TRACK_RECORD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAM_WORKER",
       "class": "public"
     },
@@ -1615,6 +1663,10 @@
     },
     {
       "name": "OMC_TOOLS_HTTP_TOKEN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TOOL_POLICIES",
       "class": "public"
     },
     {
