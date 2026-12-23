@@ -417,6 +417,8 @@ describe('/dev guard: device commands and wrappers', () => {
     'cryptsetup luksAddKey --pbkdf pbkdf2 /dev/sda3', 'cryptsetup luksFormat disk.img /dev/sdb1', 'cryptsetup --pbkdf-memory 1024 luksFormat disk.img /dev/sdb1',
     'cryptsetup -h luksDump /dev/sdb1', 'runuser -c true -c "rm /dev/null" root', 'runuser root - -c "rm /dev/null"', 'runuser root extra -c "rm /dev/null"',
     'runuser -u root -c true -c "rm /dev/null"',
+    'runuser -c "rm /dev/null" -c', 'flock /tmp/l script -c "rm /dev/null"', 'flock /tmp/l bash --command "rm /dev/null"',
+    'flock /tmp/l bash -c"rm /dev/null"', 'flock /tmp/l -c true -c "rm /dev/null"',
   ])('refuses %j', (command) => {
     const v = verdict(command);
     expect(v.decision, `not refused: ${JSON.stringify(command)}`).toBe('deny');
@@ -439,6 +441,9 @@ describe('/dev guard: device commands and wrappers', () => {
     'cryptsetup luksFormat disk.img /dev/random', 'cryptsetup luksFormat /dev/urandom', 'cryptsetup luksFormat --key-file /dev/urandom disk.img',
     'cryptsetup luksFormat --key-file /dev/stdin disk.img', 'cd "$DIR" && cryptsetup luksFormat /tmp/disk.img',
     'runuser -c "rm /dev/null" -c "losetup /dev/loop0" root',
+    'cryptsetup --keyfile-offset 4096 luksDump /dev/sdb1', 'cryptsetup --token-id 0 luksDump /dev/sdb1',
+    'cryptsetup --volume-key-file /tmp/k luksDump --dump-volume-key /dev/sdb1',
+    'cd "$DIR" && cryptsetup close name', 'cd "$DIR" && cryptsetup open /tmp/disk.img name',
   ])('allows %j', (command) => {
     const v = verdict(command);
     expect(v.checks, `false refusal: ${JSON.stringify(command)} -> ${v.reason}`).not.toContain('dev-path');

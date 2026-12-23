@@ -282,7 +282,7 @@ const xargsReplaceOf = (a, next, spec) => {
 // [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace }, or null when nothing is left.
 // xargs: the command is fed by a pipe; replace: the replace string of xargs -I, -i or --replace. env -S TEXT is a command line of its own: it
 // comes back as eval with TEXT followed by the remaining arguments, but when TEXT starts with an option or with time (a program to env) its words go through env's options again.
-export function devUnwrap(values, keywords = new Set(), wrappers = DEV_WRAPPERS) { // keywords: indexes of the words that are a plain unquoted time at the start of a pipeline; wrappers: the table read (the dev guard passes DEV_GUARD_WRAPPERS)
+export function devUnwrap(values, keywords = new Set(), wrappers = DEV_WRAPPERS, also = []) { // keywords: indexes of the words that are a plain unquoted time at the start of a pipeline; wrappers: the table read (the dev guard passes DEV_GUARD_WRAPPERS); also: receives the shell texts of flock and runuser besides the command they run
   let at = 0;
   let keyword = true; // still at the start of the command, where time is the keyword of the shell (only -p and -- follow it)
   let xargs = false;
@@ -295,6 +295,10 @@ export function devUnwrap(values, keywords = new Set(), wrappers = DEV_WRAPPERS)
     const name = baseName(values[at]);
     const spec = Object.hasOwn(wrappers, name) ? wrappers[name] : null;
     if (!spec) return { name, args: values.slice(at + 1), xargs, replace, dir, delim };
+    if (name === 'flock' || name === 'runuser') { // the -c texts of every word after the wrapper, read as the dev guard read them (splitArgs: the last value of each): checked besides the command unwrapped below
+      const { values: texts } = splitArgs(values.slice(at + 1), ['-c', '--command']);
+      for (const k of ['-c', '--command']) if (texts[k] !== undefined) also.push(texts[k]);
+    }
     const timeKeyword = keyword && name === 'time' && keywords.has(at);
     if (!timeKeyword) keyword = false;
     let i = at + 1;
@@ -648,12 +652,14 @@ function devExtraCommand(name, args) {
     return detaching || attaching ? hit(firstChanged(operands)) : null;
   }
   if (name === 'cryptsetup') { // the first operand is the action: the actions that only read pass, but the header backup file they write is checked; any other action changes the devices it is given
-    const { shorts, longs, operands, values } = parseGetopt(args, 'cshdiStMoblT', ['--cipher', '--key-size', '--hash', '--iter-time', '--key-slot', '--key-file', '--type', '--timeout', '--header-backup-file', '--header', '--offset', '--size', '--keyfile-size', '--tries']);
+    const { shorts, longs, operands, values } = parseGetopt(args, 'cshdiStMoblTp', ['--cipher', '--key-size', '--hash', '--iter-time', '--key-slot', '--key-file', '--type', '--timeout', '--header-backup-file', '--header', '--offset', '--size', '--keyfile-size', '--tries', '--keyfile-offset', '--token-id', '--volume-key-file', '--skip', '--pbkdf', '--align-payload']);
     if (shorts.some((c) => c === 'V') || longs.some((l) => longIs(l, '--help', 3) || longIs(l, '--version', 3))) return null; // -h is the hash here, a value letter
     const read = CRYPTSETUP_READ.has(operands[0]) || (operands[0] === 'luksUUID' && !longs.some((l) => longIs(l, '--uuid', 3)));
     // every operand after the action is a target, a key file too (luksFormat disk.img /dev/sdb1 would hand the device over as the key), except the key sources above.
-    // The action is no path: a relative word there is not read (a cd the guard cannot follow would refuse the action name), an absolute one is.
-    const targets = read ? [] : operands.filter((o, i) => i > 0 || o.startsWith('/'));
+    // The action is no path: a relative word there is not read (a cd the guard cannot follow would refuse the action name), an absolute one is. The mapping name
+    // of close and open is no path either (close: the name; open: the device, then the name), so it is no target.
+    const nameAt = operands[0] === 'close' || operands[0] === 'luksClose' ? 1 : (operands[0] === 'open' || operands[0] === 'luksOpen' ? 2 : -1);
+    const targets = read ? [] : operands.filter((o, i) => (i > 0 || o.startsWith('/')) && i !== nameAt);
     const headers = values.filter(([key]) => key === '--header').map(([, value]) => value); // a detached header the action writes
     const backups = values.filter(([key]) => key === '--header-backup-file').map(([, value]) => value);
     for (const o of targets) { const d = cryptsetupTarget(o); if (d) return hit(d); }
@@ -691,6 +697,8 @@ function devExtraCommand(name, args) {
   return undefined;
 }
 
+// The shell texts that devUnwrap collects for flock and runuser (also): the first finding, else none.
+const devAlso = (texts, depth) => { for (const t of texts) { const f = shellOf(t, depth); if (f) return f; } return null; };
 // The text of a shell (bash -c, eval, ssh, a here-document fed to a shell). A text the tokenizer cannot read to its end is refused whole.
 const shellOf = (text, depth) => {
   const t = tokenizeBash(text);
@@ -759,8 +767,9 @@ function devCommand(name, args, fed, depth) {
       if (/^-(?:exec|execdir|ok|okdir)$/.test(a)) {
         let end = k + 1;
         while (end < args.length && args[end] !== ';' && args[end] !== '+') end++;
-        const inner = devUnwrap(args.slice(k + 1, end).map((x) => (start ? x.split('{}').join(start) : x)), new Set(), DEV_GUARD_WRAPPERS);
-        const found = inner && devCommand(inner.name, inner.args, [], depth);
+        const also = [];
+        const inner = devUnwrap(args.slice(k + 1, end).map((x) => (start ? x.split('{}').join(start) : x)), new Set(), DEV_GUARD_WRAPPERS, also);
+        const found = inner && (devCommand(inner.name, inner.args, [], depth) ?? devAlso(also, depth));
         if (found) return found.unread ? found : { what: `find -exec ${inner.name}`, path: found.path };
         k = end;
       }
@@ -904,12 +913,13 @@ function devScanTokens(tokens, heredocs, depth) {
       if (piped || op === '|' || op === '|&' || op === '&') devCwd = dir; // a subshell leaves the directory as it was
       else if (maybe && devCwd !== dir && !(group.bodyLine && devChangedIn(devCwd))) devCwd = null; // the group may not have run
     }
-    const unwrapped = words.length ? devUnwrap(words, timeWords, DEV_GUARD_WRAPPERS) : null;
+    const also = []; // the -c texts of flock and runuser, checked besides the command they run
+    const unwrapped = words.length ? devUnwrap(words, timeWords, DEV_GUARD_WRAPPERS, also) : null;
     let found = null;
     if (unwrapped) {
       const inForce = devCwd;
       if (unwrapped.dir !== undefined) devCwd = unwrapped.dir; // env -C: the directory of the wrapped command only
-      found = devCommand(unwrapped.name, unwrapped.args, fed, depth);
+      found = devCommand(unwrapped.name, unwrapped.args, fed, depth) ?? devAlso(also, depth);
       // the path from the pipe lands at the end of the arguments, or in the place of the replace string of xargs -I
       const piped = unwrapped.replace ? unwrapped.args.map((a) => a.split(unwrapped.replace).join('/dev/\u0000')) : [...unwrapped.args, '/dev/\u0000'];
       const feedDev = pipeDev ?? (unwrapped.xargs && !found ? fedDevIn(fed, unwrapped.delim) : null); // the path xargs reads from a pipe, or from a here-string or here-document
