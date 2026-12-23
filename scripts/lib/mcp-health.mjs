@@ -2,7 +2,7 @@
 /**
  * MCP server health at session start (ESM).
  *
- * `claude mcp list` reports each configured server with its connection status. A refresh runs it in the project
+ * `claude mcp list` reports each configured server with its connection status. A refresh runs it in the working
  * directory and stores the result per directory. The SessionStart hook reads the stored result and never runs claude
  * itself (the hook budget is 5 s). The notice names only the servers that are not connected and that the model
  * cannot learn about from the host: the required ones, and every one when tool search is off.
@@ -10,9 +10,8 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
@@ -62,27 +61,9 @@ const LIST_EMPTY = /^No MCP servers configured\b/;
 const STATUS_SEPARATOR = ' - ';
 const NAME_LIMIT = 100;
 
-/**
- * The project root of cwd: the nearest directory at or above it that holds `.git` or `.omc-workspace`, searched below the
- * home folder as SessionStart validates a workspace. The resolved cwd itself when there is none. The record and the claude
- * run both use this root, so a subdirectory and its repository root share one record.
- */
-export function mcpProjectRoot(cwd) {
-  const start = resolve(cwd);
-  let home = null;
-  try { home = homedir(); } catch { home = null; }
-  let dir = start;
-  while (!(home && dir === home)) {
-    if (existsSync(join(dir, '.omc-workspace')) || existsSync(join(dir, '.git'))) return dir;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return start;
-}
-
+// The record and the claude run both use the resolved working directory, so a subdirectory has a record of its own.
 function digestOf(cwd) {
-  return createHash('sha1').update(mcpProjectRoot(cwd)).digest('hex');
+  return createHash('sha1').update(resolve(cwd)).digest('hex');
 }
 
 function healthPath(cwd) {
@@ -143,18 +124,18 @@ function mcpChildEnv(env) {
 }
 
 /**
- * Runs `claude mcp list` in the project root of cwd (see mcpProjectRoot) and stores the result. Returns the record, or
+ * Runs `claude mcp list` in cwd and stores the result under cwd. Returns the record, or
  * null when the list could not be read (no claude, a non-zero exit, a timeout, or output with text but no row the parser reads); nothing is stored then.
  * Blocking: call only from the detached refresh child or the doctor command.
  */
 export function refreshMcpHealth(cwd, nowMs = Date.now()) {
-  const root = mcpProjectRoot(cwd);
+  const dir = resolve(cwd);
   let result = null;
   for (const list of mcpListCommands()) {
     // cmd.exe cannot run in a UNC directory: its output would come from another directory, so nothing is run or stored.
-    if (list.viaShell && root.startsWith('\\')) return null;
+    if (list.viaShell && dir.startsWith('\\')) return null;
     result = spawnSync(list.command, list.args, {
-      cwd: root,
+      cwd: dir,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: MCP_HEALTH_REFRESH_TIMEOUT_MS,

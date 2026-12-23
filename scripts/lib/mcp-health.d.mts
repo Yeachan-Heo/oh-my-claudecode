@@ -38,7 +38,6 @@ export function mcpListCommands(
 export function parseMcpList(text: string): McpServerStatus[];
 export function claimMcpHealthRefresh(cwd: string, nowMs?: number): boolean;
 export function refreshMcpHealth(cwd: string, nowMs?: number): McpHealthRecord | null;
-export function mcpProjectRoot(cwd: string): string;
 export function readMcpHealth(cwd: string, maxAgeMs?: number, nowMs?: number): McpHealthRecord | null;
 export function requiredMcpServers(omcConfig: unknown): string[];
 export function readRequiredServers(configPath: string): string[];

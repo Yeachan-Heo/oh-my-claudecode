@@ -181,19 +181,19 @@ describe('refreshMcpHealth', () => {
     expect(readFileSync(cwdFile, 'utf-8').trim()).toBe(realpathSync(project));
   });
 
-  it('keys the record and runs claude in the project root, so a subdirectory shares the root record', () => {
+  it('keys the record and runs claude in the subdirectory, which has its own record apart from the repository root', () => {
     mkdirSync(join(project, '.git'));
     const sub = join(project, 'src');
     mkdirSync(sub);
-    const cwdFile = join(root, 'cwd-root.txt');
-    const bin = fakeClaude(root, 'bin-root', `pwd -P > "${cwdFile}"\ncat "${FIXTURE}"\nexit 0`);
+    const cwdFile = join(root, 'cwd-sub.txt');
+    const bin = fakeClaude(root, 'bin-sub', `pwd -P > "${cwdFile}"\ncat "${FIXTURE}"\nexit 0`);
     vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
 
     const record = refreshMcpHealth(sub, NOW);
     expect(record?.servers).toHaveLength(7);
-    expect(readFileSync(cwdFile, 'utf-8').trim()).toBe(realpathSync(project));
-    expect(readMcpHealth(project, MCP_HEALTH_MAX_AGE_MS, NOW)).toEqual(record);
+    expect(readFileSync(cwdFile, 'utf-8').trim()).toBe(realpathSync(sub));
     expect(readMcpHealth(sub, MCP_HEALTH_MAX_AGE_MS, NOW)).toEqual(record);
+    expect(readMcpHealth(project, MCP_HEALTH_MAX_AGE_MS, NOW)).toBeNull();
   });
 
   it('stores nothing and returns null when claude exits non-zero', () => {
