@@ -21,6 +21,9 @@ const todos = (completed: number, total = 5): TodoItem[] =>
     status: i < completed ? 'completed' : 'pending',
   }));
 
+const abandoned = (count: number): TodoItem[] =>
+  Array.from({ length: count }, (_, i) => ({ content: `dropped ${i + 1}`, status: 'abandoned' as const }));
+
 const stateWith = (baseUsd: number, marks: CostMark[], baseDone = 0): CostForecastState => ({
   lastDone: marks.length,
   lastUsd: baseUsd,
@@ -171,6 +174,9 @@ describe('updateCostForecast across HUD reads', () => {
   const read = (costUsd: number | undefined, done: number, s = settings(), total = 5) =>
     updateCostForecast({ directory: dir, sessionId, todos: todos(done, total), costUsd, settings: s });
 
+  const readList = (costUsd: number, list: TodoItem[]) =>
+    updateCostForecast({ directory: dir, sessionId, todos: list, costUsd, settings: settings() });
+
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'hud-cost-'));
     sessionId = randomUUID();
@@ -247,6 +253,28 @@ describe('updateCostForecast across HUD reads', () => {
     read(0.4, 1);
     read(0.9, 2);
     expect(read(4.8, 5)).toMatchObject({ spentCents: 480, done: 5, forecastCents: null });
+  });
+
+  it('leaves an abandoned task out of total, done and the step average', () => {
+    // Three steps and one abandoned task. Base 0.40 at 1 done; step 2 at 0.90 is 0.50 per step, 0.50 for the 1 step left.
+    const list = (done: number) => [...todos(done, 3), ...abandoned(1)];
+    readList(0.4, list(1));
+    expect(readList(0.9, list(2))).toMatchObject({ spentCents: 90, done: 2, total: 3, forecastCents: 140 });
+    expect(readList(1.2, list(3))).toMatchObject({ spentCents: 120, done: 3, total: 3, forecastCents: null });
+  });
+
+  it('shows only the final cost when every other task is abandoned', () => {
+    expect(readList(0.4, [...todos(0, 1), ...abandoned(2)])).toMatchObject({ done: 0, total: 1, forecastCents: null });
+    expect(readList(0.9, [...todos(1, 1), ...abandoned(2)])).toMatchObject({
+      spentCents: 90,
+      done: 1,
+      total: 1,
+      forecastCents: null,
+    });
+  });
+
+  it('renders nothing when every task is abandoned', () => {
+    expect(readList(0.4, abandoned(2))).toBeNull();
   });
 
   it('starts the base at the first list read after an empty read, also across HUD reads', () => {

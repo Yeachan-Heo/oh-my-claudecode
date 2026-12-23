@@ -5,7 +5,8 @@
  * a forecast needs at least two completed steps. It is the spent cost plus the
  * average cost of a completed step times the steps still to do. The average is
  * the cost spent on the list since its base, divided by the steps completed since
- * the base. The base is the session cost and the completed count at the first read
+ * the base. Abandoned tasks are not steps and count in neither total nor done.
+ * The base is the session cost and the completed count at the first read
  * that shows the list: the first read ever, the first read after an empty list, or
  * the first read after a reset. So spend and steps before the list are not counted. Comparisons run in whole cents.
  *
@@ -199,8 +200,10 @@ export function updateCostForecast(input: CostForecastInput): CostForecastView |
   }
 
   const previous = readState(path);
-  const total = todos.length;
-  const done = todos.filter((todo) => todo.status === "completed").length;
+  // Abandoned tasks are not steps: they count neither in total nor in done, so the forecast leaves them out.
+  const steps = todos.filter((todo) => todo.status !== "abandoned");
+  const total = steps.length;
+  const done = steps.filter((todo) => todo.status === "completed").length;
   const next = advanceCostForecastState(previous, { done, total, usd: costUsd });
   if (JSON.stringify(next) !== JSON.stringify(previous)) {
     try {
