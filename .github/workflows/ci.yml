@@ -151,6 +151,7 @@ jobs:
           src/__tests__/session-history-search.test.ts
           src/cli/__tests__/session-search.test.ts
           src/lib/__tests__/worktree-paths.test.ts
+          src/__tests__/session-recover-win32.test.ts
           src/lib/__tests__/worktree-paths-git-probe-failclosed.test.ts
           src/lib/__tests__/worktree-paths-foreign-root.test.ts
           src/lib/__tests__/worktree-paths-issue-4254-win32.test.ts

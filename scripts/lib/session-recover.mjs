@@ -113,7 +113,7 @@ export function psEnvironment(env = process.env) {
 }
 
 /**
- * The process with this pid: parent pid, start time (UTC, as `ps` prints it under psEnvironment), and command line. Null
+ * The process with this pid: parent pid, start time (UTC, as `ps` prints it under psEnvironment; from Win32_Process on Windows), and command line. Null
  * when no such process exists. Throws when the process table cannot be read, so the caller can tell "gone" from "unknown".
  */
 export function processInfo(pid) {
@@ -124,6 +124,7 @@ export function processInfo(pid) {
     // EPERM: the process belongs to another user. Its command line is still in the process table, so ps reads it.
     if (!error || error.code !== 'EPERM') throw error;
   }
+  if (process.platform === 'win32') return windowsProcessInfo(pid);
   // -ww: the whole command line, whatever COLUMNS says (ps cuts it to COLUMNS when its output is not a terminal).
   const out = execFileSync('ps', ['-ww', '-o', 'ppid=,lstart=,args=', '-p', String(pid)], {
     encoding: 'utf8',
@@ -134,6 +135,41 @@ export function processInfo(pid) {
   const match = out.trim().match(/^(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+[\d:]+\s+\d{4})\s+(.*)$/);
   if (!match) throw new Error(`unexpected ps output for pid ${pid}`);
   return { ppid: Number(match[1]), start: match[2].replace(/\s+/g, ' '), args: match[3] };
+}
+
+/**
+ * The PowerShell program that prints one row of Win32_Process as JSON: parent pid, start time (UTC, in the form `ps` prints, so
+ * a record reads the same on every platform) and command line. Exit 3 when the process is not in the table.
+ */
+function windowsProcessScript(pid) {
+  return [
+    `$p = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction Stop`,
+    'if ($null -eq $p) { exit 3 }',
+    "[pscustomobject]@{ ppid = [uint32]$p.ParentProcessId; start = $p.CreationDate.ToUniversalTime().ToString('ddd MMM d HH:mm:ss yyyy', [System.Globalization.CultureInfo]::InvariantCulture); args = [string]$p.CommandLine } | ConvertTo-Json -Compress",
+  ].join('; ');
+}
+
+/** processInfo on Windows: the same answer as the `ps` path, read from Win32_Process. Throws when PowerShell cannot answer. */
+function windowsProcessInfo(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1) throw new Error(`no Windows process ${pid}`);
+  let out;
+  try {
+    out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', windowsProcessScript(pid)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 8000,
+      windowsHide: true,
+    });
+  } catch (error) {
+    // Exit 3: the table has no such process; it ended after the probe in processInfo.
+    if (error?.status === 3) return null;
+    throw error;
+  }
+  const row = JSON.parse(out);
+  if (!Number.isInteger(row?.ppid) || typeof row.start !== 'string' || typeof row.args !== 'string') {
+    throw new Error(`unexpected Win32_Process row for pid ${pid}`);
+  }
+  return { ppid: row.ppid, start: row.start, args: row.args };
 }
 
 /** Epoch seconds of a start time as processInfo prints it (`Tue Dec 22 09:00:00 2026`, UTC). Null for any other text. */
@@ -147,28 +183,50 @@ function startEpochSeconds(text) {
 /**
  * A command line of the claude host: `claude` itself; node or bun running claude-code's cli.js; the app's binary under
  * ~/.claude/remote/ccd-cli/<version>; the native install under ~/.local/share/claude/versions/<version>. Shells, MCP
- * servers and the remote server (~/.claude/remote/srv/<hash>/server) never match.
+ * servers and the remote server (~/.claude/remote/srv/<hash>/server) never match. Windows spellings (claude.exe, quoted
+ * paths, backslashes) match the same way.
  */
 const CLAUDE_VERSIONED_BINARY = /(^|\/)(\.claude\/remote\/ccd-cli|\.local\/share\/claude\/versions)\/\d+\.\d+\.\d+(-[0-9a-f]+)?$/;
 
+/** claude-code's entry script in the command line tail; a quoted Windows path may hold spaces, so the match is on the whole tail. */
+const CLAUDE_CLI_SCRIPT = /(^|["\s])([^"]*\/)?claude-code\/cli\.js(?=["\s]|$)/;
+
 export function isClaudeHost(args) {
-  const [program = '', ...rest] = String(args).trim().split(/\s+/);
+  // Backslashes become slashes, so a Windows path reads like a POSIX one. The program is the first token, or the quoted text.
+  const text = String(args).trim().replace(/\\/g, '/');
+  const quoted = /^"([^"]*)"/.exec(text);
+  const program = quoted ? quoted[1] : text.split(/\s/, 1)[0];
+  const tail = text.slice(quoted ? quoted[0].length : program.length);
   if (CLAUDE_VERSIONED_BINARY.test(program)) return true;
   const name = program.split('/').pop();
-  if (name === 'claude') return true;
-  return (name === 'node' || name === 'bun') && rest.some((token) => /(^|\/)claude-code\/cli\.js$/.test(token));
+  if (name === 'claude' || name === 'claude.exe') return true;
+  return (name === 'node' || name === 'node.exe' || name === 'bun' || name === 'bun.exe') && CLAUDE_CLI_SCRIPT.test(tail);
 }
 
 /** The claude host of the hook: the first ancestor of `startPid` whose command isClaudeHost names. Null when none is found. */
 export function hostProcess(startPid = process.ppid, lookup = processInfo) {
   let pid = startPid;
+  let child = null;
   for (let depth = 0; depth < HOST_SEARCH_DEPTH && pid > 1; depth += 1) {
     const info = lookup(pid);
     if (!info) return null;
+    if (child && !parentLinkHolds(child, info)) return null;
     if (isClaudeHost(info.args)) return { pid, start: info.start };
+    child = info;
     pid = info.ppid;
   }
   return null;
+}
+
+/**
+ * Windows does not reparent an orphan to init, so its ppid can name a process that started after it. The link to the parent
+ * holds there only when both start times read and the child is not older than the parent. Elsewhere it always holds.
+ */
+function parentLinkHolds(child, parent) {
+  if (process.platform !== 'win32') return true;
+  const childStart = startEpochSeconds(child.start);
+  const parentStart = startEpochSeconds(parent.start);
+  return childStart !== null && parentStart !== null && parentStart <= childStart;
 }
 
 function hostOrNull(lookup) {
@@ -233,7 +291,7 @@ export function pidNamespaceNow() {
  * without a machine id or host name, or with another one of either, is one too. After a restart (same machine id and host name, other boot time) a container may have a new pid namespace,
  * so the namespace is not compared then, and the host start time decides.
  */
-function foreignHost(record) {
+export function foreignHost(record) {
   if (typeof record.machineId !== 'string' || record.machineId !== machineIdNow()) return true;
   if (typeof record.hostname !== 'string' || record.hostname !== hostnameNow()) return true;
   if (bootChanged(record)) return false;

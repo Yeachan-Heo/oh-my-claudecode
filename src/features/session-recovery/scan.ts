@@ -14,6 +14,7 @@ import {
   BOOT_CHANGE_TOLERANCE_SECONDS,
   bootTimeNow,
   globalStateRoot,
+  foreignHost,
   hostAlive,
   isSafeSessionId,
   type ProcessInfo,
@@ -21,6 +22,7 @@ import {
   readJsonLinesFile,
   readRecoverRecord,
   recoverIndexPath,
+  type RecoverRecord,
   sessionDir,
 } from '../../../scripts/lib/session-recover.mjs';
 
@@ -43,10 +45,23 @@ export interface RecoverCandidate {
   configDir: string | null;
 }
 
+/** A session whose recorded host could not be read this time. It is neither listed as interrupted nor resumed. */
+export interface UnknownSession {
+  sessionId: string;
+  projectRoot: string;
+  cwd: string;
+}
+
+/** The interrupted sessions (resumable) and the sessions whose host state is unknown. */
+export interface SessionScan {
+  candidates: RecoverCandidate[];
+  unknown: UnknownSession[];
+}
+
 export interface ScanOptions {
   globalRoot?: string;
   bootTime?: number;
-  /** Process lookup for the host check; defaults to `ps`. Tests inject it. */
+  /** Process lookup for the host check; defaults to `ps` (Get-CimInstance on Windows). Tests inject it. */
   processInfo?: ProcessLookup;
 }
 
@@ -110,13 +125,22 @@ function classify(transcriptPath: string | undefined): RecoverKind {
   return isUnansweredPrompt(last) ? 'interrupted_prompt' : 'interrupted_turn';
 }
 
-export function scanRecoverableSessions(options: ScanOptions = {}): RecoverCandidate[] {
+interface JudgedSession {
+  open: OpenStart;
+  record: RecoverRecord;
+  projectRoot: string;
+  omcRoot: string;
+  /** false: the recorded host is gone; null: it cannot be told; a live host is never judged. */
+  alive: boolean | null;
+}
+
+/** Sessions with an open start, an active mode and a recovery record, in index order, that are not known to be running. */
+function judgeSessions(options: ScanOptions): JudgedSession[] {
   const globalRoot = options.globalRoot ?? globalStateRoot();
-  const bootTime = options.bootTime ?? bootTimeNow();
   const lookup = options.processInfo ?? processInfo;
 
   const seen = new Set<string>();
-  const found: RecoverCandidate[] = [];
+  const judged: JudgedSession[] = [];
   for (const row of readJsonLinesFile(recoverIndexPath(globalRoot))) {
     const project = asObject(row);
     const projectRoot = project?.projectRoot;
@@ -125,25 +149,62 @@ export function scanRecoverableSessions(options: ScanOptions = {}): RecoverCandi
     for (const open of openStarts(omcRoot)) {
       if (seen.has(open.sessionId) || !modeStillActive(omcRoot, open)) continue;
       const record = readRecoverRecord(omcRoot, open.sessionId);
-      // No record, no recorded host, or a host that may still run: the session is not reported.
-      if (!record || hostAlive(record, lookup) !== false) continue;
-      seen.add(open.sessionId);
-      const transcriptPath = typeof record.transcript_path === 'string' ? record.transcript_path : undefined;
-      const recordedBoot = typeof record.bootTime === 'number' ? record.bootTime : undefined;
-      const restarted = recordedBoot !== undefined && Math.abs(bootTime - recordedBoot) > BOOT_CHANGE_TOLERANCE_SECONDS;
-      found.push({
-        sessionId: open.sessionId,
-        kind: classify(transcriptPath),
-        reason: restarted ? 'boot-changed' : 'host-exited',
-        projectRoot,
-        omcRoot,
-        cwd: typeof record.cwd === 'string' ? record.cwd : projectRoot,
-        transcriptPath,
-        permissionMode: typeof record.permission_mode === 'string' ? record.permission_mode : null,
-        pluginRoot: typeof record.pluginRoot === 'string' ? record.pluginRoot : null,
-        configDir: typeof record.configDir === 'string' ? record.configDir : null,
+      if (!record) continue;
+      const alive = hostAlive(record, lookup);
+      if (alive === true) continue;
+      if (alive === false) seen.add(open.sessionId);
+      judged.push({ open, record, projectRoot, omcRoot, alive });
+    }
+  }
+  return judged;
+}
+
+/** A record that names a host pid and start: its host can be read, so a failed read is unknown, not absent. */
+function namesHost(record: RecoverRecord): boolean {
+  return typeof record.hostPid === 'number' && typeof record.hostStart === 'string';
+}
+
+function candidateOf(session: JudgedSession, bootTime: number): RecoverCandidate {
+  const { record } = session;
+  const transcriptPath = typeof record.transcript_path === 'string' ? record.transcript_path : undefined;
+  const recordedBoot = typeof record.bootTime === 'number' ? record.bootTime : undefined;
+  const restarted = recordedBoot !== undefined && Math.abs(bootTime - recordedBoot) > BOOT_CHANGE_TOLERANCE_SECONDS;
+  return {
+    sessionId: session.open.sessionId,
+    kind: classify(transcriptPath),
+    reason: restarted ? 'boot-changed' : 'host-exited',
+    projectRoot: session.projectRoot,
+    omcRoot: session.omcRoot,
+    cwd: typeof record.cwd === 'string' ? record.cwd : session.projectRoot,
+    transcriptPath,
+    permissionMode: typeof record.permission_mode === 'string' ? record.permission_mode : null,
+    pluginRoot: typeof record.pluginRoot === 'string' ? record.pluginRoot : null,
+    configDir: typeof record.configDir === 'string' ? record.configDir : null,
+  };
+}
+
+/**
+ * Interrupted sessions (a gone host) and unknown ones (a host that cannot be read this time). A host of another machine or pid
+ * namespace is not judged, so it is neither. A session that is unknown in one place and gone in another is only a candidate.
+ */
+export function scanSessions(options: ScanOptions = {}): SessionScan {
+  const bootTime = options.bootTime ?? bootTimeNow();
+  const candidates: RecoverCandidate[] = [];
+  const unknown: UnknownSession[] = [];
+  for (const session of judgeSessions(options)) {
+    if (session.alive === false) {
+      candidates.push(candidateOf(session, bootTime));
+    } else if (namesHost(session.record) && !foreignHost(session.record) && !unknown.some((u) => u.sessionId === session.open.sessionId)) {
+      unknown.push({
+        sessionId: session.open.sessionId,
+        projectRoot: session.projectRoot,
+        cwd: typeof session.record.cwd === 'string' ? session.record.cwd : session.projectRoot,
       });
     }
   }
-  return found;
+  return { candidates, unknown: unknown.filter((u) => !candidates.some((c) => c.sessionId === u.sessionId)) };
+}
+
+export function scanRecoverableSessions(options: ScanOptions = {}): RecoverCandidate[] {
+  return scanSessions(options).candidates;
 }

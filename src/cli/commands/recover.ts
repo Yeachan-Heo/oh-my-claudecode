@@ -15,7 +15,7 @@ import {
   readJsonLinesFile,
   resumeLogPath,
 } from '../../../scripts/lib/session-recover.mjs';
-import { type ProcessLookup, type RecoverCandidate, scanRecoverableSessions } from '../../features/session-recovery/scan.js';
+import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanRecoverableSessions, scanSessions } from '../../features/session-recovery/scan.js';
 import { getDefaultClaudeConfigDir } from '../../utils/config-dir.js';
 import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
 
@@ -52,14 +52,21 @@ function scan(options: ScanSettings): RecoverCandidate[] {
   return scanRecoverableSessions({ globalRoot, bootTime, processInfo: options.processInfo });
 }
 
+function scanAll(options: ScanSettings): SessionScan {
+  const { globalRoot, bootTime } = settings(options);
+  return scanSessions({ globalRoot, bootTime, processInfo: options.processInfo });
+}
+
 export async function recoverListCommand(options: ScanSettings & { json?: boolean } = {}, out: Out = console.log): Promise<number> {
-  const found = scan(options);
+  const { candidates, unknown } = scanAll(options);
   if (options.json) {
-    out(JSON.stringify(found));
+    out(JSON.stringify(candidates));
     return 0;
   }
-  if (found.length === 0) out('no interrupted sessions');
-  for (const candidate of found) out(`${candidate.sessionId}  ${candidate.kind}  ${candidate.reason}  ${candidate.cwd}`);
+  if (candidates.length === 0 && unknown.length === 0) out('no interrupted sessions');
+  for (const candidate of candidates) out(`${candidate.sessionId}  ${candidate.kind}  ${candidate.reason}  ${candidate.cwd}`);
+  // The host of these could not be read this time, so their state is unknown. Neither resume nor auto touches them.
+  for (const session of unknown) out(`${session.sessionId}  unknown  host-unreadable  ${session.cwd}`);
   return 0;
 }
 

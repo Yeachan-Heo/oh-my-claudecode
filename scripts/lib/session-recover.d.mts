@@ -40,3 +40,4 @@ export function processInfo(pid: number): ProcessInfo | null;
 export function isClaudeHost(args: string): boolean;
 export function hostProcess(startPid?: number, lookup?: ProcessLookup): { pid: number; start: string } | null;
 export function hostAlive(record: RecoverRecord | null, lookup?: ProcessLookup): boolean | null;
+export function foreignHost(record: RecoverRecord): boolean;
