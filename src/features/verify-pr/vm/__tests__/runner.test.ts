@@ -1,12 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installFakeTools, makeOrigin, prependPath, prViewJson, setGhRules, type GitOrigin } from '../../__tests__/fakes.js';
 import { prepareRound, type PrepareContext } from '../../prepare.js';
 import { parseVmConfig, type VmConfig } from '../plan.js';
-import { runVmRound } from '../runner.js';
+import { assertOutsideWritableTrees, runVmRound } from '../runner.js';
 import { installFakeVmm, readFakeVmmEnv, readFakeVmmRun, setFakeGuest, withWorktree } from './fakes-vm.js';
 
 const GUEST = fileURLToPath(new URL('../../../../../scripts/verify-pr-vm-guest.py', import.meta.url));
@@ -281,5 +281,65 @@ describe.skipIf(!HAS_PYTHON)('verify-pr VM runner (fake firecracker, real guest 
     await expect(runVmRound({ roundDir, context, config: config({ rootfs: join(otherClone, 'rootfs.ext4') }), scriptPath: scenarioPath }))
       .rejects.toThrow(/VM rootfs lies in/);
     expect(readFakeVmmEnv(binDir)).toBeUndefined();
+  });
+
+  it('refuses a VMM binary that lies in a working tree of the repository, so the PR code cannot swap it', async () => {
+    const wt = join(root, 'wt-vmm');
+    await withWorktree(wt, async () => {
+      installFakeVmm(join(wt, 'bin'));
+      const restoreWt = prependPath(join(wt, 'bin'));
+      try {
+        await expect(runVmRound({ roundDir, context, config: config(), scriptPath: scenarioPath })).rejects.toThrow(/VM VMM lies in/);
+      } finally {
+        restoreWt();
+      }
+    });
+    expect(readFakeVmmEnv(binDir)).toBeUndefined();
+  });
+
+  it('starts the VMM with the real paths of the kernel and rootfs, also when they are reached through symlinks', async () => {
+    symlinkSync(join(root, 'vmlinux'), join(root, 'kernel-link'));
+    symlinkSync(join(root, 'rootfs.ext4'), join(root, 'rootfs-link'));
+    const result = await runVmRound({ roundDir, context, config: config({ kernel: join(root, 'kernel-link'), rootfs: join(root, 'rootfs-link') }), scriptPath: scenarioPath });
+    expect(result.headExit).toBe(3);
+    const run = readFakeVmmRun(binDir);
+    expect(run?.kernel).toBe(realpathSync(join(root, 'vmlinux')));
+    expect(run?.rootfs).toBe(realpathSync(join(root, 'rootfs.ext4')));
+  });
+
+  /** Puts a `git` running `body` first on PATH for one check; returns the restore function. */
+  const fakeGit = (body: string): (() => void) => {
+    const dir = join(root, 'fake-git');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'git'), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    return prependPath(dir);
+  };
+
+  it('skips git only when it reports no repository; any other git failure stops the check with its reason', () => {
+    const file = join(root, 'vmlinux');
+    const restoreNoRepo = fakeGit('echo "fatal: not a git repository (or any of the parent directories): .git" >&2\nexit 128');
+    try {
+      expect(() => assertOutsideWritableTrees('VMM', file, roundDir)).not.toThrow();
+    } finally {
+      restoreNoRepo();
+    }
+    const restoreBroken = fakeGit('echo "fatal: detected dubious ownership in repository" >&2\nexit 128');
+    try {
+      expect(() => assertOutsideWritableTrees('VMM', file, roundDir)).toThrow(/dubious ownership/);
+    } finally {
+      restoreBroken();
+    }
+  });
+
+  it('counts the top level of the repository as a working tree, so a VMM there is refused', () => {
+    const top = join(root, 'top-tree');
+    mkdirSync(top);
+    writeFileSync(join(top, 'vmm.bin'), 'x');
+    const restore = fakeGit(`case "$*" in *--show-toplevel*) echo "${top}" ;; esac`);
+    try {
+      expect(() => assertOutsideWritableTrees('VMM', join(top, 'vmm.bin'), roundDir)).toThrow(/VM VMM lies in/);
+    } finally {
+      restore();
+    }
   });
 });

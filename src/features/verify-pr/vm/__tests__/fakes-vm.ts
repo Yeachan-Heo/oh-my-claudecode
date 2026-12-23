@@ -18,7 +18,7 @@ const args = process.argv.slice(2);
 const config = JSON.parse(fs.readFileSync(args[args.indexOf('--config-file') + 1], 'utf8'));
 const guest = JSON.parse(fs.readFileSync(path.join(dir, 'fake-guest.json'), 'utf8'));
 const uds = config.vsock.uds_path;
-fs.writeFileSync(path.join(dir, 'vmm-run.json'), JSON.stringify({ pid: process.pid, uds: uds }));
+fs.writeFileSync(path.join(dir, 'vmm-run.json'), JSON.stringify({ pid: process.pid, uds: uds, kernel: config['boot-source'].kernel_image_path, rootfs: config.drives[0].path_on_host }));
 function boot() {
   // Each boot gets a fresh work directory, as the guest's tmpfs does; the guest refuses a directory it did not create.
   const work = guest.work + '-' + require('crypto').randomBytes(4).toString('hex');
@@ -58,18 +58,21 @@ export function readFakeVmmEnv(binDir: string): string[] | undefined {
  */
 export async function withWorktree(dir: string, body: () => Promise<void>): Promise<void> {
   execFileSync('git', ['worktree', 'add', '--detach', '-q', dir, 'HEAD'], { stdio: 'ignore' });
+  let failure: unknown;
   try {
     await body();
-  } finally {
-    spawnSync('git', ['worktree', 'remove', '--force', dir], { stdio: 'ignore' });
-    spawnSync('git', ['worktree', 'prune'], { stdio: 'ignore' });
+  } catch (error) {
+    failure = error;
   }
+  const removed = spawnSync('git', ['worktree', 'remove', '--force', dir], { stdio: 'ignore' });
+  if (removed.status !== 0) throw new Error(`git worktree remove --force ${dir} failed with status ${removed.status}; the test worktree is left in the repository`);
+  if (failure !== undefined) throw failure;
 }
 
-/** The pid of the fake VMM and the socket base it was given; undefined when it was never started. */
-export function readFakeVmmRun(binDir: string): { pid: number; uds: string } | undefined {
+/** The pid of the fake VMM, the socket base it was given, and the kernel and rootfs paths in its config; undefined when it was never started. */
+export function readFakeVmmRun(binDir: string): { pid: number; uds: string; kernel: string; rootfs: string } | undefined {
   try {
-    return JSON.parse(readFileSync(join(binDir, 'vmm-run.json'), 'utf8')) as { pid: number; uds: string };
+    return JSON.parse(readFileSync(join(binDir, 'vmm-run.json'), 'utf8')) as { pid: number; uds: string; kernel: string; rootfs: string };
   } catch {
     return undefined;
   }

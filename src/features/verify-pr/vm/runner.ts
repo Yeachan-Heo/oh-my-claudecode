@@ -154,22 +154,40 @@ function resolveBinary(config: VmConfig): string {
   throw new Error(`${config.vmm} is not an executable in an absolute PATH entry`);
 }
 
+/** git's message outside any repository: the one failure that leaves no working tree to protect. */
+const NOT_A_REPOSITORY = /not a git repository/;
+/** A listing of a large repository runs to megabytes; execFileSync's 1 MiB default would fail the round on it. */
+const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+
+/** Runs one git command for the working-tree check. Outside a repository it returns undefined; any other failure throws with git's reason. */
+function gitForTrees(args: string[]): string | undefined {
+  const result = spawnSync('git', args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: GIT_MAX_BUFFER_BYTES,
+    env: { ...process.env, LC_ALL: 'C' },
+    windowsHide: true,
+  });
+  if (result.status === 0) return result.stdout;
+  if (result.error === undefined && NOT_A_REPOSITORY.test(result.stderr)) return undefined;
+  const reason = result.error?.message ?? (result.stderr.trim() || `exit status ${result.status}`);
+  throw new Error(`git ${args.join(' ')} failed, so the working trees of this repository cannot be checked: ${reason}`);
+}
+
 /**
  * The real trees the PR code can write to: the rounds directory (each round and its clone sit there, so another round's
- * clone is covered too), and every working tree of the repository this process runs in. A listed tree that no longer
- * exists cannot be written, so it is skipped.
+ * clone is covered too), and every working tree of the repository this process runs in, including the top level, which
+ * a repository with a separate git directory keeps apart from its listed worktrees. A listed tree that no longer exists
+ * cannot be written, so it is skipped.
  */
 function writableTrees(roundDir: string): string[] {
   const trees = [dirname(realpathSync(roundDir))];
-  let listing = '';
-  try {
-    listing = execFileSync('git', ['worktree', 'list', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
-  } catch {
-    // Not inside a git repository: there is no working tree to protect.
-  }
-  for (const line of listing.split('\n')) {
-    const tree = line.startsWith('worktree ') ? line.slice('worktree '.length) : undefined;
-    if (tree !== undefined && existsSync(tree)) trees.push(realpathSync(tree));
+  const listing = gitForTrees(['worktree', 'list', '--porcelain']);
+  if (listing === undefined) return trees;
+  const toplevel = gitForTrees(['rev-parse', '--show-toplevel'])?.trim();
+  const listed = listing.split('\n').filter((line) => line.startsWith('worktree ')).map((line) => line.slice('worktree '.length));
+  for (const tree of toplevel ? [toplevel, ...listed] : listed) {
+    if (existsSync(tree)) trees.push(realpathSync(tree));
   }
   return trees;
 }
