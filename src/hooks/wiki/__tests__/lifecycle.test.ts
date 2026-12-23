@@ -289,6 +289,101 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(JSON.parse(fs.readFileSync(wikiPath('.receipts/req-correct-undo-end.json'), 'utf-8')).undoneBy).toBe('req-undo-end');
   });
 
+  // The replacement of an interrupted correct, written as the interrupted run left it.
+  function leftReplacement(extra: Record<string, unknown> = {}, content = 'new text'): void {
+    writePage(tempDir, {
+      filename: 'auth-v2.md',
+      frontmatter: {
+        title: 'Auth v2',
+        tags: ['memory'],
+        created: T0,
+        updated: T0,
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+        supersedes: ['auth.md'],
+        ...extra,
+      },
+      content: `\n# Auth v2\n\n${content}\n`,
+    });
+  }
+
+  const resumeInput = {
+    action: 'correct' as const,
+    page: 'auth.md',
+    title: 'Auth v2',
+    content: 'new text',
+    expectedRevision: 1,
+    requestId: 'req-correct-guard',
+    reason: 'fixed the flow',
+  };
+
+  it('does not finish an interrupted correct when the original was revised after the interruption', () => {
+    seed('auth.md', 'Auth', 'old text');
+    leftReplacement();
+    const page = readPage(tempDir, 'auth.md')!;
+    writePage(tempDir, { ...page, content: '\n# Auth\n\nedited after the interruption\n' });
+
+    expect(() => runWikiLifecycle(tempDir, resumeInput)).toThrow(/revision_mismatch/);
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.lifecycle).toBeUndefined();
+  });
+
+  it('does not finish an interrupted correct when its replacement was withdrawn after the interruption', () => {
+    seed('auth.md', 'Auth', 'old text');
+    leftReplacement({ lifecycle: 'withdrawn' });
+
+    expect(() => runWikiLifecycle(tempDir, resumeInput)).toThrow(/auth-v2\.md is withdrawn, not active/);
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.lifecycle).toBeUndefined();
+  });
+
+  it('does not finish an interrupted correct for a request with other tags', () => {
+    seed('auth.md', 'Auth', 'old text');
+    leftReplacement();
+
+    expect(() => runWikiLifecycle(tempDir, { ...resumeInput, tags: ['other'] })).toThrow(/a page already exists: auth-v2\.md/);
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.lifecycle).toBeUndefined();
+  });
+
+  it('refuses a correct onto another page of the replacement title that supersedes the original with other content', () => {
+    seed('auth.md', 'Auth', 'old text');
+    leftReplacement({}, 'other text');
+
+    expect(() => runWikiLifecycle(tempDir, resumeInput)).toThrow(/a page already exists: auth-v2\.md/);
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.lifecycle).toBeUndefined();
+  });
+
+  it('refuses a correct onto another page of the replacement title with the same content and no supersedes', () => {
+    seed('auth.md', 'Auth', 'old text');
+    writePage(tempDir, {
+      filename: 'auth-v2.md',
+      frontmatter: {
+        title: 'Auth v2',
+        tags: ['memory'],
+        created: T0,
+        updated: T0,
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\n# Auth v2\n\nnew text\n',
+    });
+
+    expect(() => runWikiLifecycle(tempDir, resumeInput)).toThrow(/a page already exists: auth-v2\.md/);
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.lifecycle).toBeUndefined();
+  });
+
+  it('refuses a second request with the title and content of a finished correct as superseded, not active', () => {
+    seed('auth.md', 'Auth', 'old text');
+    runWikiLifecycle(tempDir, { ...resumeInput, requestId: 'req-correct-first' });
+
+    expect(() => runWikiLifecycle(tempDir, { ...resumeInput, requestId: 'req-correct-second' })).toThrow(/auth\.md is superseded, not active/);
+    expect(listPages(tempDir).sort()).toEqual(['auth-v2.md', 'auth.md']);
+  });
+
   it('carries to the replacement the relations whose quote the new content still holds', () => {
     seed('billing.md', 'Billing', 'Billing text.');
     seed('auth.md', 'Auth', 'Billing is kept. Login is old.', {

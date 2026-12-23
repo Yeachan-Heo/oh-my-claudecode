@@ -184,10 +184,20 @@ function writeTracked(root: string, page: WikiPage, requestId: string, op: strin
   effects.push(effect);
 }
 
-/** A replacement an interrupted correct left behind: it supersedes the page and holds the content the request gives. */
-function isInterruptedReplacement(replacement: WikiPage, original: WikiPage, content: string): boolean {
+/**
+ * A replacement an interrupted correct left behind: it supersedes the page and holds the content, tags and category the
+ * request gives. A request that gives other tags or category does not finish it.
+ */
+function isInterruptedReplacement(
+  replacement: WikiPage,
+  original: WikiPage,
+  request: Extract<WikiLifecycleInput, { action: 'correct' }>,
+  content: string,
+): boolean {
   const supersedes = replacement.frontmatter.supersedes ?? [];
-  return supersedes.length === 1 && supersedes[0] === original.filename && replacement.content.trim() === content.trim();
+  return supersedes.length === 1 && supersedes[0] === original.filename && replacement.content.trim() === content.trim()
+    && (request.tags === undefined || canonical(request.tags) === canonical(replacement.frontmatter.tags))
+    && (request.category === undefined || request.category === replacement.frontmatter.category);
 }
 
 /** True when the page's last write superseded it for this request, so the interrupted correct got that far. */
@@ -206,19 +216,24 @@ function finishCorrect(
   root: string,
   original: WikiPage,
   replacement: WikiPage,
+  request: Extract<WikiLifecycleInput, { action: 'correct' }>,
   requestId: string,
-  reason: string,
   effects: WikiLifecycleEffect[],
 ): void {
-  effects.push({
+  const created: WikiLifecycleEffect = {
     kind: 'create',
     filename: replacement.filename,
     sha256After: sha256Hex(readFileSync(join(getWikiDir(root), replacement.filename))),
-  });
+  };
   if (isActivePage(original)) {
-    writeTracked(root, supersededPage(original, replacement.filename, replacement.frontmatter.created, reason), requestId, 'correct', effects);
+    // The original is still served, so the revision the request named and the replacement's state must still hold.
+    requireRevision(original, request.expectedRevision);
+    requireActive(replacement);
+    effects.push(created);
+    writeTracked(root, supersededPage(original, replacement.filename, replacement.frontmatter.created, request.reason), requestId, 'correct', effects);
     return;
   }
+  effects.push(created);
   // The interrupted run wrote the superseded version last, so only its receipt is missing.
   if (!supersededByRequest(root, original, replacement.filename, requestId)) requireActive(original);
   const revisionAfter = original.frontmatter.revision ?? 1;
@@ -245,8 +260,8 @@ function correct(
   const filename = resolvePageFilename(root, request.title);
   const existing = filename === original.filename ? null : readPage(root, filename);
   const content = `\n# ${request.title}\n\n${request.content}\n`;
-  if (existing && isInterruptedReplacement(existing, original, content)) {
-    finishCorrect(root, original, existing, requestId, request.reason, effects);
+  if (existing && isInterruptedReplacement(existing, original, request, content)) {
+    finishCorrect(root, original, existing, request, requestId, effects);
     return;
   }
   requireActive(original);
