@@ -18,7 +18,11 @@ import { classifyDelegateTool, DELEGATE_CONFIG_RELATIVE_PATH, findDelegateConfig
 import { appendRegularFile } from './regular-file.mjs';
 import { walkKernelPath, WRITE_TOOLS } from './kernel-path.mjs';
 import { resolveJevLogMaxBytes, rotateJevLog } from '../jev-resolve.mjs';
-import { parseOcPath } from '../../dist/tools/oc-path/oc-path.js';
+// The oc_path parser comes from the built dist/ tree, which may be missing (a source checkout or an install without the build).
+// The guard then still runs and refuses oc_path set without dryRun true, since it cannot tell whether that call writes the delegate
+// file. The failed import stays here, so the hook's import of this module never fails on it.
+const ocPathModule = await import('../../dist/tools/oc-path/oc-path.js').catch(() => null);
+const parseOcPath = typeof ocPathModule?.parseOcPath === 'function' ? ocPathModule.parseOcPath : null;
 
 const LEVEL_1_SEND_REASON = '[DELEGATE] level 1 allows read and draft only';
 const JOURNALED_CLASSES = new Set(['send', 'draft', 'admin', 'hardBlock']);
@@ -28,7 +32,10 @@ const DELEGATE_FILE_SUFFIX = (sep + DELEGATE_CONFIG_RELATIVE_PATH).toLowerCase()
 const OC_PATH_TOOL = /(^|__)oc_path$/;
 const AST_GREP_REPLACE_TOOL = /(^|__)ast_grep_replace$/;
 const LSP_REPLACE_SYMBOL_TOOL = /(^|__)lsp_replace_symbol$/;
+const LSP_RENAME_TOOL = /(^|__)lsp_rename$/;
 const DELEGATE_FILE_REASON = '[DELEGATE] the delegate file .omc/delegate.jsonc is changed outside the session only. A shell command that names it is refused too, even to read it: read the file with the Read tool.';
+
+const OC_PATH_PARSER_MISSING_REASON = '[DELEGATE] oc_path set without dryRun true is refused: the oc_path parser is not built (dist/tools/oc-path/oc-path.js is missing), so the guard cannot tell whether the call writes the delegate file. Build the package, or preview with dryRun true.';
 
 // A write tool aimed at the delegate file, or a shell tool (Bash, Monitor, PowerShell) whose command names it, in any case: the file
 // is changed outside the session only. A write target is refused when the path as written ends in .omc/delegate.jsonc, when the
@@ -43,6 +50,10 @@ const DELEGATE_FILE_REASON = '[DELEGATE] the delegate file .omc/delegate.jsonc i
 // read with the parser the tool uses (parseOcPath), and an address that does not parse writes nothing. ast_grep_replace previews
 // unless dryRun is false (src/tools/ast-tools.ts: dryRun defaults to true) and writes the path it is given. lsp_replace_symbol
 // writes its file (it refuses unless OMC_LSP_APPLY=1, which the hook does not read).
+// lsp_rename writes the files its edit names when apply is true (the same gate, not read by the hook): its file argument is the
+// target, and the other files the server returns are not followed.
+// The oc_path branch reads parseOcPath; without the parser the call is refused before this runs (delegateGuardDenial), and a
+// failed read yields no target.
 function namedWriteTargets(toolName, input, cwd) {
   if (OC_PATH_TOOL.test(toolName)) {
     if (input.action !== 'set' || input.dryRun === true || typeof input.address !== 'string') return [];
@@ -57,6 +68,7 @@ function namedWriteTargets(toolName, input, cwd) {
     return typeof input.path === 'string' ? [resolve(cwd, input.path)] : [];
   }
   if (LSP_REPLACE_SYMBOL_TOOL.test(toolName)) return typeof input.file === 'string' ? [resolve(cwd, input.file)] : [];
+  if (LSP_RENAME_TOOL.test(toolName)) return input.apply && typeof input.file === 'string' ? [resolve(cwd, input.file)] : [];
   return [];
 }
 
@@ -109,6 +121,8 @@ function journal({ stateDir, env, now, data, toolName, klass, level, decision })
  * holds the journal; `writeTargets` are the absolute paths the call writes, when the hook knows them.
  */
 export function delegateGuardDenial(toolName, data, { cwd, stateDir, env = {}, now = new Date(), writeTargets = [] }) {
+  const input = data?.tool_input ?? data?.toolInput ?? {};
+  if (parseOcPath === null && OC_PATH_TOOL.test(toolName) && input.action === 'set' && input.dryRun !== true) return OC_PATH_PARSER_MISSING_REASON;
   if (namesDelegateFile(toolName, data, cwd, writeTargets)) return DELEGATE_FILE_REASON;
   let loaded;
   try {

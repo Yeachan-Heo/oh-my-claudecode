@@ -4,12 +4,12 @@
  * scripts/lib/delegate-guard.mjs; the hook test runs scripts/pre-tool-enforcer.mjs as Claude Code does.
  */
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { delegateGuardDenial } from '../../scripts/lib/delegate-guard.mjs';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -152,9 +152,9 @@ describe('delegate audit journal (sub-step 3)', () => {
 });
 
 describe('delegate guard in the PreToolUse hook (sub-step 2)', () => {
-  function runHook(project, input, env = {}, cwd = project.cwd) {
+  function runHook(project, input, env = {}, cwd = project.cwd, root = ROOT) {
     return new Promise((resolve, reject) => {
-      const child = execFile(process.execPath, [join(ROOT, 'scripts', 'pre-tool-enforcer.mjs')], {
+      const child = execFile(process.execPath, [join(root, 'scripts', 'pre-tool-enforcer.mjs')], {
         cwd,
         encoding: 'utf8',
         timeout: 60_000,
@@ -294,6 +294,61 @@ describe('delegate guard in the PreToolUse hook (sub-step 2)', () => {
       permissionDecisionReason: expect.stringContaining('[DELEGATE] level 1 allows read and draft only'),
     });
   });
+
+  describe('without the built dist/ (the oc_path parser is missing)', () => {
+    // scripts/ is copied with no dist/ beside it: the guard's import of the oc_path parser fails there.
+    let copyRoot;
+    beforeAll(() => {
+      copyRoot = mkdtempSync(join(tmpdir(), 'delegate-hook-nodist-'));
+      CLEANUPS.push(copyRoot);
+      cpSync(join(ROOT, 'scripts'), join(copyRoot, 'scripts'), { recursive: true });
+    });
+    const hook = (project, input) => runHook(project, input, {}, project.cwd, copyRoot);
+
+    it('denies send on level 1 through the hook output', async () => {
+      const project = makeProject({ level: 1, tools: TOOLS });
+      const output = await hook(project, { tool_name: 'mcp__gmail__send_message', tool_input: { body: 'x' } });
+      expect(output.hookSpecificOutput).toMatchObject({
+        permissionDecision: 'deny',
+        permissionDecisionReason: expect.stringContaining('[DELEGATE] level 1 allows read and draft only'),
+      });
+    });
+
+    it('denies Write to the delegate file and lets a write to another file through', async () => {
+      const project = makeProject({ level: 3, tools: TOOLS });
+      const denied = await hook(project, { tool_name: 'Write', tool_input: { file_path: join(project.cwd, '.omc', 'delegate.jsonc'), content: '{}' } });
+      expect(denied.hookSpecificOutput).toMatchObject({
+        permissionDecision: 'deny',
+        permissionDecisionReason: expect.stringContaining('changed outside the session only'),
+      });
+      const other = await hook(project, { tool_name: 'Write', tool_input: { file_path: join(project.cwd, 'notes.md'), content: 'x' } });
+      expect(other.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    });
+
+    it('denies lsp_rename with apply on the delegate file and passes its preview', async () => {
+      const project = makeProject({ level: 3, tools: TOOLS });
+      const rename = { file: '.omc/delegate.jsonc', line: 1, character: 2, newName: 'lvl' };
+      const denied = await hook(project, { tool_name: 'mcp__t__lsp_rename', tool_input: { ...rename, apply: true } });
+      expect(denied.hookSpecificOutput).toMatchObject({
+        permissionDecision: 'deny',
+        permissionDecisionReason: expect.stringContaining('changed outside the session only'),
+      });
+      const preview = await hook(project, { tool_name: 'mcp__t__lsp_rename', tool_input: rename });
+      expect(preview.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    });
+
+    it('denies oc_path set without dryRun and passes its dryRun preview', async () => {
+      const project = makeProject({ level: 3, tools: TOOLS });
+      const set = { action: 'set', address: 'oc://"config.jsonc"/level', value: '1' };
+      const denied = await hook(project, { tool_name: 'mcp__t__oc_path', tool_input: set });
+      expect(denied.hookSpecificOutput).toMatchObject({
+        permissionDecision: 'deny',
+        permissionDecisionReason: expect.stringContaining('oc_path parser is not built'),
+      });
+      const preview = await hook(project, { tool_name: 'mcp__t__oc_path', tool_input: { ...set, dryRun: true } });
+      expect(preview.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    });
+  });
 });
 
 describe('delegate file lookup and self-protection', () => {
@@ -355,6 +410,20 @@ describe('delegate file lookup and self-protection', () => {
   it('lets a plain Bash command through', () => {
     const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
     expect(delegateGuardDenial('Bash', { tool_input: { command: 'git status' } }, options(project))).toBeNull();
+  });
+
+  it('refuses lsp_rename with apply on the delegate file, by its file argument, and passes its preview', () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+    const rename = { file: '.omc/delegate.jsonc', line: 1, character: 2, newName: 'lvl' };
+    expect(delegateGuardDenial('mcp__t__lsp_rename', { tool_input: { ...rename, apply: true } }, options(project))).toContain('changed outside the session only');
+    expect(delegateGuardDenial('mcp__t__lsp_rename', { tool_input: { ...rename, apply: false } }, options(project))).toBeNull();
+    expect(delegateGuardDenial('mcp__t__lsp_rename', { tool_input: rename }, options(project))).toBeNull();
+  });
+
+  it('lets lsp_rename with apply on another file through', () => {
+    const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
+    const rename = { file: 'src/a.ts', line: 1, character: 2, newName: 'b', apply: true };
+    expect(delegateGuardDenial('mcp__t__lsp_rename', { tool_input: rename }, options(project))).toBeNull();
   });
 
   it('leaves writes to other files alone', () => {
