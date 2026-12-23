@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { trackTempFile } from '../../../scripts/lib/temp-tracker.mjs';
 import { runTmpCommand } from '../commands/tmp.js';
 
@@ -20,6 +20,9 @@ function makeFile(name: string): string {
 }
 
 beforeEach(() => {
+  // The state root is <project>/.omc only without a global state dir: a shell that sets one must not move the state.
+  vi.stubEnv('OMC_STATE_DIR', '');
+  vi.stubEnv('OMC_DISABLE_MULTIREPO', '');
   root = mkdtempSync(join(tmpdir(), 'omc-tmp-command-'));
   project = join(root, 'project');
   mkdirSync(project, { recursive: true });
@@ -29,6 +32,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 });
 

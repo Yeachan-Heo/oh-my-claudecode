@@ -575,6 +575,23 @@ describe("team.roleRouting (Option E)", () => {
     }
   });
 
+  it("drops the user's account of a role that the active model profile moves to another provider", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-profile-moved-"));
+    try {
+      writeAccountLayers(tempDir, { provider: "codex" });
+      writeFileSync(
+        join(tempDir, ".claude", "omc.jsonc"),
+        JSON.stringify({
+          activeModelProfile: "alt",
+          modelProfiles: { alt: { team: { roleRouting: { critic: { provider: "gemini" } } } } },
+        }),
+      );
+      expect(loadConfig().team?.roleRouting?.critic).toEqual({ provider: "gemini" });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the user's account of a role that the project leaves on the same provider", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "omc-team-account-kept-"));
     try {
