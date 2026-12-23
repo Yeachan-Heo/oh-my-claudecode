@@ -222,7 +222,6 @@ describe('Builtin Skills', () => {
         'minimal-prose-discipline',
         'mobile-qa',
         'migrate-config',
-        'migrate-config',
         'models',
         'moonshot',
         'native-first',
