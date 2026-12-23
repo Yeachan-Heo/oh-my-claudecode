@@ -80,6 +80,15 @@ describe('the store is out of reach of the MCP file, patch and folder tools', ()
     expect(denial('text_read', { path: 'link.json' })).not.toBeNull();
   });
 
+  it.skipIf(process.platform === 'win32')('refuses a new file under a link to the store folder, and under a dangling link into it', () => {
+    symlinkSync(dir, join(project, 'to-store'));
+    symlinkSync(join(dir, 'later'), join(project, 'dangling'));
+    expect(denial('Write', { file_path: 'to-store/new.json' })).not.toBeNull();
+    expect(denial('text_edit', { path: 'to-store/new.json' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'dangling' })).not.toBeNull();
+    expect(denial('Write', { file_path: 'fresh.txt' })).toBeNull();
+  });
+
   it.each(['apply_patch', 'mcp__t__apply_patch', 'mcp__plugin_oh-my-claudecode_t__apply_patch'])('refuses %s when one of its files is the store file', (tool) => {
     const patch = (...lines: string[]) => ({ input: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') });
     expect(denial(tool, patch('*** Update File: ../omc/secrets/store.json', '@@', '-x', '+y'))).not.toBeNull();

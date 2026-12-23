@@ -12,7 +12,7 @@ import { readChatTasks, activeTasks, selectedChatTask } from "../chat-tasks.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 
-// One fake Telegram endpoint: getUpdates returns the queued updates once, sendMessage is accepted.
+// One fake Telegram endpoint: getMe returns the bot @omc_bot, getUpdates returns the queued updates once, sendMessage is accepted.
 const telegram = vi.hoisted(() => ({ updates: [] as unknown[], written: [] as string[] }));
 const tmux = vi.hoisted(() => ({ panes: [] as Array<{ id: string; server: string }> }));
 const sandbox = vi.hoisted(() => ({ root: `${process.env.TMPDIR ?? "/tmp"}/omc-chat-sessions-${process.pid}` }));
@@ -38,8 +38,12 @@ vi.mock("https", async () => {
           res.statusCode = 200;
           res.resume = () => {};
           callback(res);
-          const isUpdates = String(options.path).includes("/getUpdates");
-          const body = isUpdates ? { ok: true, result: telegram.updates.splice(0) } : { ok: true, result: {} };
+          const requestPath = String(options.path);
+          const body = requestPath.includes("/getUpdates")
+            ? { ok: true, result: telegram.updates.splice(0) }
+            : requestPath.endsWith("/getMe")
+              ? { ok: true, result: { id: 999, is_bot: true, first_name: "OMC", username: "omc_bot" } }
+              : { ok: true, result: {} };
           res.emit("data", Buffer.from(JSON.stringify(body)));
           res.emit("end");
         });

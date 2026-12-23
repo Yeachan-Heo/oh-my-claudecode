@@ -7,9 +7,9 @@
 // the model wrote it. A 1Password item is read the same way, but its policy is checked first and every decision is audited
 // (secret-audit.mjs).
 
-import { realpathSync } from 'node:fs';
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { recordAudit } from './secret-audit.mjs';
 import { grantActive, issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
 import { patchTargetsOf, patchWriterRoot } from './patch-targets.mjs';
@@ -331,14 +331,54 @@ function commandWordForms(command) {
   ];
 }
 
-// An absolute path of a tool argument: `~` expanded, relative paths taken from the session directory, symbolic links followed.
+// The links a path may pass through before the walk in realPathOf gives up: a loop cannot be written through, so the path stands.
+const MAX_SYMLINK_HOPS = 40;
+
+// An absolute path of a tool argument: `~` expanded, relative paths taken from the session directory, symbolic links followed. A
+// path that does not exist yet is resolved at its deepest existing part, so a write to it through a link lands where it lands.
 function canonical(path, base) {
   const expanded = path === '~' || path.startsWith('~/') ? resolve(homedir(), path.slice(2)) : path;
-  const absolute = resolve(base, expanded);
+  return realPathOf(resolve(base, expanded), 0);
+}
+
+// The longest existing prefix of an absolute path with its symbolic links resolved, plus the missing rest. A dangling link is followed
+// to its target: a write through it creates the target. The same walk as realPathOf in browser-profiles.mjs, which this hook does not
+// import (that module brings in the browser code, and is not one of the standalone hook libraries).
+function realPathOf(path, hops) {
+  let existing = path;
+  const rest = [];
+  while (!entryExists(existing)) {
+    const parent = dirname(existing);
+    if (parent === existing) break;
+    rest.unshift(basename(existing));
+    existing = parent;
+  }
   try {
-    return realpathSync(absolute);
+    return join(realpathSync(existing), ...rest);
   } catch {
-    return absolute;
+    const link = readLinkOrNull(existing);
+    if (link !== null && hops < MAX_SYMLINK_HOPS) {
+      const parent = realPathOf(dirname(existing), hops + 1);
+      return realPathOf(resolve(parent, link, ...rest), hops + 1);
+    }
+    return join(existing, ...rest);
+  }
+}
+
+function entryExists(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readLinkOrNull(path) {
+  try {
+    return readlinkSync(path);
+  } catch {
+    return null;
   }
 }
 

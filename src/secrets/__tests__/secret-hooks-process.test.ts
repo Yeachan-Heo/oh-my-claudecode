@@ -14,6 +14,7 @@ import * as store from '../../../scripts/lib/secret-store.mjs';
 const VALUE = 'SEKRET-PROCES-5d1c0b7e';
 const POST = join(import.meta.dirname, '../../../scripts/post-tool-verifier.mjs');
 const FAILURE = join(import.meta.dirname, '../../../scripts/post-tool-use-failure.mjs');
+const IS_WINDOWS = process.platform === 'win32';
 
 let home: string;
 
