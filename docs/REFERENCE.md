@@ -881,6 +881,7 @@ omc plan attest --checkbox-only        # tick changes of "- [ ]" / "- [x]" keep 
 omc plan attest --show                 # status of the default plan: none | match | changed
 omc plan attest --show --target root   # status of the legacy brief
 omc plan attest --clear --target <plan-id>
+omc plan attest path/to/prd.md --clear  # removes the registry entry of an explicit file
 ```
 
 Records the file's current text as its attested version in the project's plan attestation registry (`state/plan-attest.json` under the OMC state root). The record is a local hash, not a human approval.
@@ -891,7 +892,7 @@ Records the file's current text as its attested version in the project's plan at
 - `--target root` selects `.omc/ultragoal/brief.md`; `--target <plan-id>` selects `.omc/ultragoal/plans/<plan-id>/brief.md`. An unknown id exits 2 and changes nothing. `--target` and a file path are mutually exclusive.
 - Usage and selector errors exit 2; other errors exit 1. With several PRDs and no file or `--target`, the command exits 2 and lists them.
 
-The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)).
+The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)). An attested plan whose file is deleted or moved gets one note per session that says the attested plan is gone; its registry entry stays in `state/plan-attest.json` until `omc plan attest <file> --clear` removes it.
 
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 
