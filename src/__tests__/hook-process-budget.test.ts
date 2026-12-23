@@ -48,7 +48,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 6,
-  PreToolUse: 4,
+  PreToolUse: 5,
   PermissionRequest: 1,
   PostToolUse: 5, // the three Worker hooks plus media-wake.mjs, which runs as a spawned child (2 on Linux)
   PostToolUseFailure: 2,
@@ -64,7 +64,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 9,
-  PreToolUse: 5,
+  PreToolUse: 6,
   PermissionRequest: 1,
   PostToolUse: 6, // the three Worker hooks plus media-wake.mjs behind the supervisor (3 on Windows)
   PostToolUseFailure: 3,
