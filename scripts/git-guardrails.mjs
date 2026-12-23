@@ -569,7 +569,7 @@ function commandStart(tokens) {
     if (!spec) return { executable, index, xargs, text, replace };
     if (spec.parallel) return { executable: PARALLEL, index: index + 1, text };
     // The words of a scanned wrapper are read by scanLabel. Under xargs its words can be the input: the command it runs is not known.
-    if (spec.scan) return xargs ? { executable: 'xargs', index, label: XARGS_LABEL } : { executable: SCANNED, index: index + 1, text };
+    if (spec.scan) return xargs ? { executable: 'xargs', index, label: XARGS_LABEL } : { executable: SCANNED, index: index + 1, text, scanner: executable };
     if (spec.input) xargs = true;
     else if (xargs) wrapped = true;
     const skipped = skipWrapper(tokens, index, executable, spec);
@@ -1571,20 +1571,40 @@ function ghPrAction(tokens) {
   return tokens[pr] === 'pr' ? (tokens[skipOptions(pr + 1)] ?? null) : null;
 }
 
+// The group of gh (pr, issue, api, ...): the first word after gh and its options. Null when the command is not gh.
+function ghGroup(tokens) {
+  const command = commandStart(tokens);
+  if (!command || (command.executable !== 'gh' && command.executable !== 'gh.exe')) return null;
+  let index = command.index + 1;
+  while (index < tokens.length && tokens[index].startsWith('-')) index += GH_VALUE_OPTIONS.has(tokens[index]) ? 2 : 1;
+  return tokens[index] ?? null;
+}
+
 function isGhPrMerge(tokens) {
   return ghPrAction(tokens) === 'merge';
 }
 
 // The git subcommands that move HEAD. checkout and reset that name paths do not: a `--` before them, or two operands for reset (reset HEAD file).
-const HEAD_MOVES = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'am', 'pull', 'reset', 'checkout', 'switch']);
+// update-ref and fast-import write refs; symbolic-ref moves HEAD when it sets or deletes a ref, and only reads it with one name (symbolic-ref --short HEAD);
+// fetch moves the branch HEAD names only with --update-head-ok.
+const HEAD_MOVES = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'am', 'pull', 'reset', 'checkout', 'switch', 'update-ref', 'fast-import', 'symbolic-ref']);
+// The fetch words that move the branch HEAD names: --update-head-ok (-u), its long form and any prefix git reads it by (--update-head, from --update-h on),
+// and -u in a cluster of short options (-fu). --no-update-head-ok does not.
+function fetchMovesHead(word) {
+  return /^-[^-]*u/.test(word) || (word.startsWith('--update-h') && '--update-head-ok'.startsWith(word));
+}
+
 function movesHead(tokens) {
   if (ghPrAction(tokens) === 'checkout') return true;
   const command = commandStart(tokens);
   if (command?.executable !== 'git') return false;
   const invocation = gitInvocation(tokens);
-  if (!invocation || invocation.label || !HEAD_MOVES.has(invocation.subcommand)) return false;
+  if (!invocation || invocation.label) return false;
   const { subcommand, args } = invocation;
+  if (subcommand === 'fetch') return args.some(fetchMovesHead);
+  if (!HEAD_MOVES.has(subcommand)) return false;
   if ((subcommand === 'checkout' || subcommand === 'reset') && args.includes('--')) return false;
+  if (subcommand === 'symbolic-ref') return args.includes('-d') || args.includes('--delete') || args.filter((word) => !word.startsWith('-')).length >= 2;
   return !(subcommand === 'reset' && args.filter((word) => !word.startsWith('-')).length >= 2);
 }
 
@@ -1844,6 +1864,40 @@ function chdirWrapped(tokens) {
 
 // The $( and backtick forms of a substitution, in a word of the command line or in the text of a word.
 const SUBSTITUTED_TEXT = /\$\(|`/;
+// A parameter expansion as substitutedStage reads a word: the text as written (wordValue keeps it), a $ that does not open a substitution ($x, ${x}, $1).
+// A $ in single quotes matches too: that refusal is an unread target, never a claim that the word runs.
+const PARAMETER_TEXT = /\$(?!\()/;
+// A whole $( ) substitution of echo with at most one plain word, or of printf with one: the guard reads its result, the word (or '' for echo alone).
+const READABLE_SUBSTITUTION = /^\$\((?:\s*echo(?:\s+([A-Za-z0-9_][\w./-]*))?|\s*printf\s+([A-Za-z0-9_][\w./-]*))?\s*\)$/;
+// The result of a substitution the guard reads (READABLE_SUBSTITUTION), or null for any other text: it may run several commands or give a result not known.
+function substitutionResult(text) {
+  const match = READABLE_SUBSTITUTION.exec(text);
+  return match === null ? null : (match[1] ?? match[2] ?? '');
+}
+// The last segment of a program word (after the last / or \) ends in a variable, or in git or gh: only such a program makes its push or merge a hit.
+const PROGRAM_NAME_END = /(git|gh)(\.exe)?$/i;
+// The push or merge that stands in the subcommand position of a call whose program holds a parameter ($P/git push, "$P/git" --no-pager push,
+// $g -C dir push, $g -c k=v merge x, $P pr merge, "$P/gh" pr $(echo merge) 7). A program that ends in git is read as git: its subcommand is the word after
+// the global options of git, as gitInvocation reads them. A program that ends in gh is read as gh: its action is the word after pr (ghPrAction). A variable
+// program may be either, so the words after it are read both ways: as the words of a git call (gitInvocation, the same option list) and as the words of a
+// gh call (ghPrAction). A substitution of echo that names merge is read as merge. Null for any other word (find "$DIR" -name push, "$PY" x.py merge,
+// "$PY" -m pytest push) and for a program that is neither a variable nor ends in git or gh.
+function programParameterHit(words, command) {
+  const name = words[command.index].split(/[\\/]/).pop();
+  if (!PARAMETER_TEXT.test(name) && !PROGRAM_NAME_END.test(name)) return null;
+  if (command.executable === 'gh' || command.executable === 'gh.exe') return ghPrAction(words) === 'merge' ? 'merge' : null;
+  if (command.executable === 'git') {
+    const invocation = gitInvocation(words);
+    const subcommand = invocation && !invocation.label ? invocation.subcommand : null;
+    return subcommand === 'push' || subcommand === 'merge' ? subcommand : null;
+  }
+  const rest = words.slice(command.index + 1);
+  const invocation = gitInvocation(['git', ...rest]);
+  const subcommand = invocation && !invocation.label ? invocation.subcommand : null;
+  if (subcommand === 'push' || subcommand === 'merge') return subcommand;
+  const action = ghPrAction(['gh', ...rest]);
+  return action === 'merge' || (action !== null && SUBSTITUTED_TEXT.test(action) && /\bmerge\b/.test(action)) ? 'merge' : null;
+}
 // True when words name a push argument: a separate word equal to push, also after an option (`git --no-pager push`, `git -p push`). The guard does not know
 // which options take a value, so `--event push` and `--grep push` count too: the refusal is an unread target, not a claim that they push. `src/push.test.ts`
 // and `--no-push` are other words and do not count.
@@ -1857,15 +1911,120 @@ function namesPushArgument(words) {
 function substitutedStage(words) {
   const at = skipPrefix(words, 0);
   if (at >= words.length) return null;
+  // A parameter in the program of a call (the command word after its wrappers, or a command that find -exec runs): what runs is unread. A push or merge
+  // in its subcommand position is a hit (programParameterHit); any other call goes on to the subcommand rules below.
+  // The copies of the -exec commands are over the scan budget: what they run is not read, so the call is refused as an unread push.
+  const runs = execCommands(words);
+  if (runs === null) return 'push';
+  for (const run of [words, ...runs]) {
+    const hit = parameterProgramHit(run);
+    if (hit !== null) return hit;
+  }
   if (SUBSTITUTED_TEXT.test(words[at])) return namesPushArgument(words.slice(at)) ? 'push' : null;
   const invocation = gitInvocation(words);
+  // A parameter in the git subcommand: the call is unread whatever the variable holds (git $sub status), so it is refused.
+  if (invocation && !invocation.label && PARAMETER_TEXT.test(invocation.subcommand)) return 'push';
   if (invocation && !invocation.label && SUBSTITUTED_TEXT.test(invocation.subcommand)) {
-    return /\bpush\b/.test(invocation.subcommand) || namesPushArgument([invocation.subcommand, ...invocation.args]) ? 'push' : null;
+    if (/\bpush\b/.test(invocation.subcommand) || namesPushArgument([invocation.subcommand, ...invocation.args])) return 'push';
+    // A substitution that is not read (`$(printf p; echo ush)`, a backtick text) may run another command or give a push: it is an unread push.
+    return substitutionResult(invocation.subcommand) === null ? 'push' : null;
   }
   const action = ghPrAction(words);
   if (action !== null && SUBSTITUTED_TEXT.test(action) && words.some((word) => /\bmerge\b/.test(word))) return 'merge';
+  // A parameter in the gh group or in the gh pr action: the call is unread whatever the variable holds (gh $x merge 7, gh pr "$a" 7).
+  const group = ghGroup(words);
+  if ((group !== null && PARAMETER_TEXT.test(group)) || (action !== null && PARAMETER_TEXT.test(action))) return 'merge';
   return null;
 }
+// The commands a scanning wrapper runs with -exec, -execdir, -ok or -okdir (find): the words after each of them. Its other words are operands, not commands.
+const EXEC_OPTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+// A word that is one variable, $NAME or ${NAME}, once its quotes are removed. The name is the first group.
+const SINGLE_VARIABLE = /^\$\{?([A-Za-z_]\w*)\}?$/;
+// The words a program value splits into (programReadings): white space, quotes, brackets, backticks, `;`, `|`, `=`, the `}` of ${N}, the `:-` of ${N:-X},
+// and the `-` or `+` of ${N-X} and ${N+X} (only after `${NAME`, so `/opt/git-tools` stays one word).
+// A word that uses a variable is `$NAME` or `${NAME` (the `{` stays in the word, so `${G:-git}` splits into `${G` and `git`).
+const VALUE_SPLIT = /\s|["'()`;|=}]|:-|(?<=\$\{\w+)[-+]/;
+// An expansion that names a directory, not a program: `${NAME...}`, `$(...)` or a backtick text, with no nesting, that a path separator follows. It is removed
+// before the value is split, so `${ROOT}/.venv/bin/python` leaves `/.venv/bin/python`. The separator stays.
+const DIRECTORY_EXPANSION = /\$\{[^{}]*\}(?=[\\/])|\$\([^()]*\)(?=[\\/])|`[^`]*`(?=[\\/])/g;
+// The variable a word reads from its last path part: `$NAME` with no separator after it, or a word that starts with `${NAME` (its operator, as in `${p%/}`
+// or `${p:?x}`, is not parsed; the name is read from the start). A variable in an earlier part of the path is not read.
+const PATH_VARIABLE = /(?:^|[\\/])\$\{?([A-Za-z_]\w*)(?=[^\\/]*$)|^\$\{([A-Za-z_]\w*)/;
+
+// Null when the copies of the words after the -exec options do not fit the scan budget: what those commands run is not read, so the callers refuse the call.
+function execCommands(words) {
+  const command = commandStart(words);
+  if (!command || command.label || command.scanner !== 'find') return [];
+  const runs = [];
+  for (let j = command.index; j < words.length; j += 1) {
+    if (!EXEC_OPTIONS.has(words[j])) continue;
+    if (!chargeScan(words.length - j - 1)) return null;
+    runs.push(words.slice(j + 1));
+  }
+  return runs;
+}
+
+// The stage of a call whose program is a parameter ($c push, env $c push, sudo "$P/git" $(echo push)): the call is read from its program word on. The
+// operand of find is a path, not its program: find "$DIR" -name push reads no program there. The first operand of the other scanning wrappers is their
+// program (strace $c push), as before.
+function parameterProgramHit(words) {
+  const command = commandStart(words);
+  if (!command || command.label || command.scanner === 'find' || !PARAMETER_TEXT.test(words[command.index] ?? '')) return null;
+  return programParameterHit(words, command);
+}
+
+// The programs a variable can hold, from the words of the values the text assigns to it: a word that names git or gh is that program (VALUE_SPLIT). Only the
+// last part of a word decides it: a variable there is read (`G=/usr/bin/$p` holds what p holds), one in an earlier part is not (`PY="$ROOT/.venv/bin/python"`).
+// A value with neither name holds neither program (`CXX=g++`, `SUDO=""`). One `seen` set serves the whole read, so each variable of the text is read once and
+// the cost is linear in the size of the values; `seen` also stops `CXX="${CXX:-g++}"`.
+function programReadings(name, assigned, seen = new Set([name])) {
+  const readings = new Set();
+  for (const value of assigned.get(name)) {
+    for (const word of value.replace(DIRECTORY_EXPANSION, '').split(VALUE_SPLIT)) {
+      const last = word.split(/[\\/]/).pop();
+      const match = PATH_VARIABLE.exec(word);
+      const used = match?.[1] ?? match?.[2];
+      if (used !== undefined && assigned.has(used) && !seen.has(used)) {
+        seen.add(used);
+        for (const reading of programReadings(used, assigned, seen)) readings.add(reading);
+      }
+      const program = last.toLowerCase().replace(/\.exe$/, '');
+      if (program === 'git' || program === 'gh') readings.add(program);
+    }
+  }
+  return readings;
+}
+
+// The stages of a call whose program is a variable that the text assigns (`c=git; sub=push; $c $sub origin main`), and whose subcommand, gh group or gh
+// action holds a parameter (PARAMETER_TEXT: `$sub`, `${sub:-push}`, `$a$b`, `"$@"`). The values assigned to the program say which program it is (programReadings).
+// A variable program the text does not assign is not read (`$cmd $args`, `"$PY" x.py merge`): the rule covers the variables of the same text, and the rest
+// is the limit documented in docs/HOOKS.md. A find operand is a path, not its program; the other scanning wrappers take their first operand as the program.
+function assignedProgramStages(words, assigned) {
+  const command = commandStart(words);
+  if (!command || command.label || command.scanner === 'find') return [];
+  const program = SINGLE_VARIABLE.exec(words[command.index] ?? '');
+  if (program === null || !assigned.has(program[1])) return [];
+  const readings = programReadings(program[1], assigned);
+  const rest = words.slice(command.index + 1);
+  const stages = [];
+  if (readings.has('git')) {
+    const invocation = gitInvocation(['git', ...rest]);
+    if (invocation && !invocation.label && PARAMETER_TEXT.test(invocation.subcommand)) stages.push('push');
+  }
+  if (readings.has('gh')) {
+    if (PARAMETER_TEXT.test(ghGroup(['gh', ...rest]) ?? '') || PARAMETER_TEXT.test(ghPrAction(['gh', ...rest]) ?? '')) stages.push('merge');
+  }
+  return stages;
+}
+
+// The assigned-variable stages of a command: those of the call itself, or of each command that a find -exec runs.
+function assignedParameterStages(words, assigned) {
+  const runs = execCommands(words);
+  // Over the scan budget (see execCommands): refused as an unread push, as substitutedStage refuses it.
+  if (runs === null) return ['push'];
+  return (runs.length > 0 ? runs : [words]).flatMap((run) => assignedProgramStages(run, assigned));
+}
+
 // An expansion of an alias the check does not read: a '!' alias (its words are a shell text) or an alias the guard cannot read (GIT_ALIAS_UNKNOWN).
 // Its text is not read. parsedDeliveryStages and deliveryTargets both use this test, so the same aliases are refused at every level of a command.
 function refusedAliasExpansion(subcommand, words) {
@@ -1891,6 +2050,7 @@ export function parsedDeliveryStages(command, inherited = new Map(), out = []) {
       if (words === subcommand) {
         const hidden = substitutedStage(words);
         if (hidden !== null) out.push(`hidden-${hidden}`);
+        for (const stage of assignedParameterStages(words, assigned)) out.push(`hidden-${stage}`);
       }
       // A shell text the command runs itself (sh -c TEXT) is read as part of this text, with its variables. An alias text (an expansion) is not read.
       const nestedCommand = words === subcommand ? shellCommand(words) : null;

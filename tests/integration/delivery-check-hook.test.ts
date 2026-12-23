@@ -374,6 +374,13 @@ describe('delivery check hook', () => {
     ['a gh pr checkout', 'gh pr checkout 12 && git push origin main'],
     ['a commit under a directory option of a command substitution', 'git -C "$(git rev-parse --show-toplevel)" commit -m x && git push origin main'],
     ['a reset to a revision', 'git reset --hard HEAD~1 && git push origin main'],
+    ['an update-ref of HEAD', 'git update-ref HEAD HEAD^ && git push origin main'],
+    ['a symbolic-ref that sets HEAD', 'git symbolic-ref HEAD refs/heads/other && git push origin main'],
+    ['a fetch that updates HEAD', 'git fetch . main:main --update-head-ok && git push origin main'],
+    ['a fetch that updates HEAD with -u', 'git fetch . main:main -u && git push origin main'],
+    ['a fetch that updates HEAD with -u in a cluster of short options', 'git fetch -fu . main:main && git push origin main'],
+    ['a fetch that updates HEAD with the --update-head prefix', 'git fetch . main:main --update-head && git push origin main'],
+    ['a fast-import before a push', 'git fast-import < stream.txt && git push origin main'],
   ])('refuses %s before a push in the same call, without running the check', (_name, command) => {
     const repo = makeRepo();
     const { script, record } = recordingCheck({ verdict: 'accepted' });
@@ -557,6 +564,25 @@ describe('delivery check hook', () => {
     expect(run.stderr).toContain('payload cannot be read');
   });
 
+  it('lets a symbolic-ref that only reads HEAD come before a push in the same call', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('git symbolic-ref --short HEAD && git push origin main', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
+  });
+
+  it('refuses a git subcommand that is a substitution of two commands, as an unread push, without running the check', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('git $(printf p; echo ush) origin main', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('cannot be read');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
   it('exits 0 quickly for a push when the variable is unset', () => {
     // The plan's 200 ms bound is below bare Node start-up on this shared host (145-340 ms measured), so the bound is bare Node start-up plus 1000 ms: a timing bound only catches gross regressions.
     const bareStarted = Date.now();
@@ -594,6 +620,39 @@ describe('delivery check of PowerShell calls', () => {
     const run = runHook(psPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
     expect(run.status).toBe(2);
     expect(run.stderr).toContain('cannot be read');
+  });
+
+  it.each([
+    ['an update-ref of HEAD', 'git update-ref HEAD HEAD~1; git push origin main'],
+    ['a symbolic-ref that sets HEAD', 'git symbolic-ref HEAD refs/heads/other; git push origin main'],
+    ['a fetch that updates HEAD', 'git fetch . main:main --update-head-ok; git push origin main'],
+    ['a fetch that updates HEAD with -u', 'git fetch . main:main -u; git push origin main'],
+    ['a fetch that updates HEAD with -u in a cluster of short options', 'git fetch -fu . main:main; git push origin main'],
+    ['a fetch that updates HEAD with the --update-head prefix', 'git fetch . main:main --update-head; git push origin main'],
+    ['a fast-import before a push', 'git fast-import; git push origin main'],
+  ])('refuses %s before a push in the same call, without running the check', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('separate call');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it('lets a fetch with --no-update-head-ok come before a push in the same call', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload('git fetch --no-update-head-ok . main:main; git push origin main', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
+  });
+
+  it('lets a symbolic-ref that only reads HEAD come before a push in the same call', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload('git symbolic-ref --short HEAD; git push origin main', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
   });
 
   it('reads a push after Set-Location in the directory it names, not in the payload directory', () => {

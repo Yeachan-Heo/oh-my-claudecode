@@ -142,6 +142,18 @@ describe('recording an assessment', () => {
     ).toThrow(/two judge/);
   });
 
+  it.each([-1, 1.5])('refuses round %s, which is neither the original (0) nor a whole candidate round', (round) => {
+    const two: Assessment = {
+      pairId: `p-round-${round}`,
+      sha256: sha(candidate),
+      judges: [
+        { provider: 'claude', ok: true, criteria: allScores(4), blockers: [] },
+        { provider: 'codex', ok: true, criteria: allScores(4), blockers: [] },
+      ],
+    };
+    expect(() => record({ runDir, round, candidatePath: candidate, assessment: two, guardsPassed: true })).toThrow(/round must be 0 or more/);
+  });
+
   it('refuses a null judge result as invalid-assessment, not as a TypeError', () => {
     const withNull: Assessment = {
       pairId: 'p1',

@@ -93,6 +93,12 @@ function positiveInteger(value: string, name: string): number {
   return parsed;
 }
 
+function roundNumber(value: string): number {
+  const parsed = positiveInteger(value, '--round');
+  if (parsed < 0) throw new RefineError('invalid-input', '--round must be 0 or more');
+  return parsed;
+}
+
 export function refineCommand(program: Command): Command {
   const cmd = program
     .command('refine')
@@ -166,7 +172,7 @@ export function refineCommand(program: Command): Command {
         const assessment = JSON.parse(readFileSync(assessmentFile, 'utf8'));
         const row = recordAssessment({
           runDir,
-          round: positiveInteger(options.round, '--round'),
+          round: roundNumber(options.round),
           kind: options.kind as 'candidate' | 'best' | undefined,
           candidatePath: options.candidate,
           assessment,
