@@ -1943,6 +1943,7 @@ async function main() {
       } catch { /* the content rules are skipped for this call */ }
     }
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
+    const stateRootForCompose = compressMode() ? await resolveOmcStateRoot(directory).catch(() => null) : null;
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
     const baseMessage = combineMessages(
       generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
