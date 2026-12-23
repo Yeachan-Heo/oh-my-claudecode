@@ -61,7 +61,7 @@ interface XPollState {
   ownPosts: string[];
   /** The newest token pair, used while the configured refresh token is the one it came from. */
   oauth?: OAuthPair;
-  /** Hash of the refresh token X refused (HTTP 400). It is not sent again until the configured refresh token changes. */
+  /** Key of the refresh token and client X refused (HTTP 400). It is not sent again until the configured refresh token or client changes. */
   rejectedRefresh?: string;
 }
 
@@ -131,6 +131,11 @@ function hashOf(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
+/** Identifies a refused refresh token with the client it was sent for, so a changed client id or secret is tried again. */
+function refusalKey(refresh: XRefresh, refreshToken: string): string {
+  return hashOf(JSON.stringify([refreshToken, refresh.clientId, refresh.clientSecret ?? null]));
+}
+
 function isOAuth(value: unknown): value is OAuthPair {
   if (typeof value !== "object" || value === null) return false;
   const pair = value as Partial<Record<keyof OAuthPair, unknown>>;
@@ -188,8 +193,20 @@ function adoptSavedPair(path: string, state: XPollState): void {
   if (saved !== undefined) state.oauth = saved;
 }
 
+/** Takes the refusal another process saved in the file when this state holds none. */
+function adoptSavedRefusal(path: string, state: XPollState): void {
+  if (state.rejectedRefresh !== undefined) return;
+  try {
+    const saved = JSON.parse(readFileSync(path, "utf-8")) as { rejectedRefresh?: unknown };
+    if (typeof saved.rejectedRefresh === "string") state.rejectedRefresh = saved.rejectedRefresh;
+  } catch {
+    // No saved state to take the refusal from: the state keeps what this process read.
+  }
+}
+
 function writeState(path: string, state: XPollState): void {
   adoptSavedPair(path, state);
+  adoptSavedRefusal(path, state);
   const tmp = `${path}.tmp`;
   writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
   renameSync(tmp, path);
@@ -219,11 +236,11 @@ function xClient(options: XPollOptions, state: XPollState): XRequest {
     // Renew with the pair another process may have saved since this poll read it, not with a token it already rotated.
     adoptSavedPair(options.stateFile, state);
     const { refreshToken } = current();
-    if (refreshToken === undefined || state.rejectedRefresh === hashOf(refreshToken)) return false;
+    if (refreshToken === undefined || state.rejectedRefresh === refusalKey(refresh, refreshToken)) return false;
     const issued = await requestRenewal(options, refresh, refreshToken);
     if (issued === undefined) return false;
     if (issued === "refused") {
-      state.rejectedRefresh = hashOf(refreshToken);
+      state.rejectedRefresh = refusalKey(refresh, refreshToken);
       writeState(options.stateFile, state);
       return false;
     }

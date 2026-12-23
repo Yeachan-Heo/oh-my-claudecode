@@ -71,6 +71,7 @@ let calls: Array<{ method: string; path: string; authorization?: string; content
 // When set, the API answers 401 to any other bearer token. The token endpoint issues access-N and refresh-N, N counting renewals.
 let accepted: string | undefined;
 let tokenFail: boolean;
+let tokenFailStatus: number;
 let tokenCount: number;
 let dir: string;
 
@@ -105,6 +106,7 @@ beforeEach(async () => {
   calls = [];
   accepted = undefined;
   tokenFail = false;
+  tokenFailStatus = 400;
   tokenCount = 0;
   server = createServer(async (request, response) => {
     requests++;
@@ -113,7 +115,7 @@ beforeEach(async () => {
     calls.push({ method: request.method ?? "", path, authorization: request.headers.authorization, contentType: request.headers["content-type"], body });
     if (path === "/2/oauth2/token") {
       if (tokenFail) {
-        response.statusCode = 400;
+        response.statusCode = tokenFailStatus;
         response.end('{"error":"invalid_request"}');
         return;
       }
@@ -737,6 +739,46 @@ describe("X mention adapter token renewal", () => {
     const changed = { ...REFRESH, refreshToken: "changed-refresh" };
     await expect(pollXMentions(options({ accessToken: "old-access", refresh: changed, stateFile }))).rejects.toThrow("X API HTTP 401");
     expect(tokenRequests()).toBe(2);
+  });
+
+  it("asks X again after the client id changes, though X refused the refresh token before", async () => {
+    tokenFail = true;
+    accepted = "access-1";
+    mentions = [mention("900", "111", "@bot hi")];
+    const stateFile = startState("client-state.json");
+    const tokenRequests = () => calls.filter((call) => call.path === "/2/oauth2/token").length;
+
+    await expect(pollXMentions(options({ accessToken: "old-access", refresh: REFRESH, stateFile }))).rejects.toThrow("X API HTTP 401");
+    expect(tokenRequests()).toBe(1);
+
+    const otherClient = { ...REFRESH, clientId: "client-2" };
+    await expect(pollXMentions(options({ accessToken: "old-access", refresh: otherClient, stateFile }))).rejects.toThrow("X API HTTP 401");
+    expect(tokenRequests()).toBe(2);
+  });
+
+  it("asks X again after the token endpoint fails with a server error, which is no refusal", async () => {
+    tokenFail = true;
+    tokenFailStatus = 500;
+    accepted = "access-1";
+    mentions = [mention("900", "111", "@bot hi")];
+    const stateFile = startState("server-error-state.json");
+    const tokenRequests = () => calls.filter((call) => call.path === "/2/oauth2/token").length;
+
+    await expect(pollXMentions(options({ accessToken: "old-access", refresh: REFRESH, stateFile }))).rejects.toThrow("X API HTTP 401");
+    await expect(pollXMentions(options({ accessToken: "old-access", refresh: REFRESH, stateFile }))).rejects.toThrow("X API HTTP 401");
+    expect(tokenRequests()).toBe(2);
+  });
+
+  it("keeps the refusal another process saves while a poll runs", async () => {
+    const stateFile = startState("refusal-state.json");
+    mentions = [];
+    onMentions = () => {
+      const saved = JSON.parse(readFileSync(stateFile, "utf-8")) as Record<string, unknown>;
+      writeFileSync(stateFile, JSON.stringify({ ...saved, rejectedRefresh: "other-refusal" }));
+    };
+    await pollXMentions(options({ accessToken: "config-access", refresh: REFRESH, stateFile }));
+
+    expect(JSON.parse(readFileSync(stateFile, "utf-8")).rejectedRefresh).toBe("other-refusal");
   });
 
   it("without a refresh token, a 401 is logged as an expired token and nothing is renewed", async () => {
