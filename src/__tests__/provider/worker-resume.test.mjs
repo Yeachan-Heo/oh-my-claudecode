@@ -26,8 +26,11 @@ const LEAD_GATEWAY = {
 
 // Fake `claude`. It records each run (argv, token, worker id, state directory) in <home>/runs/<n>.json. The first FAKE_FAIL_RUNS runs
 // report FAKE_ERROR through the real hook. A failing run then stays alive (FAKE_ALIVE=1, until killed; it ends by itself after 15 s so
-// that a failing test cannot leave it behind) or exits with code 1. Later runs succeed. A run that receives SIGTERM leaves the marker
-// <home>/sigterm-<n> before it exits (the wrapper stops a limited run this way).
+// that a failing test cannot leave it behind) or exits with code 1. Later runs succeed. FAKE_REPLACE=<n> makes run n replace accounts/failures.jsonl by
+// a larger file (a new inode): one row of this start and five rows of another start, or with FAKE_REPLACE_KEEP=1 the file as it is plus the five rows.
+// Then run n exits 0. FAKE_EMPTY=<n> makes run n truncate accounts/failures.jsonl to nothing in place, waits 3 s (the wrapper reads every 2 s),
+// appends the first row of the file again (the same text) and exits 1.
+// A run that receives SIGTERM leaves the marker <home>/sigterm-<n> before it exits (the wrapper stops a limited run this way).
 const FAKE_CLAUDE = [
   `#!${process.execPath}`,
   "const fs = require('node:fs');",
@@ -41,6 +44,25 @@ const FAKE_CLAUDE = [
   "const sessionId = at('--session-id') || at('--resume');",
   "fs.writeFileSync(home + '/runs/' + n + '.json', JSON.stringify({ argv, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, workerId: process.env.OMC_ACCOUNTS_WORKER_ID ?? null, stateDir: process.env.OMC_ACCOUNTS_STATE_DIR ?? null }));",
   "if (process.env.FAKE_ALIEN === '1') { fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: 'another-start' }) + '\\n'); process.exit(1); }",
+  "const empty = Number(process.env.FAKE_EMPTY || 0);",
+  'if (n === empty) {',
+  "  const file = process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl';",
+  "  const prev = fs.readFileSync(file, 'utf8').split('\\n')[0] + '\\n';",
+  '  fs.truncateSync(file, 0);',
+  '  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);',
+  '  fs.appendFileSync(file, prev);',
+  '  process.exit(1);',
+  '}',
+  "const replace = Number(process.env.FAKE_REPLACE || 0);",
+  'if (n === replace) {',
+  "  const file = process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl';",
+  "  const own = JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: process.env.OMC_ACCOUNTS_WORKER_ID }) + '\\n';",
+  "  const other = JSON.stringify({ session_id: sessionId, error: 'billing_error', worker_id: 'another-start' }) + '\\n';",
+  "  const head = process.env.FAKE_REPLACE_KEEP === '1' ? fs.readFileSync(file, 'utf8') : own;",
+  "  fs.writeFileSync(file + '.tmp', head + other.repeat(5), { mode: 0o600 });",
+  "  fs.renameSync(file + '.tmp', file);",
+  '  process.exit(0);',
+  '}',
   'if (n <= Number(process.env.FAKE_FAIL_RUNS || 0)) {',
   "  spawnSync(process.execPath, [process.env.FAKE_NOTICE], { input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: sessionId, error: process.env.FAKE_ERROR }), env: process.env, encoding: 'utf8' });",
   "  if (process.env.FAKE_ALIVE === '1') setTimeout(() => process.exit(1), 15000);",
@@ -97,6 +119,16 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
   };
   const keyFile = (value) => fakeKeyFile(join(tmp.dir, `keys-${++counter}`), value);
   const pool = (ids) => ids.map((id) => account(id, { file: keyFile(tokenOf(id)) }));
+
+  it('a failures file that cannot be read is reported on stderr once, and the start goes on: the child runs and its exit code is passed on', () => {
+    const f = fixture(pool(['a']), 'process');
+    // A directory in place of the file: it opens, but reading it fails (EISDIR) at every check.
+    mkdirSync(join(f.state, 'failures.jsonl'), { recursive: true });
+    const r = f.run();
+    expect(r.status, r.stderr).toBe(0);
+    expect(f.runs()).toHaveLength(1);
+    expect(r.stderr.split('cannot be read or decided').length - 1).toBe(1);
+  });
 
   it('rate_limit on account a stops the live child, starts the session again with --resume on account b, and writes resumed_on', () => {
     const f = fixture(pool(['a', 'b']), 'process');
@@ -215,6 +247,41 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     expect(r.status, r.stderr).toBe(0);
     expect(f.runs()).toHaveLength(1);
     expect(f.rowsOf('workers.jsonl').some((row) => row.result === 'resumed_on')).toBe(false);
+  }, 60_000);
+
+  it('a failure file replaced by a larger one (new inode) is read from the top: a new row of this start resumes the session', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    mkdirSync(f.state, { recursive: true, mode: 0o700 });
+    // Rows of another start before the run: the read position of the worker is past the first bytes of the file it will see replaced.
+    const other = JSON.stringify({ session_id: 'f-other', error: 'billing_error', worker_id: 'another-start' }) + '\n';
+    writeFileSync(join(f.state, 'failures.jsonl'), other.repeat(3), { mode: 0o600 });
+    const r = f.run({ FAKE_REPLACE: '1' });
+    expect(r.status, r.stderr).toBe(0);
+    const runs = f.runs();
+    expect(runs).toHaveLength(2);
+    const sessionId = runs[0].argv[runs[0].argv.indexOf('--session-id') + 1];
+    expect(runs[1].token).toBe(tokenOf('b'));
+    expect(runs[1].argv).toEqual(expect.arrayContaining(['--resume', sessionId]));
+    expect(f.rowsOf('workers.jsonl').filter((row) => row.result === 'resumed_on')).toHaveLength(1);
+  }, 60_000);
+
+  it('a replaced file that still holds a row already decided does not resume the session a second time', () => {
+    const f = fixture(pool(['a', 'b', 'c']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_REPLACE: '2', FAKE_REPLACE_KEEP: '1' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(f.runs()).toHaveLength(2);
+    expect(f.rowsOf('workers.jsonl').filter((row) => row.result === 'resumed_on')).toHaveLength(1);
+  }, 60_000);
+
+  it('a failure file truncated in place, then given its first row again, resumes the session again: the emptied file is read, nothing is skipped', () => {
+    const f = fixture(pool(['a', 'b', 'c']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_EMPTY: '2' });
+    expect(r.status, r.stderr).toBe(0);
+    const runs = f.runs();
+    expect(runs).toHaveLength(3);
+    expect(runs[2].token).toBe(tokenOf('c'));
+    const resumed = f.rowsOf('workers.jsonl').filter((row) => row.result === 'resumed_on');
+    expect(resumed.map((row) => row.account)).toEqual(['b', 'c']);
   }, 60_000);
 
   it('a failure row of another start (another worker id) does not resume this child', () => {

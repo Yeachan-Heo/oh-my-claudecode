@@ -28,14 +28,15 @@
 // Real binary: OMC_PROVIDER_CLAUDE_BIN, then profile.claudeBinary, then the first `claude` on PATH outside the shim directories.
 // Exit codes: 1 integrity failure, 2 bad configuration, 3 no key, no slot or refused, 4 quota gate refusal, 5 role unknown, 6 local model service of the profile not ready (its last stderr lines follow the message),
 // 127 no binary or not startable, otherwise the exit code of `claude` (128 + signal number after a signal).
-const { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } = require('node:fs');
+const { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, unlinkSync, writeFileSync } = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
-const { dirname, join } = require('node:path');
+const { dirname, join, resolve } = require('node:path');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
-const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
+const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv, withoutGatewayEnv } = require('./lib/env.cjs');
+const { isInlineJson, settingsArgValues, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
 const { mask } = require('./lib/redact.cjs');
@@ -43,7 +44,7 @@ const settingsLib = require('./lib/settings.cjs');
 const instructionsLib = require('./lib/instructions.cjs');
 const { acquireSlot, releaseSlot } = require('./lib/slots.cjs');
 const { gate } = require('./lib/quota.cjs');
-const { resolveEndpoint } = require('./lib/proxy-state.cjs');
+const { proxyDir, resolveEndpoint } = require('./lib/proxy-state.cjs');
 const localService = require('./lib/local-service.cjs');
 const { failureClass } = require('./lib/failure-class.cjs');
 const { baselineFile, compareDigest, gitDigest, markBaselineChecked, sweepBaselines, writeBaseline } = require('./lib/git-integrity.cjs');
@@ -104,18 +105,6 @@ const startDirect = () => {
 // --settings goes at the end (before `--` when present): the last value of a repeated option wins, so our settings win over the caller's.
 const withSettings = (args, file) => { const k = args.indexOf('--'); return k < 0 ? [...args, '--settings', file] : [...args.slice(0, k), '--settings', file, ...args.slice(k)]; };
 const withFlag = (args, name, value) => { const k = args.indexOf('--'); return k < 0 ? [...args, name, value] : [...args.slice(0, k), name, value, ...args.slice(k)]; };
-// The credential of a settings file that takes precedence over the account token: an apiKeyHelper, or a credential variable in its env block (the
-// names the launcher refuses in its settings too). A missing file names none; an unreadable or unparsable one throws. Returns a short text or null.
-const settingsCredential = (file) => {
-  let text;
-  try { text = readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
-  const data = JSON.parse(text);
-  if (!data || typeof data !== 'object') return null;
-  if (data.apiKeyHelper) return 'an apiKeyHelper';
-  const block = data.env && typeof data.env === 'object' ? data.env : {};
-  const name = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'].find((variable) => Object.prototype.hasOwnProperty.call(block, variable));
-  return name ? `${name} in its env block` : null;
-};
 
 // Mode 1: a nested claude inside a provider process (env of the session inherited, including ANTHROPIC_AUTH_TOKEN with the provider key).
 if (env.OMC_PROVIDER_SETTINGS_FILE) {
@@ -234,7 +223,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // Resume of the caller: judged on the option prefix before `--` like every caller option; the
   // suffix behind `--` is the positional task text and its words are never flags.
   const callerEnd = argv.indexOf('--');
-  const resume = (callerEnd < 0 ? argv : argv.slice(0, callerEnd)).some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a));
+  const resume = (callerEnd < 0 ? argv : argv.slice(0, callerEnd)).some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a) || a.startsWith('--resume=') || a.startsWith('--session-id='));
   let sessionId = resume ? null : randomUUID();
   // One basis for every event row of this start (the refusals before the spawn and the start row):
   // the identity fields are fixed here, before the first refusal can happen.
@@ -502,6 +491,9 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   const accountsStateDir = poolWorker ? statePath(profile, env, 'accounts') : null;
   const accountsWorkerId = randomUUID();
   let accountLease = null; // { owner, account } from the lease until its release
+  // The settings copy of this start (the guard hook and the caller's own --settings): removed when a refusal ends the start and after the last child has ended.
+  let settingsCopy = null;
+  const removeSettingsCopy = () => { if (!settingsCopy) return; try { unlinkSync(settingsCopy); } catch { /* already gone */ } settingsCopy = null; };
   const poolEnv = {};
   const releaseOwner = (owner) => {
     try { accountsLib.releaseLease(profile, env, { owner }); } catch { /* a lease of a process that has ended is dropped by the next choice */ }
@@ -551,6 +543,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   };
   if (poolWorker) {
     const refuse = (message, result, code) => {
+      removeSettingsCopy();
       record({ ...baseRow, session_id: null, result, reason: message });
       fail(code, `${message}; worker start aborted`);
     };
@@ -564,14 +557,42 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       const filled = (name) => typeof env[name] === 'string' && env[name].trim() !== '';
       const credential = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].find(filled);
       if (credential) refuse(`${credential} is set in the environment and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
-      // The settings sources the child loads: the user settings of its config directory and the project settings of the worker directory (the child
-      // runs with the default setting sources). A credential there takes precedence over the account token too.
-      for (const [label, file] of [['the user settings', join(configDir, 'settings.json')], ['the project settings', join(gitCwd, '.claude', 'settings.json')], ['the project local settings', join(gitCwd, '.claude', 'settings.local.json')]]) {
-        let found;
-        try { found = settingsCredential(file); } catch { refuse(`${label} cannot be read to check for a credential`, RESULT.ABORTED_BAD_CONFIG, 2); }
-        if (found) refuse(`${found} is set in ${label} and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
+      // The settings sources of the child (user, local, project and the --settings values of its arguments) must not take the token away.
+      const refusal = subscriptionSettingsRefusal({ configDir, projectDir: gitCwd, settingsArgs: finalArgs });
+      if (refusal) refuse(refusal, RESULT.ABORTED_BAD_CONFIG, 2);
+    }
+    // The guard hook of this worker, in a copy of its settings (the account marker sits in the hook command only). The caller's own --settings
+    // stays in the copy: claude keeps the last --settings, so the copy replaces every one of the arguments and carries their last value.
+    const callerValues = settingsArgValues(finalArgs);
+    let callerSettings = {};
+    if (callerValues.length > 0) {
+      const value = callerValues[callerValues.length - 1];
+      try {
+        callerSettings = isInlineJson(value) ? JSON.parse(value) : JSON.parse(readFileSync(resolve(gitCwd, value), 'utf8'));
+      } catch (e) {
+        refuse(`the --settings of the arguments cannot be read for the account guard (${(e && e.code) || 'invalid JSON'})`, RESULT.ABORTED_BAD_CONFIG, 2);
       }
     }
+    const copyDir = statePath(profile, env, 'worker-settings');
+    const copyFile = join(copyDir, `worker-account-${Date.now()}-${randomUUID().slice(0, 8)}.json`);
+    const copyInTree = settingsLib.unignoredInWorkTree([copyFile], gitCwd);
+    if (copyInTree) refuse(`the state directory ${copyDir} lies inside the work tree ${copyInTree} and git does not ignore it there, so the settings copy could be committed; keep the state directory outside the work tree or ignored by git`, RESULT.ABORTED_BAD_CONFIG, 2);
+    mkdirSync(copyDir, { recursive: true, mode: 0o700 });
+    settingsLib.sweepCopies(copyDir);
+    settingsLib.writeSettingsCopy(copyFile, settingsLib.accountWorkerSettings(callerSettings, { guardPath: join(__dirname, 'provider-bash-guard.cjs'), profile, accountsDir: accountsStateDir, proxyDir: proxyDir(profile, env) }));
+    settingsCopy = copyFile;
+    const withoutSettings = (args) => {
+      const end = args.indexOf('--');
+      const head = end < 0 ? args : args.slice(0, end);
+      const kept = [];
+      for (let i = 0; i < head.length; i += 1) {
+        if (head[i] === '--settings') { i += 1; continue; }
+        if (head[i].startsWith('--settings=')) continue;
+        kept.push(head[i]);
+      }
+      return end < 0 ? kept : [...kept, ...args.slice(end)];
+    };
+    finalArgs = withSettings(withoutSettings(finalArgs), copyFile);
     const taken = takeAccount();
     if (!taken.ok) refuse(taken.message, taken.result, 3);
     poolEnv.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
@@ -579,7 +600,9 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     poolEnv.OMC_ACCOUNTS_STATE_DIR = accountsStateDir;
     poolEnv.OMC_ACCOUNTS_WORKER_ID = accountsWorkerId;
   }
-  const childEnv = childEnvFor(token);
+  // The process transport puts the leased token into the child: the gateway keys of this environment would send it through the gateway (or to
+  // another address), so the child takes none of them.
+  const childEnv = poolTransport === 'process' ? withoutGatewayEnv(childEnvFor(token)) : childEnvFor(token);
   // What the wrapper did not carry from the project files, and how many instruction sections it
   // read: in the start row of a provider role, next to the per-file stderr lines above.
   const notCarried = projectRestrictions ? projectRestrictions.skipped.reduce((n, s) => n + s.rules + s.hooks, 0) : 0;
@@ -628,9 +651,9 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // A signal during an `await` before the spawn (the quota gate above) is not lost: checked here (before the spawn, after taking the slot), the slot is released and the exit code is 128 + signal.
   if (interrupted) {
     if (slot) releaseSlot(slot.file);
-    if (leased) localService.release(profile, env);
     releaseAccount();
     if (leased) localService.release(profile, env);
+    removeSettingsCopy();
     fail(signalCode(interrupted), `interrupted by ${interrupted} before claude started`);
   }
   // The child claude is run with spawn and awaited (result in the shape of spawnSync: { status, signal, error }); signals of the wrapper go to it.
@@ -638,15 +661,42 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // this start's id. Reads continue from the last position; rows of other workers and rows with a session id that is not valid are skipped.
   const failuresFile = accountsStateDir ? join(accountsStateDir, 'failures.jsonl') : null;
   let failureOffset = 0;
+  let failureIno = null;
+  // The rows of this start already handed out, by line text and count. The writer (appendFailure) rotates by a rename, which gives the file a new inode
+  // and may leave it larger than the read position: a replaced file is therefore read again from the top, and the rows already handed out are skipped,
+  // so a decided failure is not decided twice.
+  const handed = new Map();
+  let toSkip = null;
+  // A fault of the failure rows (the file cannot be read, a row cannot be decided) is reported on stderr once per text; the start goes on.
+  let poolFault = null;
+  const reportPoolFault = (e) => {
+    const text = mask(`${(e && e.code) || 'error'}: ${(e && e.message) || e}`).slice(0, 300);
+    if (text === poolFault) return;
+    poolFault = text;
+    console.error(`provider-worker: the failure rows of this start cannot be read or decided (${text}); the start goes on`);
+  };
+  // The rows of the failures file that are not read yet. The file is opened once; its size and inode come from fstat of that descriptor, so a rename
+  // between a path stat and the open cannot split them.
   const readFailureRows = () => {
     if (!failuresFile) return [];
-    let size;
-    try { size = statSync(failuresFile).size; } catch { return []; }
-    if (size < failureOffset) failureOffset = 0; // the file was replaced
-    if (size <= failureOffset) return [];
+    let fd;
+    try { fd = openSync(failuresFile, 'r'); } catch (e) { if (e && e.code === 'ENOENT') return []; throw e; }
+    try { return readOpenRows(fd); } finally { closeSync(fd); }
+  };
+  const readOpenRows = (fd) => {
+    const stat = fstatSync(fd);
+    const size = stat.size;
+    if (size < failureOffset || (failureIno !== null && stat.ino !== failureIno)) { // the file was replaced or cut down
+      failureOffset = 0;
+      toSkip = new Map(handed);
+    }
+    failureIno = stat.ino;
+    if (size <= failureOffset) { // nothing new; an emptied replaced file has been read to its end, so nothing is left to skip
+      if (size === failureOffset) toSkip = null;
+      return [];
+    }
     const data = Buffer.alloc(size - failureOffset);
-    const fd = openSync(failuresFile, 'r');
-    try { readSync(fd, data, 0, data.length, failureOffset); } finally { closeSync(fd); }
+    readSync(fd, data, 0, data.length, failureOffset);
     const end = data.lastIndexOf(0x0a) + 1; // complete lines only
     if (end === 0) return [];
     failureOffset += end;
@@ -655,11 +705,16 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     for (const line of lines) {
       let row = null;
       try { row = JSON.parse(line); } catch { continue; }
-      if (row && row.worker_id === accountsWorkerId && accountsLib.sessionName(row.session_id)) rows.push(row);
+      if (!row || row.worker_id !== accountsWorkerId || !accountsLib.sessionName(row.session_id)) continue;
+      const skip = toSkip ? toSkip.get(line) : 0;
+      if (skip > 0) { toSkip.set(line, skip - 1); continue; }
+      handed.set(line, (handed.get(line) || 0) + 1);
+      rows.push(row);
     }
+    if (toSkip && failureOffset === size) toSkip = null; // the whole replaced file has been read: nothing left to skip, the rows after it are new
     return rows;
   };
-  readFailureRows(); // the rows written before this start belong to other starts
+  try { readFailureRows(); } catch (e) { reportPoolFault(e); } // the rows written before this start belong to other starts
   // Resume state of this start: the decision of the run that is going on ({ row, resume }; a decided run reads no more rows), the resumes
   // so far, and the limit rows so far (the bench ladder climbs with them).
   let pendingFailure = null;
@@ -736,10 +791,12 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     currentChild = child;
     const poll = () => {
       if (!poolWorker) return;
-      for (const row of readFailureRows()) {
-        decide(row, child);
-        if (pendingFailure) return;
-      }
+      try {
+        for (const row of readFailureRows()) {
+          decide(row, child);
+          if (pendingFailure) return;
+        }
+      } catch (e) { reportPoolFault(e); } // a fault does not end the wrapper: the child is still awaited and its exit ends the run
     };
     const timer = poolWorker ? setInterval(poll, FAILURE_POLL_MS) : null;
     child.on('error', (e) => { clearInterval(timer); done({ error: e }); });
@@ -766,16 +823,16 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     }
   } finally {
     if (slot) releaseSlot(slot.file);
-    if (leased) localService.release(profile, env);
-    // A lease taken for a resume that did not happen (the wrapper was interrupted) goes back too.
-    if (pendingFailure && pendingFailure.next) releaseOwner(pendingFailure.next.owner);
     releaseAccount();
     if (leased) localService.release(profile, env);
+    removeSettingsCopy();
+    // A lease taken for a resume that did not happen (the wrapper was interrupted) goes back too.
+    if (pendingFailure && pendingFailure.next) releaseOwner(pendingFailure.next.owner);
   }
   // After the child ends the signal handlers are removed (default action): classifying a failure (the quota read up to 15 s, the transcript, the .git digest) no longer swallows SIGTERM/SIGINT/SIGHUP.
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeAllListeners(signal);
   // Failure class of a provider worker after `claude` ends: a final row with the field `class` (next to the `result` of the start row). Observations: the error field of the session transcript
-  // (the last line with an API error: prefix "API Error:", provider codes, authentication_failed, billing_error) and a quota read after the failure (`provider-quota --json`; an element of the breaker).
+  // (the last record with isApiErrorMessage true, or with an error field authentication_failed or billing_error; its text carries the prefix "API Error:", provider codes, authentication_failed, billing_error) and a quota read after the failure (`provider-quota --json`; an element of the breaker).
   // The output of the commands of the worker is not read (stdio inherit), so it cannot change the class (the text "429" of a test run by the worker gives no throttle). No transcript or no quota read: classification without them.
   if (onProvider && !result.error && (result.status ?? (result.signal ? 1 : 0)) !== 0) {
     const exitCode = result.status ?? (result.signal ? 1 : 0);
@@ -785,7 +842,12 @@ if (!direct && !env.OMC_TEAM_WORKER) {
         const transcript = join(configDir, 'projects', project, `${sessionId}.jsonl`);
         if (!existsSync(transcript)) continue;
         const lines = readFileSync(transcript, 'utf8').trim().split('\n').slice(-500);
-        for (let i = lines.length - 1; i >= 0; i--) if (/API Error|isApiErrorMessage|authentication_failed|billing_error/i.test(lines[i])) { text = lines[i]; break; }
+        for (let i = lines.length - 1; i >= 0; i--) {
+          let row = null;
+          try { row = JSON.parse(lines[i]); } catch { /* a truncated or non-JSON line is no API error record */ }
+          // A record with an error code in its error field counts too, as the old line match did (the flag is set on the real records).
+          if (row?.isApiErrorMessage === true || ['authentication_failed', 'billing_error'].includes(row?.error)) { text = lines[i]; break; }
+        }
         break;
       }
     } catch { /* no transcript: classification without it */ }

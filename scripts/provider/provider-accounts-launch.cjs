@@ -25,7 +25,8 @@ const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { ProfileError, accountsOf, loadProfile, statePath } = require('./lib/profile.cjs');
 const accounts = require('./lib/accounts.cjs');
 const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
-const { configDirOf, isAnthropicUrl } = require('./lib/env.cjs');
+const { configDirOf, isAnthropicUrl, withoutGatewayEnv } = require('./lib/env.cjs');
+const { isInlineJson, subscriptionSettingsRefusal } = require('./lib/subscription-settings.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
@@ -43,16 +44,23 @@ const fail = (code, text) => { console.error(`provider-accounts-launch: ${mask(t
 const resume = takeResume(process.argv.slice(2));
 const argv = resume.rest;
 
-// --resume-on <account id> and --session <session id>: both or neither. The two pairs leave the list; the rest is what claude gets.
+// --resume-on <account id> and --session <session id>: both or neither, each given once. Only the options before a `--` terminator are read: the text after
+// it is the prompt for claude and reaches claude unchanged. The two pairs leave the list; the rest is what claude gets.
 function takeResume(list) {
-  const on = list.indexOf('--resume-on');
-  const at = list.indexOf('--session');
+  const end = list.indexOf('--');
+  const options = end < 0 ? list : list.slice(0, end);
+  const tail = end < 0 ? [] : list.slice(end);
+  const on = options.indexOf('--resume-on');
+  const at = options.indexOf('--session');
   if (on < 0 && at < 0) return { account: null, session: null, rest: list };
-  const valueAt = (i) => (i >= 0 && i + 1 < list.length && !list[i + 1].startsWith('--') ? list[i + 1] : null);
+  if (options.filter((item) => item === '--resume-on').length > 1 || options.filter((item) => item === '--session').length > 1) {
+    fail(2, '--resume-on and --session may be given once each; start aborted');
+  }
+  const valueAt = (i) => (i >= 0 && i + 1 < options.length && !options[i + 1].startsWith('--') ? options[i + 1] : null);
   const account = valueAt(on);
   const session = valueAt(at);
   if (account === null || session === null) fail(2, '--resume-on and --session take an account id and a session id together; start aborted');
-  return { account, session, rest: list.filter((_, i) => ![on, on + 1, at, at + 1].includes(i)) };
+  return { account, session, rest: [...options.filter((_, i) => ![on, on + 1, at, at + 1].includes(i)), ...tail] };
 }
 
 let loaded;
@@ -102,8 +110,12 @@ if (argv.some((a) => a.startsWith('--settings='))) fail(2, 'use --settings <file
 const at = argv.indexOf('--settings');
 if (at >= 0 && (at + 1 >= argv.length || argv[at + 1] === '')) fail(2, '--settings has no file; start aborted');
 const source = at >= 0 ? argv[at + 1] : null;
+// The process transport checks every --settings value in startProcessResume (subscriptionSettingsRefusal), which reads an inline JSON too. The file
+// checks here would refuse an inline JSON as a missing file, so they run for the gateway transport only.
+const processTransport = resume.account !== null && profile.accountPool.transport === 'process';
 let settings = {};
-if (source) {
+if (source && !processTransport) {
+  if (isInlineJson(source)) fail(2, 'the --settings JSON is read only with --resume-on and the process transport; the gateway copy takes a settings file; start aborted');
   settings = readSettingsObject(source, 'the --settings file');
   if (settings === null) fail(2, 'the --settings file does not exist; start aborted');
   if (settings.apiKeyHelper) fail(2, 'the --settings file has an apiKeyHelper, which turns the subscription login off; start aborted');
@@ -141,39 +153,33 @@ function runChild(claude, args, env, cleanup) {
 
 // --resume-on with the process transport: the child gets the token of the account in its environment, and no gateway starts. The token is read
 // into memory here and never printed. Refused: an API key or an auth token in the environment, which would take precedence over the account token.
-// The variables the process child must not keep: the base URL and the gateway markers of an account session (the account token goes to the
-// Anthropic address only, the child has no gateway).
-const PROCESS_CHILD_DROPS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNT_POOL', 'OMC_ACCOUNTS_GUARD'];
-// The base URL in the env block of a settings file, when it names an address outside Anthropic: Claude Code applies that block over the environment,
-// so the account token would go there. The value is not printed.
-const foreignBaseUrlIn = (file) => (file && file.env && typeof file.env === 'object' && typeof file.env.ANTHROPIC_BASE_URL === 'string' && !isAnthropicUrl(file.env.ANTHROPIC_BASE_URL)
-  ? file.env.ANTHROPIC_BASE_URL
-  : null);
-
+// The gateway keys leave the child environment (withoutGatewayEnv), and no settings file the child reads (user, local, project, --settings) may set an
+// apiKeyHelper, a credential variable or a foreign base URL in its env block: Claude Code applies that block over the environment.
 function startProcessResume(profile) {
   for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) {
     if ((process.env[name] ?? '').trim() !== '') fail(2, `${name} is set and would take precedence over the account token; start aborted`);
   }
-  if (foreignBaseUrlIn(userSettings)) fail(2, 'the user settings file sets ANTHROPIC_BASE_URL to an address outside Anthropic in its env block, which would receive the account token; start aborted');
-  if (foreignBaseUrlIn(settings)) fail(2, 'the --settings file sets ANTHROPIC_BASE_URL to an address outside Anthropic in its env block, which would receive the account token; start aborted');
+  const refusal = subscriptionSettingsRefusal({ configDir: configDirOf(process.env, homedir()), projectDir: process.cwd(), settingsArgs: argv });
+  if (refusal) fail(2, `${refusal}; start aborted`);
   const entry = accountsOf(profile).find((item) => item.id === resume.account);
   const read = obtainKey(keySourcesOf(entry.key), process.env);
   if (!read.key) fail(3, mask(read.error));
-  resumeOn(profile, process.env, resume.account, resume.session);
   const claude = settingsLib.resolveClaudeBinary(profile, process.env, __filename);
   if (!claude) fail(127, 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or profile.claudeBinary)');
-  const env = { ...process.env };
-  for (const name of PROCESS_CHILD_DROPS) delete env[name];
-  Object.assign(env, {
+  resumeOn(profile, process.env, resume.account, resume.session);
+  const env = {
+    ...withoutGatewayEnv(process.env),
     CLAUDE_CODE_OAUTH_TOKEN: read.key,
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
+    OMC_CLAUDE_CONFIG_DIR: configDirOf(process.env, homedir()),
     OMC_ACCOUNTS_STATE_DIR: statePath(profile, process.env, 'accounts'),
     OMC_ACCOUNTS_PROFILE: profile.name,
-  });
+  };
+  delete env.OMC_ACCOUNTS_GUARD;
   runChild(claude, ['--resume', resume.session, ...resume.rest], env, { unstarted: () => {}, ended: () => {} });
 }
 
-if (resume.account !== null && profile.accountPool.transport === 'process') {
+if (processTransport) {
   startProcessResume(profile);
   // The child runs on its own and ends the starter with its exit code; the gateway code below must not run for it.
   return;
@@ -259,6 +265,6 @@ if (resume.account !== null) args.unshift('--resume', resume.session);
 // started leaves no session behind, so its copy goes in every case.
 const removeSessionCopy = () => { if (!source && !background) { try { unlinkSync(copy); } catch { /* already gone */ } } };
 const removeUnstartedCopy = () => { if (!source) { try { unlinkSync(copy); } catch { /* already gone */ } } };
-const env = { ...process.env, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1' };
+const env = { ...process.env, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1', OMC_CLAUDE_CONFIG_DIR: configDirOf(process.env, homedir()) };
 for (const name of CREDENTIAL_VARIABLES) delete env[name];
 runChild(claude, args, env, { unstarted: removeUnstartedCopy, ended: removeSessionCopy });

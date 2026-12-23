@@ -1,3 +1,4 @@
+/* global Response */
 // Shared background model call (scripts/lib/background-model.mjs): the claude child by default, the endpoint profile with
 // OMC_BACKGROUND_BACKEND=endpoint. The endpoint is a loopback HTTP server; the claude binary is a fake on OMC_CLAUDE_CHILD_BIN.
 import http from 'node:http';
@@ -6,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { backgroundBatchSize, backgroundRefusal, completeInBackground } from '../../scripts/lib/background-model.mjs';
+import { backgroundBatchSize, backgroundRefusal, completeInBackground, recordFirstUse } from '../../scripts/lib/background-model.mjs';
 
 const boxes = [];
 afterAll(() => {
@@ -78,7 +79,43 @@ describe('background model: backend choice', () => {
   });
 });
 
+describe('background model: refusal and first use', () => {
+  it('refuses a primary profile without keySlots when two endpoint keys are set, the same ambiguity complete() would fail on', () => {
+    const b = box();
+    const file = join(b.root, 'endpoints.jsonc');
+    writeFileSync(file, JSON.stringify({ primary: 'main', profiles: { main: { baseUrl: 'http://localhost:9/v1', model: 'm1' } } }));
+    const base = { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file };
+    expect(backgroundRefusal({ ...base, OMC_ENDPOINT_KEY_1: 'k1', OMC_ENDPOINT_KEY_2: 'k2' })).toEqual(expect.any(String));
+    expect(backgroundRefusal({ ...base, OMC_ENDPOINT_KEY_1: 'k1' })).toBeUndefined();
+  });
+
+  it('records the first use of a remote profile once in the state directory; a local profile is not recorded', () => {
+    const stateDir = join(box().root, 'state');
+    const remote = { name: 'fast', baseUrl: 'https://api.example.com/v1' };
+    expect(recordFirstUse(stateDir, remote, 'session memory')).toBe(true);
+    expect(recordFirstUse(stateDir, remote, 'session memory')).toBe(false);
+    const seen = JSON.parse(readFileSync(join(stateDir, 'endpoint-first-use.json'), 'utf8'));
+    expect(seen.fast).toMatchObject({ baseUrl: 'https://api.example.com/v1', purpose: 'session memory' });
+    expect(recordFirstUse(stateDir, { name: 'local', baseUrl: 'http://localhost:9/v1' }, 'session memory')).toBe(false);
+    expect(seen.local).toBeUndefined();
+  });
+});
+
 describe('background model: endpoint backend', () => {
+  it('the first call to a remote endpoint profile records its first use before the call', async () => {
+    const b = box();
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ choices: [{ message: { content: 'remote says hi' } }] }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    try {
+      const file = profilesFile(b.root, { baseUrl: 'https://api.example.test/v1', model: 'm', keySlots: [1], remoteOk: true });
+      const answer = await completeInBackground({ purpose: 'observer', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold });
+      expect(answer.text).toBe('remote says hi');
+      const seen = JSON.parse(readFileSync(join(b.root, 'state', 'endpoint-first-use.json'), 'utf8'));
+      expect(seen.main).toMatchObject({ baseUrl: 'https://api.example.test/v1', purpose: 'observer' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('the observer purpose reaches the endpoint once and the masked transcript is what is sent', async () => {
     const b = box();
     const srv = await server();
@@ -106,10 +143,9 @@ describe('background model: endpoint backend', () => {
     }
   });
 
-  it('the first call names every remote profile of the pool, a fallback that is not reached included', async () => {
+  it('the first call records every remote profile of the pool in the state directory, a fallback that is not reached included', async () => {
     const b = box();
     const srv = await server();
-    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {
       const file = join(b.root, 'endpoints.jsonc');
       writeFileSync(file, JSON.stringify({
@@ -121,9 +157,10 @@ describe('background model: endpoint backend', () => {
         },
       }));
       await completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold });
-      expect(write.mock.calls.map(([text]) => String(text)).join('')).toContain('endpoint profile "remote"');
+      const first = JSON.parse(readFileSync(join(b.root, 'state', 'endpoint-first-use.json'), 'utf8'));
+      expect(first.remote).toMatchObject({ baseUrl: 'https://example.test/v1', purpose: 'test' });
+      expect(first.main).toBeUndefined();
     } finally {
-      write.mockRestore();
       await srv.close();
     }
   });

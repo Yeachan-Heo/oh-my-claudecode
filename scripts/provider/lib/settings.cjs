@@ -71,8 +71,9 @@ function readKey(profile, env = process.env, helperPath = DEFAULT_HELPER) {
   return { key: run.stdout };
 }
 
-// PreToolUse guard command. If the guard is missing or fails, the tool call is denied (fail-closed).
-function guardCommand(guardPath) {
+// PreToolUse guard command. If the guard is missing or fails, the tool call is denied (fail-closed). `assignments` are environment assignments
+// in front of the guard process only (the account marker of an account worker).
+function guardCommand(guardPath, assignments = '') {
   const deny = JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
@@ -80,7 +81,7 @@ function guardCommand(guardPath) {
       permissionDecisionReason: 'Provider Bash guard is unavailable or exited with an error; the command is blocked (fail-closed).',
     },
   });
-  const inner = `P=${shellQuote(guardPath)}; if [ -f "$P" ]; then ${shellQuote(process.execPath)} "$P" || printf '%s\\n' ${shellQuote(deny)}; else printf '%s\\n' ${shellQuote(deny)}; fi`;
+  const inner = `P=${shellQuote(guardPath)}; if [ -f "$P" ]; then ${assignments}${shellQuote(process.execPath)} "$P" || printf '%s\\n' ${shellQuote(deny)}; else printf '%s\\n' ${shellQuote(deny)}; fi`;
   return `/bin/sh -c ${shellQuote(inner)}`;
 }
 
@@ -125,6 +126,10 @@ function installShims(profile, env = process.env, { target, extra = {}, kind = '
   return dir;
 }
 
+// Whether the subagent roles of the account pool are in use: the pool is on and some account lists roles. Only then the start hook
+// writes the role files (OMC_PROVIDER_AGENT_ROLES, see scripts/subagent-tracker.mjs); the switch is read when the session starts.
+const agentRolesOn = (profile) => profile.accountPool.enabled === true && accountsOf(profile).some((account) => Array.isArray(account.roles) && account.roles.length > 0);
+
 // Adds everything the provider does to a session settings object: env block (provider env, markers,
 // PATH with shims, optional token and prefixes), apiKeyHelper or the token itself, the executor
 // permission allow-list, and the guard hook.
@@ -160,6 +165,7 @@ function addProvider(settings, opts) {
     ...(key ? { ANTHROPIC_AUTH_TOKEN: key } : {}),
     OMC_PROVIDER_GUARD: guardEnv(profile),
     OMC_PROVIDER_STATE_DIR: stateDirOf(profile, env),
+    ...(agentRolesOn(profile) ? { OMC_PROVIDER_AGENT_ROLES: '1' } : {}),
     ...(profile.modelIdPrefixes.length ? { OMC_PROVIDER_MODEL_PREFIXES: profile.modelIdPrefixes.join(',') } : {}),
     ...(proxyPort ? { OMC_ALLOW_LOOPBACK_PROXY_PORT: String(proxyPort) } : {}),
   };
@@ -202,6 +208,21 @@ const envOf = (settings) => (settings?.env && typeof settings.env === 'object' &
 function replacesUserBaseUrl(settings, baseUrl) {
   const env = envOf(settings);
   return typeof env.ANTHROPIC_BASE_URL === 'string' && env.ANTHROPIC_BASE_URL !== '' && env.ANTHROPIC_BASE_URL !== baseUrl && env.OMC_ACCOUNT_POOL !== 'anthropic';
+}
+
+// The settings copy of a Claude worker of the account pool: the caller's own settings (its last --settings, when given; claude keeps only the
+// last one) with the guard hook added, and nothing else of the pool. No address and no token. The hook command carries the account marker and
+// the accounts directory and OMC_ACCOUNTS_GUARD (the guard configuration of an account session, as the lead's session carries it): the guard reads them
+// from its own process, because the child environment of a process transport loses the marker.
+function accountWorkerSettings(settings, { guardPath, profile, accountsDir, proxyDir }) {
+  const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
+  const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+  const guard = guardEnv(profile, accountGuardPatterns(accountsDir, proxyDir), [proxyDir], { accountSession: true });
+  const assignments = `OMC_ACCOUNT_POOL=anthropic OMC_ACCOUNTS_STATE_DIR=${shellQuote(accountsDir)} OMC_ACCOUNTS_GUARD=${shellQuote(guard)} `;
+  hooks.PreToolUse = [...existing.filter((entry) => !isGuardEntry(entry)), { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand(guardPath, assignments), timeout: 10 }] }];
+  next.hooks = hooks;
+  return next;
 }
 
 // Adds an account session to a settings object: the env block gets the seven keys (the gateway address, the client token as a header, the pool
@@ -747,6 +768,7 @@ module.exports = {
   guardCommand,
   addProvider,
   addAccountsSession,
+  accountWorkerSettings,
   replacesUserBaseUrl,
   writeSettingsCopy,
   SESSION_COPY_NAME,

@@ -34,12 +34,15 @@ function windowOf(profile, tier) {
   return profile.windows?.[tier]?.contextWindow ?? profile.contextWindow;
 }
 
-// Compaction window of the session. With the catalog switch on the compaction window is at least 100000, and the model window is set too unless the
-// default tier's window is only the profile default (no explicit value, no catalog entry): a hard model window would then be a guess.
+// Compaction window of the session. Both variables apply to every model of the session, so with the catalog switch on they take the smallest
+// window of the tiers: a subagent or /model on a smaller tier then compacts before its own limit. The compaction window is at least 100000. The model
+// window is set too unless the default tier's window is only the profile default (no explicit value, no catalog entry): a hard model window would
+// then be a guess.
 function compactWindowEnv(profile) {
   if (!profile.windows) return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(profile.contextWindow) };
-  const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(MIN_COMPACT_WINDOW, profile.contextWindow)) };
-  if (profile.windows[profile.models.default]?.fallback !== true) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(profile.contextWindow);
+  const smallest = Math.min(...Object.values(profile.windows).map((window) => window.contextWindow));
+  const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(MIN_COMPACT_WINDOW, smallest)) };
+  if (profile.windows[profile.models.default]?.fallback !== true) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(smallest);
   return env;
 }
 
@@ -103,6 +106,7 @@ const HOOK_ENV = Object.freeze([
   'OMC_PROVIDER',
   'OMC_PROVIDER_SETTINGS_FILE',
   'OMC_PROVIDER_STATE_DIR',
+  'OMC_PROVIDER_AGENT_ROLES',
   'OMC_PROVIDER_PROFILES_FILE',
   'OMC_PROVIDER_GUARD',
   'OMC_PROVIDER_FILE_ROOT_REAL',
@@ -206,7 +210,8 @@ function executorEnv(env, { explicit = {}, session = false, profile } = {}) {
 // for it: the wrapper judges the environment it builds for the child with it (not its own), so the pre-read of the user rules and the child see
 // the same directory, whichever way the variable reached the child (the session allow-list, an envPassthrough name of the profile, or not at all).
 function configDirOf(env, home) {
-  return env.CLAUDE_CONFIG_DIR || env.OMC_CLAUDE_CONFIG_DIR || join(home, '.claude');
+  const configured = (env.CLAUDE_CONFIG_DIR ?? '').trim() || (env.OMC_CLAUDE_CONFIG_DIR ?? '').trim();
+  return configured || join(home, '.claude');
 }
 
 // The loopback gateway of the account pool: the session carries OMC_ACCOUNT_POOL=anthropic (set only by the account session starter), the port of
@@ -244,6 +249,18 @@ function isForeignProvider(env) {
   return !isAnthropicUrl(base);
 }
 
+// The keys of the account gateway in an environment: the gateway address, the client token header and the markers of the account session. A child that
+// carries a leased account token takes none of them: the token would go through the gateway or to another address (the default is Anthropic).
+const GATEWAY_ENV = Object.freeze(['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT']);
+
+// `env` without the gateway keys; the same object when it holds none of them.
+function withoutGatewayEnv(env) {
+  if (!GATEWAY_ENV.some((name) => name in env)) return env;
+  const copy = { ...env };
+  for (const name of GATEWAY_ENV) delete copy[name];
+  return copy;
+}
+
 module.exports = {
   providerEnv,
   PROVIDER_ENV_KEYS,
@@ -261,4 +278,5 @@ module.exports = {
   isAccountPoolGateway,
   isAnthropicUrl,
   isForeignProvider,
+  withoutGatewayEnv,
 };
