@@ -270,6 +270,29 @@ describe('mergeProjectMemory', () => {
   // customNotes merge
   // -------------------------------------------------------------------------
 
+  it('merges an id-less copy into the entry with the same text and id, in both merge orders, with different timestamps', () => {
+    const withId: UserDirective = { id: 'dir-tabs', timestamp: 100, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' };
+    const withoutId: UserDirective = { timestamp: 200, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' };
+
+    const storedFirst = mergeProjectMemory(baseMemory({ userDirectives: [withId] }), { userDirectives: [withoutId] });
+    const copyFirst = mergeProjectMemory(baseMemory({ userDirectives: [withoutId] }), { userDirectives: [withId] });
+
+    for (const merged of [storedFirst, copyFirst]) {
+      expect(merged.userDirectives).toHaveLength(1);
+      expect(merged.userDirectives[0]).toMatchObject({ id: 'dir-tabs', directive: 'Use tabs', timestamp: 200 });
+    }
+  });
+
+  it('a directive without timestamp still lets the incoming copy with the same text win on a tie', () => {
+    const stored = { directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' } as UserDirective;
+    const incoming = { directive: 'Use tabs', context: '', source: 'explicit', priority: 'high' } as UserDirective;
+
+    const merged = mergeProjectMemory(baseMemory({ userDirectives: [stored] }), { userDirectives: [incoming] });
+
+    expect(merged.userDirectives).toHaveLength(1);
+    expect(merged.userDirectives[0].priority).toBe('high');
+  });
+
   it('should merge customNotes by category+content identity', () => {
     const existing = baseMemory({
       customNotes: [
