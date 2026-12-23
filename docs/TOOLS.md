@@ -848,6 +848,27 @@ Without `verdicts`, returns a deterministic sample of up to 50 relations with th
 
 `wiki_merge` lists duplicate candidates with their evidence and a confidence; it changes nothing and takes no arguments besides `workingDirectory`. Merging is not available in this build.
 
+### Memory index (`OMC_MEMORY_INDEX=1`)
+
+Set `OMC_MEMORY_INDEX=1` when the MCP server starts to answer `wiki_query` from a full-text index instead of the keyword scan. The index is a derived SQLite file at `.omc/state/index/memory.db`; it is rebuilt when the wiki, the project memory or the notepad change, and deleting it is safe. Without the switch, `wiki_query` behaves as before.
+
+With the switch on, these changes apply to the tools:
+
+| Tool | Change |
+| --- | --- |
+| `wiki_query` | `mode` takes `any` (default), `all` or `phrase`. Each hit has an `Id` line (`wiki:<slug>` or `global:<slug>`) that `wiki_read` takes as `id`, and a `Preview` of at most 500 characters, a `Truncated` flag with the `Full length`, and a `Citation` with `path`, `line_start`, `line_end`, `offset`, a snippet of at most 480 characters, and the file's `sha256`. |
+| `wiki_read` | Takes `id` as well as `page`: `wiki:<slug>`, `global:<slug>`, `note:<timestamp>`, `directive:<timestamp>` or `notepad:main`. |
+| `wiki_lookup` | `name` finds one page by exact slug, title or alias, ignoring case. A miss or several matches are reported. |
+| `wiki_add`, `wiki_ingest` | Take `aliases`, which `wiki_lookup` also matches. Aliases are trimmed, and blanks and repeats (ignoring case) are dropped. |
+
+Ranking combines BM25 with freshness (halves every 90 days), an origin weight (stated 1.0, unknown 0.8, inferred 0.7, imported 0.6, tool 0.5), and MMR diversity (lambda 0.7, Jaccard over tokens). `OMC_MEMORY_WEIGHT_<ORIGIN>` (`STATED`, `UNKNOWN`, `INFERRED`, `IMPORTED`, `TOOL`) overrides a weight, and `OMC_MEMORY_MMR=0` turns MMR off. Pages whose `tags` include `auto-captured` have origin `unknown`.
+
+Scope comes from `OMC_MEMORY_SCOPE`: `project` (default), `global` (the shared library only) or `project-tagged` (the project plus the library). The library is read-only: `$OMC_HOME/global-memory/wiki`, or `~/.omc/global-memory/wiki` when `OMC_HOME` is not set.
+
+Vectors are optional. Set `OMC_EMBED_URL` (an `https` URL, or `http` on `127.0.0.1` or `[::1]` only), `OMC_EMBED_MODEL`, and `OMC_EMBED_KEY_ENV` (the name of the variable that holds the API key; the key is sent as a bearer token and never printed). The client calls `POST {url}/embeddings` in the OpenAI format; vector and keyword rankings are fused by reciprocal rank. A changed model or dimension pauses vector search (the result says `vector_paused: true`) until `omc memory index --force`. Each text is cut to 6000 characters before it is sent. If the endpoint fails, results come from the keyword index, with one warning per process, and the endpoint is not called again for 5 minutes. A text the endpoint refuses with HTTP 400, 413 or 422 is left out of the vectors for that model and is not sent again; the other texts are still filled. Vectors still missing on an open (after a failed or skipped fill, or after `OMC_EMBED_URL` was set on an existing index) are filled by the next query or `omc memory index`.
+
+If `better-sqlite3` or FTS5 is not available, the index is skipped with one warning and `wiki_query` uses the keyword scan. `omc memory index` exits with 1 and points to `omc memory diagnose`, which says which part is missing. A file that is not a readable database is rebuilt on the next search.
+
 ---
 
 ## Task List
