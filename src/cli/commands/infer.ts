@@ -22,8 +22,6 @@ import { openAiSpeechConfig } from '../../tools/tts/config.js';
 import { xaiApiKey } from '../../tools/tts/providers/xai.js';
 import { ttsTool } from '../../tools/tts/tool.js';
 import { failLostJob, startGeneration } from '../../tools/media/tool.js';
-import { describeEngine } from '../../voice/tts.js';
-import { listVoices } from '../../voice/voices.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import {
   TERMINAL_STATES,
@@ -46,7 +44,6 @@ const ERROR_EXCERPT_CHARS = 300;
 const MAX_DURATION_SECONDS = 7200;
 const MAX_RESOLUTION_CHARS = 32;
 const MAX_ASPECT_RATIO_CHARS = 16;
-const DEFAULT_VOICE_LIMIT = 12;
 
 /** The provider CLIs that run read-only: claude without its tools, codex in its read-only sandbox, gemini in plan mode. */
 const MODEL_PROVIDERS = ['claude', 'codex', 'gemini'] as const;
@@ -563,13 +560,8 @@ function imageStatus(): { available: boolean; provider: string | null; error?: s
   }
 }
 
-/** The speech providers `tts providers` lists: the chain's providers, plus the local voice engine, which the chain does not name. */
-const SPEECH_PROVIDERS = [...TTS_PROVIDERS, 'local'] as const;
-type SpeechProvider = (typeof SPEECH_PROVIDERS)[number];
-
-/** True when the speech candidate can be called: its settings are present, or the local engine exists. */
-function speechReady(name: SpeechProvider): boolean {
-  if (name === 'local') return !describeEngine().startsWith('none');
+/** True when the speech candidate can be called: its settings are present. */
+function speechReady(name: TtsProviderName): boolean {
   try {
     if (name === 'openai') openAiSpeechConfig();
     else xaiApiKey();
@@ -585,18 +577,12 @@ function speechCandidates(): TtsProviderName[] {
 
 function ttsStatus(): {
   available: boolean;
-  providers: Array<{ name: string; inChain: boolean; ready: boolean; voicesOnly: boolean }>;
+  providers: Array<{ name: string; inChain: boolean; ready: boolean }>;
   error?: string;
 } {
   try {
     const chain = ttsChain();
-    // The local engine only speaks the voices of `tts voices`; `tts convert` uses the chain's providers alone.
-    const providers = SPEECH_PROVIDERS.map((name) => ({
-      name,
-      inChain: (chain as readonly string[]).includes(name),
-      ready: speechReady(name),
-      voicesOnly: name === 'local',
-    }));
+    const providers = TTS_PROVIDERS.map((name) => ({ name, inChain: chain.includes(name), ready: speechReady(name) }));
     return { available: speechCandidates().length > 0, providers };
   } catch (error) {
     return { available: false, providers: [], error: messageOf(error) };
@@ -815,20 +801,6 @@ export function registerInferCommand(program: Command): void {
   ).action((flags: Parameters<typeof convertSpeech>[0] & { json?: boolean }) =>
     perform('tts.convert', flags.json, () => convertSpeech(flags)),
   );
-
-  tts
-    .command('voices')
-    .description('List the voices of the local engine')
-    .option('--limit <n>', `how many voices to list (default ${DEFAULT_VOICE_LIMIT})`)
-    .option('--json', 'print the JSON envelope')
-    .action((flags: { limit?: string; json?: boolean }) =>
-      perform('tts.voices', flags.json, async () => {
-        if (!speechReady('local')) throw new InferError('unavailable', 'no local speech engine: set OMC_VOICE_TTS_CMD');
-        const limit = flags.limit === undefined ? DEFAULT_VOICE_LIMIT : positiveInt(flags.limit, '--limit');
-        const voices = await listVoices();
-        return { outputs: [{ type: 'json', value: voices.slice(0, limit) }] };
-      }),
-    );
 
   tts
     .command('providers')

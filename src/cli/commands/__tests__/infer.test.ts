@@ -57,7 +57,6 @@ const SAVED_ENV = [
   'OUT_DIR',
   'OMC_TTS_CHAIN',
   'OMC_TTS_API_KEY',
-  'OMC_VOICE_TTS_CMD',
   'OPENAI_API_KEY',
   'XAI_API_KEY',
   'OMC_IMAGE_PROVIDER',
@@ -283,18 +282,31 @@ describe('omc infer', () => {
     expect(envelope()).toMatchObject({ ok: false, error: { code: 'unavailable' } });
   });
 
-  it('tts convert names only the chain providers, and tts providers marks the local engine as voices-only', async () => {
-    process.env.OMC_TTS_CHAIN = 'openai,xai';
-    process.env.OMC_VOICE_TTS_CMD = 'fake-speak {text_path}';
-
-    await runInfer(['tts', 'convert', '--prompt', 'hi', '--output', 'out.mp3', '--json']);
-    expect(process.exitCode).toBe(2);
-    expect(envelope().error.message).not.toContain('OMC_VOICE_TTS_CMD');
-
+  it('tts providers lists only the cloud providers of the chain', async () => {
     await runInfer(['tts', 'providers', '--json']);
-    const providers = envelope().outputs[0].value as Array<{ name: string; ready: boolean; voicesOnly: boolean }>;
-    expect(providers.find((entry) => entry.name === 'local')).toMatchObject({ ready: true, voicesOnly: true });
-    expect(providers.find((entry) => entry.name === 'openai')).toMatchObject({ voicesOnly: false });
+
+    const providers = envelope().outputs[0].value as Array<{ name: string }>;
+    expect(providers.map((entry) => entry.name)).toEqual(['openai', 'xai']);
+  });
+
+  it('refuses the local speech provider by name and lists the supported ones', async () => {
+    process.env.OMC_TTS_CHAIN = 'local';
+
+    for (const args of [['tts', 'convert', '--prompt', 'hi', '--output', 'out.mp3'], ['tts', 'providers']]) {
+      await runInfer([...args, '--json']);
+
+      expect(process.exitCode).toBe(1);
+      expect(envelope()).toMatchObject({
+        ok: false,
+        error: { code: 'failed', message: 'OMC_TTS_CHAIN "local" is not supported: use one or more of openai, xai' },
+      });
+    }
+  });
+
+  it('has no tts voices command', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    await expect(runInfer(['tts', 'voices', '--json'])).rejects.toMatchObject({ code: 'commander.unknownCommand' });
   });
 
   it('model run fails with output_too_large above 10 MiB and returns no cut answer', async () => {
