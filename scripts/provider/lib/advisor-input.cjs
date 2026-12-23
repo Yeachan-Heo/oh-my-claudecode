@@ -24,7 +24,7 @@ const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const nodePath = require('node:path');
 const { maskCredentialShapes } = require('./redact.cjs');
-const { basename, join, posix: posixPath, relative, win32: win32Path } = nodePath;
+const { basename, join, posix: posixPath, relative, sep, win32: win32Path } = nodePath;
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { pathWithin } = require('./pathform.cjs');
 const { ADVISOR_STATUSES } = require('./vocab.cjs');
@@ -142,9 +142,7 @@ function verifyPath(raw, base, options = {}) {
 // Returns the refusal reason, or null when the path may be written.
 function writeRefusal(raw, rel, env = process.env) {
   if (credentialPatterns(env).some((re) => caseless(re).test(raw))) return CREDENTIAL_REFUSAL;
-  const fold = nameFold(process.platform);
-  const components = rel.split('/');
-  return locationRefusal(components, components[components.length - 1], (name) => trimTrailing(fold(name)));
+  return locationRefusal(rel);
 }
 
 // Question fields: a line `NAME: text` starts a field only when NAME is one of the template fields (TEMPLATE); other
