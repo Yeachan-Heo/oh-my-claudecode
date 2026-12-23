@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
+import { existsSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
+import { removeTeamStateTree } from '../external-push-guard.js';
 import { ABSOLUTE_MAX_WORKERS } from '../types.js';
 
 const mocks = vi.hoisted(() => ({
@@ -108,6 +110,20 @@ vi.mock('../model-contract.js', () => ({
 vi.mock('../mcp-comm.js', () => ({
   queueInboxInstruction: mocks.queueInboxInstruction,
 }));
+
+/**
+ * Removes a test home. Team state under it holds read-only guard directories, so each team state root goes through
+ * removeTeamStateTree, the same removal the team shutdown uses, which makes them writable first.
+ */
+async function removeHome(home: string): Promise<void> {
+  const teamsRoot = join(home, '.omc', 'state', 'team');
+  if (existsSync(teamsRoot)) {
+    for (const team of readdirSync(teamsRoot)) {
+      await removeTeamStateTree(join(teamsRoot, team));
+    }
+  }
+  await rm(home, { recursive: true, force: true });
+}
 
 describe('runtime-v2 Gemini preflight routing', () => {
   let cwd = '';
@@ -219,7 +235,7 @@ describe('runtime-v2 Gemini preflight routing', () => {
   afterEach(async () => {
     vi.unstubAllEnvs();
     if (cwd) removeWithPushGuards(cwd);
-    if (home) await rm(home, { recursive: true, force: true });
+    if (home) await removeHome(home);
   });
 
   it('rejects an invalid worker count before provider preflight or state creation', async () => {
