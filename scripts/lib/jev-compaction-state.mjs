@@ -61,6 +61,7 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { renderBinding } from './jev-binding.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { cleanForJevLong } from './jev-series-mask.mjs';
+import { unwrapSecretProxy } from './secret-substitute.mjs';
 import { CHECKPOINT_MAX_AGE_MS, claimPreCompactCheckpointRestore, preparePreCompactCheckpointRestore } from './precompact-restore.mjs';
 import { transcriptAgent } from './jev-task-list.mjs';
 
@@ -197,7 +198,7 @@ export function errorKey(tool, input) {
   const i = input && typeof input === 'object' ? input : {};
   if (typeof i.file_path === 'string') return i.file_path;
   if (typeof i.notebook_path === 'string') return i.notebook_path;
-  if (typeof i.command === 'string') return i.command.replace(/^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*/, '').trim().split(/\s+/).slice(0, 2).join(' ');
+  if (typeof i.command === 'string') return unwrapSecretProxy(i.command).replace(/^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*/, '').trim().split(/\s+/).slice(0, 2).join(' ');
   if (typeof i.url === 'string') return i.url;
   if (typeof i.pattern === 'string') return `${i.pattern} ${i.path ?? ''}`.trim();
   return `${tool} ${responseText(i).slice(0, 100)}`;

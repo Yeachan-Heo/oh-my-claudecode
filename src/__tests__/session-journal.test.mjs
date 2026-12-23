@@ -19,6 +19,7 @@ import {
 } from '../../scripts/lib/session-journal.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 import { sessionResumeTool } from '../tools/session-history-tools.js';
+import * as store from '../../scripts/lib/secret-store.mjs';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const REPO = join(__dirname, '..', '..');
@@ -46,6 +47,34 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(root, { recursive: true, force: true });
+});
+
+// A made-up value that matches no credential pattern: only the stored-literal masking can hide it.
+const STORED = 'SEKRET-PROMPT-3e91a0d4';
+
+describe('recordPrompt: the stored secret literals are masked before the row is written', () => {
+  beforeEach(() => {
+    store.setSecret(join(root, 'omc', 'secrets'), { name: 'PROMPT_KEY', kind: 'env', value: STORED, allowedHosts: [] });
+    vi.stubEnv('OMC_HOME', join(root, 'omc'));
+    vi.stubEnv('OMC_ENABLE_TOOLS', 'secrets');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('keeps a stored value out of the row, which carries the mask in its place', () => {
+    recordPrompt(stateRoot, 's1', null, `deploy with the key ${STORED} tonight`, ON);
+    const text = JSON.stringify(readJournal(stateRoot, 's1'));
+    expect(text).toContain('[REDACTED]');
+    expect(text).not.toContain(STORED);
+  });
+
+  it('writes no row when the secret store cannot be read, since its values cannot be masked', () => {
+    writeFileSync(join(root, 'omc', 'secrets', 'store.json'), '{ not json');
+    recordPrompt(stateRoot, 's2', null, `deploy with the key ${STORED} tonight`, ON);
+    expect(readJournal(stateRoot, 's2')).toEqual([]);
+  });
 });
 
 // The scenario of the step: prompt A, three edits of foo.ts, a failing npm test, one open task, prompt B.

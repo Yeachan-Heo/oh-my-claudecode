@@ -116,6 +116,25 @@ describe('the hooks as processes with a stored secret', () => {
     expect(out).toContain('the secret store cannot be read');
   });
 
+  it('OMC_COMPACT_STATE: the session journal keeps the masked command and error of both hooks', () => {
+    runHook(POST, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: `git commit -m ${VALUE}` },
+      tool_response: { stdout: 'committed', stderr: '', interrupted: false, isImage: false },
+    }, { OMC_COMPACT_STATE: '1' });
+    runHook(FAILURE, {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: `curl -H "X-Key: ${VALUE}" https://x.test` },
+      error: `auth failed for ${VALUE}`,
+    }, { OMC_COMPACT_STATE: '1' });
+    const journal = textOfFiles((file) => file.includes('session-journal') && file.endsWith('.jsonl'));
+    expect(journal).toContain('git commit -m [REDACTED]');
+    expect(journal).toContain('auth failed for [REDACTED]');
+    expect(filesHoldingValue()).toEqual([]);
+  });
+
   it('OMC_SHELL_CHECKS: keeps the value out of errors.jsonl when the result of a shell call carries it', () => {
     runHook(POST, {
       hook_event_name: 'PostToolUse',

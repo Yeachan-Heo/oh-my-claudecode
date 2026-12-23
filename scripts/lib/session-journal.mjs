@@ -18,6 +18,8 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { appendRegularFile, readRegularFile } from './regular-file.mjs';
 import { deriveCompactionEvents, errorDigest } from './jev-compaction-state.mjs';
 import { maskSecrets } from './jev-mask.mjs';
+import { loadSecretLiterals } from './secret-literals.mjs';
+import { maskSecretLiterals } from './secret-mask.mjs';
 import { transcriptAgent } from './jev-task-list.mjs';
 
 export const JOURNAL_HEADER = '[OMC: work state from before the compaction, session journal]';
@@ -133,14 +135,18 @@ export function readJournal(stateRoot, sessionId, agentId = null) {
 
 /**
  * Appends the prompt the user typed (UserPromptSubmit), masked. Text that is not the user's words (a scheduled task, a message from
- * another session, an output of a background agent: NOT_USER_PREFIXES) gets no row.
+ * another session, an output of a background agent: NOT_USER_PREFIXES) gets no row. The stored secret literals are masked first, so a
+ * value with no known shape is masked too; when the secret store cannot be read they cannot be masked, and no row is written.
  */
 export function recordPrompt(stateRoot, sessionId, agentId, prompt, env = process.env) {
   try {
     if (!journalOn(env) || !sessionId || !stateRoot) return;
     const text = String(prompt ?? '');
     if (!text.trim() || NOT_USER_PREFIXES.some((prefix) => text.trimStart().startsWith(prefix))) return;
-    appendRows(journalPath(stateRoot, sessionId, agentId), [{ t: 'prompt', text: maskSecrets(text).slice(0, PROMPT_STORE_CHARS) }]);
+    const { literals, notice } = loadSecretLiterals();
+    if (notice) return;
+    const masked = maskSecrets(maskSecretLiterals(text, literals));
+    appendRows(journalPath(stateRoot, sessionId, agentId), [{ t: 'prompt', text: masked.slice(0, PROMPT_STORE_CHARS) }]);
   } catch { /* the journal never breaks a hook */ }
 }
 
