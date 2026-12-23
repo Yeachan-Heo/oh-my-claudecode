@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import { encodeProjectPath } from '../../../utils/encode-project-path.js';
 import { projectTranscriptFiles } from '../transcripts.js';
 import { HOUR, sandbox, writeSessionIn, writeTranscript, type Message, type Sandbox } from './helpers.js';
@@ -63,5 +64,33 @@ describe('projectTranscriptFiles', () => {
     writeSessionIn(box, `${long}-extra`, 'sibling', messages('other project'));
 
     expect(sessionIdsOf(long)).toEqual(['in-package', 'in-root']);
+  });
+});
+
+describe('projectTranscriptFiles and the off-record switch', () => {
+  const jevLogDir = () => join(box.root, 'jev');
+
+  beforeEach(() => {
+    writeTranscript(box, 'on-record', messages('on'));
+    writeTranscript(box, 'off-record', messages('off'));
+    setOffRecord({ sessionId: 'off-record', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jevLogDir() });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('leaves out the transcript of a marked session while the switch is on', () => {
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    vi.stubEnv('OMC_JEV_LOG_DIR', jevLogDir());
+
+    expect(sessionIdsOf(box.project)).toEqual(['on-record']);
+  });
+
+  it('keeps the transcript of a marked session while the switch is off', () => {
+    vi.stubEnv('OMC_OFF_RECORD', '');
+    vi.stubEnv('OMC_JEV_LOG_DIR', jevLogDir());
+
+    expect(sessionIdsOf(box.project)).toEqual(['off-record', 'on-record']);
   });
 });
