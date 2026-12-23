@@ -65,62 +65,105 @@ function readCall(text, open) {
   return null;
 }
 
-// The code of an answer: its fences and its code spans. The block containers are the blockquote, { quote: true }, and the
-// list item, { col }, where col is the column its content starts at. A fence is a run of at least three backticks or
-// tildes at any indentation; a backtick fence's info string has no backtick. A fence closes with a run of the same
-// character, at least as long, at any indentation. A fence in a blockquote ends with the blockquote; a fence in a list
-// item does not end with the item, so an unclosed one runs to the end of the text. A span is a backtick run closed by the
-// next run of the same length in its paragraph; a run with no such closer is text.
-const BLOCKQUOTE = /^ {0,3}> ?/;
-const LIST_ITEM = /^( {0,3})([-+*]|\d{1,9}[.)])( *)/;
+// The code of an answer: its fences and its code spans. The containers are the blockquote, { quote: true }, and the list
+// item, { col }, where col is the index in the line where the item's content begins. They stay open from line to line,
+// as in CommonMark: a line continues a blockquote with its marker, and a list item with an indentation of col or more
+// (measured from the end of the outer containers' markers), and a blank line continues a list item. A line that
+// continues a container closes the containers it leaves, except that a non-blank line that starts no block continues
+// the open paragraph (a lazy line). A fence is a run of at least three backticks or tildes indented at most 3 columns
+// from its container's content; a backtick fence's info string has no backtick. It closes with a run of the same
+// character, at least as long, indented at most 3 columns. A fence ends with its container: the first line that leaves
+// a blockquote or a list item ends a fence inside it. A list marker may have any indentation inside a container and
+// at most 3 columns at the top level; an indented line of 4 columns or more that is not a list item is not a fence. A
+// span is a backtick run closed by the next run of the same length in its paragraph; a run with no such closer is text.
+const BLOCKQUOTE = /^[ \t]*>/;
+const LIST_ITEM = /^([ \t]*)([-+*]|\d{1,9}[.)])( *)/;
 const FENCE_OPEN = /^[ \t]*(`{3,}|~{3,})([^\n]*)$/;
 const FENCE_CLOSE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
 
-// The containers that open on a line, outermost first, and the position where the rest of the line begins.
-function openContainers(line) {
-  const containers = [];
-  let pos = 0;
-  for (;;) {
-    const quote = BLOCKQUOTE.exec(line.slice(pos));
-    if (quote) {
-      containers.push({ quote: true });
-      pos += quote[0].length;
-      continue;
-    }
-    const item = LIST_ITEM.exec(line.slice(pos));
-    if (!item || (item[3] === '' && item[0].length < line.length - pos)) break;
-    const gap = item[3].length;
-    const col = pos + item[1].length + item[2].length + (gap >= 1 && gap <= 4 ? gap : 1);
-    containers.push({ col });
-    pos = col;
+// The width of the leading spaces and tabs of s, a tab reaching the next multiple of 4.
+function indent(s) {
+  let width = 0;
+  for (const ch of s) {
+    if (ch === ' ') width += 1;
+    else if (ch === '\t') width += 4 - (width % 4);
+    else break;
   }
-  return { containers, pos };
+  return width;
 }
 
-// The position where the text of a line begins inside the containers of an open fence, or null when the line has left
-// a blockquote: its marker is missing. A list item line indented to its content is stepped past; a line with less
-// indentation stays in the fence, so a list item does not end its fence and only a closing run ends it.
-function enter(line, containers) {
+// The length of the blockquote marker that starts rest (at most 3 columns of indentation, and one optional space after
+// the '>'), or -1.
+function quoteLen(rest) {
+  const marker = BLOCKQUOTE.exec(rest);
+  if (!marker || indent(rest) > 3) return -1;
+  return marker[0].length + (rest[marker[0].length] === ' ' ? 1 : 0);
+}
+
+// The list marker that starts rest, or null. A marker must be followed by a space or the end of the line. Inside a
+// container it may have any indentation; at the top level, at most 3 columns.
+function listItem(rest, nested) {
+  const item = LIST_ITEM.exec(rest);
+  if (!item || (item[3] === '' && item[0].length < rest.length)) return null;
+  if (!nested && indent(rest) > 3) return null;
+  return item;
+}
+
+// True when rest starts a block that cannot be a lazy continuation of a paragraph.
+function startsBlock(rest) {
+  return quoteLen(rest) !== -1 || listItem(rest, true) !== null || fenceOpen(rest) !== null;
+}
+
+// The fence that rest opens, or null.
+function fenceOpen(rest) {
+  const fence = FENCE_OPEN.exec(rest);
+  if (!fence || indent(rest) > 3 || (fence[1][0] === '`' && fence[2].includes('`'))) return null;
+  return { ch: fence[1][0], len: fence[1].length };
+}
+
+// True when rest closes the fence.
+function fenceCloses(rest, fence) {
+  const close = FENCE_CLOSE.exec(rest);
+  return close !== null && indent(rest) <= 3 && close[1][0] === fence.ch && close[1].length >= fence.len;
+}
+
+// How many containers of the stack the line continues, and the index where the rest of the line begins.
+function continued(line, stack) {
   let pos = 0;
-  for (const container of containers) {
+  let matched = 0;
+  for (; matched < stack.length; matched++) {
+    const container = stack[matched];
+    const rest = line.slice(pos);
     if (container.quote) {
-      const quote = BLOCKQUOTE.exec(line.slice(pos));
-      if (!quote) return null;
-      pos += quote[0].length;
-    } else if (line.slice(pos).trim() === '') {
-      pos = line.length;
-    } else if (/^ */.exec(line.slice(pos))[0].length >= container.col - pos) {
+      const len = quoteLen(rest);
+      if (len === -1) break;
+      pos += len;
+    } else if (rest.trim() !== '') {
+      if (indent(rest) < container.col - pos) break;
       pos = container.col;
     }
   }
-  return pos;
+  return { matched, pos };
 }
 
-// The fence that a line opens, or null.
-function fenceOpen(rest) {
-  const fence = FENCE_OPEN.exec(rest);
-  if (!fence || (fence[1][0] === '`' && fence[2].includes('`'))) return null;
-  return { ch: fence[1][0], len: fence[1].length };
+// Pushes the containers that open at pos on the line and returns the index where the rest of the line begins.
+function openNew(line, pos, stack) {
+  for (;;) {
+    const rest = line.slice(pos);
+    const quote = quoteLen(rest);
+    if (quote !== -1) {
+      stack.push({ quote: true });
+      pos += quote;
+      continue;
+    }
+    const item = listItem(rest, stack.length > 0);
+    if (!item) return pos;
+    // The content starts after the marker and one to four spaces; five or more spaces leave one for the content.
+    const gap = item[3].length;
+    const col = pos + item[0].length - gap + (gap >= 1 && gap <= 4 ? gap : 1);
+    stack.push({ col });
+    pos = col;
+  }
 }
 
 // The code spans of the paragraph [from, to): each backtick run that has a closer of its length opens a span. A pass
@@ -142,9 +185,10 @@ function spanRanges(text, from, to, out) {
 }
 
 // The code of a text as [start, end) ranges in order: the fenced blocks, from the opening line through the closing line
-// (or to the line that leaves a blockquote, or to the end of the text), and the code spans of each paragraph.
+// (or to the line that leaves the fence's container, or to the end of the text), and the code spans of each paragraph.
 function codeRanges(text) {
   const ranges = [];
+  const stack = [];
   let fence = null;
   let para = -1;
   const endPara = (end) => {
@@ -156,11 +200,10 @@ function codeRanges(text) {
     const lineStart = start;
     start += raw.length + 1;
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    const { matched, pos: kept } = continued(line, stack);
     if (fence) {
-      const pos = enter(line, fence.containers);
-      if (pos !== null) {
-        const close = FENCE_CLOSE.exec(line.slice(pos));
-        if (close && close[1][0] === fence.ch && close[1].length >= fence.len) {
+      if (matched === stack.length) {
+        if (fenceCloses(line.slice(kept), fence)) {
           ranges.push([fence.start, start]);
           fence = null;
         }
@@ -169,17 +212,30 @@ function codeRanges(text) {
       ranges.push([fence.start, lineStart]);
       fence = null;
     }
-    const { containers, pos } = openContainers(line);
+    const unmatched = matched < stack.length;
+    const lazy = unmatched && line.slice(kept).trim() !== '' && para !== -1 && !startsBlock(line.slice(kept));
+    let pos = kept;
+    if (!lazy) {
+      if (unmatched) {
+        stack.length = matched;
+        endPara(lineStart);
+      }
+      const before = stack.length;
+      pos = openNew(line, pos, stack);
+      if (stack.slice(before).some((container) => !container.quote)) endPara(lineStart);
+    }
     const rest = line.slice(pos);
-    const blank = rest.trim() === '';
-    const opened = blank ? null : fenceOpen(rest);
-    if (opened) {
+    if (rest.trim() === '') {
       endPara(lineStart);
-      fence = { ...opened, containers, start: lineStart };
       continue;
     }
-    if (blank || containers.some((container) => !container.quote)) endPara(lineStart);
-    if (!blank && para === -1) para = lineStart;
+    const opened = fenceOpen(rest);
+    if (opened) {
+      endPara(lineStart);
+      fence = { ...opened, start: lineStart };
+      continue;
+    }
+    if (para === -1) para = lineStart;
   }
   endPara(text.length);
   if (fence) ranges.push([fence.start, text.length]);

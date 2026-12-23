@@ -1637,6 +1637,12 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       { answer: `> \`\`\`\n> x\n${SHIM_CALL}`, content: [...text('> ```\n> x'), readUse], stop: 'tool_use' },
       { answer: `\`\`\`\n${SHIM_CALL}`, content: text(`\`\`\`\n${SHIM_CALL}`), stop: 'end_turn' },
       { answer: twoTicks, content: [expect.objectContaining({ type: 'tool_use', name: 'Bash', input: { command: 'echo a`b' } }), expect.objectContaining({ type: 'tool_use', name: 'Read', input: { file_path: '/c`d' } })], stop: 'tool_use' },
+      { answer: `\`\`\`\n    \`\`\`\n${SHIM_CALL}\n    \`\`\`\n\`\`\``, content: text(`\`\`\`\n    \`\`\`\n${SHIM_CALL}\n    \`\`\`\n\`\`\``), stop: 'end_turn' },
+      { answer: `Type:\n\n    \`\`\`\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``, content: text(`Type:\n\n    \`\`\`\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``), stop: 'end_turn' },
+      { answer: `Type:\n\n    \`\`\`\n\nReading now.\n${SHIM_CALL}`, content: [...text('Type:\n\n    ```\n\nReading now.'), readUse], stop: 'tool_use' },
+      { answer: `- \`\`\`\n  code\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``, content: text(`- \`\`\`\n  code\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``), stop: 'end_turn' },
+      { answer: `- a\n  - b\n    - \`\`\`\n      ls\n      \`\`\`\n\n${SHIM_CALL}`, content: [...text('- a\n  - b\n    - ```\n      ls\n      ```'), readUse], stop: 'tool_use' },
+      { answer: `- a\n  - b\n    - \`\`\`\n      ls\n      \`\`\`\n\n\`\`\`\n${SHIM_CALL}\n\`\`\``, content: text(`- a\n  - b\n    - \`\`\`\n      ls\n      \`\`\`\n\n\`\`\`\n${SHIM_CALL}\n\`\`\``), stop: 'end_turn' },
     ];
     const fake = await fakeProvider((rec, res, n) => json(res, 200, {
       id: `chatcmpl-q${n}`,
@@ -1658,9 +1664,9 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   });
 
-  it('tool shim: 20 000 code spans in one paragraph are paired in one pass, and the call after them is read in time', async () => {
+  it('tool shim: 50 000 code spans in one paragraph are paired in one pass, and the call after them is read in time', async () => {
     const readUse = expect.objectContaining({ type: 'tool_use', name: 'Read', input: { file_path: '/a' } });
-    const prose = '`a` '.repeat(20000).trim();
+    const prose = '`a` '.repeat(50000).trim();
     const fake = await fakeProvider((rec, res) => json(res, 200, {
       id: 'chatcmpl-spans',
       choices: [{ message: { role: 'assistant', content: `${prose} ${SHIM_CALL}` }, finish_reason: 'stop' }],
