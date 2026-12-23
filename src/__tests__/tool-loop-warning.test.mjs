@@ -367,7 +367,8 @@ describe('tool-loop warning hook', () => {
     for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) {
       const r = run({ session_id: 's-window', tool_use_id: `w${n}`, ...(n % 2 === 1 ? A : B) }, state, { OMC_JEV_LOOP_WARNING_WINDOW: window });
       expect(r.status).toBe(0);
-      expect(r.stdout.trim()).toBe('');
+      // The verifier always answers {continue: true}; a call that warns nothing adds no context.
+      expect(context(r)).toBe('');
     }
     expect(journal(laneDir)).toHaveLength(0);
     expect(JSON.parse(readFileSync(stateFileOf(laneDir, 's-window', ''), 'utf8')).sequence).toEqual([]);
