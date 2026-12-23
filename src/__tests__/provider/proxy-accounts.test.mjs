@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
-import { makeTmp } from './_helpers.mjs';
+import { makeTmp, waitProcessGone } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.url));
@@ -49,12 +49,18 @@ function serverProcesses(dir) {
   return found;
 }
 
-function killServers(dir) {
-  for (const { pid } of serverProcesses(dir)) {
+// SIGKILL is delivered asynchronously: the process can still be listed for a moment after kill() returns. The
+// wait is bounded, and a server that outlives it is still listed, so the check in afterAll fails on it.
+const KILL_WAIT_MS = 5000;
+
+async function killServers(dir) {
+  const found = serverProcesses(dir);
+  for (const { pid } of found) {
     try {
       process.kill(pid, 'SIGKILL');
     } catch { /* gone */ }
   }
+  await Promise.all(found.map(({ pid }) => waitProcessGone(pid, KILL_WAIT_MS)));
 }
 
 describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
@@ -66,11 +72,11 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     tmp = makeTmp('provider-accounts-gw-');
   });
   afterEach(async () => {
-    killServers(tmp.dir);
+    await killServers(tmp.dir);
     while (fakes.length) await fakes.pop().close();
   });
-  afterAll(() => {
-    killServers(tmp.dir);
+  afterAll(async () => {
+    await killServers(tmp.dir);
     expect(serverProcesses(tmp.dir)).toEqual([]);
     tmp.cleanup();
   });
