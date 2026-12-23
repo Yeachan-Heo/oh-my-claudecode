@@ -2758,7 +2758,6 @@ addMcpCallCommands(mcp);
 program.addCommand(mcp);
 program.addCommand(instructionsCommand());
 program.addCommand(guiCommand());
-program.addCommand(instructionsCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
