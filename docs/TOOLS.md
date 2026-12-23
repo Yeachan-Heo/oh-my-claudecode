@@ -1433,7 +1433,6 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `encoding` | `text_read`, `text_edit` |
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
-| `memory-directives` | `project_memory_remove_directive` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 
