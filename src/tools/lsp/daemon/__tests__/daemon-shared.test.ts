@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import { fileURLToPath } from 'url';
 import { LspDaemonUnavailableError } from '../client.js';
 import { SharedLspDaemon } from '../ensure.js';
+import { CALLER } from './daemon-test-helpers.js';
 import { hoverTool, installDaemonTestHooks, listenWith, pathsIn, serve, servers, until } from './daemon-discovery-helpers.js';
 
 installDaemonTestHooks();
@@ -18,7 +19,7 @@ describe('LSP daemon shared connection', () => {
       },
     }));
 
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).resolves.toEqual({
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
     await shared.close();
@@ -35,14 +36,14 @@ describe('LSP daemon shared connection', () => {
         void serve(paths, [hoverTool()]);
       },
     }));
-    await shared.call('lsp_hover', { file: 'a.ts' }, '/work');
+    await shared.call('lsp_hover', { file: 'a.ts' }, CALLER);
     expect(spawns).toBe(1);
 
     await servers[0].close();
     // Wait until the client has seen the close, so the next call takes the reconnect path.
     await until(() => (shared as unknown as { sharedConnection: { isClosed: boolean } | null }).sharedConnection?.isClosed === true);
 
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).resolves.toEqual({
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
     expect(spawns).toBe(2);
@@ -62,11 +63,11 @@ describe('LSP daemon failure memo', () => {
       },
     }));
 
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     expect(spawns).toBe(1);
 
     const started = Date.now();
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     expect(Date.now() - started).toBeLessThan(1_000);
     expect(spawns).toBe(1);
   }, 20_000);
@@ -85,9 +86,9 @@ describe('LSP daemon failure memo', () => {
       }),
       () => clock,
     );
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     clock += 60_000;
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     expect(spawns).toBe(2);
   }, 30_000);
 
@@ -113,10 +114,10 @@ describe('LSP daemon failure memo', () => {
       () => clock,
     );
 
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     clock += 60_000;
 
-    await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).resolves.toEqual({
+    await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
     expect(spawns).toBe(1);
@@ -133,7 +134,7 @@ describe('LSP daemon failure memo', () => {
       },
     }));
 
-    const pending = shared.call('lsp_hover', { file: 'a.ts' }, '/work');
+    const pending = shared.call('lsp_hover', { file: 'a.ts' }, CALLER);
     await shared.close();
     await pending.catch(() => undefined);
 
@@ -174,10 +175,10 @@ describe('LSP daemon failure memo', () => {
       };
     });
 
-    const first = shared.call('lsp_hover', { file: 'a.ts' }, '/work').catch((error: unknown) => error);
+    const first = shared.call('lsp_hover', { file: 'a.ts' }, CALLER).catch((error: unknown) => error);
     await firstSpawned;
     const closing = shared.close();
-    const second = shared.call('lsp_hover', { file: 'b.ts' }, '/work');
+    const second = shared.call('lsp_hover', { file: 'b.ts' }, CALLER);
 
     await expect(second).resolves.toEqual({ content: [{ type: 'text', text: 'hover /work/b.ts' }] });
     await closing;
@@ -199,11 +200,11 @@ describe('LSP daemon failure memo', () => {
       },
     }));
     try {
-      await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toThrow(
+      await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toThrow(
         'alive but its socket does not answer',
       );
       const started = Date.now();
-      await expect(shared.call('lsp_hover', { file: 'a.ts' }, '/work')).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+      await expect(shared.call('lsp_hover', { file: 'a.ts' }, CALLER)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
       expect(Date.now() - started).toBeLessThan(1_000);
       expect(spawns).toBe(0);
     } finally {

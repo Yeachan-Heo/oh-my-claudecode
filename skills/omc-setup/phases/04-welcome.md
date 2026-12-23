@@ -79,7 +79,7 @@ That's it! Just use Claude Code normally.
 
 Show this section for `upgrade-2x` or `legacy-setup` from the Detect Upgrade output (`legacy-setup` covers any persisted `setupVersion` 2.x-4.x, so 4.x users see it, and includes migration the installer left pending). Skip it for `standard`.
 
-The following commands and keywords were removed in 5.0.0 and are not aliased:
+The following commands and keywords were removed in 5.0.0. Eleven of them keep a manual stub that points to the replacement (a stub is not an alias); the rest are gone:
 /ultrawork, /ultraqa, /ultrapilot, /swarm, /pipeline, /merge-readiness,
 /deep-dive, /sciomc, /ccg, /omc-teams, /setup, /mcp-setup, /omc-reference,
 /learner, /writer-memory, /local-build-reminder.
