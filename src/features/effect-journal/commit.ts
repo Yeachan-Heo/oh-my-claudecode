@@ -135,14 +135,14 @@ async function commitFenced(locator: Locator): Promise<EffectCommitOutcome> {
  * never reclaimed while alive. A fence whose holder is gone (the PID is dead, or another process has taken it) is reclaimed
  * once two provider rounds should have ended: each round lasts at most the timeout plus the kill grace. That age is a
  * heuristic, not a guarantee: only the parent ends the provider tree, and a detached provider child on POSIX can outlive its
- * round, so the provider may still be running when the fence is reclaimed.
+ * round, so the provider may still be running when the fence is reclaimed. A taken PID is told by the start identity the
+ * lock records: not on Windows, and on Linux only within one PID namespace. Otherwise the live PID keeps the fence.
  */
 function acquireAcceptFence(locator: Locator): FileLockHandle | null {
   const fencePath = `${effectRecordPath(locator.stateDir, locator.scope, locator.key)}.accept.lock`;
   return acquireFileLockSync(fencePath, {
     timeoutMs: 0,
     staleLockMs: 2 * (locator.timeoutMs + KILL_GRACE_MS),
-    recordOwnerStart: true,
   });
 }
 

@@ -4,7 +4,7 @@
  */
 
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, readlinkSync, utimesSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EFFECT_ACCEPT_RULES_FILE, type EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
@@ -160,7 +160,7 @@ describe('effect_commit', () => {
     expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
   });
 
-  it.skipIf(getProcessStartIdentitySync(process.pid) === null)('reclaims an accept fence whose PID another process has taken', async () => {
+  it.skipIf(process.platform === 'win32' || getProcessStartIdentitySync(process.pid) === null)('reclaims an accept fence whose PID another process has taken', async () => {
     const c = freshCase();
     const input = { effect_kind: 'release', effect_id: 'e55', args: { tag: 'v1' } };
     const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: input.args, session_id: 'session-1' }));
@@ -168,7 +168,9 @@ describe('effect_commit', () => {
     transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e55', bindingSha256, to: 'dispatched' });
     // The PID is alive (this test process), but the recorded start identity is not its own: the holder is gone.
     const fence = `${effectRecordPath(c.stateDir, 'release', 'e55')}.accept.lock`;
-    writeFileSync(fence, JSON.stringify({ pid: process.pid, timestamp: 0, processStart: 'another-process' }));
+    // On Linux the start identity is compared only for a lock written in the reader's PID namespace.
+    const ns = process.platform === 'linux' ? readlinkSync('/proc/self/ns/pid') : undefined;
+    writeFileSync(fence, JSON.stringify({ pid: process.pid, timestamp: 0, start: 'another-process', ...(ns ? { ns } : {}) }));
     utimesSync(fence, new Date(0), new Date(0));
     expireDispatch(c, 'e55');
 

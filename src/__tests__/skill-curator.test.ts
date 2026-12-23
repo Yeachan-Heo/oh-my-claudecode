@@ -4,7 +4,7 @@
  */
 
 import { createHash } from 'crypto';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -667,6 +667,335 @@ describe('restore and archive (review fix)', () => {
     expect(listArchived()).toEqual([]);
     expect(readLedger().find((row) => row.action === 'purge')?.sha256)
       .toBe(createHash('sha256').update(skillBody('purge', 'extracted')).digest('hex'));
+  });
+});
+
+describe('archive rollback, staged purge and flag rollback', () => {
+  it('moves the file and the compat entry back when the usage update fails during archive', async () => {
+    const claudeDir = join(tmp, 'claude-rollback');
+    const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    vi.resetModules();
+    vi.doMock('../lib/atomic-write.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../lib/atomic-write.js')>()),
+      atomicWriteJsonSync: () => {
+        throw new Error('usage write failed');
+      },
+    }));
+    try {
+      const learnedDir = join(claudeDir, 'skills', 'omc-learned');
+      const learned = join(learnedDir, 'rolled.md');
+      const compat = join(claudeDir, 'skills', 'rolled', 'SKILL.md');
+      mkdirSync(learnedDir, { recursive: true });
+      writeFileSync(learned, skillBody('rolled', 'extracted'));
+      const compatModule = await import('../utils/user-skill-compat.js');
+      expect(compatModule.ensureClaudeCodeUserSkillCompat('rolled', learned)).toBe(true);
+      const curator = await import('../hooks/learner/curator.js');
+      writeUsage({ [learned]: usageRecord() });
+
+      expect(() => curator.archiveSkill(learned, NOW)).toThrow('usage write failed');
+
+      expect(existsSync(learned)).toBe(true);
+      expect(existsSync(compat)).toBe(true);
+      expect(curator.listArchived()).toEqual([]);
+      expect(curator.readLedger().map((row) => row.action)).toEqual(['archive', 'archive-rollback']);
+    } finally {
+      vi.doUnmock('../lib/atomic-write.js');
+      if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
+      vi.resetModules();
+    }
+  });
+
+  it('moves the file and the compat entry back when the ledger cannot be written during archive', async () => {
+    const claudeDir = join(tmp, 'claude-ledger-dir');
+    const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    vi.resetModules();
+    try {
+      const learnedDir = join(claudeDir, 'skills', 'omc-learned');
+      const learned = join(learnedDir, 'ledger-dir.md');
+      const compat = join(claudeDir, 'skills', 'ledger-dir', 'SKILL.md');
+      mkdirSync(learnedDir, { recursive: true });
+      writeFileSync(learned, skillBody('ledger-dir', 'extracted'));
+      const compatModule = await import('../utils/user-skill-compat.js');
+      expect(compatModule.ensureClaudeCodeUserSkillCompat('ledger-dir', learned)).toBe(true);
+      const curator = await import('../hooks/learner/curator.js');
+      writeUsage({ [learned]: usageRecord() });
+      const { ledgerFile } = curator.skillCuratorPaths();
+      rmSync(ledgerFile, { force: true });
+      mkdirSync(ledgerFile, { recursive: true });
+
+      expect(() => curator.archiveSkill(learned, NOW)).toThrow();
+
+      expect(existsSync(learned)).toBe(true);
+      expect(existsSync(compat)).toBe(true);
+      expect(curator.readSkillUsage()[learned]?.state).toBe('active');
+      expect(curator.listArchived()).toEqual([]);
+    } finally {
+      if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
+      vi.resetModules();
+    }
+  });
+
+  it('keeps an archived skill restorable when the usage write fails and the file cannot go back', async () => {
+    const learned = writeUserSkill('interrupted', 'extracted', NOW - 60 * DAY);
+    const content = skillBody('interrupted', 'extracted');
+    vi.resetModules();
+    let failNextWrite = true;
+    vi.doMock('../lib/atomic-write.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../lib/atomic-write.js')>();
+      return {
+        ...actual,
+        atomicWriteJsonSync: (...args: Parameters<typeof actual.atomicWriteJsonSync>) => {
+          if (!failNextWrite) return actual.atomicWriteJsonSync(...args);
+          failNextWrite = false;
+          // A concurrent learner recreates the skill at the archived path, so the rollback cannot move the file back.
+          writeFileSync(learned, skillBody('recreated', 'manual'));
+          throw new Error('usage write failed');
+        },
+      };
+    });
+    try {
+      const curator = await import('../hooks/learner/curator.js');
+      writeUsage({ [learned]: usageRecord() });
+
+      expect(() => curator.archiveSkill(learned, NOW)).toThrow('usage write failed');
+
+      const archive = curator.latestArchiveOf(learned)?.archive ?? '';
+      expect(existsSync(archive)).toBe(true);
+      expect(readFileSync(archive, 'utf8')).toBe(content);
+
+      rmSync(learned);
+      curator.restoreSkill(archive, learned, NOW + DAY);
+      expect(readFileSync(learned, 'utf8')).toBe(content);
+    } finally {
+      vi.doUnmock('../lib/atomic-write.js');
+      vi.resetModules();
+    }
+  });
+
+  it('rolls back only the flag a failed change set', () => {
+    const path = writeUserSkill('flag-field', 'extracted', NOW - 60 * DAY);
+    const before = usageRecord({ injections: 7, adopted: true });
+    writeUsage({ [path]: before });
+    rmSync(skillCuratorPaths().ledgerFile, { force: true });
+    mkdirSync(skillCuratorPaths().ledgerFile, { recursive: true });
+
+    expect(() => setSkillFlag(path, 'pinned', true, NOW)).toThrow();
+
+    expect(readSkillUsage()[path]).toEqual(before);
+  });
+
+  it('deletes the usage record a flag change created when its ledger row cannot be written', () => {
+    const path = writeUserSkill('flag-new-record', 'extracted', NOW - 60 * DAY);
+    rmSync(skillCuratorPaths().ledgerFile, { force: true });
+    mkdirSync(skillCuratorPaths().ledgerFile, { recursive: true });
+
+    expect(() => setSkillFlag(path, 'pinned', true, NOW)).toThrow();
+
+    expect(readSkillUsage()[path]).toBeUndefined();
+  });
+
+  it('restores the whole archived record of a rolled back flag change when nothing changed it since', () => {
+    const path = writeUserSkill('archived-untouched', 'extracted', NOW - 60 * DAY);
+    const before = usageRecord({ state: 'archived', adopted: true, injections: 4 });
+    writeUsage({ [path]: before });
+    rmSync(skillCuratorPaths().ledgerFile, { force: true });
+    mkdirSync(skillCuratorPaths().ledgerFile, { recursive: true });
+
+    expect(() => setSkillFlag(path, 'pinned', true, NOW)).toThrow();
+
+    expect(readSkillUsage()[path]).toEqual(before);
+  });
+
+  it('keeps a record that changed during a rolled back flag change and resets only the flag', async () => {
+    const path = writeUserSkill('archived-moved-on', 'extracted', NOW - 60 * DAY);
+    writeUsage({ [path]: usageRecord({ state: 'archived', adopted: true }) });
+    rmSync(skillCuratorPaths().ledgerFile, { force: true });
+    mkdirSync(skillCuratorPaths().ledgerFile, { recursive: true });
+    let movedOn = true;
+    vi.resetModules();
+    vi.doMock('../lib/atomic-write.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../lib/atomic-write.js')>();
+      return {
+        ...actual,
+        atomicWriteJsonSync: (...args: Parameters<typeof actual.atomicWriteJsonSync>) => {
+          actual.atomicWriteJsonSync(...args);
+          if (movedOn) {
+            // A concurrent learner writes the record after the flag change and before its ledger row fails.
+            movedOn = false;
+            writeUsage({ [path]: usageRecord({ injections: 9 }) });
+          }
+        },
+      };
+    });
+    try {
+      const curator = await import('../hooks/learner/curator.js');
+
+      expect(() => curator.setSkillFlag(path, 'pinned', true, NOW)).toThrow();
+
+      const after = curator.readSkillUsage()[path];
+      expect(after?.injections).toBe(9);
+      expect(after?.state).toBe('active');
+      expect(after?.pinned).toBeFalsy();
+    } finally {
+      vi.doUnmock('../lib/atomic-write.js');
+      vi.resetModules();
+    }
+  });
+
+  /**
+   * Archives an older copy of a skill, then archives a newer copy at the same path while its usage write fails. The newer
+   * copy goes back to the path and its archive row is compensated. The archive module is loaded under the failing write.
+   */
+  async function newerArchiveRolledBack(name: string) {
+    const path = writeUserSkill(name, 'extracted', NOW - 60 * DAY);
+    const older = archiveSkill(path, NOW - DAY);
+    const olderContent = readFileSync(older);
+    writeFileSync(path, skillBody(name, 'manual'));
+    let failNextWrite = true;
+    vi.resetModules();
+    vi.doMock('../lib/atomic-write.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../lib/atomic-write.js')>();
+      return {
+        ...actual,
+        atomicWriteJsonSync: (...args: Parameters<typeof actual.atomicWriteJsonSync>) => {
+          if (!failNextWrite) return actual.atomicWriteJsonSync(...args);
+          failNextWrite = false;
+          throw new Error('usage write failed');
+        },
+      };
+    });
+    const curator = await import('../hooks/learner/curator.js');
+    const { skillCuratorCommand } = await import('../cli/commands/skill-curator.js');
+    expect(() => curator.archiveSkill(path, NOW)).toThrow('usage write failed');
+    return { skillCuratorCommand, path, older, olderContent };
+  }
+
+  it('restores an older archived copy through the command after a later archive of the same path was rolled back', async () => {
+    const { skillCuratorCommand, path, older, olderContent } = await newerArchiveRolledBack('restore-older');
+    try {
+      expect(existsSync(path)).toBe(true);
+      // The rolled back copy holds the path; removing it frees the path for the older copy.
+      rmSync(path);
+      const errors: string[] = [];
+      expect(skillCuratorCommand(['restore', path], { now: NOW, cwd: tmp, out: () => {}, err: (line) => errors.push(line) })).toBe(0);
+      expect(readFileSync(path).equals(olderContent)).toBe(true);
+      expect(existsSync(older)).toBe(false);
+    } finally {
+      vi.doUnmock('../lib/atomic-write.js');
+      vi.resetModules();
+    }
+  });
+
+  it('purges the older archived copy through the command after a later archive of the same path was rolled back', async () => {
+    const { skillCuratorCommand, path, older } = await newerArchiveRolledBack('purge-older');
+    try {
+      const errors: string[] = [];
+      expect(skillCuratorCommand(['purge', path, '--yes'], { now: NOW, cwd: tmp, out: () => {}, err: (line) => errors.push(line) })).toBe(0);
+      expect(existsSync(older)).toBe(false);
+      expect(existsSync(path)).toBe(true);
+    } finally {
+      vi.doUnmock('../lib/atomic-write.js');
+      vi.resetModules();
+    }
+  });
+
+  it('applyCuration leaves the archived record of a missing file as it is', () => {
+    const path = join(userDir, 'missing.md');
+    writeUsage({ [path]: usageRecord({ state: 'archived' }) });
+
+    applyCuration([{ path, decision: 'active', idleDays: 0, reason: 'recently used' }], NOW);
+
+    expect(readSkillUsage()[path]?.state).toBe('archived');
+  });
+
+  it('keeps the archived file in place when the purge ledger row cannot be written', () => {
+    const path = writeUserSkill('purge-fail', 'extracted', NOW - 60 * DAY);
+    const archive = archiveSkill(path, NOW);
+    rmSync(skillCuratorPaths().ledgerFile, { force: true });
+    mkdirSync(skillCuratorPaths().ledgerFile, { recursive: true });
+
+    expect(() => purgeArchived(archive, path, NOW)).toThrow();
+
+    expect(existsSync(archive)).toBe(true);
+  });
+
+  it('completes an interrupted purge whose ledger row was already written', () => {
+    const path = writeUserSkill('purge-done', 'extracted', NOW - 60 * DAY);
+    const archive = archiveSkill(path, NOW);
+    const sha256 = createHash('sha256').update(readFileSync(archive)).digest('hex');
+    renameSync(archive, `${archive}.purging`);
+    appendFileSync(skillCuratorPaths().ledgerFile, `${JSON.stringify({ action: 'purge', path, archive, sha256, at: NOW })}\n`);
+
+    expect(() => purgeArchived(archive, path, NOW)).not.toThrow();
+
+    expect(readdirSync(dirname(archive)).filter((name) => name.includes('purge-done'))).toEqual([]);
+    expect(readLedger().filter((row) => row.action === 'purge')).toHaveLength(1);
+  });
+
+  it('finishes a staged purge whose copy has the same bytes as the archive file', () => {
+    const path = writeUserSkill('purge-same', 'extracted', NOW - 60 * DAY);
+    const archive = archiveSkill(path, NOW);
+    copyFileSync(archive, `${archive}.purging`);
+
+    expect(() => purgeArchived(archive, path, NOW)).not.toThrow();
+
+    expect(existsSync(archive)).toBe(false);
+    expect(existsSync(`${archive}.purging`)).toBe(false);
+    expect(readLedger().filter((row) => row.action === 'purge')).toHaveLength(1);
+  });
+
+  it('returns a staged archive without a purge row to the archive and purges it from the start', () => {
+    const path = writeUserSkill('purge-back', 'extracted', NOW - 60 * DAY);
+    const archive = archiveSkill(path, NOW);
+    const sha256 = createHash('sha256').update(readFileSync(archive)).digest('hex');
+    renameSync(archive, `${archive}.purging`);
+
+    purgeArchived(archive, path, NOW);
+
+    expect(readdirSync(dirname(archive)).filter((name) => name.includes('purge-back'))).toEqual([]);
+    expect(readLedger().filter((row) => row.action === 'purge')).toEqual([expect.objectContaining({ archive, sha256 })]);
+  });
+
+  it('restores the previous flag when the ledger row for the change cannot be written', () => {
+    const path = writeUserSkill('flag-fail', 'extracted', NOW - 60 * DAY);
+    writeUsage({ [path]: usageRecord() });
+    rmSync(skillCuratorPaths().ledgerFile, { force: true });
+    mkdirSync(skillCuratorPaths().ledgerFile, { recursive: true });
+
+    expect(() => setSkillFlag(path, 'pinned', true, NOW)).toThrow();
+
+    expect(readSkillUsage()[path]?.pinned).toBe(false);
+  });
+
+  it('starts a skill recreated at an archived path without the archived usage record', () => {
+    const path = writeUserSkill('recreated', 'extracted', NOW - 60 * DAY);
+    recordSkillUsage([path], NOW - 40 * DAY);
+    setSkillFlag(path, 'adopted', true, NOW - 40 * DAY);
+    archiveSkill(path, NOW - 39 * DAY);
+    writeUserSkill('recreated', 'manual', NOW - DAY);
+
+    recordSkillUsage([path], NOW);
+
+    expect(readSkillUsage()[path]).toMatchObject({ injections: 1, lastInjected: NOW, adopted: false, state: 'active' });
+  });
+
+  it('reports a manual skill recreated at an archived path until it is adopted', () => {
+    const path = join(userDir, 'manual-again.md');
+    writeUsage({ [path]: usageRecord({ adopted: true, state: 'archived', lastInjected: NOW - 40 * DAY }) });
+    writeUserSkill('manual-again', 'manual', NOW - DAY);
+
+    const [entry] = planCuration(
+      NOW,
+      [{ path, scope: 'user', source: 'manual', mtimeMs: NOW - DAY }],
+      readSkillUsage(),
+      NOW - 365 * DAY,
+    );
+
+    expect(entry.decision).toBe('report');
   });
 });
 
