@@ -1817,6 +1817,18 @@ stopomc
 
 > **Note**: The Hindsight tools are registered only when the opt-in `hindsight` group is enabled with `OMC_ENABLE_TOOLS=hindsight` and `OMC_HINDSIGHT_URL` names the server (`OMC_HINDSIGHT_API_KEY`, `OMC_HINDSIGHT_BANK` and `OMC_HINDSIGHT_TIMEOUT_MS` are optional). See [MCP Tools — Hindsight](./TOOLS.md#hindsight) for configuration, limits and the 8 MiB reply cap; `OMC_DISABLE_TOOLS=hindsight` hides the tools again.
 
+### Sandbox Tools (opt-in)
+
+| Tool               | Status                          | Description |
+| ------------------ | ------------------------------- | ----------- |
+| `sandbox_snapshot` | ✅ Implemented (off by default) | Take a checkpoint of the working tree and return its snapshot id. |
+| `sandbox_fork`     | ✅ Implemented (off by default) | Fork a snapshot into a detached worktree under `.omc/sandboxes/`. |
+| `sandbox_destroy`  | ✅ Implemented (off by default) | Remove a branch worktree and release its hold on the snapshot. |
+| `sandbox_release`  | ✅ Implemented (off by default) | Drop the parent's hold on a snapshot. |
+| `sandbox_list`     | ✅ Implemented (off by default) | List this repository's snapshots and branches. |
+
+> **Note**: The sandbox tools are registered only when the opt-in `sandbox` group is enabled with `OMC_ENABLE_TOOLS=sandbox` (default off). A snapshot captures tracked, modified and untracked files as an OMC checkpoint; a submodule worktree with uncommitted changes is refused as `submodule_dirty`, a nested Git repository that is not a declared submodule is refused as `embedded_repository`, a branch path that resolves outside `.omc/sandboxes/`, is a symlink, or belongs to another repository is refused as `unsafe_branch_location`, a branch containing another live worktree of this repository is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`. See [MCP Tools — Sandbox](./TOOLS.md#sandbox) for arguments and limits.
+
 ### CodeGraph Tool (opt-in)
 
 | Tool        | Status                         | Description                                                                                                                                                    |

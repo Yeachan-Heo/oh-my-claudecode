@@ -179,6 +179,12 @@ jobs:
           src/lib/__tests__/atomic-write.test.ts
           -t "legacy.*lock"
 
+      # The nested-snapshot case has a file of its own: the rest of local-worktree.test.ts uses mkfifo and symlinks.
+      - name: Run Windows sandbox nested-snapshot test
+        run: >-
+          npx vitest run --fileParallelism=false
+          src/features/sandbox/__tests__/local-worktree-nested-snapshot.test.ts
+
   native-fusion:
     name: Native fusion (Node ${{ matrix.node }}, ${{ matrix.os }})
     if: github.event_name != 'push' || github.ref_type != 'tag'
