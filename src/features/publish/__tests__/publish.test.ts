@@ -1175,6 +1175,20 @@ describe('T8 code after a label quote stays, and a masked value runs to its clos
     expect(result.exitCode).toBe(0);
     expect((await pageTexts(calls)).join('\n')).not.toContain('Zmyslone');
   });
+
+  it('masks a flag value and a label value when an apostrophe of a word stands earlier on the line', async () => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [textTarget(["Here's the command: mysql --password 'correct horse battery'", "Don't share it: token: 'correct horse battery'"])],
+      confirm: true,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(0);
+    expect((await pageTexts(calls)).join('\n')).not.toContain('horse battery');
+  });
 });
 
 describe('T4 consent', () => {

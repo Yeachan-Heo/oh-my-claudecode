@@ -82,11 +82,19 @@ const QUOTED_SECRET_LIMIT = 2000;
 /** The most passes of the assigned-value and token rules over one text: a pass can expose a value that the next one masks. */
 const MASK_PASSES = 8;
 
-/** True when the quote at `quotePos` opens a value: an even number of the same quotes, not escaped, stand before it on its line. */
+/** A letter on each side of an apostrophe, as in `Here's` or `don't`: such an apostrophe is not a quote. */
+const isLetter = (char: string | undefined): boolean => char !== undefined && /\p{L}/u.test(char);
+
+/**
+ * True when the quote at `quotePos` opens a value: an even number of the same quotes, not escaped and not an apostrophe between letters,
+ * stand before it on its line.
+ */
 function opensValue(text: string, quotePos: number, quote: string): boolean {
   let count = 0;
   for (let i = text.lastIndexOf('\n', quotePos - 1) + 1; i < quotePos; i++) {
-    if (text[i] === quote && text[i - 1] !== '\\') count++;
+    if (text[i] !== quote || text[i - 1] === '\\') continue;
+    if (quote === "'" && isLetter(text[i - 1]) && isLetter(text[i + 1])) continue;
+    count++;
   }
   return count % 2 === 0;
 }
@@ -100,7 +108,8 @@ function maskQuotedSecrets(text: string): string {
   for (const match of text.matchAll(SECRET_LABEL_QUOTE)) {
     const start = (match.index ?? 0) + match[0].length;
     const quote = match.groups?.quote ?? '"';
-    if (!opensValue(text, start - 1, quote)) continue;
+    // A flag value opens whatever stands before it on its line: a quote in the prose of the same line does not change that.
+    if (!match[0].startsWith('--') && !opensValue(text, start - 1, quote)) continue;
     let end = start;
     while (end < text.length && text[end] !== quote) {
       if (end - start >= QUOTED_SECRET_LIMIT) {
