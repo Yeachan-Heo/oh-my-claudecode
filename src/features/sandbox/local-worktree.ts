@@ -773,10 +773,12 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
       // the same shadow commit, so a release that ran between the two could delete that very ref, and the update would
       // then register a snapshot whose commit no longer exists.
       return withGitTimeout(gitTimeoutMs, () => update((registry) => {
+        // A nested repository is recorded, not skipped: the checks below refuse what a fork cannot restore.
         const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, {
           exclude: ownPaths,
           refPrefix,
           gitTimeoutMs,
+          nested: 'record',
         });
         const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.

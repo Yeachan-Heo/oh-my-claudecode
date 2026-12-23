@@ -62,6 +62,12 @@ export class CheckpointError extends Error {
   }
 }
 
+/**
+ * What a snapshot does with a nested repository. `skip` leaves it out (automatic checkpoints, rollback and diffs). `record`
+ * stores it as a gitlink, so the caller can check what the snapshot captured and refuse what it cannot restore.
+ */
+export type NestedRepositoryMode = "skip" | "record";
+
 export interface CheckpointOptions {
   /** Snapshot outside a git repository into a shadow repository under the OMC state root (automatic checkpoints only). */
   readonly shadowFallback?: boolean;
@@ -77,6 +83,8 @@ export interface CheckpointOptions {
   readonly refPrefix?: string;
   /** Bound on each git call; defaults to 60 s. */
   readonly gitTimeoutMs?: number;
+  /** Whether a nested repository is left out of the snapshot (`skip`, the default) or recorded as a gitlink (`record`). */
+  readonly nested?: NestedRepositoryMode;
 }
 
 /**
@@ -88,7 +96,8 @@ function checkpointRequest(
   exclude: readonly string[] | undefined,
   refPrefix: string | undefined,
   gitTimeoutMs: number = GIT_TIMEOUT_MS,
-): { exclude: readonly string[] | undefined; refPrefix: string | undefined; gitTimeoutMs: number } {
+  nested: NestedRepositoryMode = "skip",
+): { exclude: readonly string[] | undefined; refPrefix: string | undefined; gitTimeoutMs: number; nested: NestedRepositoryMode } {
   if (typeof label !== "string" || label.trim().length === 0) throw new CheckpointError("checkpoint label must not be empty");
   if (exclude !== undefined && (!Array.isArray(exclude) || !exclude.every((path) => typeof path === "string"))) {
     throw new CheckpointError("checkpoint exclude must be a list of paths");
@@ -99,7 +108,10 @@ function checkpointRequest(
   if (!Number.isInteger(gitTimeoutMs) || gitTimeoutMs <= 0) {
     throw new CheckpointError("checkpoint git timeout must be a positive whole number of milliseconds");
   }
-  return { exclude, refPrefix, gitTimeoutMs };
+  if (nested !== "skip" && nested !== "record") {
+    throw new CheckpointError('checkpoint nested must be "skip" or "record"');
+  }
+  return { exclude, refPrefix, gitTimeoutMs, nested };
 }
 
 /** A git invocation context: the directory and environment every git call of one operation uses. */
@@ -366,7 +378,7 @@ function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): R
 /**
  * Build a tree object from the live worktree with a temporary index, so the user's real index and HEAD are never touched.
  */
-function snapshotTree(repo: Repo, exclude: readonly string[] = []): string {
+function snapshotTree(repo: Repo, exclude: readonly string[] = [], nested: NestedRepositoryMode = "skip"): string {
   const tmpIndexDir = mkdtempSync(join(tmpdir(), "omc-checkpoint-"));
   try {
     const tmpIndexEnv = { ...repo.env, GIT_INDEX_FILE: join(tmpIndexDir, "index") };
@@ -388,9 +400,10 @@ function snapshotTree(repo: Repo, exclude: readonly string[] = []): string {
     const sparse = isSparseCheckout(repo);
     // An exclude pathspec makes a matching path explicit to `git add`, which then refuses one the ignore rules cover; only
     // the excludes the ignore rules do not already cover need it, and only those can be visited and trip the staging.
-    // Nested repositories are left out with the caller's excludes: `git add` would record each as a gitlink, and a nested
-    // repository without a commit fails the whole snapshot.
-    const excluded = [...exclude, ...nestedRepositories(repo)];
+    // A nested repository is left out with the caller's excludes unless the caller records it: `git add` would record each
+    // as a gitlink, and a nested repository without a commit fails the whole snapshot. Only the sandbox records one, so it
+    // can refuse what a fork cannot restore.
+    const excluded = [...exclude, ...(nested === "skip" ? nestedRepositories(repo) : [])];
     const exclusions = excluded.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude,literal)${path}`);
     gitBytesGroupKilled(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ".", OMC_STATE_EXCLUDE, ...exclusions], {
       env: tmpIndexEnv,
@@ -516,11 +529,11 @@ function latestCheckpointSha(repo: Repo): string | undefined {
 function snapshotCommit(
   repo: Repo,
   label: string,
-  options: { exclude?: readonly string[]; refPrefix?: string; tree?: string } = {},
+  options: { exclude?: readonly string[]; refPrefix?: string; tree?: string; nested?: NestedRepositoryMode } = {},
 ): string {
-  const { exclude, refPrefix = REF_PREFIX } = options;
+  const { exclude, refPrefix = REF_PREFIX, nested } = options;
   const subject = label.replace(/\s+/g, " ").trim();
-  const tree = options.tree ?? snapshotTree(repo, exclude);
+  const tree = options.tree ?? snapshotTree(repo, exclude, nested);
 
   // Parent onto HEAD when the repository has commits; orphan trees are
   // valid snapshots for freshly-initialized repositories and shadow repositories.
@@ -540,14 +553,20 @@ function snapshotCommit(
  * Snapshot the whole working tree (including untracked non-ignored files)
  * as a shadow commit and store it under refs/omc/checkpoints/.
  *
- * Returns the 12-char checkpoint id (abbreviated commit sha).
+ * Returns the 12-char checkpoint id (abbreviated commit sha). Nested repositories are skipped unless `options.nested` is `record`.
  */
 export function createCheckpoint(cwd: string, label: string, options: CheckpointOptions = {}): string {
-  const { exclude, refPrefix, gitTimeoutMs } = checkpointRequest(label, options.exclude, options.refPrefix, options.gitTimeoutMs);
+  const { exclude, refPrefix, gitTimeoutMs, nested } = checkpointRequest(
+    label,
+    options.exclude,
+    options.refPrefix,
+    options.gitTimeoutMs,
+    options.nested,
+  );
   const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
   return withCheckpointGitTimeout(gitTimeoutMs, () => {
     const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
-    return snapshotCommit(repo, label, { exclude, refPrefix }).slice(0, 12);
+    return snapshotCommit(repo, label, { exclude, refPrefix, nested }).slice(0, 12);
   });
 }
 
