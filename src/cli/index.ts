@@ -24,6 +24,7 @@ import {
   getConfigPaths,
 } from '../config/loader.js';
 
+import {
   checkForUpdates,
   performUpdate,
   formatUpdateNotification,
@@ -32,6 +33,7 @@ import {
   CONFIG_FILE,
   type OMCConfig,
 } from '../features/auto-update.js';
+import {
   install as installOmc,
   isInstalled,
   hasEnabledOmcPlugin,
@@ -39,6 +41,7 @@ import {
   getInstallInfo
 } from '../installer/index.js';
 import { DEFAULT_POLL_INTERVAL_SECONDS } from '../features/rate-limit-wait/types.js';
+import {
   waitCommand,
   waitStatusCommand,
   waitDaemonCommand,
@@ -58,6 +61,7 @@ import { jevStatusCommand } from './commands/jev-status.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
 import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
+import {
   jevOnnxDownloadCommand,
   jevOnnxInstallRuntimeCommand,
   jevOnnxModelsCommand,
@@ -76,6 +80,7 @@ import { sessionFrictionReportCommand } from './commands/session-friction-report
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
+import {
   backupCompareCommand,
   backupExportCommand,
   backupReceiptCommand,
@@ -105,6 +110,7 @@ import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-
 import { skillCuratorCommand } from './commands/skill-curator.js';
 import { moaCommand, MOA_HELP } from './commands/moa.js';
 import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
+import {
   teleportCommand,
   teleportListCommand,
   teleportRemoveCommand
