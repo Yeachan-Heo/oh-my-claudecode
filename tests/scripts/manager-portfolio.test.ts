@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readPortfolio } from '../../skills/manager/scripts/portfolio.mjs';
@@ -46,6 +46,15 @@ function copyPlugin(base: string, inventory: string | null): string {
   writeFileSync(join(plugin, 'package.json'), '{"type": "module"}\n');
   if (inventory !== null) writeFileSync(join(plugin, 'dist', 'features', 'boulder-state', 'inventory.js'), inventory);
   return scripts;
+}
+
+/** A real worktree of `repo` at `path`; git needs one commit in the repository to add it. */
+function addWorktree(repo: string, path: string): void {
+  const commit = spawnSync('git', ['-C', repo, '-c', 'commit.gpgsign=false', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-q', '-m', 'init']);
+  expect(commit.status, commit.stderr.toString()).toBe(0);
+  mkdirSync(dirname(path), { recursive: true });
+  const add = spawnSync('git', ['-C', repo, 'worktree', 'add', '-q', '--detach', path]);
+  expect(add.status, add.stderr.toString()).toBe(0);
 }
 
 /** Environment without the plugin root or the state dir variables, so the default state root is the one of the directory. */
@@ -174,6 +183,79 @@ describe('manager portfolio', () => {
       if (saved === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = saved;
     }
+  });
+
+  it('stops at the top of a worktree nested in its repository when OMC_STATE_DIR is set, so the worktree is read and not the repository', async () => {
+    const saved = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(work, 'custom-state');
+    try {
+      const worktree = join(rootWithPlan, '.claude', 'worktrees', 'x');
+      addWorktree(rootWithPlan, worktree);
+      mkdirSync(join(worktree, 'pakiet'), { recursive: true });
+      mkdirSync(await resolveOmcStateRoot(worktree), { recursive: true });
+      const calls: string[] = [];
+      const portfolio = await readPortfolio({
+        roots: [worktree, join(worktree, 'pakiet')],
+        window: { start: '2026-12-17T00:00', end: '2026-12-18T00:00', tz: 'Europe/Berlin' },
+        inventory: async (root: string) => {
+          calls.push(root);
+          return { total: 1, complete: 0, inProgress: 1, pending: 0, unreadable: 0 };
+        },
+      });
+      expect(calls).toEqual([worktree]);
+      expect(portfolio.roots[0]).toMatchObject({ root: worktree });
+      expect(portfolio.coverageGaps).toEqual([{ root: join(worktree, 'pakiet'), reason: 'shares_state_root', sharedWith: worktree }]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = saved;
+    }
+  });
+
+  it('stops at the top of a repository that is a workspace member when OMC_STATE_DIR is set, so the workspace root is not read', async () => {
+    const saved = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(work, 'custom-state');
+    try {
+      const workspace = join(work, 'workspace');
+      const member = join(workspace, 'alpha');
+      mkdirSync(member, { recursive: true });
+      writeFileSync(join(workspace, '.omc-workspace'), '{"id": "workspace"}\n');
+      spawnSync('git', ['init', '-q', member]);
+      mkdirSync(await resolveOmcStateRoot(member), { recursive: true });
+      const calls: string[] = [];
+      const portfolio = await readPortfolio({
+        roots: [member],
+        window: { start: '2026-12-17T00:00', end: '2026-12-18T00:00', tz: 'Europe/Berlin' },
+        inventory: async (root: string) => {
+          calls.push(root);
+          return { total: 1, complete: 0, inProgress: 1, pending: 0, unreadable: 0 };
+        },
+      });
+      expect(calls).toEqual([member]);
+      expect(portfolio.roots[0]).toMatchObject({ root: member });
+      expect(portfolio.coverageGaps).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = saved;
+    }
+  });
+
+  it('reads a worktree nested in its repository from the worktree itself when OMC_STATE_DIR is unset', async () => {
+    const worktree = join(rootWithPlan, '.claude', 'worktrees', 'x');
+    addWorktree(rootWithPlan, worktree);
+    mkdirSync(join(worktree, 'pakiet'), { recursive: true });
+    mkdirSync(await resolveOmcStateRoot(worktree), { recursive: true });
+    const calls: string[] = [];
+    const portfolio = await readPortfolio({
+      roots: [join(worktree, 'pakiet')],
+      window: { start: '2026-12-17T00:00', end: '2026-12-18T00:00', tz: 'Europe/Berlin' },
+      inventory: async (root: string) => {
+        calls.push(root);
+        return { total: 1, complete: 0, inProgress: 1, pending: 0, unreadable: 0 };
+      },
+    });
+    expect(calls).toEqual([worktree]);
+    expect(portfolio.roots[0]).toMatchObject({ root: join(worktree, 'pakiet') });
+    expect(portfolio.coverageGaps).toEqual([]);
   });
 
   it('counts a planner plan with checked items as in progress, and a legacy ultragoal plan by the ledger beside its goals.json', () => {

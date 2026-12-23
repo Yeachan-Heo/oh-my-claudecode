@@ -147,6 +147,8 @@ async function repositoryTop(directory, omcRoot) {
   let top = directory;
   // The home directory is the top of the shared home state, so the walk stops there and never reaches '/'.
   while (top !== home) {
+    // With OMC_STATE_DIR the checkouts of one repository (worktrees, workspace members) share a state root: stop at the checkout top.
+    if (process.env.OMC_STATE_DIR && existsSync(join(top, '.git'))) break;
     const parent = dirname(top);
     if (parent === top || (await resolveOmcStateRoot(parent)) !== omcRoot) break;
     top = parent;
