@@ -1618,12 +1618,14 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
           composed.rows.push({ tool_name: toolName, size: masked.chars, reason: 'no-replace' });
         }
       } else if (!NO_REPLACE.has(toolName)) {
-        if (redactOn && masked.unscanned > 0) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
         const observed = cut(masked.value);
         // The masked value replaces the result when masking changed it and the replacement is masked (OMC_REDACT_TOOL_OUTPUT=1, or the
         // compression of this tool with OMC_COMPRESS_OUTPUT=1), or when the element tree cut changed it.
         const maskReplaces = redactOn || (mode === 'on' && compressTools().has(toolName));
-        if (observed.changed || (masked.changed && maskReplaces)) composed.updatedToolOutput = observed.value;
+        const replaces = observed.changed || (masked.changed && maskReplaces);
+        if (replaces) composed.updatedToolOutput = observed.value;
+        // A withheld part is logged with OMC_REDACT_TOOL_OUTPUT=1, and also when it is in the replacement with the compression alone.
+        if (masked.unscanned > 0 && (redactOn || replaces)) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
       }
     } catch {
       masked = null;
