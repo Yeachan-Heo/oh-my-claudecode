@@ -1,12 +1,25 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
-import { refreshRepoMapInBackground, repoMapCachePath, repoMapStartBlock } from '../../scripts/lib/repo-map-start.mjs';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import {
+  cutRepoMapBlock,
+  astGrepResolves,
+  refreshableFolder,
+  refreshRepoMapInBackground,
+  repoMapCachePath,
+  repoMapStartBlock,
+} from '../../scripts/lib/repo-map-start.mjs';
 import { getOmcRoot } from '../lib/worktree-paths.js';
-import { repoMapTool } from '../tools/repo-map-tools.js';
+import { refreshRepoMap, repoMapTool } from '../tools/repo-map-tools.js';
+
+// The global npm root runs `npm root -g` through execSync: the tests make it time out and count the calls.
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, execSync: vi.fn(actual.execSync) };
+});
 
 const roots: string[] = [];
 
@@ -38,6 +51,14 @@ function installNapi(dir: string): void {
 
 // A global npm root without @ast-grep/napi, so the tests do not depend on the machine's own global packages.
 const noGlobalRoot = () => '';
+
+// A folder inside a git repository: the background refresh maps only those, so the tests that start it use one.
+function repoRoot(): string {
+  const dir = tempRoot();
+  mkdirSync(join(dir, '.git'));
+  return dir;
+}
+const REPO = repoRoot();
 
 // A plugin root shaped like an installed one: bridge/repo-map-refresh.cjs is the refresh bundle, and node_modules/ next to
 // it holds @ast-grep/napi when `packages` is set. With `marker`, the bundle is a stub that writes its folder argument to
@@ -83,13 +104,58 @@ function inheritedEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+describe('the global npm root unknown', () => {
+  it('answers null from astGrepResolves when npm did not answer in time', () => {
+    expect(astGrepResolves(pluginRoot({ packages: false }), { env: {}, globalRoot: () => null })).toBeNull();
+  });
+
+  it('answers false from astGrepResolves when npm answered with no global root', () => {
+    expect(astGrepResolves(pluginRoot({ packages: false }), { env: {}, globalRoot: () => '' })).toBe(false);
+  });
+
+  it('asks npm once when it timed out, and answers null for the rest of the process', async () => {
+    // A fresh module instance: the global root is cached per module, and the other tests of this file use it too.
+    vi.resetModules();
+    const childProcess = await import('node:child_process');
+    const { astGrepResolves: resolvesFresh, npmGlobalRoot } = await import('../../scripts/lib/repo-map-start.mjs');
+    const execSync = vi.mocked(childProcess.execSync);
+    execSync.mockClear();
+    execSync.mockImplementationOnce(() => {
+      throw Object.assign(new Error('spawnSync /bin/sh ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    });
+    const plugin = pluginRoot({ packages: false });
+
+    // Less budget than the minimum: null, and npm is not asked.
+    expect(npmGlobalRoot(50)).toBeNull();
+    expect(execSync).not.toHaveBeenCalled();
+
+    expect(resolvesFresh(plugin, { env: {} })).toBeNull();
+    expect(resolvesFresh(plugin, { env: {} })).toBeNull();
+    expect(execSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts no refresh while the global root is unknown', () => {
+    const { calls, spawnFn } = recordingSpawn();
+
+    const started = refreshRepoMapInBackground(REPO, pluginRoot({ packages: false }), {
+      env: {},
+      spawnFn,
+      stateRoot: tempRoot(),
+      globalRoot: () => null,
+    });
+
+    expect(started).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+});
+
 describe('refreshRepoMapInBackground', () => {
   it('starts exactly one detached child: the refresh bundle, with the directory and the lock', () => {
     const { calls, spawnFn } = recordingSpawn();
     const stateRoot = tempRoot();
     const plugin = pluginRoot({ packages: true });
 
-    const started = refreshRepoMapInBackground('/work/project', plugin, {
+    const started = refreshRepoMapInBackground(REPO, plugin, {
       env: {},
       spawnFn,
       stateRoot,
@@ -99,14 +165,14 @@ describe('refreshRepoMapInBackground', () => {
     expect(started).toBe(true);
     expect(calls).toHaveLength(1);
     expect(calls[0].command).toBe(process.execPath);
-    expect(calls[0].args).toEqual([bundlePath(plugin), '/work/project', `${repoMapCachePath(stateRoot, '/work/project')}.lock`]);
+    expect(calls[0].args).toEqual([bundlePath(plugin), REPO, `${repoMapCachePath(stateRoot, REPO)}.lock`]);
     expect(calls[0].options).toMatchObject({ detached: true, stdio: 'ignore' });
   });
 
   it('starts nothing inside a background child', () => {
     const { calls, spawnFn } = recordingSpawn();
 
-    const started = refreshRepoMapInBackground('/work/project', pluginRoot({ packages: true }), {
+    const started = refreshRepoMapInBackground(REPO, pluginRoot({ packages: true }), {
       env: { OMC_HOOK_BACKGROUND_CHILD: '1' },
       spawnFn,
       stateRoot: tempRoot(),
@@ -120,7 +186,7 @@ describe('refreshRepoMapInBackground', () => {
     // The bundle leaves @ast-grep/napi external: without it the child exits with no cache, so it is not started.
     const { calls, spawnFn } = recordingSpawn();
 
-    const started = refreshRepoMapInBackground('/work/project', pluginRoot({ packages: false }), {
+    const started = refreshRepoMapInBackground(REPO, pluginRoot({ packages: false }), {
       env: {},
       spawnFn,
       stateRoot: tempRoot(),
@@ -134,7 +200,7 @@ describe('refreshRepoMapInBackground', () => {
   it('starts nothing when the plugin root has no refresh bundle', () => {
     const { calls, spawnFn } = recordingSpawn();
 
-    const started = refreshRepoMapInBackground('/work/project', pluginRoot({ packages: true, bundle: false }), {
+    const started = refreshRepoMapInBackground(REPO, pluginRoot({ packages: true, bundle: false }), {
       env: {},
       spawnFn,
       stateRoot: tempRoot(),
@@ -150,7 +216,7 @@ describe('refreshRepoMapInBackground', () => {
     const elsewhere = tempRoot();
     installNapi(elsewhere);
 
-    const started = refreshRepoMapInBackground('/work/project', pluginRoot({ packages: false }), {
+    const started = refreshRepoMapInBackground(REPO, pluginRoot({ packages: false }), {
       env: { NODE_PATH: elsewhere },
       spawnFn,
       stateRoot: tempRoot(),
@@ -166,8 +232,8 @@ describe('refreshRepoMapInBackground', () => {
     const options = { env: {}, spawnFn, stateRoot: tempRoot() };
     const plugin = pluginRoot({ packages: true });
 
-    expect(refreshRepoMapInBackground('/work/project', plugin, options)).toBe(true);
-    expect(refreshRepoMapInBackground('/work/project', plugin, options)).toBe(false);
+    expect(refreshRepoMapInBackground(REPO, plugin, options)).toBe(true);
+    expect(refreshRepoMapInBackground(REPO, plugin, options)).toBe(false);
 
     expect(calls).toHaveLength(1);
   });
@@ -177,13 +243,13 @@ describe('refreshRepoMapInBackground', () => {
     const stateRoot = tempRoot();
     const options = { env: {}, spawnFn, stateRoot };
     const plugin = pluginRoot({ packages: true });
-    refreshRepoMapInBackground('/work/project', plugin, options);
+    refreshRepoMapInBackground(REPO, plugin, options);
     // The lock file sits next to the cache file; a child that was killed never removed it.
-    const lock = `${repoMapCachePath(stateRoot, '/work/project')}.lock`;
+    const lock = `${repoMapCachePath(stateRoot, REPO)}.lock`;
     const hourAgo = new Date(Date.now() - 60 * 60_000);
     utimesSync(lock, hourAgo, hourAgo);
 
-    expect(refreshRepoMapInBackground('/work/project', plugin, options)).toBe(true);
+    expect(refreshRepoMapInBackground(REPO, plugin, options)).toBe(true);
     expect(calls).toHaveLength(2);
   });
 
@@ -191,7 +257,7 @@ describe('refreshRepoMapInBackground', () => {
     // A spawn that fails (EMFILE, EAGAIN) arrives as an 'error' event; without a listener it would end the hook.
     const { children, spawnFn } = recordingSpawn();
 
-    refreshRepoMapInBackground('/work/project', pluginRoot({ packages: true }), {
+    refreshRepoMapInBackground(REPO, pluginRoot({ packages: true }), {
       env: {},
       spawnFn,
       stateRoot: tempRoot(),
@@ -204,7 +270,7 @@ describe('refreshRepoMapInBackground', () => {
     const marker = join(tempRoot(), 'refreshed.txt');
     const plugin = pluginRoot({ packages: true, marker });
     const stateRoot = tempRoot();
-    const directory = tempRoot();
+    const directory = repoRoot();
 
     const started = refreshRepoMapInBackground(directory, plugin, { env: inheritedEnv(), stateRoot });
     const lock = `${repoMapCachePath(stateRoot, directory)}.lock`;
@@ -214,6 +280,37 @@ describe('refreshRepoMapInBackground', () => {
     expect(readFileSync(marker, 'utf8')).toBe(directory);
     await waitFor(() => !existsSync(lock), 5_000);
   }, 30_000);
+});
+
+describe('refreshableFolder and the cut of a block', () => {
+  it('refuses the home folder, a filesystem root and a folder outside a git repository', () => {
+    expect(refreshableFolder(homedir())).toBe(false);
+    expect(refreshableFolder('/')).toBe(false);
+    expect(refreshableFolder(tempRoot())).toBe(false);
+    expect(refreshableFolder(REPO)).toBe(true);
+  });
+
+  it('starts no child for a folder outside a git repository', () => {
+    const { calls, spawnFn } = recordingSpawn();
+
+    const started = refreshRepoMapInBackground(tempRoot(), pluginRoot({ packages: true }), {
+      env: {},
+      spawnFn,
+      stateRoot: tempRoot(),
+      globalRoot: noGlobalRoot,
+    });
+
+    expect(started).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('cuts a block to whole lines and keeps the closing tag', () => {
+    const block = ['<repo-map>', 'a.ts:', '  L1 one', '  L2 two', '</repo-map>'].join('\n');
+
+    expect(cutRepoMapBlock(block, block.length)).toBe(block);
+    expect(cutRepoMapBlock(block, block.length - 1)).toBe(['<repo-map>', 'a.ts:', '  L1 one', '</repo-map>'].join('\n'));
+    expect(cutRepoMapBlock(block, 15)).toBeNull();
+  });
 });
 
 describe('repo map block from the cache', () => {
@@ -249,6 +346,92 @@ describe('repo map block from the cache', () => {
 
     expect(block).toContain('kept.ts');
     expect(block).not.toContain('edited.ts');
+  }, 20_000);
+
+  it('ignores a cache written in version 1', async () => {
+    const { workspace, stateRoot } = await mapped({ 'kept.ts': 'export function kept(): number {\n  return 1;\n}\n' });
+    expect(repoMapStartBlock(workspace, stateRoot)?.full ?? '').toContain('kept.ts');
+
+    const file = repoMapCachePath(stateRoot, workspace);
+    const cache = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    writeFileSync(file, JSON.stringify({ ...cache, version: 1 }));
+
+    expect(repoMapStartBlock(workspace, stateRoot)).toBeNull();
+  }, 20_000);
+
+  it('masks a secret that the 120-character cut would split, before the cache is written', async () => {
+    const secret = `Tajne-${'Z'.repeat(80)}`;
+    const { workspace, stateRoot } = await mapped({
+      'db.ts': `export const DATABASE_URL = "postgres://app:${secret}@db.internal:5432/main";\n`,
+    });
+
+    const cache = readFileSync(repoMapCachePath(stateRoot, workspace), 'utf8');
+    expect(cache).toContain('DATABASE_URL');
+    expect(cache).not.toContain(secret.slice(0, 20));
+  }, 20_000);
+
+  it('keeps the cached files that a listing cut at the limit did not reach', async () => {
+    const root = tempRoot();
+    const workspace = join(root, 'work');
+    const stateDir = join(root, 'omc-state');
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, 'kept.ts'), 'export function kept(): number {\n  return 1;\n}\n');
+    writeFileSync(join(workspace, 'other.py'), 'def other():\n    return 1\n');
+    const previous = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    try {
+      await repoMapTool.handler({ path: workspace });
+      // Both files change size, so whichever file the cut listing reaches is parsed again.
+      writeFileSync(join(workspace, 'kept.ts'), 'export function kept(): number {\n  return 22;\n}\n');
+      writeFileSync(join(workspace, 'other.py'), 'def other():\n    return 22\n');
+      await refreshRepoMap(workspace, 1);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous;
+    }
+
+    const stateRoot = getOmcRoot(workspace, { ...process.env, OMC_STATE_DIR: stateDir }, () => {});
+    const cache = JSON.parse(readFileSync(repoMapCachePath(stateRoot, workspace), 'utf8')) as { files: Record<string, unknown> };
+    expect(Object.keys(cache.files).sort()).toEqual(['kept.ts', 'other.py']);
+  }, 20_000);
+
+  it('drops the cached files that are gone when a listing cut at the limit is merged', async () => {
+    const root = tempRoot();
+    const workspace = join(root, 'work');
+    const stateDir = join(root, 'omc-state');
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, 'kept.ts'), 'export function kept(): number {\n  return 1;\n}\n');
+    writeFileSync(join(workspace, 'other.py'), 'def other():\n    return 1\n');
+    writeFileSync(join(workspace, 'gone.ts'), 'export function gone(): number {\n  return 1;\n}\n');
+    const previous = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    try {
+      await repoMapTool.handler({ path: workspace });
+      // gone.ts is deleted; the two files that stay change size, so whichever one the cut listing reaches is parsed again.
+      rmSync(join(workspace, 'gone.ts'));
+      writeFileSync(join(workspace, 'kept.ts'), 'export function kept(): number {\n  return 22;\n}\n');
+      writeFileSync(join(workspace, 'other.py'), 'def other():\n    return 22\n');
+      await refreshRepoMap(workspace, 1);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous;
+    }
+
+    const stateRoot = getOmcRoot(workspace, { ...process.env, OMC_STATE_DIR: stateDir }, () => {});
+    const cache = JSON.parse(readFileSync(repoMapCachePath(stateRoot, workspace), 'utf8')) as { files: Record<string, unknown> };
+    expect(Object.keys(cache.files).sort()).toEqual(['kept.ts', 'other.py']);
+  }, 20_000);
+
+  it('masks a secret in a signature before the block is built', async () => {
+    const token = `ghp_${'a'.repeat(36)}`;
+    const { workspace, stateRoot } = await mapped({
+      'config.ts': `export const API_TOKEN = "${token}";\n`,
+    });
+
+    const block = repoMapStartBlock(workspace, stateRoot)?.full ?? '';
+
+    expect(block).toContain('API_TOKEN');
+    expect(block).not.toContain(token);
   }, 20_000);
 
   it('lists the file that other files use before one nothing uses', async () => {

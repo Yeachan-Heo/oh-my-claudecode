@@ -10,8 +10,9 @@ import { resolve } from "node:path";
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { getInteropTools } from "../interop/mcp-bridge.js";
 import { TOOL_CATEGORIES, type ToolCategory } from "../constants/index.js";
-import { bindCodegraphTool } from "../tools/codegraph-tools.js";
+import { bindCodegraphTool, codegraphTool } from "../tools/codegraph-tools.js";
 import { createMemTools } from "../tools/mem-tools.js";
+import { createSshTools } from "../tools/ssh-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
@@ -46,32 +47,45 @@ const allTools: ToolDef[] = [
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
-// Convert to SDK tool format; the optional context carries session-scoped values such as the working directory.
-// CodeGraph and the mem tools resolve their project from the session directory, so bind that directory into those tools.
-const buildSdkTools = (context?: OmcToolContext) => {
-  const bound = new Map<string, ToolDef>();
-  if (context?.workingDirectory !== undefined) {
-    const sessionTools = [bindCodegraphTool(context.workingDirectory), ...createMemTools(context.workingDirectory)] as unknown as ToolDef[];
-    for (const def of sessionTools) bound.set(def.name, def);
-  }
-  return enabledTools.map(t => {
-    const def = bound.get(t.name) ?? t;
-    return tool(
-      def.name,
-      def.describe?.() ?? def.description,
-      def.schema as Parameters<typeof tool>[2],
-      async (args: unknown) => await def.handler(args, context)
-    );
-  });
-};
+// A session-scoped tool reads its project from the session directory, so bind that directory into the tool itself:
+// CodeGraph and the mem tools resolve their project from it, and ssh_exec reads that project's ssh host registry.
+function bindToSession(t: ToolDef, context?: OmcToolContext): ToolDef {
+  const workingDirectory = context?.workingDirectory;
+  if (workingDirectory === undefined) return t;
+  if (t.name === codegraphTool.name) return bindCodegraphTool(workingDirectory) as ToolDef;
+  if (t.name === 'ssh_exec') return { ...t, ...(createSshTools(workingDirectory)[0] as unknown as ToolDef) };
+  const memTool = createMemTools(workingDirectory).find((def) => def.name === t.name);
+  return memTool ? (memTool as unknown as ToolDef) : t;
+}
 
 /** Build an in-process MCP server whose tool handlers receive the given session context. */
 export function createOmcToolsServer(context?: OmcToolContext) {
-  return createSdkMcpServer({
+  const server = createSdkMcpServer({
     name: "t",
     version: "1.0.0",
-    tools: buildSdkTools(context)
+    tools: []
   });
+
+  // ListTools reads a registered tool's description on every request. A tool with describe() changes while the server
+  // runs (ssh_exec lists the hosts of the registry), so keep description a getter instead of a string from startup.
+  for (const t of enabledTools) {
+    const def = bindToSession(t, context);
+    const registered = server.instance.tool(
+      def.name,
+      def.description,
+      def.schema as Parameters<typeof tool>[2],
+      async (args: unknown) => await def.handler(args, context)
+    );
+    const describe = def.describe;
+    if (describe) {
+      Object.defineProperty(registered, 'description', {
+        get: () => describe(),
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return server;
 }
 
 /**

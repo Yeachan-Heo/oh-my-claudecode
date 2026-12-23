@@ -286,6 +286,28 @@ describe('empty-message-sanitizer', () => {
       // First empty text part should be replaced
       expect(message.parts[0].text).toBe(PLACEHOLDER_TEXT);
     });
+
+    it('should replace every empty text part when the message has no valid content', () => {
+      const message = createMessage('user', [
+        createTextPart(''),
+        createTextPart('   '),
+      ]);
+      sanitizeMessage(message, false);
+      expect(message.parts[0].text).toBe(PLACEHOLDER_TEXT);
+      expect(message.parts[1].text).toBe(PLACEHOLDER_TEXT);
+      expect(message.parts[1].synthetic).toBe(true);
+    });
+
+    it('should replace a text part without text alongside valid content', () => {
+      const message = createMessage('user', [
+        createTextPart('Valid'),
+        createTextPart(undefined, 'no-text'),
+      ]);
+      sanitizeMessage(message, false);
+      expect(message.parts[0].text).toBe('Valid');
+      expect(message.parts[1].text).toBe(PLACEHOLDER_TEXT);
+      expect(message.parts[1].synthetic).toBe(true);
+    });
   });
 
   describe('sanitizeMessages', () => {

@@ -36,14 +36,18 @@ export const TOOL_CATEGORIES = {
   IMAGE: 'image',
   PATH: 'path',
   GEOIP: 'geoip',
+  MEMORY_DIRECTIVES: 'memory-directives',
   REPORT_METRIC: 'report-metric',
+  PATCH: 'patch',
+  ENCODING: 'encoding',
   DESKTOP: 'desktop',
   AGENT: 'agent',
   ACP: 'acp',
   BINARY: 'binary',
+  SANDBOX: 'sandbox',
+  EFFECT: 'effect',
   ARTIFACT: 'artifact',
   MEM: 'mem',
-  SANDBOX: 'sandbox',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

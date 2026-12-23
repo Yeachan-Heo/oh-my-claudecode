@@ -174,6 +174,41 @@ describe('fts-store: output index', () => {
     expect(search(store!, 'different')).toEqual([]);
   });
 
+  it('a repeated sourceKey refreshes created, so sort recent puts it first, and its chunks are indexed once', () => {
+    const stateRoot = makeStateRoot();
+    const store = openStore('output', { stateRoot, retentionDays: 7 })!;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-01T00:00:00Z'));
+    add(store, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'shared term version a' });
+    vi.setSystemTime(new Date('2026-12-02T00:00:00Z'));
+    add(store, { sourceKey: 'readme-b', kind: 'doc:readme', text: 'shared term version b' });
+    vi.setSystemTime(new Date('2026-12-03T00:00:00Z'));
+    const again = add(store, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'shared term version a' });
+    vi.useRealTimers();
+    expect(again?.added).toBe(false);
+    const hits = search(store, 'shared', { sort: 'recent' });
+    expect(hits.map((hit) => hit.text)).toEqual(['shared term version a', 'shared term version b']);
+    expect(hits[0]?.created).toBe(Date.parse('2026-12-03T00:00:00Z'));
+  });
+
+  it('a repeated sourceKey never moves created back when the clock is earlier', () => {
+    const stateRoot = makeStateRoot();
+    const store = openStore('output', { stateRoot, retentionDays: 7 })!;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-01T00:00:00Z'));
+    add(store, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'shared term version a' });
+    vi.setSystemTime(new Date('2026-12-03T00:00:00Z'));
+    add(store, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'shared term version a' });
+    vi.setSystemTime(new Date('2026-12-02T00:00:00Z'));
+    add(store, { sourceKey: 'readme-b', kind: 'doc:readme', text: 'shared term version b' });
+    vi.setSystemTime(new Date('2026-11-30T00:00:00Z'));
+    add(store, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'shared term version a' });
+    vi.useRealTimers();
+    const hits = search(store, 'shared', { sort: 'recent' });
+    expect(hits.map((hit) => hit.text)).toEqual(['shared term version a', 'shared term version b']);
+    expect(hits[0]?.created).toBe(Date.parse('2026-12-03T00:00:00Z'));
+  });
+
   it('rejects a kind without a tool:, run: or doc: prefix', () => {
     const { store } = setup();
     expect(() => add(store!, { sourceKey: 'bad', kind: 'other:x', text: 'x' })).toThrow(TypeError);
@@ -267,6 +302,21 @@ describe('fts-store: retention', () => {
     expect(removed).toBe(1);
     expect(search(output, 'retained')).toEqual([]);
     expect(search(mem, 'retained')).toHaveLength(1);
+  });
+
+  it('a source added again survives the prune that its first add would have triggered', () => {
+    const stateRoot = makeStateRoot();
+    const output = openStore('output', { stateRoot, retentionDays: 7 })!;
+    const now = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(now - 8 * DAY_MS);
+    add(output, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'retained word' });
+    vi.setSystemTime(now);
+    const again = add(output, { sourceKey: 'readme-a', kind: 'doc:readme', text: 'retained word' });
+    vi.useRealTimers();
+    expect(again?.added).toBe(false);
+    expect(pruneFtsStores(stateRoot, now)).toBe(0);
+    expect(search(output, 'retained')).toHaveLength(1);
   });
 });
 

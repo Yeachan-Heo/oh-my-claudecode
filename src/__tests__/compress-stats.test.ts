@@ -104,9 +104,19 @@ describe('omc compress stats', () => {
 
     const result = capture(() => compressStatsCommand({ json: true }, project, NOW));
 
-    expect(JSON.parse(result.out)).toMatchObject({ rows: 1, before: 60000, after: 6000, saved: 54000, shadow: 1 });
+    expect(JSON.parse(result.out)).toMatchObject({
+      rows: 1,
+      before: 60000,
+      after: 6000,
+      saved: 54000,
+      shadow: 1,
+      shadowBefore: 40000,
+      shadowAfter: 1000,
+      shadowSaved: 39000,
+      shadowPct: 97.5,
+    });
     const text = capture(() => compressStatsCommand({}, project, NOW));
-    expect(text.out).toContain('shadow calls (not replaced, left out of the totals): 1');
+    expect(text.out).toContain('shadow calls (not replaced, left out of the totals): 1, which would save 39000 B (97.5%)');
   });
 
   it('drops rows older than the retention when the log is next written', () => {
@@ -130,8 +140,8 @@ describe('omc compress stats', () => {
 
     expect(result.code).toBe(0);
     expect(JSON.parse(result.out).groups).toEqual([
-      { key: 'a1', rows: 2, before: 80000, after: 24000, saved: 56000, pct: 70, shadow: 0 },
-      { key: 'a2', rows: 1, before: 5000, after: 5000, saved: 0, pct: 0, shadow: 0 },
+      { key: 'a1', rows: 2, before: 80000, after: 24000, saved: 56000, pct: 70, shadow: 0, shadowBefore: 0, shadowAfter: 0, shadowSaved: 0, shadowPct: 0 },
+      { key: 'a2', rows: 1, before: 5000, after: 5000, saved: 0, pct: 0, shadow: 0, shadowBefore: 0, shadowAfter: 0, shadowSaved: 0, shadowPct: 0 },
     ]);
   });
 

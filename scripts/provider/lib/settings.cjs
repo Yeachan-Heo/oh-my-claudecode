@@ -125,6 +125,10 @@ function installShims(profile, env = process.env, { target, extra = {}, kind = '
   return dir;
 }
 
+// Whether the subagent roles of the account pool are in use: the pool is on and some account lists roles. Only then the start hook
+// writes the role files (OMC_PROVIDER_AGENT_ROLES, see scripts/subagent-tracker.mjs); the switch is read when the session starts.
+const agentRolesOn = (profile) => profile.accountPool.enabled === true && accountsOf(profile).some((account) => Array.isArray(account.roles) && account.roles.length > 0);
+
 // Adds everything the provider does to a session settings object: env block (provider env, markers,
 // PATH with shims, optional token and prefixes), apiKeyHelper or the token itself, the executor
 // permission allow-list, and the guard hook.
@@ -160,6 +164,7 @@ function addProvider(settings, opts) {
     ...(key ? { ANTHROPIC_AUTH_TOKEN: key } : {}),
     OMC_PROVIDER_GUARD: guardEnv(profile),
     OMC_PROVIDER_STATE_DIR: stateDirOf(profile, env),
+    ...(agentRolesOn(profile) ? { OMC_PROVIDER_AGENT_ROLES: '1' } : {}),
     ...(profile.modelIdPrefixes.length ? { OMC_PROVIDER_MODEL_PREFIXES: profile.modelIdPrefixes.join(',') } : {}),
     ...(proxyPort ? { OMC_ALLOW_LOOPBACK_PROXY_PORT: String(proxyPort) } : {}),
   };
@@ -384,6 +389,73 @@ function projectSettingSources(dir) {
   const sources = PROJECT_SETTING_FILES.map((name) => ({ file: join(dir, '.claude', name), dirs: [dir] }));
   const main = mainCheckoutDir(dir);
   if (main && main !== dir) sources.splice(1, 0, { file: join(main, '.claude', 'settings.local.json'), dirs: [main, dir] });
+  return sources;
+}
+
+// The directory of the work tree `start` belongs to: the directory itself or the nearest one above it with a .git entry (a
+// directory in a main checkout, a file in a linked work tree). Null outside any work tree.
+function workTreeRootOf(start) {
+  for (let dir = start; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+// The output of `git rev-parse <flag>` in `root`, trimmed; '' when git fails or prints nothing.
+function gitRevParse(root, flag) {
+  const r = spawnSync('git', ['rev-parse', flag], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  return r.status === 0 ? String(r.stdout).trim() : '';
+}
+
+// The main checkout of the work tree `root` with a .git file, from git's shared directory: a linked work tree's shared
+// directory is the .git of its main checkout. A submodule checkout is a main checkout of its own (its git directory is the
+// shared one, under the .git/modules of its superproject), so it has no main checkout to read and gives null. A linked work
+// tree of a submodule names no main checkout this way and throws, as does any other layout git cannot name. Unlike
+// mainCheckoutDir, a failure is an error and not null: the caller must not decide on settings it could not see.
+function mainCheckoutOf(root) {
+  const common = gitRevParse(root, '--git-common-dir');
+  const gitDir = gitRevParse(root, '--git-dir');
+  if (!common || !gitDir) throw new Error(`work tree ${root} cannot be read by git (git rev-parse failed); make git able to read the work tree`);
+  const shared = resolve(root, common);
+  if (resolve(root, gitDir) === shared) {
+    if (gitRevParse(root, '--show-superproject-working-tree')) return null;
+    throw new Error(`work tree ${root} keeps its git directory in ${shared} and has no superproject; its main checkout cannot be named`);
+  }
+  if (basename(shared) !== '.git') throw new Error(`linked work tree ${root} does not name its main checkout: its shared git directory ${shared} does not end in .git (a linked work tree of a submodule is refused)`);
+  return dirname(shared);
+}
+
+// The project settings files the Read gate of read-budget-preflight.mjs judges, for a session whose directories are `dirs`
+// (the working directory and CLAUDE_PROJECT_DIR). Each directory counts its own files and those of the directories above it,
+// up to the root of its work tree; outside a work tree only the directory itself counts. A linked work tree also brings the
+// local file of its main checkout, whose relative rules count from the checkout and from the work tree. A file is listed once,
+// under the directory it belongs to (the same file reached through two directories is one source). A directory counts by its
+// real path (physicalPath), so a symbolic link into a work tree counts from the work tree it lies in. A submodule checkout adds
+// no main checkout file. Unlike projectSettingSources, which the provider worker uses unchanged, a linked work tree whose main
+// checkout cannot be named throws, and so does a linked work tree of a submodule.
+function readGateSettingSources(dirs) {
+  const sources = [];
+  const seen = new Set();
+  const add = (file, anchors) => {
+    let key = resolve(file);
+    try { key = realpathSync(file); } catch { /* a file that does not exist keeps its resolved path */ }
+    if (seen.has(key)) return;
+    seen.add(key);
+    sources.push({ file, dirs: anchors });
+  };
+  for (const start of dirs.map((dir) => physicalPath(dir))) {
+    const root = workTreeRootOf(start);
+    const chain = [start];
+    for (let dir = start; root && dir !== root;) {
+      dir = dirname(dir);
+      chain.push(dir);
+    }
+    for (const dir of chain) for (const name of PROJECT_SETTING_FILES) add(join(dir, '.claude', name), [dir]);
+    if (root && statSync(join(root, '.git')).isFile()) {
+      const main = mainCheckoutOf(root);
+      if (main) add(join(main, '.claude', 'settings.local.json'), [main, root]);
+    }
+  }
   return sources;
 }
 
@@ -761,6 +833,7 @@ module.exports = {
   guardEnv,
   mainCheckoutDir,
   projectSettingSources,
+  readGateSettingSources,
   projectRestrictions,
   settingsReadRules,
   managedSettingsFile,

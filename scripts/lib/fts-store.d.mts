@@ -17,7 +17,7 @@ export interface OpenStoreOptions {
 }
 
 export interface AddEntry {
-  /** Unique key of the source; a second add with the same key keeps the first row. */
+  /** Unique key of the source. A second add with the same key keeps the stored text and chunks and refreshes the source's created time. */
   sourceKey: string;
   /** `tool:<name>`, `run:<name>` or `doc:<name>`. */
   kind: string;
