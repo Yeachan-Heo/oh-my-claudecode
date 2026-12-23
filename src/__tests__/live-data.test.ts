@@ -25,6 +25,7 @@ vi.mock('fs', async () => {
 vi.mock('../lib/worktree-paths.js', () => ({
   getWorktreeRoot: () => null,
   getOmcRoot: () => `${process.cwd()}/.omc`,
+  resolveSessionStateAnchor: (directory: string) => directory,
 }));
 
 const mockedExecSync = vi.mocked(child_process.execSync);
