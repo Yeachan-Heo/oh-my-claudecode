@@ -11,3 +11,7 @@ export interface ProviderArgsOptions {
 }
 
 export function buildProviderArgs(provider: string, prompt: string, options?: ProviderArgsOptions): string[];
+
+export function shouldPipePromptViaStdin(provider: string, prompt: unknown): boolean;
+
+export function buildProviderEnv(provider: string, env?: Record<string, string | undefined>): Record<string, string | undefined>;

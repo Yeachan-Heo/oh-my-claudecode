@@ -90,6 +90,7 @@ const OPT_IN_GROUPS = [
   'document',
   'review',
   'secrets',
+  'media',
 ];
 
 function parseGroupList(value) {

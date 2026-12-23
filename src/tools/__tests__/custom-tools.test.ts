@@ -457,6 +457,12 @@ describe('custom tools: built-in names', () => {
     }
   });
 
+  it('reserves the media tool names when no media provider is configured', () => {
+    const reserved = builtinToolNames();
+    expect(reserved.has('video_generate')).toBe(true);
+    expect(reserved.has('music_generate')).toBe(true);
+  });
+
   it('reserves every name the registry builds with all groups and switches on', () => {
     const allOn = {
       OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','),

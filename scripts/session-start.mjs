@@ -17,6 +17,8 @@ import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mj
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+import { markMediaJobsDelivered } from './lib/media-jobs.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
@@ -779,6 +781,9 @@ async function loadProjectMemoryModules() {
     const hotPathTracker = await import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'hot-path-tracker.js')).href)
       .catch(() => null);
 
+    // The offline tuner switch: a build without the tuner module shows the directives without provisional corrections.
+    const tunerState = await import(pathToFileURL(join(runtimeBase, 'dist', 'features', 'tuner', 'state.js')).href).catch(() => null);
+
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
       // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary. Falls back to the bare summary when the
@@ -788,6 +793,7 @@ async function loadProjectMemoryModules() {
         : undefined) ?? projectMemoryFormatter.formatContextSummary,
       findProjectRoot: rulesFinder.findProjectRoot,
       getTopHotPaths: hotPathTracker?.getTopHotPaths,
+      isTunerOn: tunerState?.isTunerOn,
     };
   } catch {
     return null;
@@ -864,6 +870,7 @@ async function resolveProjectMemorySummary(directory, projectMemoryModules) {
   const {
     findProjectRoot,
     formatContextSummary,
+    isTunerOn,
     loadProjectMemory,
   } = projectMemoryModules;
 
@@ -879,9 +886,14 @@ async function resolveProjectMemorySummary(directory, projectMemoryModules) {
     return '';
   }
 
+  // With the offline tuner on, the summary shows the provisional corrections of the directives, marked (provisional). With it off
+  // the formatter is called as before (no context argument).
+  const tunerArgs = isTunerOn?.(projectRoot) === true ? [{ tunerOn: true }] : [];
   // With the cleaning switch on the formatter writes hot paths and commands exactly (escaped, not cleaned) and fits the summary
   // by whole lines; a built formatter without the third parameter ignores it and the summary is cleaned as a block below.
-  const summary = contextText ? await formatContextSummary(memory, undefined, contextText) : await formatContextSummary(memory);
+  const summary = contextText
+    ? await formatContextSummary(memory, tunerArgs[0], contextText)
+    : await formatContextSummary(memory, ...tunerArgs);
   return summary?.trim() || '';
 }
 
@@ -1581,6 +1593,20 @@ function startAutoMemoryInBackground(directory, sessionId) {
   }
 }
 
+// Offline tuners (`omc tune on`): the scheduler starts a detached run when it is due and never waits for it. A build without
+// the tuner module starts nothing.
+async function startTunerInBackground(directory, sessionId) {
+  if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    // The switch is read first: with the tuner off only the small state module is loaded, not the scheduler.
+    const { isTunerOn } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'tuner', 'state.js')).href);
+    if (!isTunerOn(directory)) return;
+    const { scheduleTunerRun } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'tuner', 'schedule.js')).href);
+    scheduleTunerRun({ directory, sessionId });
+  } catch {
+    // Best-effort: the tuners wait for the next session start.
+  }
+}
 function refreshUpdateCacheInBackground() {
   if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
   try {
@@ -1923,12 +1949,30 @@ function batchCollectMessage(directory) {
   return runAbsorbedStep('batch', { directory }, BATCH_COLLECT_BUDGET_MS);
 }
 
+// Finished media jobs (OMC_ENABLE_TOOLS=media) under one state root, as a start block. The notice is read in a child step, so it is
+// the same in the workspace and the no-workspace path. The caller marks the jobs delivered (commit) only once the notice is in its
+// final context. Without the media group nothing is forked and the result is null.
+// The media group switch. The no-workspace path reads it before it resolves a state root, so a disabled group resolves nothing.
+function mediaGroupEnabled() {
+  return isToolGroupEnabled('media', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS);
+}
+
+async function mediaStartBlock(stateRoot) {
+  if (!mediaGroupEnabled()) return null;
+  const step = await settledStep(runAbsorbedStep('media', { stateRoot }));
+  if (!step) return null;
+  return {
+    id: 'media',
+    full: envelopeText ? envelopeText.untrustedEnvelopeAround(step.text, 'file-content') : step.text,
+    commit: () => markMediaJobsDelivered(stateRoot, step.jobIds),
+  };
+}
+
 // Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true), loaded in main(). Only the wiki index is framed: the project
 // memory has its own frame (OMC_PROJECT_MEMORY_FRAME) and the notepad is the user's own words.
 let envelopeText = null;
 // Messages that are left out whole when they do not fit the aggregate budget (see buildSessionStartAdditionalContext).
 const indivisibleMessages = new Set();
-
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
 // summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
@@ -2142,11 +2186,14 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
-      const additionalContext = buildSessionStartAdditionalContext([
-        compaction.context ? cleanBlock(compaction.context) : '',
-        ...advisories,
-        await whatsNewNoticeMessage(),
-      ].filter(Boolean));
+      // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
+      const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
+      const beforeMedia = [compaction.context ? cleanBlock(compaction.context) : '', ...advisories].filter(Boolean);
+      const afterMedia = [await whatsNewNoticeMessage()].filter(Boolean);
+      // The media notice is delivered only when it fits the final context, as in the workspace path.
+      const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
+      const additionalContext = buildSessionStartAdditionalContext([...beforeMedia, ...mediaDelivered, ...afterMedia]);
+      if (mediaDelivered.length > 0) commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
           continue: true,
@@ -2173,6 +2220,7 @@ async function main() {
     startAutoMemoryInBackground(directory, sessionId);
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1.
     startSemanticIndexBuild(directory, { script: __filename });
+    await startTunerInBackground(directory, sessionId);
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -2829,6 +2877,15 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       }
     }
 
+    // Finished media jobs (OMC_ENABLE_TOOLS=media): a child step reads the notice. Its jobs are marked delivered below only once the
+    // notice is in the final context; otherwise the next start reports them again. Without the media group nothing is forked.
+    const mediaBlock = isTopLevelSession(data) ? await mediaStartBlock(omcRoot) : null;
+    const mediaDelivered = mediaBlock ? fitStartBlocks(messages, [mediaBlock], resolveSessionStartContextBudget()) : [];
+    if (mediaDelivered.length > 0) {
+      messages = [...messages, ...mediaDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
     // Project registers (opt-in OMC_PROJECT_REGISTERS=1): the design revisions of this branch and the open-issue counts.
     // The block is read in a child step with its own budget, so a slow git call or a large designs folder cannot hold up
     // this hook. It is fitted after the advisories and before the workspace layout block, so it never displaces the restore
@@ -2877,6 +2934,9 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
+    }
+    if (mediaDelivered.length > 0) {
+      commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
     }
     // The audit pointer is consumed only when its complete block is still present in the final context.
     if (auditBlock && additionalContext.includes(auditBlock.block)) {
