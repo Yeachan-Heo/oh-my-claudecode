@@ -71,7 +71,8 @@ describe('session audit verdict', () => {
     expect(JSON.parse(r.stdout)).toMatchObject({ status: 'ok', verdict: 'ITERATE' });
     expect(readFileSync(join(auditDir(), 'verdict.md'), 'utf8')).toContain('VERDICT: ITERATE');
     const latest = JSON.parse(readFileSync(latestFile(), 'utf8'));
-    expect(latest).toEqual({ sessionId: SID, verdictPath: join(auditDir(), 'verdict.md'), verdict: 'ITERATE', consumed: false });
+    expect(latest).toEqual({ sessionId: SID, verdictPath: join(auditDir(), 'verdict.md'), verdict: 'ITERATE', publishedAt: expect.any(String), consumed: false });
+    expect(Date.now() - Date.parse(latest.publishedAt)).toBeLessThan(60000);
   });
 
   it('accepts the four verdict words of the audit profile', () => {
