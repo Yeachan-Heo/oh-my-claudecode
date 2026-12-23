@@ -391,6 +391,35 @@ describe('code-wiki verify-wiki.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('reports a Key Files bullet that names a missing file at the repository root', () => {
+    writeWiki({ auth: '# Module: auth\n\n## Key Files\n\n- [`missing.ts`](missing.ts) - entry\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: 'modules/auth.md', line: 5, kind: 'path_missing' }]);
+  });
+
+  it('accepts a Key Files bullet that names an existing file at the repository root', () => {
+    writeFile(join(repo, 'index.ts'), 'export {};\n');
+    writeWiki({ auth: '# Module: auth\n\n## Key Files\n\n- [`index.ts`](index.ts) - entry\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('does not check a bare root file name in prose outside the Key Files section', () => {
+    writeWiki({ auth: '# Module: auth\n\n## Public API\n\n- `missing.ts` - entry\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('does not check a README module link inside a closed fenced code block', () => {
+    writeWiki({ readme: '# Demo\n\n```md\n[Billing](modules/billing.md)\n```\n\n- [Invoices](modules/invoices.md)\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: 'README.md', line: 7, kind: 'module_missing' }]);
+  });
+
   it('accepts a flowchart decision node whose label holds a comparison', () => {
     writeWiki({ auth: '# Module: auth\n\n```mermaid\nflowchart TD\n    B{is n>0?} -->|yes| C[Done]\n```\n' });
     const { status, report } = run();
