@@ -779,6 +779,9 @@ async function loadProjectMemoryModules() {
     const hotPathTracker = await import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'hot-path-tracker.js')).href)
       .catch(() => null);
 
+    // The offline tuner switch: a build without the tuner module shows the directives without provisional corrections.
+    const tunerState = await import(pathToFileURL(join(runtimeBase, 'dist', 'features', 'tuner', 'state.js')).href).catch(() => null);
+
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
       // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary. Falls back to the bare summary when the
@@ -788,6 +791,7 @@ async function loadProjectMemoryModules() {
         : undefined) ?? projectMemoryFormatter.formatContextSummary,
       findProjectRoot: rulesFinder.findProjectRoot,
       getTopHotPaths: hotPathTracker?.getTopHotPaths,
+      isTunerOn: tunerState?.isTunerOn,
     };
   } catch {
     return null;
@@ -864,6 +868,7 @@ async function resolveProjectMemorySummary(directory, projectMemoryModules) {
   const {
     findProjectRoot,
     formatContextSummary,
+    isTunerOn,
     loadProjectMemory,
   } = projectMemoryModules;
 
@@ -879,9 +884,14 @@ async function resolveProjectMemorySummary(directory, projectMemoryModules) {
     return '';
   }
 
+  // With the offline tuner on, the summary shows the provisional corrections of the directives, marked (provisional). With it off
+  // the formatter is called as before (no context argument).
+  const tunerArgs = isTunerOn?.(projectRoot) === true ? [{ tunerOn: true }] : [];
   // With the cleaning switch on the formatter writes hot paths and commands exactly (escaped, not cleaned) and fits the summary
   // by whole lines; a built formatter without the third parameter ignores it and the summary is cleaned as a block below.
-  const summary = contextText ? await formatContextSummary(memory, undefined, contextText) : await formatContextSummary(memory);
+  const summary = contextText
+    ? await formatContextSummary(memory, tunerArgs[0], contextText)
+    : await formatContextSummary(memory, ...tunerArgs);
   return summary?.trim() || '';
 }
 
@@ -1581,6 +1591,20 @@ function startAutoMemoryInBackground(directory, sessionId) {
   }
 }
 
+// Offline tuners (`omc tune on`): the scheduler starts a detached run when it is due and never waits for it. A build without
+// the tuner module starts nothing.
+async function startTunerInBackground(directory, sessionId) {
+  if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    // The switch is read first: with the tuner off only the small state module is loaded, not the scheduler.
+    const { isTunerOn } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'tuner', 'state.js')).href);
+    if (!isTunerOn(directory)) return;
+    const { scheduleTunerRun } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'tuner', 'schedule.js')).href);
+    scheduleTunerRun({ directory, sessionId });
+  } catch {
+    // Best-effort: the tuners wait for the next session start.
+  }
+}
 function refreshUpdateCacheInBackground() {
   if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
   try {
@@ -1928,7 +1952,6 @@ function batchCollectMessage(directory) {
 let envelopeText = null;
 // Messages that are left out whole when they do not fit the aggregate budget (see buildSessionStartAdditionalContext).
 const indivisibleMessages = new Set();
-
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
 // summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
@@ -2173,6 +2196,7 @@ async function main() {
     startAutoMemoryInBackground(directory, sessionId);
     // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1.
     startSemanticIndexBuild(directory, { script: __filename });
+    await startTunerInBackground(directory, sessionId);
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;

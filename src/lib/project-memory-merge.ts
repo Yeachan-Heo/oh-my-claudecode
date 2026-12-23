@@ -13,6 +13,7 @@
  */
 
 import type { ProjectMemory, CustomNote, UserDirective, HotPath } from '../hooks/project-memory/types.js';
+import { directiveId } from '../hooks/project-memory/directive-lifecycle.js';
 
 // ---------------------------------------------------------------------------
 // Generic deep-merge utilities
@@ -29,6 +30,29 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
     !(value instanceof Date) &&
     !(value instanceof RegExp)
   );
+}
+
+/**
+ * The winner of two directives with one text keeps the offline tuner's fields of both: the rejected corrections (union),
+ * the newest check time and the newest confirmation time; the waiting proposal of either copy, unless the rejected list names its text.
+ */
+function keepTunerFields(winner: UserDirective, a: UserDirective, b: UserDirective): UserDirective {
+  const rejected = [...new Set([...(a.rejected ?? []), ...(b.rejected ?? [])])];
+  const checkedAt = Math.max(a.checkedAt ?? -Infinity, b.checkedAt ?? -Infinity);
+  const confirmedAt = Math.max(a.confirmedAt ?? -Infinity, b.confirmedAt ?? -Infinity);
+  // A proposal that already is the directive text was confirmed; a stale copy must not offer it again.
+  const proposal = [winner, a, b].find((copy) => (
+    copy.provisional && copy.provisional.text !== winner.directive && !rejected.includes(copy.provisional.text)
+  ))?.provisional;
+  const merged: UserDirective = { ...winner };
+  delete merged.provisional;
+  return {
+    ...merged,
+    ...(proposal ? { provisional: proposal } : {}),
+    ...(rejected.length > 0 ? { rejected } : {}),
+    ...(Number.isFinite(checkedAt) ? { checkedAt } : {}),
+    ...(Number.isFinite(confirmedAt) ? { confirmedAt } : {}),
+  };
 }
 
 /**
@@ -83,7 +107,7 @@ export function deepMerge<T extends Record<string, unknown>>(
  * Merge two arrays with field-aware deduplication based on the field name.
  *
  * - `customNotes`: deduplicate by category+content, keep newer timestamp
- * - `userDirectives`: deduplicate by directive text, keep newer timestamp
+ * - `userDirectives`: deduplicate by id, falling back to directive text when only one entry has an id (see mergeDirectives); keep the newer copy
  * - `hotPaths`: deduplicate by path, merge access counts
  * - `languages`, `frameworks`: deduplicate by name, incoming wins
  * - `workspaces`, `mainDirectories`, `keyFiles`, `markers`: string union
@@ -100,12 +124,7 @@ function mergeArrays(fieldName: string, base: unknown[], incoming: unknown[]): u
       );
 
     case 'userDirectives':
-      return mergeByKey(
-        base as UserDirective[],
-        incoming as UserDirective[],
-        (d: UserDirective) => d.directive,
-        (a, b) => (b.timestamp >= a.timestamp ? b : a),
-      );
+      return mergeDirectives(base as UserDirective[], incoming as UserDirective[]);
 
     case 'hotPaths':
       return mergeByKey(
@@ -134,6 +153,61 @@ function mergeArrays(fieldName: string, base: unknown[], incoming: unknown[]): u
     default:
       return mergeScalarArray(base, incoming);
   }
+}
+
+/**
+ * Directives are the same entry when their ids match. A directive without id is the same entry as one with an id when its
+ * derived id matches (see directiveId), so a copy written before ids existed still finds its entry. Two directives without id
+ * are the same entry when their text matches. The copy with the later version time keeps the text (see newerDirective), so a
+ * stale copy cannot restore a text that was confirmed later.
+ */
+function mergeDirectives(base: UserDirective[], incoming: UserDirective[]): UserDirective[] {
+  const merged: UserDirective[] = [];
+  for (const item of [...base, ...incoming]) {
+    const index = findSameDirective(merged, item);
+    if (index === -1) {
+      merged.push(item);
+      continue;
+    }
+    const existing = merged[index];
+    // The id of either copy stays with the merged entry, so later edits by id still reach it.
+    const id = existing.id ?? item.id;
+    const winner = newerDirective(existing, item);
+    merged[index] = keepTunerFields({ ...winner, ...(id ? { id } : {}) }, existing, item);
+  }
+  return merged;
+}
+
+// Entries without id compare by text. Otherwise the ids compare. An entry without id gets the id derived from its timestamp and
+// its text; for a copy from before a correction that is the id the entry got when it was created.
+function isSameDirective(a: UserDirective, b: UserDirective): boolean {
+  if (!a.id && !b.id) return a.directive === b.directive;
+  return directiveId(a) === directiveId(b);
+}
+
+// When only one of the two has an id and their derived ids differ, the text still identifies the entry: a copy with a newer
+// timestamp derives another id than the entry it was copied from.
+function findSameDirective(merged: UserDirective[], item: UserDirective): number {
+  const index = merged.findIndex((existing) => isSameDirective(existing, item));
+  if (index !== -1) return index;
+  return merged.findIndex((existing) => Boolean(existing.id) !== Boolean(item.id) && existing.directive === item.directive);
+}
+
+// A directive is as new as its text: its timestamp, or the time its correction was confirmed when that is later.
+// A copy without timestamp counts as time 0, so its version time is never NaN.
+function versionTime(directive: UserDirective): number {
+  return Math.max(directive.timestamp ?? 0, directive.confirmedAt ?? 0);
+}
+
+// The copy with the later version time wins. Rejecting a proposal does not move the time, so at the same time a copy that is
+// not waiting for review wins: a rejected proposal stays rejected.
+function newerDirective(a: UserDirective, b: UserDirective): UserDirective {
+  const timeA = versionTime(a);
+  const timeB = versionTime(b);
+  if (timeA !== timeB) return timeB > timeA ? b : a;
+  if (a.provisional && !b.provisional) return b;
+  if (b.provisional && !a.provisional) return a;
+  return b;
 }
 
 /**
