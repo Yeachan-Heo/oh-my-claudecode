@@ -232,6 +232,17 @@ describe('the rules of the request compression', () => {
     expect(storedOriginals(fake)).toEqual([]);
   });
 
+  it('a submodule checkout inside a linked worktree takes the project rules of its superproject too', async () => {
+    const fake = fakeDollar({ env: ON });
+    fake.$.session.cwd = async () => '/work/sub/src';
+    fake.files.set('/work/.git', '');
+    fake.files.set('/work/sub/.git', 'gitdir: ../../.git/worktrees/wt/modules/sub\n');
+    fake.files.set(PROJECT, PASSTHROUGH);
+    fake.files.set(TRUST, JSON.stringify({ trusted: [{ sha256: createHash('sha256').update(PASSTHROUGH).digest('hex') }] }));
+    expect(await resultSent(fake)).toBe(LOG);
+    expect(storedOriginals(fake)).toEqual([]);
+  });
+
   it('a passthrough rule with a command pattern keeps a Bash result only when its command matches', async () => {
     const bash = (id, command) => ({ role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] });
     const fake = fakeDollar({ env: ON });

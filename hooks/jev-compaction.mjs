@@ -9541,10 +9541,10 @@ async function projectRootOf($, start) {
   }
 }
 
-// A submodule checkout: its `.git` is a file that names the `.git/modules/` directory of its superproject.
+// A submodule checkout: its `.git` is a file that names the `.git/modules/` directory of its superproject, or `.git/worktrees/<name>/modules/` when the superproject is a linked worktree.
 const isSubmoduleCheckout = async ($, dir) => {
   const text = await readText($, `${dir}/.git`);
-  return typeof text === 'string' && /^gitdir:.*[\\/]\.git[\\/]modules[\\/]/m.test(text);
+  return typeof text === 'string' && /^gitdir:.*[\\/]\.git[\\/](?:worktrees[\\/][^\\/]+[\\/])?modules[\\/]/m.test(text);
 };
 
 const ruleFileExists = async ($, path) => {
