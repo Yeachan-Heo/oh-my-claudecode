@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { buildProviderEnv, shouldPipePromptViaStdin } from '../../scripts/lib/provider-args.mjs';
 import { verifyGrounding } from '../../scripts/lib/council/grounding.mjs';
-import { dispatch, maskDiff } from '../../scripts/lib/council/runner.mjs';
+import { diffSources, dispatch, maskDiff } from '../../scripts/lib/council/runner.mjs';
 import { clearSecurityConfigCache } from '../lib/security-config.js';
 import { councilCommand, councilRunStatus, startCouncilRun, waitCouncilRun } from '../cli/commands/council.js';
 
@@ -244,6 +244,16 @@ describe('council diff masking', () => {
     const line = 'const key = item.id;';
     expect(maskDiff(hunkOf('Makefile', line))).toContain('key = ***');
     expect(maskDiff(hunkOf('src/auth.ts', line))).toContain(`+${line}`);
+  });
+
+  it('gives each file of the diff its own source, and marks the hunks of a documentation file as documentation', () => {
+    const diff = maskDiff(
+      'diff --git a/docs/notes.md b/docs/notes.md\n@@ -1 +1 @@\n+export function ok() {\ndiff --git a/src/auth.ts b/src/auth.ts\n@@ -1 +1 @@\n+const key = item.id;\n',
+    );
+    expect(diffSources(diff).map((source) => [source.name, source.doc])).toEqual([
+      ['docs/notes.md', true],
+      ['src/auth.ts', false],
+    ]);
   });
 
   it('lets a quote of an ordinary added line pass the grounding check', () => {
