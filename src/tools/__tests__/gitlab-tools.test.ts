@@ -766,13 +766,15 @@ describe.skipIf(IS_WINDOWS)('gitlab_write, notes and merge request worktrees', (
   it('fetches the head of the merge request and adds the worktree with full arguments, detached when a local branch has the source name', async () => {
     process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
     process.env.FAKE_GIT_LOCAL_BRANCH = 'yes';
+    process.env.FAKE_GIT_MR_HEAD = 'c'.repeat(40);
     setRoutes(baseRoutes());
     const result = await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
     expect(result.isError).toBeFalsy();
     const path = join(work, '.omc', 'state', 'gitlab-worktrees', 'gitlab.com', 'g', 's', 'p', '5');
-    expect(gitCalls().some((args) => args.includes('fetch') && args.includes('merge-requests/5/head'))).toBe(true);
+    expect(gitCalls()).toContainEqual(expect.arrayContaining(['fetch', 'origin', '+merge-requests/5/head:refs/omc/mr/5']));
+    expect(gitCalls()).toContainEqual(expect.arrayContaining(['--verify', `refs/heads/${SOURCE_BRANCH}`]));
     const add = gitCalls().find((args) => args.includes('worktree'));
-    expect(add?.slice(-3)).toEqual(['--detach', path, 'FETCH_HEAD']);
+    expect(add?.slice(2)).toEqual(['worktree', 'add', '--detach', path, 'c'.repeat(40)]);
     expect(add).not.toContain('-b');
     expect(textOf(result)).toContain('detached');
   });
