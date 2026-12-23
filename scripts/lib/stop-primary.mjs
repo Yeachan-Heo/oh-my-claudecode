@@ -23,7 +23,8 @@ export const PRIMARY_ORDER = Object.freeze([
  * Sources that write a one-time marker before their block can lose (code-simplifier). The dispatcher starts them only when no
  * other source blocks or stops, so a marker is written only for a block that reaches the host. A one-time source held back does
  * not run, writes no marker, and is asked again at the next Stop. The other sources have already written their state when they
- * block, so combineStopOutputs passes the reason of each deferred block on in full.
+ * block, so combineStopOutputs passes the reason of each deferred block on in full, except persistent-mode under a budget or
+ * context stop, which is only named in the deferred line.
  */
 export const ONE_TIME_SOURCES = Object.freeze(['code-simplifier']);
 
