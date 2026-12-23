@@ -22,10 +22,11 @@ import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { telegramTools } from './telegram-tools.js';
+import { remoteTools } from './remote-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
-import { telegramTools } from './telegram-tools.js';
-import { sqliteTools } from './sqlite-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { conflictTools } from './conflict-tools.js';
@@ -105,6 +106,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TTS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(ttsTools, TOOL_CATEGORIES.TTS)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.REMOTE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(remoteTools as unknown as ToolDef[], TOOL_CATEGORIES.REMOTE)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.MEDIA, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(mediaToolsFor(env), TOOL_CATEGORIES.MEDIA)

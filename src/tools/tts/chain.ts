@@ -1,7 +1,7 @@
 /**
  * The candidate chain of tts: OMC_TTS_CHAIN names the cloud speech providers in the order they are tried (default
  * openai, xai). A cloud candidate that is not configured, is refused by disableExternalLLM, or fails is recorded and
- * the next one is tried. The voice module's engine writes no files, so there is no local candidate.
+ * the next one is tried. There is no local candidate.
  */
 
 import { isExternalLLMDisabled } from '../../lib/security-config.js';

@@ -399,7 +399,7 @@ describe('tts: candidate chain', () => {
     }
   });
 
-  it('refuses local in OMC_TTS_CHAIN, since the voice engine writes no files', async () => {
+  it('refuses local in OMC_TTS_CHAIN, since there is no local candidate', async () => {
     process.env.OMC_TTS_CHAIN = 'openai,local';
     const result = await run({ text: 'hi', output_path: 'a.mp3' });
     expect(result.isError).toBe(true);
