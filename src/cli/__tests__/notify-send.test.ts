@@ -8,6 +8,14 @@ const telegram = vi.hoisted(() => ({
   responseBody: JSON.stringify({ ok: true, result: { message_id: 7 } }),
 }));
 
+// The handoff gate asks the screen lock of the machine the tests run on. This stands in for that probe; each test sets the state.
+const screenLock = vi.hoisted(() => ({ state: "unknown" as "locked" | "unlocked" | "unknown" }));
+
+vi.mock("../../lib/presence.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/presence.js")>()),
+  readScreenLock: () => ({ state: screenLock.state }),
+}));
+
 vi.mock("https", async () => {
   const { EventEmitter } = await import("events");
   return {
@@ -64,7 +72,16 @@ function deps(overrides: Partial<NotifySendDeps> = {}): NotifySendDeps {
   };
 }
 
-const ENV_KEYS = ["OMC_NOTIFY_SEND", "OMC_NOTIFY_SEND_FILE_IN_PROJECT", "OMC_TELEGRAM", "OMC_SLACK"] as const;
+const ENV_KEYS = [
+  "OMC_NOTIFY_SEND",
+  "OMC_NOTIFY_SEND_FILE_IN_PROJECT",
+  "OMC_TELEGRAM",
+  "OMC_SLACK",
+  "OMC_NTFY",
+  "OMC_NTFY_TOPIC",
+  "OMC_NTFY_HANDOFF_IDLE_SECONDS",
+  "OMC_NTFY_HANDOFF_PRESENCE_CMD",
+] as const;
 let saved: Record<string, string | undefined>;
 
 beforeEach(() => {
@@ -264,6 +281,8 @@ describe("runNotifySend", () => {
   });
 
   it("reports a target that the handoff gate held, names it on stderr and exits 1", async () => {
+    const previousScreen = screenLock.state;
+    screenLock.state = "unlocked";
     process.env.OMC_NTFY = "1";
     process.env.OMC_NTFY_TOPIC = "omc-topic";
     process.env.OMC_NTFY_HANDOFF_IDLE_SECONDS = "60";
@@ -279,10 +298,7 @@ describe("runNotifySend", () => {
       expect(fetchMock).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
-      delete process.env.OMC_NTFY;
-      delete process.env.OMC_NTFY_TOPIC;
-      delete process.env.OMC_NTFY_HANDOFF_IDLE_SECONDS;
-      delete process.env.OMC_NTFY_HANDOFF_PRESENCE_CMD;
+      screenLock.state = previousScreen;
     }
   });
 

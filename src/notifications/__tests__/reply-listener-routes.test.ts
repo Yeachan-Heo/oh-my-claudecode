@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync, rmSync } from "fs";
 import type { EventEmitter } from "events";
 import { parseReplyRoutes, type RouteMatch } from "../inbound-router.js";
@@ -63,16 +63,6 @@ vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
 }));
 
 describe("routeDisposition: a message accepted into a route names its pane, and a session only for a session route", () => {
-  const previousRegistryDir = process.env.OMC_TEST_REGISTRY_DIR;
-  beforeEach(() => {
-    mkdirSync(sandbox.root, { recursive: true });
-    process.env.OMC_TEST_REGISTRY_DIR = sandbox.root;
-  });
-  afterEach(() => {
-    if (previousRegistryDir === undefined) delete process.env.OMC_TEST_REGISTRY_DIR;
-    else process.env.OMC_TEST_REGISTRY_DIR = previousRegistryDir;
-  });
-
   const match = (target: { session?: string; pane?: string }, paneId: string): RouteMatch => ({
     route: {
       platform: "telegram",
@@ -159,23 +149,27 @@ function update(updateId: number, messageId: number, text: string, fromId: numbe
   };
 }
 
-const originalRoutes = process.env.OMC_REPLY_ROUTES;
-
-beforeAll(() => {
-  mkdirSync(sandbox.root, { recursive: true });
-  process.env.OMC_TEST_REGISTRY_DIR = sandbox.root;
-  process.env.OMC_REPLY_DEBOUNCE_MS = "0";
-});
+// Env that the tests set. Each test saves the values it finds and puts them back after it, so no test depends on an earlier one.
+// The registry is read from OMC_TEST_REGISTRY_DIR only while it is set: without it a write goes to the sandbox and a read
+// goes to the real state directory, so a reply to a registered message is not found.
+const ENV_KEYS = ["OMC_REPLY_ROUTES", "OMC_REPLY_DEBOUNCE_MS", "OMC_TEST_REGISTRY_DIR", "OMC_CHANNELS_OPS"] as const;
+let saved: Record<string, string | undefined>;
 
 beforeEach(() => {
   vi.clearAllMocks();
   telegram.updates.length = 0;
+  saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+  mkdirSync(sandbox.root, { recursive: true });
+  process.env.OMC_TEST_REGISTRY_DIR = sandbox.root;
+  process.env.OMC_REPLY_DEBOUNCE_MS = "0";
   process.env.OMC_REPLY_ROUTES = "1";
 });
 
 afterEach(() => {
-  if (originalRoutes === undefined) delete process.env.OMC_REPLY_ROUTES;
-  else process.env.OMC_REPLY_ROUTES = originalRoutes;
+  for (const key of ENV_KEYS) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  }
 });
 
 describe("chat routes in the reply listener", () => {
@@ -258,10 +252,6 @@ describe("pane titles for routed sessions", () => {
 describe("the Telegram offset with the ingress queue on", () => {
   beforeEach(() => {
     process.env.OMC_CHANNELS_OPS = "1";
-  });
-
-  afterEach(() => {
-    delete process.env.OMC_CHANNELS_OPS;
   });
 
   it("does not advance the offset when the reply cannot be queued", async () => {
