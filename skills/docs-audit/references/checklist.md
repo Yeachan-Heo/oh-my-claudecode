@@ -1,6 +1,6 @@
-<!-- Ported from qwen-code .qwen/skills/docs-audit-and-refresh/references/audit-checklist.md (Apache-2.0). Upstream consumers replaced with OMC surfaces. -->
-
 # Docs Audit Checklist
+
+<!-- Adapted from qwen-code (Apache-2.0), modified; see NOTICE-qwen-code.md. -->
 
 ## Surfaces to inspect
 

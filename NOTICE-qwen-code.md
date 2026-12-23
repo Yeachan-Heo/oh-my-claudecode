@@ -27,6 +27,7 @@ with their upstream path only.
 | `skills/repo-hygiene/references/fix.md` | `repo-hygiene/references/fix.md` |
 | `skills/find-simplifications/references/survey.md` | `find-simplifications/references/survey.md` |
 | `skills/find-simplifications/references/land.md` | `find-simplifications/references/land.md` |
+| `skills/docs-audit/references/checklist.md` | `docs-audit-and-refresh/references/audit-checklist.md` |
 
 ## License text
 
@@ -68,6 +69,7 @@ changes in the port follows it.
 - `skills/repo-hygiene/references/fix.md`: modified
 - `skills/find-simplifications/references/survey.md`: modified
 - `skills/find-simplifications/references/land.md`: modified
+- `skills/docs-audit/references/checklist.md`: modified
 
 ## Changes made in the port
 
