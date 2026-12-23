@@ -898,47 +898,6 @@ omc session stuck "no output for 10 minutes"
 - Command lines and debug-log lines are masked for secrets before printing, and control characters (except tab) print as spaces. The debug log is read from `$CLAUDE_CONFIG_DIR/debug/<session-id>.txt` (`~/.claude/debug/<session-id>.txt` when the variable is unset); the last 200 of its lines are kept after masking the last 256 KB as one text
 - Exit codes: 0 done, 1 the PID does not exist or the session list cannot be read, 2 unsupported platform (Linux only)
 
-### `omc session import`
-
-```bash
-omc session import <file> [--provider codex|claude|claude-ai] [--conversation <id>] [--next-session]
-omc session import --discover codex|claude
-```
-
-- Turns a Codex rollout, a Claude Code transcript or a claude.ai export into a redacted, bounded context document and prints `Document: <path>`. Read the document in ranges.
-- `--discover` lists the sessions of the current directory. Codex sessions match by session cwd. Claude transcripts come from this directory's own project directory only, not from the main repository or the worktree parent.
-- `--next-session` queues the document. The next fresh session start (a startup: resume, clear and compact do not show it; not a subagent, a team worker or a headless `claude -p` run) adds one line that points to it. The queue entry expires after 24 hours and is then removed without a message. With `--json` the one object carries `queued: true` instead of a line after it. Only the plugin's session-start hook reads the queue, and only in a directory with an OMC workspace; the standalone hook template installed by `omc install` does not read it. A pointer longer than 300 bytes is refused: the command exits 1 with a message, writes no queue marker, and the document is still written. The hook shows the pointer only when the document is still the file that was queued (same sha256, not a symlink).
-- A directory, or a file that cannot be read, exits 1 with a one-line message. With `--json` the message goes to stderr and stdout stays empty, as for every other import error.
-- A conversation longer than 5000 messages keeps its last 5000 messages.
-- Secrets are masked as `***`. The masking is the wide profile of the compaction masking (`maskSecrets`), so an identifier of 32 or more letters and digits in the conversation text (a UUID, a 32-character hash) is masked too. The session id in the provenance and the document name is kept as the source wrote it.
-
-### `omc aside`
-
-```bash
-omc aside [exec] <prompt>
-omc aside account|mcp|repl [args]
-```
-
-- A thin wrapper around the external Aside CLI, which must already be installed (`~/.local/bin/aside`, the macOS app path, or `PATH`). OMC does not download or install it.
-- `exec` (and a bare prompt) stops after 570 seconds: SIGTERM, then SIGKILL after 5 seconds, exit code 124.
-- `disableExternalLLM` refuses `exec`, prompts, `repl` and `mcp`.
-- `account`, `mcp`, `repl` and `help` are subcommands only when the words after them are flags or none. Other words make the whole argv a prompt (`omc aside help me refactor` is a prompt). For an argv that starts with one of those words, use `omc aside exec <args>`.
-
-### `omc capture-terminal`
-
-```bash
-omc capture-terminal --pane %3 --out evidence/run-1
-omc capture-terminal --from-file run.ans --cols 100 --rows 30 --out evidence/run-2
-```
-
-- Saves a terminal pane as review evidence: `terminal.txt` (plain text), `terminal-ansi.txt` (ANSI SGR kept), `terminal.html` (styles rendered for a browser), and `metadata.json` (`cols`, `rows`, `capturedAt`, `command`, `source`, `ansi`)
-- When masking changes the captured text, `terminal-ansi.txt` and `terminal.html` are written without colour and `ansi` is `false`, even for colour that is not part of a secret. The plain text file is the evidence in that case.
-- Masking runs per line. Only the line breaks tmux made are joined (`-J`); text the application wrapped itself (a line break and indentation the program writes, as a TUI does) is not joined, so a secret the program breaks across lines can leave its tail visible in all four files.
-- `--pane` takes a tmux pane (`%N`), a cmux surface, or a herdr pane (`wN:pM`); tmux gives true ANSI, cmux and herdr give plain text and `ansi: false`
-- `--from-file` reads ANSI text saved earlier; `--cols` and `--rows` record its size (default 80x24) and apply only to `--from-file`
-- Secrets in the captured text are masked by the same rules as the compaction masking (`maskSecrets`) in every file; `--no-mask` writes the text as captured
-- Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane` or `--from-file`)
-
 ### `omc session archive | archived | restore | open | prune`
 
 ```bash
@@ -997,26 +956,6 @@ With `OMC_AUTO_COMMIT=1`, the first write of a turn saves the user's own dirty t
 
 - `OMC_AUTO_COMMIT_DIRTY=off`: the user's dirty files are not saved apart; they stay out of the turn commit unless the turn changes them.
 - `omc undo [--yes]` removes the HEAD turn commit after a `pre-undo` checkpoint. It refuses a commit without the `OMC-Session:` trailer, a commit already in a remote branch, and a commit whose files have uncommitted changes. Without `--yes` it only shows the commit.
-
-### `omc finalize`
-
-Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read, at the repository top-level (also when the command runs in a subdirectory), and the commands run there; a `finalize` section in the user config is ignored. A command `name` is the receipt file name, so it must be a plain identifier (letters, digits, `.`, `_`, `-`) and unique; `run` must be a non-empty string. A malformed config is reported as `cannot be read` by `check`, `run` and the ultragoal checkpoint (the Stop hook releases with that message).
-
-```bash
-omc finalize init            # propose commands from package.json
-omc finalize init --yes      # save the proposal (after you confirm it)
-omc finalize run             # run every command and write its receipt
-omc finalize check [--lanes unit,types-lint] [--json]
-omc finalize record-review --verdict APPROVE --evidence "what was reviewed"   # a review set by hand
-omc finalize require --session <id>
-```
-
-- A receipt is valid only for the commit it was produced on, and only while the working tree is clean outside the OMC state directory. A new commit makes every receipt stale. `omc finalize run` refuses a repository without a commit or with uncommitted changes, so commit the work (and the finalize section) first. Receipts and reviews are kept per repository, so repositories that share one state root do not overwrite each other.
-- A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit).
-- `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
-- With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked). It names the missing commands. It blocks at most 3 times per session and commit. A stop_hook_active re-entry never blocks: it releases the stop with a message. A message that ends with a question is not a claim.
-- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
-- A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it.
 
 ### `omc finalize`
 

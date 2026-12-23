@@ -29,7 +29,7 @@ const kindSchema = z.enum(['file', 'auto', 'image', 'video', 'voice']);
 type KindChoice = z.infer<typeof kindSchema>;
 
 const telegramSendFileSchema = {
-  path: z.string().min(1).describe('Project file: relative to the project root, or absolute inside it.'),
+  path: z.string().min(1).describe('Project file, relative or absolute.'),
   caption: z.string().max(1024).optional().describe('Caption, max 1024 chars.'),
   kind: kindSchema
     .optional()
