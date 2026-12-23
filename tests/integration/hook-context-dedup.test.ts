@@ -241,11 +241,11 @@ describe('post-tool-rules-injector context dedup', () => {
     expect(out.hookSpecificOutput?.additionalContext).toBeUndefined();
   });
 
-  it('does not read the main transcript for a subagent whose own transcript is missing', () => {
-    const { main, env, input, text } = subagentRead();
-    writeFileSync(main, attachment(text, 'PostToolUse'));
-    const { out } = runHook(RULES_SCRIPT, input, env);
-    expect(out.hookSpecificOutput?.additionalContext).toContain('Use tabs for indentation.');
+  it('does not write a rule again in a subagent whose own transcript is missing', () => {
+    const { env, input } = subagentRead();
+    // The first read of the subagent stored the rule. With no own transcript the stored rule stays stored on every later read.
+    expect(runHook(RULES_SCRIPT, input, env).out.hookSpecificOutput?.additionalContext).toBeUndefined();
+    expect(runHook(RULES_SCRIPT, input, env).out.hookSpecificOutput?.additionalContext).toBeUndefined();
   });
 
   it('keeps a stored rule whose body alone is in the transcript, under another header', () => {

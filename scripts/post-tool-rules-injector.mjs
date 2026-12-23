@@ -121,6 +121,8 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath, agen
   if (rules.length === 0) return;
   const stored = ruleStore.load(sessionId);
   const history = historyPathOf(transcriptPath, sessionId, agentId);
+  // No history to read (a subagent without its own transcript): nothing shows the delivery, so the stored rules stay as they are.
+  if (!history) return;
   const candidates = rules
     .map((rule) => ({ rule, hash: ruleStore.hash(rule.content) }))
     .filter(({ rule, hash }) => stored.contentHashes.has(hash) || stored.realPaths.has(rule.realPath));
