@@ -10,7 +10,6 @@ import { searchSessionHistory } from "../../features/session-history-search/inde
 import { packPolicyState, policyTimeoutMs, testPolicyFile, trustPolicyFile } from "../../../scripts/lib/tool-policy-custom.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { addPack, removePack, showPack } from "../../../scripts/lib/tool-policy-packs.mjs";
-// @ts-expect-error the state root resolver is a standalone hook-safe JavaScript module
 import { resolveOmcStateRoot } from "../../../scripts/lib/state-root.mjs";
 
 interface PolicyInfo {
