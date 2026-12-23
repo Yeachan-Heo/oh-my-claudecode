@@ -137,17 +137,23 @@ function readRetention(db) {
 
 // Switches the file to WAL unless it is in WAL already. Switching from a rollback journal upgrades a read lock to a write lock,
 // and SQLite returns SQLITE_BUSY at once for that upgrade without calling the busy handler (sqlite3.c, btreeInvokeBusyHandler
-// runs only with no open transaction). So this one step is retried for BUSY_TIMEOUT_MS, the same budget as busy_timeout.
+// runs only with no open transaction). So this one step is retried until BUSY_TIMEOUT_MS of wall-clock time has passed since
+// the call began. One deadline covers the whole call: each attempt's busy_timeout is capped to the time left, and no new attempt
+// starts after the deadline. The busy_timeout is restored to BUSY_TIMEOUT_MS afterwards for the later statements.
 function enableWal(db) {
-  for (let waited = 0; ; waited += BUSY_RETRY_STEP_MS) {
+  const deadline = Date.now() + BUSY_TIMEOUT_MS;
+  for (;;) {
+    db.pragma(`busy_timeout = ${deadline - Date.now()}`);
     try {
       if (db.pragma('journal_mode', { simple: true }) !== 'wal') db.pragma('journal_mode = WAL');
-      return;
+      break;
     } catch (error) {
-      if (!isBusy(error) || waited >= BUSY_TIMEOUT_MS) throw error;
+      if (!isBusy(error) || Date.now() >= deadline) throw error;
       sleepSync(BUSY_RETRY_STEP_MS);
+      if (Date.now() >= deadline) throw error;
     }
   }
+  db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
 }
 
 // Opens one file with the WAL journal and a busy timeout. `retentionDays` is written only when given.
