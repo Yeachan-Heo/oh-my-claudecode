@@ -13,7 +13,7 @@ metadata:
 
 # Refine
 
-Score an artifact against a snapshotted rubric profile, fix the lowest criterion, and score again. The profiles, 0-4 scale, criterion minimum 3 and aggregate target 95 come from `references/rubrics.json`, ported from claude-octopus rubrics (MIT). The script computes every number; the model never adds weights.
+Score an artifact against a snapshotted rubric profile, fix the lowest criterion, and score again. The profiles, 0-4 scale, criterion minimum 3 and aggregate target 95 come from `references/rubrics.json`. The script computes every number; the model never adds weights.
 
 ## Arguments
 
@@ -46,7 +46,7 @@ Exit 0 means scored. Exit 1 is an unexpected failure: unwritable run directory, 
 The first matching rule ends the loop:
 
 1. verdict `pass` and every guard `pass`;
-2. verdict `unverified`, a guard `unverified` or a baseline `fail`, every scored criterion is 4, so none can rise, and no fixable guard `fail`: no copy can fix the open items; stop and report them;
+2. verdict `unverified`, a guard `unverified` or a baseline `fail`, no scored criterion is below 3 and every scored criterion is 4, so none can rise, and no fixable guard `fail`: no copy can fix the open items; stop and report them;
 3. `--max-rounds` reached;
 4. the aggregate did not rise in two consecutive rounds.
 
