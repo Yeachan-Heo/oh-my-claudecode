@@ -1071,9 +1071,9 @@
     },
     {
       "name": "OMC_SECRETS_HELPER",
-        "class": "public"
-      },
-      {
+      "class": "public"
+    },
+    {
       "name": "OMC_SECRETS_PROBE",
       "class": "public"
     },

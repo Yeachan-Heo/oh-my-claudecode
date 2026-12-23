@@ -21,6 +21,7 @@ import { computerUseEnabled } from './lib/computer-use.mjs';
 import { computerFailureNote } from './computer-observe.mjs';
 import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 import { loadSecretLiterals, maskedCallData } from './lib/secret-literals.mjs';
+import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -481,7 +482,8 @@ async function main() {
     // TaskOutput result is recorded. A user interrupt is not a run.
     if (!isInterrupt && (toolName === 'Bash' || toolName === 'TaskOutput') && tddStateOn(process.env)) {
       try {
-        const command = typeof toolInput?.command === 'string' ? toolInput.command : '';
+        // The secrets group runs a command with a marker through its proxy: the test command is the one inside it.
+        const command = unwrapSecretProxy(typeof toolInput?.command === 'string' ? toolInput.command : '');
         const fields = toolName === 'Bash' && isBashTestExecutionFailure(error, command) ? tddFieldsOfBash(command, { failed: true, output: error }) : [];
         if (fields.length > 0) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
