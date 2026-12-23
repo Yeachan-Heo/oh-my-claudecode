@@ -414,6 +414,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GREP_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_GRAPH",
+      "class": "public"
+    },
+    {
       "name": "OMC_GROK_DEFAULT_MODEL",
       "class": "public"
     },
@@ -1068,6 +1076,10 @@
     {
       "name": "OMC_SESSION_OWNER_PID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SESSION_RESOURCES",
+      "class": "public"
     },
     {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
