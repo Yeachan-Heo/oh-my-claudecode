@@ -13,7 +13,6 @@
 // 'tool_result', 'image', 'compaction'.
 // `target` of a tool_use entry is the first target field of its input, and `targetKey` names that field (file_path, path,
 // notebook_path, command, pattern, url or description); both are null for other entries.
-// written by the assistant), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
 // `command` is the input command of a tool_use (null for other tools) and `input` the whole input object of a tool call;
 // `isError` is the is_error flag of a tool result. `input` and `isError` are null on other kinds.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.

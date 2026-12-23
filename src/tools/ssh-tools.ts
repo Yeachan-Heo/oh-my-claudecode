@@ -4,7 +4,6 @@
  */
 
 import { z } from 'zod';
-import { childEnv } from '../utils/windows-search.js';
 import { loadSshHosts, notifySshHostsChanged, sshTargetArgs, type SshHostEntry } from '../lib/ssh-hosts.js';
 import {
   classifyHostInfo,

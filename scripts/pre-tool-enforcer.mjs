@@ -3466,7 +3466,7 @@ function overlapsBaseline(path, baselineDir) {
 // of the state root) or by a wildcard that matches one of them is refused. So is a Bash command with a target the scanner cannot place
 // (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc. Fail-open: an error gives no refusal.
 async function evaluateHookIntegrityGuard(toolName, data, directory) {
-  if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !PLAN_WRITE_TOOLS.has(toolName))) return null;
+  if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !isWriteTool(toolName))) return null;
   try {
     const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const baselineDir = join(await resolveOmcStateRoot(join(dirname(fileURLToPath(import.meta.url)), '..')), 'hook-integrity');
@@ -3861,9 +3861,8 @@ function evaluateConsentLogGuard(toolName, data, directory) {
     if (logPath === null) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     let hit = false;
-    if (PLAN_WRITE_TOOLS.has(toolName)) {
-      const target = writeTargetPath(toolName, data, directory);
-      hit = target !== null && walkKernelPath(target, cwd) === logPath;
+    if (isWriteTool(toolName)) {
+      hit = writeTargetPaths(toolName, data, directory).some((target) => walkKernelPath(target, cwd) === logPath);
     } else if (toolName === 'Bash' || toolName === 'PowerShell' || toolName === 'Monitor') {
       const command = (data.tool_input ?? data.toolInput)?.command;
       hit = typeof command === 'string' && (command.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(command));

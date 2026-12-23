@@ -12,10 +12,9 @@ export interface TranscriptEntry {
   input: Record<string, unknown> | null;
   /** The input field `target` comes from; null unless the entry is a tool_use with a target. */
   targetKey: string | null;
-  /** Set on tool_result entries: the is_error flag of the block. */
-  isError?: boolean;
   text: string | null;
   chars: number;
+  /** The is_error flag of a tool_result entry (a failed tool call); null on other kinds. */
   isError: boolean | null;
   usage: Record<string, unknown> | null;
   messageId: string | null;
