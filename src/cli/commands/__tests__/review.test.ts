@@ -184,6 +184,8 @@ describe('omc review', () => {
     expect(process.exitCode).toBe(1);
     expect(out).not.toContain('\u001b');
     expect(out).toContain('[2J');
+  });
+
   describe('submit exit code', () => {
     const submitted = (staleReviewDismissalFailures: number): SubmitResult => ({
       posted: true,
