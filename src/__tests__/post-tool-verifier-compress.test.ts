@@ -235,6 +235,39 @@ describe('composeToolOutput: the command filter of a Bash result', () => {
   });
 });
 
+// `go test -v` of a test that prints a JSON document: the `=== RUN`, `--- PASS`, `PASS` and `ok` lines are the go-test filter's noise.
+const goTestJson = () => {
+  const noise = Array.from({ length: 300 }, (_, i) => `=== RUN   TestReport/case_${i}\n    --- PASS: TestReport/case_${i} (0.00s)`);
+  const items = Array.from({ length: 120 }, (_, i) => ({ id: i, name: `job-${i}`, status: i === 60 ? 'error' : 'ok', ms: 40 + (i % 13), tags: ['alpha', 'beta'] }));
+  return [...noise, JSON.stringify(items, null, 2), '--- PASS: TestReport (0.02s)', 'PASS', 'ok  \texample/pkg\t0.021s', ''].join('\n');
+};
+
+describe('composeToolOutput: a filtered result that is JSON', () => {
+  it('stores the original and adds the marker, as for any other filtered kind', () => {
+    const stdout = goTestJson();
+    const data = { tool_name: 'Bash', session_id: 'sess-filter-json', tool_input: { command: 'go test -v ./...' }, tool_response: bashResult(stdout) };
+    const out = compressed(data, { OMC_COMPRESS_OUTPUT: '1' });
+
+    expect(out.updatedToolOutput.stdout.startsWith('[{"id":0,')).toBe(true);
+    expect(out.updatedToolOutput.stdout).toContain('kind=json');
+    expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
+    expect(out.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'json', rule: 'go-test', shadow: false })]);
+    const dir = join(stateRoot, 'state', 'compress', 'sess-filter-json');
+    const files = readdirSync(dir).filter((name) => name.endsWith('.txt'));
+    expect(files).toHaveLength(1);
+    expect(readFileSync(join(dir, files[0]), 'utf8')).toBe(stdout);
+  });
+
+  it('does not cut a text that already carries the marker, even when a filter applies to its command', () => {
+    const marked = `${gitStatusOutput()}\n[omc-compressed: 4000→2600 B, kind=filter, original: /tmp/original.txt]`;
+    const data = { tool_name: 'Bash', session_id: 'sess-filter-marked', tool_input: { command: 'git status' }, tool_response: bashResult(marked) };
+    const out = compressed(data, { OMC_COMPRESS_OUTPUT: '1' });
+
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toEqual([]);
+  });
+});
+
 const bigJson = () =>
   JSON.stringify(
     Array.from({ length: 1000 }, (_, i) => ({
