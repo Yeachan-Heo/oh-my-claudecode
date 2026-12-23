@@ -273,6 +273,8 @@ describe('T1c the page holds no secret of the Jev masks, of the Cookie and Autho
     ['a quoted password with a space after the colon, whose second line holds the secret', 'password: "fakeline one\nZmyslone88"', 'Zmyslone88'],
     ['a bot password with spaces', 'the bot password: correct horse battery', 'horse battery'],
     ['a Bearer password with spaces', 'the Bearer password: correct horse battery', 'horse battery'],
+    ['a quoted password with spaces after the word Bearer', 'the Bearer password: "correct horse battery"', 'horse battery'],
+    ['an Authorization Bearer token with text after it', 'Authorization: Bearer fakebearer123456 and more text', 'fakebearer123456'],
     ['a quoted password and a quoted token whose second line holds the secret', 'connect(password=pw, token="aaa\nZmyslone99")', 'Zmyslone99'],
     ['a bot token with a quoted value and a word after it', 'set bot token="<your token>" in .env', 'your token'],
     ['a quoted password flag with spaces', 'mysql --password "correct horse battery"', 'horse battery'],

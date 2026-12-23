@@ -73,10 +73,6 @@ const SECRET_LABEL_QUOTE =
 /** The most characters of a quoted value that are masked. A value that does not close within the limit is masked to the end of the text. */
 const QUOTED_SECRET_LIMIT = 2000;
 
-/**
- * Masks what the key-shape rules leave open: the rest of a line after a password label with an unquoted value, and a quoted
- * value after a secret label up to its closing quote. Ordinary code can be masked too; the page is never refused for it.
- */
 /** The most passes of the assigned-value and token rules over one text: a pass can expose a value that the next one masks. */
 const MASK_PASSES = 8;
 
@@ -140,9 +136,10 @@ function maskAssignedSecrets(text: string): string {
 export function redactSession(session: PublishSession): { session: PublishSession; masks: number } {
   let masks = 0;
   const mask = (text: string): string => {
-    // The Jev masks run first, so a secret of any shape is hidden before the key-shape rules. Then the assigned-value rules and
-    // the token rules run again until the text stops changing: each can expose a value that the other one masks.
-    let masked: string = maskSecrets(text, { keepGitHashes: true });
+    // The assigned-value rules read the raw text first: a label such as `Bearer password:` is still whole for them, so the password
+    // is masked with its label. Then the Jev masks run. Then the assigned-value rules and the token rules run again until the text
+    // stops changing: each can expose a value that the other one masks.
+    let masked: string = maskSecrets(maskAssignedSecrets(text), { keepGitHashes: true });
     for (let pass = 0; pass < MASK_PASSES; pass++) {
       const next: string = redactTokens(maskAssignedSecrets(masked), { keyShapes: true });
       if (next === masked) break;
