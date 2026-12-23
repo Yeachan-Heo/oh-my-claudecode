@@ -86,30 +86,32 @@ const MASK_PASSES = 8;
 const isLetter = (char: string | undefined): boolean => char !== undefined && /\p{L}/u.test(char);
 
 /**
- * True when the quote at `quotePos` opens a value: an even number of the same quotes, not escaped and not an apostrophe between letters,
- * stand before it on its line.
- */
-function opensValue(text: string, quotePos: number, quote: string): boolean {
-  let count = 0;
-  for (let i = text.lastIndexOf('\n', quotePos - 1) + 1; i < quotePos; i++) {
-    if (text[i] !== quote || text[i - 1] === '\\') continue;
-    if (quote === "'" && isLetter(text[i - 1]) && isLetter(text[i + 1])) continue;
-    count++;
-  }
-  return count % 2 === 0;
-}
-
-/**
  * Masks each quoted value after a secret label or flag, up to its closing quote, or to the end of the text when the quote does not
  * close within QUOTED_SECRET_LIMIT. Overlapping values become one span, so a label inside a masked value cannot end the mask early.
  */
 function maskQuotedSecrets(text: string): string {
   const spans: Array<[number, number]> = [];
+  // The quotes before `read` on its line, by kind, not escaped and not apostrophes between letters. The matches do not overlap, so
+  // the text is read once, forwards, and a value opens when an even number of its kind stands before it on its line.
+  let doubles = 0;
+  let singles = 0;
+  let read = 0;
   for (const match of text.matchAll(SECRET_LABEL_QUOTE)) {
     const start = (match.index ?? 0) + match[0].length;
     const quote = match.groups?.quote ?? '"';
+    for (; read < start - 1; read++) {
+      const char = text[read];
+      if (char === '\n') {
+        doubles = 0;
+        singles = 0;
+      } else if (char === '"' && text[read - 1] !== '\\') {
+        doubles++;
+      } else if (char === "'" && text[read - 1] !== '\\' && !(isLetter(text[read - 1]) && isLetter(text[read + 1]))) {
+        singles++;
+      }
+    }
     // A flag value opens whatever stands before it on its line: a quote in the prose of the same line does not change that.
-    if (!match[0].startsWith('--') && !opensValue(text, start - 1, quote)) continue;
+    if (!match[0].startsWith('--') && (quote === "'" ? singles : doubles) % 2 !== 0) continue;
     let end = start;
     while (end < text.length && text[end] !== quote) {
       if (end - start >= QUOTED_SECRET_LIMIT) {

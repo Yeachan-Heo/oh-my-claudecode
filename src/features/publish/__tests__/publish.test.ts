@@ -879,7 +879,7 @@ describe('T3h a removal publishes a placeholder only on a branch where Cloudflar
     expect(removal.find((call) => call.form)?.form?.get('branch')).toBe('preview');
   });
 
-  it('takes a request timeout on a deployment that is not the newest for a refusal: no placeholder, and the page stays', async () => {
+  it('does not take a request timeout on a deployment that is not the newest for a refusal: no placeholder, and the page stays', async () => {
     const { fetchFn, calls } = cloudflareFake({ projectStatus: 200, deleteStatus: 408, failure: 'request timeout' });
     await expect(
       createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).remove(receiptOf({ project: 'omc-demo', branch: 'main', deploymentId: 'dep-1' })),
