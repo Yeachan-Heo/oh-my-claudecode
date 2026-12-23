@@ -680,7 +680,7 @@ One model can be served from two addresses: one for the interactive sessions and
 - Nothing starts the worker gateway by itself. A profile with a subscription account (`oauth-token`) has no direct path to the provider, so its workers need the worker gateway running; without it a worker start aborts with exit 3.
 - The worker gateway does not read the profile's `proxy.port`, nor the environment upstreams `OMC_PROVIDER_PROXY_TEST_UPSTREAM` and `OMC_PROVIDER_PROXY_UPSTREAM`: its upstream is `worker.baseUrl`.
 - `provider-task doctor` smoke-tests the endpoint the workers use (the worker gateway when it runs, else `worker.baseUrl`, else the interactive endpoint), not the interactive one.
-- The address of `worker.baseUrl` follows the rule of `baseUrl`: `https`, or `http` for a loopback host only.
+- The address of `worker.baseUrl` follows the rule of `baseUrl`: `https`, or `http` for a loopback host; a profile with `apiKey none` sends no key and takes a loopback or private network host only.
 
 ## Mixture of agents
 

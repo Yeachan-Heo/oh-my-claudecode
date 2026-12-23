@@ -574,7 +574,7 @@ const ENV_OVERRIDES = [
   ['OMC_PROVIDER_STOP_PATTERN', 'quota.stopPattern', (v, p) => rule.regexes([v], p)[0]],
   // Batch engine (provider-batch): the wire, the endpoint and the name of the key variable, for one run without editing the profile.
   ['OMC_BATCH_PROVIDER', 'batch.wireApi', rule.str],
-  ['OMC_BATCH_BASE_URL', 'batch.baseUrl', rule.url],
+  ['OMC_BATCH_BASE_URL', 'batch.baseUrl', rule.keyUrl],
   ['OMC_BATCH_API_KEY_ENV', 'batch.apiKeyEnv', rule.str],
 ];
 
@@ -751,16 +751,18 @@ function isKeyless(profile) {
 
 // Where the key goes: an https address, or a loopback address over http. A keyless profile (apiKey none) may also use a private network
 // address over http, because no secret travels there. The rule follows claw-code docs/local-openai-compatible-providers.md (MIT).
+// worker.baseUrl, the address of the provider workers, follows the same rule as baseUrl.
 function checkEndpoint(profile, chosen) {
-  const url = new URL(profile.baseUrl);
-  const loopback = LOOPBACK_HOSTS.includes(url.hostname);
-  if (isKeyless(profile)) {
-    if (!loopback && !isPrivateNetworkHost(url.hostname)) {
-      fail(`profiles.${chosen}.apiKey`, 'none only with a base URL on a loopback or private network host (127.0.0.1, localhost, [::1], 10/8, 172.16/12, 192.168/16)');
+  const keyless = isKeyless(profile);
+  for (const [field, value] of [['baseUrl', profile.baseUrl], ['worker.baseUrl', profile.worker.baseUrl]]) {
+    if (value === null) continue;
+    const url = new URL(value);
+    if (!keyless) {
+      if (!isKeyEndpoint(url)) fail(`profiles.${chosen}.${field}`, URL_RULE);
+    } else if (!LOOPBACK_HOSTS.includes(url.hostname) && !isPrivateNetworkHost(url.hostname)) {
+      fail(`profiles.${chosen}.apiKey`, `none only with a ${field} on a loopback or private network host (127.0.0.1, localhost, [::1], 10/8, 172.16/12, 192.168/16)`);
     }
-    return;
   }
-  if (!isKeyEndpoint(url)) fail(`profiles.${chosen}.baseUrl`, URL_RULE);
 }
 
 // The account pool rotates keys: with accountPool.enabled every account needs a key source, so apiKey none is refused there.
