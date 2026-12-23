@@ -77,7 +77,6 @@ import {
 import { presenceCommand } from './commands/presence.js';
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
-import { presenceCommand } from './commands/presence.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { publicCheckCommand } from './commands/public-check.js';
