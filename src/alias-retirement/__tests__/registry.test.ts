@@ -161,7 +161,7 @@ describe('alias-retirement registry', () => {
     // Raised 155 -> 161 canonical when pr-reviewers, streamdeck-cmux, computer-use,
     // repo-recap, semantic-grep-install and stuck shipped as real skill directories;
     // additions, not alias retirements.
-      // Raised 161 -> 163 canonical when issue-create and effort shipped as real skill
+      // Raised 161 -> 163 canonical when issue-create and effort-estimate shipped as real skill
       // directories; additions, not alias retirements.
       expect(all).toHaveLength(165);
     const canonical = all.filter((s) => !s.aliasOf);

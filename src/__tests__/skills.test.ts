@@ -140,7 +140,7 @@ describe('Builtin Skills', () => {
         'arena',
         'ask',
         'aside',
-        'effort',
+        'effort-estimate',
         'ask-navigator',
         'autopilot',
         'autoresearch',
