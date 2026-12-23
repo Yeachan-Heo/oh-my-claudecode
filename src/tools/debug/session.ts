@@ -297,7 +297,7 @@ export function currentSession(): DebugSession | null {
 
 /** The live session, marked as used. Throws when there is none. */
 export function requireSession(): DebugSession {
-  if (!active) throw new Error('No active debug session. Launch first.');
+  if (!active) throw new Error('No active debug session. Launch or attach first.');
   active.touch();
   return active;
 }
