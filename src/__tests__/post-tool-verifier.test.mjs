@@ -223,9 +223,25 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
     });
   });
 
-  it('writes no project path into the statistics with OMC_TOOLPRUNE unset', () => {
+  it('records the project root with the statistics of each session with OMC_TOOLPRUNE=apply too', () => {
     withTempDir((tempDir) => {
-      const saved = recordCalls(tempDir, 'session-no-project', ['Read']);
+      const saved = recordCalls(tempDir, 'session-apply', ['Read'], { OMC_TOOLPRUNE: 'apply' });
+      expect(saved.sessions['session-apply']).toMatchObject({ project: tempDir, total_calls: 1 });
+    });
+  });
+
+  it.each(['off', 'garbage'])('writes no project path into the statistics with OMC_TOOLPRUNE=%s', (mode) => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, `session-mode-${mode}`, ['Read'], { OMC_TOOLPRUNE: mode });
+      expect(saved.sessions[`session-mode-${mode}`]).toMatchObject({ total_calls: 1 });
+      expect(saved.sessions[`session-mode-${mode}`]).not.toHaveProperty('project');
+    });
+  });
+
+  it('writes no project path into the statistics with OMC_TOOLPRUNE unset, whatever the runner exports', () => {
+    withTempDir((tempDir) => {
+      // An empty value replaces an inherited OMC_TOOLPRUNE in the child process, so the case does not depend on the runner's environment.
+      const saved = recordCalls(tempDir, 'session-no-project', ['Read'], { OMC_TOOLPRUNE: '' });
       expect(saved.sessions['session-no-project']).toMatchObject({ total_calls: 1 });
       expect(saved.sessions['session-no-project']).not.toHaveProperty('project');
     });
