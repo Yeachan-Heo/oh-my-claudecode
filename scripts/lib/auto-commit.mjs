@@ -46,11 +46,13 @@ export function repoRoot(cwd, budget) {
 /** Dirty entries (tracked and untracked, excluding .omc state): { code, path }, paths relative to the toplevel. */
 function dirtyEntries(root, budget) {
   const raw = git(root, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--', '.', OMC_STATE_EXCLUDE], undefined, timeFor(budget));
-  // A directory in the status (a nested repository, an untracked directory, a submodule) is no file a turn can commit.
+  // A file added to the index and then deleted from the worktree (AD) is in no commit of the turn: it has no HEAD entry, and its
+  // index entry is the user's. A directory in the status (a nested repository, an untracked directory, a submodule) is no file a turn can commit.
   return raw
     .split('\0')
     .filter(Boolean)
     .map((field) => ({ code: field.slice(0, 2), path: field.slice(3) }))
+    .filter((entry) => entry.code !== 'AD')
     .filter((entry) => !entry.path.endsWith('/') && lstatSync(join(root, entry.path), { throwIfNoEntry: false })?.isDirectory() !== true);
 }
 

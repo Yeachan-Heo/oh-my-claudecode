@@ -175,6 +175,18 @@ describe('turn commit behaviour in a temporary repository', () => {
     expect(git(dir, ['diff', '--cached', '--name-only'])).toBe('staged.txt');
   });
 
+  it('leaves a file added to the index and deleted from disk out of the turn commit', () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'staged.txt'), 'staged\n');
+    git(dir, ['add', 'staged.txt']);
+    rmSync(join(dir, 'staged.txt'));
+    writeFileSync(join(dir, 'a.txt'), 'agent\n');
+
+    expect(autoCommit.commitTurnChanges(dir, turn)).toEqual({ committed: true, failed: false });
+    expect(git(dir, ['ls-tree', '-r', '--name-only', 'HEAD']).split('\n')).not.toContain('staged.txt');
+    expect(git(dir, ['diff', '--cached', '--name-only'])).toBe('staged.txt');
+  });
+
   it('hashes all dirty tracked files in one git call', () => {
     const dir = repo();
     writeFileSync(join(dir, 'a.txt'), 'a user\n');
