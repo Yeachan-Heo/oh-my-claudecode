@@ -24,6 +24,7 @@ const UPLOAD_TIMEOUT_MS = 5 * 60_000;
 const DEPLOYMENT_ID = /^[A-Za-z0-9-]+$/;
 /** The page a removal leaves on the branch: empty, with no content of the session. */
 const PLACEHOLDER_PAGE = '<!doctype html>\n<meta charset="utf-8">\n<title></title>\n';
+const PLACEHOLDER_FILES: readonly ArtifactFile[] = [{ path: 'index.html', bytes: Buffer.from(PLACEHOLDER_PAGE), contentType: 'text/html' }];
 
 export interface CloudflarePagesSettings {
   readonly accountId?: string;
@@ -109,9 +110,40 @@ function resultOf(payload: Payload): Payload {
   return payload.result && typeof payload.result === 'object' ? (payload.result as Payload) : {};
 }
 
-/** The strings of a list kept in a receipt's state; anything else is not a deployment. */
-function stringsOf(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+/** A deployment a receipt names, with the branch it was published on. */
+interface DeploymentRef {
+  readonly id: string;
+  readonly branch: string;
+}
+
+/** The deployment of a receipt. A malformed ID or branch throws before any request is sent. */
+function deploymentRefOf(id: unknown, branch: unknown): DeploymentRef {
+  if (typeof id !== 'string' || !DEPLOYMENT_ID.test(id) || typeof branch !== 'string' || branch === '') {
+    throw new Error('The receipt holds a deployment that is not valid; nothing was sent.');
+  }
+  return { id, branch };
+}
+
+/** The `retired` list of a receipt: deployments that an earlier publish or removal could not delete. */
+function retiredOf(value: unknown): DeploymentRef[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error('The receipt holds a retired list that is not a list; nothing was sent.');
+  return value.map((item: unknown) => {
+    const entry = (item ?? {}) as { id?: unknown; branch?: unknown };
+    return deploymentRefOf(entry.id, entry.branch);
+  });
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Cloudflare refuses a delete with a client error: the newest deployment of a branch is one. Network errors, server errors
+ * and 401, 403, 404 and 429 are not refusals; 404 never reaches this check, because deleteDeployment counts it as deleted.
+ */
+function isRefusal(error: unknown): boolean {
+  return error instanceof CloudflareApiError && error.status >= 400 && error.status < 500 && ![401, 403, 404, 429].includes(error.status);
 }
 
 /** Deletes one deployment, with its branch alias forced. A deployment that is already gone counts as deleted. */
@@ -254,28 +286,36 @@ export function createCloudflarePagesProvider(options: { env: NodeJS.ProcessEnv;
         return { status: 'local', url: '', objects: [], state: {} };
       }
       const p = project();
+      // The receipt of an earlier publish of this project names its deployment and branch. A malformed one stops the publish
+      // before any request is sent.
+      const previous = (request.previous?.state ?? {}) as Record<string, unknown>;
+      const superseded: DeploymentRef[] = [];
+      if (previous.project === p.name) {
+        superseded.push(deploymentRefOf(previous.deploymentId, previous.branch), ...retiredOf(previous.retired));
+      }
       await ensureProject(p);
       const deployment = await deploy(p, settings.branch, request.files);
       const objects = request.files.map((file) => file.path);
       // A new publish replaces the page of the session. The new deployment is recorded before any earlier one is deleted, so
       // a publish that stops in between still names every deployment that may be public.
-      const previous = (request.previous?.state ?? {}) as Record<string, unknown>;
-      const sameProject = previous.project === p.name;
-      const superseded = sameProject
-        ? [...(typeof previous.deploymentId === 'string' ? [previous.deploymentId] : []), ...stringsOf(previous.retired)]
-        : [];
       const state = { project: p.name, branch: settings.branch, deploymentId: deployment.id };
       request.record?.({ status: 'published', url: deployment.url, objects, state: { ...state, retired: superseded } });
       // A deployment that Cloudflare refuses to delete stays in the state, and the next publish or delete tries it again.
-      const left: string[] = [];
-      for (const id of superseded) {
+      const left: DeploymentRef[] = [];
+      for (const entry of superseded) {
         try {
-          await deleteDeployment(fetchFn, p, p.name, id);
+          await deleteDeployment(fetchFn, p, p.name, entry.id);
         } catch {
-          left.push(id);
+          left.push(entry);
         }
       }
-      return { status: 'published', url: deployment.url, objects, state: { ...state, retired: left }, leftPublic: left };
+      return {
+        status: 'published',
+        url: deployment.url,
+        objects,
+        state: { ...state, retired: left },
+        leftPublic: left.map((entry) => entry.id),
+      };
     },
     async remove(receipt: ArtifactReceipt): Promise<void> {
       const state = (receipt.state ?? {}) as { project?: unknown; branch?: unknown; deploymentId?: unknown; retired?: unknown };
@@ -286,29 +326,47 @@ export function createCloudflarePagesProvider(options: { env: NodeJS.ProcessEnv;
       if (state.project !== p.name) {
         throw new Error(`The receipt of ${receipt.id} names project ${state.project}, not CLOUDFLARE_PAGES_PROJECT_NAME; nothing was sent.`);
       }
-      const ids = [state.deploymentId, ...stringsOf(state.retired)];
-      if (!ids.every((id) => DEPLOYMENT_ID.test(id))) {
-        throw new Error(`The receipt of ${receipt.id} holds a deployment ID that is not valid; nothing was sent.`);
-      }
-      // Cloudflare refuses to delete the newest deployment of a branch. The placeholder becomes the newest one first, so every
-      // deployment of the receipt can go; the branch then serves the empty placeholder page.
-      await deploy(p, state.branch, [{ path: 'index.html', bytes: Buffer.from(PLACEHOLDER_PAGE), contentType: 'text/html' }]);
+      const entries = [deploymentRefOf(state.deploymentId, state.branch), ...retiredOf(state.retired)];
       const removed: string[] = [];
-      const kept: string[] = [];
+      const kept: DeploymentRef[] = [];
+      const refused: DeploymentRef[] = [];
       const errors = new Set<string>();
-      for (const id of ids) {
+      // Every deployment of the receipt is tried first. Only a refusal leads to a placeholder: Cloudflare refuses the newest
+      // deployment of a branch, and the placeholder makes another one the newest. A network error or a permission error keeps
+      // the page as it is.
+      for (const entry of entries) {
         try {
-          await deleteDeployment(fetchFn, p, p.name, id);
-          removed.push(id);
+          await deleteDeployment(fetchFn, p, p.name, entry.id);
+          removed.push(entry.id);
         } catch (error) {
-          kept.push(id);
-          errors.add(error instanceof Error ? error.message : String(error));
+          if (isRefusal(error)) refused.push(entry);
+          else {
+            kept.push(entry);
+            errors.add(messageOf(error));
+          }
+        }
+      }
+      // The placeholder goes to the branch of each refused deployment, once per branch; then only the refused ones are deleted again.
+      const placeheld = new Set<string>();
+      for (const entry of refused) {
+        try {
+          if (!placeheld.has(entry.branch)) {
+            await deploy(p, entry.branch, PLACEHOLDER_FILES);
+            placeheld.add(entry.branch);
+          }
+          await deleteDeployment(fetchFn, p, p.name, entry.id);
+          removed.push(entry.id);
+        } catch (error) {
+          kept.push(entry);
+          errors.add(messageOf(error));
         }
       }
       if (kept.length > 0) {
         throw new Error(
-          `Removed ${removed.length} of ${ids.length} deployment(s) of ${receipt.id}: ${removed.join(', ') || 'none'}. ` +
-            `Still public: ${kept.join(', ')} (${[...errors].join('; ')}). The branch serves an empty placeholder page; the receipt is kept, so the delete can be retried.`,
+          `Removed ${removed.length} of ${entries.length} deployment(s) of ${receipt.id}: ${removed.join(', ') || 'none'}. ` +
+            `Still public: ${kept.map((entry) => entry.id).join(', ')} (${[...errors].join('; ')}). ` +
+            (placeheld.size > 0 ? 'A branch where Cloudflare refused a delete serves an empty placeholder page. ' : '') +
+            'The receipt is kept, so the delete can be retried.',
         );
       }
     },

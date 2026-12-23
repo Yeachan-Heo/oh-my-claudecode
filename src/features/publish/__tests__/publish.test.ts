@@ -140,13 +140,18 @@ interface CloudflareFakeOptions {
   readonly failure?: string;
   /** Deployment IDs whose delete is refused with the failure message. */
   readonly refusedIds?: readonly string[];
+  /** Deployment IDs whose delete answers 404: they are already gone. */
+  readonly goneIds?: readonly string[];
 }
 
-/** A fake Cloudflare API that records every call. Without `allPresent`, every asset hash comes back as missing. */
-function cloudflareFake(options: CloudflareFakeOptions = {}): { fetchFn: typeof fetch; calls: FakeCall[] } {
+/**
+ * A fake Cloudflare API that records every call. Without `allPresent`, every asset hash comes back as missing. `newest` maps
+ * each branch to its newest deployment, which Cloudflare refuses to delete.
+ */
+function cloudflareFake(options: CloudflareFakeOptions = {}): { fetchFn: typeof fetch; calls: FakeCall[]; newest: Map<string, string> } {
   const calls: FakeCall[] = [];
   let deployments = 0;
-  let latest = '';
+  const newest = new Map<string, string>();
   const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     const method = init?.method ?? 'GET';
@@ -171,15 +176,17 @@ function cloudflareFake(options: CloudflareFakeOptions = {}): { fetchFn: typeof 
     }
     if (path === '/pages/assets/upload' || path === '/pages/assets/upsert-hashes') return json(200, { success: true, result: {} });
     if (method === 'POST' && path === '/accounts/acc/pages/projects/omc-demo/deployments') {
-      // Each new deployment is the newest one of the branch until the next one is created.
+      // Each new deployment is the newest one of its branch until the next one of that branch is created.
       deployments += 1;
-      latest = `dep-new-${deployments}`;
-      return json(200, { success: true, result: { id: latest, url: 'https://omc-demo.pages.dev' } });
+      const id = `dep-new-${deployments}`;
+      newest.set(String(form?.get('branch')), id);
+      return json(200, { success: true, result: { id, url: 'https://omc-demo.pages.dev' } });
     }
     if (method === 'DELETE' && path.startsWith('/accounts/acc/pages/projects/omc-demo/deployments/')) {
       const id = path.slice(path.lastIndexOf('/') + 1);
+      if (options.goneIds?.includes(id)) return failed(404);
       // Cloudflare refuses to delete the newest deployment of a branch.
-      if (id === latest) {
+      if ([...newest.values()].includes(id)) {
         return json(400, { success: false, errors: [{ code: 1, message: 'cannot delete the latest deployment of a branch' }] });
       }
       const status = options.deleteStatus ?? (options.refusedIds?.includes(id) ? 400 : 200);
@@ -187,7 +194,7 @@ function cloudflareFake(options: CloudflareFakeOptions = {}): { fetchFn: typeof 
     }
     return json(500, { success: false, errors: [{ message: `unexpected ${method} ${path}` }] });
   }) as typeof fetch;
-  return { fetchFn, calls };
+  return { fetchFn, calls, newest };
 }
 
 /** The manifest the deployment request carried. */
@@ -578,17 +585,15 @@ describe('T3c delete of the Cloudflare Pages deployment', () => {
     updated: '2026-12-20T10:00:00.000Z',
   };
 
-  it('puts an empty placeholder on the branch, then deletes the deployment the receipt names with force', async () => {
+  it('deletes the deployment the receipt names with force, and publishes no placeholder when it is not the newest', async () => {
     const { fetchFn, calls } = cloudflareFake();
     await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).remove(receipt);
     expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
-      ...placeholderCalls,
       'DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-1',
     ]);
-    expect(calls[calls.length - 1]?.search).toBe('?force=true');
+    expect(calls[0]?.search).toBe('?force=true');
     expect(calls[0]?.auth).toBe('Bearer tok-secret');
-    expect(calls.find((call) => call.form)?.form?.get('branch')).toBe('main');
-    expect(await pageTexts(calls)).toEqual([PLACEHOLDER]);
+    expect(calls.some((call) => call.form !== undefined)).toBe(false);
   });
 
   it('keeps the receipt when Cloudflare refuses the delete', async () => {
@@ -626,7 +631,6 @@ describe('T3d a published session is removed through the production provider map
     const result = await deleteArtifact('session-abc', { root, providers: artifactProviders(CLOUD_ENV) });
     expect(result).toContain('Deleted session-abc from Cloudflare Pages');
     expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
-      ...placeholderCalls,
       'DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-1',
     ]);
     expect(existsSync(receiptFile())).toBe(false);
@@ -654,7 +658,6 @@ describe('T3d a published session is removed through the production provider map
     const result = await deleteArtifact('session-abc', { root, providers });
     expect(result).toContain('Deleted session-abc from Cloudflare Pages');
     expect(fake.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
-      ...placeholderCalls,
       'DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-1',
     ]);
     expect(existsSync(receiptFile())).toBe(false);
@@ -678,7 +681,7 @@ describe('T3e a new publish replaces the previous page of the session', () => {
     const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
     const result = await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).publish({
       ...publishRequest(index),
-      previous: previous({ project: 'omc-demo', deploymentId: 'dep-0' }),
+      previous: previous({ project: 'omc-demo', branch: 'main', deploymentId: 'dep-0' }),
     });
     const order = calls.map((call) => `${call.method} ${call.path}`);
     const created = order.indexOf('POST /accounts/acc/pages/projects/omc-demo/deployments');
@@ -690,17 +693,32 @@ describe('T3e a new publish replaces the previous page of the session', () => {
     const refused = cloudflareFake({ projectStatus: 200, deleteStatus: 400, failure: 'refused' });
     const result = await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: refused.fetchFn }).publish({
       ...publishRequest(index),
-      previous: previous({ project: 'omc-demo', deploymentId: 'dep-0', retired: ['dep-00'] }),
+      previous: previous({ project: 'omc-demo', branch: 'main', deploymentId: 'dep-0', retired: [{ id: 'dep-00', branch: 'main' }] }),
     });
-    expect(result.state).toEqual({ project: 'omc-demo', branch: 'main', deploymentId: 'dep-new-1', retired: ['dep-0', 'dep-00'] });
+    expect(result.state).toEqual({
+      project: 'omc-demo',
+      branch: 'main',
+      deploymentId: 'dep-new-1',
+      retired: [
+        { id: 'dep-0', branch: 'main' },
+        { id: 'dep-00', branch: 'main' },
+      ],
+    });
     expect(result.leftPublic).toEqual(['dep-0', 'dep-00']);
 
     const later = cloudflareFake();
     await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: later.fetchFn }).remove(
-      previous({ project: 'omc-demo', branch: 'main', deploymentId: 'dep-1', retired: ['dep-0', 'dep-00'] }),
+      previous({
+        project: 'omc-demo',
+        branch: 'main',
+        deploymentId: 'dep-1',
+        retired: [
+          { id: 'dep-0', branch: 'main' },
+          { id: 'dep-00', branch: 'main' },
+        ],
+      }),
     );
     expect(later.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
-      ...placeholderCalls,
       'DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-1',
       'DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-0',
       'DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-00',
@@ -736,7 +754,12 @@ describe('T3f a publish names an earlier page that stays public, and records the
     expect(result.exitCode).toBe(0);
     expect(result.lines.join('\n')).toContain('could not be deleted and stay public: dep-0');
     const receipt = JSON.parse(readFileSync(receiptFile(), 'utf8')) as { state: unknown };
-    expect(receipt.state).toEqual({ project: 'omc-demo', branch: 'main', deploymentId: 'dep-new-1', retired: ['dep-0'] });
+    expect(receipt.state).toEqual({
+      project: 'omc-demo',
+      branch: 'main',
+      deploymentId: 'dep-new-1',
+      retired: [{ id: 'dep-0', branch: 'main' }],
+    });
   });
 
   it('adds no warning when the earlier deployment is deleted', async () => {
@@ -762,7 +785,7 @@ describe('T3f a publish names an earlier page that stays public, and records the
       project: 'omc-demo',
       branch: 'main',
       deploymentId: 'dep-new-1',
-      retired: ['dep-0'],
+      retired: [{ id: 'dep-0', branch: 'main' }],
     });
   });
 });
@@ -782,7 +805,9 @@ describe('T3g a removal names what it kept and refuses a receipt that is not thi
   it.each([
     ['another project', { project: 'other-project', branch: 'main', deploymentId: 'dep-1' }],
     ['a deployment ID with a path part', { project: 'omc-demo', branch: 'main', deploymentId: '../dep-1' }],
-    ['a retired ID with a space', { project: 'omc-demo', branch: 'main', deploymentId: 'dep-1', retired: ['dep 0'] }],
+    ['a retired ID with a space', { project: 'omc-demo', branch: 'main', deploymentId: 'dep-1', retired: [{ id: 'dep 0', branch: 'main' }] }],
+    ['a retired entry that is only an ID', { project: 'omc-demo', branch: 'main', deploymentId: 'dep-1', retired: ['dep-0'] }],
+    ['a retired entry without a branch', { project: 'omc-demo', branch: 'main', deploymentId: 'dep-1', retired: [{ id: 'dep-0' }] }],
   ])('refuses %s before any request', async (_label, state) => {
     const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
     await expect(createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).remove(receipt(state))).rejects.toThrow();
@@ -792,10 +817,122 @@ describe('T3g a removal names what it kept and refuses a receipt that is not thi
   it('keeps going after a refused delete, and names what stays public', async () => {
     const { fetchFn, calls } = cloudflareFake({ projectStatus: 200, refusedIds: ['dep-0'], failure: 'refused' });
     const removal = createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).remove(
-      receipt({ project: 'omc-demo', branch: 'main', deploymentId: 'dep-1', retired: ['dep-0', 'dep-00'] }),
+      receipt({
+        project: 'omc-demo',
+        branch: 'main',
+        deploymentId: 'dep-1',
+        retired: [
+          { id: 'dep-0', branch: 'main' },
+          { id: 'dep-00', branch: 'main' },
+        ],
+      }),
     );
     await expect(removal).rejects.toThrow('Still public: dep-0');
     expect(calls.map((call) => call.path)).toContain('/accounts/acc/pages/projects/omc-demo/deployments/dep-00');
+  });
+});
+
+describe('T3h a removal publishes a placeholder only on a branch where Cloudflare refuses a delete', () => {
+  const index = [{ path: 'index.html', bytes: Buffer.from('hi') }];
+  const PREVIEW_ENV = { ...CLOUD_ENV, CLOUDFLARE_PAGES_BRANCH: 'preview' };
+  const dep = (id: string) => `DELETE /accounts/acc/pages/projects/omc-demo/deployments/${id}`;
+  const receiptOf = (state: Record<string, unknown>): ArtifactReceipt => ({
+    id: 'session-abc',
+    status: 'published',
+    provider: 'cloudflare-pages',
+    target: 'cloudflare-pages:acc/omc-demo',
+    url: 'https://omc-demo.pages.dev',
+    objects: ['index.html'],
+    state,
+    updated: '2026-12-20T10:00:00.000Z',
+  });
+
+  it('deletes an earlier deployment that is not the newest without a placeholder, and the newer page stays', async () => {
+    const fake = cloudflareFake({ projectStatus: 200 });
+    const provider = createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: fake.fetchFn });
+    const older = await provider.publish(publishRequest(index));
+    const newer = await provider.publish(publishRequest(index));
+    const before = fake.calls.length;
+    await provider.remove(receiptOf(older.state as Record<string, unknown>));
+    expect(fake.calls.slice(before).map((call) => `${call.method} ${call.path}`)).toEqual([dep('dep-new-1')]);
+    expect(fake.newest.get('main')).toBe((newer.state as { deploymentId: string }).deploymentId);
+  });
+
+  it('publishes the placeholder only after Cloudflare refuses to delete the newest deployment, then deletes it', async () => {
+    const fake = cloudflareFake({ projectStatus: 200 });
+    const published = await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: fake.fetchFn }).publish(publishRequest(index));
+    const before = fake.calls.length;
+    await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: fake.fetchFn }).remove(receiptOf(published.state as Record<string, unknown>));
+    const removal = fake.calls.slice(before);
+    expect(removal.map((call) => `${call.method} ${call.path}`)).toEqual([dep('dep-new-1'), ...placeholderCalls, dep('dep-new-1')]);
+    expect(removal[0]?.search).toBe('?force=true');
+    expect(removal.find((call) => call.form)?.form?.get('branch')).toBe('main');
+    expect(await pageTexts(removal)).toEqual([PLACEHOLDER]);
+  });
+
+  it('puts each placeholder on the branch of the refused deployment, not on the branch of the environment', async () => {
+    const fake = cloudflareFake({ projectStatus: 200 });
+    const preview = await createCloudflarePagesProvider({ env: PREVIEW_ENV, fetchFn: fake.fetchFn }).publish(publishRequest(index));
+    // The second publish of the session moves it to main; the preview deployment is refused and stays in the receipt.
+    const main = await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: fake.fetchFn }).publish({
+      ...publishRequest(index),
+      previous: receiptOf(preview.state as Record<string, unknown>),
+    });
+    expect(main.state).toEqual({
+      project: 'omc-demo',
+      branch: 'main',
+      deploymentId: 'dep-new-2',
+      retired: [{ id: 'dep-new-1', branch: 'preview' }],
+    });
+    const before = fake.calls.length;
+    await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: fake.fetchFn }).remove(receiptOf(main.state as Record<string, unknown>));
+    const removal = fake.calls.slice(before);
+    expect(removal.map((call) => `${call.method} ${call.path}`)).toEqual([
+      dep('dep-new-2'),
+      dep('dep-new-1'),
+      ...placeholderCalls,
+      dep('dep-new-2'),
+      ...placeholderCalls,
+      dep('dep-new-1'),
+    ]);
+    expect(removal.filter((call) => call.form !== undefined).map((call) => call.form?.get('branch'))).toEqual(['main', 'preview']);
+  });
+
+  it.each([401, 403, 429, 500])('publishes no placeholder when Cloudflare answers the delete with %i', async (status) => {
+    const { fetchFn, calls } = cloudflareFake({ deleteStatus: status, failure: 'not allowed' });
+    await expect(
+      createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).remove(receiptOf({ project: 'omc-demo', branch: 'main', deploymentId: 'dep-1' })),
+    ).rejects.toThrow('Still public: dep-1');
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([dep('dep-1')]);
+  });
+
+  it('publishes no placeholder when the delete of the newest deployment fails in the network', async () => {
+    const fake = cloudflareFake({ projectStatus: 200 });
+    const published = await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: fake.fetchFn }).publish(publishRequest(index));
+    const offline = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === 'DELETE') throw new TypeError('fetch failed');
+      return fake.fetchFn(input, init);
+    }) as typeof fetch;
+    const before = fake.calls.length;
+    await expect(
+      createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: offline }).remove(receiptOf(published.state as Record<string, unknown>)),
+    ).rejects.toThrow('fetch failed');
+    expect(fake.calls.slice(before)).toEqual([]);
+  });
+
+  it('counts a delete that answers 404 as deleted, so a retry ends and removes the receipt', async () => {
+    mkdirSync(join(root, '.omc', 'artifacts'), { recursive: true });
+    const file = join(root, '.omc', 'artifacts', 'session-abc.json');
+    writeFileSync(
+      file,
+      JSON.stringify(receiptOf({ project: 'omc-demo', branch: 'main', deploymentId: 'dep-1', retired: [{ id: 'dep-0', branch: 'main' }] })),
+    );
+    const fake = cloudflareFake({ goneIds: ['dep-1'] });
+    vi.stubGlobal('fetch', fake.fetchFn);
+    const result = await deleteArtifact('session-abc', { root, providers: artifactProviders(CLOUD_ENV) });
+    expect(result).toContain('Deleted session-abc from Cloudflare Pages');
+    expect(fake.calls.map((call) => `${call.method} ${call.path}`)).toEqual([dep('dep-1'), dep('dep-0')]);
+    expect(existsSync(file)).toBe(false);
   });
 });
 
