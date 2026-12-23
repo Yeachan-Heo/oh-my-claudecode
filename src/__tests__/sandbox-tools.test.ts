@@ -49,7 +49,7 @@ const replyText = (reply: Reply) => reply.content.map((part) => part.text).join(
 const SHA_IN_TEXT = /sha=([0-9a-f]{12})/;
 
 describe('sandbox tools: registration', () => {
-  it('are not registered without OMC_ENABLE_TOOLS=sandbox', () => {
+  it('are not registered without OMC_ENABLE_TOOLS=sandbox-run', () => {
     for (const env of [{}, { OMC_ENABLE_TOOLS: 'sqlite' }]) {
       const names = buildAllTools(env).map((tool) => tool.name);
       expect(names, JSON.stringify(env)).not.toContain('sandbox_run');

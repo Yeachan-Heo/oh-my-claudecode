@@ -220,5 +220,5 @@ const sandboxBatchTool = {
   },
 };
 
-/** The sandbox tools, registered only with OMC_ENABLE_TOOLS=sandbox. */
+/** The sandbox tools, registered only with OMC_ENABLE_TOOLS=sandbox-run. */
 export const sandboxTools = [sandboxRunTool, sandboxBatchTool, storeAddTool];
