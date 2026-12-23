@@ -16,8 +16,31 @@ vi.unmock('node:child_process');
 
 import { spawnSync } from 'child_process';
 import { addPack, removePack, showPack } from '../../scripts/lib/tool-policy-packs.mjs';
+import { packageRootOf, toolPolicyWorkerPath } from '../../scripts/lib/tool-policy-custom.mjs';
+import { promises as dnsPromises } from 'dns';
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+
+// The bundled CLI is bridge/cli.cjs, so import.meta.url names bridge/ there; the worker and package.json stay under the package root.
+describe('bundled CLI layout: the package root and the tool policy worker', () => {
+  it('finds the worker and the package root from bridge/ and from scripts/lib/', () => {
+    const pkg = realpathSync(mkdtempSync(join(tmpdir(), 'tool-pack-layout-')));
+    try {
+      mkdirSync(join(pkg, 'bridge'), { recursive: true });
+      mkdirSync(join(pkg, 'scripts', 'lib'), { recursive: true });
+      writeFileSync(join(pkg, 'package.json'), '{"name":"oh-my-claude-sisyphus","version":"1.0.0"}\n');
+      writeFileSync(join(pkg, 'scripts', 'lib', 'tool-policy-worker.mjs'), '');
+      const worker = join(pkg, 'scripts', 'lib', 'tool-policy-worker.mjs');
+      expect(packageRootOf(join(pkg, 'bridge'))).toBe(pkg);
+      expect(packageRootOf(join(pkg, 'scripts', 'lib'))).toBe(pkg);
+      expect(toolPolicyWorkerPath(join(pkg, 'bridge'))).toBe(worker);
+      expect(toolPolicyWorkerPath(join(pkg, 'scripts', 'lib'))).toBe(worker);
+      expect(existsSync(join(pkg, 'bridge', 'tool-policy-worker.mjs'))).toBe(false);
+    } finally {
+      rmSync(pkg, { recursive: true, force: true });
+    }
+  });
+});
 
 const PACK = {
   name: 'demo-pack',
@@ -55,6 +78,8 @@ let project = '';
 let source = '';
 
 beforeEach(() => {
+  // Every name the tests use resolves to a public address, so the download check passes unless a test says otherwise.
+  vi.spyOn(dnsPromises, 'lookup').mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
   tmp = realpathSync(mkdtempSync(join(tmpdir(), 'tool-pack-')));
   home = join(tmp, 'home');
   project = join(tmp, 'project');
@@ -65,6 +90,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -267,6 +293,32 @@ describe('tool policy packs: add', () => {
     Object.defineProperty(response, 'url', { value: 'http://mirror.example/demo-pack.tar.gz' });
     vi.stubGlobal('fetch', vi.fn(async () => response));
     await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow(/only https/);
+    expect(existsSync(installedDir())).toBe(false);
+  });
+
+  it('refuses a literal loopback, private or link-local host before any request is made', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    for (const host of ['127.0.0.1', '10.0.0.5', '192.168.1.9', '169.254.169.254', '[::1]', '[::ffff:127.0.0.1]', '[fd00::1]']) {
+      await expect(addPack({ source: `https://${host}/demo-pack.tar.gz`, home, cwd: project, env: {} })).rejects.toThrow(/not a public address/);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('refuses a name that resolves to a private address, before any request is made', async () => {
+    dnsPromises.lookup.mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }, { address: '10.1.2.3', family: 4 }]);
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow(/not a public address/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('checks the host of a redirect before it is requested, and refuses a hop to a private address', async () => {
+    const fetchSpy = vi.fn(async () => new Response(null, { status: 302, headers: { location: 'https://10.0.0.1/demo-pack.tar.gz' } }));
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow(/not a public address/);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0][1].redirect).toBe('manual');
     expect(existsSync(installedDir())).toBe(false);
   });
 

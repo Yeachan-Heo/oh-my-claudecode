@@ -1,17 +1,19 @@
 // Tool policy packs: a directory, a .tar.gz archive or an http(s) URL holding manifest.json, the policy files and SHA256SUMS. `add`
 // checks every file against SHA256SUMS and the minOmcVersion of the manifest, installs the pack under ~/.omc/tool-policy-packs/<name>/
 // and enables the selected policies in the user switch file, where they are named pack/policy. The pack format follows failproofai
-// docs/policies/packs.mdx (MIT); no code is copied. A URL must be https and is downloaded only when OMC_TOOL_POLICY_NO_DOWNLOAD is not 1.
+// docs/policies/packs.mdx (MIT); no code is copied. A URL must be https, name a public host (every redirect is checked the same way) and is downloaded only when OMC_TOOL_POLICY_NO_DOWNLOAD is not 1.
 // SHA256SUMS sits in the same archive, so it shows that the files match each other, not who sent them: an https origin or a pinned
 // digest (--sha256) does that.
 
 import { spawnSync } from 'child_process';
+import { promises as dnsPromises } from 'dns';
+import { isIP } from 'net';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { gunzipSync } from 'zlib';
-import { packFilePath, packsRoot, readJsonObject, readSums, sha256 } from './tool-policy-custom.mjs';
+import { packFilePath, packageRootOf, packsRoot, readJsonObject, readSums, sha256 } from './tool-policy-custom.mjs';
 import { SCOPES, scopePath, setPolicyEnabled } from './tool-policy.mjs';
 
 const PACK_NAME = /^[a-z0-9][a-z0-9-]*$/;
@@ -20,8 +22,10 @@ const DOWNLOAD_TIMEOUT_MS = 30000;
 const MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024;
 
+// The package.json of the running OMC. The source tree (scripts/lib) and the bundled CLI (bridge/) both sit under the package root.
 function omcVersion() {
-  const pkg = readJsonObject(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json'));
+  const root = packageRootOf(dirname(fileURLToPath(import.meta.url)));
+  const pkg = root === null ? null : readJsonObject(join(root, 'package.json'));
   if (typeof pkg?.version !== 'string') throw new Error('cannot read the OMC version from package.json');
   return pkg.version;
 }
@@ -200,12 +204,54 @@ function unpack(archive, into) {
   throw new Error('the archive has no manifest.json at its top level or in its one directory');
 }
 
+const MAX_REDIRECTS = 5;
+
+// True when an address is not public: unspecified, loopback, private, link-local, shared (100.64/10), multicast or reserved IPv4, or the
+// IPv6 equivalents. An IPv4-mapped IPv6 address is judged by the IPv4 address it holds.
+function isPrivateAddress(address) {
+  const mapped = /^::ffff:(.+)$/i.exec(address);
+  if (mapped) {
+    const tail = mapped[1];
+    if (tail.includes('.')) return isPrivateAddress(tail);
+    const [high, low] = tail.split(':').map((part) => Number.parseInt(part, 16));
+    return isPrivateAddress(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`);
+  }
+  if (isIP(address) === 4) {
+    const [a, b] = address.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19));
+  }
+  const ip = address.toLowerCase();
+  return ip === '::' || ip === '::1' || /^f[cd]/.test(ip) || /^fe[89ab]/.test(ip) || ip.startsWith('ff');
+}
+
+// Throws unless the URL is https and its host is public: a literal IP address, or every address the name resolves to.
+async function assertPublicUrl(href) {
+  const url = new URL(href);
+  if (url.protocol !== 'https:') throw new Error(`download of ${href} is not https; only https:// responses are accepted`);
+  const host = url.hostname.replace(/^\[(.*)\]$/, '$1');
+  const addresses = isIP(host) ? [host] : (await dnsPromises.lookup(host, { all: true })).map((item) => item.address);
+  if (addresses.some(isPrivateAddress)) {
+    throw new Error(`download of ${href} reaches ${host}, which is not a public address; only public hosts are accepted`);
+  }
+}
+
 // The bytes of an https download, under a timeout that also covers the body and a cap on its size: a response over the cap is refused
-// while it is read, so a server cannot fill the memory.
+// while it is read, so a server cannot fill the memory. Redirects are followed by hand, so each hop is checked before it is requested.
 async function download(url) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+  const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+  let target = url;
+  let response;
+  for (let hop = 0; ; hop += 1) {
+    await assertPublicUrl(target);
+    response = await fetch(target, { signal, redirect: 'manual' });
+    const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
+    if (location === null) break;
+    if (hop === MAX_REDIRECTS) throw new Error(`download of ${url} redirects more than ${MAX_REDIRECTS} times`);
+    target = new URL(location, target).href;
+  }
   if (!response.ok) throw new Error(`download failed: HTTP ${response.status} for ${url}`);
-  // fetch follows redirects, so the bytes may come from another origin: the final URL must be https too.
+  // The final URL is https too: checked per hop above, and kept for a response that names its own URL.
   if (response.url && !response.url.startsWith('https://')) {
     throw new Error(`download of ${url} ended at ${response.url}: only https:// responses are accepted`);
   }
