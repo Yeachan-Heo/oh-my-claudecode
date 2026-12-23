@@ -87,6 +87,9 @@ are summarized once per upstream source here rather than file-by-file.
 | `repo-health` skill | text | [gemini-cli](https://github.com/google-gemini/gemini-cli) `tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md`, Apache-2.0 | report wording carried over; the collector script is OMC's own |
 | `healthcheck` skill | text | openclaw `skills/healthcheck/SKILL.md`, MIT | audit sections and hardening menu wording; OMC check commands replace the original ones |
 | `co-change` skill and `skills/co-change/scripts/check.mjs` | text | loom `.claude/skills/loom-change/SKILL.md` (Apache-2.0, Copyright 2026 ClickHouse, Inc.) | companion-file table layout and procedure wording |
+| `repo-recap` skill | mechanism | rtk repo-recap (Apache-2.0) | recap sections, action labels and empty-state wording adapted; text rewritten |
+| `src/features/repo-recap/collect.ts` | mechanism | rtk repo-recap (Apache-2.0) | size bands, 1000-line and 10-file limits, 50% file-overlap and three-PR cluster rules; pure reimplementation |
+| `semantic-grep-install` skill | text | qwen-code `zvec-grep-install` skill (Apache-2.0) | wording adapted to Claude Code: consent question before any install, `claude mcp get` check, connect step only when the zg help lists a Claude Code target |
 | `scripts/lib/root-search.mjs` refusal text | text | oh-my-pi `packages/coding-agent/src/prompts/tools/root-search-refused.md` (MIT) | refusal wording of the root search guard (OMC_ROOT_SEARCH_GUARD) |
 | `src/tools/debug/adapters.ts` defaults and selection | mechanism | oh-my-pi `dap/defaults.json` and `dap/config.ts` (MIT) | built-in debug adapter defaults and the file-type and attach selection rules, reimplemented in OMC's codebase |
 | `scripts/lib/edit-apply.mjs` edit formats | mechanism | oh-my-pi `crates/edit` prompts (hashline and find edit formats, MIT) | hashline and find block operations reimplemented in OMC's codebase |
