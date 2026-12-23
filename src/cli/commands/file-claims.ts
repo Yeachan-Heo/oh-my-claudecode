@@ -27,15 +27,10 @@ function claimStateDirOf(directory: string): string {
   return join(getOmcRoot(resolveToWorktreeRoot(directory)), 'state');
 }
 
-/** The tracker writes the agent state under the state root of the directory it runs in; the liveness of a claim owner reads it there. */
-function trackerStateDirOf(directory: string): string {
-  return join(getOmcRoot(directory), 'state');
-}
-
 /** Runs `omc locks list`: one line per claim. Returns the exit code. */
 export function listLocks(options: LocksOptions = {}): number {
   const directory = resolve(options.directory ?? process.cwd());
-  const claims = listFileClaims({ stateDir: claimStateDirOf(directory), trackerStateDir: trackerStateDirOf(directory) }) as FileClaim[];
+  const claims = listFileClaims({ stateDir: claimStateDirOf(directory) }) as FileClaim[];
   if (claims.length === 0) {
     console.log('no file claims');
     return 0;
@@ -56,7 +51,7 @@ export interface ReleaseLockOptions extends LocksOptions {
 export function releaseLock(filePath: string, options: ReleaseLockOptions = {}): number {
   const directory = resolve(options.directory ?? process.cwd());
   const target = resolve(directory, filePath);
-  const result = releaseFileClaim({ stateDir: claimStateDirOf(directory), trackerStateDir: trackerStateDirOf(directory), filePath: target, force: options.force === true }) as {
+  const result = releaseFileClaim({ stateDir: claimStateDirOf(directory), filePath: target, force: options.force === true }) as {
     status: 'released' | 'absent' | 'refused' | 'unavailable';
     record: FileClaim | null;
   };

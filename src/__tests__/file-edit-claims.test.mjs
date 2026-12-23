@@ -112,12 +112,13 @@ describe('claimFile', () => {
     expect(rows[0]).toMatchObject({ type: 'file_lock_incident_v0', previous_owner: 'a1', new_owner: 'a2' });
   });
 
-  it('takes over from an owner that no longer runs, even with a fresh lease', () => {
+  it('holds a file against an owner that no longer runs while its lease is fresh', () => {
     trackerState('s1', { a2: 'running' });
     claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
     const result = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 });
-    expect(result.status).toBe('taken_over');
-    expect(readFileSync(join(claimsDir(), 'incidents.jsonl'), 'utf8')).toContain('"type":"file_lock_incident_v0"');
+    expect(result.status).toBe('held_by_other');
+    expect(readRecord(file('src/x.ts')).owner.agent_id).toBe('a1');
+    expect(existsSync(join(claimsDir(), 'incidents.jsonl'))).toBe(false);
   });
 
   it('keeps the main thread live on its lease alone and holds a file against agents', () => {
@@ -294,9 +295,9 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(ownershipOf('s1', 'a1') ?? []).toEqual([]);
   });
 
-  it('records a takeover of a stopped owner under the agent that takes the file over', () => {
+  it('records a takeover of an owner whose lease has ended under the agent that takes the file over', () => {
     trackerState('s1', { a1: 'stopped', a2: 'running' });
-    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() - LEASE_MS - 1_000 });
     expect(decisionOf(hook(editOf('a2', 'src/x.ts'), PLUGIN))).toBeNull();
     expect(ownershipOf('s1', 'a2')).toEqual(['src/x.ts']);
     expect(ownershipOf('s1', 'a1') ?? []).toEqual([]);

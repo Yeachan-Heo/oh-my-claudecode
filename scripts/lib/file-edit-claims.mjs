@@ -2,9 +2,9 @@
  * Edit claims for parallel agents (OMC_FILE_LOCKS=1).
  *
  * One record per file under <stateDir>/file-claims/<sha256(realpath)[0:32]>.json names the owner of the file: an agent
- * (agent_id of the hook input) or the main thread ("main"). A claim is live while its lease is fresh and, for an agent
- * owner, while that agent is "running" in the subagent tracking state of the owner's session. A claim of an owner that
- * is no longer live is taken over, and the takeover appends one row to file-claims/incidents.jsonl. An operator releases
+ * (agent_id of the hook input) or the main thread ("main"). A claim is live while its lease is fresh. The SubagentStop and
+ * SessionEnd hooks remove the claims of their owner; an agent that stops without SubagentStop keeps its claim until the lease
+ * ends. A claim of an owner that is no longer live is taken over, and the takeover appends one row to file-claims/incidents.jsonl. An operator releases
  * a claim only by name, and a live owner is kept unless the release is forced.
  *
  * The protocol (owner record, wait policy, incident channel, operator recovery that never removes a live owner
@@ -24,10 +24,8 @@ import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 export const FILE_CLAIM_SCHEMA = 'omc.file_claim.v0';
 export const FILE_LOCK_INCIDENT_TYPE = 'file_lock_incident_v0';
 
-const MAIN = 'main';
 const CLAIMS_DIR = 'file-claims';
 const INCIDENTS_FILE = 'incidents.jsonl';
-const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const DEFAULT_LEASE_SEC = 600;
 const DEFAULT_WAIT_MS = 2000;
 
@@ -73,22 +71,12 @@ function readClaim(recordPath) {
   }
 }
 
-/** The agents of a session that the subagent tracker lists as running. */
-function runningAgents(stateDir, sessionId) {
-  if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return new Set();
-  try {
-    const state = JSON.parse(readFileSync(join(stateDir, 'sessions', sessionId, 'subagent-tracking-state.json'), 'utf8'));
-    const agents = Array.isArray(state?.agents) ? state.agents : [];
-    return new Set(agents.filter((a) => a?.status === 'running' && typeof a.agent_id === 'string').map((a) => a.agent_id));
-  } catch {
-    return new Set();
-  }
-}
-
-/** A claim is live while its lease is fresh, and an agent owner also still runs. The main thread needs only the lease. */
-export function fileClaimIsLive(record, { stateDir, trackerStateDir = stateDir, now = Date.now() }) {
-  if (now - record.renewed_at >= record.lease_ms) return false;
-  return record.owner.agent_id === MAIN || runningAgents(trackerStateDir, record.owner.session_id).has(record.owner.agent_id);
+/**
+ * A claim is live while its lease is fresh. The agent's running state in the subagent tracker does not count: an agent that
+ * stops without its SubagentStop keeps its claim until the lease ends.
+ */
+export function fileClaimIsLive(record, now = Date.now()) {
+  return now - record.renewed_at < record.lease_ms;
 }
 
 function sameOwner(a, b) {
@@ -114,14 +102,14 @@ function appendIncident(stateDir, row) {
  * previous owner was no longer live; an incident row is written), "held_by_other" (record is the live holder), or
  * "unavailable" (the record lock was not obtained within OMC_FILE_LOCK_WAIT_MS).
  */
-export function claimFile({ stateDir, trackerStateDir, filePath, agentId, sessionId, tool, env = process.env, now = Date.now() }) {
+export function claimFile({ stateDir, filePath, agentId, sessionId, tool, env = process.env, now = Date.now() }) {
   const path = realClaimPath(filePath);
   const recordPath = fileClaimPath(stateDir, path);
   const owner = { agent_id: agentId, session_id: sessionId ?? null };
   const outcome = withClaimLock(recordPath, waitMsOf(env), () => {
     const current = readClaim(recordPath);
     if (current && !sameOwner(current.owner, owner)) {
-      if (fileClaimIsLive(current, { stateDir, trackerStateDir, now })) return { status: 'held_by_other', record: current };
+      if (fileClaimIsLive(current, now)) return { status: 'held_by_other', record: current };
       const record = { schema: FILE_CLAIM_SCHEMA, path, owner, tool, claimed_at: now, renewed_at: now, lease_ms: leaseMsOf(env) };
       writeClaim(recordPath, record);
       appendIncident(stateDir, {
@@ -186,12 +174,12 @@ export function unclaimFile({ stateDir, filePath, agentId, sessionId }) {
  * Operator release by path. A live owner is refused unless `force` is set; the record is removed only here, never taken
  * over silently. Returns { status: "released" | "refused" | "absent" | "unavailable", record }.
  */
-export function releaseFileClaim({ stateDir, trackerStateDir, filePath, force = false, env = process.env, now = Date.now() }) {
+export function releaseFileClaim({ stateDir, filePath, force = false, env = process.env, now = Date.now() }) {
   const recordPath = fileClaimPath(stateDir, filePath);
   const outcome = withClaimLock(recordPath, waitMsOf(env), () => {
     const current = readClaim(recordPath);
     if (!current) return { status: 'absent', record: null };
-    if (!force && fileClaimIsLive(current, { stateDir, trackerStateDir, now })) return { status: 'refused', record: current };
+    if (!force && fileClaimIsLive(current, now)) return { status: 'refused', record: current };
     unlinkSync(recordPath);
     return { status: 'released', record: current };
   });
@@ -199,12 +187,12 @@ export function releaseFileClaim({ stateDir, trackerStateDir, filePath, force = 
 }
 
 /** Every readable claim record, with `live` set from fileClaimIsLive. */
-export function listFileClaims({ stateDir, trackerStateDir, now = Date.now() }) {
+export function listFileClaims({ stateDir, now = Date.now() }) {
   const dir = join(stateDir, CLAIMS_DIR);
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
     .filter((name) => name.endsWith('.json'))
     .map((name) => readClaim(join(dir, name)))
     .filter((record) => record !== null)
-    .map((record) => ({ ...record, live: fileClaimIsLive(record, { stateDir, trackerStateDir, now }) }));
+    .map((record) => ({ ...record, live: fileClaimIsLive(record, now) }));
 }
