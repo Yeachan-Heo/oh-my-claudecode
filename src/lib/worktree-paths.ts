@@ -1384,6 +1384,20 @@ export function getOmcRoot(
 }
 
 /**
+ * The .omc root of a project for the files a tool writes: getOmcRoot inside a git repository or a workspace root, and
+ * <project>/.omc outside them. getOmcRoot outside git is ~/.omc, which every such project would share, so it is not used there.
+ */
+export function projectOmcRoot(project: string, env: NodeJS.ProcessEnv = process.env): string {
+  const marker = findWorkspaceRoot(project, env);
+  // A marker in a sensitive place (the temp directory, home) anchors nothing, as in getOmcRoot.
+  const workspaceRoot = marker !== null && !isSensitiveStateLocation(marker) ? marker : null;
+  const gitRoot = getGitTopLevel(project);
+  if (workspaceRoot === null && gitRoot === null) return join(project, '.omc');
+  // getOmcRoot is called with the top level, so a subdirectory of a repository uses the repository's .omc.
+  return getOmcRoot(workspaceRoot ?? gitRoot ?? project, env);
+}
+
+/**
  * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
  *
  * For data that belongs to the project directory itself, such as cron scripts

@@ -20,6 +20,7 @@ const fs = require('node:fs');
 const { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = fs;
 const { join, resolve } = require('node:path');
 const { EXIT } = require('./vocab.cjs');
+const { mask } = require('./redact.cjs');
 const plan = require('./batch-plan.cjs');
 const ledger = require('./batch-ledger.cjs');
 
@@ -55,6 +56,7 @@ const isServerError = (status) => Number.isInteger(status) && status >= 500 && s
 
 function apiKeyOf(ctx) {
   const name = ctx.profile.batch.apiKeyEnv ?? ctx.wire.defaultKeyEnv;
+  if (!name) throw new BatchError(EXIT.CONFIG, `batch.apiKeyEnv is not set; ${ctx.wire.name} has no default key variable`);
   const value = String(ctx.env[name] ?? '').trim();
   if (value === '') throw new BatchError(EXIT.MISSING, `${name} is not set; the batch key is read from that variable`);
   return value;
@@ -110,7 +112,7 @@ async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOu
     if (!fresh) continue;
     Object.assign(item, { attempt: attemptNo, status: 'pending', reason: null, holdReason: null, sourceSha256: fresh.sourceSha256 });
   }
-  const attempt = { n: attemptNo, state: 'intent', intentAt: now(), maxOutputTokens, worstUsd, requestCount: requests.length, remoteId: null, error: null, httpStatus: null };
+  const attempt = { n: attemptNo, state: 'intent', intentAt: now(), maxOutputTokens, worstUsd, requestCount: requests.length, remoteId: null, inputRef: null, uploadMayRemain: false, error: null, httpStatus: null };
   task.attempts.push(attempt);
   ledger.writeRecord(dir, task);
 
@@ -120,12 +122,17 @@ async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOu
   } catch (error) {
     attempt.error = error.message;
     attempt.httpStatus = error.status ?? null;
+    attempt.uploadMayRemain = error.uploadMayRemain === true;
+    attempt.inputRef = error.inputRef ?? null;
     if (error.definite === true) {
       attempt.state = 'rejected';
       for (const item of task.items) {
         if (item.attempt === attemptNo) Object.assign(item, { status: 'failed', reason: `submission rejected: ${error.message}` });
       }
       ledger.writeRecord(dir, task);
+      if (error.uploadMayRemain === true) {
+        throw new BatchError(EXIT.FAILURE, `task ${task.id}: submission rejected (${error.message}); no batch was created, retry is safe; the input file may have been stored at the provider, so check its console`);
+      }
       throw new BatchError(EXIT.FAILURE, `task ${task.id}: submission rejected (${error.message}); nothing was created, retry is safe`);
     }
     attempt.state = 'submit-unknown';
@@ -134,6 +141,7 @@ async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOu
   }
   attempt.state = 'submitted';
   attempt.remoteId = created.remoteId;
+  attempt.inputRef = created.inputRef ?? null;
   ledger.writeRecord(dir, task);
   return [`task ${task.id}: submitted ${requests.length} requests as ${created.remoteId}`];
 }
@@ -230,7 +238,9 @@ async function run(ctx, { planFile, expect, dryRun }) {
       items: assembled.map((item) => ({ id: item.id, source: item.source, target: item.target, sourceSha256: item.sourceSha256, attempt: 0, status: 'pending', reason: null, holdReason: null })),
       attempts: [],
     };
-    return submitAttempt(ctx, task, dir, apiKey, assembled, 1, planDef.maxOutputTokens, worst);
+    // The task lock is taken on the new directory before its first record exists, and held until the outcome is recorded:
+    // a collect of this task that runs meanwhile is refused as busy and cannot write over the submission.
+    return ledger.withDirLock(dir, () => submitAttempt(ctx, task, dir, apiKey, assembled, 1, planDef.maxOutputTokens, worst));
   });
 }
 
@@ -238,23 +248,28 @@ async function run(ctx, { planFile, expect, dryRun }) {
 // Adopts it only when exactly one candidate matches; otherwise holds the items. Returns true when adopted.
 async function reconcile(ctx, task, attempt, apiKey, lines, deadline) {
   const at = Date.parse(attempt.intentAt);
+  // A wire that matches on its input file adopts only the batch built on the file the attempt uploaded. Without that file id nothing can be matched.
+  const byInput = ctx.wire.matchOnInput === true;
   // The list is read back to the start of the window only: newer batches come first and older ones are not needed.
-  const listed = await ctx.wire.list({ baseUrl: ctx.baseUrl, apiKey, notBefore: at - RECONCILE_BEFORE_MS, deadline });
+  const listed = byInput && attempt.inputRef === null ? [] : await ctx.wire.list({ baseUrl: ctx.baseUrl, apiKey, notBefore: at - RECONCILE_BEFORE_MS, deadline });
   // The list carries no custom_ids, so a batch of the same size from another run or tool cannot be told apart by content.
-  // Adopt only when the window holds exactly one batch at all; any other batch in the window holds the items.
   const inWindow = listed.filter((batch) => {
     const created = Date.parse(batch.createdAt);
     return created >= at - RECONCILE_BEFORE_MS && created <= at + RECONCILE_AFTER_MS;
   });
-  const candidates = inWindow.filter((batch) => sumCounts(batch.requestCounts) === attempt.requestCount);
-  if (candidates.length === 1 && inWindow.length === 1) {
+  const candidates = byInput
+    ? listed.filter((batch) => attempt.inputRef !== null && batch.inputRef === attempt.inputRef)
+    : inWindow.filter((batch) => sumCounts(batch.requestCounts) === attempt.requestCount);
+  // Adopt only when exactly one candidate matches. Without an input file match, the window must hold exactly one batch at all.
+  if (candidates.length === 1 && (byInput || inWindow.length === 1)) {
     attempt.state = 'submitted';
     attempt.remoteId = candidates[0].remoteId;
     attempt.error = null;
-    lines.push(`task ${task.id}: adopted batch ${attempt.remoteId}, the only one of ${attempt.requestCount} requests created in the window; nothing was resubmitted`);
+    const basis = byInput ? 'built on its input file' : `the only one of ${attempt.requestCount} requests created in the window`;
+    lines.push(`task ${task.id}: adopted batch ${attempt.remoteId}, ${basis}; nothing was resubmitted`);
     return true;
   }
-  if (inWindow.length === 0 && isServerError(attempt.httpStatus)) {
+  if (!byInput && inWindow.length === 0 && isServerError(attempt.httpStatus)) {
     // The list is complete (a partial one throws above) and holds no batch in the window, so the 5xx create answer created
     // nothing and retry is safe. The window is the one the list was read for: a local clock more than RECONCILE_BEFORE_MS
     // ahead of the provider places the batch before the window, and this check then misses it.
@@ -266,11 +281,14 @@ async function reconcile(ctx, task, attempt, apiKey, lines, deadline) {
     return false;
   }
   attempt.state = 'held';
+  const named = (byInput ? candidates : inWindow).map((batch) => `${batch.remoteId} (${sumCounts(batch.requestCounts)} requests)`).join(', ');
+  const found = byInput
+    ? (attempt.inputRef === null ? 'no input file id was recorded' : `${candidates.length} batches built on the input file (${named || 'none'})`)
+    : `${inWindow.length} batches in the window (${named || 'none'})`;
   for (const item of task.items) {
-    if (item.attempt === attempt.n) Object.assign(item, { status: 'held', holdReason: HELD_AMBIGUOUS, reason: `${inWindow.length} batches in the window` });
+    if (item.attempt === attempt.n) Object.assign(item, { status: 'held', holdReason: HELD_AMBIGUOUS, reason: found });
   }
-  const named = inWindow.map((batch) => `${batch.remoteId} (${sumCounts(batch.requestCounts)} requests)`).join(', ');
-  lines.push(`task ${task.id}: ${inWindow.length} batches in the window (${named || 'none'}); the items are held and nothing was resubmitted; check the provider console before any action`);
+  lines.push(`task ${task.id}: ${found}; the items are held and nothing was resubmitted; check the provider console before any action`);
   return false;
 }
 
@@ -452,7 +470,7 @@ function summaryOf(task, attempt) {
 
 // One pass over the task under its lock. Returns { settled, lines }. batchId names the batch of a held attempt (null otherwise).
 // Every read of the batch is bounded by the deadline (epoch ms; Infinity without --timeout).
-async function collectOnce(ctx, dir, batchId, deadline) {
+async function collectOnce(ctx, dir, batchId = null, deadline = Infinity) {
   const task = ledger.readRecord(dir);
   const apiKey = apiKeyOf(ctx);
   assertPinned(ctx, task, apiKey);
@@ -473,10 +491,17 @@ async function collectOnce(ctx, dir, batchId, deadline) {
       lines.push(`task ${task.id}: batch ${attempt.remoteId} ${status.processingStatus ?? 'unknown'}`);
       return { settled: false, lines };
     }
-    if (!status.resultsUrl) throw new BatchError(EXIT.FAILURE, `task ${task.id}: batch ${attempt.remoteId} ended without a results_url; collect again`);
-    // results_url in the answer only proves that the batch has results; the wire builds the URL from the batch id.
-    const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId });
-    applyResults(task, attempt, rows, lines);
+    if (!status.resultsUrl && !status.errorUrl && status.endedWithoutResults !== true) throw new BatchError(EXIT.FAILURE, `task ${task.id}: batch ${attempt.remoteId} ended without a results_url; collect again`);
+    if (status.resultsUrl || status.errorUrl) {
+      // Both files are read: a batch can carry answers in its output file and failures in its error file.
+      const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId, resultsUrl: status.resultsUrl ?? null, errorUrl: status.errorUrl ?? null, deadline });
+      applyResults(task, attempt, rows, lines);
+    } else {
+      // A batch that ended with no results file (failed, expired, cancelled) fails the items of this attempt with its status.
+      for (const item of task.items) {
+        if (item.attempt === attempt.n && item.status === 'pending') Object.assign(item, { status: 'failed', reason: `batch ${status.batchStatus}: no results file` });
+      }
+    }
     attempt.state = 'collected';
     ledger.writeRecord(dir, task);
   }
@@ -491,11 +516,13 @@ async function collectOnce(ctx, dir, batchId, deadline) {
   throw new BatchError(EXIT.FAILURE, `task ${task.id}: attempt ${attempt.n} is ${attempt.state}`);
 }
 
-// A read of the batch cut short at the deadline is not a failure of the task: the wait reports it as still running.
-function stalledAtDeadline(deadline, taskId) {
+// A read of the batch cut short at the deadline is not a failure of the task: the wait reports it as still running. The wire marks
+// such a failure (atDeadline) when its timer fires at the deadline, so this does not compare the clock.
+function stalledAtDeadline(taskId) {
   return (error) => {
-    if (!(error?.transient === true && Date.now() >= deadline)) throw error;
-    return { settled: false, lines: [`task ${taskId}: a read of the batch stalled at the timeout; collect again later`] };
+    if (error?.atDeadline !== true) throw error;
+    // The line names the error that stopped the read; a Retry-After the provider sent is passed on to the --wait pause.
+    return { settled: false, lines: [`task ${taskId}: a read of the batch stalled at the timeout (${error.message}); collect again later`], retryAfterMs: error.retryAfterMs ?? null };
   };
 }
 
@@ -507,13 +534,15 @@ async function collect(ctx, taskId, { wait, timeoutMs, batchId = null }) {
   let named = batchId;
   for (;;) {
     // The named batch is taken once: after it the attempt is no longer held.
-    const outcome = await ledger.withLock(dir, () => collectOnce(ctx, dir, named, deadline).catch(stalledAtDeadline(deadline, taskId)));
+    const outcome = await ledger.withLock(dir, () => collectOnce(ctx, dir, named, deadline).catch(stalledAtDeadline(taskId)));
     named = null;
     if (outcome.settled || !wait) return outcome.lines;
     if (timeoutMs !== null && Date.now() - started >= timeoutMs) {
       return [...outcome.lines, `task ${taskId}: still running after the timeout; collect again later`];
     }
-    await sleep(delay);
+    // A Retry-After the provider sent is waited out, but not past the timeout: the next read then runs at the deadline.
+    const remaining = deadline - Date.now();
+    await sleep(Math.max(delay, Math.min(outcome.retryAfterMs ?? 0, remaining)));
     delay = Math.min(delay * 2, WAIT_MAX_MS);
   }
 }
@@ -578,13 +607,16 @@ function listTasks(ctx) {
   });
 }
 
-// Deletes the local record. Refused while a batch may still be open, unless forced. Cancels nothing.
-function clean(ctx, taskId, { force }) {
+// Deletes the local record. Refused while a batch may still be open, unless forced. Cancels nothing. For a settled task the
+// remote files of every attempt are removed first; when that fails the record stays, so clean can run again, unless --force
+// deletes it anyway and names the remote files that may remain.
+async function clean(ctx, taskId, { force }) {
   const dir = ledger.taskDir(ctx.store, taskId);
-  return ledger.withLock(dir, () => {
+  return ledger.withLock(dir, async () => {
     const task = ledger.readRecord(dir);
     const last = task.attempts.at(-1);
-    if (!force && last.state !== 'collected' && last.state !== 'rejected') {
+    const settled = last.state === 'collected' || last.state === 'rejected';
+    if (!force && !settled) {
       throw new BatchError(EXIT.CONFIG, `task ${task.id}: attempt ${last.n} is ${last.state}; a batch may still be open; use --force to delete the record anyway`);
     }
     // A held item keeps its paid answer in the record, the only copy of that output: it goes only with --force.
@@ -592,9 +624,131 @@ function clean(ctx, taskId, { force }) {
     if (!force && stored > 0) {
       throw new BatchError(EXIT.CONFIG, `task ${task.id}: ${stored} held item(s) hold a paid answer; run retry first or use --force`);
     }
+    const removes = settled && typeof ctx.wire.removeFiles === 'function';
+    // Without --force a failed removal keeps the record, so clean can run again. With --force the record goes anyway, and the
+    // warning names the remote files that may remain.
+    let remoteFailure = null;
+    if (removes) {
+      try {
+        await removeRemote(ctx, task);
+      } catch (error) {
+        if (!force) throw error;
+        remoteFailure = mask(error.message);
+      }
+    }
+    // An upload whose answer was lost or was a 5xx may have stored an input file that no attempt holds an id for. removeRemote cannot
+    // reach that file, so the report says so instead of claiming that every remote file was removed.
+    const unknownFiles = task.attempts.filter((a) => a.uploadMayRemain === true && a.inputRef === null).map((a) => a.n);
+    const may = unknownFiles.length === 0
+      ? ''
+      : `; attempt ${unknownFiles.join(', ')} may have stored an input file at the provider that the record holds no id for; check the provider console`;
     ledger.rmTask(dir);
-    return [`task ${task.id}: record deleted; no batch was cancelled`];
+    if (remoteFailure !== null) return [`${remoteFailure}; record deleted with --force; check the provider console for the remote files${may}`];
+    if (removes) return [`task ${task.id}: record deleted; ${unknownFiles.length === 0 ? 'remote files removed' : 'known remote files removed'}; no batch was cancelled${may}`];
+    if (settled) return [`task ${task.id}: record deleted; no batch was cancelled${may}`];
+    return [`task ${task.id}: record deleted; no batch was cancelled; remote files of the open attempt were kept${may}`];
   });
+}
+
+// Removes the remote files of every attempt of a settled task. Throws: a key that is missing or is not the one the task was
+// created with, or a removal the provider refused.
+async function removeRemote(ctx, task) {
+  const apiKey = apiKeyOf(ctx);
+  assertPinned(ctx, task, apiKey);
+  for (const attempt of task.attempts) {
+    if (attempt.inputRef === null && attempt.remoteId === null) continue;
+    try {
+      await ctx.wire.removeFiles({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId, inputRef: attempt.inputRef });
+    } catch (error) {
+      throw new BatchError(EXIT.FAILURE, `task ${task.id}: remote files were not removed (${mask(error.message)})`);
+    }
+  }
+}
+
+// The open tasks of the project (every project when `project` is undefined): the records that have not settled yet.
+function openTasks(ctx, project) {
+  const open = [];
+  for (const id of ledger.listTaskIds(ctx.store)) {
+    const dir = ledger.taskDir(ctx.store, id);
+    let task;
+    try {
+      task = ledger.readRecord(dir);
+    } catch {
+      continue;
+    }
+    if (project !== undefined && task.root !== project) continue;
+    const last = task.attempts.at(-1);
+    if (last.state === 'collected' || last.state === 'rejected' || last.state === 'held') continue;
+    open.push({ id, dir });
+  }
+  return open;
+}
+
+// The manual collect --all-ready: collects each open task of the project once, without waiting. Returns the lines of the tasks that
+// settled in this pass; a failing task adds one line and the others still run.
+async function collectReady(ctx, { project }) {
+  const lines = [];
+  for (const { id, dir } of openTasks(ctx, project)) {
+    try {
+      const outcome = await ledger.withLock(dir, () => collectOnce(ctx, dir));
+      if (outcome.settled) lines.push(...outcome.lines);
+    } catch (error) {
+      lines.push(`task ${id}: not collected (${mask(error.message)})`);
+    }
+  }
+  return lines;
+}
+
+// The SessionStart collect: settles each open task of the project once, without waiting. The lines of a task it settles are kept as
+// its notice on the record until confirmNotices clears them, so a line the session never received is offered by the next SessionStart.
+// Returns every pending notice of the project as { id, lines }. A task that is busy or fails stays open and adds no line here: the
+// next SessionStart retries it, and collect --all-ready reports the failure. No task starts at or after `deadline`, and the batch
+// reads end at `readDeadline` (both epoch ms): a slow read cannot hold the lines of the other tasks past the caller's bound.
+async function sessionNotices(ctx, { project, deadline, readDeadline }) {
+  for (const { dir } of openTasks(ctx, project)) {
+    if (deadline !== undefined && Date.now() >= deadline) break;
+    try {
+      await ledger.withLock(dir, async () => {
+        const outcome = await collectOnce(ctx, dir, null, readDeadline);
+        if (outcome.settled && outcome.lines.length > 0) {
+          const task = ledger.readRecord(dir);
+          task.notice = outcome.lines;
+          ledger.writeRecord(dir, task);
+        }
+      });
+    } catch {
+      // Busy, or failing: the task stays open for the next SessionStart.
+    }
+  }
+  const notices = [];
+  for (const id of ledger.listTaskIds(ctx.store)) {
+    let task;
+    try {
+      task = ledger.readRecord(ledger.taskDir(ctx.store, id));
+    } catch {
+      continue;
+    }
+    if (task.root === project && Array.isArray(task.notice) && task.notice.length > 0) notices.push({ id, lines: task.notice });
+  }
+  return notices;
+}
+
+// Clears the notices a session received. A notice that changed meanwhile, or a task that is busy, keeps its notice: a line is cleared
+// only once it has reached the user, so a repeat is possible and a loss is not.
+async function confirmNotices(ctx, notices) {
+  for (const { id, lines } of notices) {
+    const dir = ledger.taskDir(ctx.store, id);
+    try {
+      await ledger.withLock(dir, async () => {
+        const task = ledger.readRecord(dir);
+        if (JSON.stringify(task.notice) !== JSON.stringify(lines)) return;
+        delete task.notice;
+        ledger.writeRecord(dir, task);
+      });
+    } catch {
+      // Busy, or the record is gone: the notice stays until the next SessionStart finds it.
+    }
+  }
 }
 
 async function check(ctx) {
@@ -604,4 +758,4 @@ async function check(ctx) {
 }
 
 // writeTarget is exported for the unit test of the write without hard links; the CLI uses the functions above.
-module.exports = { run, collect, retry, cancel, listTasks, clean, check, writeTarget, BatchError };
+module.exports = { run, collect, collectReady, sessionNotices, confirmNotices, retry, cancel, listTasks, clean, check, writeTarget, BatchError };
