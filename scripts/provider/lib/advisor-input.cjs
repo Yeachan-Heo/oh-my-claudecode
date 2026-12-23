@@ -68,6 +68,9 @@ const trimTrailing = (name) => name.replace(/[. ]+$/, '');
 const CREDENTIAL_REFUSAL = 'credential pattern (login of the host, copies of the session settings, provider key and profile files)';
 const COMPONENT_REFUSAL = 'component .git, .claude or .omc (shared repository state and session configuration)';
 const KEY_REFUSAL = 'key file (.env*, *.pem, id_rsa*)';
+const ALIAS_REFUSAL = 'Windows alias of a protected name (a short 8.3 name such as GIT~1, or an alternate data stream such as .env::$DATA)';
+// A component with `:` is an alternate data stream on NTFS, and one with `~` and a digit may be a short 8.3 name.
+const NTFS_ALIAS = /~\d|:/;
 const credentialRefusal = (raw, env) => (credentialPatterns(env).some((re) => caseless(re).test(raw)) ? CREDENTIAL_REFUSAL : null);
 // Fold a single path component for the name comparisons: without case on every platform, without trailing dots or spaces
 // everywhere (`.git.` and `.env ` name `.git` and `.env` on Windows, and the write rules refuse the same spelling on every
@@ -137,10 +140,13 @@ function verifyPath(raw, base, options = {}) {
 }
 
 // The refusal of a path that an answer may write: the name rules of verifyPath, for a path that may not exist yet (so there
-// is no realpath). rel is the slash-separated path relative to the worktree; the caller refuses symbolic links and paths
-// outside it. Returns the refusal reason, or null when the path may be written.
+// is no realpath). Without a realpath no Windows alias can be expanded, so 8.3 short names and alternate data streams are
+// refused on every platform. rel is the slash-separated path relative to the worktree; the caller refuses symbolic links
+// and paths outside it. Returns the refusal reason, or null when the path may be written.
 function writeRefusal(raw, rel, env = process.env) {
-  return credentialRefusal(raw, env) ?? locationRefusal(rel);
+  const refusal = credentialRefusal(raw, env) ?? locationRefusal(rel);
+  if (refusal !== null) return refusal;
+  return rel.split('/').some((x) => NTFS_ALIAS.test(x)) ? ALIAS_REFUSAL : null;
 }
 
 // Question fields: a line `NAME: text` starts a field only when NAME is one of the template fields (TEMPLATE); other
