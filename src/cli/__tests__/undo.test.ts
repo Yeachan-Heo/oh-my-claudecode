@@ -152,7 +152,7 @@ describe('omc undo', () => {
     // The turn commit changes a.ts only, so the submodule is in the base commit the undo resets to.
     writeFileSync(join(repo, 'a.ts'), 'a2\n');
     commitAll(TURN_SUBJECT, ['OMC-Session: s1', 'OMC-Turn: 2']);
-    // A dirty submodule is invisible to the undo's status check (ignore=dirty); the reset does not move its commit, so its change stays.
+    // A dirty submodule is invisible to the undo's status check (ignore=dirty). Only the reset's --no-recurse-submodules keeps its change: without it, the reset checks the submodule out at its commit, and lib/f.txt is back to f0.
     git(['config', 'submodule.lib.ignore', 'dirty']);
     git(['config', 'submodule.recurse', 'true']);
     writeFileSync(join(repo, 'lib', 'f.txt'), 'f user\n');
