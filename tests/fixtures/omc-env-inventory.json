@@ -130,6 +130,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_BUDGET_CEILING",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHANNEL",
       "class": "public"
     },
@@ -163,6 +167,14 @@
     },
     {
       "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COST_FORECAST",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COST_THRESHOLD",
       "class": "public"
     },
     {
@@ -243,6 +255,18 @@
     },
     {
       "name": "OMC_EFFECT_PROVIDER_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMBED_KEY_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMBED_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMBED_URL",
       "class": "public"
     },
     {
@@ -642,11 +666,47 @@
       "class": "internal"
     },
     {
+      "name": "OMC_MEMORY_INDEX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_MMR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_SCOPE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_IMPORTED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_INFERRED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_STATED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_TOOL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_UNKNOWN",
+      "class": "public"
+    },
+    {
       "name": "OMC_MIGRATE_LEGACY_STATE",
       "class": "public"
     },
     {
       "name": "OMC_MISSION_BOARD_SERVE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MOBILE",
       "class": "public"
     },
     {
@@ -1070,6 +1130,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SSH_BIN",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
       "class": "public"
     },
@@ -1184,6 +1248,10 @@
     {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_REPORT",
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_RESUME_BRANCH",
@@ -1370,6 +1438,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEST_SQLITE_NO_FTS5",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_SQLITE_OPEN_BUSY",
       "class": "internal"
     },
@@ -1444,6 +1516,38 @@
     {
       "name": "OMC_UPDATE_RECONCILE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_LANG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_REWRITE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_STT_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM_REPLY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TTS_WAV_CMD",
+      "class": "public"
     },
     {
       "name": "OMC_WATCH",
