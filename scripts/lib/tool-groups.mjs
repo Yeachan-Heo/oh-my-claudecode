@@ -57,7 +57,6 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'custom': 'custom',
   'document': 'document',
   'secrets': 'secrets',
-  'media': 'media',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
