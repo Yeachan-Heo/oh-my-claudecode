@@ -5,7 +5,7 @@
  * Everything lives under <stateDir>/advisor/. The inbox (inbox.jsonl, the verdicts, appended by the run only) and
  * delivered.jsonl (which notes were shown or held a Stop, appended by the hooks only, so no file is rewritten by two writers)
  * are shared by the project. Each session has its own folder sessions/<session>/: state.json (counters, offset, last error),
- * run.lock (one run at a time) and the job file of its run, so two sessions in one project never share an offset or a lock.
+ * run.lock (one run at a time), state.lock (held for one state.json update) and the job file of its run, so two sessions in one project never share an offset or a lock.
  * Nothing is created while the switch is off.
  */
 
@@ -28,6 +28,10 @@ export const SEVERITIES = Object.freeze(['nit', 'concern', 'blocker']);
 export const VERDICTS = Object.freeze(['NO_CHANGE', 'CORRECTION']);
 
 const LOCK_FILE = 'run.lock';
+const STATE_LOCK_FILE = 'state.lock';
+/** A state.lock older than this belongs to a writer that died inside its update, which takes well under a millisecond. */
+const STATE_LOCK_STALE_MS = 5 * 1000;
+const WAIT_CELL = new Int32Array(new SharedArrayBuffer(4));
 const STATE_FILE = 'state.json';
 const INBOX_FILE = 'inbox.jsonl';
 const DELIVERED_FILE = 'delivered.jsonl';
@@ -224,13 +228,49 @@ export function readAdvisorState(dir) {
   }
 }
 
-/** Read-modify-write of state.json; the change sees the state as it is on disk now. */
+/**
+ * Read-modify-write of state.json under state.lock; the change sees the state as it is on disk now. The change must be a
+ * pure function of that state: it must not update the state itself.
+ */
 export function updateAdvisorState(dir, change) {
   mkdirSync(dir, { recursive: true });
-  const current = readAdvisorState(dir);
-  const next = { ...current, ...change(current) };
-  writeAtomic(join(dir, STATE_FILE), `${JSON.stringify(next, null, 2)}\n`);
-  return next;
+  return withStateLock(dir, () => {
+    const current = readAdvisorState(dir);
+    const next = { ...current, ...change(current) };
+    writeAtomic(join(dir, STATE_FILE), `${JSON.stringify(next, null, 2)}\n`);
+    return next;
+  });
+}
+
+/**
+ * Runs `work` holding state.lock, taken with an exclusive create and retried until it wins. The hook and the run are separate
+ * processes, so both writers take it; a lock older than STATE_LOCK_STALE_MS is removed.
+ */
+function withStateLock(dir, work) {
+  const path = join(dir, STATE_LOCK_FILE);
+  for (;;) {
+    try {
+      closeSync(openSync(path, 'wx'));
+      break;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      removeStaleStateLock(path);
+      Atomics.wait(WAIT_CELL, 0, 0, 2);
+    }
+  }
+  try {
+    return work();
+  } finally {
+    rmSync(path, { force: true });
+  }
+}
+
+function removeStaleStateLock(path) {
+  try {
+    if (Date.now() - statSync(path).mtimeMs > STATE_LOCK_STALE_MS) rmSync(path, { force: true });
+  } catch {
+    // Released between the failed create and this check.
+  }
 }
 
 function writeAtomic(path, text) {

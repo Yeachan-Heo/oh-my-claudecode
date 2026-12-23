@@ -8,7 +8,7 @@ import { describe, it, expect } from 'vitest';
 import { Buffer } from 'node:buffer';
 import { setTimeout as delay } from 'node:timers/promises';
 import { execFileSync, spawnSync } from 'child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -374,6 +374,22 @@ describe('advisor run lock and status', () => {
     writeFileSync(join(busy, 'run.lock'), JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
     expect(runInProgress(busy)).toBe(true);
     expect(runInProgress(sessionAdvisorDir(advisorDir(root), 'session-b'))).toBe(false);
+  });
+
+  it('updateAdvisorState removes a state.lock left by a writer that died, and keeps none after its own update', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-advisor-state-lock-'));
+    try {
+      const dir = sessionAdvisorDir(advisorDir(root), 'session-a');
+      mkdirSync(dir, { recursive: true });
+      const lock = join(dir, 'state.lock');
+      writeFileSync(lock, '');
+      const old = new Date(Date.now() - 60 * 1000);
+      utimesSync(lock, old, old);
+      expect(updateAdvisorState(dir, () => ({ runs: 1 })).runs).toBe(1);
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('the status and the dump read the counters of every session and the shared inbox', () => {
