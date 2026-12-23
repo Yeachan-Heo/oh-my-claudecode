@@ -44,7 +44,8 @@ export function createJob(
 ): MediaJob;
 export function listJobs(omcRoot: string, kind?: MediaKind): MediaJob[];
 export function undeliveredSummary(omcRoot: string, limit?: number): string | null;
-export function reportUndelivered(omcRoot: string, limit?: number): string | null;
+export function undeliveredNotice(omcRoot: string, limit?: number): { text: string; jobIds: string[] } | null;
+export function markMediaJobsDelivered(omcRoot: string, jobIds: string[]): void;
 export function findReusableJob(
   omcRoot: string,
   kind: MediaKind,
