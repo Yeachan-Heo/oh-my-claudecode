@@ -199,9 +199,9 @@ describe('shadow observation — dispatch input, hook-type mapping, plugin root 
 
     const permissionRequest = compareShadowExecution('permission-request', registry, { continue: true }, 1, 1);
     expect(permissionRequest.event).toBe('PermissionRequest');
-    expect(permissionRequest.registryEntryIds).toEqual(['PermissionRequest:Bash:permission-handler.mjs']);
+    expect(permissionRequest.registryEntryIds).toEqual(['PermissionRequest:Bash|Read|Grep|Glob:permission-handler.mjs']);
     const permissionObserved = await runShadowObservation('permission-request', { continue: true }, 3);
-    expect(permissionObserved?.registryEntryIds).toEqual(['PermissionRequest:Bash:permission-handler.mjs']);
+    expect(permissionObserved?.registryEntryIds).toEqual(['PermissionRequest:Bash|Read|Grep|Glob:permission-handler.mjs']);
     expect(permissionObserved?.verdict).toBe('deferred');
 
     const postToolUse = compareShadowExecution('post-tool-use', registry, { continue: true }, 1, 1);
