@@ -93,6 +93,10 @@ are summarized once per upstream source here rather than file-by-file.
 | `repo-recap` skill | mechanism | rtk repo-recap (Apache-2.0) | recap sections, action labels and empty-state wording adapted; text rewritten |
 | `src/features/repo-recap/collect.ts` | mechanism | rtk repo-recap (Apache-2.0) | size bands, 1000-line and 10-file limits, 50% file-overlap and three-PR cluster rules; pure reimplementation |
 | `semantic-grep-install` skill | text | qwen-code `zvec-grep-install` skill (Apache-2.0) | wording adapted to Claude Code: consent question before any install, `claude mcp get` check, connect step only when the zg help lists a Claude Code target |
+| `graph-design` skill | text | zeroshot `npm/zeroshot/skills/zeroshot-graph-design/SKILL.md` (MIT, The Open Engine Company) | guided interview, node kinds and acceptance steps, adapted to OMC graph descriptors |
+| `review` skill units (`skills/review/references/units.md`) | text | zeroshot `native_v2_templates/code_review/triage.md`, `unit_review.md` and `unit_design.md` (MIT) | triage and per-unit error and design briefs |
+| `review` skill angles 1d and 1e (`skills/review/references/angles.md`) | text | qwen-code `packages/cli/src/commands/review/lib/agent-briefs.ts` (Apache-2.0) | language pitfalls and wrapper routing briefs |
+| `src/features/review-plan/plan.ts` | mechanism | qwen-code `packages/cli/src/commands/review/lib/diff-plan.ts` (Apache-2.0); zeroshot `triage.md` (MIT) | wrapper vocabulary and substring match; unit grouping by pair and directory |
 | `scripts/lib/root-search.mjs` refusal text | text | oh-my-pi `packages/coding-agent/src/prompts/tools/root-search-refused.md` (MIT) | refusal wording of the root search guard (OMC_ROOT_SEARCH_GUARD) |
 | `src/tools/debug/adapters.ts` defaults and selection | mechanism | oh-my-pi `dap/defaults.json` and `dap/config.ts` (MIT) | built-in debug adapter defaults and the file-type and attach selection rules, reimplemented in OMC's codebase |
 | `moonshot` skill | idea / mechanism | gjc-superkit (idea); speed lens adapted from loopx (Apache-2.0) | four-mode plan wording; the speed lens text is adapted from loopx |
