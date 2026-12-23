@@ -366,13 +366,28 @@ function workspaceStateDir(stateDir, id) {
   return join(stateDir, `${id}-${createHash('sha256').update(id).digest('hex').slice(0, 16)}`);
 }
 
+// Removes a fixture that a hook child may still be writing into after the hook exits. Node 20 rmSync retries only the rmdir of a
+// directory it has already emptied once: an entry created after that listing stays, and every retry fails the same way. Each
+// attempt here calls rmSync again, which lists the directory anew.
+function removeFixtureRoot(root) {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      rmSync(root, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (error?.code !== 'ENOTEMPTY' || attempt === 200) throw error;
+      Atomics.wait(pause, 0, 0, 25);
+    }
+  }
+}
+
 function withFixture(fn) {
   const fixture = makeFixture();
   try {
     return fn(fixture);
   } finally {
-    // A background socket writer can still be removing entries on loaded runners.
-    rmSync(fixture.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    removeFixtureRoot(fixture.root);
   }
 }
 

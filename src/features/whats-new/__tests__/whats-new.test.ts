@@ -22,6 +22,22 @@ const NOTICE_MODULE = join(REPO_ROOT, 'dist', 'notifications', 'index.js');
 const CURRENT = '5.13.0';
 const NO_TOKEN = () => false;
 
+// Removes a test directory that a hook child may still be writing into after the hook exits. Node 20 rmSync retries only the
+// rmdir of a directory it has already emptied once: an entry created after that listing stays, and every retry fails the same
+// way. Each attempt here calls rmSync again, which lists the directory anew.
+function removeTestDir(dir: string): void {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY' || attempt === 200) throw error;
+      Atomics.wait(pause, 0, 0, 25);
+    }
+  }
+}
+
 const TEST_MANIFEST: WhatsNewEntry[] = [
   { id: 'OMC_JEV', env: 'OMC_JEV', value: 'compaction', since: CURRENT, summary: 'Test switch A', decision: 'required' },
   { id: 'OMC_TEST_B', env: 'OMC_TEST_B', value: '1', since: CURRENT, summary: 'Test switch B', decision: 'required' },
@@ -117,9 +133,7 @@ describe('whats-new consent', () => {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    // A hook that was still starting when the test ended may create state in the directory after the first removal
-    // pass: retry ENOTEMPTY instead of failing the test on that race.
-    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+    removeTestDir(home);
   });
 
   it('reads a missing ledger as version 0.0.0 with no answers', () => {
