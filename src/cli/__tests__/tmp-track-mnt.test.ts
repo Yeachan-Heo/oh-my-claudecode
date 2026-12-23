@@ -14,6 +14,8 @@ vi.mock('node:fs', async (importOriginal) => {
     ...actual,
     realpathSync: ((path: string, options?: unknown) => {
       const text = String(path);
+      // recordTempFile realpaths the temp root, then checkTempFile realpaths it again: a path already under /mnt/c/Temp is returned as it is.
+      if (text.startsWith('/mnt/c/Temp')) return text;
       if (mapping.from !== '' && text.startsWith(mapping.from)) return `/mnt/c/Temp${text.slice(mapping.from.length)}`;
       return (actual.realpathSync as (p: string, o?: unknown) => string)(path, options);
     }) as unknown as typeof actual.realpathSync,
