@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -42,9 +42,34 @@ beforeEach(() => {
   execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
 });
 
-afterEach(() => {
+// Processes whose environment names this test's OMC_HOME (Linux only: read from /proc). The test process itself is excluded.
+function sandboxProcesses(): number[] {
+  const needle = `OMC_HOME=${join(sandbox, 'omc-home')}\0`;
+  return readdirSync('/proc').map(Number).filter((pid) => {
+    if (!Number.isInteger(pid) || pid === process.pid) return false;
+    try {
+      return readFileSync(`/proc/${pid}/environ`, 'utf8').includes(needle);
+    } catch {
+      return false;
+    }
+  });
+}
+
+// One hook, so the order of hooks does not matter: the hosts go first, then the sandbox is removed. A SessionStart host leaves
+// a rescan child running: runAbsorbedStep disconnects the rescan and wiki children instead of killing them, and the rescan writes
+// into OMC_HOME until its 1000 ms budget ends. On Linux the removal waits until no process names the sandbox. Elsewhere there is
+// no process listing, so the removal retries instead.
+afterEach(async () => {
   vi.unstubAllEnvs();
-  rmSync(sandbox, { recursive: true, force: true });
+  for (const child of hosts) child.kill();
+  hosts = [];
+  const linux = process.platform === 'linux';
+  if (linux) {
+    const deadline = Date.now() + 10_000;
+    while (sandboxProcesses().length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sandboxProcesses()).toEqual([]);
+  }
+  rmSync(sandbox, { recursive: true, force: true, maxRetries: linux ? 0 : 10, retryDelay: 100 });
 });
 
 function writeOwner(pid: number, pidStartedAt: string | null) {
@@ -225,11 +250,6 @@ function liveHost(): number {
   hosts.push(child);
   return child.pid as number;
 }
-
-afterEach(() => {
-  for (const child of hosts) child.kill();
-  hosts = [];
-});
 
 function runHook(script: string, input: Record<string, unknown>, env: Record<string, string>): Record<string, unknown> {
   const stdout = execFileSync(process.execPath, [script], {
