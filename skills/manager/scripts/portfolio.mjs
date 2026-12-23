@@ -44,6 +44,19 @@ const defaultFs = {
   stat: (path) => stat(path),
 };
 
+// Written by the standalone installer beside the copied helpers: { "packageRoot": "<the installed OMC package>" }.
+const PACKAGE_ROOT_RECORD = fileURLToPath(new URL('../../../scripts/lib/omc-package-root.json', import.meta.url));
+
+/** The package root the installer recorded, when its plan inventory is there; null otherwise. */
+function recordedPackageRoot() {
+  try {
+    const root = JSON.parse(readFileSync(PACKAGE_ROOT_RECORD, 'utf8')).packageRoot;
+    return typeof root === 'string' && existsSync(join(root, 'dist', 'features', 'boulder-state', 'inventory.js')) ? root : null;
+  } catch {
+    return null;
+  }
+}
+
 function pluginRoot() {
   if (process.env.CLAUDE_PLUGIN_ROOT) return process.env.CLAUDE_PLUGIN_ROOT;
   if (process.env.OMC_PLUGIN_ROOT) return process.env.OMC_PLUGIN_ROOT;
@@ -59,6 +72,9 @@ function pluginRoot() {
   // This script lives in <plugin root>/skills/manager/scripts, which a Bash call from a skill does not get from the env.
   const beside = fileURLToPath(new URL('../../..', import.meta.url));
   if (existsSync(join(beside, 'dist', 'features', 'boulder-state', 'inventory.js'))) return beside;
+  // A standalone install copies this skill under <config>/skills, where the installer records the package it came from.
+  const recorded = recordedPackageRoot();
+  if (recorded !== null) return recorded;
   throw new InventoryUnavailableError(new Error('no plugin root found'));
 }
 

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readPortfolio } from '../../skills/manager/scripts/portfolio.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
+import { compactPluginSkillPayload } from '../../src/installer/index.js';
 import { defaultWindow, nextWindow } from '../../skills/manager/scripts/window.mjs';
 
 const REPORT_CLI = fileURLToPath(new URL('../../skills/manager/scripts/report.mjs', import.meta.url));
@@ -385,6 +386,60 @@ export async function listPlanInventory(directory, options = {}) {
     expect(body.portfolio.window).toEqual({ start: '2026-12-15T00:00', end: '2026-12-18T09:00', tz: 'Europe/Berlin' });
     expect(body.portfolio.roots[0]).toMatchObject({ root: rootWithPlan, total: 4, complete: 1, inProgress: 1, pending: 1, unreadable: 1 });
     expect(body.portfolio.coverageGaps).toEqual([{ root: rootWithPlan, reason: 'plans_unreadable', count: 1 }]);
+  });
+
+  it('finds the plan inventory through the package root the installer records, in a standalone install', () => {
+    // Standalone layout: the skill is copied under <config>/skills, its helpers sit under <config>/scripts/lib, and the package
+    // stays where npm installed it. Neither plugin root variable is set, and the copy has no dist beside it.
+    const config = join(work, 'config');
+    const scripts = join(config, 'skills', 'manager', 'scripts');
+    mkdirSync(scripts, { recursive: true });
+    mkdirSync(join(config, 'scripts', 'lib'), { recursive: true });
+    for (const file of ['report.mjs', 'portfolio.mjs', 'window.mjs']) copyFileSync(join(MANAGER_SCRIPTS, file), join(scripts, file));
+    copyFileSync(STATE_ROOT, join(config, 'scripts', 'lib', 'state-root.mjs'));
+    copyFileSync(WINDOWS_SEARCH, join(config, 'scripts', 'lib', 'windows-search.mjs'));
+    const pkg = join(work, 'npm-global', 'oh-my-claude-sisyphus');
+    mkdirSync(join(pkg, 'dist', 'features', 'boulder-state'), { recursive: true });
+    writeFileSync(join(pkg, 'dist', 'features', 'boulder-state', 'inventory.js'), PAGED_INVENTORY);
+    writeFileSync(join(config, 'scripts', 'lib', 'omc-package-root.json'), `${JSON.stringify({ packageRoot: pkg })}\n`);
+    const result = spawnSync(process.execPath, [
+      join(scripts, 'report.mjs'), 'status', '--root', rootWithPlan, '--since', '2026-12-15', '--tz', 'Europe/Berlin', '--now', '2026-12-18T09:00',
+    ], { encoding: 'utf8', timeout: 15000, env: cleanEnv(work) });
+    expect(result.status, result.stderr).toBe(0);
+    const body = JSON.parse(result.stdout);
+    expect(body.portfolio.roots[0]).toMatchObject({ root: rootWithPlan, total: 4, complete: 1, inProgress: 1, pending: 1, unreadable: 1 });
+  });
+
+  it('refuses with inventory_unavailable when the recorded package root has no inventory', () => {
+    const config = join(work, 'config-stale');
+    const scripts = join(config, 'skills', 'manager', 'scripts');
+    mkdirSync(scripts, { recursive: true });
+    mkdirSync(join(config, 'scripts', 'lib'), { recursive: true });
+    for (const file of ['report.mjs', 'portfolio.mjs', 'window.mjs']) copyFileSync(join(MANAGER_SCRIPTS, file), join(scripts, file));
+    copyFileSync(STATE_ROOT, join(config, 'scripts', 'lib', 'state-root.mjs'));
+    copyFileSync(WINDOWS_SEARCH, join(config, 'scripts', 'lib', 'windows-search.mjs'));
+    writeFileSync(join(config, 'scripts', 'lib', 'omc-package-root.json'), `${JSON.stringify({ packageRoot: join(work, 'removed-package') })}\n`);
+    const result = spawnSync(process.execPath, [
+      join(scripts, 'report.mjs'), 'status', '--root', rootWithPlan, '--since', '2026-12-15', '--tz', 'Europe/Berlin', '--now', '2026-12-18T09:00',
+    ], { encoding: 'utf8', timeout: 15000, env: cleanEnv(work) });
+    expect(result.status).toBe(3);
+    expect(result.stderr).toContain('inventory_unavailable');
+  });
+
+  it('the compacted plugin install keeps a locator for the report script in every command of the body', () => {
+    // A compacted install reads the full body from skill-bodies/, where CLAUDE_SKILL_DIR is not substituted.
+    const plugin = mkdtempSync(join(work, 'compact-'));
+    const skillDir = join(plugin, 'skills', 'manager');
+    mkdirSync(skillDir, { recursive: true });
+    copyFileSync(fileURLToPath(new URL('../../skills/manager/SKILL.md', import.meta.url)), join(skillDir, 'SKILL.md'));
+    const result = compactPluginSkillPayload(plugin);
+    expect(result.errors).toEqual([]);
+    expect(result.compacted).toBe(1);
+    const body = readFileSync(join(plugin, 'skill-bodies', 'manager', 'SKILL.md'), 'utf8');
+    expect(body).not.toContain('"${CLAUDE_SKILL_DIR}/scripts/report.mjs"');
+    expect(body).toContain('node "$H/scripts/report.mjs" status');
+    expect(body).toContain('node "$H/scripts/report.mjs" periodic');
+    expect(body).toContain('"${CLAUDE_PLUGIN_ROOT}/skills/manager"');
   });
 
   it('reads the ledgers of the state root that OMC_STATE_DIR moves out of the repository', async () => {

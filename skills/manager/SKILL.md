@@ -29,7 +29,7 @@ Parse the argument first: `status`, `report [--since <date>]`, or `route <correc
 Portfolio of the given repositories for the default window: the previous local midnight to now.
 
 ```
-node "${CLAUDE_SKILL_DIR}/scripts/report.mjs" status --root <dir> [--root <dir>]...
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/manager" "${OMC_PLUGIN_ROOT:-}/skills/manager"; do [ -f "$H/scripts/report.mjs" ] && break; H=; done; [ -n "$H" ] || { echo "manager: scripts/report.mjs not found" >&2; exit 1; }; node "$H/scripts/report.mjs" status --root <dir> [--root <dir>]...
 ```
 
 Repeat `--root` for each repository. Pass the owner's repositories only. A root that is missing, is not a directory, sits outside git and workspaces, or is a repository with no `.omc` directory yet has no state of its own: it is listed as a coverage gap (`no_omc_dir`), not as idle. A repository subdirectory reads its repository's state. Roots that resolve to one state root are read once; each further one is listed as `shares_state_root`.
@@ -39,7 +39,7 @@ Repeat `--root` for each repository. Pass the owner's repositories only. A root 
 The same portfolio for a stated window. `--since <date>` starts at that local midnight and ends now.
 
 ```
-node "${CLAUDE_SKILL_DIR}/scripts/report.mjs" status --root <dir>... --since <date>
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/manager" "${OMC_PLUGIN_ROOT:-}/skills/manager"; do [ -f "$H/scripts/report.mjs" ] && break; H=; done; [ -n "$H" ] || { echo "manager: scripts/report.mjs not found" >&2; exit 1; }; node "$H/scripts/report.mjs" status --root <dir>... --since <date>
 ```
 
 Write the answer in the session's language, following `references/reporting.md`.
@@ -47,7 +47,7 @@ Write the answer in the session's language, following `references/reporting.md`.
 Periodic reports use the stored window. Run them with:
 
 ```
-node "${CLAUDE_SKILL_DIR}/scripts/report.mjs" periodic --root <dir>... --cadence 1d [--state-dir <dir>] [--commit]
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/manager" "${OMC_PLUGIN_ROOT:-}/skills/manager"; do [ -f "$H/scripts/report.mjs" ] && break; H=; done; [ -n "$H" ] || { echo "manager: scripts/report.mjs not found" >&2; exit 1; }; node "$H/scripts/report.mjs" periodic --root <dir>... --cadence 1d [--state-dir <dir>] [--commit]
 ```
 
 - The first run without state only records the current time; no window is reported yet. Run it with `--commit`: without it nothing is stored and every later run starts over.
@@ -62,7 +62,7 @@ node "${CLAUDE_SKILL_DIR}/scripts/report.mjs" periodic --root <dir>... --cadence
   root or pass `--state-dir` with its path.
 - To schedule the periodic report, print this line with the owner's roots filled in, for the owner to run. Do not
   schedule it yourself. Each loop run is one periodic run with `--commit`:
-  `/loop 1d Read ${CLAUDE_SKILL_DIR}/SKILL.md and run: periodic --root <dir>... --cadence 1d --commit`
+  `/loop 1d Read the manager SKILL.md (in ${CLAUDE_SKILL_DIR}, or in ${CLAUDE_PLUGIN_ROOT}/skills/manager when that is empty) and run: periodic --root <dir>... --cadence 1d --commit`
 
 Plan counts come from the OMC plan inventory (`omc plans list --json`). If the inventory is not installed,
 the command exits with code 3 and `inventory_unavailable`. Report that as a blocker. Do not count plans by hand.

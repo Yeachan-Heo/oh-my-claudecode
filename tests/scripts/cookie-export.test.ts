@@ -602,6 +602,26 @@ describe('cookie export from a dedicated browser profile', () => {
     expect(values).toEqual(['fresh']);
   });
 
+  it('drops an expired unpartitioned cookie that has no partitioned copy, and keeps the live cookies', () => {
+    const profile = join(root, 'profiles', 'cr-expired-only-plain');
+    makeChromiumProfile(profile, [
+      { host: '.ex.com', name: 'old', encrypted: chromiumEncrypt(Buffer.from('stale'), V10_KEY), expiresUtc: 10_000_000 },
+      { host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('live'), V10_KEY) },
+    ]);
+    const names = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux' }).map((cookie) => cookie.name);
+    expect(names).toEqual(['sid']);
+  });
+
+  it('drops an expired partitioned cookie that has no live unpartitioned counterpart', () => {
+    const profile = join(root, 'profiles', 'cr-expired-only-partitioned');
+    makeChromiumProfile(profile, [
+      { host: '.ex.com', name: 'stale', encrypted: chromiumEncrypt(Buffer.from('stale'), V10_KEY), expiresUtc: 10_000_000, topFrameSite: 'https://ex.com' },
+      { host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('live'), V10_KEY) },
+    ]);
+    const names = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux' }).map((cookie) => cookie.name);
+    expect(names).toEqual(['sid']);
+  });
+
   it('removes the temporary file when writing the export fails, and leaves no export behind', () => {
     const profile = join(root, 'profiles', 'ff-write-fail');
     makeFirefoxProfile(profile, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
