@@ -60,10 +60,13 @@ function listRuns(): number {
 
 function revokeRuns(name: string): number {
   if (invalidGrantName(name)) return 1;
-  const stopped = revokeGrant(name);
+  const { stopped, unstopped } = revokeGrant(name);
   console.log(
     `stopped ${stopped} run${stopped === 1 ? '' : 's'} of grant ${name}; remove its line from authorized_keys to stop new runs`,
   );
+  for (const run of unstopped) {
+    console.log(`not stopped: pid ${run.pid} (run ${run.id}): ${run.reason}`);
+  }
   return 0;
 }
 

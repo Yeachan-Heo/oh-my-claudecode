@@ -911,12 +911,13 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     }
   }, 60_000);
 
-  it.skipIf(process.platform === 'win32')('a recorded Chrome without a start identity is not signalled', async () => {
+  it.skipIf(process.platform === 'win32')('a recorded Chrome without a start identity is kept and not signalled', async () => {
     const sb = makeSandbox({ chrome: true });
     const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
     try {
-      // A state file written without a start identity (by an older launcher, or when the identity could not be read): the
-      // live pid cannot be told from a reused one, so the launcher starts its own Chrome and leaves that process alone.
+      // A state file without a start identity (an older launcher wrote it, or its identity could not be read): the live pid
+      // cannot be told from a reused one. Its port does not answer, so the launcher stops with an error that names the pid,
+      // keeps the record and signals nothing.
       mkdirSync(browserStateDir(sb), { recursive: true });
       writeFileSync(
         join(browserStateDir(sb), 'omc.json'),
@@ -929,9 +930,11 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
         }),
       );
 
-      expect(launcher(sb, ['run'], { FAKE_NPX_ID: 'nostart' }).status).toBe(0);
+      const result = launcher(sb, ['run'], { FAKE_NPX_ID: 'nostart' });
+      expect(result.status).not.toBe(0);
+      expect(`${result.stdout}${result.stderr}`).toContain(`pid ${bystander.pid}`);
       expect(isAlive(bystander.pid as number)).toBe(true);
-      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+      expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(true);
     } finally {
       bystander.kill();
     }
