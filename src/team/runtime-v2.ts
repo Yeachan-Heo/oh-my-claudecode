@@ -8185,98 +8185,95 @@ export function resolveTeamStartupPlan(
       unownedTaskIndices.push(i);
     }
   }
-  // A worker's trust and profile are keyed by the role it is stored with (workerRoleOf): its startup
-  // task's resolved role, else the configured role, else the agent type. Allocation picks that task, so
-  // it runs with the configured roles first and once more with the roles the first allocation stores.
-  const agentTypeOf = (i: number): string =>
-    (agentTypes[i % agentTypes.length] ?? agentTypes[0] ?? "claude") as string;
-  const configuredRoles = workerNames.map((_, i) =>
-    workerRoleOf(undefined, config.workerRoles?.[i], agentTypeOf(i)),
-  );
-  const trustOf = (roles: string[]): Map<string, TrustLevel> => {
-    const trust = new Map<string, TrustLevel>();
-    if (!deps.routing) return trust;
-    for (let i = 0; i < workerNames.length; i++) {
-      const completions =
-        deps.routing.trackRecord[trackRecordKey(agentTypeOf(i), roles[i]!)]?.completions ?? 0;
-      trust.set(workerNames[i]!, trustLevelFor(completions));
+  // A worker is stored with the (CLI, role) of its startup task: the task's resolved provider and role,
+  // else the fallback agent type and the configured role (workerRoleOf). Its trust and profile are read
+  // under that same pair. Allocation matches tasks on the configured role, as before; each unowned task is
+  // allocated on its own so every candidate is scored for the pair it would start with on that task.
+  // Without track record (OMC_TEAM_TRACK_RECORD off) candidates carry the configured role and nothing else.
+  const agentTypeOf = (i: number): CliAgentType =>
+    (agentTypes[i % agentTypes.length] ?? agentTypes[0] ?? "claude") as CliAgentType;
+  const roleRoutingConfig = pluginCfg.team?.roleRouting as
+    | Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>>
+    | undefined;
+  const configuredRole = (i: number): string =>
+    workerRoleOf(undefined, config.workerRoles?.[i], agentTypeOf(i));
+  const storedIdentity = (
+    i: number,
+    taskIndex: number | undefined,
+  ): { cli: CliAgentType; role: string } => {
+    const fallback = agentTypeOf(i);
+    if (taskIndex === undefined) {
+      return { cli: fallback, role: configuredRole(i) };
     }
-    return trust;
+    const assignment = resolveTaskAssignment(
+      config.tasks[taskIndex]!,
+      resolvedRouting,
+      roleRoutingConfig,
+      fallback,
+    );
+    return {
+      cli: assignment.agentType,
+      role: workerRoleOf(assignment.role, config.workerRoles?.[i], fallback),
+    };
   };
-  const storedRolesOf = (startupByWorker: ReadonlyMap<string, number>): string[] =>
-    workerNames.map((workerName, i) => {
-      const taskIndex = startupByWorker.get(workerName);
-      const assignedRole =
-        taskIndex === undefined
-          ? null
-          : resolveTaskAssignment(
-              config.tasks[taskIndex]!,
-              resolvedRouting,
-              pluginCfg.team?.roleRouting as
-                | Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>>
-                | undefined,
-              agentTypeOf(i) as CliAgentType,
-            ).role;
-      return workerRoleOf(assignedRole, config.workerRoles?.[i], agentTypeOf(i));
-    });
-  const allocate = (roles: string[]) => {
-    const startupAllocations: StartupAllocation[] = [...explicitAllocations];
-    if (unownedTaskIndices.length > 0) {
-      const trust = trustOf(roles);
-      const allocationTasks: TaskAllocationInput[] = unownedTaskIndices.map(
-      (idx) => ({
-        id: String(idx),
-        subject: config.tasks[idx].subject,
-        description: config.tasks[idx].description,
-        ...(config.tasks[idx].role ? { role: config.tasks[idx].role } : {}),
-        ...(typeof config.tasks[idx].metadata?.risk === "string"
-          ? { risk: config.tasks[idx].metadata!.risk as string }
-          : {}),
-      }),
-    );
-    const allocationWorkers: WorkerAllocationInput[] = workerNames.map(
-      (name, i) => {
-        const agentType = agentTypeOf(i);
-        const profile = workerProfile(deps.routing, roles[i]!, agentType);
-        const workerTrust = trust.get(name);
-        return {
-          name,
-          role: roles[i]!,
-          currentLoad: 0,
-          ...(profile ? { profile } : {}),
-          ...(workerTrust ? { trust: workerTrust } : {}),
-        };
-      },
-    );
-    for (const r of allocateTasksToWorkers(
-      allocationTasks,
-      allocationWorkers,
-    )) {
+  const candidate = (
+    i: number,
+    currentLoad: number,
+    taskIndex: number,
+  ): WorkerAllocationInput => {
+    const name = workerNames[i]!;
+    if (!deps.routing) return { name, role: configuredRole(i), currentLoad };
+    const { cli, role } = storedIdentity(i, taskIndex);
+    const profile = workerProfile(deps.routing, role, cli);
+    const completions = deps.routing.trackRecord[trackRecordKey(cli, role)]?.completions ?? 0;
+    return {
+      name,
+      role: configuredRole(i),
+      currentLoad,
+      ...(profile ? { profile } : {}),
+      trust: trustLevelFor(completions),
+    };
+  };
+  const startupAllocations: StartupAllocation[] = [...explicitAllocations];
+  const loads = workerNames.map(() => 0);
+  for (const idx of unownedTaskIndices) {
+    const task = config.tasks[idx]!;
+    const allocationTask: TaskAllocationInput = {
+      id: String(idx),
+      subject: task.subject,
+      description: task.description,
+      ...(task.role ? { role: task.role } : {}),
+      ...(typeof task.metadata?.risk === "string"
+        ? { risk: task.metadata!.risk as string }
+        : {}),
+    };
+    const candidates = workerNames.map((_, i) => candidate(i, loads[i]!, idx));
+    for (const r of allocateTasksToWorkers([allocationTask], candidates)) {
+      loads[workerNames.indexOf(r.workerName)]! += 1;
       startupAllocations.push({
         workerName: r.workerName,
         taskIndex: Number(r.taskId),
         reason: r.reason,
       });
     }
-    }
-    // Keep the first allocation for each worker as the initial startup task.
-    // Explicit owners are appended before allocator results, so this preserves
-    // owner priority when a worker also receives later unowned work.
-    const startupByWorker = new Map<string, number>();
-    for (const allocation of startupAllocations) {
-      if (!startupByWorker.has(allocation.workerName)) {
-        startupByWorker.set(allocation.workerName, allocation.taskIndex);
-      }
-    }
-    return { startupAllocations, startupByWorker };
-  };
-  let allocation = allocate(configuredRoles);
-  const storedRoles = storedRolesOf(allocation.startupByWorker);
-  if (storedRoles.some((role, i) => role !== configuredRoles[i])) {
-    allocation = allocate(storedRoles);
   }
-  const { startupAllocations, startupByWorker } = allocation;
-  const workerTrust = trustOf(storedRolesOf(startupByWorker));
+  // Keep the first allocation for each worker as the initial startup task.
+  // Explicit owners are appended before allocator results, so this preserves
+  // owner priority when a worker also receives later unowned work.
+  const startupByWorker = new Map<string, number>();
+  for (const allocation of startupAllocations) {
+    if (!startupByWorker.has(allocation.workerName)) {
+      startupByWorker.set(allocation.workerName, allocation.taskIndex);
+    }
+  }
+  const workerTrust = new Map<string, TrustLevel>();
+  if (deps.routing) {
+    for (let i = 0; i < workerNames.length; i++) {
+      const { cli, role } = storedIdentity(i, startupByWorker.get(workerNames[i]!));
+      const completions = deps.routing.trackRecord[trackRecordKey(cli, role)]?.completions ?? 0;
+      workerTrust.set(workerNames[i]!, trustLevelFor(completions));
+    }
+  }
 
   // Validate CLIs and pin absolute binary paths for effective startup
   // assignments only. Unsupported, relative, missing, or untrusted selected
