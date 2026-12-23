@@ -98,7 +98,7 @@ function searchOf(command, sessionDirectory) {
 /**
  * The text of the search result, the key of the search and the directory its relative paths are read from, or null
  * when the call is not a search whose output the hook reads (directory null: the search ran in a directory that cannot
- * be told). The key is the sha256 of the command, or of the Grep inputs that select the search.
+ * be told). The key is the sha256 of the command and its search directory, or of the Grep input and the directory it runs in.
  */
 function searchOfCall(data, cwd) {
   const input = data.tool_input && typeof data.tool_input === 'object' ? data.tool_input : {};
@@ -107,12 +107,11 @@ function searchOfCall(data, cwd) {
     if (typeof input.command !== 'string') return null;
     const search = searchOf(input.command, cwd);
     if (search === null || typeof response.stdout !== 'string') return null;
-    return { text: response.stdout, key: keyOf({ command: input.command }), directory: search.directory };
+    return { text: response.stdout, key: keyOf({ command: input.command, directory: search.directory }), directory: search.directory };
   }
   if (data.tool_name === 'Grep') {
     if (response.mode !== 'content' || typeof response.content !== 'string') return null;
-    const { pattern, path, glob, type, output_mode: outputMode } = input;
-    return { text: response.content, key: keyOf({ pattern, path, glob, type, output_mode: outputMode }), directory: cwd };
+    return { text: response.content, key: keyOf({ input, directory: cwd }), directory: cwd };
   }
   return null;
 }

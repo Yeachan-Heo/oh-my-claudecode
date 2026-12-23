@@ -164,10 +164,28 @@ function extractBareCatPath(command) {
   if (typeof command !== 'string') return null;
   const trimmed = command.trim();
   if (!trimmed || /[|><;&`]|\$\(/.test(trimmed)) return null;
-  const match = /^cat\s+(?!-)(\S+)$/.exec(trimmed);
+  const match = /^cat\s+(?!-)(.+)$/.exec(trimmed);
   if (!match) return null;
-  const candidate = match[1].replace(/^['"]|['"]$/g, '');
-  return candidate || null;
+  return parseSingleShellWord(match[1]);
+}
+
+// Exactly one shell word: plain characters, backslash escapes, and single or
+// double quoted runs. Returns the word's value, or null for anything else.
+function parseSingleShellWord(text) {
+  const part = /'([^']*)'|"((?:[^"\\]|\\[\s\S])*)"|\\([\s\S])|([^\s'"\\]+)/y;
+  let value = '';
+  let index = 0;
+  while (index < text.length) {
+    part.lastIndex = index;
+    const match = part.exec(text);
+    if (!match) return null;
+    if (match[1] !== undefined) value += match[1];
+    else if (match[2] !== undefined) value += match[2].replace(/\\([$`"\\\n])/g, '$1');
+    else if (match[3] !== undefined) value += match[3];
+    else value += match[4];
+    index = part.lastIndex;
+  }
+  return value || null;
 }
 
 // A binary has no line count worth computing and none of the remedies apply to

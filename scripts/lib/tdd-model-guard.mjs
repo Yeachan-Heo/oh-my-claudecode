@@ -1,9 +1,10 @@
 /* global process */
 // Model check of the TDD guard (OMC_TDD_GUARD_MODEL=1), the command variant: before a write to a guarded source file, one claude
-// call (scripts/provider/lib/claude-child.cjs) judges the change against three rules. It runs only while the tdd skill is armed
+// call (scripts/provider/lib/claude-child.cjs) judges the change against one rule. It runs only while the tdd skill is armed
 // for the session (skillAt in tdd-guard.json). Fail-open: a failed or timed-out call, an answer that is neither ALLOW nor
 // DENY, or a missing binary lets the write through. Time limit 20 s. The binary is OMC_TDD_GUARD_CLAUDE_BIN when set (tests use a
-// stub), otherwise claude from PATH. The idea of a model check comes from tdd-guard (MIT); the text here is written for this guard.
+// stub), otherwise claude from PATH outside generated provider shim directories. The idea of a model check comes from
+// tdd-guard (MIT); the text here is written for this guard.
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -15,10 +16,8 @@ const MAX_REASON_CHARS = 300;
 
 const SYSTEM_PROMPT = [
   'You guard a test-first workflow for one edit of a source file.',
-  'Answer DENY when the edit breaks one of these rules:',
-  '1. It implements behaviour that no failing test asks for yet.',
-  '2. It implements more than the failing test requires.',
-  '3. It adds more than one new test at once.',
+  'You see the file path, the tool, the change and the test state. You do not see the test files or their output.',
+  'Answer DENY when the test state says no red test run came after the last test edit: the failing test for this change has not been seen to fail.',
   'Otherwise answer ALLOW.',
   'Answer with one line: ALLOW, or DENY: <one short sentence with the reason>.',
 ].join('\n');
@@ -41,23 +40,28 @@ export function parseModelAnswer(stdout) {
 }
 
 /**
- * The refusal of the model for one write, or null when the write may go on. `rel` is the path relative to the project,
- * `data` the PreToolUse payload, `state` the parsed tdd-guard.json. The model sees the change and the test state.
+ * The refusal of the model for one write, or null when the write may go on. `rels` are the source paths of the write, relative to
+ * the project; `data` the PreToolUse payload, `state` the parsed tdd-guard.json. The model sees the change and the test state.
  */
-export async function modelTddRefusal({ rel, data, state, env = process.env }) {
+export async function modelTddRefusal({ rels, data, state, env = process.env }) {
   if (!isStamp(state.skillAt)) return null;
   try {
-    const redAfterEdit = isStamp(state.lastRedAt) && (!isStamp(state.lastTestEditAt) || state.lastRedAt > state.lastTestEditAt);
-    const change = JSON.stringify(data?.tool_input ?? data?.toolInput ?? {}).slice(0, MAX_CHANGE_CHARS);
+    const redAfterEdit = isStamp(state.lastRedAt)
+      && (!isStamp(state.lastTestEditAt) || state.lastRedAt > state.lastTestEditAt)
+      && (!isStamp(state.lastGreenAt) || state.lastRedAt > state.lastGreenAt);
+    const json = JSON.stringify(data?.tool_input ?? data?.toolInput ?? {});
+    const change = json.length > MAX_CHANGE_CHARS
+      ? `${json.slice(0, MAX_CHANGE_CHARS)}\n[cut: ${json.length - MAX_CHANGE_CHARS} more characters are not shown]`
+      : json;
     const prompt = [
-      `File: ${rel}`,
+      `Files: ${rels.join(', ')}`,
       `Tool: ${String(data?.tool_name ?? '')}`,
       `Test state: ${redAfterEdit ? 'the last test run was red after the last test edit' : 'no red test run after the last test edit'}`,
       'Change (the tool input as JSON):',
       change,
     ].join('\n');
     const run = await runClaudeChild({
-      binary: env.OMC_TDD_GUARD_CLAUDE_BIN || 'claude',
+      ...(env.OMC_TDD_GUARD_CLAUDE_BIN ? { binary: env.OMC_TDD_GUARD_CLAUDE_BIN } : {}),
       role: SYSTEM_PROMPT,
       prompt,
       timeoutMs: MODEL_TIMEOUT_MS,
