@@ -60,7 +60,8 @@ function gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive })
   if (sessionId && SESSION_ID_RE.test(sessionId) && disciplineOn()) {
     try {
       const block = disciplineStopBlock(join(sessionDir(omcRoot, sessionId), DISCIPLINE_STATE_FILE), messageTail(data));
-      if (block) return block;
+      // The discipline gate records its block while it reads the counters, so count() has nothing left to write.
+      if (block) return { ...block, count: () => {} };
     } catch { /* the discipline gate never breaks the stop */ }
   }
   if (process.env.OMC_FINALIZE !== '1' || !sessionId || !SESSION_ID_RE.test(sessionId)) return null;

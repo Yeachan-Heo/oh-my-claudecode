@@ -55,17 +55,23 @@ function readJson(file) {
   }
 }
 
+// The switch file is user configuration in ~/.omc, not workspace state.
+function configPath(home) {
+  const omcDir = join(home, '.omc');
+  return join(omcDir, DISCIPLINE_CONFIG_FILE);
+}
+
 /** True when discipline mode is on: OMC_DISCIPLINE=1 or 0 decides; otherwise the config file's `enabled` does. */
 export function disciplineOn(env = process.env, home = homedir()) {
   const value = String(env?.OMC_DISCIPLINE ?? '').trim();
   if (value === '1') return true;
   if (value === '0') return false;
-  return existsSync(join(home, '.omc', DISCIPLINE_CONFIG_FILE)) && readJson(join(home, '.omc', DISCIPLINE_CONFIG_FILE)).enabled === true;
+  return existsSync(configPath(home)) && readJson(configPath(home)).enabled === true;
 }
 
 /** Writes the switch file `{enabled, since}` atomically. Returns its path. */
 export function writeDisciplineConfig(enabled, home = homedir(), now = new Date()) {
-  const file = join(home, '.omc', DISCIPLINE_CONFIG_FILE);
+  const file = configPath(home);
   mkdirSync(dirname(file), { recursive: true });
   atomicWriteFileSync(file, `${JSON.stringify({ enabled, since: now.toISOString() }, null, 2)}\n`);
   return file;

@@ -31,9 +31,9 @@ export function decisionFor(policy, decision, { permissionMode = '', careful = f
 
 // The project switch files live in the project root, so a session started in a subdirectory sees the same policies.
 export function scopePath(scope, cwd, home = homedir()) {
-  if (scope === 'project') return join(projectRootOf(cwd, home), '.omc', 'tool-policies.json');
-  if (scope === 'local') return join(projectRootOf(cwd, home), '.omc', 'tool-policies.local.json');
-  return join(home, '.omc', 'tool-policies.json');
+  // The switch files are configuration in the `.omc` of the project root or of the home directory, not session state.
+  const omcDir = join(scope === 'project' || scope === 'local' ? projectRootOf(cwd, home) : home, '.omc');
+  return join(omcDir, scope === 'local' ? 'tool-policies.local.json' : 'tool-policies.json');
 }
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);

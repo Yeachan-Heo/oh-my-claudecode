@@ -315,6 +315,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'cache-occupancy.mjs',
   'completion-claim.mjs',
   'config-dir.mjs',
+  'discipline.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',
