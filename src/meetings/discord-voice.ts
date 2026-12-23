@@ -148,7 +148,7 @@ export interface DiscordVoiceSession {
   stop(): void;
 }
 
-/** The recognizer language: OMC_VOICE_LANG as src/voice/listen.ts reads it, English when unset. */
+/** The recognizer language: OMC_VOICE_LANG, English when unset. */
 function voiceLanguage(): string {
   return process.env.OMC_VOICE_LANG?.trim() || 'en';
 }
