@@ -292,6 +292,16 @@ describe('readonly profile: file writers, Monitor, PowerShell and the team worke
     expect(evaluateRoleToolCall('readonly', 'PowerShell', { command: 'Get-Content x' }).ok).toBe(false);
   });
 
+  it('refuses conflict_resolve for the read profile only, and leaves conflict_list unjudged', () => {
+    const resolve = { path: 'src/a.ts', block: 1, hash: 'h', take: 'ours' };
+    expect(roleGuardsTool('readonly', 'mcp__t__conflict_resolve')).toBe(true);
+    expect(evaluateRoleToolCall('readonly', 'mcp__t__conflict_resolve', resolve).ok).toBe(false);
+    expect(evaluateRoleToolCall('verify', 'mcp__t__conflict_resolve', resolve).ok).toBe(true);
+    expect(roleGuardsTool('verify', 'mcp__t__conflict_resolve')).toBe(false);
+    expect(roleGuardsTool('readonly', 'mcp__t__conflict_list')).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'mcp__t__conflict_list', { path: 'src/a.ts' }).ok).toBe(true);
+  });
+
   it('judges Edit for the read profile only, and leaves Read, Grep and Glob unjudged', () => {
     expect(roleGuardsTool('readonly', 'Edit')).toBe(true);
     expect(roleGuardsTool('verify', 'Edit')).toBe(false);
