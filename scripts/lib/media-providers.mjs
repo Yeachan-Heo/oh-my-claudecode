@@ -284,6 +284,11 @@ const falAdapter = {
     // The job exists by now, so a refusal ends the attempt without a retry. Later requests send the key to these URLs.
     for (const url of [reply.status_url, reply.response_url, cancelUrl]) {
       if (url !== null && !sameOrigin(url, base)) {
+        // The request runs at fal: it is cancelled through cancel_url when that is on the trusted origin. A failed cancel is not
+        // reported; the refusal below stays the attempt's error.
+        if (cancelUrl !== null && sameOrigin(cancelUrl, base)) {
+          await falAdapter.cancel({ base, cancelUrl }, { env }).catch(() => {});
+        }
         throw Object.assign(new Error('fal reply names a URL off media.falBaseUrl: the key is not sent to it'), { paid: true });
       }
     }

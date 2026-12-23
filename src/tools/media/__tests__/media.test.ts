@@ -382,7 +382,7 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
 
     await expect(ADAPTERS.fal.poll(handle, { env })).rejects.toThrow('the key is not sent');
     await expect(ADAPTERS.fal.download(handle, { config, env, kind: 'video' })).rejects.toThrow('the key is not sent');
-    await expect(ADAPTERS.fal.cancel(handle, { env })).rejects.toThrow('the key is not sent');
+    await expect(ADAPTERS.fal.cancel!(handle, { env })).rejects.toThrow('the key is not sent');
     expect(foreignHits).toBe(0);
   });
 
@@ -451,13 +451,14 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
       res.writeHead(200, { 'content-type': 'video/mp4' });
       res.end('abc');
     });
-    const falBase = await localServer((_req, res) => {
+    const falRef = { base: '' };
+    falRef.base = await localServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ status_url: `${base}/status`, response_url: `${base}/response` }));
+      res.end(JSON.stringify({ status_url: `${falRef.base}/status`, response_url: `${falRef.base}/response` }));
     });
     const spy = vi.spyOn(globalThis, 'fetch');
     try {
-      const config = readMediaConfig(configDirWith({ media: { falBaseUrl: falBase, models: { video: { fal: 'm' } } } }));
+      const config = readMediaConfig(configDirWith({ media: { falBaseUrl: falRef.base, models: { video: { fal: 'm' } } } }));
       await ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env: { FAL_KEY: 'k' } });
       expect(spy.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
       await saveDownload({ url: `${base}/clip.mp4`, trustedBase: base }, join(root, 'clip'), 1024);
