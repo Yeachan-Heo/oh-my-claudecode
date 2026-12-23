@@ -13,6 +13,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Runtime storage and goal artifacts](#runtime-storage-and-goal-artifacts)
 - [Plugin directory flags](#plugin-directory-flags)
 - [CLI Commands: ask/team/session](#cli-commands-askteamsession)
+- [CLI Commands: refine](#cli-commands-refine)
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
@@ -168,6 +169,8 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_WHATS_NEW_NOTICE`     | _(unset)_            | Set to `1` in the settings.json `env` block to show a session-start line when switches wait for a decision (`omc whats-new` lists them; `omc whats-new record <id> on\|off\|later` answers). Off by default |
 | `OMC_SKIP_HOOKS`           | _(unset)_            | Comma-separated list of hook names to skip                                                                                                                                                                                                                                  |
 | `OMC_SPARKSHELL`           | _(unset)_            | Set to `1` to enable `omc sparkshell -- <command>`, which runs one command without a shell and prints its exit code and a short `claude -p` summary of its output (default model `haiku`, uses the host's Claude login). Without it the command exits with code 2. The output limit is `--max-bytes` (default 262144, at most 4194304); the output is cut at whole lines, with its start and end kept. Terminal control sequences are removed from the output and from the model's answer before anything is printed or masked. The summary is at most 1500 bytes; when there are matching lines, up to 700 bytes of it are theirs (their whole size when that is less). When the model gives no summary, the line `[no model summary: <reason>]` says why. On Windows a `.cmd` or `.bat` file (such as the `npm` and `npx` shims) runs through `cmd.exe` (as `omc term` starts claude), and each of its arguments is quoted with the `quoteForCmd` rule. Any other program starts directly with no shell, found through the `PATH` entries (a quote around an entry is ignored) and `PATHEXT` in any letter case. Limitation: `cmd.exe` expands `%NAME%` in the arguments of a `.cmd` or `.bat` file, so such an argument with a `%` sign is not guaranteed to arrive unchanged; the Windows path is not run in CI. |
+| `OMC_DELIVERY_CHECK_COMMAND` | _(unset)_ | Absolute path to your own delivery check script, outside the repository (on POSIX: mode 0700 or stricter for group and others, owned by you; on Windows: a `.mjs`, `.cjs` or `.js` file that Node runs, owner and mode not checked). When set, the `delivery-check-hook.mjs` PreToolUse handler runs it before `git push` (stage `push`) and `gh pr merge` (stage `merge`) in Bash and in PowerShell calls; `omc delivery check --stage review\|merge\|push` runs it from the CLI. It gets one JSON request on stdin and prints `{"verdict":"accepted\|pending\|repair\|refused","reason":"..."}`; only `accepted` lets the call through. Script-only switch: not in the OMC_* inventory. |
+| `OMC_DELIVERY_CHECK_TIMEOUT_S` | `300` | Seconds the delivery check may run before it is refused; capped at 480, shared by the checks of one command. |
 | `OMC_GIT_GUARDRAILS`       | _(unset)_            | `1` force-enables the destructive-git PreToolUse guard in any session; `0` disables it (immediate exit), except for a team worker under `OMC_TEAM_PR_FLOW=1`, whose PR flow check runs whatever this says (see [Team worktree mode](TEAM-WORKTREE-MODE.md)). With the variable unset, the guard is on by default while an active unattended mode (ralph/autopilot/team/ultragoal) is detected. |
 | `OMC_READ_DEDUP`           | _(unset)_            | `1` refuses a Read of a file whose content the agent still holds, unchanged since its last Read; the identical repeat goes through. See [Read dedup](HOOKS.md#read-dedup-scriptslibread-dedupmjs-omc_read_dedup1). |
 | `OMC_FORMATTER`            | _(unset)_            | `1` runs the configured formatters on the file that an Edit, Write or MultiEdit changed, and adds a note to the model context when the formatter changed it. Off by default. The probes and runs of one edit share a 2 s budget, inside the 3 s hook timeout. See [Formatter](HOOKS.md#formatter-scriptspost-tool-formattermjs-scriptslibformattermjs). |
@@ -1188,6 +1191,33 @@ Records the file's current text as its attested version in the project's plan at
 - Usage and selector errors exit 2; other errors exit 1. With several PRDs and no file or `--target`, the command exits 2 and lists them.
 
 The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)). An attested plan whose file is deleted or moved gets one note per session that says the attested plan is gone; its registry entry stays in `state/plan-attest.json` until `omc plan attest <file> --clear` removes it.
+
+## CLI Commands: refine
+
+### `omc refine`
+
+The controller of the `refine` skill (`skills/refine/SKILL.md`). It is registered only with `OMC_REFINE=1`. Without it, `omc refine` fails with `unknown command 'refine'`, and the manual steps 0-4 of the skill apply. The phases the controller runs are listed in `skills/refine/references/controller.md`.
+
+```bash
+omc refine init --target <file> [--profile <name>] [--goal 95] [--max-rounds 5] [--max-minutes 30] [--max-calls 14] [--judges claude,codex] [--review-only]
+omc refine judge <run-id> <pair-id> --candidate <file>
+omc refine record <run-id> <assessment.json> --round <n> --candidate <file> --guards <pass|fail> [--kind best]
+omc refine correct <run-id> <prev-sha256> <reason>
+omc refine status <run-id> [--json]
+omc refine stop <run-id>
+omc refine report <run-id>
+omc refine borda-open <run-id> [--seed <n>]
+omc refine borda <run-id> <round> <ranks.json>
+```
+
+- `init` creates the run, copies the original and freezes the rubric. It calls no model. Its deadline is absolute.
+- `judge` reserves two calls for the pair, then asks the two pinned judges through `omc ask --read-only`. The judges see the same blind prompt and no goal, earlier score or author. The reservation happens before the first call, so a reused pair id is refused.
+- `record` scores the assessment and decides acceptance. `--round 0` scores the original; `--kind best` rescores the kept candidate after a rubric correction.
+- `correct` replaces the frozen rubric with its current profile version. The previous version is kept. Scores under the old version stop counting until the original and the kept best are scored again.
+- `status` and `stop` read and end the run. `report` writes `report.md` and `trajectory.json`.
+- `borda-open` draws and writes the presentation order of the next Borda round; `borda` records the panel's rankings for that open round.
+
+Exit codes: 0 when the command ran, 1 when the controller refused the step, 4 when the rubric changed after the baseline. A refusal prints its exit code: report the code and stop; do not work around it.
 
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 

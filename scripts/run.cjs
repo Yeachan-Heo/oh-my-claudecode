@@ -1004,6 +1004,12 @@ function accountsNoticePreCheck(targetPath, env = process.env) {
   return String(env.OMC_ACCOUNTS_STATE_DIR ?? '').trim() === '' ? 0 : null;
 }
 
+// The delivery check does nothing while OMC_DELIVERY_CHECK_COMMAND is unset (the hook reads it first): it exits here, before its own node process starts.
+function deliveryCheckPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'delivery-check-hook.mjs') return null;
+  return env.OMC_DELIVERY_CHECK_COMMAND ? null : 0;
+}
+
 function disableOmcPreCheck(targetPath, env = process.env) {
   if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
   const name = basename(targetPath);
@@ -1149,7 +1155,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1218,6 +1224,7 @@ module.exports = {
   resolveGenericChildStdio,
   disableOmcPreCheck,
   accountsNoticePreCheck,
+  deliveryCheckPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

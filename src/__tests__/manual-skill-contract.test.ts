@@ -93,6 +93,19 @@ function relativeLinks(text: string): string[] {
   return [...links].sort();
 }
 
+describe('refine controller switch', () => {
+  const text = readFileSync(join(SKILLS_DIR, 'refine', 'SKILL.md'), 'utf8');
+
+  it('names the OMC_REFINE=1 switch and the manual steps it falls back to', () => {
+    expect(text).toContain('OMC_REFINE=1');
+    expect(text).toContain('Steps 0-4');
+  });
+
+  it('says that an unknown command means the switch is off, not a refusal to report', () => {
+    expect(text).toContain("unknown command 'refine'");
+  });
+});
+
 describe('manual skill contract', () => {
   it('lists manual skills sorted by name, one entry each', () => {
     const names = MANUAL_SKILLS.map((entry) => entry.name);
