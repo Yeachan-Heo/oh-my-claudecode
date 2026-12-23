@@ -3796,7 +3796,7 @@ function offRecordEgressRefusal(data) {
   const tool = offRecordEgressToolName(data?.tool_name ?? data?.toolName);
   if (!OFF_RECORD_EGRESS_TOOLS.has(tool) && !tool.startsWith('hindsight_')) return undefined;
   const sessionId = typeof data?.session_id === 'string' ? data.session_id : typeof data?.sessionId === 'string' ? data.sessionId : '';
-  // A marker that cannot be read leaves the session on record, as a missing marker does: the hook keeps running.
+  // offRecordMarkedSync reports an entry it cannot inspect as present, so only an absent marker lets the call go on. The catch guards a check that throws: then the call goes on and the hook keeps running.
   let marked = false;
   try { marked = offRecordMarkedSync(sessionId); } catch { marked = false; }
   if (!marked) return undefined;

@@ -129,7 +129,9 @@ function isOffRecordSession(sessionId, env = process.env) {
   if (String(env.OMC_OFF_RECORD ?? '').trim() !== '1' || !sessionId) return false;
   const logDir = env.OMC_JEV_LOG_DIR || (userHomeDir(env) ? join(userHomeDir(env), '.omc', 'state', 'jev') : undefined);
   if (!logDir) return false;
-  return fs.existsSync(join(logDir, 'off-record', String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80)));
+  // lstat, as lib/off-record-gate.mjs does: a dangling link is a marker. Only an absent path (ENOENT, or a parent that is not a directory) is on record.
+  const marker = join(logDir, 'off-record', String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80));
+  try { fs.lstatSync(marker); return true; } catch (error) { return error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR'; }
 }
 
 /**

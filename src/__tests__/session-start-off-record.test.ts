@@ -107,7 +107,7 @@ describe('session-start.mjs off-record session', () => {
   }
 
   /** Runs the hook without blocking this process, so the local registry can answer it. */
-  function runSessionStart(env: NodeJS.ProcessEnv): Promise<{ status: number | null; lastLine: string }> {
+  function runSessionStart(env: NodeJS.ProcessEnv, cwd = project): Promise<{ status: number | null; lastLine: string }> {
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [SESSION_START], { env, stdio: ['pipe', 'pipe', 'ignore'] });
       let stdout = '';
@@ -118,7 +118,7 @@ describe('session-start.mjs off-record session', () => {
         const lines = stdout.split(/\r?\n/).filter((line) => line.trim().length > 0);
         resolve({ status, lastLine: lines[lines.length - 1] ?? '' });
       });
-      child.stdin.end(JSON.stringify({ hook_event_name: 'SessionStart', session_id: SESSION, cwd: project, source: 'startup' }));
+      child.stdin.end(JSON.stringify({ hook_event_name: 'SessionStart', session_id: SESSION, cwd, source: 'startup' }));
     });
   }
 
@@ -132,6 +132,18 @@ describe('session-start.mjs off-record session', () => {
       const poll = (): void => {
         if (existsSync(path)) return resolve();
         if (Date.now() > deadline) return reject(new Error(`timed out waiting for ${path}`));
+        setTimeout(poll, 100);
+      };
+      poll();
+    });
+  }
+
+  function waitForRequest(timeoutMs = 15_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    return new Promise((resolve, reject) => {
+      const poll = (): void => {
+        if (registryRequests > 0) return resolve();
+        if (Date.now() > deadline) return reject(new Error('timed out waiting for a registry request'));
         setTimeout(poll, 100);
       };
       poll();
@@ -183,6 +195,31 @@ describe('session-start.mjs off-record session', () => {
     await waitForFile(ghMarker);
     await waitForFile(notifyMarker);
     await waitForFile(replyMarker);
+  }, 30_000);
+
+  it('without a workspace, an off-record session makes no registry request', async () => {
+    // validateCwd walks up from this directory and stops at HOME (the root), so it finds no .git and takes the no-workspace path.
+    markOffRecord();
+    const loose = join(root, 'loose');
+    mkdirSync(loose, { recursive: true });
+
+    const out = await runSessionStart(hookEnv(true), loose);
+    expect(out.status).toBe(0);
+    expect(JSON.parse(out.lastLine).continue).toBe(true);
+
+    await settle();
+    expect(registryRequests).toBe(0);
+  }, 30_000);
+
+  it('control: without a workspace and without the marker the update cache refreshes through the registry', async () => {
+    const loose = join(root, 'loose');
+    mkdirSync(loose, { recursive: true });
+
+    const out = await runSessionStart(hookEnv(true), loose);
+    expect(out.status).toBe(0);
+    expect(JSON.parse(out.lastLine).continue).toBe(true);
+
+    await waitForRequest();
   }, 30_000);
 
   it('control: a marker without the switch changes nothing, so the session runs as before', async () => {

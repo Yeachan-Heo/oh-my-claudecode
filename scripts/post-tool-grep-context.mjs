@@ -69,6 +69,8 @@ function commandWordOf(stage, command) {
   for (let index = 0; index < stage.length; index += 1) {
     const word = wordValue(stage[index], command);
     if (word === 'builtin') continue;
+    // An option after a prefix word (`command -p`, `time -p`, `builtin --`) belongs to that prefix, and the command after it does not run plain.
+    if (index > 0 && word.startsWith('-')) { plain = false; continue; }
     if (!COMMAND_PREFIXES.has(word) && !ASSIGNMENT_WORD.test(word)) return { index, plain };
     plain = false;
   }
@@ -78,7 +80,7 @@ function commandWordOf(stage, command) {
 /**
  * Whether the last command of the last pipeline of a Bash command is grep, rg or ugrep, and the directory it ran in: the
  * session directory moved by every `cd` or `pushd` that came before it as a command of its own. The directory is null when
- * it cannot be told (a `cd` with a variable, `-`, no argument, or one that only runs on a failure or in the background).
+ * it cannot be told (a `cd` with a variable, `-`, no argument, one that only runs on a failure or in the background, or an `eval`).
  * Returns null when the command does not end in a search.
  */
 function searchOf(command, sessionDirectory) {
@@ -100,6 +102,8 @@ function searchOf(command, sessionDirectory) {
     // Only a `cd`, `pushd` or `popd` that is the command of the stage moves the directory; one that is an argument does not.
     const { index, plain } = commandWordOf(stage, command);
     const name = index === -1 ? null : basename(wordValue(stage[index], command));
+    // `eval` runs text that the hook does not read (a quoted `cd src` is one word), so the directory after it cannot be told.
+    if (name === 'eval') directory = null;
     if (MOVE_COMMANDS.has(name)) {
       moved = true;
       // The move is certain only when the shell runs this stage: it starts the command (or follows only `builtin`) and follows `;` or a newline, and ends the same way.
