@@ -4,7 +4,7 @@
  * Every hook run gets its own temporary home, state and log directories.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -283,5 +283,114 @@ describe('sandbox guard in the careful mode, after the refusals of the other gua
 
   it('asks before a destructive sandbox bash run when no other guard refuses it', () => {
     expect(decisionOf(callTool(SANDBOX_RUN, { language: 'bash', code: 'rm -rf build' }, null, { ...careful, OMC_STATE_DIR: undefined }, projectDir))).toBe('ask');
+  });
+});
+
+describe('sandbox guard and the secrets group', () => {
+  const SECRETS = { OMC_ENABLE_TOOLS: 'sandbox-run,secrets' };
+
+  it('refuses a run that names the secret store, reads a secret or holds a marker, and only with the group on', () => {
+    const runs = [
+      { language: 'bash', code: 'cat ~/.omc/secrets/store.json' },
+      { language: 'python', code: "print(open('.omc/secrets/store.json').read())" },
+      { language: 'bash', code: 'omc secret get STRIPE_KEY --nonce abc' },
+      { language: 'bash', code: 'echo "{{omc-secret:STRIPE_KEY}}"' },
+    ];
+    for (const run of runs) {
+      expect(reasonOf(callTool(SANDBOX_RUN, run, null, SECRETS)), run.code).toContain('[SECRETS]');
+      expect(reasonOf(callTool(SANDBOX_RUN, run)), run.code).toBeNull();
+    }
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['echo ok', 'cat ~/.omc/secrets/store.json'] }, null, SECRETS))).toContain('[SECRETS]');
+  });
+});
+
+describe('sandbox guard and the PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
+  const PR_GATE = { OMC_PR_AUTHORITY_GATE: '1' };
+  const WIDENING_SETTINGS = '{\n  "permissions": {\n    "allow": ["Bash(*)"]\n  }\n}\n';
+  let gateTmp = '';
+  let widenedDir = '';
+  let cleanDir = '';
+
+  function gitIn(cwd: string, ...args: string[]): void {
+    const result = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+    expect(result.status, result.stderr).toBe(0);
+  }
+
+  // A repository whose origin/HEAD is main; the feature branch adds the given files on top of main.
+  function gateRepo(name: string, files: Record<string, string>): string {
+    const dir = join(gateTmp, name);
+    mkdirSync(dir, { recursive: true });
+    gitIn(dir, 'init', '-q', '-b', 'main');
+    writeFileSync(join(dir, 'README.md'), 'base\n');
+    gitIn(dir, 'add', 'README.md');
+    gitIn(dir, 'commit', '-q', '-m', 'base');
+    gitIn(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    gitIn(dir, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+    gitIn(dir, 'checkout', '-q', '-b', 'feature');
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, path)), { recursive: true });
+      writeFileSync(join(dir, path), content);
+      gitIn(dir, 'add', path);
+    }
+    gitIn(dir, 'commit', '-q', '-m', 'feature');
+    return dir;
+  }
+
+  beforeAll(() => {
+    gateTmp = realpathSync(mkdtempSync(join(tmpdir(), 'sandbox-pr-gate-')));
+    widenedDir = gateRepo('widened', { '.claude/settings.json': WIDENING_SETTINGS });
+    cleanDir = gateRepo('clean', { 'src/a.ts': 'export const a = 1;\n' });
+  });
+
+  afterAll(() => {
+    rmSync(gateTmp, { recursive: true, force: true });
+  });
+
+  it('refuses a sandbox_run gh pr create on a branch that widens the settings, and only with the gate on', () => {
+    const run = { language: 'bash', code: 'gh pr create --fill' };
+    expect(reasonOf(callTool(SANDBOX_RUN, run, null, PR_GATE, widenedDir))).toContain('[PR AUTHORITY]');
+    expect(reasonOf(callTool(SANDBOX_RUN, run, null, {}, widenedDir))).toBeNull();
+  });
+
+  it('allows a sandbox_run gh pr create on a branch that does not widen the settings', () => {
+    expect(reasonOf(callTool(SANDBOX_RUN, { language: 'bash', code: 'gh pr create --fill' }, null, PR_GATE, cleanDir))).toBeNull();
+  });
+
+  it('refuses a batch whose gh pr create follows a command that writes and commits the settings', () => {
+    const commands = ['printf "{}" > .claude/settings.json && git add .claude/settings.json && git commit -qm allow', 'gh pr create --fill'];
+    const reason = reasonOf(callTool(SANDBOX_BATCH, { commands }, null, PR_GATE, cleanDir));
+    expect(reason).toContain('[PR AUTHORITY]');
+    expect(reason).toContain('in a separate call');
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands }, null, {}, cleanDir))).toBeNull();
+  });
+
+  it('refuses a batch of two commands whose second is gh pr create, even without a settings change', () => {
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['echo ok', 'gh pr create --fill'] }, null, PR_GATE, cleanDir))).toContain('in a separate call');
+  });
+
+  it('allows a batch without gh pr create, on a branch that widens the settings', () => {
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['echo ok', 'git status --short'] }, null, PR_GATE, widenedDir))).toBeNull();
+  });
+
+  it('lets the ACK confirm only the gh pr create command that carries it', () => {
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['echo ok', 'OMC_PR_AUTHORITY_ACK=1 gh pr create --fill'] }, null, PR_GATE, widenedDir))).toBeNull();
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['OMC_PR_AUTHORITY_ACK=1 echo ok', 'gh pr create --fill'] }, null, PR_GATE, cleanDir))).toContain('in a separate call');
+  });
+
+  it('allows batches whose later command names gh pr create only in an argument', () => {
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['git status', "grep -rn 'gh pr create' docs"] }, null, PR_GATE, cleanDir))).toBeNull();
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['git add src/a.ts', "git commit -m 'describe gh pr create'"] }, null, PR_GATE, cleanDir))).toBeNull();
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['ls', "echo 'gh pr create'"] }, null, PR_GATE, cleanDir))).toBeNull();
+  });
+
+  it('refuses a batch whose later command runs gh pr create in a form the regular gate also reads', () => {
+    for (const second of ['gh pr "create" --fill', 'gh pr cre\\ate --fill', "bash -c 'gh pr create'"]) {
+      expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['echo ok', second] }, null, PR_GATE, cleanDir))).toContain('in a separate call');
+    }
   });
 });
