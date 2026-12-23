@@ -65,6 +65,10 @@ describe('processSessionEnd team cleanup (#1632)', () => {
   let tmpDir: string;
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
+  // Production writes the team's state under its team directory when it reserves the team; discovery counts a state-named team only when that directory exists.
+  const makeTeamDir = (teamName: string): void => {
+    fs.mkdirSync(path.join(tmpDir, '.omc', 'state', 'team', teamName), { recursive: true });
+  };
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-session-end-team-cleanup-'));
     previousHome = process.env.HOME;
@@ -90,6 +94,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('records missing team config as preserved instead of deleting ownership evidence', async () => {
     const sessionId = 'pid-1632-missing-config';
+    makeTeamDir('missing-config-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'), JSON.stringify({
@@ -106,6 +111,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('force-shuts down a session-owned runtime-v2 team from session team state', async () => {
     const sessionId = 'pid-1632-v2';
+    makeTeamDir('delivery-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(
@@ -135,6 +141,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('records a preserved runtime-v2 shutdown as incomplete cleanup', async () => {
     const sessionId = 'pid-1632-v2-preserved';
+    makeTeamDir('preserved-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'),
@@ -160,6 +167,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('preserves a current foreign replacement when an ending-session name hint is stale', async () => {
     const sessionId = 'pid-1632-session-a';
+    makeTeamDir('shared-team');
     const foreignSessionId = 'pid-1632-session-b';
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
@@ -186,6 +194,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('preserves session-owned V2 state when its immutable instance identity is missing', async () => {
     const sessionId = 'pid-1632-missing-instance';
+    makeTeamDir('missing-instance-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'), JSON.stringify({
@@ -211,12 +220,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
   it('forwards the captured instance identity when the canonical name is replaced during shutdown', async () => {
     const sessionId = 'pid-1632-captured-instance';
     const teamName = 'replacement-team';
-    const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     const configPath = path.join(tmpDir, '.omc', 'state', 'team', teamName, 'config.json');
-    fs.mkdirSync(teamSessionDir, { recursive: true });
-    fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'), JSON.stringify({
-      active: true, session_id: sessionId, team_name: teamName, current_phase: 'team-exec',
-    }), 'utf-8');
     teamCleanupMocks.teamReadConfig.mockResolvedValue({
       instance_id: INSTANCE_A,
       leader_session_id: sessionId,
@@ -240,7 +244,8 @@ describe('processSessionEnd team cleanup (#1632)', () => {
       return { outcome: 'cleaned' };
     });
 
-    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId)).resolves.toEqual({
+    // The name arrives as the captured initial team name (worker.ts passes it), so discovery does not read the config first.
+    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId, [teamName])).resolves.toEqual({
       attempted: [teamName],
       cleaned: [teamName],
       failed: [],
@@ -263,6 +268,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('preserves a legacy runtime team referenced by the ending session', async () => {
     const sessionId = 'pid-1632-legacy';
+    makeTeamDir('legacy-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(
@@ -288,6 +294,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('preserves a legacy runtime team even when the old shutdown path would report success', async () => {
     const sessionId = 'pid-1632-legacy-failed';
+    makeTeamDir('legacy-failed-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'), JSON.stringify({
@@ -375,6 +382,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('authorizes cleanup from config.leader_session_id even when the manifest still stores a tmux target', async () => {
     const sessionId = 'pid-1632-claude-owner';
+    makeTeamDir('tmux-projected-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(
@@ -459,6 +467,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
 
   it('does not treat a tmux session name as Claude-session ownership', async () => {
     const sessionId = 'pid-1632-tmux-is-not-owner';
+    makeTeamDir('tmux-named-team');
     const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
     fs.mkdirSync(teamSessionDir, { recursive: true });
     fs.writeFileSync(
@@ -483,6 +492,21 @@ describe('processSessionEnd team cleanup (#1632)', () => {
       cleaned: [],
       failed: [{ teamName: 'tmux-named-team', error: 'team-shutdown-preserved:session_owner_missing' }],
     });
+    expect(teamCleanupMocks.shutdownTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('a team named in session state without its team directory yields no cleanup result', async () => {
+    const sessionId = 'pid-1632-named-without-dir';
+    const teamSessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);
+    fs.mkdirSync(teamSessionDir, { recursive: true });
+    fs.writeFileSync(path.join(teamSessionDir, 'team-state.json'), JSON.stringify({
+      active: true, session_id: sessionId, team_name: 'ghost-team', current_phase: 'team-exec',
+    }), 'utf-8');
+
+    await expect(cleanupSessionOwnedTeams(tmpDir, sessionId)).resolves.toEqual({
+      attempted: [], cleaned: [], failed: [],
+    });
+    expect(teamCleanupMocks.teamReadConfig).not.toHaveBeenCalled();
     expect(teamCleanupMocks.shutdownTeamV2).not.toHaveBeenCalled();
   });
 });

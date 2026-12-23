@@ -764,8 +764,8 @@ async function scanSessionOwnedTeams(directory: string, sessionId: string): Prom
     ? extractTeamNameFromState(teamState)
     : null;
   const teamRoot = path.join(getOmcRoot(directory), 'state', 'team');
-  // The mode state may name a team that no longer exists (a native /team leaves such state): it counts only with a config or a manifest on disk.
-  if (stateTeamName && (fs.existsSync(path.join(teamRoot, stateTeamName, 'config.json')) || fs.existsSync(path.join(teamRoot, stateTeamName, 'manifest.json')))) {
+  // The mode state may name a team that no longer exists (a native /team leaves such state): it counts only when its team directory is on disk, as production creates it.
+  if (stateTeamName && fs.statSync(path.join(teamRoot, stateTeamName), { throwIfNoEntry: false })?.isDirectory()) {
     teamNames.add(stateTeamName);
   }
   if (!fs.existsSync(teamRoot)) {
