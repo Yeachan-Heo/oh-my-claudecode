@@ -331,7 +331,7 @@ describe('team leader handover on /clear and /resume', () => {
       handoverMocks.beforeRebind = null;
     }
     expect(readConfig().leader_session_id).toBe(NEW_SESSION);
-    expect(JSON.parse(fs.readFileSync(markerPath(), 'utf8')).session_ids).toEqual([laterSession]);
+    expect(JSON.parse(fs.readFileSync(markerPath(), 'utf8')).sessions.map((end: { session_id: string }) => end.session_id)).toEqual([laterSession]);
   });
 
   it('a team led by a session the left-over marker does not name is waited for until that end is recorded', async () => {
