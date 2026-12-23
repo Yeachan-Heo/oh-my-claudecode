@@ -5,9 +5,11 @@ import { join } from "node:path";
 import {
   presenceGateEnabled,
   presenceHint,
+  presenceHintCheck,
   presenceProfileForState,
   presenceSkipEvents,
   readPresence,
+  runPresenceCommand,
   type PresenceCommandRunner,
 } from "../presence.js";
 
@@ -129,7 +131,42 @@ describe("readPresence", () => {
       idleSeconds: 45,
       source: "xprintidle",
     });
-    expect(run).toHaveBeenCalledWith("helper", ["--idle"], expect.anything());
+    expect(run).toHaveBeenCalledWith("helper", ["--idle"], expect.objectContaining({ timeoutMs: 2000 }));
+  });
+});
+
+describe("presence reading budget and record", () => {
+  it("gives a source no more than the time left in the shared budget", async () => {
+    const run = vi.fn<PresenceCommandRunner>(async () => "3\n");
+    await readPresence({ env: { OMC_PRESENCE_CMD: "helper" }, platform: LINUX, run, budgetMs: 1000 });
+    const options = run.mock.calls[0][2];
+    expect(options.timeoutMs).toBeGreaterThan(0);
+    expect(options.timeoutMs).toBeLessThanOrEqual(1000);
+  });
+
+  it("rejects a command that outlives its timeout", async () => {
+    await expect(
+      runPresenceCommand(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { timeoutMs: 200, env: process.env }),
+    ).rejects.toThrow();
+  });
+
+  it("records a reading that gives no line, so the reuse window starts at this prompt", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "omc-presence-record-"));
+    const file = join(stateDir, "presence-s1.json");
+    writeFileSync(file, JSON.stringify({ state: "away", readAtMs: 0 }));
+    const nowMs = 1_000_000;
+
+    const { line } = await presenceHintCheck({
+      stateDir,
+      sessionId: "s1",
+      env: { OMC_PRESENCE_HINT: "1", OMC_PRESENCE_CMD: "echo 900" },
+      platform: LINUX,
+      nowMs,
+    });
+
+    expect(line).toBe("");
+    expect(JSON.parse(readFileSync(file, "utf-8")).readAtMs).toBe(nowMs);
+    rmSync(stateDir, { recursive: true, force: true });
   });
 });
 

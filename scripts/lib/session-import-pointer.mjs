@@ -9,7 +9,7 @@
  * symlink) with the recorded sha256. Any other marker is removed, because it could not be shown safely.
  */
 import { createHash } from 'crypto';
-import { existsSync, lstatSync, readFileSync, unlinkSync } from 'fs';
+import { lstatSync, readFileSync, unlinkSync } from 'fs';
 import { join } from 'path';
 
 export const PENDING_IMPORT_FILE = 'pending.json';
@@ -30,10 +30,10 @@ export function documentSha256(bytes) {
 }
 
 /** The document path a marker names, or null when the marker is not a fresh, intact queue entry. */
-function queuedDocumentPath(importsDir, pendingPath, nowMs) {
+function queuedDocumentPath(importsDir, raw, nowMs) {
   let marker;
   try {
-    marker = JSON.parse(readFileSync(pendingPath, 'utf8'));
+    marker = JSON.parse(raw);
   } catch {
     return null;
   }
@@ -58,18 +58,30 @@ function queuedDocumentPath(importsDir, pendingPath, nowMs) {
  */
 export function readPendingImport(importsDir, nowMs = Date.now()) {
   const pendingPath = join(importsDir, PENDING_IMPORT_FILE);
-  if (!existsSync(pendingPath)) return null;
-  const documentPath = queuedDocumentPath(importsDir, pendingPath, nowMs);
-  if (documentPath === null) {
+  let raw;
+  try {
+    raw = readFileSync(pendingPath, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
     clearPendingImport(pendingPath);
     return null;
   }
-  return { pendingPath, documentPath };
+  const markerSha256 = documentSha256(raw);
+  const documentPath = queuedDocumentPath(importsDir, raw, nowMs);
+  if (documentPath === null) {
+    clearPendingImport(pendingPath, markerSha256);
+    return null;
+  }
+  return { pendingPath, documentPath, markerSha256 };
 }
 
-/** Remove the marker. Best effort: a marker that cannot be removed is checked again at the next start. */
-export function clearPendingImport(pendingPath) {
+/**
+ * Remove the marker, best effort. With `expectedMarkerSha256`, remove it only when it still holds the generation that
+ * was read, so a marker queued by another session in the meantime is left for the next start.
+ */
+export function clearPendingImport(pendingPath, expectedMarkerSha256) {
   try {
+    if (expectedMarkerSha256 !== undefined && documentSha256(readFileSync(pendingPath, 'utf8')) !== expectedMarkerSha256) return;
     unlinkSync(pendingPath);
   } catch {
     // Left for the next start.

@@ -2,8 +2,6 @@
  * Shared types for Oh-My-ClaudeCode
  */
 
-import type { BuiltinAgentType, CustomProviderName } from "../team/providers.js";
-
 export type ModelType = "sonnet" | "opus" | "haiku" | "fable" | "inherit";
 
 export interface AgentConfig {
@@ -20,7 +18,13 @@ export interface AgentConfig {
 
 export type AutopilotExecutionBackend = "team" | "solo";
 export type AutopilotPlanningMode = "ralplan" | "direct" | false;
-export type AutopilotTeamAgentType = TeamRoleProvider;
+export type AutopilotTeamAgentType =
+  | "claude"
+  | "codex"
+  | "gemini"
+  | "grok"
+  | "cursor"
+  | "antigravity";
 
 /** Built-in stages admitted by version 1 named autopilot workflows. */
 export type AutopilotWorkflowStage = "ralplan" | "execution" | "ralph" | "qa";
@@ -224,6 +228,8 @@ export interface PluginConfig {
     maxFiles?: number;
     /** Maximum directory depth to scan. Default: 4 */
     maxDepth?: number;
+    /** Leave symbolic links out of the map instead of following them. Default: false */
+    skipSymlinks?: boolean;
   };
 
   // Guards configuration (factcheck + sentinel) (issue #1155)
@@ -486,7 +492,7 @@ export const CANONICAL_TEAM_ROLES = [
 export type CanonicalTeamRole = typeof CANONICAL_TEAM_ROLES[number];
 
 /** Provider for /team role routing. */
-export type TeamRoleProvider = BuiltinAgentType | CustomProviderName;
+export type TeamRoleProvider = 'claude' | 'codex' | 'gemini' | 'grok' | 'cursor' | 'antigravity';
 
 /** Tier name accepted in role-assignment `model` field. */
 export type TeamRoleTier = 'HIGH' | 'MEDIUM' | 'LOW';
@@ -552,7 +558,7 @@ export interface TeamOpsConfig {
 }
 
 /** Environment variable that points a CLI provider at its home directory, per provider. Only these providers accept a role `account`. */
-export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<BuiltinAgentType, string>> = {
+export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<TeamRoleProvider, string>> = {
   codex: 'CODEX_HOME',
 };
 
@@ -566,36 +572,13 @@ export interface TeamCliAccount {
   key: { dir: string };
 }
 
-/** One user-defined CLI provider in `team.customProviders`, keyed by provider name. */
-export interface TeamCustomProviderConfig {
-  /** Bare executable name resolved on PATH. */
-  binary: string;
-  installInstructions?: string;
-  /** Arguments placed before the model, effort and prompt flags. */
-  launchArgs?: string[];
-  modelFlag?: string;
-  effortFlag?: string;
-  promptModeFlag?: string;
-  supportsPromptMode?: boolean;
-  /** `jsonl-last-message`: the last assistant message is read from JSON lines, as the codex parser does. */
-  outputFormat?: 'text' | 'jsonl-last-message';
-}
-
 /** `team` config block in PluginConfig. */
 export interface TeamConfigBlock {
   ops?: TeamOpsConfig;
   accounts?: TeamCliAccount[];
-  customProviders?: Record<string, TeamCustomProviderConfig>;
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };
-}
-
-/** CLI home of a role's worker: the variable and the directory of the account that the role uses. */
-export interface CliHome {
-  account: string;
-  variable: string;
-  dir: string;
 }
 
 /**
@@ -608,6 +591,13 @@ export interface ModelProfileConfig {
   routing?: { tierModels?: NonNullable<PluginConfig['routing']>['tierModels'] };
   agents?: PluginConfig['agents'];
   team?: { roleRouting?: TeamConfigBlock['roleRouting'] };
+}
+
+/** CLI home of a role's worker: the variable and the directory of the account that the role uses. */
+export interface CliHome {
+  account: string;
+  variable: string;
+  dir: string;
 }
 
 /** Concrete resolved per-role assignment stored in `TeamConfig.resolved_routing`. */

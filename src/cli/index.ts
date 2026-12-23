@@ -48,6 +48,7 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { connectorsCommand } from './commands/connectors.js';
 import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
 import { serveCommand } from './commands/serve.js';
@@ -81,6 +82,9 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { publicCheckCommand } from './commands/public-check.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
+import { captureTerminalCommand } from './commands/capture-terminal.js';
+import { sessionImportCommand } from './commands/session-import.js';
 import {
   backupCompareCommand,
   backupExportCommand,
@@ -88,9 +92,6 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
-import { captureTerminalCommand } from './commands/capture-terminal.js';
-import { sessionImportCommand } from './commands/session-import.js';
-import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { instructionsCommand } from './commands/instructions.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
@@ -108,16 +109,17 @@ import {
   sessionRestoreCommand,
 } from './commands/session-archive.js';
 import { annotateRenderCommand } from './commands/annotate.js';
+import { sessionStuckCommand } from './commands/session-stuck.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from './commands/operate.js';
 import { OPERATE_DEFAULTS } from '../operate/state.js';
 import { teamCommand } from './commands/team.js';
+import { stackCommand } from './commands/stack.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
-import { effectResolveCommand } from './commands/effect.js';
-import { getOmcRoot } from '../lib/worktree-paths.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { skillCuratorCommand } from './commands/skill-curator.js';
@@ -128,16 +130,18 @@ import {
   teleportListCommand,
   teleportRemoveCommand
 } from './commands/teleport.js';
+import { integrationBranchCommand } from './commands/integration-branch.js';
 
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
 import { describeActiveModelProfile, runModelProfileCommand } from './model-profile.js';
 import { interopCommand } from './interop.js';
-import { registerVoiceCommand } from './commands/voice.js';
 import { askCommand, ASK_USAGE } from './ask.js';
 import { asideCommand } from './aside.js';
+import { adaptCommand, ADAPT_OPS, ADAPT_TARGETS } from './commands/adapt.js';
 import { graphCommand } from './graph.js';
+import { semanticIndexCommand } from './semantic-index.js';
 import { checkpointCommand } from './checkpoint.js';
 import { sandboxCommand } from './sandbox.js';
 import { undoCommand } from './undo.js';
@@ -145,19 +149,23 @@ import { lookoutCommand } from './lookout.js';
 import { mcpFilterCommand } from './mcp-filter.js';
 import { intakeCommand } from './commands/intake.js';
 import { rtkCheckCommand } from './commands/rtk-check.js';
+import { fleetCommand } from './commands/fleet.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
-import { fleetCommand } from './commands/fleet.js';
+import { repoRecapCommand } from './commands/repo-recap.js';
 import { factoryCommand } from './commands/factory.js';
 import { observeCommand } from './commands/observe.js';
 import { sshCommand } from './commands/ssh.js';
 import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { mcpCommand } from './commands/mcp-registry.js';
+import { remoteCommand } from './commands/remote.js';
+import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { channelCommand } from './commands/channel.js';
 import { commitmentsCommand } from './commands/commitments.js';
+import { profileCommand } from './commands/profile.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -267,14 +275,21 @@ Examples:
   $ omc --notify false                 Launch without CCNotifier events
   $ omc launch                         Explicit launch subcommand (same as bare omc)
   $ omc launch --madmax                Explicit launch with flags
+  $ omc launch --profile work          Launch with the work profile for this launch only
 
 Options:
   --notify <bool>   Enable/disable CCNotifier events. false sets OMC_NOTIFY=0
                     and suppresses all stop/session-start/session-idle notifications.
                     Default: true
+  --profile <name>, -P <name>
+                    Use the omc profile's config directory for this launch. Without it,
+                    the sticky profile from omc profile use applies; without that, the
+                    default Claude config directory. A sticky profile that no longer exists
+                    stops the launch (fix it with omc profile use <name>).
 
 Environment:
   OMC_NOTIFY=0              Suppress all notifications (set by --notify false)
+  OMC_PROFILES_DIR=<dir>    Root of the omc profiles (default: $XDG_CONFIG_HOME/claude-omc/profiles)
 `)
   .action(async (args: string[]) => {
     await launchCommand(args);
@@ -294,8 +309,6 @@ Requirements:
   .action(async () => {
     await interopCommand();
   });
-
-registerVoiceCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)
@@ -320,7 +333,22 @@ program
   .action(async (args: string[]) => {
     process.exitCode = await asideCommand(args || []);
   });
+/**
+ * Adapt command - Read adapter evidence (herdr, openclaw)
+ */
+program
+  .command('adapt <target> <op>')
+  .description(`Read adapter evidence: <target> ${ADAPT_TARGETS.join('|')}, <op> ${ADAPT_OPS.join('|')}`)
+  .option('--json', 'Print JSON')
+  .action(async (target: string, op: string, options: { json?: boolean }) => {
+    process.exitCode = await adaptCommand(target, op, options);
+  });
 
+
+/**
+ * Connectors command - read-only source routing (behind OMC_CONNECTORS=1)
+ */
+program.addCommand(connectorsCommand());
 // Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
 const docsCmd = program
   .command('docs')
@@ -1065,6 +1093,9 @@ Examples:
       process.exit(1);
     }
     console.log(chalk.green(`\u2713 Update telemetry ${action === 'on' ? 'enabled' : 'disabled'}`));
+    if (action === 'on' && process.env.OMC_DISABLE_TELEMETRY === '1') {
+      console.log('  OMC_DISABLE_TELEMETRY=1 keeps it off in this environment.');
+    }
   });
 
 /**
@@ -1416,6 +1447,11 @@ annotateCmd
     });
     if (code !== 0) process.exit(code);
   });
+// Opt-in: the integration-branch command stays unregistered unless OMC_INTEGRATION_BRANCH=1.
+if (process.env.OMC_INTEGRATION_BRANCH === '1') {
+  program.addCommand(integrationBranchCommand());
+}
+
 
 /**
  * Session command - Search prior local session history
@@ -1430,7 +1466,9 @@ Examples:
   $ omc session search notify-hook --since 7d
   $ omc session search provider-routing --project all --json
   $ omc session friction report --since 24h
-  $ omc session friction report --json`);
+  $ omc session friction report --json
+  $ omc session stuck 4242
+  $ omc session stuck "no output for 10 minutes"`);
 
 sessionCmd
   .command('search <query>')
@@ -1637,6 +1675,14 @@ sessionCmd
   .action(async (id: string, options) => {
     const code = await sessionGradesCommand(id, { json: options.json, workingDirectory: process.cwd() });
     if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('stuck [target]')
+  .description('Diagnose stuck Claude Code sessions (read-only: never signals a process)')
+  .action(async (target: string | undefined) => {
+    const exitCode = await sessionStuckCommand(target);
+    if (exitCode !== 0) process.exit(exitCode);
   });
 
 /**
@@ -1857,8 +1903,9 @@ finalizeCmd
   .command('require')
   .description('Arm the completion gate for a session (default: CLAUDE_CODE_SESSION_ID)')
   .option('--session <id>', 'session id to arm')
+  .option('--json', 'print the armed session as one JSON line')
   .action((options) => {
-    process.exitCode = finalizeRequire({ cwd: process.cwd(), session: options.session });
+    process.exitCode = finalizeRequire({ cwd: process.cwd(), session: options.session, json: options.json });
   });
 
 finalizeCmd
@@ -2287,11 +2334,14 @@ const planCmd = program
   .description('Plan attestation: record the approved text of a plan file');
 
 planCmd
-  .command('attest <file>')
+  .command('attest [file]')
   .description('Attest the current text of a plan file (a local record, not a human approval)')
   .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
-  .action((file: string, options: { checkboxOnly?: boolean }) => {
-    planAttestCommand(file, options);
+  .option('--show', 'Print the attested hash and the status of the plan (default plan when no file)')
+  .option('--clear', 'Remove the attested version of the plan')
+  .option('--target <selector>', 'Plan selector: root (legacy brief) or a plan id; default is the only PRD')
+  .action((file: string | undefined, options: { checkboxOnly?: boolean; show?: boolean; clear?: boolean; target?: string }) => {
+    planAttestCommand({ ...options, file });
   });
 
 program
@@ -2644,7 +2694,7 @@ program
   .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
   .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
   .option('--json', 'Print the lists as JSON')
-  .option('--since <n>', 'events tail: the checkpoint to read after (default 0)')
+  .option('--since <n>', 'events tail and export: the checkpoint to read after (default 0)')
   .option('--limit <n>', 'events tail: at most this many records per read (1 to 10000, default 1000)')
   .option('--follow', 'events tail: keep printing new records every second')
   .option('--exit-on-stdin-eof', 'events tail with --follow: stop when stdin closes')
@@ -2663,6 +2713,20 @@ program
     });
     if (result.stdout !== '') console.log(result.stdout);
     if (result.stderr) console.error(result.stderr);
+    process.exitCode = result.code;
+  });
+
+const computerCmd = program
+  .command('computer')
+  .description('Computer use over the qwen-cua-driver server (opt-in: OMC_COMPUTER=1)');
+
+computerCmd
+  .command('doctor')
+  .description('Check that this host can run computer use (on Linux: that DISPLAY is set)')
+  .action(async () => {
+    const { computerDoctorCommand } = await import('./commands/computer.js');
+    const result = computerDoctorCommand();
+    console.log(result.stdout);
     process.exitCode = result.code;
   });
 
@@ -2724,6 +2788,20 @@ program
   .action(async (subcommand: string | undefined, args: string[] | undefined) => {
     const { deckCommand } = await import('./commands/deck.js');
     process.exitCode = await deckCommand(subcommand, args ?? []);
+  });
+
+/**
+ * Stack command - read-only classification of a dependent PR-stack layer (OMC_TEAM_STACK_BASE=1)
+ */
+program
+  .command('stack')
+  .description('Inspect a dependent PR-stack layer')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'stack subcommand arguments')
+  .action(async (args: string[]) => {
+    await stackCommand(args);
   });
 
 /**
@@ -2866,25 +2944,18 @@ program
   });
 
 /**
- * Provider effects: the owner settles an effect that the provider did not confirm (outcome_unknown).
+ * Extragoal command - External review gate: a reviewer from another model family judges the branch diff
  */
-const effectCmd = program
-  .command('effect')
-  .description('Settle provider effects that the provider did not confirm');
-
-effectCmd
-  .command('resolve <effect_id>')
-  .description('Record the owner decision for an unconfirmed effect; run from a terminal')
-  .option('--accepted', 'The effect was performed')
-  .option('--rejected', 'The effect was not performed')
-  .action((effectId: string, options: { accepted?: boolean; rejected?: boolean }) => {
-    const flags = [options.accepted ? '--accepted' : '', options.rejected ? '--rejected' : ''].filter(Boolean);
-    const result = effectResolveCommand([effectId, ...flags], {
-      stateDir: join(getOmcRoot(process.cwd()), 'state'),
-      stdinIsTTY: process.stdin.isTTY === true,
-    });
-    console.log(result.message);
-    process.exitCode = result.exitCode;
+program
+  .command('extragoal')
+  .description('External review gate for a finished branch (see omc extragoal help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'extragoal subcommand arguments')
+  .addHelpText('after', `\n${EXTRAGOAL_HELP}`)
+  .action(async (args: string[]) => {
+    await extragoalCommand(args);
   });
 
 /**
@@ -2934,6 +3005,7 @@ program
  * Graph command - Execute sealed graph descriptors (graph runtime v2)
  */
 program.addCommand(graphCommand());
+program.addCommand(semanticIndexCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(sandboxCommand());
 program.addCommand(undoCommand());
@@ -2941,14 +3013,16 @@ program.addCommand(lookoutCommand());
 program.addCommand(mcpFilterCommand());
 program.addCommand(intakeCommand());
 program.addCommand(rtkCheckCommand());
+program.addCommand(fleetCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
-program.addCommand(fleetCommand());
+program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
 program.addCommand(egressTunnelCommand());
 program.addCommand(mcpCommand());
 program.addCommand(instructionsCommand());
+program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(advisorCommand());
@@ -2959,6 +3033,8 @@ program.addCommand(channelCommand());
 program.addCommand(serveCommand());
 program.addCommand(observeCommand());
 program.addCommand(commitmentsCommand());
+program.addCommand(remoteCommand());
+program.addCommand(profileCommand());
 
 /**
  * Returns the fully-configured commander program.

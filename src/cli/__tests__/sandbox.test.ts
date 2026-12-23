@@ -3,7 +3,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createLocalWorktreeProvider } from '../../features/sandbox/local-worktree.js';
+import type { SandboxProvider } from '../../features/sandbox/spi.js';
+import { SandboxError } from '../../features/sandbox/spi.js';
 import { sandboxCommand } from '../sandbox.js';
+
+// The provider is the real one unless a test queues a stub for the next call.
+vi.mock('../../features/sandbox/local-worktree.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../features/sandbox/local-worktree.js')>();
+  return { ...actual, createLocalWorktreeProvider: vi.fn(actual.createLocalWorktreeProvider) };
+});
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -156,6 +165,29 @@ describe('omc sandbox', () => {
       process.chdir(previousCwd);
       rmSync(workspace, { recursive: true, force: true });
     }
+  });
+
+  it('prints control characters from an error message and from a listed location as escapes, not raw', async () => {
+    const hostile = '\x1b]0;owned\x07';
+    vi.mocked(createLocalWorktreeProvider).mockReturnValueOnce({
+      fork: () => {
+        throw new SandboxError('snapshot_not_found', `unknown snapshot "${hostile}"`);
+      },
+    } as unknown as SandboxProvider);
+    await run('fork', 'ffffffffffff');
+    expect(errors.join('\n')).toContain('\\x1b]0;owned\\x07');
+    expect(errors.join('\n')).not.toContain('\x1b]0;');
+    expect(process.exitCode).toBe(1);
+
+    vi.mocked(createLocalWorktreeProvider).mockReturnValueOnce({
+      list: () => ({
+        snapshots: [],
+        branches: [{ branch_isolation_id: 'aaaaaaaaaaaa', snapshot_id: 'bbbbbbbbbbbb', provider_id: 'local_worktree', location: `/repo/${hostile}` }],
+      }),
+    } as unknown as SandboxProvider);
+    await run('list');
+    expect(logs.join('\n')).toContain('\\x1b]0;owned\\x07');
+    expect(logs.join('\n')).not.toContain('\x1b]0;');
   });
 
   it.skipIf(Boolean(process.versions.bun))('is registered in the omc program and runs through it', async () => {

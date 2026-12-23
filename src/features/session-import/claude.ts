@@ -12,6 +12,81 @@ import { SessionImportError, type ParsedImport } from './types.js';
 const LISTED_CONVERSATIONS_MAX = 20;
 const LISTED_TEXT_MAX_CHARS = 80;
 
+interface ClaudeTranscriptLine {
+  recordNumber: number;
+  line: string;
+  record: Record<string, unknown> | undefined;
+}
+
+/**
+ * The `uuid` values on the active branch of a Claude Code transcript: the chain from the last user or assistant record
+ * back through `parentUuid`, or through `logicalParentUuid` at a compaction boundary. Fork and rewind records that were left
+ * in the file are not on that chain. A link to a record missing from the file (a damaged line) continues from the nearest
+ * earlier turn. Returns null for a transcript with no parent links, where every record is read in file order.
+ */
+function activeTranscriptUuids(records: Record<string, unknown>[]): Set<string> | null {
+  const indexByUuid = new Map<string, number>();
+  let hasParentLink = false;
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index]!;
+    if (typeof record.uuid === 'string' && record.uuid) indexByUuid.set(record.uuid, index);
+    if (typeof record.parentUuid === 'string' && record.parentUuid) hasParentLink = true;
+  }
+  if (!hasParentLink) return null;
+  let leaf: number | undefined;
+  for (let index = records.length - 1; index >= 0; index--) {
+    if (isConversationTurn(records[index]!)) {
+      leaf = index;
+      break;
+    }
+  }
+  if (leaf === undefined) return null;
+  const chain = new Set<string>();
+  let current: number | undefined = leaf;
+  while (current !== undefined) {
+    const record = records[current]!;
+    chain.add(record.uuid as string);
+    const parent = parentLinkOf(record);
+    if (parent === undefined) break;
+    const parentIndex = indexByUuid.get(parent);
+    current = parentIndex !== undefined && !chain.has(parent) ? parentIndex : nearestEarlierTurn(records, current, chain);
+  }
+  return chain;
+}
+
+/** A conversation turn: a user or assistant record with a uuid, outside sidechains and meta entries. */
+function isConversationTurn(record: Record<string, unknown>): boolean {
+  return (
+    (record.type === 'user' || record.type === 'assistant') &&
+    typeof record.uuid === 'string' &&
+    record.uuid !== '' &&
+    record.isMeta !== true &&
+    record.isSidechain !== true
+  );
+}
+
+/**
+ * The uuid a record links to: `parentUuid`, or for a compaction boundary (`parentUuid: null`) the `logicalParentUuid` it
+ * replaced. Undefined for a root record.
+ */
+function parentLinkOf(record: Record<string, unknown>): string | undefined {
+  if (typeof record.parentUuid === 'string' && record.parentUuid) return record.parentUuid;
+  if (typeof record.logicalParentUuid === 'string' && record.logicalParentUuid) return record.logicalParentUuid;
+  return undefined;
+}
+
+/**
+ * The nearest conversation turn before `index` in file order that is not on the chain yet. It is where the chain continues
+ * when a link points at a record that is not in the file, so the history before the damaged line is kept.
+ */
+function nearestEarlierTurn(records: Record<string, unknown>[], index: number, chain: Set<string>): number | undefined {
+  for (let earlier = index - 1; earlier >= 0; earlier--) {
+    const record = records[earlier]!;
+    if (isConversationTurn(record) && !chain.has(record.uuid as string)) return earlier;
+  }
+  return undefined;
+}
+
 /** Parse a Claude Code session transcript (JSONL). */
 export function parseClaudeCodeTranscript(text: string): ParsedImport {
   const builder = new ConversationBuilder();
@@ -20,18 +95,29 @@ export function parseClaudeCodeTranscript(text: string): ParsedImport {
   let cwd: string | undefined;
 
   const lines = text.split('\n');
+  const entries: ClaudeTranscriptLine[] = [];
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]!.trim();
     if (line.length === 0) continue;
     const recordNumber = index + 1;
-    let record: unknown;
+    let parsed: unknown;
     try {
-      record = JSON.parse(line);
+      parsed = JSON.parse(line);
     } catch {
-      builder.quarantineRecord(recordNumber, line, 'invalid_json');
-      continue;
+      parsed = undefined;
     }
-    if (!isRecord(record) || typeof record.type !== 'string') {
+    entries.push({
+      recordNumber,
+      line,
+      record: isRecord(parsed) && typeof parsed.type === 'string' ? parsed : undefined,
+    });
+  }
+  const activeUuids = activeTranscriptUuids(
+    entries.map((entry) => entry.record).filter((record): record is Record<string, unknown> => record !== undefined),
+  );
+
+  for (const { recordNumber, line, record } of entries) {
+    if (!record) {
       builder.quarantineRecord(recordNumber, line, 'invalid_json');
       continue;
     }
@@ -51,8 +137,12 @@ export function parseClaudeCodeTranscript(text: string): ParsedImport {
           break;
         }
         builder.mapped++;
-        // Sidechain and meta entries are command or subagent bookkeeping, not this conversation.
+        // Sidechain and meta entries are command or subagent bookkeeping, not this conversation, and a fork or rewind
+        // leaves abandoned branches in the file: only the active parent chain is conversation.
         if (record.isMeta === true || record.isSidechain === true) break;
+        if (activeUuids && (typeof record.uuid !== 'string' || !activeUuids.has(record.uuid))) break;
+        // A compaction summary restates the history before its boundary. When that history is in the file, it is a repeat.
+        if (record.isCompactSummary === true && builder.messages.length > 0) break;
         const visible = extractTranscriptTexts(record, { visibleTextOnly: true }).join('\n\n');
         if (visible.trim()) builder.pushMessage(record.type, visible);
         break;

@@ -88,6 +88,7 @@ describe('coordinator gate hooks (settings-file hooks)', () => {
     expect(badMode.status).toBe(0);
     expect(eventsOf('hook-empty-key')).toEqual([]);
     expect(eventsOf('hook-badmode-key')).toEqual([]);
+    expect(eventsOf('x')).toEqual([]);
   });
 });
 
@@ -127,6 +128,16 @@ describe('Stop and session end writers', () => {
     spawnSync(process.execPath, [PERSISTENT], { input: stopInput('sess-reentry', { stop_hook_active: true }), env: hookEnv({ OMC_COORDINATOR_SESSION_KEY: key }), encoding: 'utf8', timeout: 120_000 });
     expect(eventsOf(key)).toEqual([expect.objectContaining({ type: 'turn_completed', session_id: 'sess-reentry' })]);
   });
+
+  it('a headless claude that inherits the key (another session id, never registered) writes no turn_completed', () => {
+    const key = 'turn-key-child';
+    spawnSync(process.execPath, [GATE, 'register'], { input: JSON.stringify({ session_id: 'sess-parent', cwd: project, hook_event_name: 'SessionStart' }), env: hookEnv({ OMC_COORDINATOR_SESSION_KEY: key }), encoding: 'utf8' });
+    spawnSync(process.execPath, [PERSISTENT], { input: stopInput('sess-child'), env: hookEnv({ OMC_COORDINATOR_SESSION_KEY: key }), encoding: 'utf8', timeout: 120_000 });
+    expect(eventsOf(key).map((event) => event.type)).toEqual(['session_registered']);
+    spawnSync(process.execPath, [PERSISTENT], { input: stopInput('sess-parent'), env: hookEnv({ OMC_COORDINATOR_SESSION_KEY: key }), encoding: 'utf8', timeout: 120_000 });
+    // The turn row carries the working directory of the session, for the artifact reader.
+    expect(eventsOf(key).at(-1)).toEqual(expect.objectContaining({ type: 'turn_completed', session_id: 'sess-parent', cwd: project }));
+  }, 240_000);
 
   it('a session end writes session_ended for the same key', () => {
     const key = 'end-key-1';

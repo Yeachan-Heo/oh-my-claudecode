@@ -33,6 +33,62 @@ describe('maskEntry (preview)', () => {
   });
 });
 
+describe('maskEntry (preview): other schemes and flag forms', () => {
+  it('strips the userinfo of a connection string in any scheme, not only http', () => {
+    const masked = maskEntry({ command: 'npx', args: ['server-postgres', 'postgresql://user:pw-secret@host/db'] });
+    expect(masked.args).toEqual(['server-postgres', 'postgresql://host/db']);
+  });
+
+  it('masks the url of a --flag=url form, the secret value of --env=KEY=value, and a --key or --pat value', () => {
+    const masked = maskEntry({
+      command: 'x',
+      args: ['--db-url=postgres://u:pw-secret@h/db', '--env=API_KEY=sekret-value', '--key', 'key-value', '--pat', 'pat-value', '--path', '/work'],
+    });
+    expect(JSON.stringify(masked.args)).not.toMatch(/pw-secret|sekret-value|key-value|pat-value/);
+    expect(masked.args).toContain('--env=API_KEY=***');
+    expect(masked.args).toContain('--path');
+    expect(masked.args).toContain('/work');
+  });
+});
+
+describe('maskEntry (preview): every secret form, and ordinary arguments', () => {
+  const SECRET = ['S3cr3t', 'value'].join('-');
+  const secretForms: Array<[string, string[]]> = [
+    ['-e PGPASSWORD=', ['-e', `PGPASSWORD=${SECRET}`]],
+    ['NGROK_AUTHTOKEN=', ['-e', `NGROK_AUTHTOKEN=${SECRET}`]],
+    ['--authToken X', ['--authToken', SECRET]],
+    ['--accessToken=X', [`--accessToken=${SECRET}`]],
+    ['--apiToken X', ['--apiToken', SECRET]],
+    ['--clientSecret X', ['--clientSecret', SECRET]],
+    ['--secretKey X', ['--secretKey', SECRET]],
+    ['--authorization Bearer', ['--authorization', `Bearer ${SECRET}`]],
+    ['--db-url=postgres url', [`--db-url=postgres://u:${SECRET}@h/db`]],
+    ['--env=API_KEY=x', [`--env=API_KEY=${SECRET}`]],
+    ['-e KEY=x', ['-e', `KEY=${SECRET}`]],
+    ['--key X', ['--key', SECRET]],
+    ['--pat X', ['--pat', SECRET]],
+    ['--password X', ['--password', SECRET]],
+    ['postgresql url', [`postgresql://user:${SECRET}@host/db`]],
+    ['mongodb+srv url', [`mongodb+srv://user:${SECRET}@host/db`]],
+    ['--url=https url', [`--url=https://user:${SECRET}@host.example.com/mcp`]],
+    ['--header=Authorization', [`--header=Authorization: Bearer ${SECRET}`]],
+    ['-e DATABASE_URL= url password', ['-e', `DATABASE_URL=postgresql://user:${SECRET}@host/db`]],
+    ['--env=DATABASE_URL= url password', [`--env=DATABASE_URL=postgresql://user:${SECRET}@host/db`]],
+  ];
+
+  it.each(secretForms)('does not show the value of %s', (_form, args) => {
+    expect(JSON.stringify(maskEntry({ command: 'npx', args }))).not.toContain(SECRET);
+  });
+
+  it('keeps ordinary arguments readable', () => {
+    const args = [
+      '-y', '@modelcontextprotocol/server-filesystem', '/work/project', '--port', '8080',
+      '--path', '/work', '--keyboard', 'us', '--pattern', '*.ts', '-e', 'LOG_LEVEL=debug',
+    ];
+    expect(maskEntry({ command: 'npx', args }).args).toEqual(args);
+  });
+});
+
 describe('parseCodexMcpRegistryEntries', () => {
   it('reads an args array that spans lines, with a trailing comma, as the whole array', () => {
     const parsed = parseCodexMcpRegistryEntries([
@@ -73,5 +129,30 @@ describe('parseCodexMcpRegistryEntries', () => {
     ].join('\n'));
     expect(parsed.droppedFields.get('remote')).toEqual(['bearer_token_env_var', 'enabled']);
     expect(parsed.droppedFields.has('local')).toBe(false);
+  });
+
+  it('reports a dotted key as a dropped field, and the server is never in sync', () => {
+    const parsed = parseCodexMcpRegistryEntries([
+      '[mcp_servers.fs]',
+      'command = "npx"',
+      'env.EXTRA = "1"',
+    ].join('\n'));
+    expect(parsed.droppedFields.get('fs')).toEqual(['env.EXTRA']);
+    expect(parsed.unsupportedNames.has('fs')).toBe(true);
+  });
+
+  it('reports an array of tables under a server, with a bare or a quoted server name', () => {
+    const parsed = parseCodexMcpRegistryEntries([
+      '[mcp_servers.fs]',
+      'command = "npx"',
+      '',
+      '[[mcp_servers.fs.tools]]',
+      'name = "read"',
+      '',
+      '[[mcp_servers."fs".tools]]',
+      'name = "write"',
+    ].join('\n'));
+    expect(parsed.droppedFields.get('fs')).toEqual(['[[mcp_servers.fs.tools]]', '[[mcp_servers."fs".tools]]']);
+    expect(parsed.unsupportedNames.has('fs')).toBe(true);
   });
 });

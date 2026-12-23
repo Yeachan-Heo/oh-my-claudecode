@@ -15,6 +15,7 @@ import { sendTelegramFile, type TelegramUploadKind } from '../notifications/disp
 import { readMediaKind } from '../notifications/media-classify.js';
 import { redactTokens } from '../notifications/redact.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { verifyPath } from '../../scripts/provider/lib/advisor-input.cjs';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
 
@@ -28,7 +29,7 @@ const kindSchema = z.enum(['file', 'auto', 'image', 'video', 'voice']);
 type KindChoice = z.infer<typeof kindSchema>;
 
 const telegramSendFileSchema = {
-  path: z.string().min(1).describe('Project file, relative or absolute.'),
+  path: z.string().min(1).describe('Project file: relative to the project root, or absolute inside it.'),
   caption: z.string().max(1024).optional().describe('Caption, max 1024 chars.'),
   kind: kindSchema
     .optional()
@@ -61,6 +62,10 @@ async function handler(args: unknown) {
   const parsed = argsSchema.safeParse(args);
   if (!parsed.success) {
     return reply('Invalid arguments: path is required; caption is at most 1024 characters.', true);
+  }
+
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    return reply('Not sent: this session is off-record.', true);
   }
 
   const telegram = getNotificationConfig()?.telegram;
