@@ -58,7 +58,7 @@ interface HookRun {
 }
 
 /**
- * One pre-tool-enforcer hook run. A crash or a stdout that is not one JSON object throws, so no test passes on a hook that did not run
+ * One run of a hook script. A crash or a stdout that is not one JSON object throws, so no test passes on a hook that did not run
  * (a crashed hook would otherwise read as an allow).
  */
 function runHookOn(script: string, payload: Record<string, unknown>, env: Record<string, string>): HookRun {
@@ -70,7 +70,7 @@ function runHookOn(script: string, payload: Record<string, unknown>, env: Record
     timeout: CHILD_TIMEOUT_MS,
   });
   const detail = run.error?.message ?? run.stderr;
-  if (run.error) throw new Error(`pre-tool-enforcer did not run: ${detail}`);
+  if (run.error) throw new Error(`${script} did not run: ${detail}`);
   let output: { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } | null = null;
   try {
     output = JSON.parse(run.stdout.trim());
@@ -78,7 +78,7 @@ function runHookOn(script: string, payload: Record<string, unknown>, env: Record
     output = null;
   }
   if (output === null || typeof output !== 'object') {
-    throw new Error(`pre-tool-enforcer printed no decision: stdout ${JSON.stringify(run.stdout)}; stderr ${run.stderr}`);
+    throw new Error(`${script} printed no decision: stdout ${JSON.stringify(run.stdout)}; stderr ${run.stderr}`);
   }
   const specific = output.hookSpecificOutput;
   return { denied: specific?.permissionDecision === 'deny', reason: specific?.permissionDecisionReason ?? '', detail };
@@ -171,7 +171,7 @@ describe('TDD model check through the production hook entry (command variant, OM
     const argsFile = join(dir, 'claude-args.txt');
     const run = runHook(EDIT_SOURCE, { ...MODEL_ON, STUB_ANSWER: 'ALLOW', STUB_ARGS: argsFile });
     expect(run.denied, `allowed by the model: ${run.detail}`).toBe(false);
-    expect(readFileSync(argsFile, 'utf8'), 'the default rule is in --system-prompt').toContain('A source change must follow a red run of the failing test for this change');
+    expect(readFileSync(argsFile, 'utf8'), 'the default rule is in --system-prompt').toContain('An edit needs a red test run after the last test edit');
   });
 
   it('describes the test state as not red when a green run is newer than the red run', () => {

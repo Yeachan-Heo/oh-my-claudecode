@@ -1148,6 +1148,7 @@ describe('pre-tool-use packaged artifacts', () => {
     const sourceEffectGuardPath = join(packageRoot, 'scripts', 'lib', 'effect-guard.mjs');
     const sourceEffectAcceptPath = join(packageRoot, 'scripts', 'lib', 'effect-accept.mjs');
     const sourceRegularFilePath = join(packageRoot, 'scripts', 'lib', 'regular-file.mjs');
+    const sourceShellParsePath = join(packageRoot, 'scripts', 'lib', 'shell-parse.mjs');
     const configDir = mkdtempSync(join(tmpdir(), 'pre-tool-installed-layout-'));
     const fakeHome = mkdtempSync(join(tmpdir(), 'pre-tool-installed-home-'));
     const installedHookDir = join(configDir, 'hooks');
@@ -1169,6 +1170,7 @@ describe('pre-tool-use packaged artifacts', () => {
     copyFileSync(sourceEffectGuardPath, join(installedHookDir, 'lib', 'effect-guard.mjs'));
     copyFileSync(sourceEffectAcceptPath, join(installedHookDir, 'lib', 'effect-accept.mjs'));
     copyFileSync(sourceRegularFilePath, join(installedHookDir, 'lib', 'regular-file.mjs'));
+    copyFileSync(sourceShellParsePath, join(installedHookDir, 'lib', 'shell-parse.mjs'));
     mkdirSync(installedSkillsDir, { recursive: true });
     writeFileSync(join(installedSkillsDir, 'SKILL.md'), '---\nname: ai-slop-cleaner\n---\nBundled skill.\n');
     mkdirSync(installedAgentsDir, { recursive: true });
