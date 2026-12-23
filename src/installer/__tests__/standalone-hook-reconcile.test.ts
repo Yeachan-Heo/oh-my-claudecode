@@ -86,6 +86,8 @@ const STANDALONE_HOOK_LIB_FILES = [
   'state-root.mjs',
   'stdin.mjs',
   'utf8-bom.mjs',
+  'whats-new-manifest.mjs',
+  'whats-new-notice.mjs',
   'windows-search.mjs',
   'whats-new-manifest.mjs',
   'whats-new-notice.mjs',
