@@ -15,6 +15,7 @@ import { join, basename, dirname, isAbsolute, win32 } from "path";
 import { tmpdir } from "os";
 import { loadConfig } from "../config/loader.js";
 import { validateTeamName } from "./team-name.js";
+import { readWindowsProcessRecords } from "../platform/windows-process-table.js";
 import {
   captureHerdrWorkerPane,
   ensureHerdrServer,
@@ -4689,6 +4690,8 @@ export async function killWorkerPaneProcessTree(
 }
 
 function readProcessRecords(): Promise<Map<number, { ppid: number }>> {
+  // Native Windows has no `ps`: its parent links come from Win32_Process (one shared read, see windows-process-table.ts).
+  if (process.platform === "win32") return readWindowsProcessRecords();
   return execFileAsync("ps", ["-eo", "pid=,ppid="], { timeout: 2e3 }).then(
     (result) => {
       const records = new Map<number, { ppid: number }>();

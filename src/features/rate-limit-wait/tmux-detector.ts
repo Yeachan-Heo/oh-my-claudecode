@@ -14,6 +14,7 @@ import { randomBytes } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmuxExec, tmuxSpawn } from '../../cli/tmux-utils.js';
+import { readWindowsChildrenSync } from '../../platform/windows-process-table.js';
 import { getNewPaneTail } from './pane-fresh-capture.js';
 import type { TmuxPane, PaneAnalysisResult, BlockedPane } from './types.js';
 import {
@@ -1084,6 +1085,7 @@ function paneProviderIdentity(paneId: string, socket?: string, server?: string):
     if (call.marker !== null && status.includes(call.marker)) return null;
     const [dead, panePid] = status.split(/\s+/);
     if (dead === '1' || !/^\d+$/.test(panePid ?? '')) return null;
+    if (process.platform === 'win32') return windowsProgramIdentity(Number(panePid));
     const foreground = execFileSync('ps', ['-o', 'tpgid=', '-p', panePid], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -1114,10 +1116,27 @@ function paneProviderIdentity(paneId: string, socket?: string, server?: string):
   }
 }
 
+/**
+ * The program that holds a pane on native Windows, which has no process groups: the one direct child of the pane's root
+ * process, as `<pid>:<start ticks>` (Win32_Process, see windows-process-table.ts). A pane with no child, or with more than
+ * one, is not told apart, so null: no wait starts for it, and a key is not sent to a program that cannot be named.
+ */
+function windowsProgramIdentity(panePid: number): string | null {
+  const children = readWindowsChildrenSync(panePid);
+  if (children === null || children.length !== 1) return null;
+  const [child] = children;
+  return child.startTicks === null ? null : `${child.pid}:${child.startTicks}`;
+}
+
 /** True when a job other than the shell itself holds the terminal of the pane's shell; null when ps cannot tell. */
 function shellHasForegroundJob(shellPid: string): boolean | null {
   if (!/^\d+$/.test(shellPid)) {
     return null;
+  }
+  // Native Windows has no process groups: a child of the shell is the job that runs in its foreground.
+  if (process.platform === 'win32') {
+    const children = readWindowsChildrenSync(Number(shellPid));
+    return children === null ? null : children.length > 0;
   }
   try {
     const [pgid, tpgid] = execFileSync('ps', ['-o', 'pgid=,tpgid=', '-p', shellPid], {
