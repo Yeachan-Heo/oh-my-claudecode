@@ -297,7 +297,7 @@ describe('hook integrity baseline and verification', () => {
   });
 
   it('pre-tool-enforcer names the tdd-guard harden rule when the effect guard would also refuse the rm of the state root', async () => {
-    const sr = await resolveOmcStateRoot(REPO_ROOT);
+    const sr = await stateRoot();
     const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command: `rm -rf ${sr}` }, cwd: plugin, session_id: 'sess-1' });
     const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
       cwd: plugin, encoding: 'utf8', input, timeout: 20000,
