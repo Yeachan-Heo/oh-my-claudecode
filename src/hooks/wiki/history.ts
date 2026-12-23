@@ -59,7 +59,13 @@ export interface HistorySnapshot {
 }
 
 /** Directory name of a page's history. The legacy empty-title name ".md" is kept as is. */
+/** True when a page filename has a path part (a separator or ".."), which would leave the history directory. */
+export function unsafePageFilename(filename: string): boolean {
+  return /[\\/]|\.\./.test(filename);
+}
+
 export function historySlug(filename: string): string {
+  if (unsafePageFilename(filename)) throw new Error(`not a page filename: ${filename}`);
   return filename === '.md' ? '.md' : filename.slice(0, -'.md'.length);
 }
 
