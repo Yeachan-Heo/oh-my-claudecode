@@ -156,14 +156,28 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'research', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, internalOnly: true, notes: 'Optional research lane absorbing deep-dive/sciomc/autoresearch.' }),
 
   // Retired in 5.0.0 under the major-version carve-out (policy.isMajorBoundaryRemoval).
-  // The following skills were removed outright rather than kept as aliases:
-  //   ultrawork, ultraqa, ultrapilot, swarm, pipeline,
-  //   merge-readiness, deep-dive, sciomc, setup, mcp-setup, omc-reference,
-  //   omc-teams, learner, writer-memory, ccg, local-build-reminder.
-  // Their behavior lives in execute / verify / review / research / omc-setup /
-  // wiki / remember / team. Owner direction: `autopilot`, `autoresearch`,
+  // The following names were removed outright rather than kept as aliases:
+  //   ultrapilot, swarm, pipeline, setup, local-build-reminder.
+  // Eleven more names were retired too, but ship as manual retired-name stubs
+  // (entries below): ultrawork, ultraqa, merge-readiness, deep-dive, sciomc,
+  // mcp-setup, omc-reference, omc-teams, learner, writer-memory, ccg. Each stub
+  // SKILL.md only points to its successor and keeps no state; its entry is
+  // `keep`, so it is not an alias. Their behavior lives in execute / verify /
+  // review / research / omc-setup / wiki / remember / team.
+  // Owner direction: `autopilot`, `autoresearch`,
   // `ultragoal`, and `ralph` survive as directly-invocable workflows, so they
   // are `keep`.
+  entry({ name: 'ultrawork', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'ultraqa', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'merge-readiness', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'deep-dive', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'sciomc', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'ccg', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'omc-teams', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'mcp-setup', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'omc-reference', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'learner', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'writer-memory', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
   entry({ name: 'autopilot', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retained as a directly-invocable end-to-end workflow alongside execute (owner direction, 5.0.0).' }),
   entry({ name: 'autoresearch', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retained as its own research lane entrypoint alongside research (owner direction, 5.0.0).' }),
   entry({ name: 'ultragoal', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retained as the durable multi-goal workflow with its own .omc/ultragoal artifacts (owner direction, 5.0.0).' }),
@@ -199,6 +213,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'map', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Router over shipped skills; routes and never executes.' }),
   entry({ name: 'doc-sync', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual post-ship documentation sync: scanner JSON plus user-approved edits; never commits or edits a PR without approval (idea credit: claude-octopus).' }),
   entry({ name: 'tdd', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Test-first discipline at pre-agreed seams; opt-in, never a default gate.' }),
+  entry({ name: 'test-audit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in test-lane pruning: rates each test R, F, C, or D in a ledger and confirms kept contracts by mutation; never a default gate.' }),
   entry({ name: 'ai-slop-cleaner', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in review tool; --comments and --agent-docs use local deterministic contract validation (pstack design re-expression), semantic audit unproven; never a default gate.' }),
   entry({ name: 'agent-quality', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual only (disable-model-invocation): diagnoses a session that feels less capable; adapted from hermes-agent (MIT); never a default gate.' }),
   entry({ name: 'minimal-code-discipline', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in writing-time discipline; never a default gate.' }),
@@ -235,6 +250,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'teach', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in how+why composition with a landing check (idea credit: pstack).' }),
   entry({ name: 'bro', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in plain-language restatement keeping every fact (idea credit: pstack).' }),
   entry({ name: 'sharpen', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in task aiming: consumer, done-check, non-goals (idea credit: pstack).' }),
+  entry({ name: 'refine', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in point-and-fix loop: snapshots the shipped rubric profile at the first scoring call and the script computes the verdict; never a default gate, never applies the fix.' }),
   entry({ name: 'reframe', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in expert vocabulary for what the user is building: disambiguate, 8-12 terms, neighboring fields, rewrite (idea credit: pstack).' }),
   entry({ name: 'in-your-own-words', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in goal playback before work starts (idea credit: pstack).' }),
   entry({ name: 'recall', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in artifact-first context recovery (idea credit: pstack); complements native session state.' }),
@@ -247,13 +263,16 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'fix-ci', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in CI failure triage: real/flaky/environmental before any fix (idea credit: pstack).' }),
   entry({ name: 'fix-merge-conflicts', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in both-intent-preserving conflict resolution (idea credit: pstack); no force-push to shared branches.' }),
   entry({ name: 'get-pr-comments', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in review-thread dedupe and fix/dismiss/ask triage (idea credit: pstack); reports, never edits.' }),
+  entry({ name: 'api-design', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in API review lens (ported from cline, Apache-2.0); lists violations by section, never edits.' }),
+  entry({ name: 'string-review', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in user-facing string review (ported from gemini-cli, Apache-2.0); suggests changes, never edits without approval.' }),
   entry({ name: 'debate', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in multi-model debate with read-only seats, verdict tally and panel-independence checks (idea credit: claude-octopus); reports, never applies a verdict.' }),
   entry({ name: 'extragoal', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in external review gate for a finished branch: exit codes decide, never merges.' }),
-  entry({ name: 'browser', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in controlled Chrome through Playwright MCP with named profiles and a dialog guard; registered only by an explicit enable command.' }),
   entry({ name: 'hook-author', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in hook authoring and debugging guide with a sample-event probe (idea credit: crush); never edits settings.' }),
+  entry({ name: 'browser', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in controlled Chrome through Playwright MCP with named profiles and a dialog guard; registered only by an explicit enable command.' }),
   entry({ name: 'agent-doc-discipline', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in writing-time discipline for agent-facing documents; mandatory at drydock seed generation and launch C5 sediment; never a default gate.' }),
   entry({ name: 'agent-topology', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only audit of whether a multi-agent setup earns its coordination cost (idea credit: claude-octopus, MIT); advisory, never changes a topology.' }),
   entry({ name: 'minimal-prose-discipline', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in writing-time discipline for the prose an agent speaks to a human; suspends itself for security warnings, irreversible-action confirmations, and multi-step sequences; never a default gate.' }),
+  entry({ name: 'prompt-craft', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in prompt-writing discipline and tool-prompt probe; the probe reads prompts and answers, never edits them.' }),
   entry({ name: 'sdd', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in spec-driven development workflow (lite by default, full via phases/); never a default gate.' }),
   entry({ name: 'screenpipe', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only search of local Screen/audio history via a Screenpipe service; sends retrieved text to the model provider (ported from claude-mem, Apache-2.0).' }),
   entry({ name: 'launch', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in governed delivery pipeline (spec -> tickets -> frontier); never a default gate.' }),
@@ -263,7 +282,9 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'ask-navigator', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in navigator: charts foggy efforts into decision-ticket maps; never a default gate, never builds.' }),
   entry({ name: 'loft', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in shape-before-steel discipline: throwaway artifacts answer design questions; never a default gate, never lands.' }),
   entry({ name: 'guard', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in session guard: careful mode asks before destructive Bash, freeze refuses writes outside one directory; never a default gate.' }),
+  entry({ name: 'healthcheck', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only read-only host audit; staged hardening waits for approval; never a default gate.' }),
   entry({ name: 'harbor', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in intake gate for external issues and PRs: verifies claims, drafts dispositions; never a default gate, never merges.' }),
+  entry({ name: 'adversarial-qa', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in hostile end-to-end QA: eight-class scenario matrix, bounded repair cycles, report; never a default gate.' }),
   entry({ name: 'blue-green-deploy', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual two-colour deploy procedure: read-only preflight, operator-run swap and rollback; never runs a swap or rollback itself.' }),
   entry({ name: 'instructions-promote', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in (OMC_INSTRUCTIONS=1): proposes project-memory rules as a reviewed PR; never merges; manual invocation only.' }),
   entry({ name: 'drydock', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in harness scaffold (shipyard keel); never a default gate.' }),
@@ -273,6 +294,9 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'design-audit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in design audit against the ten Rams principles; the verdict comes from a script, the audit never edits the design.' }),
   entry({ name: 'pathfinder', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual codebase map: feature flowcharts, duplication report with citation check, unified proposal; writes artifacts only, never code.' }),
   entry({ name: 'data-analysis', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in data analysis with DuckDB and Polars through Bash; computes before loading and reports query, input, rows, and time.' }),
+  entry({ name: 'tech-debt-audit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in whole-repo debt audit; writes a cited report, never edits source.' }),
+  entry({ name: 'find-simplifications', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Maintainer-only (targets this repo dev branch and paths); repo-wide sweep for dead surface; files ledger candidates and lands only maintainer-approved ones.' }),
+  entry({ name: 'repo-hygiene', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in defect-only repo sweep; scan is read-only text search, fix lands one verified commit per finding.' }),
   entry({ name: 'goal-draft', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in goal drafter: writes a /goal condition for the user to apply; never sets a goal, never starts the work.' }),
   entry({ name: 'visual-verdict', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in for visual surfaces.' }),
   entry({ name: 'ui-design-qa', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Design contract for UI work: design branch, DESIGN.md, and visual QA evidence.' }),
@@ -280,6 +304,8 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'video-pipeline', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in video production run on omc team: plans roles, writes a brief the user approves, starts workers; never renders on its own.' }),
   entry({ name: 'diagram', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Model-invoked explanation aid: picks the smallest visual (pseudocode, tree, Mermaid, diff, focused HTML) that carries the point; never gates, never edits code on its own.' }),
   entry({ name: 'external-context', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in external evidence tool.' }),
+  entry({ name: 'agent-reproduce-align', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual parity loop with a reference agent (codex or claude-code): compares normalized traces, then patches the project under test.' }),
+  entry({ name: 'agent-reproduce-feature', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual capture of a reference agent feature (mitmproxy, tmux, state diff); refuses to run in a provider session.' }),
   entry({ name: 'connectors', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in via OMC_CONNECTORS=1; manual, read-only source routing. The publish gate records drafts in an audit log when a consent file names the same channel and account; it does not enforce consent.' }),
   entry({ name: 'graph', kind: 'skill', decision: 'keep', riskClass: 'security-boundary', owner: REGISTRY_OWNER, notes: 'Declarative graph runtime with command execution and bounded read-only Agent SDK execution; CLI + skill entrypoints.' }),
   entry({ name: 'debug', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER }),
@@ -290,6 +316,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'self-improve', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in learning utility.' }),
   entry({ name: 'task-list', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in via OMC_TASK_LIST=1; with the switch off it only names the host task tools.' }),
   entry({ name: 'trace', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER }),
+  entry({ name: 'refactor', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in manual refactor procedure: intent gate, code map, test assessment, verified steps; never a default gate, never edits before the intent gate passes.' }),
   entry({ name: 'standup', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in cross-branch standup: branches talk through one room file in the git common directory; the facilitator never merges.' }),
   entry({ name: 'co-change', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked companion-file check for a diff; reports missing files, never edits.' }),
   entry({ name: 'pr-program', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in PR program inventory across repositories with a stored baseline; read-only on GitHub, reports material changes, never merges (ported from loopx, Apache-2.0).' }),
