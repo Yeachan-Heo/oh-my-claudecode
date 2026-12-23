@@ -34,6 +34,7 @@ export const TOOL_CATEGORIES = {
   HINDSIGHT: 'hindsight',
   RESEARCH: 'research',
   SSH: 'ssh',
+  REMOTE: 'remote',
   IMAGE: 'image',
   PATH: 'path',
   GEOIP: 'geoip',
@@ -50,6 +51,8 @@ export const TOOL_CATEGORIES = {
   ARTIFACT: 'artifact',
   X: 'x',
   MEDIA: 'media',
+  CUSTOM: 'custom',
+  DOCUMENT: 'document',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 
