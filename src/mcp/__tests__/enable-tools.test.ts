@@ -14,8 +14,9 @@ import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
 
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
-// The environment of the budget and index tests: every opt-in group named and every gate switch set. A switch that a
-// registration checks (OMC_ACP, OMC_MEETINGS) belongs here, or the budgets and the index under-count silently.
+
+// The environment of the budget and index tests: every opt-in group on, plus every gate switch the tree knows (OMC_ACP for acp,
+// OMC_MEETINGS for meetings). A registration gated by a new OMC_* switch adds it to this object.
 const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1' };
 
 /** A registered tool of the given category: the index reads only the name and the category. */
@@ -90,9 +91,13 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 2600,
   path: 3000,
   geoip: 600,
+  'memory-directives': 700,
+  patch: 1700,
+  encoding: 2000,
   acp: 900,
   binary: 2500,
-  'memory-directives': 700,
+  sandbox: 2000,
+  effect: 1300,
   artifact: 1800,
   meetings: 1600,
 };
@@ -141,7 +146,7 @@ describe('default registry', () => {
   });
 
   it('keeps the default ListTools payload free of instructions', () => {
-    expect(optInInstructions([])).toBeUndefined();
+    expect(optInInstructions(getEnabledTools(undefined, buildAllTools({})))).toBeUndefined();
   });
 
   it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
@@ -168,9 +173,23 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
+  // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
+  // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
+  // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
+  const GROUPS_WITHOUT_TOOLS = [
+    'image',
+  ];
+  const toolsOfGroup = (group: string) =>
+    buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
+
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
-      const tools = buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
+      const tools = toolsOfGroup(group);
+      if (GROUPS_WITHOUT_TOOLS.includes(group)) {
+        expect(tools, `group ${group} has no tools in this tree`).toHaveLength(0);
+        return;
+      }
+      expect(tools.length, `group ${group} must register its tools`).toBeGreaterThan(0);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       expect(bytes).toBeLessThanOrEqual(BUDGET_BYTES[group]);
@@ -181,21 +200,23 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     const tools = buildAllTools(ALL_GATES).filter(
       (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
     );
+    expect(tools.length).toBeGreaterThan(0);
     for (const tool of tools) {
       expect(tool.annotations, tool.name).toBeDefined();
       expect((tool.describe?.() ?? tool.description).length, tool.name).toBeLessThanOrEqual(4096);
     }
   });
 
-  it('sends instructions exactly when the registry with every gate on has an opt-in tool, within 1000 bytes', () => {
-    const tools = buildAllTools(ALL_GATES);
-    const hasOptInTool = tools.some(
-      (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
-    );
-    const instructions = optInInstructions(tools);
-    expect(instructions === undefined).toBe(!hasOptInTool);
+  it('keeps the server instructions within 1000 bytes with every group enabled', () => {
+    const instructions = optInInstructions(buildAllTools(ALL_GATES));
     expect(instructions).toBeDefined();
     expect(Buffer.byteLength(instructions as string)).toBeLessThanOrEqual(1000);
+  });
+
+  it('names every group that this tree registers behind a gate or by plain enablement, under every gate on', () => {
+    expect(optInInstructions(buildAllTools(ALL_GATES))).toBe(
+      'Opt-in tool groups on: sqlite, mermaid, archive, conflict, github, telegram, codegraph, hindsight, research, ssh, path, geoip, memory-directives, patch, encoding, acp, binary, sandbox, effect, artifact, meetings',
+    );
   });
 
   it('names in the index exactly the opt-in groups with a registered tool, for every OMC_DISABLE_TOOLS setting', () => {
@@ -248,6 +269,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('returns undefined when the tool list holds no opt-in group', () => {
     expect(optInInstructions([tool('lsp_hover', 'lsp')])).toBeUndefined();
+    expect(optInInstructions([])).toBeUndefined();
   });
 
   it('throws a TypeError on the old environment argument, naming the new signature', () => {

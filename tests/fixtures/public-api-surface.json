@@ -756,6 +756,7 @@
       "MessagesTransformOutput",
       "ModeConfig",
       "ModeStatus",
+      "ModelProfileConfig",
       "ModelRef",
       "ModelType",
       "NonInteractiveEnvConfig",
