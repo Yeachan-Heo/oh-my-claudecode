@@ -21,7 +21,7 @@ import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 const HOOK_PATH = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
 const KEY = 'sk-ant-api03-a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6';
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
-const SWITCHES = ['OMC_COMPRESS_OUTPUT', 'OMC_COMPRESS_TOOLS', 'OMC_REDACT_TOOL_OUTPUT'] as const;
+const SWITCHES = ['OMC_COMPRESS_OUTPUT', 'OMC_COMPRESS_TOOLS', 'OMC_COMPUTER', 'OMC_REDACT_TOOL_OUTPUT'] as const;
 
 // About 60 KB of distinct lines with an error line and a summary line; the key sits in the middle, where the cut drops it.
 const bigLog = () => {
@@ -367,6 +367,70 @@ describe('composeToolOutput: an MCP result in content blocks', () => {
 
     expect(out.updatedToolOutput).toBeUndefined();
     expect(out.savings).toHaveLength(1);
+  });
+});
+
+describe('composeToolOutput: a computer-use result whose element tree is cut', () => {
+  it('keeps the tree cut and its focused row, and does not compress the result again', () => {
+    const tool = 'mcp__cua__get_window_state';
+    // The focused row is past the first lines and before the last ones, which the compression would drop.
+    const rows = Array.from({ length: 700 }, (_, i) => `[${i}] AXButton "${'x'.repeat(40)} ${i}"`);
+    rows[350] = '[350] AXTextField "name" focused';
+    const composed = compressed(
+      { tool_name: tool, session_id: 'sess-tree', tool_response: { content: [{ type: 'text', text: rows.join('\n') }] } },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: tool },
+    );
+    expect(composed.updatedToolOutput[0].text).toContain('[tree trimmed:');
+    expect(composed.updatedToolOutput[0].text).toContain(rows[350]);
+    expect(composed.savings).toEqual([]);
+  });
+
+  // A credential in the focused row: the replacement holds it masked, with the redaction switch on or off.
+  const keyTool = 'mcp__cua__get_window_state';
+  const keyTree = (count: number, focusAt: number) =>
+    Array.from({ length: count }, (_, i) =>
+      i === focusAt ? `[${i}] AXTextField "ANTHROPIC_API_KEY=${KEY}" focused` : `[${i}] AXButton "${'x'.repeat(40)} ${i}"`,
+    ).join('\n');
+  const keyResponse = (text: string) => ({ content: [{ type: 'text', text }] });
+
+  it.each(['0', '1'])('masks a large tree with a credential in its focused row (OMC_REDACT_TOOL_OUTPUT=%s)', (redact) => {
+    const composed = compressed(
+      { tool_name: keyTool, session_id: `sess-tree-key-${redact}`, tool_response: keyResponse(keyTree(700, 350)) },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: keyTool, OMC_REDACT_TOOL_OUTPUT: redact },
+    );
+    const text = composed.updatedToolOutput[0].text as string;
+    expect(text).toContain('[tree trimmed:');
+    expect(text).toMatch(/\[350\] AXTextField .*focused/);
+    expect(text).not.toContain(KEY);
+    expect(composed.savings).toEqual([]);
+  });
+
+  it('masks a large tree in shadow mode with the redaction switch off', () => {
+    const composed = compressed(
+      { tool_name: keyTool, session_id: 'sess-tree-key-shadow', tool_response: keyResponse(keyTree(700, 350)) },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: 'shadow', OMC_COMPRESS_TOOLS: keyTool },
+    );
+    expect(composed.updatedToolOutput[0].text).toContain('[tree trimmed:');
+    expect(composed.updatedToolOutput[0].text).not.toContain(KEY);
+  });
+
+  it('masks a small tree with a credential and does not compress it, with the switch on and the redaction switch off', () => {
+    const composed = compressed(
+      { tool_name: keyTool, session_id: 'sess-tree-small-key', tool_response: keyResponse(keyTree(120, 60)) },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: keyTool },
+    );
+    expect(composed.updatedToolOutput[0].text).not.toContain(KEY);
+    expect(composed.updatedToolOutput[0].text).toMatch(/\[60\] AXTextField .*focused/);
+    expect(composed.savings).toEqual([]);
+  });
+
+  it('leaves a small tree without a credential unchanged, with the switch on', () => {
+    const composed = compressed(
+      { tool_name: keyTool, session_id: 'sess-tree-small-plain', tool_response: keyResponse(keyTree(120, 60).replace(KEY, 'plain')) },
+      { OMC_COMPUTER: '1', OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: keyTool },
+    );
+    expect(composed.updatedToolOutput).toBeUndefined();
+    expect(composed.savings).toEqual([]);
   });
 });
 
