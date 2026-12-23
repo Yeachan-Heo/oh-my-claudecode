@@ -13,7 +13,7 @@ import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync
 import { createHash } from 'crypto';
 import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
-import { anchoredOmcRootSync } from './state-root.mjs';
+import { anchoredOmcRootSync, projectOwnOmcStatePath } from './state-root.mjs';
 
 export const TOOLPRUNE_MCP_PREFIX = 'mcp__plugin_oh-my-claudecode_t__';
 
@@ -239,7 +239,7 @@ const isKnownName = (rule) => KNOWN_TOOLPRUNE_NAMES.includes(rule);
 const OLDER_RECORD_MAX_BYTES = 1024 * 1024;
 
 function olderRecordNames(projectDir) {
-  const path = join(projectDir, '.omc', 'state', 'toolprune.json');
+  const path = projectOwnOmcStatePath(projectDir, 'toolprune.json');
   try {
     const info = statSync(path);
     if (!info.isFile() || info.size > OLDER_RECORD_MAX_BYTES) return [];

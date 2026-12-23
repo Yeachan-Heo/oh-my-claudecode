@@ -161,6 +161,18 @@ export function anchoredOmcRootSync(directory) {
 }
 
 /**
+ * A file under the .omc state directory of one project directory itself, not under its anchored root. Only a reader of a file that an
+ * older version wrote at that place uses it (tool pruning restore); nothing writes through it.
+ *
+ * @param {string} projectDir - Project directory
+ * @param {...string} segments - Path segments below <projectDir>/.omc/state
+ * @returns {string}
+ */
+export function projectOwnOmcStatePath(projectDir, ...segments) {
+  return join(projectDir, '.omc', 'state', ...segments);
+}
+
+/**
  * Resolve the .omc root directory, respecting OMC_STATE_DIR.
  *
  * @param {string} directory - Worktree root directory
