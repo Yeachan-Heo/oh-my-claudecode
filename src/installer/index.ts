@@ -316,6 +316,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'completion-claim.mjs',
   'conflict-scan.mjs',
   'config-dir.mjs',
+  'context-text-sanitize.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',

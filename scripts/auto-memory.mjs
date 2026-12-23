@@ -133,6 +133,8 @@ async function sessionEntries(dir, session) {
   if (existsSync(subagents)) {
     for (const name of readdirSync(subagents).sort()) {
       if (!/^agent-.*\.jsonl$/.test(name)) continue;
+      // A subagent transcript over the size limit is left out, as a session over it is skipped (see the rebuild).
+      if (statSync(join(subagents, name)).size > MAX_TRANSCRIPT_BYTES) continue;
       const part = await readTranscript(join(subagents, name), { agent: name.slice(0, -'.jsonl'.length) });
       entries.push(...part.entries);
     }
@@ -263,7 +265,8 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
       report.skipped += 1;
       continue;
     }
-    renewLease(dir, owner);
+    // A lease lost to another process stops the run: nothing more is read or written for this store.
+    if (!renewLease(dir, owner)) break;
     const call = await runClaudeChild({ env, role: EXTRACT_ROLE, model: MODEL, prompt: extractPrompt(condense(entries)), maxTurns: 1 });
     const answer = answerOf(call);
     if (!answer && callFailed(call)) {
@@ -293,7 +296,7 @@ async function rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, 
     writeJobs(dir, jobs);
   }
   if (report.extracted > 0 || (!report.unavailable && summaryIsStale(dir))) {
-    renewLease(dir, owner);
+    if (!renewLease(dir, owner)) return report;
     await summarize(env, dir, report);
   }
   return report;

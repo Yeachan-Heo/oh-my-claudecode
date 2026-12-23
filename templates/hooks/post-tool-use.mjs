@@ -6,6 +6,7 @@
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { scanConflictLines } from './lib/conflict-scan.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
+import { escapeIdentifier } from './lib/context-text-sanitize.mjs';
 import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
 import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
@@ -264,13 +265,15 @@ function conflictHintFor(toolName, toolInput, cwd) {
   } catch {
     return '';
   }
-  if (!content.includes('<<<<<<< ')) return '';
+  // A bare marker (no label) is a valid conflict too; the same pre-check as conflictHintFor in post-tool-rules-injector.mjs.
+  if (!content.includes('<<<<<<<')) return '';
   const lines = content.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
   const blocks = scanConflictLines(lines, 1);
   if (blocks.length === 0) return '';
-  const shown = rawPath.length > CONFLICT_HINT_PATH_MAX
+  // A removed character or a structure marker in the path is escaped, not written (see escapeIdentifier).
+  const shown = escapeIdentifier(rawPath.length > CONFLICT_HINT_PATH_MAX
     ? `...${rawPath.slice(-(CONFLICT_HINT_PATH_MAX - 3))}`
-    : rawPath;
+    : rawPath);
   const ranges = blocks.slice(0, CONFLICT_HINT_RANGES).map((block) => `L${block.startLine}-${block.endLine}`).join(', ');
   const more = blocks.length > CONFLICT_HINT_RANGES ? ` and ${blocks.length - CONFLICT_HINT_RANGES} more` : '';
   const word = blocks.length === 1 ? 'conflict' : 'conflicts';

@@ -1694,6 +1694,16 @@ describe('identifiers in blocks that another module composed stay exact with the
     });
   }, 30000);
 
+  it('directory injector: with the envelope on and the cleaning switch off, the header writes the path the same way as with the switch on', () => {
+    withFixture((fixture) => {
+      const files = injectorFixture(fixture, FE0F);
+      const text = directoryBlock(fixture, files, { OMC_CONTEXT_TEXT_SANITIZE: '', OMC_UNTRUSTED_ENVELOPE: '1' }, 'ctx-text-dir-envelope-path');
+      expect(text).toContain(`[Project README: ${writtenName(files.readme, [FE0F])}]`);
+      expect(text.includes(FE0F)).toBe(false);
+      expect(text).toContain('[end of untrusted data]');
+    });
+  }, 30000);
+
   // A built module without the read-only accessor (an old build), or one whose accessor throws: the block is cleaned as a whole,
   // as before the accessor was used, and is still injected.
   for (const [shape, accessor] of [['without getContextFilesForFile', ''], ['whose getContextFilesForFile throws', "getContextFilesForFile: () => { throw new Error('broken'); }, "]]) {

@@ -65,6 +65,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'completion-claim.mjs',
   'conflict-scan.mjs',
   'config-dir.mjs',
+  'context-text-sanitize.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',
@@ -278,6 +279,15 @@ describe('install() standalone hook reconciliation', () => {
         .toContain('Merge conflict markers: 1 conflict in merge.txt, at L2-6.');
       expect(additionalContextOf(runHook({ file_path: 'merge.txt', offset: 3 }, '1'))).toBe('');
       expect(additionalContextOf(runHook({ file_path: 'merge.txt' }, ''))).toBe('');
+      // A bare marker (no label) is a conflict too, as in the plugin hook.
+      writeFileSync(join(repo, 'bare.txt'), 'keep\n<<<<<<<\nours\n=======\ntheirs\n>>>>>>>\n');
+      expect(additionalContextOf(runHook({ file_path: 'bare.txt' }, '1')))
+        .toContain('Merge conflict markers: 1 conflict in bare.txt, at L2-6.');
+      // A removed character in the path is written escaped, never as the character itself.
+      writeFileSync(join(repo, 'merge\u200b.txt'), 'keep\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n');
+      const escaped = additionalContextOf(runHook({ file_path: 'merge\u200b.txt' }, '1'));
+      expect(escaped).toContain('Merge conflict markers: 1 conflict in "merge');
+      expect(escaped).not.toContain('\u200b');
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

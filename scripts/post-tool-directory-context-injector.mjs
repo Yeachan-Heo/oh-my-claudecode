@@ -57,21 +57,21 @@ export async function directoryContextFor({ toolName, filePath, sessionId, cwd }
   const hook = createDirectoryReadmeInjectorHook(cwd);
   const sanitize = await loadContextText();
   const envelope = await loadEnvelope();
+  // The envelope loads the same module as the cleaning switch. With the envelope on alone the text is still cleaned with the
+  // paths kept exact: the frame would otherwise clean the whole text, paths included.
+  const cleaner = sanitize ?? envelope;
   let paths;
   const render = text => {
-    if (!text || (!sanitize && !envelope)) return text;
-    let cleaned = text;
-    if (sanitize) {
-      if (paths === undefined) {
-        try {
-          paths = hook.getContextFilesForFile(filePath);
-        } catch {
-          // The paths are not known: the text is cleaned as a whole.
-          paths = [];
-        }
+    if (!text || !cleaner) return text;
+    if (paths === undefined) {
+      try {
+        paths = hook.getContextFilesForFile(filePath);
+      } catch {
+        // The paths are not known: the text is cleaned as a whole.
+        paths = [];
       }
-      cleaned = sanitize.cleanTextBlockKeeping(text, paths);
     }
+    const cleaned = cleaner.cleanTextBlockKeeping(text, paths);
     return envelope ? envelope.untrustedEnvelopeAround(cleaned, 'file-content') : cleaned;
   };
   const contextText = hook.processToolExecution(toolName, filePath, sessionId, maxChars, text => render(text).length);

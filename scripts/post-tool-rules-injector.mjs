@@ -63,7 +63,7 @@ const CONFLICT_SCAN_MAX_BYTES = 2 * 1024 * 1024;
 const CONFLICT_HINT_RANGES = 10;
 const CONFLICT_HINT_PATH_MAX = 300;
 
-function conflictHintFor({ toolName, filePath }, offset, displayPath) {
+async function conflictHintFor({ toolName, filePath }, offset, displayPath) {
   if (process.env.OMC_CONFLICT_HINT !== '1' || toolName !== 'Read') return '';
   if (offset !== undefined && offset !== null && offset !== '' && Number(offset) !== 1) return '';
   let content;
@@ -80,9 +80,11 @@ function conflictHintFor({ toolName, filePath }, offset, displayPath) {
   const lines = content.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
   const blocks = scanConflictLines(lines, 1);
   if (blocks.length === 0) return '';
-  const shown = displayPath.length > CONFLICT_HINT_PATH_MAX
+  // The path is a name the model reads: a removed character or a structure marker is escaped, not written (see escapeIdentifier).
+  const { escapeIdentifier } = await import('./lib/context-text-sanitize.mjs');
+  const shown = escapeIdentifier(displayPath.length > CONFLICT_HINT_PATH_MAX
     ? `...${displayPath.slice(-(CONFLICT_HINT_PATH_MAX - 3))}`
-    : displayPath;
+    : displayPath);
   const ranges = blocks.slice(0, CONFLICT_HINT_RANGES).map((block) => `L${block.startLine}-${block.endLine}`).join(', ');
   const more = blocks.length > CONFLICT_HINT_RANGES ? ` and ${blocks.length - CONFLICT_HINT_RANGES} more` : '';
   const word = blocks.length === 1 ? 'conflict' : 'conflicts';
@@ -109,6 +111,8 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
   // Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true): the whole rules text is framed, and the frame cleans it
   // (see untrustedEnvelopeAround). The frame is part of what measure returns, so the packing budget counts it.
   const envelope = await loadEnvelope();
+  // The same module as the cleaning switch loads when only the envelope is on (see the loader); with neither, nothing is cleaned.
+  const cleaner = sanitize ?? envelope;
   function ruleNames() {
     if (typeof hook.getRulesForFile !== 'function') return [];
     try {
@@ -127,14 +131,14 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
   // rather than searching every candidate prefix for every discovered path.
   let escapedNames;
   const identifiers = () => escapedNames ??= [...new Set(ruleNames())]
-    .filter(name => sanitize.escapeIdentifier(name) !== name);
+    .filter(name => cleaner.escapeIdentifier(name) !== name);
   const render = text => {
-    if (!text || (!sanitize && !envelope)) return text;
-    const cleaned = sanitize ? sanitize.cleanTextBlockKeeping(text, identifiers()) : text;
+    if (!text || !cleaner) return text;
+    const cleaned = cleaner.cleanTextBlockKeeping(text, identifiers());
     return envelope ? envelope.untrustedEnvelopeAround(cleaned, 'file-content') : cleaned;
   };
   const measure = text => {
-    if (!sanitize && !envelope) return text.length;
+    if (!cleaner) return text.length;
     if (!text) return text.length;
     // Plain ASCII cleaning preserves length except for structure markers. The frame adds length, so it is measured as well.
     if (!envelope && !identifiers().length && !/[<\u0080-\uFFFF]/.test(text)) return text.length;
@@ -203,7 +207,7 @@ async function main() {
 
     // Each part fails on its own: an error in one leaves the other part in place. The conflict hint and the formatter note
     // take their room from the budget first; the rules come next, and the directory context gets what the others left.
-    const hintText = conflictHintFor(args, toolInput.offset, rawPath);
+    const hintText = await conflictHintFor(args, toolInput.offset, rawPath).catch(() => '');
     const hintBudget = CONTEXT_LIMIT_CHARS - (hintText ? hintText.length + PART_SEPARATOR.length : 0);
     const formatterText = (await formatterContextFor(args).catch(() => null)) ?? '';
     const formatterBudget = formatterText ? formatterText.length + PART_SEPARATOR.length : 0;
