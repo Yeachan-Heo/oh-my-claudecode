@@ -241,6 +241,16 @@ describe('post-tool-rules-injector context dedup', () => {
     expect(out.hookSpecificOutput?.additionalContext).toBeUndefined();
   });
 
+  it('writes a rule again in a subagent when a compact_boundary follows its block in the subagent transcript', () => {
+    const { dir, sessionId, main, env, input, text } = subagentRead();
+    // The main transcript holds the block with no boundary after it; only the subagent's own transcript has the boundary.
+    writeFileSync(main, attachment(text, 'PostToolUse'));
+    mkdirSync(join(dir, sessionId, 'subagents'), { recursive: true });
+    writeFileSync(join(dir, sessionId, 'subagents', 'agent-a1.jsonl'), attachment(text, 'PostToolUse') + boundary);
+    const { out } = runHook(RULES_SCRIPT, input, env);
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Use tabs for indentation.');
+  });
+
   it('does not write a rule again in a subagent whose own transcript is missing', () => {
     const { env, input } = subagentRead();
     // The first read of the subagent stored the rule. With no own transcript the stored rule stays stored on every later read.
