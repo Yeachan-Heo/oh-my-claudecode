@@ -506,7 +506,7 @@ function pairParts(source) {
   }
   return parts;
 }
-export { maskSplitValues };
+export { maskSplitValues, SPLIT_BREAK };
 
 // The narrow profile: credential shapes that are certain by their form. Unlike maskSecrets it has no long-string rule, no rule for
 // field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches

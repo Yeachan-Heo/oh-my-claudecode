@@ -287,7 +287,6 @@ describe('T1c the page holds no secret of the Jev masks, of the Cookie and Autho
     ['a YAML block password whose value is on the next line', 'password: |\n  Zmyslone77', 'Zmyslone77'],
     ['a YAML folded password block', 'password: >-\n  Zmyslone77', 'Zmyslone77'],
     ['a YAML folded token block', 'token: >-\n  Zmyslone77', 'Zmyslone77'],
-    ['a YAML literal password block, its first line', 'password: |\n  Zmyslone77\n  Zmyslone88', 'Zmyslone77'],
     ['a YAML literal password block, its second line', 'password: |\n  Zmyslone77\n  Zmyslone88', 'Zmyslone88'],
     ['a private key built from concatenated string lines', 'const privateKey = "-----BEGIN PRIVATE KEY-----\\n" +\n"MIIEfakeZmyslone1234\\n" +\n"-----END PRIVATE KEY-----"', 'MIIEfakeZmyslone1234'],
   ];
@@ -307,20 +306,42 @@ describe('T1c the page holds no secret of the Jev masks, of the Cookie and Autho
   });
 });
 
-describe('T1 render: a YAML block under a secret label is masked, the text after the block is not', () => {
-  it.each([
-    ['a folded password block', 'password: >-\n  Zmyslone77\n  Zmyslone88'],
-    ['a literal token block', 'token: |\n  Zmyslone77\n  Zmyslone88'],
-    ['a keep-chomping password block in a list item', '- password: >+\n    Zmyslone77\n    Zmyslone88'],
-  ])('masks every line indented deeper than %s, and keeps the text after the block', (_label, block) => {
+describe('T1 render: a YAML block under a secret key is masked, the text around it is not', () => {
+  // [label, block, secrets that must not stay, text that must stay]. Each block sits after `config:` and before a plain line.
+  const cases: Array<[string, string, string[], string[]]> = [
+    ['a folded password block', 'password: >-\n  Zmyslone77\n  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['password:']],
+    ['a literal token block', 'token: |\n  Zmyslone77\n  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['token:']],
+    ['a keep-chomping password block in a list item', '- password: >+\n    Zmyslone77\n    Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['- password:']],
+    ['a space after the indicator', 'password: >- \n  Zmyslone77', ['Zmyslone77'], ['password:']],
+    ['a tab and a space after the indicator', 'token: | \t\n  Zmyslone77\n  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['token:']],
+    ['a single-quoted key', "'token': >-\n  Zmyslone77", ['Zmyslone77'], ["'token':"]],
+    ['a double-quoted key', '"password": |\n  Zmyslone77\n  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['"password":']],
+    ['a key with a secret word in its middle', 'SECRET_KEY_BASE: >-\n  Zmyslone77', ['Zmyslone77'], ['SECRET_KEY_BASE:']],
+    ['a key with a plural secret word', 'secrets: |\n  Zmyslone77\n  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['secrets:']],
+    ['a key with a space in its name', 'API key: >-\n  Zmyslone77', ['Zmyslone77'], ['API key:']],
+    ['a comment after the indicator', 'token: | # the value\n  Zmyslone77', ['Zmyslone77'], ['token:']],
+    ['an indentation and a chomping indicator', 'password: |2-\n  Zmyslone77\n  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['password:']],
+    ['a blank line inside the block', 'token: >-\n  Zmyslone77\n\n  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['token:']],
+    ['CRLF line breaks', 'token: >-\r\n  Zmyslone77\r\n  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['token:']],
+    ['a quote prefix on each line', '> token: >-\n>   Zmyslone77\n>   Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['> token:']],
+    ['a diff prefix on each line', '+password: |\n+  Zmyslone77\n+  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['+password:']],
+    ['line numbers', '12: token: >-\n13:   Zmyslone77\n14:   Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['12: token:']],
+    ['a tag and an anchor', 'token: !!str &a |\n  Zmyslone77\n  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['token:']],
+    ['a JSON-escaped block', 'token: >-\\n  Zmyslone77\\n  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['token:']],
+    ['a JSON-escaped CRLF block', 'token: |\\r\\n  Zmyslone77\\r\\n  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['token:']],
+    ['a JSON string that opens with the header', '"token: >-\\n  Zmyslone77"', ['Zmyslone77'], ['token:']],
+    ['a description block, which is not a secret', 'description: |\n  Plain description text.', [], ['description: |\n  Plain description text.']],
+    ['a sentence with the word password and no block', 'Ask the admin for the password, then restart.', [], ['Ask the admin for the password, then restart.']],
+  ];
+  it.each(cases)('masks or keeps %s', (_label, block, secrets, kept) => {
     const session: PublishSession = {
       id: 'abc',
       title: 'Demo',
       messages: [{ role: 'user', text: `config:\n${block}\nplain text after the block` }],
     };
     const text = redactSession(session).session.messages[0]?.text ?? '';
-    expect(text).not.toContain('Zmyslone77');
-    expect(text).not.toContain('Zmyslone88');
+    for (const secret of secrets) expect(text).not.toContain(secret);
+    for (const part of kept) expect(text).toContain(part);
     expect(text).toContain('config:\n');
     expect(text).toMatch(/\nplain text after the block$/);
   });

@@ -5,7 +5,7 @@
  * the page layout is written for OMC.
  */
 
-import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { maskSecrets, SPLIT_BREAK } from '../../../scripts/lib/jev-mask.mjs';
 import { redactTokens } from '../../notifications/redact.js';
 
 export interface PublishMessage {
@@ -77,11 +77,20 @@ const BEARER_LABEL = /\bBearer(?=[ \t]+(?:password|passwd|passphrase)["']?[ \t]*
 const SECRET_LABEL_QUOTE =
   /(?:(?:key|token|secret|password|passwd|passphrase|pwd|pass|credentials?)["']?[ \t]*[:=]|--(?:password|passwd|passphrase|token|secret|pwd|pass)[ \t]+)[ \t]*(?<quote>["'])/gi;
 /**
- * A secret label that opens a YAML block scalar (`password: >-`, `token: |`, `- password: >+`, with an optional indentation indicator,
- * chomping indicator, tag or comment). Group 1 is the column of the key, group 2 the label through its separator; the indicators are masked.
+ * A YAML block scalar header: an optional quote, the list dashes before the key, the key, `:` or `=`, an optional tag and anchor, the `|`
+ * or `>` indicator with its indentation and chomping indicators, an optional comment and trailing white space. `before` is the text up to
+ * the indicator, which the caller masks; `lead` is the column of the key. The key is checked for a secret word by the caller. Each part is
+ * read once, so the cost is linear.
  */
-const SECRET_BLOCK_HEADER =
-  /^([ \t]*(?:-[ \t]+)*)([\w.-]*?(?:key|token|secret|password|passwd|passphrase|pwd|pass|credentials?)["']?[ \t]*[:=][ \t]*(?:[!&]\S*[ \t]+)?)[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#[^\r\n]*)?\r?$/i;
+const BLOCK_HEADER =
+  /^(?<before>(?<lead>[ \t]*(?:-[ \t]+)*)"?(?<key>'[^'\r\n]*'|[^\s:=#"'\-](?:[^:=#\r\n]*[^\s:=#\r\n])?)[ \t]*[:=][ \t]*(?:(?:!\S*|&\S+)[ \t]+)*)[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
+/** A secret word anywhere in a key name: `SECRET_KEY_BASE`, `secrets`, `API key`, `DB_PASSWORD`. */
+const SECRET_KEY_WORD = /key|token|secret|password|passwd|passphrase|pwd|pass|credential/i;
+/**
+ * The prefix of a line of a quoted or diffed text: `> `, `+`, a `-` directly before a key (a list dash has a space after it and stays in
+ * the indentation), or a line number. It is removed before the indentation of a block is read.
+ */
+const BLOCK_LINE_PREFIX = /^(?:>[ \t]?|\+|-(?=[^\s-])|\d+[:|]?[ \t]?)?/;
 /** The most characters of a quoted value that are masked. A value that does not close within the limit is masked to the end of the text. */
 const QUOTED_SECRET_LIMIT = 2000;
 /**
@@ -161,32 +170,35 @@ function maskQuotedSecrets(text: string): string {
 }
 
 /**
- * Masks every line of a YAML block scalar that follows a secret label: the header's indicators, then each following line indented deeper
- * than the key, blank lines included while the block lasts. The block ends at the first non-blank line at or left of the key's column;
- * that line and the text after it are left as they are. Runs before the other masks, so they read no block indicator that was masked.
+ * Masks every line of a YAML block scalar under a secret key: the header's indicators, then each following line indented deeper than the
+ * key, blank lines included while the block lasts. The block ends at the first non-blank line at or left of the key's column; that line
+ * and the text after it are left as they are. The indentation is read after the line prefix, and a serialized line break (`\n` in a JSON
+ * text) ends a line as a real one does. Tab indentation is not read: YAML does not allow it. Runs before the other masks, so they read no
+ * block indicator that was masked.
  */
 function maskBlockScalars(text: string): string {
-  const lines = text.split('\n');
+  const parts = text.split(SPLIT_BREAK); // a line, its break, the next line, ...
   let column = -1;
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index] ?? '';
-    const cr = line.endsWith('\r') ? '\r' : '';
+  for (let index = 0; index < parts.length; index += 2) {
+    const line = parts[index] ?? '';
+    const prefix = BLOCK_LINE_PREFIX.exec(line)?.[0] ?? '';
+    const rest = line.slice(prefix.length);
     if (column >= 0) {
-      if (line.trim() === '') continue;
-      const indent = line.length - line.trimStart().length;
+      if (rest.trim() === '') continue;
+      const indent = rest.length - rest.trimStart().length;
       if (indent > column) {
-        lines[index] = `${line.slice(0, indent)}****${cr}`;
+        parts[index] = `${prefix}${rest.slice(0, indent)}****`;
         continue;
       }
       column = -1;
     }
-    const header = SECRET_BLOCK_HEADER.exec(line);
-    if (header) {
-      column = header[1]?.length ?? 0;
-      lines[index] = `${header[1]}${header[2]}****${cr}`;
+    const header = BLOCK_HEADER.exec(rest);
+    if (header?.groups && SECRET_KEY_WORD.test(header.groups.key ?? '')) {
+      column = (header.groups.lead ?? '').length;
+      parts[index] = `${prefix}${header.groups.before ?? ''}****`;
     }
   }
-  return lines.join('\n');
+  return parts.join('');
 }
 
 /**
