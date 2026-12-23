@@ -10,7 +10,6 @@
  * fails open for ambiguous/free-form cases.
  */
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { readPlanTurnState, recordPlanTurnBlock, shouldBlockPlanTurn } from './lib/plan-turn-guard.mjs';
 import { execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { extname, join } from 'path';
@@ -1108,6 +1107,17 @@ function makeBlock(reason) {
   return { decision: 'block', reason };
 }
 
+// The plan turn guard is loaded only with OMC_PLAN_TURN_GUARD=1, so a lib/ copy that cannot load
+// does not stop this hook while the guard is off. A failed load fails open.
+async function loadPlanTurnGuard() {
+  if (process.env.OMC_PLAN_TURN_GUARD !== '1') return null;
+  try {
+    return await import('./lib/plan-turn-guard.mjs');
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   if (skippedByEnv()) {
     console.log(JSON.stringify({ suppressOutput: true }));
@@ -1128,10 +1138,13 @@ async function main() {
   }
 
   // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): a plan-mode turn ends with AskUserQuestion or ExitPlanMode.
-  const planTurnState = await readPlanTurnState(input);
-  if (shouldBlockPlanTurn(input, planTurnState) && await recordPlanTurnBlock(input, planTurnState)) {
-    console.log(JSON.stringify(makeBlock('[WORKFLOW DRIFT GUARD] This plan-mode turn ended without a question or a plan. Ask the open question with AskUserQuestion, or present the plan with ExitPlanMode.')));
-    return;
+  const planTurn = await loadPlanTurnGuard();
+  if (planTurn) {
+    const planTurnState = await planTurn.readPlanTurnState(input);
+    if (planTurn.shouldBlockPlanTurn(input, planTurnState) && await planTurn.recordPlanTurnBlock(input, planTurnState)) {
+      console.log(JSON.stringify(makeBlock('[WORKFLOW DRIFT GUARD] This plan-mode turn ended without a question or a plan. Ask the open question with AskUserQuestion, or present the plan with ExitPlanMode.')));
+      return;
+    }
   }
 
   const cwd = typeof input.cwd === 'string' ? input.cwd : (typeof input.directory === 'string' ? input.directory : process.cwd());

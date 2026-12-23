@@ -13,7 +13,10 @@ import { delimiter, dirname, join, resolve, basename, relative, isAbsolute, pars
 import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { createRequire } from 'module';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { privatePathMask } from './lib/jev-private-paths.mjs';
+import { downscaledReadInput } from './lib/png-resize.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
 import { PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf, patchWriterRoot } from './lib/patch-targets.mjs';
 import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
@@ -2846,24 +2849,81 @@ ${hookOutput.additionalContext}`
   return merged;
 }
 
-// The note of a Bash rewrite (OMC_BASH_INTERCEPT, bash-intercept.mjs) rides on the output that carries the new command (updatedInput), unless
+// The note of a change to the tool input (a Bash rewrite, bash-intercept.mjs, or an image copy, OMC_IMAGE_DOWNSCALE) rides on the output that carries the new input (updatedInput), unless
 // it denies. The note is set only when the rewrite is decided, after every refusal, so an output without updatedInput never takes it.
-let rewriteNote = '';
-function withRewriteNote(output) {
-  if (!rewriteNote || !output || typeof output !== 'object') return output;
+let updatedInputNote = '';
+function withUpdatedInputNote(output) {
+  if (!updatedInputNote || !output || typeof output !== 'object') return output;
   const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
   if (hookOutput.permissionDecision === 'deny' || hookOutput.updatedInput === undefined) return output;
   const context = typeof hookOutput.additionalContext === 'string' && hookOutput.additionalContext
-    ? `${rewriteNote}
+    ? `${updatedInputNote}
 
 ${hookOutput.additionalContext}`
-    : rewriteNote;
+    : updatedInputNote;
   const merged = { ...output, hookSpecificOutput: { ...hookOutput, hookEventName: 'PreToolUse', additionalContext: context } };
   delete merged.suppressOutput; // the note is meant to be seen
-  rewriteNote = '';
+  updatedInputNote = '';
   return merged;
 }
 
+// The real path of `path`; for a path that does not exist yet, the real path of its nearest existing ancestor with the rest appended.
+function realpathOfNearest(path) {
+  const rest = [];
+  let current = resolve(path);
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...rest);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(path);
+      rest.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+// True when the real path `path` is `root` or lies below it.
+function isWithin(path, root) {
+  const rel = relative(root, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+// Image downscale (OMC_IMAGE_DOWNSCALE=1, lib/png-resize.mjs): a full Read of a PNG above OMC_IMAGE_MAX_PX reads a copy of it. No copy is made when the
+// file, its real path or the copies directory lies outside the project (CLAUDE_PROJECT_DIR, else the working directory), in auto mode (an input changed
+// without a decision may be rejected there, as the Bash rewrite is also skipped), when a Read rule (deny or ask) sits in a settings file of this project or of the user (any such rule switches the function off for every read), when an organization policy source of the host exists (its policy is not read, so the presence alone counts: the managed settings files, the server-managed cache and the hybrid settings state of the config directory, the macOS managed preferences plists; on Windows and in WSL the function is always off), when the file or its real path is a private
+// path of OMC_JEV_COMPACT_PRIVATE_PATHS, or when a settings file cannot be read. The note names the original and both sizes.
+function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMode) {
+  if (process.env.OMC_IMAGE_DOWNSCALE !== '1' || toolName !== 'Read' || typeof toolInput.file_path !== 'string' || !stateDir) return null;
+  if (permissionMode === 'auto') return null;
+  const cwd = directory || process.cwd();
+  const projectDir = process.env.CLAUDE_PROJECT_DIR || cwd;
+  const original = resolve(cwd, toolInput.file_path);
+  const realOriginal = realpathOfNearest(original);
+  const realProject = realpathOfNearest(projectDir);
+  if (!isWithin(realOriginal, realProject) || !isWithin(realpathOfNearest(join(stateDir, 'images')), realProject)) return null;
+  const hidePaths = privatePathMask(process.env);
+  if (hidePaths && (hidePaths(original) !== original || hidePaths(realOriginal) !== realOriginal)) return null;
+  try {
+    const settings = createRequire(import.meta.url)('./provider/lib/settings.cjs');
+    if (settings.orgPolicyPresent(getClaudeConfigDir())) return null;
+    const files = [join(getClaudeConfigDir(), 'settings.json')];
+    for (const source of new Set([projectDir, cwd])) {
+      for (const entry of settings.projectSettingSources(source)) files.push(entry.file);
+    }
+    if (files.some((file) => settings.settingsReadRules(file, 'settings').length > 0)) return null;
+  } catch {
+    return null;
+  }
+  // The checked path is the one that is read: a `link/..` segment resolves differently in the kernel than in path.resolve.
+  const downscaled = downscaledReadInput({ toolName, toolInput: { ...toolInput, file_path: original }, cwd, stateDir });
+  if (!downscaled) return null;
+  const { original: source, from, to } = downscaled;
+  return {
+    updatedInput: downscaled.toolInput,
+    note: `[OMC IMAGE DOWNSCALE] ${source} is ${from.width}x${from.height} px; this Read returns a ${to.width}x${to.height} px copy (OMC_IMAGE_DOWNSCALE=1).`,
+  };
+}
 // The text of the content rules that matched with action remind (OMC_CONTENT_RULES=1, content-rules.mjs) rides on whatever output the
 // hook emits, unless it denies. Their once-rules count as fired only when the text is attached here, so a call that a later guard
 // refuses keeps them for the next call that passes.
@@ -3077,8 +3137,8 @@ async function recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId) {
 // passes, as the tool has no agent to answer for. An unsafe id or a busy record refuses the call, so the result is never lost silently.
 async function evaluateAgentYield(toolName, data, omcRoot) {
   if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
-  // Only the omc server's tool (the omc-tools server is named t): a same-named tool of another MCP server is not ours to record or allow.
-  if (toolName !== 'mcp__t__agent_yield') return undefined;
+  // Only the omc server's tool (the omc-tools server is named t, with or without the plugin prefix): a same-named tool of another MCP server is not ours to record or allow.
+  if (toolName !== 'mcp__t__agent_yield' && toolName !== 'mcp__plugin_oh-my-claudecode_t__agent_yield') return undefined;
   const agentId = typeof data.agent_id === 'string' ? data.agent_id : '';
   const { hookSessionId } = await import('./lib/agent-result-store.mjs');
   const sessionId = hookSessionId(data);
@@ -3134,7 +3194,7 @@ function emitPreToolUseOutput(output, input, space = 0) {
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
   output = withShellCheckContext(output);
-  output = withRewriteNote(output);
+  output = withUpdatedInputNote(output);
   output = withContentRuleContext(output);
   // With the text cleaning switch on, every text of the output (a refusal, a model routing notice, the shell check warnings, the
   // reminders) is cleaned and bounded here, at the one place where the hook emits, so that no branch can skip it. updatedInput,
@@ -3777,6 +3837,13 @@ async function main() {
     await recordTurnTool(data);
     await setJevHookContext(data);
     await resolveJevSessionFiles(data, directory);
+    if (process.env.OMC_KEEP_AWAKE === '1') {
+      try {
+        const { touchLease, deliverSystemMessage } = await import('./lib/keep-awake.mjs');
+        const notice = touchLease(data.session_id, 900);
+        if (notice) deliverSystemMessage(notice);
+      } catch { /* keep-awake never breaks the hook */ }
+    }
 
     // TDD state hardening (OMC_TDD_GUARD_HARDEN=1) runs before the effect guard below: a call both guards cover gets the TDD text.
     const tddHardeningDeny = await evaluateTddHardening(toolName, data, directory, omcRoot);
@@ -4140,11 +4207,26 @@ async function main() {
       }
       const toolModel = toolInput.model;
       if (isForceInheritEnabled()) {
+        // A model param that is not a string has no model ID to check. Refuse it here: the checks below
+        // would throw on it, and the top-level catch would then allow the call.
+        if (toolModel != null && typeof toolModel !== 'string') {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('model-routing', `[MODEL ROUTING] The \`model\` parameter is not a string (${Array.isArray(toolModel) ? 'array' : typeof toolModel}), so it cannot be read as a model ID. Remove the \`model\` parameter, or pass a tier alias (sonnet/opus/haiku) as a string.`, data, stateDir)
+            }
+          }, data);
+          return;
+        }
+        // Trimmed: a trailing space or newline must not hide the [1m] suffix or the tier alias.
+        const requestedModel = (toolModel || '').trim();
         // Check both vars: if either carries [1m] the session model is unsafe for sub-agents.
         // Avoids a split-brain between the hook and runtime code that may read the vars in
         // different orders (e.g. model-contract.ts uses ANTHROPIC_MODEL first).
-        const claudeModel = process.env.CLAUDE_MODEL || '';
-        const anthropicModel = process.env.ANTHROPIC_MODEL || '';
+        const claudeModel = (process.env.CLAUDE_MODEL || '').trim();
+        const anthropicModel = (process.env.ANTHROPIC_MODEL || '').trim();
         const sessionHasLmSuffix =
           hasExtendedContextSuffix(claudeModel) || hasExtendedContextSuffix(anthropicModel);
         // For error messages: prefer whichever var actually carries the [1m] suffix.
@@ -4154,15 +4236,16 @@ async function main() {
             ? anthropicModel
             : claudeModel || anthropicModel;
 
+        // A non-empty model param is always checked, even when it is only whitespace (which denies as before).
         if (toolModel) {
           // Allow tier aliases (sonnet/opus/haiku) when a subagent-safe model can be
           // resolved for that tier. Resolution chain: OMC_SUBAGENT_MODEL (global override)
           // → CLAUDE_CODE_BEDROCK_*_MODEL → ANTHROPIC_DEFAULT_*_MODEL.
-          if (isTierAlias(toolModel) && resolveTierAliasToSafeModel(toolModel)) {
+          if (isTierAlias(requestedModel) && resolveTierAliasToSafeModel(requestedModel)) {
             // fall through to continue — tier alias resolves to a safe provider-specific ID
-          } else if (!isSubagentSafeModelId(toolModel) && !isAltProviderModelId(toolModel)) {
-            const tierUpper = isTierAlias(toolModel) ? toolModel.toUpperCase() : '';
-            const derivedTier = tierUpper || (normalizeToCcAlias(toolModel) || '').toUpperCase();
+          } else if (!isSubagentSafeModelId(requestedModel) && !isAltProviderModelId(requestedModel)) {
+            const tierUpper = isTierAlias(requestedModel) ? requestedModel.toUpperCase() : '';
+            const derivedTier = tierUpper || (normalizeToCcAlias(requestedModel) || '').toUpperCase();
             const guidance = derivedTier
               ? `Set ANTHROPIC_DEFAULT_${derivedTier}_MODEL=<valid-bedrock-id> in settings.json env, or set OMC_SUBAGENT_MODEL as a global override.`
               : `Remove the \`model\` parameter, or set ANTHROPIC_DEFAULT_SONNET_MODEL=<valid-bedrock-id> in settings.json env.`;
@@ -4171,7 +4254,7 @@ async function main() {
               hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
                 permissionDecision: 'deny',
-                permissionDecisionReason: denialReasonWithCounter('model-routing', `[MODEL ROUTING] This environment uses a non-standard provider (Bedrock/Vertex/proxy). ${guidance} The model "${toolModel}" is not valid for this provider.`, data, stateDir)
+                permissionDecisionReason: denialReasonWithCounter('model-routing', `[MODEL ROUTING] This environment uses a non-standard provider (Bedrock/Vertex/proxy). ${guidance} The model "${requestedModel}" is not valid for this provider.`, data, stateDir)
               }
             }, data);
             return;
@@ -4436,6 +4519,13 @@ async function main() {
       return;
     }
 
+    // Image downscale (OMC_IMAGE_DOWNSCALE=1): the Read gets a copy of a large PNG, and the note rides on the output that carries the new input.
+    const downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
+    if (downscale) {
+      updatedToolInput = downscale.updatedInput;
+      updatedInputNote = downscale.note;
+    }
+
     const { warning: slopWarning, appliedAction } = generateSlopWarning(data, toolName);
     // A suppressed warning is applied as soon as it is decided; an added one only once it reaches the output.
     if (appliedAction && appliedAction.action.to === 'none') recordJevApplied('slop-warning', appliedAction);
@@ -4488,13 +4578,13 @@ async function main() {
       }
     }
 
-    // Opt-in Bash rewrites (OMC_BASH_INTERCEPT): the command text changes through updatedInput and rewriteNote says why. Decided here, last,
+    // Opt-in Bash rewrites (OMC_BASH_INTERCEPT): the command text changes through updatedInput and updatedInputNote says why. Decided here, last,
     // so a refusal above leaves no note behind. Not in auto mode, where an input changed without a decision may be rejected.
     if (bashIntercept && bashIntercept.rules.size > 0 && data.permission_mode !== 'auto') {
       const rewrite = rewriteBashCommand(bashCommand, bashIntercept.rules);
       if (rewrite) {
         updatedToolInput = { ...bashInput, command: rewrite.command };
-        rewriteNote = rewrite.note;
+        updatedInputNote = rewrite.note;
       }
     }
 
