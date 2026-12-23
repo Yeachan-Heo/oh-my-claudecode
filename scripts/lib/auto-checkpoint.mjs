@@ -123,11 +123,16 @@ export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
     snapshots: [],
     // The repository the turn starts in: the turn commit runs only at a Stop in that same repository.
     root: commits ? repoRoot(cwd) : null,
-    startDirty: commits ? dirtySnapshot(cwd) : {},
+    startDirty: {},
     saved: false,
     wrote: false,
     notified: previous?.notified === true,
   };
+  if (commits) {
+    // Until the snapshot of the dirty files is taken, the previous turn's state must not stand: a turn whose snapshot fails commits nothing.
+    writeState(path, { ...state, commitFailed: true });
+    state.startDirty = dirtySnapshot(cwd);
+  }
   writeState(path, state);
 }
 

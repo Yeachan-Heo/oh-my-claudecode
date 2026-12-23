@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -145,19 +145,44 @@ describe('auto commits of a turn', () => {
     expect(git(dir, ['status', '--porcelain'])).toContain('a.txt');
   });
 
-  it('makes no turn commit at a Stop in another repository than the turn started in', async () => {
+  it('makes no turn commit at a Stop in another worktree of the repository than the turn started in', async () => {
     const dir = gitRepo();
-    const other = gitRepo();
+    const other = join(tempDir('omc-auto-other-'), 'worktree');
+    git(dir, ['worktree', 'add', '-q', '-b', 'other', other]);
     const home = tempDir('omc-auto-home-');
     const env = { OMC_AUTO_COMMIT: '1', OMC_STATE_DIR: join(home, 'omc-state') };
     await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'fix bug', cwd: dir }, dir, hookEnv(home, env));
     await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Write', tool_input: { file_path: 'a.txt' } }, dir, hookEnv(home, env));
     writeFileSync(join(dir, 'a.txt'), 'agent edit\n');
+    writeFileSync(join(other, 'a.txt'), 'other edit\n');
     await runHook(AUTO_COMMIT, STOP(other), other, hookEnv(home, env));
 
     expect(git(dir, ['log', '--format=%s']).split('\n')).toEqual(['init']);
     expect(git(dir, ['status', '--porcelain'])).toContain('a.txt');
     expect(git(other, ['log', '--format=%s']).split('\n')).toEqual(['init']);
+    expect(git(other, ['status', '--porcelain'])).toContain('a.txt');
+  });
+
+  it('saves a turn-start snapshot failure as no turn commit, and keeps the edits made between the turns out of it', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const env = { OMC_AUTO_COMMIT: '1' };
+    await userEditThenAgentTurn(dir, home, env);
+    const index = join(dir, '.git', 'index');
+    const indexBytes = readFileSync(index);
+    // The second turn starts with a corrupt index, so the snapshot of its dirty files fails.
+    writeFileSync(index, 'not an index');
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'second', cwd: dir }, dir, hookEnv(home, env));
+    writeFileSync(index, indexBytes);
+    writeFileSync(join(dir, 'a.txt'), 'user edit 2\n');
+    await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Write', tool_input: { file_path: 'c.txt' } }, dir, hookEnv(home, env));
+    writeFileSync(join(dir, 'c.txt'), 'turn 2\n');
+    const stop = await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env));
+
+    expect(git(dir, ['log', '-1', '--format=%s'])).toBe('chore(omc): save uncommitted changes');
+    expect(git(dir, ['show', 'HEAD:a.txt'])).toBe('user edit 2');
+    expect(git(dir, ['log', '--format=%s']).split('\n')).not.toContain('chore(omc): second');
+    expect(JSON.parse(stop.stdout).systemMessage).toMatch(/commit/);
   });
 
   it('makes no turn commit and gives the notice when the save of the user files was refused by a git hook', async () => {
