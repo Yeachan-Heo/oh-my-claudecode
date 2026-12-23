@@ -156,9 +156,9 @@ describe('change window install and uninstall', () => {
     git(repo, ['config', 'core.hooksPath', 'old/hooks']);
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
 
-    const moved = join(dirname(repo), 'moved');
+    const moved = join(mkdtempSync(join(tmpdir(), 'omc-change-window-moved-')), 'moved');
     renameSync(repo, moved);
-    dirs.push(moved);
+    dirs.push(dirname(moved));
     clockRoots = [moved];
     expect(changeWindowInstall({ cwd: moved, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
     expect(JSON.parse(readFileSync(join(moved, LOCATOR), 'utf8')).previousHooksDir).toBe('old/hooks');
@@ -246,6 +246,67 @@ describe('change window install and uninstall', () => {
     setNow(AFTER);
     expect(gitResult(repo, ['commit', '-q', '-m', 'second']).status).toBe(0);
     expect(readFileSync(join(repo, 'ran.log'), 'utf8')).toBe('ran\n');
+  });
+
+  it('keeps the core.sshCommand the user set when a strict window moves with its repository', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    git(repo, ['config', 'core.sshCommand', 'echo user-ssh']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, mode: 'strict', out: captured().out })).toBe(0);
+
+    const moved = join(mkdtempSync(join(tmpdir(), 'omc-change-window-moved-')), 'moved');
+    dirs.push(dirname(moved));
+    renameSync(repo, moved);
+    clockRoots = [moved];
+    expect(changeWindowInstall({ cwd: moved, ...WEEKDAY_WINDOW, mode: 'strict', out: captured().out })).toBe(0);
+    expect(JSON.parse(readFileSync(join(moved, LOCATOR), 'utf8')).sshLocal).toBe('echo user-ssh');
+
+    expect(changeWindowUninstall({ cwd: moved, out: captured().out })).toBe(0);
+    expect(git(moved, ['config', '--get', 'core.sshCommand']).trim()).toBe('echo user-ssh');
+  });
+
+  it('refuses a commit inside the window even when the guard variable of the previous hook is already set', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    stageFile(repo, 'b.txt');
+    setNow(INSIDE);
+    const root = realpathSync(repo);
+    const saved = process.env.OMC_CHANGE_WINDOW_RUNNING_PREVIOUS;
+    process.env.OMC_CHANGE_WINDOW_RUNNING_PREVIOUS = `pre-commit\n${join(root, '.git', 'hooks')}\n${root}`;
+    try {
+      const commit = gitResult(repo, ['commit', '-q', '-m', 'second']);
+      expect(commit.status).not.toBe(0);
+      expect(commit.stderr).toContain('change window');
+    } finally {
+      if (saved === undefined) delete process.env.OMC_CHANGE_WINDOW_RUNNING_PREVIOUS;
+      else process.env.OMC_CHANGE_WINDOW_RUNNING_PREVIOUS = saved;
+    }
+    expect(ledgerEntries(repo)).toHaveLength(1);
+  });
+
+  it('runs the replaced hook once when the entry is missing, and the guard stops the loop through it', () => {
+    const repo = makeRepo();
+    const own = join(repo, 'own-hooks');
+    const template = readFileSync(join(process.cwd(), 'scripts', 'change-window-hooks', 'wrapper.sh'), 'utf8');
+    const wrapper = join(repo, 'pre-commit-wrapper');
+    writeFileSync(wrapper, template
+      .replaceAll('@NODE@', `'${join(repo, 'missing-node')}'`)
+      .replaceAll('@ENTRY@', `'${join(repo, 'missing-entry.mjs')}'`)
+      .replaceAll('@PREVIOUS@', `'${own}'`)
+      .replaceAll('@HOOK@', "'pre-commit'"));
+    chmodSync(wrapper, 0o755);
+    // The replaced hook calls the wrapper again while it has run fewer than three times: without the guard each call runs it once more.
+    writeExecutable(join(own, 'pre-commit'), `#!/bin/sh\necho ran >> ran.log\nif [ "$(wc -l < ran.log)" -lt 3 ]; then\n  "${wrapper}" "$@"\nfi\n`);
+    const result = spawnSync(wrapper, [], { cwd: repo, encoding: 'utf8', env: isolatedGitEnv() });
+    expect(readFileSync(join(repo, 'ran.log'), 'utf8')).toBe('ran\n');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('the hook entry is missing');
   });
 
   it('runs the user hook of each repository when a hook commits in another one that shares its hooks directory', () => {
