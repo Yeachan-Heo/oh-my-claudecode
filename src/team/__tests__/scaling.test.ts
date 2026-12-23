@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'fs/promises';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
+import { execFileSync } from 'child_process';
 import {
   activateTeamInstanceUnderLock,
   createTeamInstanceBinding,
@@ -498,6 +499,32 @@ describe('scaleUp duplicate worker guard', () => {
     expect(tmuxUtilsMocks.tmuxSpawn).toHaveBeenCalledWith([
       'split-window', '-v', '-t', '%1', '-d', '-P', '-F', '#{pane_id}', '-c', resolve(cwd),
     ]);
+  });
+
+  it('starts a scaled-up worker in the leader directory when scale-up runs from the repository root', async () => {
+    execFileSync('git', ['init'], { cwd, stdio: 'pipe' });
+    // beforeEach seeded the instance while cwd was not a repository, under the non-git state root.
+    // git init moves the workspace to its project identity, so the fixture must be seeded there.
+    await activateFixtureInstance('demo-team', cwd);
+    const pkg = join(cwd, 'pkg');
+    await mkdir(pkg, { recursive: true });
+    const pkgReal = await realpath(pkg);
+    config = makeConfig({ leader_cwd: pkgReal });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'claude',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 2, nextWorkerIndex: 3 });
+    expect(tmuxUtilsMocks.tmuxSpawn).toHaveBeenCalledWith([
+      'split-window', '-v', '-t', '%1', '-d', '-P', '-F', '#{pane_id}', '-c', pkgReal,
+    ]);
+    expect(existsSync(join(pkgReal, '.omc'))).toBe(false);
   });
 
   it('requires the immutable instance authority before scale-up effects', async () => {
