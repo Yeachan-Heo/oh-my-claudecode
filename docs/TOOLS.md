@@ -35,6 +35,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
+- [Document](#document) — Reads the text of docx, xlsx and pptx files (opt-in with `OMC_ENABLE_TOOLS=document`)
 - [Remote Tasks](#remote-tasks) — Runs a task on another OMC host through ssh (opt-in with `OMC_ENABLE_TOOLS=remote`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
@@ -1331,6 +1332,21 @@ Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUG
 
 ---
 
+## Document
+
+Opt-in group `document`: register it with `OMC_ENABLE_TOOLS=document`.
+
+### Tool
+
+#### `document_read`
+
+Reads the text of a docx, xlsx or pptx file without unpacking it to disk. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. Headings `Heading1` to `Heading6` become `#` to `######`, and tables become Markdown tables. Tabs and line breaks in the text are kept as a tab and a new line. Each sheet of a workbook is a table under its name, and a number whose cell style shows a date or a time is written as ISO 8601 (the `date1904` date system is honoured). Each slide is a section with its text and its notes. The text is capped at 32 KB. A table or a sheet that does not fit is cut after its last whole row that fits, and a sheet keeps its name even when no row fits; any other section that does not fit is left out whole. A read that reaches the cap ends with a note that the rest of the document is not read. Control characters are removed from the text.
+
+```
+document_read(path="reports/q4.docx")
+```
+---
+
 ## Artifacts
 
 Publishes a folder of files to a public URL through a provider. Opt-in group `artifact`: register it with `OMC_ENABLE_TOOLS=artifact`. Every artifact is public: anyone with the link can open it, so `artifact_publish` needs `confirm_public: true`.
@@ -1524,6 +1540,8 @@ While a group is enabled, the server sends one instructions line for it.
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+| `custom` | the tools of the [custom tool directories](#custom-tools) |
+| `document` | `document_read` |
 | `offload` | `offload_task` |
 
 ### Binary analysis (`binary`)
@@ -1608,7 +1626,44 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
+| `custom` | the tools of the custom tool directories |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
 The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.
+
+## Custom Tools
+
+A user adds tools by putting files into the custom tool directories. They are registered on the standalone MCP server only while `OMC_ENABLE_TOOLS` names the `custom` group, and they are read when the server starts. The directories are:
+
+- the global tools directory, `tools/` under the OMC config root (`~/.omc/tools`, or `OMC_HOME/tools`);
+- each directory in `OMC_CUSTOM_TOOLS_PATHS`, separated like `PATH`;
+- `tools/` in the OMC root of the project that holds the working directory (`.omc/` at the git top level, or at the workspace marker; the working directory's own `.omc/` when it is outside git and has no workspace marker; or the directory that `OMC_STATE_DIR` selects), only when `OMC_TRUST_PROJECT_TOOLS=1`. Each directory is read once.
+
+A module file (`.mjs`) default-exports a factory `(api) => tool | tool[]`. `api` is `{ cwd, exec, logger, z }`. `exec(program, args)` runs a program without a shell and returns its `stdout`, `stderr` and `code`; a stream larger than 8 MB fails the call. A tool is `{ name, description, schema, annotations?, handler }`:
+
+- `name` matches `^[a-z][a-z0-9_]{2,40}$` and is not the name of a built-in tool;
+- `schema` is a raw shape whose fields are built from `api.z` (a schema from another zod copy is refused);
+- `handler(args)` returns the result text. A throw is returned as an error result, framed as untrusted output like every other custom result.
+
+A command file (`.json`) describes a tool that runs a shell command:
+
+```json
+{
+  "name": "count_chars",
+  "description": "Counts the bytes of WORD.",
+  "command": "printf '%s' \"$WORD\" | wc -c",
+  "params": { "WORD": { "type": "string", "description": "The text to count." } },
+  "timeoutMs": 5000
+}
+```
+
+`params` maps an uppercase variable name to `{ type: "string" | "number" | "boolean", description?, optional? }`. A parameter may not take the name of a variable that the shell or a program reads to change how it runs (`PATH`, `HOME`, `SHELL`, `IFS`, `BASH_ENV`, `NODE_OPTIONS`, `PYTHONPATH` and similar, or any `LD_*`, `DYLD_*` or `BASH_FUNC_*` name); such a file is refused when it loads, and the reason is logged. Each parameter reaches the command only as an environment variable, and the whole input as JSON on stdin. The command runs with `/bin/sh` in the server's working directory; `timeoutMs` (default 60000, at most 60000) stops it and its process group. The command text is checked when the file loads with the Bash rules, in the `verify` profile of the role Bash guard and with the `OMC_BASH_INTERCEPT` rules in force: a refused command is not registered, and the reason is logged. Command tools are marked `destructiveHint: true`, and they are not available on Windows.
+
+A result is capped at 64 KB, frame included, and framed as untrusted output. A cut result ends with `[N bytes cut]`, where N counts every byte the command printed past the limit. A command that exits non-zero returns an error result whose text is `exit code N`, then its `stderr`, then its `stdout`, in one frame under the same limit. A call that runs past 60 s returns an error. A file that does not load, and a tool that fails a check, is skipped; the reason is written to stderr as `rejected: <reason>`. A directory in `OMC_CUSTOM_TOOLS_PATHS` that does not exist is logged; the default directories are skipped without a line.
+
+The in-process server (`omcToolsServer`) does not load custom tools; only the standalone server does.
+
+#### `custom_tools_reload`
+
+Loads the custom tools again from their directories. Added, changed and removed files take effect at once, and the standalone server sends `notifications/tools/list_changed` to the host. Its capability is announced only while the `custom` group is enabled.

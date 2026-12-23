@@ -1133,6 +1133,20 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 | `OMC_REDACT_TOOL_OUTPUT` | (unset, off) | `1` masks credential patterns in tool results and in the hook message, as described above. Any other value leaves the results unchanged. |
 | `OMC_PROBE_TOOL_RESPONSE` | (unset, off) | Set to a file path to have the PostToolUse hook append one JSON line per call to that file: the tool name, the keys of the tool input and the shape of the result (keys and types, and for a string its length and a masked sample of at most 200 characters). At most 20 lines are written per tool. A write error never changes the hook's answer. Used to record which tool results the host accepts as a replacement. |
 
+### Computer use over qwen-cua-driver (`OMC_COMPUTER=1`)
+
+Set `OMC_COMPUTER` to `1` to add three checks for the MCP tools whose server name contains `cua` (for example `mcp__qwen-cua-driver__type_text`; a tool such as `mcp__ops__evacuate_nodes` is not matched). Without it, each hook answers as before. The switch is off by default. The matcher is `^mcp__(?:(?!__).)*cua`, the same rule the scripts apply.
+
+- `computer-guard.mjs` (PreToolUse, a trusted Worker in `run.cjs`) denies `launch_app` of a terminal or a password manager (by the `name`, `launch_path` or `bundle_id` field) and a text-typing tool (`type_text`, `type_text_chars`, `set_value`) whose text (its `text` or `value` field) holds a credential by its form (the `maskHighConfidenceSecrets` profile). The reason never repeats the text. The short program names `cmd`, `pwsh`, `foot` and `kgx` deny only as the whole program name, without the directory and a `.exe` suffix, so `footage` is allowed; the other names match inside a longer name (`ghostty`, `ptyxis`, `urxvt`, `org.gnome.Console`, and so on).
+- `computer-observe.mjs` (PostToolUse, through `composeToolOutput`): the text block of a snapshot that holds an element tree (`[N]` rows) is cut to 12000 bytes. The rows that carry the `focused` field are kept, and a line says how many rows were cut. Image blocks (screenshots) are not changed. The result is masked first (with `OMC_REDACT_TOOL_OUTPUT=1`) and cut after, so the cut never splits a credential that is still unmasked. A result that is only the array of blocks is cut too. When the cut fails, the masked result is kept whole and a `[OBSERVE]` notice is added. The replacement follows the MCP rule of the masking above.
+
+These checks are plugin hooks, registered by `hooks/hooks.json`. A standalone install (`omc gui install` without the plugin) adds the driver server but no hook template holds a computer-use check, so there nothing denies a launch, cuts a tree or adds the failure note.
+- `post-tool-use-failure.mjs` (PostToolUseFailure): after a `window_not_found` error the guidance says the window was not found; after a `permission_denied` error (also the accessibility and screen recording forms) it says permission was denied.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_COMPUTER` | (unset, off) | `1` enables the three checks above. Any other value leaves the hooks unchanged. |
+
 ## Magic Keywords
 
 Magic keywords automatically activate OMC skills or execution modes when specific words or patterns are detected in the user's natural language prompt. No slash command is needed — include a keyword in your prompt and the feature activates automatically.
