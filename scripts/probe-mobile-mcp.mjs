@@ -101,9 +101,13 @@ async function probe() {
   if (listed.error) throw new Error(`tools/list failed: ${listed.error.message}`);
   const toolNames = (listed.result?.tools ?? []).map((tool) => tool.name);
   const mobileTools = toolNames.filter((name) => name.startsWith('mobile_'));
+  if (mobileTools.length === 0) throw new Error('the server lists no mobile_* tools');
 
   const devices = await request('tools/call', { name: 'mobile_list_available_devices', arguments: {} });
-  const deviceText = devices.error ? `error: ${devices.error.message}` : textOf(devices.result);
+  if (devices.error || devices.result?.isError) {
+    throw new Error(`mobile_list_available_devices failed: ${devices.error?.message ?? textOf(devices.result)}`);
+  }
+  const deviceText = textOf(devices.result);
 
   return {
     server: PACKAGE,

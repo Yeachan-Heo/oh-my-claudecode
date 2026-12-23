@@ -2,7 +2,7 @@
  * Sandbox tools. `sandbox_run` runs python, node or bash code in a child process of the project; `sandbox_batch` runs bash
  * commands in order and answers with the hits of its queries. The output of a large run, and every output of a batch, is kept
  * in the output index (`output`, source `run:`), so the reply holds only the best chunks and the sha of each output.
- * Registered only with OMC_ENABLE_TOOLS=sandbox (opt-in-tools.ts).
+ * Registered only with OMC_ENABLE_TOOLS=sandbox-run (opt-in-tools.ts).
  */
 
 import { randomUUID } from 'node:crypto';

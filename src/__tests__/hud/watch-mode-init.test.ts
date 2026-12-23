@@ -199,6 +199,7 @@ describe('HUD watch mode initialization', () => {
       resolveToWorktreeRoot: vi.fn((cwd?: string) => cwd ?? '/tmp/worktree'),
       resolveTranscriptPath: vi.fn((transcriptPath?: string) => transcriptPath),
       getOmcRoot: vi.fn(() => '/tmp/worktree/.omc'),
+      resolveSessionStateAnchor: (directory: string) => directory,
       resolveSessionStatePaths: vi.fn(
         (_name: string, sessionId: string | undefined, root: string, options: { fileName: string }) => ({
           effectiveWrite: `${root}/.omc/state/${sessionId ? `sessions/${sessionId}/` : ''}${options.fileName}`,
@@ -460,22 +461,26 @@ describe('HUD watch mode initialization', () => {
     },
   );
 
-  it('an account session neither calls the usage API nor uses stdin rate limits, and shows the pool view', async () => {
+  it.each([
+    ['without the gateway', undefined, false],
+    ['through the gateway', 'anthropic', true],
+  ])('an account session %s neither calls the usage API nor uses stdin rate limits, and shows the pool view', async (_, marker, gatewayDown) => {
     // The state directory sits in a fresh parent: the gateway directory is its sibling `proxy`, so no gateway of the host's tmp directory is read.
     // OMC_PROVIDER_PROXY_DIR of the host (a running provider gateway) is set aside for the case.
+    // The gateway state is reported only for a gateway session, which the launcher marks with OMC_ACCOUNT_POOL; the marker of the host is set aside.
     const parent = mkdtempSync(join(tmpdir(), 'omc-hud-account-session-'));
     const accountsDir = join(parent, 'accounts');
     mkdirSync(accountsDir);
     const savedProxyDir = process.env.OMC_PROVIDER_PROXY_DIR;
     const savedAccountPool = process.env.OMC_ACCOUNT_POOL;
     delete process.env.OMC_PROVIDER_PROXY_DIR;
+    if (marker === undefined) delete process.env.OMC_ACCOUNT_POOL;
+    else process.env.OMC_ACCOUNT_POOL = marker;
     writeFileSync(
       join(accountsDir, 'state.json'),
       JSON.stringify({ sessions: { 'session-1': { account: 'b', lastSeen: 1 } }, bench: { accounts: {}, models: {} } }),
     );
     process.env.OMC_ACCOUNTS_STATE_DIR = accountsDir;
-    // The launcher marks a session that runs through the account gateway with OMC_ACCOUNT_POOL; only such a session reports the gateway state.
-    process.env.OMC_ACCOUNT_POOL = 'anthropic';
     try {
       const hud = await importHudModule({
         config: makeConfig(true),
@@ -490,16 +495,16 @@ describe('HUD watch mode initialization', () => {
         expect.objectContaining({
           rateLimitsResult: null,
           accountSession: true,
-          accountPool: expect.objectContaining({ accountId: 'b', mode: 'auto', gatewayDown: true }),
+          accountPool: expect.objectContaining({ accountId: 'b', mode: 'auto', gatewayDown }),
         }),
         expect.anything(),
       );
     } finally {
       delete process.env.OMC_ACCOUNTS_STATE_DIR;
-      if (savedProxyDir === undefined) delete process.env.OMC_PROVIDER_PROXY_DIR;
-      else process.env.OMC_PROVIDER_PROXY_DIR = savedProxyDir;
       if (savedAccountPool === undefined) delete process.env.OMC_ACCOUNT_POOL;
       else process.env.OMC_ACCOUNT_POOL = savedAccountPool;
+      if (savedProxyDir === undefined) delete process.env.OMC_PROVIDER_PROXY_DIR;
+      else process.env.OMC_PROVIDER_PROXY_DIR = savedProxyDir;
       rmSync(parent, { recursive: true, force: true });
     }
   });

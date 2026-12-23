@@ -7,6 +7,7 @@ const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const MANIFEST = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
 const { resolveJevTimeoutMs } = await import(pathToFileURL(join(ROOT, 'scripts', 'jev-resolve.mjs')).href);
 const { activeResolverBufferMs } = await import(pathToFileURL(join(ROOT, 'scripts', 'lib', 'jev-shadow.mjs')).href);
+const { JEV_POINTS } = await import(pathToFileURL(join(ROOT, 'scripts', 'lib', 'jev-points.mjs')).href);
 
 // In active mode a hook waits for each Jev request with spawnSync, so the
 // requests of one hook process add up. run.cjs stops a hook at its manifest
@@ -17,20 +18,21 @@ const WINDOWS_CUSHION_MS = 1500;
 // bridge attempts in one Stop event; it runs between the two Jev requests.
 const BRIDGE_DELEGATION_MS = 6000;
 
-// Hooks that wait for Jev, with the requests one process can send in a row.
+// Hooks that wait for Jev, with the requests one process can send in a row. A point
+// that is named-only (delegation) is listed as if it were on, the worst case.
 // Known gap, not covered here: keyword-detector.mjs can send three requests
 // (skill-trigger, intent, task-size), but run.cjs caps its Worker at 8 s
 // whatever the manifest says (TRUSTED_WORKER_HOOKS in scripts/run.cjs), so a
 // manifest timeout cannot fix it.
 const JEV_HOOKS = [
-  { script: 'pre-tool-enforcer.mjs', event: 'PreToolUse', points: ['model-routing', 'slop-warning'], extraMs: 0 },
+  { script: 'pre-tool-enforcer.mjs', event: 'PreToolUse', points: ['model-routing', 'slop-warning', 'delegation'], extraMs: 0 },
   { script: 'post-tool-verifier.mjs', event: 'PostToolUse', points: ['context-pruning'], extraMs: 0 },
   {
     script: 'persistent-mode.mjs',
     event: 'Stop',
-    // loop-continuation is asked once per mode that can block; when ralph lets
-    // the Stop through, the autopilot handler asks it a second time.
-    points: ['learner-extraction', 'loop-continuation', 'loop-continuation'],
+    // loop-continuation has three call sites in one Stop: the ralph judgment,
+    // the ralph extension, and the autopilot handler (scripts/persistent-mode.mjs).
+    points: ['learner-extraction', 'loop-continuation', 'loop-continuation', 'loop-continuation'],
     extraMs: BRIDGE_DELEGATION_MS,
   },
   { script: 'code-simplifier.mjs', event: 'Stop', points: ['simplifier-trigger'], extraMs: 0 },
@@ -68,6 +70,14 @@ describe('hook timeouts for hooks that wait for Jev', () => {
   it.each(JEV_HOOKS)('$script sends the points listed here', ({ script, points }) => {
     const source = readFileSync(join(ROOT, 'scripts', script), 'utf8');
     for (const point of new Set(points)) expect(source).toMatch(new RegExp(`point: ['"]${point}['"]`));
+  });
+
+  it.each(JEV_HOOKS)('$script sends no registered Jev point that is not listed here', ({ script, points }) => {
+    const source = readFileSync(join(ROOT, 'scripts', script), 'utf8');
+    const sent = new Set(
+      [...source.matchAll(/point: ['"]([a-z-]+)['"]/g)].map((match) => match[1]).filter((point) => Object.hasOwn(JEV_POINTS, point)),
+    );
+    expect([...sent].sort()).toEqual([...new Set(points)].sort());
   });
 
   it.each(JEV_HOOKS)(

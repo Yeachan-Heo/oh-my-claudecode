@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -84,9 +84,31 @@ function isInside(directory, path) {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-function isFile(path) {
+function realpathOrNull(path) {
   try {
-    return statSync(path).isFile();
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+// The real paths of the plan directories that lie inside the project, its OMC state root or the Claude config dir. A plan directory
+// that resolves elsewhere (a symlink, or a plansDirectory setting) holds no plan. A missing plans directory holds no plan either.
+function realPlanDirectories(directory, omcRoot) {
+  const roots = [directory, omcRoot, getClaudeConfigDir()].map(realpathOrNull).filter((root) => root !== null);
+  const dirs = [];
+  for (const dir of planDirectories(directory, omcRoot)) {
+    const real = realpathOrNull(dir.path);
+    if (real !== null && roots.some((root) => isInside(root, real))) dirs.push(real);
+  }
+  return dirs;
+}
+
+// A plan is a regular file whose real path, after every symlink in the path is resolved, lies inside a plan directory.
+function isPlanFile(path, realDirs) {
+  try {
+    const target = realpathSync(path);
+    return statSync(target).isFile() && realDirs.some((dir) => isInside(dir, target));
   } catch {
     return false;
   }
@@ -148,17 +170,17 @@ function readPointerEntries(omcRoot) {
   return entries;
 }
 
-function activeBoulderPlan(directory, omcRoot) {
+function activeBoulderPlan(directory, omcRoot, realDirs) {
   try {
     const state = JSON.parse(readFileSync(join(omcRoot, 'boulder.json'), 'utf-8'));
     const active = typeof state?.active_plan === 'string' && state.active_plan !== '' ? absolutePath(directory, state.active_plan) : null;
-    return active !== null && isFile(active) ? active : null;
+    return active !== null && isPlanFile(active, realDirs) ? active : null;
   } catch {
     return null;
   }
 }
 
-function newestPlanIn(dir) {
+function newestPlanIn(dir, realDirs) {
   let names;
   try {
     names = readdirSync(dir);
@@ -169,11 +191,10 @@ function newestPlanIn(dir) {
   for (const name of names) {
     if (!name.endsWith('.md')) continue;
     const path = join(dir, name);
+    if (!isPlanFile(path, realDirs)) continue;
     let mtimeMs;
     try {
-      const stat = statSync(path);
-      if (!stat.isFile()) continue;
-      mtimeMs = stat.mtimeMs;
+      mtimeMs = statSync(path).mtimeMs;
     } catch {
       continue;
     }
@@ -183,11 +204,11 @@ function newestPlanIn(dir) {
 }
 
 // The newest plan of a configured plans directory that lies inside the project. The shared directory is never read here.
-function newestConfiguredPlanInProject(directory, omcRoot) {
+function newestConfiguredPlanInProject(directory, omcRoot, realDirs) {
   const projectPlans = resolve(omcRoot, 'plans');
   for (const dir of planDirectories(directory, omcRoot)) {
     if (dir.shared || !isInside(directory, dir.path) || resolve(dir.path) === projectPlans) continue;
-    const path = newestPlanIn(dir.path);
+    const path = newestPlanIn(dir.path, realDirs);
     if (path !== null) return path;
   }
   return null;
@@ -196,12 +217,13 @@ function newestConfiguredPlanInProject(directory, omcRoot) {
 // The sources in order: the active boulder plan, the plan of the last pointer, the newest plan of the project, the newest plan of a
 // configured plans directory inside the project. The deadline is checked between the sources; past it, nothing is offered.
 function findLatestPlan(directory, omcRoot, pointers, deadline) {
-  const lastPointed = pointers.findLast((entry) => isFile(entry.path))?.path ?? null;
+  const realDirs = realPlanDirectories(directory, omcRoot);
+  const lastPointed = pointers.findLast((entry) => isPlanFile(entry.path, realDirs))?.path ?? null;
   const sources = [
-    () => activeBoulderPlan(directory, omcRoot),
+    () => activeBoulderPlan(directory, omcRoot, realDirs),
     () => lastPointed,
-    () => newestPlanIn(join(omcRoot, 'plans')),
-    () => newestConfiguredPlanInProject(directory, omcRoot),
+    () => newestPlanIn(join(omcRoot, 'plans'), realDirs),
+    () => newestConfiguredPlanInProject(directory, omcRoot, realDirs),
   ];
   for (const source of sources) {
     if (Date.now() > deadline) return null;

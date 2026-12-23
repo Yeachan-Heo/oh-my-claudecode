@@ -111,7 +111,7 @@ const resultText = (c) => {
 // of the tool_result content; is_error without the pattern (hook denial, interruption) = 1; without is_error 0.
 const bashCode = (toolResult, toolUseResult) => {
   const rc = toolUseResult && toolUseResult.returnCode;
-  if (rc != null && Number.isFinite(Number(rc))) return Number(rc);
+  if ((typeof rc === 'number' || (typeof rc === 'string' && rc.trim() !== '')) && Number.isFinite(Number(rc))) return Number(rc);
   if (!toolResult.is_error) return 0;
   const m = /^Exit code (\d+)/.exec(resultText(toolResult.content));
   return m ? Number(m[1]) : 1;
@@ -255,7 +255,7 @@ const taskRow = (id, opts = {}) => {
   // A synthetic row alone (synthetic_turns > 0) is also a run without an answer: without it an API error at the end would not give empty_response.
   if (analysis.turns + analysis.synthetic_turns > 0 && !analysis.has_text) warnings.push(TASK_WARNINGS.EMPTY_RESPONSE);
   if (analysis.model_used) {
-    const expected = modelId(profile, modelOrdered) || modelOrdered;
+    const expected = modelId(profile, without1m(modelOrdered)) || modelOrdered;
     if (without1m(analysis.model_used) !== without1m(expected)) warnings.push(TASK_WARNINGS.MODEL_MISMATCH);
   }
   const windowPercent = analysis.model_used && analysis.fill_max > 0

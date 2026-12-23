@@ -36,9 +36,12 @@ export function defaultStorePath(): string {
   return join(homedir(), '.omc', 'team-reports', 'reports.sqlite');
 }
 
-/** The bot token of the discord-bot notification profile (the profile also reads OMC_DISCORD_NOTIFIER_BOT_TOKEN). */
-function defaultDiscordToken(): string | undefined {
-  return getNotificationConfig()?.['discord-bot']?.botToken || undefined;
+/**
+ * The bot token: the discord-bot notification profile, or else OMC_DISCORD_NOTIFIER_BOT_TOKEN alone. The profile needs a channel as
+ * well as a token, and --discord-channel supplies the channel, so a token-only environment must still work here.
+ */
+export function defaultDiscordToken(): string | undefined {
+  return getNotificationConfig()?.['discord-bot']?.botToken || process.env.OMC_DISCORD_NOTIFIER_BOT_TOKEN || undefined;
 }
 
 const defaultDeps: TeamReportDeps = {
@@ -140,7 +143,7 @@ export function teamReportCommand(overrides: Partial<TeamReportDeps> = {}): Comm
     .option('--cron <expr>', 'five-field cron expression (default: 08:00 daily, Monday 08:00, 1st of the month 08:00)')
     .option('--org <org>', 'GitHub organisation to count (repeatable)', collect, [] as string[])
     .option('--repo <owner/name>', 'one repository to count (repeatable)', collect, [] as string[])
-    .option('--discord-channel <id>', 'also count this Discord channel')
+    .option('--discord-channel <id>', 'also count this Discord channel (the bot token must be in the notifications section of .omc-config.json)')
     .action((options: { period: string; cron?: string; org: string[]; repo: string[]; discordChannel?: string }) => {
       try {
         const result = scheduleTeamReport({
@@ -151,10 +154,7 @@ export function teamReportCommand(overrides: Partial<TeamReportDeps> = {}): Comm
           repos: options.repo,
           discordChannel: options.discordChannel,
         });
-        const note = process.env.OMC_CRON === '1'
-          ? ''
-          : '\nnote: the scheduled entry runs omc cron run, which is registered only with OMC_CRON=1; set it in the crontab environment.';
-        if (result.exitCode === 0) console.log(`${result.message}${note}`);
+        if (result.exitCode === 0) console.log(result.message);
         else console.error(result.message);
         process.exitCode = result.exitCode;
       } catch (error) {
