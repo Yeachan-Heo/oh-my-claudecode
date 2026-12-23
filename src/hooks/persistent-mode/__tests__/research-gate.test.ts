@@ -247,6 +247,27 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
       .toEqual([[RUN_ID, 3], [RUN_B, 1]]);
   });
 
+  it('names every open run in the Stop block, and closing one of them leaves the other named', async () => {
+    // RUN_ID is a prefix of RUN_B, so a run name counts only as a whole word.
+    const names = (message: string | undefined, id: string) => new RegExp(`(^|[^\\w-])${id}(?![\\w-])`).test(message ?? '');
+    await writeRun('active');
+    callResearchTool('mcp__t__research_start');
+    await writeRun('active', RUN_B);
+    callResearchTool('mcp__t__research_start', { researchSessionID: RUN_B });
+    const both = await stop();
+    expect(both.shouldBlock).toBe(true);
+    expect(names(both.message, RUN_ID)).toBe(true);
+    expect(names(both.message, RUN_B)).toBe(true);
+
+    await writeRun('closed');
+    callResearchTool('mcp__t__research_complete', { researchSessionID: RUN_ID, final: true });
+    expect(await readRunIds()).toEqual([RUN_B]);
+    const rest = await stop();
+    expect(rest.shouldBlock).toBe(true);
+    expect(names(rest.message, RUN_ID)).toBe(false);
+    expect(names(rest.message, RUN_B)).toBe(true);
+  });
+
   it('a closed run does not hold the Stop: the open run blocks without another research_* call', async () => {
     await writeRun('active');
     callResearchTool('mcp__t__research_start');

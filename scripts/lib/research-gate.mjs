@@ -83,21 +83,31 @@ function hasFinalVerdict(claim, evidence) {
     .every((entry) => Date.parse(entry.addedAt) <= evaluatedAt);
 }
 
-function blockReason(runId, unverdicted) {
-  const ids = [...unverdicted];
+/**
+ * Names every open run, with the claims of that run that still lack a verdict. Past REASON_MAX_BYTES the claim ids go
+ * first, then the last runs, and the count of runs left out is named instead.
+ */
+function blockReason(runs) {
+  const shown = runs.map((run) => ({ runId: run.runId, unverdicted: [...run.unverdicted] }));
   const build = () => {
-    const parts = ['the run is still active'];
-    if (ids.length > 0) parts.push(`no accepted or rejected verdict for ${ids.join(', ')}`);
-    return `[OMC research] Run ${runId} is not finished: ${parts.join('; ')}. Run research_ledger op=evaluate for each claim, ` +
-      'then research_complete final=true. To end without a final report, call research_complete final=false.';
+    const names = shown.map((run) => (run.unverdicted.length > 0
+      ? `${run.runId} (no accepted or rejected verdict for ${run.unverdicted.join(', ')})`
+      : run.runId));
+    if (shown.length < runs.length) names.push(`${runs.length - shown.length} more`);
+    return `[OMC research] Open runs are not finished: ${names.join('; ')}. Run research_ledger op=evaluate for each claim, ` +
+      'then research_complete final=true for each run. To end without a final report, call research_complete final=false for each run.';
   };
   let reason = build();
-  while (Buffer.byteLength(reason, 'utf8') > REASON_MAX_BYTES && ids.length > 0) {
-    ids.pop();
+  while (Buffer.byteLength(reason, 'utf8') > REASON_MAX_BYTES) {
+    let withIds = null;
+    for (const run of shown) if (run.unverdicted.length > 0) withIds = run;
+    if (withIds) withIds.unverdicted.pop();
+    else if (shown.length > 1) shown.pop();
+    else break;
     reason = build();
   }
   return Buffer.byteLength(reason, 'utf8') > REASON_MAX_BYTES
-    ? '[OMC research] The research run is not finished. Call research_complete final=false to end it.'
+    ? `[OMC research] ${runs.length} open research run(s) are not finished. Call research_complete final=false for each run to end them.`
     : reason;
 }
 
@@ -144,8 +154,8 @@ export async function syncResearchGateMarker(directory, sessionId, toolName, too
 
 /**
  * The Stop decision of the research gate. null lets the Stop through. {decision: 'block', reason} keeps it open. The
- * open runs of the marker are checked; each block names the first run that has blocks left and counts against that run
- * only. A run has three blocks without progress (a new notebook cell or ledger entry); a Stop is released with a
+ * open runs of the marker are checked; each block names every open run and counts one block against each run that has
+ * blocks left. A run has three blocks without progress (a new notebook cell or ledger entry); a Stop is released with a
  * systemMessage once every open run has used them up. A run that is not active (closed by research_complete, or
  * incomplete) does not hold the Stop. Every read error releases the Stop.
  */
@@ -183,18 +193,17 @@ export async function checkResearchGate(directory, sessionId, env = process.env)
     }
     if (open.length === 0) return null;
 
-    const blocking = open.find((run) => run.blocks < MAX_BLOCKS_WITHOUT_PROGRESS);
-    if (!blocking) {
+    if (!open.some((run) => run.blocks < MAX_BLOCKS_WITHOUT_PROGRESS)) {
       return {
         decision: 'release',
         systemMessage: `[OMC research] Stop released: ${open.map((run) => `run ${run.runId} was blocked ${run.blocks} times with no new notebook cell or ledger entry`).join('; ')}.`,
       };
     }
-    const runs = open.map((run) => (run === blocking
+    const runs = open.map((run) => (run.blocks < MAX_BLOCKS_WITHOUT_PROGRESS
       ? { researchSessionID: run.runId, updatedAt: run.updatedAt, blocks: run.blocks + 1, progressAtLastBlock: run.progress }
       : { researchSessionID: run.runId, updatedAt: run.updatedAt, blocks: run.blocks, progressAtLastBlock: run.progressAtLastBlock }));
     atomicWriteFileSync(writePath, JSON.stringify({ _meta: { sessionId }, runs }, null, 2));
-    return { decision: 'block', reason: blockReason(blocking.runId, blocking.unverdicted) };
+    return { decision: 'block', reason: blockReason(open) };
   } catch (error) {
     process.stderr.write(`[research-gate] Stop released: ${error?.message || error}\n`);
     return null;
