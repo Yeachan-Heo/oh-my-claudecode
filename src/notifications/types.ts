@@ -309,6 +309,16 @@ export interface ReplyConfig {
   x?: XReplyConfig;
 }
 
+/** Renewal of the X access token with its refresh token (OAuth 2.0 user tokens live about 2 hours). */
+export interface XRefresh {
+  /** Refresh token from the authorization that granted offline.access; X replaces it at each renewal */
+  refreshToken: string;
+  /** OAuth2 client id of the X app, sent with each renewal */
+  clientId: string;
+  /** Client secret of a confidential app, sent as HTTP Basic with each renewal */
+  clientSecret?: string;
+}
+
 /** X (Twitter) mention adapter: answers mentions of the bot account from its allowFrom authors. */
 export interface XReplyConfig {
   enabled: true;
@@ -316,6 +326,8 @@ export interface XReplyConfig {
   botUserId: string;
   /** OAuth2 user access token (tweet.read, tweet.write, users.read, offline.access) */
   accessToken: string;
+  /** Renews the access token after a 401; undefined when notifications.reply.x.refreshToken is not set */
+  refresh?: XRefresh;
   /** Numeric author ids answered with the agent in the owner working directory */
   allowFrom: string[];
   /** Maximum reads of the mentions endpoint per day */
