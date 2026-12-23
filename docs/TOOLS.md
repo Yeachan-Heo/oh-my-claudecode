@@ -1866,10 +1866,10 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `x` | `x_read` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
-| `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 | `review` | `report_findings` |
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
 | `media` | `video_generate`, `music_generate` (only with a configured provider) |
+| `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 
 ### Review findings (`review`)
 
