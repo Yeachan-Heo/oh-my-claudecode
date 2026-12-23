@@ -38,8 +38,12 @@ export interface HistoryRow {
   requestId?: string;
   /** sha256 of the stored bytes; absent on a marker row */
   sha256?: string;
+  /** Set on the row a merge wrote when it archived the page: the versions of that page end at this row. An undo of that merge clears it. */
+  archived?: true;
   /** Set on a marker row: revisions from..to were folded out of the history */
   merged?: { from: number; to: number };
+  /** Set on a marker row: the revisions of the archive rows it folded that no undo has cleared */
+  archivedRevisions?: number[];
 }
 
 export interface HistorySnapshot {
@@ -48,6 +52,8 @@ export interface HistorySnapshot {
   supersededAt: string;
   op: string;
   requestId?: string;
+  /** Set when the replaced version is the last one of a page that a merge archived */
+  archived?: boolean;
   /** Exact bytes of the replaced file */
   bytes: Uint8Array;
 }
@@ -71,13 +77,21 @@ export function sha256Hex(bytes: Uint8Array | string): string {
 }
 
 /**
- * When the current version of a page was recorded: the time the last stored version was replaced, or the page's
- * creation time when that is later. A name reused after its page was archived starts after the archived page.
+ * When the current version of a page was recorded: the latest of the creation time, the update time, and the time the
+ * last stored version was replaced. A name reused after its page was archived starts after the archived page.
  */
-export function recordedSince(rows: HistoryRow[], created: string): string {
+export function recordedSince(rows: HistoryRow[], created: string, updated: string = created): string {
   const last = rows[rows.length - 1];
-  if (!last) return created;
-  return Date.parse(created) > Date.parse(last.supersededAt) ? created : last.supersededAt;
+  let since = created;
+  for (const time of [updated, last?.supersededAt]) {
+    if (time !== undefined && Date.parse(time) > Date.parse(since)) since = time;
+  }
+  return since;
+}
+
+/** Revision a page takes when its file has none: one past the last stored version. */
+export function revisionAfterRows(rows: HistoryRow[]): number {
+  return (rows[rows.length - 1]?.revision ?? 0) + 1;
 }
 
 /** Rows of a page's history, oldest first. Empty when the page has no history. */
@@ -111,14 +125,22 @@ export function appendSnapshotUnsafe(wikiDir: string, filename: string, snapshot
   atomicWriteFileSync(join(dir, `${snapshot.revision}.md`), snapshot.bytes);
 
   const rows = readHistoryRows(wikiDir, filename);
-  rows.push({
+  const row: HistoryRow = {
     revision: snapshot.revision,
     recordedAt: snapshot.recordedAt,
     supersededAt: snapshot.supersededAt,
     op: snapshot.op,
     ...(snapshot.requestId !== undefined ? { requestId: snapshot.requestId } : {}),
+    ...(snapshot.archived ? { archived: true } : {}),
     sha256: sha256Hex(snapshot.bytes),
-  });
+  };
+  // A step repeated after an interruption stores the same version again: its row replaces the row it left, keeping the time it was recorded.
+  const last = rows[rows.length - 1];
+  if (last?.revision === row.revision && last.sha256 === row.sha256) {
+    rows[rows.length - 1] = { ...row, recordedAt: last.recordedAt };
+  } else {
+    rows.push(row);
+  }
   writeRowsUnsafe(dir, foldOldest(rows, dir));
 }
 
@@ -132,24 +154,64 @@ function foldOldest(rows: HistoryRow[], dir: string): HistoryRow[] {
   const folded = stored.slice(0, excess);
   for (const row of folded) rmSync(join(dir, `${row.revision}.md`), { force: true });
   const last = folded[folded.length - 1];
+  // A marker keeps the revisions of the archive rows it folded, so the versions of an archived page stay apart from a reused name.
+  const archivedRevisions = [
+    ...(marker?.archivedRevisions ?? []),
+    ...folded.filter(row => row.archived === true).map(row => row.revision),
+  ];
   const folding: HistoryRow = {
     revision: last.revision,
     recordedAt: marker?.recordedAt ?? folded[0].recordedAt,
     supersededAt: last.supersededAt,
+    ...(archivedRevisions.length > 0 ? { archivedRevisions } : {}),
     merged: { from: marker?.merged?.from ?? folded[0].revision, to: last.revision },
   };
   return [folding, ...rows.filter(row => row.merged === undefined && !folded.includes(row))];
 }
 
-/** Remove a stored version and its row. MUST be called inside withWikiLock. */
-export function removeSnapshotUnsafe(wikiDir: string, filename: string, revision: number): void {
-  const dir = historyDirFor(wikiDir, filename);
-  rmSync(join(dir, `${revision}.md`), { force: true });
-  const rows = readHistoryRows(wikiDir, filename).filter(row => row.revision !== revision || row.merged !== undefined);
-  writeRowsUnsafe(dir, rows);
+/** True on the row that ends the versions of an archived page: a stored archive row, or a marker that folded one. */
+function isArchiveBoundary(row: HistoryRow): boolean {
+  return row.archived === true || (row.archivedRevisions?.length ?? 0) > 0;
 }
 
-/** Remove the whole history of a page. MUST be called inside withWikiLock. */
-export function removeHistoryUnsafe(wikiDir: string, filename: string): void {
-  rmSync(historyDirFor(wikiDir, filename), { recursive: true, force: true });
+/**
+ * Lift the archive mark of a merge that an undo has reverted: the stored row of that merge request, or the marker that
+ * folded the archived revision. The row stays as the version it was. MUST be called inside withWikiLock.
+ */
+export function unarchiveHistoryUnsafe(wikiDir: string, filename: string, mergeRequestId: string, revision: number): void {
+  const dir = historyDirFor(wikiDir, filename);
+  const rows = readHistoryRows(wikiDir, filename);
+  const next = rows.map((row): HistoryRow => {
+    if (row.archived === true && row.requestId === mergeRequestId) {
+      const plain: HistoryRow = { ...row };
+      delete plain.archived;
+      return plain;
+    }
+    if (row.archivedRevisions?.includes(revision)) {
+      const remaining = row.archivedRevisions.filter(item => item !== revision);
+      const plain: HistoryRow = { ...row };
+      delete plain.archivedRevisions;
+      return remaining.length > 0 ? { ...plain, archivedRevisions: remaining } : plain;
+    }
+    return row;
+  });
+  if (next.some((row, index) => row !== rows[index])) writeRowsUnsafe(dir, next);
+}
+
+/**
+ * Remove the history of the page that holds this name now. Versions archived under the same name by a merge stay:
+ * they are the rows up to and including the last archive row. MUST be called inside withWikiLock.
+ */
+export function removeCurrentHistoryUnsafe(wikiDir: string, filename: string): void {
+  const dir = historyDirFor(wikiDir, filename);
+  const rows = readHistoryRows(wikiDir, filename);
+  const boundary = rows.map(isArchiveBoundary).lastIndexOf(true);
+  if (boundary === -1) {
+    rmSync(dir, { recursive: true, force: true });
+    return;
+  }
+  for (const row of rows.slice(boundary + 1)) {
+    if (row.merged === undefined) rmSync(join(dir, `${row.revision}.md`), { force: true });
+  }
+  writeRowsUnsafe(dir, rows.slice(0, boundary + 1));
 }

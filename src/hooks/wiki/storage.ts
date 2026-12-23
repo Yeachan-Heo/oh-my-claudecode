@@ -33,7 +33,8 @@ import {
   historyEnabled,
   readHistoryRows,
   recordedSince,
-  removeHistoryUnsafe,
+  removeCurrentHistoryUnsafe,
+  revisionAfterRows,
 } from './history.js';
 
 // ============================================================================
@@ -168,12 +169,16 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     for (const key of ['superseded_by', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const) {
       if (!fm[key]) claimed.delete(key);
     }
+    // A list written as one "- item" line per entry is not read here; its lines stay raw so the next write keeps them.
+    if (supersedes.length === 0) claimed.delete('supersedes');
+    if (mergedFrom.length === 0) claimed.delete('merged_from');
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
       tags: parseYamlArray(fm.tags),
       created: String(fm.created || new Date().toISOString()),
-      updated: String(fm.updated || new Date().toISOString()),
+      // A page without an updated line was last changed when it was created; no later time is made up for it.
+      updated: String(fm.updated || fm.created || new Date().toISOString()),
       sources: parseYamlArray(fm.sources),
       links: parseYamlArray(fm.links),
       category: (fm.category || 'reference') as WikiPageFrontmatter['category'],
@@ -467,16 +472,17 @@ function recordRevisionUnsafe(wikiDir: string, page: WikiPage, filePath: string,
   // A name reused after its page was archived continues the numbering of the stored versions.
   const rows = readHistoryRows(wikiDir, page.filename);
   if (!existsSync(filePath)) {
-    page.frontmatter.revision = (rows[rows.length - 1]?.revision ?? 0) + 1;
+    page.frontmatter.revision = revisionAfterRows(rows);
     return;
   }
   const now = new Date().toISOString();
   const bytes = readFileSync(filePath);
   const previous = parseFrontmatter(bytes.toString('utf-8'));
-  const revision = previous?.frontmatter.revision ?? 1;
+  // A file written while history was off has no revision; it continues after the stored versions.
+  const revision = previous?.frontmatter.revision ?? revisionAfterRows(rows);
   // The replaced version was recorded when the write before it replaced its predecessor,
-  // or when the page was created if no version was replaced yet.
-  const recordedAt = recordedSince(rows, previous?.frontmatter.created ?? now);
+  // or when the page was last created or updated if no version was replaced yet.
+  const recordedAt = recordedSince(rows, previous?.frontmatter.created ?? now, previous?.frontmatter.updated);
   appendSnapshotUnsafe(wikiDir, page.filename, {
     revision,
     recordedAt,
@@ -498,7 +504,7 @@ export function deletePageUnsafe(root: string, filename: string): boolean {
   if (!filePath) return false;
   if (!existsSync(filePath)) return false;
   unlinkSync(filePath);
-  removeHistoryUnsafe(wikiDir, filename);
+  removeCurrentHistoryUnsafe(wikiDir, filename);
   return true;
 }
 
@@ -720,11 +726,17 @@ export function resolvePageFilename(root: string, title: string): string {
 
 /**
  * Get the filename of a page named either by its title or by its filename ("billing.md"). A name ending in .md is a
- * filename when that page exists; otherwise it is a title.
+ * filename when that page exists; otherwise it is a title. A historical read also takes the filename of a page that is
+ * archived by a merge but has stored versions.
  */
-export function resolvePageReference(root: string, name: string): string {
-  if (name.endsWith('.md') && readPage(root, name)) return name;
+export function resolvePageReference(root: string, name: string, historical = false): string {
+  if (name.endsWith('.md') && (readPage(root, name) || (historical && hasStoredVersions(root, name)))) return name;
   return resolvePageFilename(root, name);
+}
+
+function hasStoredVersions(root: string, filename: string): boolean {
+  if (filename.includes('/') || filename.includes('\\') || filename.includes('..')) return false;
+  return readHistoryRows(getWikiDir(root), filename).length > 0;
 }
 
 /** Get the names in the [[wiki-link]] references of a text. */

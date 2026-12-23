@@ -21,6 +21,8 @@ const BUDGET_MS = 2500;
 const MAX_LINES = 40;
 const BLOCK_MAX_BYTES = 2000;
 const REPEAT_WINDOW_MS = 10 * 60 * 1000;
+// After a search that found no usable @ast-grep/napi, the hook adds nothing for this long and does not ask npm again.
+const MISSING_WINDOW_MS = 10 * 60 * 1000;
 const SWEEP_AGE_MS = 24 * 60 * 60 * 1000;
 const SEARCH_COMMANDS = new Set(['grep', 'rg', 'ugrep']);
 const MOVE_COMMANDS = new Set(['cd', 'pushd', 'popd']);
@@ -98,7 +100,7 @@ function searchOf(command, sessionDirectory) {
 /**
  * The text of the search result, the key of the search and the directory its relative paths are read from, or null
  * when the call is not a search whose output the hook reads (directory null: the search ran in a directory that cannot
- * be told). The key is the sha256 of the command, or of the Grep inputs that select the search.
+ * be told). The key is the sha256 of the command and its search directory, or of the Grep input and the directory it runs in.
  */
 function searchOfCall(data, cwd) {
   const input = data.tool_input && typeof data.tool_input === 'object' ? data.tool_input : {};
@@ -107,12 +109,11 @@ function searchOfCall(data, cwd) {
     if (typeof input.command !== 'string') return null;
     const search = searchOf(input.command, cwd);
     if (search === null || typeof response.stdout !== 'string') return null;
-    return { text: response.stdout, key: keyOf({ command: input.command }), directory: search.directory };
+    return { text: response.stdout, key: keyOf({ command: input.command, directory: search.directory }), directory: search.directory };
   }
   if (data.tool_name === 'Grep') {
     if (response.mode !== 'content' || typeof response.content !== 'string') return null;
-    const { pattern, path, glob, type, output_mode: outputMode } = input;
-    return { text: response.content, key: keyOf({ pattern, path, glob, type, output_mode: outputMode }), directory: cwd };
+    return { text: response.content, key: keyOf({ input, directory: cwd }), directory: cwd };
   }
   return null;
 }
@@ -370,6 +371,12 @@ function rememberSearch(file, key, now) {
   }
 }
 
+/** True when the last search ended unavailable (ast-grep did not load) within MISSING_WINDOW_MS: its status is not renewed, so the window ends. */
+function unavailableRecently(now) {
+  const last = readJson(join(stateDirectory(), 'last.json'), null);
+  return last?.status === 'unavailable' && now - Date.parse(last.at) < MISSING_WINDOW_MS;
+}
+
 /** Writes the status of the last search, read by `omc doctor grep-context`. Fails open. */
 function recordLast(status, toolName, now) {
   try {
@@ -395,6 +402,7 @@ async function main() {
   if (hits.length === 0) return emit(null);
 
   const now = Date.now();
+  if (unavailableRecently(now)) return emit(null);
   const file = sessionFile(data);
   if (isRepeat(file, search.key, now)) {
     recordLast('skipped-repeat', data.tool_name, now);

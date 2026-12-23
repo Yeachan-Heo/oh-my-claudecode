@@ -40,7 +40,6 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // - Trusted Worker hooks and trusted SessionEnd hooks run as Worker threads inside run.cjs: 1 process.
 // - Any other hook: run.cjs spawns the script (Linux: 2 processes in total).
 //   On Windows run.cjs first spawns a supervisor (--generic-child-supervisor) that spawns the script: 3.
-// PreToolUse counts memory-write-guard.mjs (default off, a separate hook process) on top of its two Worker hooks: +2 on Linux, +3 on Windows.
 // PostToolUse counts post-tool-grep-context.mjs (OMC_GREP_CONTEXT=1, default off) on top of its three Worker hooks: +2 on Linux, +3 on Windows.
 // memory-recall.mjs (OMC_MEMORY_RECALL, default off) is a separate hook process on UserPromptSubmit, PreCompact and PostCompact: +2 each on Linux, +3 on Windows.
 // Stop counts memory-capture.mjs (OMC_MEMORY_CAPTURE, default off), a separate hook process: +2 on Linux, +3 on Windows.
@@ -51,7 +50,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 5,
   SessionStart: 6,
-  PreToolUse: 4,
+  PreToolUse: 3,
   PermissionRequest: 1,
   PostToolUse: 5,
   PostToolUseFailure: 2,
@@ -68,7 +67,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 6,
   SessionStart: 9,
-  PreToolUse: 5,
+  PreToolUse: 3,
   PermissionRequest: 1,
   PostToolUse: 6,
   PostToolUseFailure: 3,

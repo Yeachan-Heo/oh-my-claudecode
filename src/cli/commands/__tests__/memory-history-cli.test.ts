@@ -102,6 +102,18 @@ describe('omc memory history', () => {
     expect(text).toContain('before_retained_history');
   });
 
+  it('prints the text of the version a record time selects', async () => {
+    const out = capture();
+
+    const code = await memoryHistoryCommand(tempDir, 'rate', { knownAsOf: '2026-01-15T00:00:00.000Z' }, out.logger);
+
+    expect(code).toBe(0);
+    const text = out.lines.join('\n');
+    expect(text).toContain('**Verdict:** value | **Revision:** 1');
+    expect(text).toContain('first text');
+    expect(text).not.toContain('second text');
+  });
+
   it('refuses with the switch off', async () => {
     delete process.env.OMC_WIKI_HISTORY;
     const out = capture();

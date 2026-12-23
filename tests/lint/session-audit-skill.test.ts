@@ -10,13 +10,13 @@ const frontmatter = skillBody.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[
 const bangLines = skillBody.split(/\r?\n/).filter((line) => line.startsWith('!'));
 
 describe('session-audit skill', () => {
-  it('is a manual fork skill that runs the critic, pre-approves only the bundle script for Bash and disallows Write, Edit, WebFetch, WebSearch and Agent', () => {
+  it('is a manual fork skill that runs the critic, pre-approves no Bash command and disallows Write, Edit, WebFetch, WebSearch and Agent', () => {
     expect(frontmatter).toMatch(/^name: session-audit$/m);
     expect(frontmatter).toMatch(/^disable-model-invocation: true$/m);
     expect(frontmatter).toMatch(/^context: fork$/m);
     expect(frontmatter).toMatch(/^agent: oh-my-claudecode:critic$/m);
-    expect(frontmatter).toMatch(/^allowed-tools: Bash\(node \*\/scripts\/session-audit-bundle\.mjs --session \*\)$/m);
-    expect(frontmatter).not.toMatch(/Bash\(node \*\)/);
+    expect(frontmatter).not.toMatch(/^allowed-tools:/m);
+    expect(frontmatter).not.toMatch(/Bash\(node \*/);
     expect(frontmatter).toMatch(/^disallowed-tools: Write, Edit, WebFetch, WebSearch, Agent$/m);
   });
 
