@@ -240,12 +240,13 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
 });
 
 // A team worker of a read role: OMC_TEAM_ROLE names it, OMC_TEAM_WORKER and OMC_TEAM_STATE_ROOT place its worker directory. OMC_ROLE_BASH_GUARD is
-// unset in these calls: the team check is judged in every mode.
-function teamEnv(role: string, worker: string | undefined = 'team-a/w1'): Record<string, string | undefined> {
+// unset in these calls: the team check is judged in every mode. worker null leaves OMC_TEAM_WORKER unset (a default parameter would not:
+// it replaces undefined).
+function teamEnv(role: string, worker: string | null = 'team-a/w1'): Record<string, string | undefined> {
   return {
     OMC_ROLE_BASH_GUARD: undefined,
     OMC_TEAM_ROLE: role,
-    OMC_TEAM_WORKER: worker,
+    OMC_TEAM_WORKER: worker ?? undefined,
     OMC_TEAM_STATE_ROOT: join(projectDir, 'team-state'),
   };
 }
@@ -270,7 +271,7 @@ describe('team worker of a read role (pre-tool-enforcer.mjs)', () => {
   });
 
   it('refuses Edit when the worker name is missing, since there is no worker directory', () => {
-    expect(verdictOf(callTool('Edit', { file_path: ownStatus() }, null, teamEnv('architect', undefined)))).toBe('deny');
+    expect(verdictOf(callTool('Edit', { file_path: ownStatus() }, null, teamEnv('architect', null)))).toBe('deny');
   });
 
   it('refuses Bash writes and lets the team API and the read commands through', () => {
