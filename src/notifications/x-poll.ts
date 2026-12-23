@@ -168,39 +168,25 @@ type XRequest = (path: string, init: { method: string; body?: string }) => Promi
 /**
  * The X API client of one poll. It starts with the pair the state saved for the configured refresh token, or else with
  * the configured access token. On a 401 with a refresh token configured it renews the token once and repeats the request
- * once. Requests that fail on the same token share one renewal, and a failed renewal is not tried again in this poll,
- * so a revoked refresh token costs one request and one log line per poll.
+ * once. The requests of one poll run one after another, so a renewal is never shared: a failed renewal ends the poll, and a
+ * revoked refresh token costs one request and one log line per poll.
  */
 function xClient(options: XPollOptions, state: XPollState): XRequest {
   const refresh = options.refresh;
   const saved = refresh !== undefined && state.oauth?.configHash === hashOf(refresh.refreshToken) ? state.oauth : undefined;
   let accessToken = saved?.accessToken ?? options.accessToken;
   let refreshToken = saved?.refreshToken ?? refresh?.refreshToken;
-  let renewing: Promise<boolean> | undefined;
-  let renewFailed = false;
 
   async function renewNow(): Promise<boolean> {
-    if (refresh === undefined || refreshToken === undefined || renewFailed) return false;
+    if (refresh === undefined || refreshToken === undefined) return false;
     const issued = await requestRenewal(options, refresh, refreshToken);
-    if (issued === undefined) {
-      renewFailed = true;
-      return false;
-    }
+    if (issued === undefined) return false;
     accessToken = issued.accessToken;
     refreshToken = issued.refreshToken;
     // X rotates the refresh token, so the new pair is saved before the request is repeated: a crash cannot lose it.
     state.oauth = { accessToken, refreshToken, configHash: hashOf(refresh.refreshToken) };
     writeState(options.stateFile, state);
     return true;
-  }
-
-  // `sent` is the token the failed request used. When it is no longer current, another request has renewed it already.
-  function renew(sent: string): Promise<boolean> {
-    if (accessToken !== sent) return Promise.resolve(true);
-    if (renewing === undefined) renewing = renewNow().finally(() => {
-      renewing = undefined;
-    });
-    return renewing;
   }
 
   const send = (path: string, init: { method: string; body?: string }, token: string) =>
@@ -215,12 +201,11 @@ function xClient(options: XPollOptions, state: XPollState): XRequest {
     });
 
   return async (path, init) => {
-    const sent = accessToken;
-    let response = await send(path, init, sent);
+    let response = await send(path, init, accessToken);
     if (response.status === 401) {
       if (refresh === undefined) {
         options.log("[x-poll] X API answered 401: the access token has expired or was revoked, and no refreshToken is configured to renew it");
-      } else if (await renew(sent)) {
+      } else if (await renewNow()) {
         response = await send(path, init, accessToken);
       }
     }

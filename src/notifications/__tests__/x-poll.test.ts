@@ -674,6 +674,16 @@ describe("X mention adapter token renewal", () => {
     for (const secret of ["old-access", "config-refresh", "client-secret-value"]) expect(logged).not.toContain(secret);
   });
 
+  it("keeps the renewed pair in the state file when the repeated request fails", async () => {
+    accepted = "access-1";
+    failReads = true;
+    mentions = [mention("900", "111", "@bot hi")];
+    const stateFile = startState("failed-repeat-state.json");
+
+    await expect(pollXMentions(options({ accessToken: "old-access", refresh: REFRESH, stateFile }))).rejects.toThrow("X API HTTP 500");
+    expect(JSON.parse(readFileSync(stateFile, "utf-8")).oauth).toMatchObject({ accessToken: "access-1", refreshToken: "refresh-1" });
+  });
+
   it("without a refresh token, a 401 is logged as an expired token and nothing is renewed", async () => {
     accepted = "access-1";
     mentions = [mention("900", "111", "@bot hi")];
