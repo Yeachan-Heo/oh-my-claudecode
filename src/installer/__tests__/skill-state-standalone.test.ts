@@ -92,11 +92,11 @@ describe('standalone install without the plugin: skill states', () => {
   });
 
   it('keeps a disabled skill out of keyword routing and routes it while on', async () => {
-    const enabled = runHook('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', prompt: 'ralph' });
+    const enabled = runHook('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', prompt: '/ralph' });
     expect(enabled).toContain('ralph');
 
     await skillStatesCommand(['disable', 'ralph'], { cwd: project });
-    const disabled = runHook('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', prompt: 'ralph' });
+    const disabled = runHook('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', prompt: '/ralph' });
     expect(disabled).not.toContain('oh-my-claudecode:ralph');
   });
 
