@@ -12,6 +12,7 @@ const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const requireCjs = createRequire(import.meta.url);
 const journal = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 'advisor-journal.cjs')) as {
   status: (options: { path: string; windowHours?: number; now?: number }) => Record<string, any>;
+  redact: (text: string, secrets?: string[]) => string;
 };
 const { ADVISOR_STATUSES, ADVISOR_EVENTS } = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 'vocab.cjs')) as {
   ADVISOR_STATUSES: Record<string, string>;
@@ -68,5 +69,18 @@ describe('advisor journal summary: statuses and events are plain keys', () => {
     expect(stat.refusals).toBe(1);
     expect(JSON.stringify(stat.statuses)).toBe(`{"${ADVISOR_STATUSES.OK}":2,"${ADVISOR_STATUSES.REFUSED_LIMIT}":1}`);
     expect(JSON.stringify(stat.events)).toBe(`{"${ADVISOR_EVENTS.PLAN}":2,"${ADVISOR_EVENTS.FINAL}":1}`);
+  });
+});
+
+describe('advisor journal redaction: the longest secret goes first, empty secrets are ignored', () => {
+  it('replaces a longer secret whole when a shorter secret is its prefix', () => {
+    const SHORT = 'sk-ant-api03-ABCDEFGH';
+    const LONG = 'sk-ant-api03-ABCDEFGHWXYZ1234';
+    expect(journal.redact(`token ${LONG} end`, [SHORT, LONG])).toBe('token [REDACTED] end');
+    expect(journal.redact(`token ${LONG} end`, [LONG, SHORT])).toBe('token [REDACTED] end');
+  });
+
+  it('leaves the text unchanged for an empty secret', () => {
+    expect(journal.redact('token abc end', [''])).toBe('token abc end');
   });
 });
