@@ -2,7 +2,7 @@
 // repo_map tool writes (src/tools/repo-map-tools.ts); this module never parses a source file. A cached file that changed or
 // disappeared since it was cached is left out, and a detached child refreshes the cache for the next session. The switch
 // and the budget are in repo-map-config.mjs; session-start.mjs loads this module only with the switch on.
-import { execSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { cleanHostText } from './context-text-sanitize.mjs';
+import { npmGlobalRoot } from './global-node-modules.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { BYTES_PER_TOKEN, CACHE_VERSION, DEFAULT_BUDGET_TOKENS } from './repo-map-config.mjs';
 import { orderByRank, recentGitFiles, renderBody } from './repo-map-core.mjs';
@@ -69,26 +70,6 @@ export function cutRepoMapBlock(full, maxChars) {
   const close = lines.pop();
   while (lines.length > 1 && [...lines, close].join('\n').length > maxChars) lines.pop();
   return lines.length > 1 ? [...lines, close].join('\n') : null;
-}
-
-// The global npm root, read once per process the way the bundle's banner reads it: '' when npm is not available, null once npm timed
-// out (the hook then waits for npm at most once).
-let globalRootCache;
-// npm root -g runs in the hook process: it gets at most NPM_ROOT_MAX_MS, and never more than the caller says is left of the budget.
-const NPM_ROOT_MAX_MS = 1000;
-const NPM_ROOT_MIN_MS = 100;
-
-// '' when npm has no global root (npm missing or failing); null when npm did not answer in time. That timeout answer is kept for the
-// process. null also when fewer than NPM_ROOT_MIN_MS are left for npm: that answer is not kept, so a later call with more budget may ask.
-export function npmGlobalRoot(timeoutMs = NPM_ROOT_MAX_MS) {
-  if (globalRootCache !== undefined) return globalRootCache;
-  if (!(timeoutMs >= NPM_ROOT_MIN_MS)) return null;
-  try {
-    globalRootCache = execSync('npm root -g', { encoding: 'utf8', timeout: Math.min(timeoutMs, NPM_ROOT_MAX_MS), windowsHide: true }).trim();
-  } catch (error) {
-    globalRootCache = error?.code === 'ETIMEDOUT' ? null : '';
-  }
-  return globalRootCache;
 }
 
 // True when the refresh bundle's bare import of @ast-grep/napi resolves: from the bundle's own node_modules lookup, or in a
