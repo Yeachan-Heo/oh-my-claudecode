@@ -2400,7 +2400,7 @@ async function main() {
     await recordPromptShape(data);
     finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
-    const prompt = extractPrompt(input);
+    let prompt = extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
@@ -2430,7 +2430,11 @@ async function main() {
       }));
       return;
     }
-    if (recordSwitch.command === 'no-recall') attachNoRecallNote();
+    if (recordSwitch.command === 'no-recall') {
+      attachNoRecallNote();
+      // The rest of the prompt is what the detectors read, so its own prefixes (quick:, force:, !, /ralplan) count from its start.
+      prompt = recordSwitch.rest;
+    }
 
     // Named profiles are an explicit command surface. Handle them before generic
     // autopilot keyword activation so only a complete, validated state is written.
