@@ -400,6 +400,29 @@ describe.skipIf(process.platform === 'win32')('change window git hooks', () => {
     expect(ledgerEntries(repo)[0].state).toBe('landed');
   });
 
+  it('a blocked push to another branch does not land on the tracking ref of a commit that another branch holds', () => {
+    const repo = makeRepo();
+    const remote = mkdtempSync(join(tmpdir(), 'omc-change-window-remote-'));
+    dirs.push(remote);
+    git(remote, ['init', '-q', '--bare']);
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    git(repo, ['remote', 'add', 'origin', remote]);
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    setNow(INSIDE);
+    expect(gitResult(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/release']).status).not.toBe(0);
+    expect(changeWindowReconcile({ cwd: repo, out: captured().out })).toBe(0);
+    expect(ledgerEntries(repo)[0].state).toBe('pending');
+
+    setNow(AFTER);
+    expect(gitResult(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/release']).status).toBe(0);
+    expect(changeWindowReconcile({ cwd: repo, out: captured().out })).toBe(0);
+    expect(ledgerEntries(repo)[0].state).toBe('landed');
+  });
+
   it('a commit made in a linked worktree is refused when the window is installed in another worktree', () => {
     const repo = makeRepo();
     stageFile(repo, 'a.txt');

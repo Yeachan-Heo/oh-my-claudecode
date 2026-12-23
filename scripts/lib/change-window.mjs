@@ -578,12 +578,15 @@ function commitLanded(root, entry) {
   });
 }
 
-// A push is landed when every commit it sent is held by a remote-tracking ref.
+// A push is landed when the remote-tracking ref of each branch it sent holds the commit it sent. The target is the remote and the
+// remote ref of the pre-push line. A push without a known target (the SSH route, a deletion, a tag) stays pending.
 function pushLanded(root, entry) {
-  if (entry.heads.length === 0) return false;
-  return entry.heads.every((head) => {
-    const holders = gitOptional(root, ['for-each-ref', '--contains', head, '--format=%(refname)', 'refs/remotes']);
-    return holders !== null && holders.trim() !== '';
+  if (!entry.remote || entry.pushes.length === 0) return false;
+  return entry.pushes.every(({ ref, sha }) => {
+    if (!ref.startsWith('refs/heads/')) return false;
+    const tracking = `refs/remotes/${entry.remote}/${ref.slice('refs/heads/'.length)}`;
+    const holders = gitOptional(root, ['for-each-ref', '--contains', sha, '--format=%(refname)', tracking]);
+    return holders !== null && holders.split('\n').includes(tracking);
   });
 }
 
@@ -694,12 +697,15 @@ function commitIdentity(root) {
 
 // The identity of a push: the commits that the ref lines of pre-push send, and the ref lines themselves. A push that sends no
 // commit (it deletes a ref) has no heads, so its entry stays pending until it is resolved.
-function pushIdentity(root, input) {
+function pushIdentity(root, remote, input) {
+  const pushes = pushedRefs(input);
   return {
-    heads: pushedCommits(input),
+    heads: pushes.map((push) => push.sha),
     branch: gitOptional(root, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() ?? null,
     indexTree: null,
-    diffSha256: digest(input),
+    diffSha256: digest(`${remote}\n${input}`),
+    remote,
+    pushes,
   };
 }
 
@@ -715,8 +721,13 @@ function sshPushIdentity(root, args) {
 }
 
 // The new values of the ref lines ("<local ref> <local sha> <remote ref> <remote sha>") that name a commit. Deletions send none.
-function pushedCommits(input) {
-  return input.split('\n').map((line) => line.trim().split(' ')[1] ?? '').filter((sha) => OBJECT_ID.test(sha) && !ZERO_OID.test(sha));
+function pushedRefs(input) {
+  const pushes = [];
+  for (const line of input.split('\n')) {
+    const [, sha = '', ref = ''] = line.trim().split(' ');
+    if (OBJECT_ID.test(sha) && !ZERO_OID.test(sha) && ref !== '') pushes.push({ ref, sha });
+  }
+  return pushes;
 }
 
 /** Records the change in the ledger once: the same checkout, heads, trees and diff is one entry, whatever its state. */
@@ -766,6 +777,6 @@ export function runClientHook({ name, previousDir, args }) {
   if (kind === null) return 0;
   const now = changeWindowNow(root);
   if (!isBlocked(now, config)) return 0;
-  const identity = kind === 'push' ? pushIdentity(root, input) : commitIdentity(root);
+  const identity = kind === 'push' ? pushIdentity(root, args[0] ?? null, input) : commitIdentity(root);
   return refuse(root, kind, identity, nextEligibleAt(now, config), now);
 }
