@@ -20,6 +20,21 @@ import { fileURLToPath, pathToFileURL } from 'url';
 hardenWindowsExeSearch();
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+
+// The team hand-over marker is written by the plugin's dist (the same module scripts/session-end.mjs uses). Without
+// CLAUDE_PLUGIN_ROOT the standalone forwarder has no dist to load, so no marker is written.
+async function recordLeaderTransitionMarker(payload) {
+  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+  if (!pluginRoot || typeof payload?.session_id !== 'string' || typeof payload?.cwd !== 'string') return;
+  try {
+    const { recordTeamLeaderTransition } = await import(
+      pathToFileURL(join(pluginRoot, 'dist', 'hooks', 'session-end', 'foreground-bootstrap.js')).href
+    );
+    recordTeamLeaderTransition(payload.cwd, payload.session_id, payload.reason);
+  } catch (error) {
+    console.error('[omc session-end] team leader transition marker not recorded:', error?.message ?? error);
+  }
+}
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
 const { resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
 
@@ -67,6 +82,7 @@ try {
     if (payload && typeof payload.cwd === 'string') {
       cwd = payload.cwd;
     }
+    await recordLeaderTransitionMarker(payload);
   } catch {
     // use default cwd
   }
@@ -78,6 +94,8 @@ try {
   const result = spawnSync(bridge.command, bridge.args, {
     input: stdin,
     stdio: ['pipe', 'inherit', 'inherit'],
+    // The host pid: the bridge would otherwise see this short-lived forwarder as its owner.
+    env: { ...process.env, OMC_SESSION_OWNER_PID: process.env.OMC_SESSION_OWNER_PID || String(process.ppid) },
     shell: bridge.shell,
     timeout: 10000,
     windowsHide: true,

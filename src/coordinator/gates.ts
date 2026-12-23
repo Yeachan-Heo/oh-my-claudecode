@@ -10,6 +10,7 @@ import {
 } from '../../scripts/lib/coordinator-events.mjs';
 import { CoordinatorError } from './envelope.js';
 import { readAllEvents, type CoordinatorEvent } from './events.js';
+import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import { findEntry, readRegistry } from './registry.js';
 
 /**
@@ -150,17 +151,24 @@ export function submitAnswer(args: Record<string, unknown>): Record<string, unkn
   if (expiredIds(events, 'question_expired').has(id)) throw new CoordinatorError('question_expired', 'the question was not answered in time');
   if (existsSync(coordinatorAnswerPath(id))) throw new CoordinatorError('already_resolved', 'the question was already answered');
   const record = answers as Record<string, unknown>;
+  const resolved: Record<string, string | string[]> = {};
   for (const question of pending.questions ?? []) {
-    const value = record[question.question];
+    // The controller reads a question and its labels masked (list_questions), so an answer may name either form.
+    const name = [question.question, maskSecrets(question.question)].find((candidate) => record[candidate] !== undefined);
+    const value = name === undefined ? undefined : record[name];
     const labels = Array.isArray(value) ? value : [value];
     if (value === undefined || labels.length === 0) throw new CoordinatorError('invalid_answer', `no answer for "${question.question}"`);
     if (!question.multiSelect && labels.length > 1) throw new CoordinatorError('invalid_option', `"${question.question}" takes one label`);
-    const options = (question.options ?? []).map((option) => option.label);
-    for (const label of labels) {
-      if (typeof label !== 'string' || !options.includes(label)) throw new CoordinatorError('invalid_option', `"${String(label)}" is not an option of "${question.question}"`);
-    }
+    const options = question.options ?? [];
+    // The answer is stored with the original label, which is the one the host's question carries.
+    const chosen = labels.map((label) => {
+      const option = options.find((item) => typeof label === 'string' && (item.label === label || maskSecrets(item.label) === label));
+      if (!option) throw new CoordinatorError('invalid_option', `"${String(label)}" is not an option of "${question.question}"`);
+      return option.label;
+    });
+    resolved[question.question] = Array.isArray(value) ? chosen : chosen[0];
   }
-  writeOnce(coordinatorAnswerPath(id), { answers: record, answered_at: new Date().toISOString() }, 'already_resolved', 'the question was already answered');
+  writeOnce(coordinatorAnswerPath(id), { answers: resolved, answered_at: new Date().toISOString() }, 'already_resolved', 'the question was already answered');
   return { accepted: true, question_id: id };
 }
 

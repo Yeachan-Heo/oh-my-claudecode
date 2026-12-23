@@ -11,7 +11,8 @@
  * the gate events). A session is recorded only when its key is known: the OMC_COORDINATOR_SESSION_KEY of its environment, or
  * the session_id of a session added with register_session while coordinator.enabled is true.
  */
-import { appendFileSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
@@ -102,13 +103,33 @@ function maskDeep(value) {
 // would be read back as a session. Free text (messages, tool input, questions, errors) is masked.
 const UNMASKED_FIELDS = new Set(['id', 'type', 'session_id', 'cwd']);
 
+/** True when the file is missing, empty, or ends with a newline. A row written after a torn one would otherwise join it and both would be lost. */
+function endsWithNewline(path) {
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+  } catch {
+    return true;
+  }
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return true;
+    const last = Buffer.alloc(1);
+    readSync(fd, last, 0, 1, size - 1);
+    return last[0] === 0x0a;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Appends one event row to the log of the key and returns the row as written. */
 export function appendCoordinatorEvent(key, event) {
   const path = coordinatorEventsPath(key);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const fields = Object.fromEntries(Object.entries(event).map(([name, value]) => [name, UNMASKED_FIELDS.has(name) ? value : maskDeep(value)]));
   const row = { event_id: randomUUID(), created_at: new Date().toISOString(), ...fields };
-  appendFileSync(path, `${JSON.stringify(row)}\n`, { encoding: 'utf8', mode: 0o600 });
+  const lead = endsWithNewline(path) ? '' : '\n';
+  appendFileSync(path, `${lead}${JSON.stringify(row)}\n`, { encoding: 'utf8', mode: 0o600 });
   return row;
 }
 
@@ -123,16 +144,36 @@ export function coordinatorEnabled() {
   }
 }
 
-// True when the registry of the coordinator holds the key (a session added with register_session).
-function registryHasKey(key) {
+// The registry key of the session with this key or full session id (a session added with register_session, or a started
+// session that the host continued as a copy under a new id), or null.
+function registryKeyOf(sessionId) {
   try {
     const path = getGlobalOmcStatePath('coordinator', 'sessions.json');
-    if (!existsSync(path)) return false;
+    if (!existsSync(path)) return null;
     const sessions = JSON.parse(readFileSync(path, 'utf8'))?.sessions;
-    return Array.isArray(sessions) && sessions.some((entry) => entry?.key === key);
+    if (!Array.isArray(sessions)) return null;
+    const entry = sessions.find((item) => item?.key === sessionId || item?.sessionId === sessionId);
+    return typeof entry?.key === 'string' ? entry.key : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+// The session ids the log of a key registered (session_registered rows), or null while the log has none.
+function registeredSessionIds(key) {
+  const path = coordinatorEventsPath(key);
+  if (!existsSync(path)) return null;
+  const ids = new Set();
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    if (line === '') continue;
+    try {
+      const row = JSON.parse(line);
+      if (row?.type === 'session_registered' && typeof row.session_id === 'string') ids.add(row.session_id);
+    } catch {
+      // a torn row
+    }
+  }
+  return ids.size > 0 ? ids : null;
 }
 
 /**
@@ -140,11 +181,18 @@ function registryHasKey(key) {
  * holds while coordinator.enabled is on. null when neither applies, so the hook writes nothing.
  */
 export function hookCoordinatorKey(data, env = process.env) {
-  const fromEnv = String(env.OMC_COORDINATOR_SESSION_KEY ?? '').trim();
-  if (fromEnv !== '') return isCoordinatorKey(fromEnv) ? fromEnv : null;
   const sessionId = data?.session_id ?? data?.sessionId;
+  const fromEnv = String(env.OMC_COORDINATOR_SESSION_KEY ?? '').trim();
+  if (fromEnv !== '') {
+    if (!isCoordinatorKey(fromEnv)) return null;
+    // A headless claude that a coordinated session starts inherits the key, but its hooks carry another session id, which the
+    // session never registered (SessionStart). Such a hook writes nothing.
+    const registered = registeredSessionIds(fromEnv);
+    if (registered && isCoordinatorKey(sessionId) && !registered.has(sessionId)) return null;
+    return fromEnv;
+  }
   if (!isCoordinatorKey(sessionId)) return null;
-  return coordinatorEnabled() && registryHasKey(sessionId) ? sessionId : null;
+  return coordinatorEnabled() ? registryKeyOf(sessionId) : null;
 }
 
 const boundText = (value) => (typeof value === 'string' ? value.slice(0, TURN_TEXT_MAX_CHARS) : '');
@@ -154,7 +202,9 @@ export function recordTurnCompleted(data, env = process.env) {
   try {
     const key = hookCoordinatorKey(data, env);
     if (!key) return false;
-    appendCoordinatorEvent(key, { type: 'turn_completed', session_id: data?.session_id ?? key, last_assistant_message: boundText(data?.last_assistant_message) });
+    // The working directory goes with the turn: a session that moved into a worktree is read there (read_artifacts).
+    const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? { cwd: data.cwd } : {};
+    appendCoordinatorEvent(key, { type: 'turn_completed', session_id: data?.session_id ?? key, last_assistant_message: boundText(data?.last_assistant_message), ...cwd });
     return true;
   } catch {
     return false;

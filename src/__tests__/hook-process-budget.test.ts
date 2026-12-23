@@ -45,7 +45,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 6,
-  PreToolUse: 2,
+  PreToolUse: 3,
   PermissionRequest: 3,
   Notification: 2,
   PostToolUse: 7,
@@ -54,7 +54,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 14, // workflow-drift-guard.mjs, code-simplifier.mjs, stop-dispatch.mjs and auto-check.mjs stop run as children so they can be killed on timeout (2 processes each); context-guard-stop.mjs is a Worker thread (1).
+  Stop: 14, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; auto-check.mjs stop child
   StopFailure: 1,
   SessionEnd: 1,
 };
@@ -62,7 +62,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 9,
-  PreToolUse: 2,
+  PreToolUse: 3,
   PermissionRequest: 4,
   Notification: 3,
   PostToolUse: 9,
@@ -71,7 +71,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 20, // workflow-drift-guard.mjs, code-simplifier.mjs, stop-dispatch.mjs and auto-check.mjs stop run as children so they can be killed on timeout (3 processes each); context-guard-stop.mjs is a Worker thread (1).
+  Stop: 20, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (3 processes); auto-check.mjs stop child
   StopFailure: 1,
   SessionEnd: 1,
 };

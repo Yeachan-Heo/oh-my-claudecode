@@ -14,7 +14,11 @@ case "$1" in
       exit 2
     fi
     ;;
-  read-screen)
+  read-screen|capture-pane)
+    if [ "$FAKE_CMUX_DIALECT" = legacy ] && [ "$1" = read-screen ]; then
+      echo "error: unrecognized subcommand '$1'" >&2
+      exit 2
+    fi
     printf '%s' "$FAKE_CMUX_SCREEN"
     echo "$*" >> "$FAKE_CMUX_LOG"
     exit 0
@@ -88,6 +92,13 @@ describe('cmux surface transport', () => {
     process.env.FAKE_CMUX_SCREEN = 'Welcome\n❯ ';
     expect(await cmuxCaptureSurface('surf-1', 'ws-1')).toBe('Welcome\n❯ ');
     expect(calls()).toEqual(['read-screen --surface surf-1 --workspace ws-1']);
+  });
+
+  it('reads the screen with capture-pane and the workspace argument in the legacy dialect', async () => {
+    process.env.FAKE_CMUX_DIALECT = 'legacy';
+    process.env.FAKE_CMUX_SCREEN = 'Legacy screen';
+    expect(await cmuxCaptureSurface('surf-1', 'ws-1')).toBe('Legacy screen');
+    expect(calls()).toEqual(['capture-pane --surface surf-1 --workspace ws-1 --scrollback']);
   });
 
   it('normalizes shift+tab to the one key name and keeps the other key names', () => {

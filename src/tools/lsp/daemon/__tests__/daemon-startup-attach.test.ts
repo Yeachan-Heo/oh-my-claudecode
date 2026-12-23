@@ -10,7 +10,7 @@ import {
 } from '../protocol.js';
 import { LspDaemonConnection, LspDaemonUnavailableError } from '../client.js';
 import { startLspDaemonServer, type LspDaemonServer } from '../server.js';
-import { createDaemonTestHarness, type LspDaemonPaths } from './daemon-test-helpers.js';
+import { CALLER, createDaemonTestHarness, type LspDaemonPaths } from './daemon-test-helpers.js';
 
 const chmodControl = vi.hoisted(() => ({ fail: false }));
 
@@ -59,7 +59,7 @@ describe('LSP daemon start and attach failures', () => {
     ).rejects.toThrow();
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -74,7 +74,7 @@ describe('LSP daemon start and attach failures', () => {
 
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -90,7 +90,7 @@ describe('LSP daemon start and attach failures', () => {
 
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -113,7 +113,7 @@ describe('LSP daemon start and attach failures', () => {
     expect((failed[0].reason as Error).message).toContain('already running');
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -133,7 +133,7 @@ describe('LSP daemon start and attach failures', () => {
       await expect(duplicate).rejects.toThrow('already answers');
     }
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -160,7 +160,7 @@ describe('LSP daemon start and attach failures', () => {
     await serve(paths, [hoverTool()]);
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -370,8 +370,8 @@ describe('LSP daemon start and attach failures', () => {
       const connection = await connect(paths);
       const clientSocket = (connection as unknown as { socket: net.Socket }).socket;
       const pending = [
-        connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' }),
-        connection.call('lsp_hover', { file: 'b.ts' }, { cwd: '/work' }),
+        connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER }),
+        connection.call('lsp_hover', { file: 'b.ts' }, { context: CALLER }),
       ];
       const results = await Promise.allSettled(pending);
 
@@ -383,7 +383,7 @@ describe('LSP daemon start and attach failures', () => {
       }
       expect(connection.isClosed).toBe(true);
       expect(clientSocket.destroyed).toBe(true);
-      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).rejects.toBeInstanceOf(
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).rejects.toBeInstanceOf(
         LspDaemonUnavailableError,
       );
     } finally {
@@ -416,7 +416,7 @@ describe('LSP daemon start and attach failures', () => {
       const connection = await LspDaemonConnection.attach(paths.socketPath);
       connections.push(connection);
       await expect(
-        connection.call('lsp_hover', {}, { cwd: '/work', timeoutMs: 5_000 }),
+        connection.call('lsp_hover', {}, { context: CALLER, timeoutMs: 5_000 }),
       ).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     } finally {
       await stop();
@@ -438,7 +438,7 @@ describe('LSP daemon start and attach failures', () => {
 
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()]);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -499,7 +499,7 @@ describe('LSP daemon start and attach failures', () => {
     await serve(paths, [hoverTool()]);
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: CALLER })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });

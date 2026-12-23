@@ -2,12 +2,12 @@ import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join, resolve } from "path";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { LOG_FILE, SCOPES, decideCatalogPolicy, evaluateToolPolicies, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
-// @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
+import { LOG_FILE, SCOPES, decideCatalogPolicy, evaluateToolPolicies, isPackPolicyName, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
 import { POLICIES, bashPipelines, maskArgv } from "../../../scripts/lib/tool-policy-catalog.mjs";
+import { maskSecrets } from "../../../scripts/lib/jev-mask.mjs";
 import { searchSessionHistory } from "../../features/session-history-search/index.js";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { policyTimeoutMs, testPolicyFile, trustPolicyFile } from "../../../scripts/lib/tool-policy-custom.mjs";
+import { packPolicyState, policyTimeoutMs, testPolicyFile, trustPolicyFile } from "../../../scripts/lib/tool-policy-custom.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { addPack, removePack, showPack } from "../../../scripts/lib/tool-policy-packs.mjs";
 // @ts-expect-error the state root resolver is a standalone hook-safe JavaScript module
@@ -32,6 +32,14 @@ const homeOf = (ctx: ToolPolicyContext): string => ctx.home ?? homedir();
 
 const printerOf = (ctx: ToolPolicyContext): ((line: string) => void) => ctx.out ?? console.log;
 
+// The escape sequences and control characters of a pack manifest are removed before `show` prints them, so a foreign manifest cannot
+// move or hide the lines of the listing. The sequences are those of scripts/lib/report-metric.mjs, with the C1 controls added.
+// eslint-disable-next-line no-control-regex
+const ESCAPE_SEQUENCE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]|\u009b[0-?]*[ -/]*[@-~]/g;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/g;
+const printable = (text: unknown): string => String(text).replace(ESCAPE_SEQUENCE, "").replace(CONTROL_CHARACTER, "");
+
 async function stateDirOf(cwd: string): Promise<string> {
   return join(await resolveOmcStateRoot(cwd), "state");
 }
@@ -42,6 +50,12 @@ export function toolPolicyList(ctx: ToolPolicyContext): number {
   const config = loadToolPolicyConfig(ctx.cwd, homeOf(ctx));
   for (const policy of policies) {
     out(`${config.enabled.has(policy.name) ? "on " : "off"}  ${policy.name}  (${policy.category}; ${policy.tools.join(", ")})`);
+  }
+  // The enabled pack policies, with whether their file is ready: one that is not ready denies its declared tools under enforce mode.
+  for (const name of [...config.enabled].filter(isPackPolicyName).sort()) {
+    const { state, tools } = packPolicyState(name, homeOf(ctx)) as { state: string; tools: string[] };
+    const ready = state === "ok" ? "checksum ok" : state === "missing" ? "not in its pack manifest" : "file missing or checksum mismatch";
+    out(`on  ${name}  (pack policy; ${tools.map((tool) => printable(tool)).join(", ") || "no tools"}; ${ready})`);
   }
   return 0;
 }
@@ -61,11 +75,38 @@ export function toolPolicyShow(name: string, ctx: ToolPolicyContext): number {
   return 0;
 }
 
-/** Enables or disables a policy in one switch file (project, local or user). */
+// The switch files (project, local, user) that list the policy as enabled.
+function filesEnabling(name: string, cwd: string, home: string): string[] {
+  return (SCOPES as string[])
+    .map((scope) => scopePath(scope, cwd, home) as string)
+    .filter((path) => {
+      if (!existsSync(path)) return false;
+      try {
+        const data = JSON.parse(readFileSync(path, "utf8"));
+        return Array.isArray(data.enabledPolicies) && data.enabledPolicies.includes(name);
+      } catch {
+        return false;
+      }
+    });
+}
+
+/** Enables or disables a policy in one switch file (project, local or user). Disabling fails while another file still enables it. */
 export function toolPolicySetEnabled(name: string, scope: string, enabled: boolean, ctx: ToolPolicyContext): number {
   const out = printerOf(ctx);
+  const home = homeOf(ctx);
   try {
-    const path = setPolicyEnabled({ cwd: ctx.cwd, home: homeOf(ctx), scope, name, enabled });
+    const path = setPolicyEnabled({ cwd: ctx.cwd, home, scope, name, enabled });
+    if (!enabled) {
+      const holders = filesEnabling(name, ctx.cwd, home);
+      if (holders.length > 0) {
+        out(`omc tool-policy: ${name} stays enabled by ${holders.join(", ")}; disable it in that file`);
+        return 1;
+      }
+      if (!existsSync(path)) {
+        out(`${name} is not enabled in ${path}`);
+        return 0;
+      }
+    }
     out(`${enabled ? "enabled" : "disabled"} ${name} in ${path}`);
     return 0;
   } catch (error) {
@@ -78,7 +119,7 @@ export function toolPolicySetEnabled(name: string, scope: string, enabled: boole
 export function toolPolicyTrust(file: string, ctx: ToolPolicyContext): number {
   const out = printerOf(ctx);
   try {
-    const { path, sha256 } = trustPolicyFile({ path: resolve(ctx.cwd, file), home: homeOf(ctx) }) as { path: string; sha256: string };
+    const { path, sha256 } = trustPolicyFile({ path: resolve(ctx.cwd, file), cwd: ctx.cwd, home: homeOf(ctx) }) as { path: string; sha256: string };
     out(`trusted ${path} (sha256 ${sha256})`);
     return 0;
   } catch (error) {
@@ -114,8 +155,9 @@ export async function toolPolicyPackAdd(source: string, options: PackAddOptions,
       policies: options.policies ?? [],
       categories: options.categories ?? [],
       sha256Pin: options.sha256,
-    })) as { name: string; enabled: string[] };
+    })) as { name: string; enabled: string[]; removed: string[] };
     out(`added pack ${result.name}; enabled: ${result.enabled.join(", ") || "none"}`);
+    if (result.removed.length > 0) out(`removed, the pack no longer has them: ${result.removed.join(", ")}`);
     return 0;
   } catch (error) {
     out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
@@ -134,10 +176,11 @@ export async function toolPolicyPackShow(source: string, ctx: ToolPolicyContext)
       checksums: string;
       policies: PackPolicyInfo[];
     };
-    out(`${pack.name} ${pack.version} (minOmcVersion ${pack.minOmcVersion ?? "none"}); checksums ${pack.checksums}`);
+    out(`${printable(pack.name)} ${printable(pack.version)} (minOmcVersion ${printable(pack.minOmcVersion ?? "none")}); checksums ${pack.checksums}`);
     for (const policy of pack.policies) {
       const safe = policy.safeUnattended ? "safeUnattended" : "not safeUnattended";
-      out(`  ${policy.name}  (${policy.category}; ${policy.tools.join(", ")}; ${safe}) ${policy.description}`);
+      const tools = policy.tools.map((tool) => printable(tool)).join(", ");
+      out(`  ${printable(policy.name)}  (${printable(policy.category)}; ${tools}; ${safe}) ${printable(policy.description)}`);
     }
     return 0;
   } catch (error) {
@@ -311,9 +354,16 @@ export async function toolPolicyBacktest(name: string, options: ToolPolicyBackte
       out(`omc tool-policy: ${name} failed on a Bash call (${result.decision}): ${result.reason}`);
       return 2;
     }
+    // A policy file whose module lists other events or tools than PreToolUse on Bash runs for no call: say so and stop.
+    if (result.skipped === true) {
+      out(`omc tool-policy: ${name} does not cover Bash calls on PreToolUse (its module lists other events or tools); nothing was replayed`);
+      return 1;
+    }
     if (result.decision === "allow") continue;
     hits += 1;
-    out(`${call.timestamp} ${call.sessionId} ${result.decision}: ${String(maskArgv(call.command)).slice(0, 200)}`);
+    // Both secret masks run before the command is printed: the Jev mask (a bearer token, the password in a URL, the -u password) and the
+    // catalog's argv mask (a flag or assignment named password, token or secret, with a value after a space).
+    out(`${call.timestamp} ${call.sessionId} ${result.decision}: ${maskArgv(maskSecrets(call.command)).slice(0, 200)}`);
   }
   out(`${hits} hit(s) in ${calls.length} Bash call(s)`);
   return 0;

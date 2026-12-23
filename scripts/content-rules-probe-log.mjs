@@ -8,6 +8,7 @@
 import { Buffer } from 'node:buffer';
 import { appendFileSync } from 'node:fs';
 import process from 'node:process';
+import { exitCodeOf } from './lib/content-rule-when.mjs';
 
 const logFile = process.argv[2];
 
@@ -23,6 +24,13 @@ function shapeOf(value) {
   return typeof value;
 }
 
+/** The texts the rules read from a tool response: the string itself, or its stdout, stderr and result strings. */
+function responseTexts(response) {
+  if (typeof response === 'string') return [response];
+  if (!response || typeof response !== 'object' || Array.isArray(response)) return [];
+  return ['stdout', 'stderr', 'result'].map((key) => response[key]).filter((part) => typeof part === 'string');
+}
+
 function main(input) {
   let data;
   try {
@@ -31,15 +39,14 @@ function main(input) {
     data = {};
   }
   const response = data.tool_response;
-  const text = typeof response === 'string' ? response : JSON.stringify(response ?? null) ?? '';
   const row = {
     ts: new Date().toISOString(),
     event: data.hook_event_name ?? null,
     tool: data.tool_name ?? null,
     response_shape: shapeOf(response),
     response_keys: response && typeof response === 'object' && !Array.isArray(response) ? Object.keys(response).sort() : [],
-    exit_code_text: /Exit code \d+/.test(text),
-    error_exit_code_text: typeof data.error === 'string' && /Exit code \d+/.test(data.error),
+    exit_code_text: responseTexts(response).some((part) => exitCodeOf(part) !== undefined),
+    error_exit_code_text: typeof data.error === 'string' && exitCodeOf(data.error) !== undefined,
     error_shape: shapeOf(data.error),
     is_interrupt: data.is_interrupt === true,
   };

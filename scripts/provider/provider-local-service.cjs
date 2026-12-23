@@ -11,8 +11,6 @@ const service = require('./lib/local-service.cjs');
 
 hardenWindowsExeSearch();
 
-hardenWindowsExeSearch();
-
 const fail = (code, text) => { console.error(`provider-local-service: ${text}`); process.exit(code); };
 const command = process.argv[2];
 if (!['run', 'status', 'stop', 'logs'].includes(command)) fail(2, 'usage: provider-local-service.cjs status|stop|logs (run is started by the launchers)');

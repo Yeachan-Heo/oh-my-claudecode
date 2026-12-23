@@ -4,6 +4,7 @@
  * caller shows it (redactHindsightText).
  */
 
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { redactTokens } from '../notifications/redact.js';
 import { validateServiceUrl } from '../utils/ssrf-guard.js';
 import { getProjectIdentifier } from './worktree-paths.js';
@@ -104,6 +105,9 @@ export async function reflect(config: HindsightConfig, query: string, context?: 
  * characters of the reply, redacted).
  */
 async function post(config: HindsightConfig, suffix: string, body: unknown): Promise<unknown> {
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    throw new Error('This session is off-record: nothing is sent to Hindsight');
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
   try {

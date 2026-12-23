@@ -20,7 +20,7 @@ import process from 'node:process';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { withStateFileLockAtPathSync } from './state-lock.mjs';
 import { resolveSessionStatePathsForHook } from './state-root.mjs';
-import { judgeRule } from './content-rule-judge.mjs';
+import { JUDGE_BUDGET_MS, judgeRule } from './content-rule-judge.mjs';
 import { callSignature, isExempt, loopWarningConfig } from '../tool-loop-warning.mjs';
 import { reportStuckHint } from './report-stuck-hint.mjs';
 
@@ -167,7 +167,7 @@ function stoppedDeny(tool, hint) {
 // The judge answers only for the wording of the spiral note; a missing, late or off judge leaves the default wording.
 function spiralVerdict(tool, file, sessionId) {
   try {
-    const answer = judgeRule({ classifier: SPIRAL_CLASSIFIER, state: { tool, input: file, intent: '' }, sessionId });
+    const answer = judgeRule({ classifier: SPIRAL_CLASSIFIER, state: { tool, input: file, intent: '' }, sessionId, budget: { left: JUDGE_BUDGET_MS } });
     return answer?.facts?.choice?.verdict;
   } catch {
     return undefined;
