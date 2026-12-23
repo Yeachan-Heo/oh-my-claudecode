@@ -218,6 +218,18 @@ describe('omc tasks ado status', () => {
     expect(server.requests).toHaveLength(0);
   });
 
+  it('refuses an address with a login or a password, and does not repeat them', async () => {
+    for (const url of ['https://loginq@dev.example.com', 'https://loginq:hasloSekret9@dev.example.com']) {
+      const result = await tasksCommand(['ado', 'status'], { cwd: CWD, processEnv: processEnv({ AZURE_DEVOPS_URL: url }) });
+
+      expect(result.code).toBe(1);
+      expect(result.stdout).toContain('must not contain a login or a password');
+      expect(result.stdout).not.toContain('loginq');
+      expect(result.stdout).not.toContain('hasloSekret9');
+    }
+    expect(server.requests).toHaveLength(0);
+  });
+
   it('names the subcommands when given none', async () => {
     const result = await tasksCommand(['ado'], { cwd: CWD, processEnv: processEnv() });
 

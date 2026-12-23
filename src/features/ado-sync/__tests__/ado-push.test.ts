@@ -10,6 +10,7 @@ import * as L from '../../../../scripts/lib/jev-task-list.mjs';
 import { tasksCommand } from '../../../cli/commands/tasks.js';
 import { AdoClient, AdoError } from '../client.js';
 import type { AdoFlags } from '../command.js';
+import { contentKey } from '../links.js';
 import { type FakeAdo, type FakeRequest, type FakeResponse, startFakeAdo } from './fake-ado.js';
 
 const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
@@ -213,6 +214,43 @@ describe('omc tasks ado push', () => {
     expect(result.stdout).toContain('the link file is not readable');
     expect(writes(server.requests)).toHaveLength(0);
     expect(readFileSync(linksFile(sid), 'utf8')).toBe('{ not json');
+  });
+
+  const KEY = contentKey('Alpha');
+  const GOOD_LINK = { id: 1, rev: 2, status: 'pending', state: 'New' };
+  const withLink = (link: unknown) => ({ syncs_since_reconcile: 0, links: { [KEY]: link } });
+  const BROKEN_LINK_FILES: Array<[string, unknown]> = [
+    ['an array', []],
+    ['links that are an array', { syncs_since_reconcile: 0, links: [] }],
+    ['a null link', withLink(null)],
+    ['a link that is an array', withLink([])],
+    ['an id of zero', withLink({ ...GOOD_LINK, id: 0 })],
+    ['a negative id', withLink({ ...GOOD_LINK, id: -1 })],
+    ['a fractional id', withLink({ ...GOOD_LINK, id: 1.5 })],
+    ['an id that is text', withLink({ ...GOOD_LINK, id: '1' })],
+    ['a rev of zero', withLink({ ...GOOD_LINK, rev: 0 })],
+    ['no rev', withLink({ id: 1, status: 'pending', state: 'New' })],
+    ['an unknown status', withLink({ ...GOOD_LINK, status: 'done' })],
+    ['a state that is not text', withLink({ ...GOOD_LINK, state: 3 })],
+    ['a key that is not a content key', { syncs_since_reconcile: 0, links: { Alpha: GOOD_LINK } }],
+    ['no syncs counter', { links: { [KEY]: GOOD_LINK } }],
+    ['a negative syncs counter', { syncs_since_reconcile: -1, links: { [KEY]: GOOD_LINK } }],
+    ['a fractional syncs counter', { syncs_since_reconcile: 0.5, links: { [KEY]: GOOD_LINK } }],
+    ['a last_sync that is not text', { syncs_since_reconcile: 0, last_sync: 5, links: { [KEY]: GOOD_LINK } }],
+  ];
+
+  it.each(BROKEN_LINK_FILES)('refuses a link file with %s, and sends nothing', async (_label, body) => {
+    const sid = session();
+    saveList(sid, [{ content: 'Alpha', status: 'pending' }]);
+    mkdirSync(join(LOGS, 'ado', sid), { recursive: true });
+    writeFileSync(linksFile(sid), JSON.stringify(body));
+
+    const result = await push(sid);
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('the link file is not readable');
+    expect(server.requests).toHaveLength(0);
+    expect(readFileSync(linksFile(sid), 'utf8')).toBe(JSON.stringify(body));
   });
 
   it('does not send abandoned tasks, nor host tasks, and never writes the token into the list or the link file', async () => {

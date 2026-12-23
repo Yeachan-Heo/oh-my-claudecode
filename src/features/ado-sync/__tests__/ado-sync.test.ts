@@ -3,13 +3,15 @@
  * --reconcile is given. A work item the service no longer has drops its link and abandons its task. The service is a fake on the
  * loopback interface; nothing reaches a real endpoint.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import * as L from '../../../../scripts/lib/jev-task-list.mjs';
 import { tasksCommand } from '../../../cli/commands/tasks.js';
 import type { AdoFlags } from '../command.js';
+import type { AdoConnection } from '../config.js';
+import { reconcileLinks } from '../sync.js';
 import { type FakeAdo, type FakeRequest, type FakeResponse, startFakeAdo } from './fake-ado.js';
 
 const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
@@ -107,6 +109,10 @@ function serviceRoute(): (request: FakeRequest) => FakeResponse | undefined {
 
 const writes = () => server.requests.filter((request) => request.method !== 'GET' && !request.path.endsWith('/wit/wiql'));
 const singleReads = () => server.requests.filter((request) => request.method === 'GET' && ONE_ITEM.test(request.path));
+const linkFile = (sid: string) => JSON.parse(readFileSync(join(LOGS, 'ado', sid, 'main.links.json'), 'utf8'));
+/** Sets the syncs-since-scan counter of the link file, as a run of that many syncs would leave it. */
+const setCounter = (sid: string, syncs: number) => writeFileSync(join(LOGS, 'ado', sid, 'main.links.json'), JSON.stringify({ ...linkFile(sid), syncs_since_reconcile: syncs }));
+const ONE_SIDED: AdoFlags[] = [{ pullOnly: true }, { pushOnly: true }];
 
 beforeAll(() => {
   TMP = mkdtempSync(join(tmpdir(), 'omc-ado-sync-'));
@@ -209,6 +215,59 @@ describe('omc tasks ado sync', () => {
     expect(result.stdout).toContain('Reconciled 1 linked work items');
   });
 
+  it.each(ONE_SIDED)('refuses --reconcile with %o before any request', async (flags) => {
+    const result = await sync(session(), { ...flags, reconcile: true });
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('--reconcile does not apply with --pull-only or --push-only');
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it.each(ONE_SIDED)('with %o runs no scan at the threshold, reads no link and counts no sync', async (flags) => {
+    const sid = session();
+    await sync(sid);
+    setCounter(sid, 9);
+    const before = writes().length;
+
+    const result = await sync(sid, flags);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).not.toContain('Reconciled');
+    expect(singleReads()).toHaveLength(0);
+    expect(writes()).toHaveLength(before);
+    expect(linkFile(sid).syncs_since_reconcile).toBe(9);
+
+    await sync(sid);
+
+    expect(singleReads()).toHaveLength(1);
+  });
+
+  it('reads the link file the previous sync wrote, with its last_sync and its counter', async () => {
+    const sid = session();
+    expect((await sync(sid)).code).toBe(0);
+    const file = linkFile(sid);
+    expect(file).toEqual(expect.objectContaining({ last_sync: expect.any(String), syncs_since_reconcile: 1 }));
+    expect(Object.values(file.links)).toEqual([{ id: 1, rev: 3, status: 'in_progress', state: 'Active' }]);
+
+    const second = await sync(sid);
+
+    expect(second.code).toBe(0);
+    expect(second.stdout).not.toContain('not readable');
+  });
+
+  it('stops before any request when the link file is not what the sync writes', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Local', status: 'pending' }]);
+    mkdirSync(join(LOGS, 'ado', sid), { recursive: true });
+    writeFileSync(join(LOGS, 'ado', sid, 'main.links.json'), JSON.stringify({ syncs_since_reconcile: 0, links: [] }));
+
+    const result = await sync(sid);
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('the link file is not readable');
+    expect(server.requests).toHaveLength(0);
+  });
+
   it('abandons the task of a work item the service no longer has, drops its link, and sends nothing for it', async () => {
     const sid = session();
     await sync(sid);
@@ -236,7 +295,13 @@ describe('omc tasks ado sync', () => {
     remote.delete(1);
     const before = writes().length;
 
-    const result = await sync(sid, { pushOnly: true, reconcile: true });
+    const connection: AdoConnection = {
+      baseUrl: server.url,
+      pat: PAT,
+      stateMap: { pending: 'New', in_progress: 'Active', completed: 'Closed' },
+      reconcileInterval: 10,
+    };
+    const result = await reconcileLinks(connection, PROJECT, sid, processEnv(), { dryRun: false, force: true });
 
     expect(result.code).toBe(1);
     expect(result.stdout).toContain('host tasks');
