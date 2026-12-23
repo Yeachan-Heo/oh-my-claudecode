@@ -233,6 +233,27 @@ describe('loop guard in PreToolUse (OMC_LOOP_GUARD)', () => {
     pre(dirs, env, 's1', { tool: 'Bash', input: { command: 'npx vitest run' } });
     expect([4, 5, 6].map(edit).map((out) => contextOf(out).includes('loop guard'))).toEqual([false, false, true]);
   }, LONG);
+
+  it('stop mode: a call that is not a read breaks the read streak', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_READ_STREAK: '4' };
+    const notes = [];
+    for (let index = 1; index <= 4; index += 1) {
+      notes.push(contextOf(pre(dirs, env, 's1', { tool: 'Grep', input: { pattern: `pattern-${index}` } })).includes('read-only calls in a row'));
+      pre(dirs, env, 's1', { tool: 'Bash', input: { command: `echo ${index}` } });
+    }
+    expect(notes).toEqual([false, false, false, false]);
+  }, LONG);
+
+  it('warn mode: an edit spiral note for each file that reaches the threshold, once per file', () => {
+    const dirs = lane();
+    const env = { OMC_LOOP_GUARD: 'warn', OMC_LOOP_GUARD_SPIRAL_EDITS: '2' };
+    const edit = (file, index) => pre(dirs, env, 's1', { tool: 'Edit', input: { file_path: file, old_string: `a${index}`, new_string: `b${index}` } });
+    const outs = [edit('a.ts', 1), edit('a.ts', 2), edit('a.ts', 3), edit('b.ts', 4), edit('b.ts', 5)];
+    expect(outs.map((out) => contextOf(out).includes('loop guard'))).toEqual([false, true, false, false, true]);
+    expect(contextOf(outs[1])).toContain('a.ts');
+    expect(contextOf(outs[4])).toContain('b.ts');
+  }, LONG);
 });
 
 describe('loop guard spiral note with the content-rule judge in active mode', () => {
