@@ -69,6 +69,8 @@ export function readList(sessionId: string, key: string, env?: NodeJS.ProcessEnv
 export function skipped(eventToken: string, env?: NodeJS.ProcessEnv): boolean;
 /** Why the task list tool's call is refused by the list it meets, or null when the list takes it. */
 export function updateRejection(items: TaskListItem[], input: unknown): string | null;
+/** The text the list keeps for a text: trimmed, masked and cut as the list saves it. */
+export function listTextOf(text: string): string;
 
 /** One record of the event journal: the list after one published fold, and the operation of the last call that fold took in. */
 export interface JournalRecord {

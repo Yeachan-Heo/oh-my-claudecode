@@ -46,7 +46,7 @@ import {
 import { childEnv } from './lib/windows-search.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
-import { beadsDetectMessage } from './lib/beads-detect.mjs';
+import { batchDeliver } from './lib/batch-deliver.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -191,6 +191,8 @@ const SESSION_START_OCCUPANCY_PROBE_MAX_MS = 2000;
 const SESSION_START_OUTPUT_RESERVE_MS = 750;
 const ABSORBED_STEP_BUDGET_MS = 1000;
 const WORKSPACE_TREE_BUDGET_MS = 400;
+// The batch collect talks to the provider, so it gets a longer budget than the local advisories.
+const BATCH_COLLECT_BUDGET_MS = 2000;
 const POST_TOOL_FAILURE_DEFERRED_WAIT_MS = 30_000;
 const POST_TOOL_FAILURE_LOCK_RETRY_MS = 50;
 const DEFERRED_TOOL_FAILURE_CLEANUP_FLAG = '--purge-legacy-tool-failure-state';
@@ -1807,9 +1809,9 @@ const SESSION_START_INNER_MS = resolveInnerTimeoutMs({
   timeoutMs: SESSION_START_HOOK_TIMEOUT_MS,
 });
 
-async function runAbsorbedStep(step, options) {
+async function runAbsorbedStep(step, options, budgetMs = ABSORBED_STEP_BUDGET_MS) {
   // Include Node startup and module loading in the runner's child budget.
-  if (SESSION_START_INNER_MS - performance.now() < SESSION_START_OUTPUT_RESERVE_MS + ABSORBED_STEP_BUDGET_MS) {
+  if (SESSION_START_INNER_MS - performance.now() < SESSION_START_OUTPUT_RESERVE_MS + budgetMs) {
     return null;
   }
   // A synchronous state read can block even worker-thread shutdown. Keep it
@@ -1820,19 +1822,27 @@ async function runAbsorbedStep(step, options) {
     execArgv: [],
   });
   let timer;
+  // The batch child keeps its notice until deliver() reports the line as printed or dropped (see batchDeliver).
+  let held = false;
   try {
-    return await new Promise((resolve) => {
-      timer = setTimeout(resolve, ABSORBED_STEP_BUDGET_MS, null);
+    const value = await new Promise((resolve) => {
+      timer = setTimeout(resolve, budgetMs, null);
       child.once('message', resolve);
       child.once('exit', () => resolve(null));
       child.on('error', () => resolve(null));
-      child.send({ step, options, deadline: Date.now() + ABSORBED_STEP_BUDGET_MS });
+      child.send({ step, options, deadline: Date.now() + budgetMs, budgetMs });
     });
+    if (step !== 'batch' || value === null) return value;
+    held = true;
+    return { line: value, deliver: (printed) => batchDeliver(child, budgetMs, printed) };
   } finally {
     clearTimeout(timer);
-    // Rescans and wiki updates may hold file locks. Stop waiting without
-    // interrupting an atomic save or the lock helper's finally block.
-    if (step === 'rescan' || step === 'wiki') {
+    // Rescans, wiki updates and the batch collect may hold file locks. Stop waiting without
+    // interrupting an atomic save or a collect write. The batch child is bounded by its own hard exit (session-advisory.mjs).
+    if (step === 'batch') {
+      // A held batch child is not disconnected here: deliver() acknowledges it, or drops it, after the output.
+      if (!held && child.connected) child.disconnect();
+    } else if (step === 'rescan' || step === 'wiki') {
       if (child.connected) child.disconnect();
     } else {
       child.kill('SIGKILL');
@@ -1851,13 +1861,18 @@ async function absorbedAdvisoryMessages(location, sessionId) {
   return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
 }
 
+// The batch collect of this project, only with the batch switch on (OMC_BATCH=1, OMC_BATCH_AUTOCOLLECT not 0). Its one line is for the user.
+function batchCollectMessage(directory) {
+  if (process.env.OMC_BATCH !== '1' || process.env.OMC_BATCH_AUTOCOLLECT === '0') return Promise.resolve(null);
+  return runAbsorbedStep('batch', { directory }, BATCH_COLLECT_BUDGET_MS);
+}
+
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
 // summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
 // The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
 // returned apart: the main path fits them after the advisories.
-// The beads hint comes last and is opt-in (OMC_BEADS_DETECT=1), so under a tight budget it is the first advisory cut.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
@@ -1881,14 +1896,13 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
       refreshOffNotice = resolved === null ? null : repoMapRefreshOffNotice(runtimeBase, resolved);
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
-  const [wiki, summary, tree, repoMap, beads] = await Promise.all([
+  const [wiki, summary, tree, repoMap] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
-    settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
   ]);
-  return { advisories: [wiki, summary, escalation, ...(await runs), beads].filter(Boolean), tree, repoMap, refreshOffNotice };
+  return { advisories: [wiki, summary, escalation, ...(await runs)].filter(Boolean), tree, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2029,13 +2043,10 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
-      // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
-      const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
       const additionalContext = buildSessionStartAdditionalContext([
         compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
         await whatsNewNoticeMessage(),
-        beads,
       ].filter(Boolean));
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
@@ -2683,9 +2694,13 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
+    // The batch collect runs beside the advisories and reports to the user (systemMessage), not to the model context.
+    const batchLine = batchCollectMessage(directory);
     const { advisories: workspaceAdvisories, tree, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
     if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
+    const batchNotice = await batchLine;
+    if (batchNotice) userMessages.push(boundMessages(batchNotice.line));
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];
       const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
@@ -2772,6 +2787,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
           writeFileSync(hudReminderMarker, hudCheck.reason);
         } catch { /* the reminder repeats next session */ }
       }
+      // Last: the ack confirms the batch notice only after every marker above is written.
+      if (batchNotice) await batchNotice.deliver(output.systemMessage?.includes(batchNotice.line) === true);
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
