@@ -310,6 +310,7 @@ function getPinned(href, addresses, signal) {
   return new Promise((resolve, reject) => {
     const request = https.request(href, {
       signal,
+      headers: { 'user-agent': 'oh-my-claudecode', accept: '*/*', 'accept-encoding': 'identity' },
       lookup: (_hostname, options, callback) => {
         if (options.all) callback(null, addresses.map((address) => ({ address, family: isIP(address) })));
         else callback(null, addresses[0], isIP(addresses[0]));
@@ -325,6 +326,16 @@ function getPinned(href, addresses, signal) {
 // addresses its own check accepted, before it is requested.
 async function download(url) {
   const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+  try {
+    return await fetchBytes(url, signal);
+  } catch (error) {
+    if (signal.aborted) throw new Error(`download of ${url} timed out (limit ${DOWNLOAD_TIMEOUT_MS / 1000} s)`, { cause: error });
+    throw error;
+  }
+}
+
+// The bytes of one download, read under the signal that download arms with DOWNLOAD_TIMEOUT_MS.
+async function fetchBytes(url, signal) {
   let target = url;
   let response;
   for (let hop = 0; ; hop += 1) {
@@ -335,7 +346,10 @@ async function download(url) {
     if (hop === MAX_REDIRECTS) throw new Error(`download of ${url} redirects more than ${MAX_REDIRECTS} times`);
     target = new URL(location, target).href;
   }
-  if (response.statusCode < 200 || response.statusCode > 299) throw new Error(`download failed: HTTP ${response.statusCode} for ${url}`);
+  if (response.statusCode < 200 || response.statusCode > 299) {
+    response.destroy();
+    throw new Error(`download failed: HTTP ${response.statusCode} for ${url}`);
+  }
   const chunks = [];
   let size = 0;
   for await (const chunk of response) {

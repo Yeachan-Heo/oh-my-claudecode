@@ -25,7 +25,7 @@ import { Readable } from 'stream';
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
 // Stands in for https.request. Request n gets replies[n], the last reply again once they run out; with no replies any request fails.
-// A reply is { status, headers, body }; stall keeps the body open, and after runs once the response has been handed over.
+// A reply is { status, headers, body }; stall keeps the body open, and after runs one task later, so the caller has attached its listeners.
 function stubHttps(...replies) {
   let call = 0;
   return vi.spyOn(https, 'request').mockImplementation((_href, options, onResponse) => {
@@ -42,7 +42,7 @@ function stubHttps(...replies) {
       options.signal?.addEventListener('abort', () => body.destroy(new Error('aborted')));
       setImmediate(() => {
         onResponse(body);
-        reply.after?.();
+        setImmediate(() => reply.after?.());
       });
     };
     return request;
@@ -281,6 +281,7 @@ describe('tool policy packs: add', () => {
     expect(result.enabled).toEqual(['demo-pack/no-rm-env']);
     expect(existsSync(join(installedDir(), 'manifest.json'))).toBe(true);
     expect(requestSpy.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+    expect(requestSpy.mock.calls[0][1].headers).toEqual({ 'user-agent': 'oh-my-claudecode', accept: '*/*', 'accept-encoding': 'identity' });
   });
 
   it('refuses a download larger than the 10 MiB cap and installs nothing', async () => {
@@ -342,11 +343,13 @@ describe('tool policy packs: add', () => {
     );
     const result = await addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} });
     expect(result.enabled).toEqual(['demo-pack/no-rm-env']);
-    const pinned = (call) => new Promise((resolve, reject) => {
-      requestSpy.mock.calls[call][1].lookup('ignored.example', { all: false }, (error, address) => (error ? reject(error) : resolve(address)));
+    const pinned = (call, all) => new Promise((resolve, reject) => {
+      requestSpy.mock.calls[call][1].lookup('ignored.example', { all }, (error, address) => (error ? reject(error) : resolve(address)));
     });
-    expect(await pinned(0)).toBe('93.184.216.34');
-    expect(await pinned(1)).toBe('93.184.216.35');
+    expect(await pinned(0, false)).toBe('93.184.216.34');
+    expect(await pinned(1, false)).toBe('93.184.216.35');
+    expect(await pinned(0, true)).toEqual([{ address: '93.184.216.34', family: 4 }]);
+    expect(await pinned(1, true)).toEqual([{ address: '93.184.216.35', family: 4 }]);
     expect(dnsPromises.lookup).toHaveBeenCalledTimes(2);
   });
 
@@ -368,7 +371,7 @@ describe('tool policy packs: add', () => {
     const controller = new AbortController();
     const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
     const requestSpy = stubHttps({ status: 200, body: Buffer.from('partial'), stall: true, after: () => controller.abort() });
-    await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow(/aborted/);
+    await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow('download of https://packs.example/demo-pack.tar.gz timed out (limit 30 s)');
     expect(timeout).toHaveBeenCalledWith(30000);
     expect(requestSpy.mock.calls[0][1].signal).toBe(controller.signal);
     timeout.mockRestore();
