@@ -23,6 +23,7 @@ import {
   type SmitherySearchResult,
 } from '../../lib/smithery-registry.js';
 import { isRemoteMcpDisabled } from '../../lib/security-config.js';
+import { windowsReadableByOthers } from '../../lib/windows-acl.js';
 import {
   addUnifiedMcpRegistryEntry,
   findUnifiedMcpEntryLocations,
@@ -192,14 +193,24 @@ function hasSecretValue(value: InputValue | undefined): boolean {
   return typeof value === 'string' && hasUrlPassword(value);
 }
 
-/** The files among `paths` that exist and that group or other users can read. Windows modes do not show this, so none are reported there. */
-function readableByOthers(paths: readonly string[]): string[] {
-  if (process.platform === 'win32') return [];
-  return paths.filter((path) => {
+/**
+ * The files among `paths` that exist and that other local users can read. On Windows the ACL is checked by SID. A file whose
+ * ACL cannot be read is returned with `unreadable` set to the reason, because whether others can read it is then unknown.
+ */
+function readableByOthers(paths: readonly string[]): { path: string; unreadable?: string }[] {
+  return paths.flatMap((path) => {
+    if (!existsSync(path)) return [];
+    if (process.platform === 'win32') {
+      try {
+        return windowsReadableByOthers(path) ? [{ path }] : [];
+      } catch (error) {
+        return [{ path, unreadable: error instanceof Error ? error.message : String(error) }];
+      }
+    }
     try {
-      return existsSync(path) && (statSync(path).mode & 0o044) !== 0;
+      return (statSync(path).mode & 0o044) !== 0 ? [{ path }] : [];
     } catch {
-      return false;
+      return [];
     }
   });
 }
@@ -332,8 +343,14 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
         : `Warning: this replaces existing entry ${name} in ${location.path}.`));
     }
     if (sensitiveGiven.length > 0) {
-      for (const path of readableByOthers([getClaudeMcpConfigPath(), getCodexConfigPath()])) {
-        console.log(chalk.yellow(`Warning: sensitive input ${sensitiveGiven.join(', ')} will be written to ${path}, which other local users can read; its mode is kept. Run chmod 600 on it to restrict it.`));
+      const inputs = sensitiveGiven.join(', ');
+      const restrict = process.platform === 'win32'
+        ? 'its ACL is kept; remove the other accounts from it to restrict it.'
+        : 'its mode is kept. Run chmod 600 on it to restrict it.';
+      for (const access of readableByOthers([getClaudeMcpConfigPath(), getCodexConfigPath()])) {
+        console.log(chalk.yellow(access.unreadable
+          ? `Warning: sensitive input ${inputs} will be written to ${access.path}, and its permissions cannot be read (${access.unreadable}), so it is not known whether other local users can read it.`
+          : `Warning: sensitive input ${inputs} will be written to ${access.path}, which other local users can read; ${restrict}`));
       }
     }
 
