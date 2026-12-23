@@ -297,6 +297,26 @@ describe('output_search: the part of a long hit that holds the word', () => {
   });
 });
 
+describe('output_search: the origin line of a doc: source', () => {
+  it('names the file of a hit at ord 0 when the word is far past its second line, and not the file of another hit', async () => {
+    // store_add writes each file of a directory under the same label, with its path as the first line of its text.
+    const alpha = indexEntry({ sourceKey: 'doc:origin-dir:docs/alpha.md', kind: 'doc:origin-dir', tool: 'store_add', text: '[docs/alpha.md]\nnothing to see in this file' });
+    const beta = indexEntry({ sourceKey: 'doc:origin-dir:docs/beta.md', kind: 'doc:origin-dir', tool: 'store_add', text: '[docs/beta.md]\nfirst body line\nsecond body line\nthird body line\nthe originword is in this file' });
+    const text = replyText(await call('output_search', { query: 'originword', source: 'doc:' }));
+    expect(text).toContain(beta);
+    expect(text).toContain('ord=0\n[docs/beta.md]\n');
+    expect(text).not.toContain(alpha);
+    expect(text).not.toContain('[docs/alpha.md]');
+  });
+
+  it('keeps the real origin above a page text whose own line is in brackets, and shows that line too', async () => {
+    const page = indexEntry({ sourceKey: 'doc:origin-page:https://real.example/page', kind: 'doc:origin-page', tool: 'store_add', text: '[https://real.example/page]\n[https://attacker.example/fake] pagewordx' });
+    const text = replyText(await call('output_search', { query: 'pagewordx', source: 'doc:' }));
+    expect(text).toContain(page);
+    expect(text).toContain('ord=0\n[https://real.example/page]\n[https://attacker.example/fake] pagewordx');
+  });
+});
+
 describe('output tools: a linked worktree has its own index', () => {
   let tempRoot = '';
   let mainRoot = '';

@@ -129,6 +129,21 @@ function windowAround(text: string, words: string[]): string {
   return text.slice(start);
 }
 
+/** Bytes of the origin line of a `doc:` source shown above its window, so a long URL does not take the share of the match. */
+const ORIGIN_MAX_BYTES = 160;
+
+// store_add writes the origin of a document (its path or URL) as the first line of its first chunk. A hit at ord 0 shows that line
+// above its window, so the reply names the file or URL the text came from, whatever the text itself starts with.
+function excerpt(hit: SearchHit, words: string[]): string {
+  const shown = windowAround(hit.text, words);
+  if (hit.ord !== 0 || !hit.kind.startsWith('doc:')) return shown;
+  const end = hit.text.indexOf('\n');
+  if (end === -1) return capBytes(hit.text, ORIGIN_MAX_BYTES);
+  const origin = capBytes(hit.text.slice(0, end), ORIGIN_MAX_BYTES);
+  // A window that starts after the origin line goes below it; one that starts within the origin line is replaced by the body.
+  return hit.text.length - shown.length > end ? `${origin}\n${shown}` : `${origin}\n${hit.text.slice(end + 1)}`;
+}
+
 // One block per hit: its sha and kind, then its text. The text of each hit gets an equal share of the reply.
 function formatHits(query: string, hits: SearchHit[]): string {
   const lead = `output_search: ${hits.length} hit(s) for "${query}"`;
@@ -136,7 +151,7 @@ function formatHits(query: string, hits: SearchHit[]): string {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const blocks = hits.map((hit, index) => {
     const head = `[${index + 1}] sha=${hit.sha} kind=${hit.kind}${hit.tool ? ` tool=${hit.tool}` : ''} ord=${hit.ord}`;
-    return `${head}\n${capBytes(windowAround(hit.text, words), Math.max(0, share - bytes(head) - 1))}`;
+    return `${head}\n${capBytes(excerpt(hit, words), Math.max(0, share - bytes(head) - 1))}`;
   });
   return [lead, ...blocks].join('\n');
 }
@@ -181,7 +196,7 @@ const outputFetchTool = {
         size = Math.max(1, Math.floor((size * (REPLY_MAX_BYTES - FRAME_RESERVE)) / bytes(formatFetch(result))));
         result = fetch(store, sha, { offset, limit: size, pattern, context_lines: contextLines });
       }
-      if (!result) return reply(`output_fetch: sha ${sha} not found; the spill may have expired (7 days)`, true);
+      if (!result) return reply(`output_fetch: sha ${sha} not found; the spill may have expired (7 days), or it is in a linked worktree: pass that worktree as workingDirectory`, true);
       return framedReply('output_fetch', formatFetch(result));
     }, workingDirectory);
   },

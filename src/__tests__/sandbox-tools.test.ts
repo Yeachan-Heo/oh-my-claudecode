@@ -454,11 +454,7 @@ describe('store_add: files, directories and URLs as doc: sources', () => {
     expect(replyText(await call('output_search', { query: 'marmotfirst', source: 'doc:' }))).not.toContain('doc:moving');
     const second = replyText(await call('output_search', { query: 'marmotsecond', source: 'doc:' }));
     expect(second).toContain('doc:moving');
-    // The reply shows the best line of a hit, not its header. The header names the URL the document was reached under, so the
-    // document is read back whole by the sha of its hit.
-    const hitSha = second.match(/sha=([0-9a-f]{12})/)?.[1] ?? '';
-    expect(hitSha).toMatch(/^[0-9a-f]{12}$/);
-    expect(replyText(await call('output_fetch', { sha: hitSha }))).toContain('[https://v2.example/current]');
+    expect(second).toContain('[https://v2.example/current]');
   });
 
   it('asks for an identity encoding, and refuses a compressed reply rather than indexing its bytes', async () => {

@@ -1619,10 +1619,11 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   const rawResponse = data.tool_response || data.toolOutput || '';
   const notices = [];
   let ruleNotice = null;
-  // Masking serves the replacement and the cut: the cut text and its stored original hold only masked text.
+  // Masking serves the replacement and the cut: the cut text and its stored original hold only masked text. Without redaction it runs
+  // only for a tool the cut takes.
   let masked = null;
   try {
-    masked = redactToolResponse(toolName, rawResponse, { budgetMs });
+    if (redactOn || (mode && compressTools().has(toolName))) masked = redactToolResponse(toolName, rawResponse, { budgetMs });
     if (redactOn && NO_REPLACE.has(toolName)) {
       if (masked.changed) {
         notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
@@ -1642,7 +1643,8 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     }
   }
 
-  if (mode && masked && !NO_REPLACE.has(toolName) && compressTools().has(toolName)) {
+  // A masked text with withheld characters (masking ran out of time) is not cut: the cut would store it as the original.
+  if (mode && masked && masked.unscanned === 0 && !NO_REPLACE.has(toolName) && compressTools().has(toolName)) {
     let rules = [];
     try {
       const loaded = loadCompressRules(ruleFilePaths({ stateRoot }));
