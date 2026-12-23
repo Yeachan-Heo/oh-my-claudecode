@@ -1704,6 +1704,8 @@ mem_get(ids=["3f9c0a1b2d"])
 
 The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
 
+---
+
 ## Secrets (opt-in group `secrets`)
 
 Secrets kept outside the conversation. The agent asks for a secret by name; the person types the value on a terminal with `omc secret set NAME`, which does not echo it. The agent gets metadata only. The group is off by default: set `OMC_ENABLE_TOOLS=secrets` to enable the tools and the `omc secret` commands, and the hook substitution. The store is `~/.omc/secrets/store.json` (or `$OMC_HOME/secrets/store.json`), mode 0600 in a 0700 directory, written atomically.
