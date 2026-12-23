@@ -15,7 +15,7 @@ import {
   readJsonLinesFile,
   resumeLogPath,
 } from '../../../scripts/lib/session-recover.mjs';
-import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanRecoverableSessions, scanSessions } from '../../features/session-recovery/scan.js';
+import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
 import { getDefaultClaudeConfigDir } from '../../utils/config-dir.js';
 import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
 
@@ -45,11 +45,6 @@ function settings(options: ScanSettings): { globalRoot: string; bootTime: number
     globalRoot: options.globalRoot ?? globalStateRoot(),
     bootTime: options.bootTime ?? (Number.isFinite(bootOverride) && bootOverride > 0 ? bootOverride : bootTimeNow()),
   };
-}
-
-function scan(options: ScanSettings): RecoverCandidate[] {
-  const { globalRoot, bootTime } = settings(options);
-  return scanRecoverableSessions({ globalRoot, bootTime, processInfo: options.processInfo });
 }
 
 function scanAll(options: ScanSettings): SessionScan {
@@ -107,12 +102,13 @@ function resumesWithin(globalRoot: string, sid: string, nowMs: number): number {
 function resumeOne(
   sid: string,
   candidate: RecoverCandidate | undefined,
+  unknown: boolean,
   globalRoot: string,
   options: ResumeOptions,
   out: Out,
 ): number {
   if (!candidate) {
-    out(`${sid}: not an interrupted session`);
+    out(unknown ? `${sid}: host could not be read; not resumed` : `${sid}: not an interrupted session`);
     return 2;
   }
   if (candidate.kind === 'degraded_history') {
@@ -170,10 +166,12 @@ export async function recoverResumeCommand(sids: string[], options: ResumeOption
     return 1;
   }
 
-  const byId = new Map(scanRecoverableSessions({ globalRoot, bootTime, processInfo: options.processInfo }).map((candidate) => [candidate.sessionId, candidate]));
+  const { candidates, unknown } = scanSessions({ globalRoot, bootTime, processInfo: options.processInfo });
+  const byId = new Map(candidates.map((candidate) => [candidate.sessionId, candidate]));
+  const unknownIds = new Set(unknown.map((session) => session.sessionId));
   let code = 0;
   for (const sid of sids.slice(0, max)) {
-    code = Math.max(code, resumeOne(sid, byId.get(sid), globalRoot, options, out));
+    code = Math.max(code, resumeOne(sid, byId.get(sid), unknownIds.has(sid), globalRoot, options, out));
   }
   return code;
 }
@@ -187,7 +185,10 @@ export async function recoverAutoCommand(
     out('omc recover auto needs OMC_RECOVER=1');
     return 1;
   }
-  const sids = scan(options)
+  const { candidates, unknown } = scanAll(options);
+  // These hosts could not be read this time: nothing is resumed for them, and the operator is told why.
+  for (const session of unknown) out(`${session.sessionId}: host could not be read; not resumed`);
+  const sids = candidates
     .filter((candidate) => candidate.reason === 'boot-changed' && candidate.kind !== 'degraded_history')
     .map((candidate) => candidate.sessionId);
   if (sids.length === 0) return 0;

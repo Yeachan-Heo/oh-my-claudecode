@@ -90,7 +90,9 @@ the user manager. A user unit may not inherit the shell PATH, so use absolute pa
 | `degraded_history` | The transcript is missing or unreadable. It is never resumed. |
 
 `omc recover list` also prints `unknown  host-unreadable` for a session whose recorded host could not be read this time: the
-process table read failed, or the start time did not read. Such a session is not listed as interrupted, and `resume` and
+process table read failed, the start time did not read, or (on Windows) SessionStart could not read the host when it wrote the
+record. On Windows the host is read with one PowerShell call that SessionStart bounds to 2 s, so the hook answers inside its 5 s
+budget; a read that times out is recorded as unreadable, never as a host of another process. Such a session is not listed as interrupted, and `resume` and
 `auto` never resume it. The JSON output lists only the interrupted sessions.
 
 ## Exit codes

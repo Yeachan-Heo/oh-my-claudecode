@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { hostnameNow, machineIdNow } from '../../../../scripts/lib/session-recover.mjs';
-import { type ProcessLookup, scanRecoverableSessions } from '../scan.js';
+import { type ProcessLookup, scanRecoverableSessions, scanSessions } from '../scan.js';
 
 const roots: string[] = [];
 
@@ -92,6 +92,35 @@ const UNREADABLE: ProcessLookup = () => {
 function scan(f: Fixture, lookup: ProcessLookup, bootTime = 5000) {
   return scanRecoverableSessions({ globalRoot: f.globalRoot, bootTime, processInfo: lookup });
 }
+
+describe('scanSessions: unknown hosts', () => {
+  it('a host that cannot be checked is unknown, not interrupted', () => {
+    const f = fixture();
+    seed(f);
+    expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 5000, processInfo: UNREADABLE })).toEqual({
+      candidates: [],
+      unknown: [{ sessionId: 'abc', projectRoot: f.project, cwd: f.project }],
+    });
+  });
+
+  it('a record whose host could not be read when SessionStart wrote it is unknown, whatever the process table says', () => {
+    const f = fixture();
+    seed(f, { record: { hostPid: null, hostStart: null, hostUnreadable: true } });
+    expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 5000, processInfo: GONE })).toMatchObject({
+      candidates: [],
+      unknown: [{ sessionId: 'abc' }],
+    });
+  });
+
+  it('a live host and a host of another machine are not unknown', () => {
+    const f = fixture();
+    seed(f);
+    expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 5000, processInfo: LIVE })).toEqual({ candidates: [], unknown: [] });
+    const other = fixture();
+    seed(other, { record: { hostPid: null, hostStart: null, hostUnreadable: true, machineId: 'another-machine' } });
+    expect(scanSessions({ globalRoot: other.globalRoot, bootTime: 5000, processInfo: GONE })).toEqual({ candidates: [], unknown: [] });
+  });
+});
 
 describe('scanRecoverableSessions', () => {
   it('a host that is gone after a boot change is listed as boot-changed', () => {

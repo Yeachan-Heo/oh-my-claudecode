@@ -169,6 +169,23 @@ function useFake(f: Fixture): void {
 const BOOT = 5000;
 
 describe('omc recover', () => {
+  it('an unknown session is listed as unknown, and neither resume nor auto takes it', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc', { hostPid: null, hostStart: null, hostUnreadable: true });
+    useFake(f);
+    const list = captured();
+    expect(await recoverListCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, list.out)).toBe(0);
+    expect(list.lines).toEqual([`abc  unknown  host-unreadable  ${f.project}`]);
+    const resume = captured();
+    expect(await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, resume.out)).toBe(2);
+    expect(resume.lines).toEqual(['abc: host could not be read; not resumed']);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines).toEqual(['abc: host could not be read; not resumed']);
+    expect(calls(f)).toHaveLength(0);
+  });
+
   it('list --json prints the interrupted sessions', async () => {
     const f = fixture();
     sessionRow(f, 'abc');

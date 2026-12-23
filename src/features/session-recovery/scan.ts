@@ -159,9 +159,12 @@ function judgeSessions(options: ScanOptions): JudgedSession[] {
   return judged;
 }
 
-/** A record that names a host pid and start: its host can be read, so a failed read is unknown, not absent. */
-function namesHost(record: RecoverRecord): boolean {
-  return typeof record.hostPid === 'number' && typeof record.hostStart === 'string';
+/**
+ * A record whose host is unknown this time: it names a host pid and start (the read can fail now), or SessionStart could not read
+ * the host when it wrote the record. Unknown is not absent: such a session is neither listed as interrupted nor resumed.
+ */
+function hostUnknown(record: RecoverRecord): boolean {
+  return (typeof record.hostPid === 'number' && typeof record.hostStart === 'string') || record.hostUnreadable === true;
 }
 
 function candidateOf(session: JudgedSession, bootTime: number): RecoverCandidate {
@@ -194,7 +197,7 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
   for (const session of judgeSessions(options)) {
     if (session.alive === false) {
       candidates.push(candidateOf(session, bootTime));
-    } else if (namesHost(session.record) && !foreignHost(session.record) && !unknown.some((u) => u.sessionId === session.open.sessionId)) {
+    } else if (hostUnknown(session.record) && !foreignHost(session.record) && !unknown.some((u) => u.sessionId === session.open.sessionId)) {
       unknown.push({
         sessionId: session.open.sessionId,
         projectRoot: session.projectRoot,

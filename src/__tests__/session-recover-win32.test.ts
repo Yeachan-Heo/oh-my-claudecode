@@ -1,9 +1,16 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { join } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
 const REPO = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
+const roots: string[] = [];
+
+afterAll(() => {
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
+});
 const loadLib = () => import(pathToFileURL(join(REPO, 'scripts', 'lib', 'session-recover.mjs')).href);
 
 /** The start time as processInfo reports it: `ps` form, UTC, single spaces. */
@@ -75,4 +82,76 @@ describe.skipIf(process.platform !== 'win32')('session recovery on Windows (Win3
     expect(lib.isClaudeHost('C:\\Windows\\System32\\cmd.exe /d /s /c "claude.exe --resume abc"')).toBe(false);
     expect(lib.isClaudeHost('"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\mcp.js"')).toBe(false);
   });
+
+  it('windowsProcessInfo gives null for a pid that is not in the table, read through PowerShell itself', async () => {
+    const lib = await loadLib();
+    expect(lib.windowsProcessInfo(2147483000)).toBeNull();
+  }, PS_TEST_TIMEOUT_MS);
+
+  it('hostAlive on Windows: a claude host at the recorded pid that started at another time is gone, the same start is alive', async () => {
+    const lib = await loadLib();
+    const record = { hostPid: 77, hostStart: 'Tue Dec 22 09:00:00 2026', machineId: lib.machineIdNow(), hostname: lib.hostnameNow() };
+    expect(lib.hostAlive(record, () => ({ ppid: 0, start: 'Tue Dec 22 11:00:00 2026', args: 'C:\\Program Files\\Claude\\claude.exe' }))).toBe(false);
+    expect(lib.hostAlive(record, () => ({ ppid: 0, start: 'Tue Dec 22 09:00:02 2026', args: 'C:\\Users\\u\\.local\\bin\\claude.exe' }))).toBe(true);
+  });
+
+  it('a host read that fails is recorded as unreadable, and the host of the earlier record is cleared', async () => {
+    const lib = await loadLib();
+    const globalRoot = mkdtempSync(join(tmpdir(), 'omc-recover-win-global-'));
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-recover-win-omc-'));
+    roots.push(globalRoot, omcRoot);
+    lib.recordSessionForRecovery({
+      omcRoot,
+      directory: omcRoot,
+      data: {},
+      sessionId: 's1',
+      env: { OMC_RECOVER: '1', OMC_STATE_DIR: globalRoot },
+      lookup: () => {
+        throw new Error('PowerShell is blocked');
+      },
+    });
+    const record = JSON.parse(readFileSync(join(omcRoot, 'state', 'sessions', 's1', 'recover.json'), 'utf-8'));
+    expect(record).toMatchObject({ hostPid: null, hostStart: null, hostUnreadable: true });
+  });
+
+  it('SessionStart through run.cjs records its claude host within the hook budget', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'omc-hook-budget-'));
+    roots.push(base);
+    const stateDir = join(base, 'omc');
+    const project = join(base, 'project');
+    mkdirSync(project, { recursive: true });
+    // The fake claude host: a node process whose command line names claude-code/cli.js, as the real host does. It starts the hook
+    // the way Claude Code does (node run.cjs <hook>, the event on stdin). Its output goes to a file, so the test does not wait on
+    // pipes that the hook's background children could hold.
+    const cli = join(base, 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
+    mkdirSync(dirname(cli), { recursive: true });
+    const hookOut = join(base, 'hook.out');
+    const hostResult = join(base, 'host.json');
+    const event = JSON.stringify({ session_id: 'budget1', cwd: project, source: 'startup' });
+    writeFileSync(cli, [
+      "const { spawnSync } = require('node:child_process');",
+      "const { openSync, writeFileSync } = require('node:fs');",
+      'const started = Date.now();',
+      `const r = spawnSync(process.execPath, [${JSON.stringify(join(REPO, 'scripts', 'run.cjs'))}, ${JSON.stringify(join(REPO, 'scripts', 'session-start.mjs'))}], { input: ${JSON.stringify(event)}, stdio: ['pipe', openSync(${JSON.stringify(hookOut)}, 'w'), 'ignore'], env: process.env, windowsHide: true, timeout: 30000 });`,
+      `writeFileSync(${JSON.stringify(hostResult)}, JSON.stringify({ ms: Date.now() - started, status: r.status }));`,
+    ].join('\n'));
+    const host = spawn(process.execPath, [cli], {
+      env: { ...process.env, CLAUDE_PLUGIN_ROOT: REPO, OMC_RECOVER: '1', OMC_STATE_DIR: stateDir },
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    await new Promise<void>((resolve, reject) => {
+      host.once('error', reject);
+      host.once('exit', () => resolve());
+    });
+    const { ms, status } = JSON.parse(readFileSync(hostResult, 'utf-8'));
+    expect(status).toBe(0);
+    // hooks.json gives SessionStart 5 s. The runner kills a hook that overruns its inner budget before it prints anything, so the
+    // answer on stdout is the proof that the hook finished in time.
+    expect(ms).toBeLessThan(5000);
+    expect(readFileSync(hookOut, 'utf-8')).toContain('"continue":true');
+    const record = JSON.parse(readFileSync(join(stateDir, 'non-git', 'state', 'sessions', 'budget1', 'recover.json'), 'utf-8'));
+    // A slow PowerShell gives unreadable, never the pid of another process.
+    expect(record.hostPid === host.pid || record.hostUnreadable === true).toBe(true);
+  }, 60_000);
 });

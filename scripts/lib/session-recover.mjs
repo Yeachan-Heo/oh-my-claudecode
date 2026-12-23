@@ -99,6 +99,13 @@ const HOST_SEARCH_DEPTH = 8;
 /** A start time that differs by at most this many seconds is the same process: `ps` rounds, and a clock step moves it. */
 const HOST_START_TOLERANCE_SECONDS = 5;
 
+/**
+ * The most a Windows host read may take. The SessionStart hook has 3500 ms (hooks.json: 5 s less the 1500 ms Windows cushion, see
+ * hook-timeout.cjs). 600 ms of that go to the cold start of the runner and its supervisor (WINDOWS_GENERIC_STARTUP_MS). The read
+ * takes at most 2000 ms, which leaves the rest of the budget to the hook itself. A read that times out is recorded as unreadable.
+ */
+const WINDOWS_HOST_READ_TIMEOUT_MS = 2000;
+
 /** A boot time that differs by more than this many seconds from the recorded one means the machine restarted. */
 export const BOOT_CHANGE_TOLERANCE_SECONDS = 120;
 
@@ -137,39 +144,44 @@ export function processInfo(pid) {
   return { ppid: Number(match[1]), start: match[2].replace(/\s+/g, ' '), args: match[3] };
 }
 
-/**
- * The PowerShell program that prints one row of Win32_Process as JSON: parent pid, start time (UTC, in the form `ps` prints, so
- * a record reads the same on every platform) and command line. Exit 3 when the process is not in the table.
- */
-function windowsProcessScript(pid) {
-  return [
-    `$p = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction Stop`,
-    'if ($null -eq $p) { exit 3 }',
-    "[pscustomobject]@{ ppid = [uint32]$p.ParentProcessId; start = $p.CreationDate.ToUniversalTime().ToString('ddd MMM d HH:mm:ss yyyy', [System.Globalization.CultureInfo]::InvariantCulture); args = [string]$p.CommandLine } | ConvertTo-Json -Compress",
-  ].join('; ');
+/** The full path of Windows PowerShell. A bare `powershell` is searched in the working directory first, and the hook runs in the project. */
+function windowsPowerShell() {
+  return join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 }
 
-/** processInfo on Windows: the same answer as the `ps` path, read from Win32_Process. Throws when PowerShell cannot answer. */
-function windowsProcessInfo(pid) {
+/**
+ * The process `pid` and its ancestors (up to `depth`), read from Win32_Process in ONE PowerShell call: parent pid, start time (UTC,
+ * in the form `ps` prints, so a record reads the same on every platform) and command line. A pid that is not in the table has no
+ * entry. Throws when PowerShell cannot answer, so the caller can tell "gone" from "unknown".
+ */
+function windowsChain(pid, depth, timeout) {
   if (!Number.isSafeInteger(pid) || pid < 1) throw new Error(`no Windows process ${pid}`);
-  let out;
-  try {
-    out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', windowsProcessScript(pid)], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 8000,
-      windowsHide: true,
-    });
-  } catch (error) {
-    // Exit 3: the table has no such process; it ended after the probe in processInfo.
-    if (error?.status === 3) return null;
-    throw error;
+  // UTF-8 output, so a command line with non-ASCII text reads back intact (the console code page is OEM otherwise).
+  const script = [
+    'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }',
+    `$rows = @(); $id = ${pid}`,
+    `for ($i = 0; $i -lt ${depth} -and $id -gt 1; $i++) { $p = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $id) -ErrorAction Stop; if ($null -eq $p) { break }; $start = ''; if ($null -ne $p.CreationDate) { $start = $p.CreationDate.ToUniversalTime().ToString('ddd MMM d HH:mm:ss yyyy', [System.Globalization.CultureInfo]::InvariantCulture) }; $rows += [pscustomobject]@{ pid = [uint32]$id; ppid = [uint32]$p.ParentProcessId; start = $start; args = [string]$p.CommandLine }; $id = [uint32]$p.ParentProcessId }`,
+    'ConvertTo-Json -InputObject @($rows) -Compress',
+  ].join('; ');
+  const out = execFileSync(windowsPowerShell(), ['-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout,
+    windowsHide: true,
+  });
+  const table = new Map();
+  for (const row of [].concat(JSON.parse(out.trim() || '[]'))) {
+    if (!Number.isInteger(row?.pid) || !Number.isInteger(row.ppid) || typeof row.start !== 'string' || typeof row.args !== 'string') {
+      throw new Error(`unexpected Win32_Process row for pid ${pid}`);
+    }
+    table.set(row.pid, { ppid: row.ppid, start: row.start, args: row.args });
   }
-  const row = JSON.parse(out);
-  if (!Number.isInteger(row?.ppid) || typeof row.start !== 'string' || typeof row.args !== 'string') {
-    throw new Error(`unexpected Win32_Process row for pid ${pid}`);
-  }
-  return { ppid: row.ppid, start: row.start, args: row.args };
+  return table;
+}
+
+/** processInfo on Windows: the same answer as the `ps` path, one Win32_Process row. Null when the table has no such process; throws when PowerShell cannot answer. */
+export function windowsProcessInfo(pid, timeout = 8000) {
+  return windowsChain(pid, 1, timeout).get(pid) ?? null;
 }
 
 /** Epoch seconds of a start time as processInfo prints it (`Tue Dec 22 09:00:00 2026`, UTC). Null for any other text. */
@@ -229,18 +241,37 @@ function parentLinkHolds(child, parent) {
   return childStart !== null && parentStart !== null && parentStart <= childStart;
 }
 
-function hostOrNull(lookup) {
+/**
+ * The lookup the hook searches its claude host with. On Windows the ancestors come from ONE PowerShell call: a call costs 1.6-2 s,
+ * and the hook has a 3.5 s budget. Elsewhere each ancestor is read with ps.
+ */
+function hookLookup(lookup) {
+  if (lookup) return lookup;
+  if (process.platform !== 'win32') return processInfo;
+  const table = windowsChain(process.ppid, HOST_SEARCH_DEPTH, WINDOWS_HOST_READ_TIMEOUT_MS);
+  return (pid) => table.get(pid) ?? null;
+}
+
+/**
+ * The claude host of the hook: `host` is null when none is found. `unreadable` is set on Windows when the process table could not
+ * be read (no PowerShell, a policy block, the time limit). Such a session is shown as unknown, not as one without a host.
+ */
+function readHost(lookup) {
   try {
-    return hostProcess(process.ppid, lookup);
+    return { host: hostProcess(process.ppid, hookLookup(lookup)), unreadable: false };
   } catch {
-    return null;
+    return { host: null, unreadable: process.platform === 'win32' };
   }
+}
+
+function writeRecoverRecord(omcRoot, sid, record) {
+  writeFileSync(recoverRecordPath(omcRoot, sid), `${JSON.stringify(record, null, 2)}\n`, 'utf8');
 }
 
 /**
  * Whether the claude host recorded for a session still runs. False is proof that it does not: the process is gone, or its
  * pid now belongs to another process (a start time that differs beyond the tolerance). A claude host at the recorded pid
- * is never false. Null when no host was recorded, the record has no machine id or host name, or comes from another machine or pid namespace, the process table cannot be read, or a start time does not read.
+ * is never false on Unix; on Windows its start time must match too. Null when no host was recorded, the record has no machine id or host name, or comes from another machine or pid namespace, the process table cannot be read, or a start time does not read.
  */
 export function hostAlive(record, lookup = processInfo) {
   if (!Number.isInteger(record?.hostPid) || typeof record.hostStart !== 'string') return null;
@@ -252,11 +283,14 @@ export function hostAlive(record, lookup = processInfo) {
     return null;
   }
   if (!info) return false;
-  if (isClaudeHost(info.args)) return true;
   const recorded = startEpochSeconds(record.hostStart);
   const current = startEpochSeconds(info.start);
+  const sameStart = recorded !== null && current !== null && Math.abs(current - recorded) <= HOST_START_TOLERANCE_SECONDS;
+  // On Windows the start time decides once both read: a pid reused by another claude.exe (Claude Desktop) is gone, not alive.
+  if (process.platform === 'win32' && recorded !== null && current !== null) return sameStart;
+  if (isClaudeHost(info.args)) return true;
   if (recorded === null || current === null) return null;
-  return Math.abs(current - recorded) <= HOST_START_TOLERANCE_SECONDS;
+  return sameStart;
 }
 
 /** The machine id of this process: /etc/machine-id, else the dbus copy, else the host name. Never null, so a record always names its machine. */
@@ -343,12 +377,11 @@ function sameDir(a, b) {
 function forgetHostOfRecord(omcRoot, sid) {
   const record = readRecoverRecord(omcRoot, sid);
   if (!record) return;
-  const forgotten = { ...record, hostPid: null, hostStart: null, machineId: null, hostname: null, pidNamespace: null };
-  writeFileSync(recoverRecordPath(omcRoot, sid), `${JSON.stringify(forgotten, null, 2)}\n`, 'utf8');
+  writeRecoverRecord(omcRoot, sid, { ...record, hostPid: null, hostStart: null, hostUnreadable: false, machineId: null, hostname: null, pidNamespace: null });
 }
 
 /** SessionStart: index the project and write where this session runs and which claude host runs it. Without OMC_RECOVER=1 it only forgets the host of an existing record. */
-export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, env = process.env, lookup = processInfo }) {
+export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, env = process.env, lookup }) {
   if (!isSafeSessionId(sessionId)) return;
   if (!recoverEnabled(env)) {
     forgetHostOfRecord(omcRoot, sessionId);
@@ -356,8 +389,7 @@ export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, 
   }
   recordProject(globalStateRoot(env), { projectRoot: directory, omcRoot, ts: new Date().toISOString() });
   mkdirSync(sessionDir(omcRoot, sessionId), { recursive: true });
-  const host = hostOrNull(lookup);
-  writeFileSync(recoverRecordPath(omcRoot, sessionId), `${JSON.stringify({
+  const fields = {
     cwd: data.cwd || directory,
     transcript_path: data.transcript_path ?? null,
     bootTime: bootTimeNow(),
@@ -368,9 +400,11 @@ export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, 
     machineId: machineIdNow(),
     hostname: hostnameNow(),
     pidNamespace: pidNamespaceNow(),
-    hostPid: host?.pid ?? null,
-    hostStart: host?.start ?? null,
-  }, null, 2)}\n`, 'utf8');
+  };
+  // The previous host goes first. A hook stopped during the read leaves no host, so an older session's pid is never taken for this one.
+  writeRecoverRecord(omcRoot, sessionId, { ...fields, hostPid: null, hostStart: null, hostUnreadable: false });
+  const { host, unreadable } = readHost(lookup);
+  writeRecoverRecord(omcRoot, sessionId, { ...fields, hostPid: host?.pid ?? null, hostStart: host?.start ?? null, hostUnreadable: unreadable });
 }
 
 export function truncateUtf8(text, maxBytes) {

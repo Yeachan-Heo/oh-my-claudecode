@@ -9,6 +9,7 @@ export interface RecoverRecord {
   configDir?: unknown;
   hostPid?: unknown;
   hostStart?: unknown;
+  hostUnreadable?: unknown;
   [key: string]: unknown;
 }
 
@@ -37,6 +38,7 @@ export function readRecoverRecord(omcRoot: string, sid: string): RecoverRecord |
 export function sessionDir(omcRoot: string, sid: string): string;
 export function psEnvironment(env?: Record<string, string | undefined>): Record<string, string | undefined>;
 export function processInfo(pid: number): ProcessInfo | null;
+export function windowsProcessInfo(pid: number, timeout?: number): ProcessInfo | null;
 export function isClaudeHost(args: string): boolean;
 export function hostProcess(startPid?: number, lookup?: ProcessLookup): { pid: number; start: string } | null;
 export function hostAlive(record: RecoverRecord | null, lookup?: ProcessLookup): boolean | null;
