@@ -549,7 +549,7 @@ Opt-in. The channel server (`omc-channel`) registers the `message_channel` tool 
 
 #### ntfy (`OMC_NTFY=1`)
 
-Opt-in chat adapter. A `notifications` block with `"enabled": true` in `.omc-config.json` is required: the `OMC_NTFY*` variables alone do not create a notification config in this build. Set `OMC_NTFY=1` and `OMC_NTFY_TOPIC` (required). Optional: `OMC_NTFY_PUBLISH_TOPIC` (publish to another topic), `OMC_NTFY_SERVER_URL` (default `https://ntfy.sh`), `OMC_NTFY_TOKEN` (a Bearer token, or `user:password` for Basic; it authenticates this client to the server, not the sender) and `OMC_NTFY_MARKDOWN=1`. The sender of an inbound ntfy message is its topic name, so inbound messages are accepted only when `OMC_NTFY_ALLOWED_USERS` lists that topic. Reserve the topic, or restrict its write access, on the server.
+Opt-in chat adapter. Set `OMC_NTFY=1` and `OMC_NTFY_TOPIC` (required); no `notifications` block in `.omc-config.json` is needed. Optional: `OMC_NTFY_PUBLISH_TOPIC` (publish to another topic), `OMC_NTFY_SERVER_URL` (default `https://ntfy.sh`), `OMC_NTFY_TOKEN` (a Bearer token, or `user:password` for Basic; it authenticates this client to the server, not the sender) and `OMC_NTFY_MARKDOWN=1`. Inbound messages (sent to the topic from a phone) need `OMC_NTFY_TOKEN`: without it the adapter does not subscribe and logs why. The sender of an inbound ntfy message is its topic name, so inbound messages are accepted only when `OMC_NTFY_ALLOWED_USERS` lists that topic. Reserve the topic, or restrict its write access, on the server.
 
 #### Pairing (`omc notify pair approve <platform> <code>`)
 

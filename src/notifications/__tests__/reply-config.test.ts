@@ -120,6 +120,16 @@ describe("reply config", () => {
     expect(getReplyConfig()).toBeNull();
   });
 
+  it("starts reply config for an inbound chat adapter switched on alone", async () => {
+    mockConfigFile(null);
+    process.env.OMC_NTFY = "1";
+    process.env.OMC_NTFY_TOPIC = "omc-topic";
+    process.env.OMC_REPLY_ENABLED = "true";
+
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()).not.toBeNull();
+  });
+
   it("warns when discord-bot is enabled but authorizedDiscordUserIds is empty", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 

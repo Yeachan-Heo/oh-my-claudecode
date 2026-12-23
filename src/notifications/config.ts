@@ -282,6 +282,9 @@ export function buildConfigFromEnv(): NotificationConfig | null {
     hasAnyPlatform = true;
   }
 
+  // A chat adapter is enabled by its switch alone (OMC_<ID>=1), as the registry documents.
+  if (platformAdapters().some((adapter) => isAdapterActivated(adapter.id))) hasAnyPlatform = true;
+
   if (!hasAnyPlatform) return null;
 
   config.enabled = true;
@@ -946,7 +949,8 @@ function parsePositiveInt(value: unknown): number | undefined {
  *
  * Returns null when:
  * - Reply listening is disabled
- * - No reply-capable bot platform (discord-bot or telegram) is configured
+ * - No reply-capable bot platform (discord-bot, telegram, slack-bot or feishu) and no active inbound chat adapter
+ *   (an adapter with startInbound, such as ntfy) is configured
  * - Notifications are globally disabled
  *
  * Reads from .omc-config.json notifications.reply section.
@@ -980,7 +984,10 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const hasFeishu =
     isPlatformActivated("feishu") &&
     !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
-  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu) {
+  const hasInboundAdapter = platformAdapters().some(
+    (adapter) => adapter.startInbound !== undefined && isAdapterActivated(adapter.id),
+  );
+  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu && !hasInboundAdapter) {
     // The X adapter runs only next to a chat bot; say so when reply.x is switched on without one.
     if ((readRawConfig()?.notifications as any)?.reply?.x?.enabled === true) {
       console.warn(

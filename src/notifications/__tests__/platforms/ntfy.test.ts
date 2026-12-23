@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  NTFY_MAX_MESSAGE_CHARS,
+  delay,
+  NTFY_MAX_MESSAGE_BYTES,
   ntfyAdapter,
   ntfyAuthorization,
-  ntfyInboundWarnings,
   runNtfyInbound,
   sendNtfy,
   splitForNtfy,
@@ -40,10 +40,23 @@ function streamResponse(lines: string[]): Response {
 }
 
 describe("ntfy publish", () => {
-  it("splits text longer than 4096 characters into two publications", () => {
-    expect(NTFY_MAX_MESSAGE_CHARS).toBe(4096);
+  it("splits text longer than 4096 bytes into two publications", () => {
+    expect(NTFY_MAX_MESSAGE_BYTES).toBe(4096);
     expect(splitForNtfy("x".repeat(5000))).toHaveLength(2);
     expect(splitForNtfy("short")).toEqual(["short"]);
+  });
+
+  it("counts UTF-8 bytes and never splits a character", () => {
+    // 3000 two-byte letters (6000 bytes) then 300 four-byte emoji (1200 bytes): 7200 bytes in all.
+    const text = "é".repeat(3000) + "😀".repeat(300);
+    const parts = splitForNtfy(text);
+    expect(parts).toHaveLength(2);
+    expect(parts[0]).toBe("é".repeat(2048));
+    expect(parts.join("")).toBe(text);
+    for (const part of parts) {
+      expect(Buffer.byteLength(part, "utf-8")).toBeLessThanOrEqual(NTFY_MAX_MESSAGE_BYTES);
+      expect(Array.from(part).every((character) => character === "é" || character === "😀")).toBe(true);
+    }
   });
 
   it("uses Bearer for a token and Basic for user:password", () => {
@@ -135,43 +148,27 @@ describe("ntfy inbound", () => {
   });
 });
 
-describe("ntfy inbound warnings", () => {
-  const base: NtfySettings = {
-    serverUrl: "https://ntfy.sh",
-    topic: "omc-topic",
-    publishTopic: "omc-topic",
-    markdown: false,
-  };
-
-  it("warns that the topic is the sender check, and names a missing token, without a token", () => {
-    const warnings = ntfyInboundWarnings(base);
-
-    expect(warnings).toHaveLength(2);
-    expect(warnings[0]).toContain("Reserve the topic");
-    expect(warnings[1]).toContain("without OMC_NTFY_TOKEN");
+describe("ntfy inbound start", () => {
+  it("does not subscribe without OMC_NTFY_TOKEN, and says why", async () => {
+    process.env.OMC_NTFY_TOPIC = "omc-topic";
+    process.env.OMC_NTFY_SERVER_URL = "https://ntfy.example";
+    delete process.env.OMC_NTFY_TOKEN;
+    const fetchMock = vi.fn(async () => jsonResponse(401));
+    vi.stubGlobal("fetch", fetchMock);
+    const log = vi.fn();
+    try {
+      await ntfyAdapter.startInbound?.(() => {}, new AbortController().signal, log);
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env.OMC_NTFY_TOPIC;
+      delete process.env.OMC_NTFY_SERVER_URL;
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("OMC_NTFY_TOKEN is not set"));
   });
 
-  it("still warns about the topic with a token, because the token only authenticates this client", () => {
-    const warnings = ntfyInboundWarnings({ ...base, token: "tk_x" });
-
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain("Reserve the topic");
-  });
-
-  it("names a missing token on a private server too", () => {
-    const warnings = ntfyInboundWarnings({ ...base, serverUrl: "https://ntfy.example" });
-
-    expect(warnings).toHaveLength(2);
-    expect(warnings[1]).toContain("without OMC_NTFY_TOKEN");
-  });
-
-  it("no longer warns about echoed publications, because own publications are dropped", () => {
-    const warnings = ntfyInboundWarnings({ ...base, token: "tk_x", publishTopic: "omc-topic" });
-
-    expect(warnings.join("\n")).not.toContain("PUBLISH_TOPIC");
-  });
-
-  it("logs the warnings when inbound starts", async () => {
+  it("logs the topic warning when inbound starts with a token", async () => {
     process.env.OMC_NTFY_TOPIC = "omc-topic";
     process.env.OMC_NTFY_SERVER_URL = "https://ntfy.example";
     process.env.OMC_NTFY_TOKEN = "tk_x";
@@ -186,6 +183,18 @@ describe("ntfy inbound warnings", () => {
       delete process.env.OMC_NTFY_TOKEN;
     }
     expect(log).toHaveBeenCalledWith(expect.stringContaining("Reserve the topic"));
+  });
+});
+
+describe("ntfy reconnect pause", () => {
+  it("removes its abort listener when the pause ends on its own", async () => {
+    const controller = new AbortController();
+    const add = vi.spyOn(controller.signal, "addEventListener");
+    const remove = vi.spyOn(controller.signal, "removeEventListener");
+    await delay(1, controller.signal);
+    const onAbort = add.mock.calls[0]?.[1];
+    expect(add).toHaveBeenCalledWith("abort", expect.any(Function), { once: true });
+    expect(remove).toHaveBeenCalledWith("abort", onAbort);
   });
 });
 

@@ -314,6 +314,7 @@ describe("buildConfigFromEnv", () => {
     vi.stubEnv("OMC_TELEGRAM_NOTIFIER_UID", "");
     vi.stubEnv("OMC_SLACK_WEBHOOK_URL", "");
     vi.stubEnv("OMC_SLACK_MENTION", "");
+    vi.stubEnv("OMC_NTFY", "");
   });
 
   afterEach(() => {
@@ -321,6 +322,18 @@ describe("buildConfigFromEnv", () => {
   });
 
   it("returns null when no env vars set", () => {
+    expect(buildConfigFromEnv()).toBeNull();
+  });
+
+  it("builds an enabled config from an active chat adapter switch alone", () => {
+    vi.stubEnv("OMC_NTFY", "1");
+    const config = buildConfigFromEnv();
+    expect(config).not.toBeNull();
+    expect(config!.enabled).toBe(true);
+  });
+
+  it("builds no config from a chat adapter switch that is not 1", () => {
+    vi.stubEnv("OMC_NTFY", "0");
     expect(buildConfigFromEnv()).toBeNull();
   });
 
