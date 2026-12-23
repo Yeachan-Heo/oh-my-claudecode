@@ -77,20 +77,21 @@ const BEARER_LABEL = /\bBearer(?=[ \t]+(?:password|passwd|passphrase)["']?[ \t]*
 const SECRET_LABEL_QUOTE =
   /(?:(?:key|token|secret|password|passwd|passphrase|pwd|pass|credentials?)["']?[ \t]*[:=]|--(?:password|passwd|passphrase|token|secret|pwd|pass)[ \t]+)[ \t]*(?<quote>["'])/gi;
 /**
- * A YAML block scalar header: an optional quote, the list dashes before the key, the key, `:` or `=`, an optional tag and anchor, the `|`
- * or `>` indicator with its indentation and chomping indicators, an optional comment and trailing white space. `before` is the text up to
- * the indicator, which the caller masks; `lead` is the column of the key. The key is checked for a secret word by the caller. Each part is
- * read once, so the cost is linear.
+ * A YAML block scalar header: an optional quote, the list dashes before the key, the key (`--` may open it), `:` or `=` (not the `=` of
+ * an arrow `=>`), an optional tag and anchor, the `|` or `>` indicator with its indentation and chomping indicators, an optional comment and
+ * trailing white space. `before` is the text up to the indicator, which the caller masks; `lead` is the column of the key. The key is checked
+ * for a secret word by the caller. Each part is read once, so the cost is linear.
  */
 const BLOCK_HEADER =
-  /^(?<before>(?<lead>[ \t]*(?:-[ \t]+)*)"?(?<key>'[^'\r\n]*'|[^\s:=#"'\-](?:[^:=#\r\n]*[^\s:=#\r\n])?)[ \t]*[:=][ \t]*(?:(?:!\S*|&\S+)[ \t]+)*)[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
+  /^(?<before>(?<lead>[ \t]*(?:-[ \t]+)*)"?(?<key>'[^'\r\n]*'|(?:--)?[^\s:=#"'\-](?:[^:=#\r\n]*[^\s:=#\r\n])?)[ \t]*(?::|=(?!>))[ \t]*(?:(?:!\S*|&\S+)[ \t]+)*)[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
 /** A secret word anywhere in a key name: `SECRET_KEY_BASE`, `secrets`, `API key`, `DB_PASSWORD`. */
 const SECRET_KEY_WORD = /key|token|secret|password|passwd|passphrase|pwd|pass|credential/i;
 /**
- * The prefix of a line of a quoted or diffed text: `> `, `+`, a `-` directly before a key (a list dash has a space after it and stays in
- * the indentation), or a line number. It is removed before the indentation of a block is read.
+ * The prefix of a line of a quoted, diffed or numbered text: one or more `>` quote marks, `+`, a `-` (a diff mark or the dash of a grep line
+ * number; `--` opens a key and is not a prefix), or a line number: `12: ` and `12-` from grep, or the padded number of `cat -n` and the tab or
+ * arrow after it. It is removed before the indentation of a block is read.
  */
-const BLOCK_LINE_PREFIX = /^(?:>[ \t]?|\+|-(?=[^\s-])|\d+[:|]?[ \t]?)?/;
+const BLOCK_LINE_PREFIX = /^(?:>+[ \t]?|\+|-(?!-)|[ \t]*\d+(?:\t|\u2192)|\d+(?:[:|][ \t]?|[ \t]|-)?)?/;
 /** The most characters of a quoted value that are masked. A value that does not close within the limit is masked to the end of the text. */
 const QUOTED_SECRET_LIMIT = 2000;
 /**
@@ -170,35 +171,71 @@ function maskQuotedSecrets(text: string): string {
 }
 
 /**
+ * The header of a block in a line, after its prefix: at the start of the line, or after the last `:"`, `["` or `,"` of a JSON text, as in
+ * `{"text":"token: >-`. `start` is where the header begins in `rest`; `groups` are its named groups.
+ */
+function findBlockHeader(rest: string): { start: number; groups: Record<string, string | undefined> } | undefined {
+  const match = BLOCK_HEADER.exec(rest);
+  if (match?.groups) return { start: 0, groups: match.groups };
+  const quote = Math.max(rest.lastIndexOf(':"'), rest.lastIndexOf('["'), rest.lastIndexOf(',"'));
+  if (quote < 0) return undefined;
+  const start = quote + 2;
+  const inner = BLOCK_HEADER.exec(rest.slice(start));
+  return inner?.groups ? { start, groups: inner.groups } : undefined;
+}
+
+/**
  * Masks every line of a YAML block scalar under a secret key: the header's indicators, then each following line indented deeper than the
  * key, blank lines included while the block lasts. The block ends at the first non-blank line at or left of the key's column; that line
- * and the text after it are left as they are. The indentation is read after the line prefix, and a serialized line break (`\n` in a JSON
- * text) ends a line as a real one does. Tab indentation is not read: YAML does not allow it. Runs before the other masks, so they read no
- * block indicator that was masked.
+ * and the text after it are left as they are. Under a real header only a real line break ends a block line: a serialized `\n` or a lone
+ * CR stays in the line, so a secret split by it is masked whole. Under a serialized header (a JSON text) every break ends a line, so a real
+ * line break after the block still ends it. A masked line keeps its prefix and indentation, and the header's indicator becomes `****` only
+ * once a content line is masked; otherwise the header stays for the other masks. Runs before them, so they read no block indicator that was
+ * masked.
  */
 function maskBlockScalars(text: string): string {
   const parts = text.split(SPLIT_BREAK); // a line, its break, the next line, ...
-  let column = -1;
-  for (let index = 0; index < parts.length; index += 2) {
-    const line = parts[index] ?? '';
+  const out: string[] = []; // the lines and breaks in order; a masked line is written in its place
+  let column = -1; // the key's column while a block lasts, -1 outside one
+  let written = false; // the header's break is a serialized `\n`, not a real one
+  let header = -1; // index in `out` of the header line, replaced by `head` and `****` once a content line is masked
+  let head = '';
+  let index = 0;
+  while (index < parts.length) {
+    // Under a real header a break that is not a real newline stays in the line, so the line runs on to the next real break.
+    let end = index;
+    while (column >= 0 && !written && end + 2 < parts.length && !(parts[end + 1] ?? '').includes('\n')) end += 2;
+    const line = parts.slice(index, end + 1).join('');
+    const brk = parts[end + 1];
     const prefix = BLOCK_LINE_PREFIX.exec(line)?.[0] ?? '';
     const rest = line.slice(prefix.length);
-    if (column >= 0) {
-      if (rest.trim() === '') continue;
-      const indent = rest.length - rest.trimStart().length;
-      if (indent > column) {
-        parts[index] = `${prefix}${rest.slice(0, indent)}****`;
-        continue;
+    const indent = rest.length - rest.trimStart().length;
+    // The leading white space of the whole line counts too: the padding of a numbered line is no part of the content.
+    const measured = Math.max(line.length - line.trimStart().length, indent);
+    let masked = line;
+    if (column >= 0 && rest.trim() === '') {
+      // a blank line keeps the block
+    } else if (column >= 0 && measured > column) {
+      masked = `${line.slice(0, prefix.length + indent)}****`;
+      if (header >= 0) {
+        out[header] = `${head}****`;
+        header = -1;
       }
+    } else {
       column = -1;
+      const found = findBlockHeader(rest);
+      if (found && SECRET_KEY_WORD.test(found.groups.key ?? '')) {
+        column = (found.groups.lead ?? '').length;
+        written = (brk ?? '').startsWith('\\');
+        header = out.length;
+        head = prefix + rest.slice(0, found.start) + (found.groups.before ?? '');
+      }
     }
-    const header = BLOCK_HEADER.exec(rest);
-    if (header?.groups && SECRET_KEY_WORD.test(header.groups.key ?? '')) {
-      column = (header.groups.lead ?? '').length;
-      parts[index] = `${prefix}${header.groups.before ?? ''}****`;
-    }
+    out.push(masked);
+    if (brk !== undefined) out.push(brk);
+    index = end + 2;
   }
-  return parts.join('');
+  return out.join('');
 }
 
 /**

@@ -332,6 +332,19 @@ describe('T1 render: a YAML block under a secret key is masked, the text around 
     ['a JSON string that opens with the header', '"token: >-\\n  Zmyslone77"', ['Zmyslone77'], ['token:']],
     ['a description block, which is not a secret', 'description: |\n  Plain description text.', [], ['description: |\n  Plain description text.']],
     ['a sentence with the word password and no block', 'Ask the admin for the password, then restart.', [], ['Ask the admin for the password, then restart.']],
+    ['a serialized newline inside a real block does not end its line', "secret: |\n  printf 'a\\n'\n  Zmyslone88", ['Zmyslone88', 'printf'], ['secret:']],
+    ['a serialized newline inside a real block, with a secret on both sides of it', 'token: |\n  Zmy\\nslone77', ['Zmy', 'slone77'], ['token:']],
+    ['a lone carriage return inside a real block', 'token: |\n  Zmy\rslone77', ['Zmy', 'slone77'], ['token:']],
+    ['a diff prefix on a dash key and on its block lines', '-password: |\n-  Zmyslone77\n-  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['-password:']],
+    ['a key that opens with two dashes', '--token: |\n  Zmyslone77\n  Zmyslone88', ['Zmyslone77', 'Zmyslone88'], ['--token:']],
+    ['a grep line number with a dash before a block line', '12:password: |\n13-  Zmyslone77', ['Zmyslone77'], ['12:password:']],
+    ['a cat -n line with a tab after its padded number', '     1\tpassword: |\n     2\t  Zmyslone77', ['Zmyslone77'], ['password:']],
+    ['a nested quote prefix on each line', '>> token: |\n>>   Zmyslone77', ['Zmyslone77'], ['>> token:']],
+    ['a JSON object whose value opens with the header', '{"text":"token: >-\\n  Zmyslone77"}', ['Zmyslone77'], ['token:']],
+    ['a JSON array whose second item opens with the header', '["a","token: |\\n  Zmyslone77"]', ['Zmyslone77'], ['token:']],
+    ['a line ending with an arrow, and the code below it', 'items.forEach((key) =>\n  run(key);', [], ['items.forEach((key) =>', '  run(key);']],
+    ['a Rust match arm with an arrow', 'Some(token) =>\n  handle(token);', [], ['Some(token) =>', '  handle(token);']],
+    ['a test callback with an arrow', "test('passes', async () =>\n  run();", [], ["test('passes', async () =>", '  run();']],
   ];
   it.each(cases)('masks or keeps %s', (_label, block, secrets, kept) => {
     const session: PublishSession = {
@@ -344,6 +357,12 @@ describe('T1 render: a YAML block under a secret key is masked, the text around 
     for (const part of kept) expect(text).toContain(part);
     expect(text).toContain('config:\n');
     expect(text).toMatch(/\nplain text after the block$/);
+  });
+
+  it('leaves code with an arrow exactly as it was', () => {
+    const code = 'items.forEach((key) =>\n  run(key);\n});\nSome(token) =>\n  handle(token);';
+    const session: PublishSession = { id: 'abc', title: 'Demo', messages: [{ role: 'user', text: code }] };
+    expect(redactSession(session).session.messages[0]?.text).toBe(code);
   });
 });
 
