@@ -43,6 +43,8 @@ describe('checkInstructionBytes', () => {
   it('refuses a file with a private key block with exit 3', () => {
     expectExit(() => checkInstructionBytes(Buffer.from('-----BEGIN PRIVATE KEY-----\nabc\n')), 3);
     expectExit(() => checkInstructionBytes(Buffer.from('-----BEGIN RSA PRIVATE KEY-----\nabc\n')), 3);
+    expectExit(() => checkInstructionBytes(Buffer.from('-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n')), 3);
+    expectExit(() => checkInstructionBytes(Buffer.from('-----begin rsa private key-----\nabc\n')), 3);
   });
 });
 
