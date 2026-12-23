@@ -125,6 +125,8 @@ export function parseItemErrors(text: string): UnlistedEntry[] {
 /** The date of a list entry as himalaya prints it (`2026-12-22 23:04+01:00`), in ms. Undefined when it is no date. */
 function listDate(value: unknown): number | undefined {
   if (typeof value !== 'string') return undefined;
+  // Date.parse reads a date without a zone as local time, so such a date is left to the Date header of the message.
+  if (!/(?:z|[+-]\d{2}:?\d{2})$/i.test(value.trim())) return undefined;
   const text = /^\d{4}-\d{2}-\d{2} /.test(value) ? value.replace(' ', 'T') : value;
   const ms = Date.parse(text);
   return Number.isNaN(ms) ? undefined : ms;

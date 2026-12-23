@@ -306,9 +306,16 @@ async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner, l
     poll.log(`no cursor and no email/state.json: sending only mail of the last ${FIRST_POLL_WINDOW_MINUTES} minutes`);
   }
   if (notBeforeMs !== undefined) {
-    // A listing that prints no date for an envelope takes the Date header of its message, so the window still applies.
+    // A listing that prints no date for an envelope (or a date without a zone) takes the Date header of its message, so the
+    // window still applies. A message whose Date header cannot be read is skipped with a log line: it cannot hold back the rest.
     for (const envelope of envelopes) {
-      envelope.sentMs ??= await headerDateMs(poll, envelope.id);
+      if (envelope.sentMs !== undefined) continue;
+      try {
+        envelope.sentMs = await headerDateMs(poll, envelope.id);
+      } catch (error) {
+        if (!(error instanceof ReadFailed)) throw error;
+        poll.log(`email ${envelope.id} skipped: its Date header cannot be read (${errorMessage(error)})`);
+      }
     }
   }
   const plan = planPoll(envelopes, stored, notBeforeMs);
@@ -353,12 +360,18 @@ async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner, l
   }
 }
 
-/** The Date header of one message in ms, or undefined when it has none or it is not a date. A failed read stops the poll. */
+/**
+ * The Date header of one message in ms. Undefined, with a log line, when the header is missing or is no date: such a mail is not
+ * sent by the first poll. A failed read throws ReadFailed.
+ */
 async function headerDateMs(poll: MailboxPoll, id: number): Promise<number | undefined> {
   const value = headerValue(parseMessage(await readMessage(poll, id)).headers, 'date');
-  if (value === undefined) return undefined;
-  const ms = Date.parse(value);
-  return Number.isNaN(ms) ? undefined : ms;
+  const ms = value === undefined ? Number.NaN : Date.parse(value);
+  if (Number.isNaN(ms)) {
+    poll.log(`email ${id} not sent by the first poll: no readable Date header`);
+    return undefined;
+  }
+  return ms;
 }
 
 /** Fails with one readable line unless the himalaya on PATH is the 3.x line. The source calls it once, at start. */

@@ -472,13 +472,13 @@ describe('email source in the omc-channel runtime', () => {
 
     it('takes the whole mailbox: its claude run starts and no mail reaches the session by the normal path', async () => {
       enableTrigger('isolated');
-      writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+      writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
       writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
       const { received } = await startEmail('email:alice@example.com', omcRoot, triggerReady);
       freshMail(2, 'Trigger body');
       writeEnvelopes([
-        { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
-        { id: 2, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
+        { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
+        { id: '2', from: [{ name: null, email: 'alice@example.com' }], subject: 'x', hasAttachment: false },
       ]);
       await waitFor(() => runCount() === 1);
       await sleep(1500);
@@ -489,13 +489,13 @@ describe('email source in the omc-channel runtime', () => {
     });
 
     it('without OMC_MAIL_TRIGGER the same mail goes to the session and no claude run starts', async () => {
-      writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+      writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
       writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
       const { received } = await startEmail('email:alice@example.com');
       freshMail(2, 'Normal body');
       writeEnvelopes([
-        { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
-        { id: 2, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
+        { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
+        { id: '2', from: [{ name: null, email: 'alice@example.com' }], subject: 'x', hasAttachment: false },
       ]);
       await waitFor(() => received.length === 1);
       expect(runCount()).toBe(0);
@@ -503,13 +503,13 @@ describe('email source in the omc-channel runtime', () => {
 
     it('inject delivers through the channel gate: a listed sender reaches the session as untrusted mail', async () => {
       enableTrigger('inject');
-      writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+      writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
       writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
       const { received } = await startEmail('email:alice@example.com', omcRoot, triggerReady);
       freshMail(2, 'Inject body');
       writeEnvelopes([
-        { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
-        { id: 2, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
+        { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
+        { id: '2', from: [{ name: null, email: 'alice@example.com' }], subject: 'x', hasAttachment: false },
       ]);
       await waitFor(() => received.length === 1);
       const params = received[0].params as { content: string; meta: Record<string, unknown> };
@@ -526,13 +526,13 @@ describe('email source in the omc-channel runtime', () => {
 
     it('inject with the sender not listed in OMC_CHANNEL_ALLOWED_SENDERS refuses the mail and moves the cursor past it', async () => {
       enableTrigger('inject');
-      writeEnvelopes([{ id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false }]);
+      writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
       writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
       const { received } = await startEmail('', omcRoot, triggerReady);
       freshMail(2, 'Blocked body');
       writeEnvelopes([
-        { id: 1, from: { addr: 'alice@example.com' }, subject: 'old', has_attachment: false },
-        { id: 2, from: { addr: 'alice@example.com' }, subject: 'x', has_attachment: false },
+        { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
+        { id: '2', from: [{ name: null, email: 'alice@example.com' }], subject: 'x', hasAttachment: false },
       ]);
       await waitFor(() => readCursorFile().lastUid === 2);
       await sleep(300);
@@ -582,6 +582,41 @@ describe('email source in the omc-channel runtime', () => {
       owner: { pid: 202, now: () => 0, isAlive: () => true },
     });
     expect(other.heldElsewhere).toEqual(['email']);
+  });
+
+  it('skips a mail whose Date header cannot be read at the first poll and sends the mail after it', async () => {
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      // Mail 1 has no message file: its read fails at every poll, so the first poll cannot place it in the window.
+      writeEnvelopes([
+        { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'broken', hasAttachment: false },
+        { id: '2', from: [{ name: null, email: 'alice@example.com' }], subject: 'x', hasAttachment: false },
+      ]);
+      writeMessage(
+        2,
+        ['From: Alice <alice@example.com>', 'Message-ID: <d2@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com', `Date: ${new Date().toUTCString()}`],
+        'after the broken one',
+      );
+      const { received } = await startEmail('email:alice@example.com');
+      await waitFor(() => received.length === 1);
+      expect((received[0].params as { content: string }).content).toContain('after the broken one');
+      expect(logs.mock.calls.some((args) => String(args[0]).includes('email 1 skipped'))).toBe(true);
+    } finally {
+      logs.mockRestore();
+    }
+  });
+
+  it('reads the Date header when the list shows a date without a zone', async () => {
+    // 2001 in the list is outside the window; the Date header of the message is inside it, so the mail is sent.
+    writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'hi', hasAttachment: false, date: '2001-01-01 10:00' }]);
+    writeMessage(
+      1,
+      ['From: Alice <alice@example.com>', 'Message-ID: <z1@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com', `Date: ${new Date().toUTCString()}`],
+      'zone-less list date',
+    );
+    const { received } = await startEmail('email:alice@example.com');
+    await waitFor(() => received.length === 1);
+    expect((received[0].params as { content: string }).content).toContain('zone-less list date');
   });
 
   it('keeps an unacknowledged mail in the mailbox: the next session in another project redelivers it', async () => {
