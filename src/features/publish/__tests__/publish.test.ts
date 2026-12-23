@@ -1189,6 +1189,20 @@ describe('T8 code after a label quote stays, and a masked value runs to its clos
     expect(result.exitCode).toBe(0);
     expect((await pageTexts(calls)).join('\n')).not.toContain('horse battery');
   });
+
+  it('masks the whole of two overlapping quoted values up to the later closing quote', async () => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [textTarget([`token="abc secret='def" Zmyslone'`])],
+      confirm: true,
+      env: CLOUD_ENV,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(0);
+    expect((await pageTexts(calls)).join('\n')).not.toContain('Zmyslone');
+  });
 });
 
 describe('T4 consent', () => {
