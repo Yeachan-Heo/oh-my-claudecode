@@ -67,6 +67,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Docs went stale after a change shipped | `doc-sync`; run `/oh-my-claudecode:doc-sync` manually |
 | Open issues or PRs pile up on one defect and need plan masters | `plan-clusters`; run `/oh-my-claudecode:plan-clusters` manually |
 | Features need a function-level map and duplicated concerns found before a refactor | `pathfinder`; run `/oh-my-claudecode:pathfinder` manually |
+| Docs may disagree with the code | `docs-audit`; run `/oh-my-claudecode:docs-audit` manually |
 | A repo needs a reference wiki with architecture and Mermaid diagrams | `code-wiki`; run `/oh-my-claudecode:code-wiki` manually |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A structural refactor needs a code map, test assessment, and checked steps | `refactor`; run `/oh-my-claudecode:refactor` manually |
@@ -80,6 +81,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A session needs reorientation across its pivots and outcomes | `session-flow` — run `/oh-my-claudecode:session-flow` manually |
 | Visual work needs verdicts or diagrams | `visual-verdict`; `diagram` |
 | A project's design needs an audit against a fixed rubric | `design-audit`; run `/oh-my-claudecode:design-audit` manually |
+| Work touches a Figma file or Figma design | `figma` — run `/oh-my-claudecode:figma` manually |
 
 ## Utilities
 
