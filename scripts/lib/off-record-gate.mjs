@@ -7,9 +7,10 @@
  * behaviour. The state is one empty marker file per session, <Jev log directory>/off-record/<session id>. The Jev
  * log directory is OMC_JEV_LOG_DIR, else ~/.omc/state/jev: the same directory the compaction module uses as its
  * state directory. The marker depends only on the session id, so every reader finds it whatever the working
- * directory of the hook is. A session without a marker, or without a session id, is on record.
+ * directory of the hook is. A session without a marker, or without a session id, is on record. A marker that cannot
+ * be read (any error other than "no such file") is off-record: the state of the session is then unknown.
  */
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ensureDirSync } from "./atomic-write.mjs";
 
@@ -64,11 +65,20 @@ export function offRecordMarkerPath(sessionId, env = process.env) {
   return logDir ? join(logDir, "off-record", markerName(sessionId)) : undefined;
 }
 
-/** Synchronous egress check: the switch is on and the session's marker exists. */
+/**
+ * Synchronous egress and learning check: the switch is on and the session's marker exists. A marker that cannot be
+ * read (a permission error, or a state directory that is a file) counts as present, so nothing is sent or learned.
+ */
 export function offRecordMarkedSync(sessionId, env = process.env) {
   if (!offRecordSwitchOn(env)) return false;
   const path = offRecordMarkerPath(sessionId, env);
-  return path !== undefined && existsSync(path);
+  if (path === undefined) return false;
+  try {
+    statSync(path);
+    return true;
+  } catch (error) {
+    return error?.code !== "ENOENT";
+  }
 }
 
 /**

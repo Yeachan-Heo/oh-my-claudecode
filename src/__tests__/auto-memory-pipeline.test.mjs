@@ -244,6 +244,47 @@ describe('auto memory pipeline: model call and files', () => {
   });
 });
 
+describe('auto memory pipeline: off-record sessions', () => {
+  // The marker of a session the switch wrote: <OMC_JEV_LOG_DIR>/off-record/<session id>.
+  function markOffRecord(logDir, sid) {
+    mkdirSync(join(logDir, 'off-record'), { recursive: true });
+    writeFileSync(join(logDir, 'off-record', sid), '');
+  }
+
+  it('does not read the transcript of a session switched off-record: no model call, no extract', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    const logDir = join(box.root, 'jev');
+    markOffRecord(logDir, 'secret');
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir });
+    expect(result.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(false);
+  });
+
+  it('control: the same session is read when it has no marker and the switch is on', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    const logDir = join(box.root, 'jev');
+    mkdirSync(logDir, { recursive: true });
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir });
+    expect(result.status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(true);
+  });
+
+  it('does not read a session whose marker cannot be read', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    // The state directory is a file, so the marker cannot be read: the session counts as off-record.
+    const logFile = join(box.root, 'jev-is-a-file');
+    writeFileSync(logFile, '');
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logFile });
+    expect(result.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+  });
+});
+
 describe('auto memory pipeline: skill drafts and CLI commands', () => {
   it('gives a promoted skill draft the triggers the learner needs to load it', () => {
     const box = sandbox();
