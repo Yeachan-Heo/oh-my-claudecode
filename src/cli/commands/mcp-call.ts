@@ -536,10 +536,19 @@ function resolveTarget(name: string, options: McpTargetOptions): ServerTarget {
   return configured;
 }
 
-/** omc mcp call never runs the computer-control server: its tools are for an MCP session where the computer-use guard runs. */
-function refuseComputerServer(name: string, entry: ServerEntry): void {
-  if (!isComputerServer(name) && !isComputerDriverEntry(entry.command, entry.args)) return;
-  throw new McpUsageError(
+/**
+ * omc mcp call never runs the computer-control server: its tools are for an MCP session where the computer-use guard runs.
+ * The command and the arguments are checked as written and as expanded from their ${VAR}, the values the server starts with.
+ */
+function refuseComputerServer(name: string, entry: ServerEntry, pluginVariables: PluginVariables | undefined): void {
+  if (isComputerServer(name) || isComputerDriverEntry(entry.command, entry.args)) throw computerServerRefusal(name);
+  const expand = (value: string): string => expandVariables(name, value, pluginVariables);
+  const command = typeof entry.command === 'string' ? expand(entry.command) : undefined;
+  if (isComputerDriverEntry(command, entry.args?.map(expand))) throw computerServerRefusal(name);
+}
+
+function computerServerRefusal(name: string): McpUsageError {
+  return new McpUsageError(
     `Server ${name} controls the desktop. Use its tools only as MCP tools in a session where the computer-use guard runs; omc mcp call does not run them, and nothing was started`,
   );
 }
@@ -702,7 +711,7 @@ export async function runMcpCall(name: string, tool: string, pairs: readonly str
     requireCallSwitch();
     const args = buildToolArguments(pairs, options.args);
     target = resolveTarget(name, options);
-    refuseComputerServer(name, target.entry);
+    refuseComputerServer(name, target.entry, target.pluginVariables);
     const result = await withClient(target, (client) => client.callTool({ name: tool, arguments: args }));
     printResult(result, options.json);
     return (result as { isError?: boolean }).isError === true ? 1 : 0;
