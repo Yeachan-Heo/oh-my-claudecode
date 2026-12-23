@@ -52,9 +52,31 @@ psm_bootstrap_review_dependencies() {
     return 0
 }
 
+# Prints nothing. Returns 0 when the clone can take extensions.worktreeConfig without a change in its behaviour:
+# core.bare must not be true, and core.worktree must not be set in the shared config. Otherwise returns 1.
+# Usage: psm_review_clone_supports_worktree_config <local_repo>
+psm_review_clone_supports_worktree_config() {
+    local local_repo="$1"
+    [[ "$(git -C "$local_repo" config --local --type=bool --get core.bare 2>/dev/null)" != true ]] || return 1
+    ! git -C "$local_repo" config --local --get core.worktree >/dev/null 2>&1
+}
+
+# Turns off the PR-tree hooks for one review worktree, for good. The clone gets extensions.worktreeConfig, which lets
+# the worktree hold its own core.hooksPath=/dev/null; git reads it for every later command run in that worktree. The
+# clone's own core.hooksPath is not changed. Git's messages go to /dev/null: the caller reads the stdout of this library.
+# Usage: psm_disable_worktree_hooks <local_repo> <worktree_path>
+psm_disable_worktree_hooks() {
+    local local_repo="$1"
+    local worktree_path="$2"
+    git -C "$local_repo" config extensions.worktreeConfig true >/dev/null 2>&1 || return 1
+    git -C "$worktree_path" config --worktree core.hooksPath /dev/null >/dev/null 2>&1 || return 1
+    return 0
+}
+
 # Create a worktree for PR review
 # Usage: psm_create_pr_worktree <local_repo> <alias> <pr_number> <pr_branch> [assessed_sha] [skip_deps 0|1]
 # skip_deps 1 leaves the source node_modules out of the worktree (PR code must not reach host dependencies).
+# With OMC_PSM_REVIEW_SANDBOX set (not empty, not off) the worktree gets no hook from the PR tree, see psm_disable_worktree_hooks.
 psm_create_pr_worktree() {
     local local_repo="$1"
     local alias="$2"
@@ -76,8 +98,19 @@ psm_create_pr_worktree() {
     # Ensure parent directory exists
     mkdir -p "${worktree_root}/${alias}"
 
-    # Fetch the PR branch
     cd "$local_repo" || return 1
+
+    local review_sandbox=0
+    if [[ -n "${OMC_PSM_REVIEW_SANDBOX:-}" && "${OMC_PSM_REVIEW_SANDBOX}" != off ]]; then
+        review_sandbox=1
+        # Refused before anything is fetched or made: the clone's shared config would change under the extension.
+        if ! psm_review_clone_supports_worktree_config "$local_repo"; then
+            echo "error|review refused: the clone sets core.bare=true or core.worktree, which extensions.worktreeConfig would change"
+            return 1
+        fi
+    fi
+
+    # Fetch the PR branch
     git fetch origin "pull/${pr_number}/head:psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
         echo "error|Failed to fetch PR #${pr_number}"
         return 1
@@ -93,16 +126,22 @@ psm_create_pr_worktree() {
         fi
     fi
 
-    # Create worktree. With OMC_PSM_REVIEW_SANDBOX set (not off), git runs no hook from the PR tree here: a relative
-    # core.hooksPath (husky) would run the PR's own hooks on the host. The array is never empty (psm.sh runs with set -u).
+    # Create worktree. With the switch set, the add runs with core.hooksPath=/dev/null, and the worktree then gets its own
+    # core.hooksPath=/dev/null before any other command runs in it. The array is never empty (psm.sh runs with set -u).
     local -a review_git=(git)
-    if [[ -n "${OMC_PSM_REVIEW_SANDBOX:-}" && "${OMC_PSM_REVIEW_SANDBOX}" != off ]]; then
+    if [[ "$review_sandbox" == 1 ]]; then
         review_git=(git -c core.hooksPath=/dev/null)
     fi
     "${review_git[@]}" worktree add "$worktree_path" "psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
         echo "error|Failed to create worktree"
         return 1
     }
+    if [[ "$review_sandbox" == 1 ]] && ! psm_disable_worktree_hooks "$local_repo" "$worktree_path"; then
+        psm_discard_new_worktree "$local_repo" "$worktree_path" >/dev/null 2>&1 || true
+        git -C "$local_repo" branch -D "psm-pr-${pr_number}-review" >/dev/null 2>&1 || true
+        echo "error|review refused: could not turn off the PR-tree hooks in the review worktree"
+        return 1
+    fi
 
     if [[ "$skip_deps" != "1" ]]; then
         psm_bootstrap_review_dependencies "$local_repo" "$worktree_path"
