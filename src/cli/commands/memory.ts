@@ -11,10 +11,11 @@ import {
   getWikiDir,
   listPages,
   readPage,
+  resolvePageReference,
   updateIndexUnsafe,
   withWikiLock,
 } from '../../hooks/wiki/storage.js';
-import { historyEnabled } from '../../hooks/wiki/history.js';
+import { historyEnabled, unsafePageFilename } from '../../hooks/wiki/history.js';
 import { claimsEnabled } from '../../hooks/wiki/claims.js';
 import { lintWiki } from '../../hooks/wiki/lint.js';
 import { writeLintReport } from '../../hooks/wiki/lint-report.js';
@@ -238,7 +239,12 @@ export async function memoryHistoryCommand(
     logger.error('omc memory history needs OMC_WIKI_HISTORY=1');
     return 1;
   }
-  const filename = slug.endsWith('.md') ? slug : `${slug}.md`;
+  // The same reference and refusal as wiki_history: a name with a path part is not a page of this wiki, and no history is read for it.
+  const filename = resolvePageReference(root, slug, true);
+  if (unsafePageFilename(filename)) {
+    logger.error(`Wiki page not found: ${slug}`);
+    return 1;
+  }
   if (options.asOf === undefined && options.knownAsOf === undefined) {
     const versions = listPageVersions(root, filename);
     if (versions.length === 0) {

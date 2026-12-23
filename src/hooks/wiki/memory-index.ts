@@ -24,11 +24,12 @@ import {
 } from '../../lib/embed-client.js';
 import { getNotepadPath, readNotepad } from '../notepad/index.js';
 import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
+import { historyEnabled } from './history.js';
 import { getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
 import type { WikiPage } from './types.js';
 
 /** Bump when the table layout changes; a stored index with another version is rebuilt. */
-export const MEMORY_INDEX_SCHEMA_VERSION = 6;
+export const MEMORY_INDEX_SCHEMA_VERSION = 7;
 
 /**
  * BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content.
@@ -93,7 +94,10 @@ export interface MemoryDoc {
   origin: MemoryOrigin;
   sha256: string;
   path: string;
+  /** First line of the content in the file, or of the entry for a note or directive. */
   lineStart: number;
+  /** Last line of a note or directive entry in the project memory file; null when the content lines map onto the file from lineStart. */
+  lineEnd: number | null;
   updatedAt: number;
   /** Epoch milliseconds after which a directive no longer applies; null when it never expires. */
   expiresAt: number | null;
@@ -137,6 +141,8 @@ export interface MemoryWikiOptions {
 
 export interface MemoryWikiSearch {
   matches: MemoryWikiMatch[];
+  /** Documents that pass the search filter (kinds, scopes, category, tags, expiry) before the keyword match. */
+  searched: number;
   /** True when the endpoint or the model no longer matches the stored vectors; run `omc memory index --force`. */
   vectorPaused: boolean;
 }
@@ -314,6 +320,7 @@ function wikiDoc(dir: string, page: WikiPage, scope: MemoryScope): MemoryDoc {
     sha256: sha256Hex(bytes),
     path,
     lineStart: frontmatterLineCount(bytes.toString('utf-8')) + 1,
+    lineEnd: null,
     updatedAt: Date.parse(fm.updated) || statSync(path).mtimeMs,
     expiresAt: null,
   };
@@ -338,9 +345,27 @@ function notepadDoc(root: string): MemoryDoc[] {
     sha256: sha256Hex(text),
     path,
     lineStart: 1,
+    lineEnd: null,
     updatedAt: statSync(path).mtimeMs,
     expiresAt: null,
   }];
+}
+
+/**
+ * First and last line of each entry of a top-level array in the project memory file. The file is written as
+ * JSON.stringify(memory, null, 2), so an entry starts at indentation 4 and its later lines carry 4 more spaces.
+ * An entry not found in that form is cited at line 1.
+ */
+function entryLines(text: string, key: string, entries: readonly unknown[]): Array<{ start: number; end: number }> {
+  let cursor = text.indexOf(`"${key}": [`);
+  return entries.map((entry) => {
+    const block = JSON.stringify(entry, null, 2).split('\n').join('\n    ');
+    const at = cursor < 0 ? -1 : text.indexOf(block, cursor);
+    if (at < 0) return { start: 1, end: 1 };
+    cursor = at + block.length;
+    const start = text.slice(0, at).split('\n').length;
+    return { start, end: start + block.split('\n').length - 1 };
+  });
 }
 
 /** Notes and directives of the project memory file. */
@@ -348,6 +373,11 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
   const memory = await loadProjectMemory(root);
   if (!memory) return [];
   const path = readableMemoryPath(root);
+  const bytes = readFileSync(path);
+  const fileSha = sha256Hex(bytes);
+  const text = bytes.toString('utf-8');
+  const noteLines = entryLines(text, 'customNotes', memory.customNotes);
+  const directiveLines = entryLines(text, 'userDirectives', memory.userDirectives);
   const docs: MemoryDoc[] = [];
   const seenIds = new Set<string>();
   /** `<kind>:<timestamp>`; a later entry with the same timestamp gets `:<index>`, so every id reaches one document. */
@@ -379,9 +409,10 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
       category,
       confidence: null,
       origin: note.source === 'learned' ? 'inferred' : 'stated',
-      sha256: sha256Hex(JSON.stringify(note)),
+      sha256: fileSha,
       path,
-      lineStart: 1,
+      lineStart: noteLines[index].start,
+      lineEnd: noteLines[index].end,
       updatedAt: timestamp,
       expiresAt: null,
     });
@@ -405,9 +436,10 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
       category: null,
       confidence: null,
       origin: directive.source === 'inferred' ? 'inferred' : 'stated',
-      sha256: sha256Hex(JSON.stringify(directive)),
+      sha256: fileSha,
       path,
-      lineStart: 1,
+      lineStart: directiveLines[index].start,
+      lineEnd: directiveLines[index].end,
       updatedAt: timestamp,
       expiresAt: directive.expiresAt ?? null,
     });
@@ -429,7 +461,9 @@ function globalWikiDocs(): MemoryDoc[] {
   return regularPageNames(dir).flatMap((filename) => {
     try {
       const parsed = parseFrontmatter(readFileSync(join(dir, filename), 'utf-8'));
-      return parsed ? [wikiDoc(dir, { filename, ...parsed }, 'global')] : [];
+      if (!parsed) return [];
+      const page: WikiPage = { filename, ...parsed };
+      return isActivePage(page) ? [wikiDoc(dir, page, 'global')] : [];
     } catch {
       return [];
     }
@@ -463,14 +497,16 @@ function sourceFiles(root: string): string[] {
 }
 
 /**
- * Hash of each source file's path, size and mtime, in path order. Removals, additions, edits and a copy
- * restored with an older mtime all change it, which a count and the newest mtime do not.
+ * Hash of the history switch and of each source file's path, size and mtime, in path order. Removals, additions,
+ * edits and a copy restored with an older mtime all change it, which a count and the newest mtime do not. The switch
+ * is in it because it decides which pages are active, so the same files index differently with it on or off.
  */
 function fingerprintOf(root: string): string {
   const parts = sourceFiles(root).sort().map((file) => {
     const stat = statSync(file);
     return `${file}\n${stat.size}\n${stat.mtimeMs}`;
   });
+  parts.unshift(`history:${historyEnabled() ? 1 : 0}`);
   return sha256Hex(parts.join('\n'));
 }
 
@@ -526,7 +562,7 @@ const SCHEMA_STATEMENTS = [
      key TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, title TEXT NOT NULL,
      aliases TEXT NOT NULL, tags TEXT NOT NULL, tag_keys TEXT NOT NULL, content TEXT NOT NULL,
      category TEXT, confidence TEXT, origin TEXT NOT NULL, sha256 TEXT NOT NULL,
-     text_sha256 TEXT NOT NULL, path TEXT NOT NULL, line_start INTEGER NOT NULL, updated_at REAL NOT NULL,
+     text_sha256 TEXT NOT NULL, path TEXT NOT NULL, line_start INTEGER NOT NULL, line_end INTEGER, updated_at REAL NOT NULL,
      expires_at REAL
    )`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
@@ -588,8 +624,8 @@ function setMeta(db: FtsDatabase['db'], key: string, value: string): void {
 
 function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
   const insertDoc = db.prepare(`INSERT INTO documents
-    (key, id, kind, scope, title, aliases, tags, tag_keys, content, category, confidence, origin, sha256, text_sha256, path, line_start, updated_at, expires_at)
-    VALUES (@key, @id, @kind, @scope, @title, @aliases, @tags, @tagKeys, @content, @category, @confidence, @origin, @sha256, @textSha256, @path, @lineStart, @updatedAt, @expiresAt)`);
+    (key, id, kind, scope, title, aliases, tags, tag_keys, content, category, confidence, origin, sha256, text_sha256, path, line_start, line_end, updated_at, expires_at)
+    VALUES (@key, @id, @kind, @scope, @title, @aliases, @tags, @tagKeys, @content, @category, @confidence, @origin, @sha256, @textSha256, @path, @lineStart, @lineEnd, @updatedAt, @expiresAt)`);
   const insertFts = db.prepare(
     'INSERT INTO memory_fts (title, aliases, tags, content, doc_key) VALUES (?, ?, ?, ?, ?)',
   );
@@ -612,6 +648,7 @@ function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
         textSha256: sha256Hex(embeddingText(doc)),
         path: doc.path,
         lineStart: doc.lineStart,
+        lineEnd: doc.lineEnd,
         updatedAt: doc.updatedAt,
         expiresAt: doc.expiresAt,
       });
@@ -892,6 +929,7 @@ interface DocumentRow {
   sha256: string;
   path: string;
   line_start: number;
+  line_end: number | null;
   updated_at: number;
   expires_at: number | null;
 }
@@ -912,6 +950,7 @@ function docFromRow(row: DocumentRow): MemoryDoc {
     sha256: row.sha256,
     path: row.path,
     lineStart: row.line_start,
+    lineEnd: row.line_end,
     updatedAt: row.updated_at,
     expiresAt: row.expires_at ?? null,
   };
@@ -1000,10 +1039,14 @@ function previewOf(content: string, hit: number): MemoryPreview {
 function citationOf(doc: MemoryDoc, hit: number): MemoryCitation {
   const end = Math.min(doc.content.length, hit + SNIPPET_CHARS);
   const newlinesBefore = (index: number) => doc.content.slice(0, index).split('\n').length - 1;
+  // A note or directive is one entry of the memory file, so its lines are the entry's, not the newlines of its content.
+  const lines = doc.lineEnd === null
+    ? { start: doc.lineStart + newlinesBefore(hit), end: doc.lineStart + newlinesBefore(end) }
+    : { start: doc.lineStart, end: doc.lineEnd };
   return {
     path: doc.path,
-    line_start: doc.lineStart + newlinesBefore(hit),
-    line_end: doc.lineStart + newlinesBefore(end),
+    line_start: lines.start,
+    line_end: lines.end,
     offset: hit,
     snippet: doc.content.slice(hit, end),
     sha256: doc.sha256,
@@ -1136,6 +1179,8 @@ export async function searchMemoryWiki(
       now,
     };
     const where = filterSql(filter);
+    const searched = store.db.prepare(`SELECT COUNT(*) AS n FROM documents d WHERE ${where.sql}`)
+      .get(...where.params) as { n: number };
     const rows = match === null ? [] : store.db.prepare(`
       SELECT d.*, -bm25(memory_fts, ${BM25_WEIGHTS}) AS relevance
       FROM memory_fts JOIN documents d ON d.key = memory_fts.doc_key
@@ -1187,7 +1232,7 @@ export async function searchMemoryWiki(
       mmr: process.env.OMC_MEMORY_MMR !== '0',
       tokens: queryTokens,
     });
-    return { matches, vectorPaused: query.paused };
+    return { matches, vectorPaused: query.paused, searched: searched.n };
   } finally {
     store.close();
   }

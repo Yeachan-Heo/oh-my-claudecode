@@ -158,6 +158,24 @@ describe('omc memory history', () => {
     expect(out.lines.join('\n')).toContain('**Verdict:** ended');
   });
 
+  it('refuses a page name with path parts and reads no history file outside the wiki', async () => {
+    await fsp.mkdir(path.join(tempDir, 'x'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, 'x', 'index.jsonl'), `${JSON.stringify({ revision: 1, recordedAt: '2026-01-10T09:00:00.000Z', supersededAt: '2026-01-20T09:00:00.000Z', sha256: 'decoy' })}\n`);
+    await fsp.writeFile(path.join(tempDir, 'x', '1.md'), 'DECOY CONTENT');
+    const cases: Array<{ asOf?: string; knownAsOf?: string }> = [{}, { knownAsOf: '2026-01-15T00:00:00.000Z' }];
+    for (const options of cases) {
+      const out = capture();
+
+      const code = await memoryHistoryCommand(tempDir, '../../../x', options, out.logger);
+
+      expect(code).toBe(1);
+      expect(out.errors.join('\n')).toContain('Wiki page not found');
+      const printed = [...out.lines, ...out.errors].join('\n');
+      expect(printed).not.toContain('decoy');
+      expect(printed).not.toContain('DECOY CONTENT');
+    }
+  });
+
   it('refuses an as-of value that is not an ISO date', async () => {
     const out = capture();
 
