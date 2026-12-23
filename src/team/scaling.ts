@@ -123,7 +123,8 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
-import { isKnownProvider, listKnownProviders } from "./providers.js";
+import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "./providers.js";
+import { customProviderFingerprint } from "./custom-providers.js";
 
 // ── Environment gate ──────────────────────────────────────────────────────────
 
@@ -1356,6 +1357,9 @@ export async function scaleUpOwned(
               model: workerModel ?? null,
               binary: launchBinary,
               args: [...launchArgs],
+              ...(isBuiltinAgentType(workerAgentType)
+                ? {}
+                : { provider_config_sha256: customProviderFingerprint(workerAgentType) }),
               ...(launchAttestation ? { binary_attestation: launchAttestation } : {}),
             });
           } catch (error) {
