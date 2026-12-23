@@ -154,9 +154,9 @@ function refreshTempFiles(stateDir) {
  * that keep a birth time (refreshTempFiles), and an Edit, MultiEdit or Write settles the mark its PreToolUse set (settleTempRewrite). Untracked
  * paths are never added here.
  */
-export function trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse, toolUseId, scratchpadDir, projectDir, now }) {
+export function trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse, toolUseId, projectDir, now }) {
   for (const filePath of tempPathsOfToolCall(toolName, toolInput, toolResponse)) {
-    trackTempFile({ stateDir, sessionId, filePath, scratchpadDir, projectDir, now });
+    trackTempFile({ stateDir, sessionId, filePath, projectDir, now });
   }
   if (toolName === 'Bash') refreshTempFiles(stateDir);
   settleTempRewrite({ stateDir, sessionId, toolName, toolInput, toolUseId });

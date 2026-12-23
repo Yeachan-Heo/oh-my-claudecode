@@ -169,7 +169,6 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
   const GROUPS_WITHOUT_TOOLS = [
-    'conflict',
     'image',
   ];
   const toolsOfGroup = (group: string) =>
