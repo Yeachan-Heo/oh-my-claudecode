@@ -23,13 +23,13 @@ import { acpTools } from './acp-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
 import { sqliteTools } from './sqlite-tools.js';
+import { gitlabTools } from './gitlab-tools.js';
 import { telegramTools } from './telegram-tools.js';
+import { xReadTools } from './x-read-tools.js';
+import { mediaFrameTool } from './media-tools.js';
 import { remoteTools } from './remote-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
-import { gitlabTools } from './gitlab-tools.js';
-import { xReadTools } from './x-read-tools.js';
-import { mediaFrameTool } from './media-tools.js';
 import { documentTools } from './document-tools.js';
 import { getCustomTools } from './custom/state.js';
 import { customToolsReloadTool } from './custom/reload-tool.js';
@@ -47,13 +47,14 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders diagrams.',
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists/reads zips.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, _resolve.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs.',
-  [TOOL_CATEGORIES.GITLAB]: 'gitlab: gitlab_view reads MRs, CI.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view: issues, PRs, diffs.',
+  [TOOL_CATEGORIES.GITLAB]: 'gitlab: gitlab_view: MRs, issues, CI, files.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: queries the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs on a registered host.',
+  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task on another OMC host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image makes/edits images.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits a JSON, YAML or MD value.',
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local database.',
@@ -64,7 +65,6 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends protected effects.',
   [TOOL_CATEGORIES.CUSTOM]: 'custom: user tools.',
   [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read.',
-  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task on other hosts.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch, _undo.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read, text_edit.',
@@ -80,9 +80,6 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
  */
 export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   return [
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(sqliteTools as unknown as ToolDef[], TOOL_CATEGORIES.SQLITE)
-      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.PATH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([ocPathTool] as unknown as ToolDef[], TOOL_CATEGORIES.PATH)
       : []),
@@ -101,14 +98,17 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ENCODING, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(encodingTools as unknown as ToolDef[], TOOL_CATEGORIES.ENCODING)
       : []),
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sqliteTools as unknown as ToolDef[], TOOL_CATEGORIES.SQLITE)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.HINDSIGHT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(hindsightTools, TOOL_CATEGORIES.HINDSIGHT)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.RESEARCH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([researchLedgerTool as unknown as ToolDef], TOOL_CATEGORIES.RESEARCH)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
       : []),
     ...(groupOn(TOOL_CATEGORIES.MERMAID, env)
       ? tagCategory([createRenderMermaidTool()] as unknown as ToolDef[], TOOL_CATEGORIES.MERMAID)
@@ -140,8 +140,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
-    // The media group is not named in OMC_ENABLE_TOOLS: its tool follows the media switch of the prompt hook.
-    ...(env.OMC_MEDIA_UNDERSTANDING === '1' ? tagCategory([mediaFrameTool], TOOL_CATEGORIES.MEDIA) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)
       : []),
@@ -151,6 +149,8 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.REMOTE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(remoteTools as unknown as ToolDef[], TOOL_CATEGORIES.REMOTE)
       : []),
+    // The media group is not named in OMC_ENABLE_TOOLS: its tool follows the media switch of the prompt hook.
+    ...(env.OMC_MEDIA_UNDERSTANDING === '1' ? tagCategory([mediaFrameTool], TOOL_CATEGORIES.MEDIA) : []),
   ];
 }
 
