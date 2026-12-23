@@ -127,8 +127,8 @@ import { watchCommand } from './commands/watch.js';
 import { sshCommand } from './commands/ssh.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { remoteCommand } from './commands/remote.js';
-import { registerTermCommand } from './commands/term.js';
 import { guiCommand } from './commands/gui.js';
+import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -2291,9 +2291,9 @@ program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
 program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
+program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
-program.addCommand(guiCommand());
 program.addCommand(remoteCommand());
 
 /**

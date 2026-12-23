@@ -76,8 +76,8 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  // The telegram_send_file entry measures 626 bytes in the tree that merges the C2 steps.
-  telegram: 650,
+  // 626 bytes is the telegram_send_file entry as recorded in 465f15058 (git log -S); the 26 bytes over the r3 base's 600 are unexplained.
+  telegram: 626,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
