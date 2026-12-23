@@ -4,11 +4,12 @@
 // which the case rewrites between requests, and every call of the module is appended to route-log.jsonl.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath, URL } from 'node:url';
 import { fakeKeyFile, makeTmp } from './_helpers.mjs';
 
@@ -130,9 +131,9 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
   };
 
   // Starts the gateway of a case against the fake provider; returns the port. The stop function is queued for afterEach.
-  async function startGateway(c, upstream) {
+  async function startGateway(c, upstream, extra = []) {
     const started = await run(['start', '--profile', 'acme', '--upstream', upstream, '--state-dir', c.stateDir, '--port', '0',
-      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'], c.env);
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20', ...extra], c.env);
     expect(started.code, started.err).toBe(0);
     gateways.push(async () => { await run(['stop', '--state-dir', c.stateDir], c.env); });
     return Number(readFileSync(join(c.stateDir, 'proxy.port'), 'utf8'));
@@ -147,7 +148,7 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
       const req = http.request({ host: '127.0.0.1', port, method, path, headers }, (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
-        res.on('end', () => done({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('end', () => done({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8'), headers: res.headers }));
         res.on('error', fail);
       });
       req.on('error', fail);
@@ -568,6 +569,52 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
       expect(answer.status).toBe(200);
       expect(answer.text).toBe(body.replace(`"model":"${model}"`, '"model":"omc-auto"'));
     }
+  });
+
+  it('(f) a gzip event stream that opens with a ping is decoded and streamed, its first event names the virtual model id, and its encoding and length headers are dropped', async () => {
+    const body = 'event: ping\ndata: {"type":"ping"}\n\nevent: message_start\ndata: {"type":"message_start","message":{"id":"m6","model":"acme-small","content":[]}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n';
+    const gzipped = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' });
+      res.end(zlib.gzipSync(body));
+    });
+    const c = newCase('gzip-sse', {});
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, gzipped.url);
+    const answer = await post(port, JSON.stringify(text('gzip')), 'sess-gzip');
+    expect(answer.status).toBe(200);
+    expect(answer.headers['content-encoding']).toBeUndefined();
+    expect(answer.headers['content-length']).toBeUndefined();
+    expect(answer.text).toBe(body.replace('"model":"acme-small"', `"model":"${VIRTUAL}"`));
+  });
+
+  it('(f) an event stream whose media type is not lower case is streamed and rewritten like the others: a ping does not hide the model', async () => {
+    const body = 'event: ping\ndata: {"type":"ping"}\n\nevent: message_start\ndata: {"type":"message_start","message":{"id":"m7","model":"acme-small","content":[]}}\n\n';
+    const mixed = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'Text/Event-Stream; charset=utf-8', 'content-length': String(Buffer.byteLength(body)) });
+      res.end(body);
+    });
+    const c = newCase('mixed-case-sse', {});
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, mixed.url);
+    const answer = await post(port, JSON.stringify(text('mixed')), 'sess-mixed');
+    expect(answer.status).toBe(200);
+    expect(answer.headers['content-length']).toBeUndefined();
+    expect(answer.text).toBe(body.replace('"model":"acme-small"', `"model":"${VIRTUAL}"`));
+  });
+
+  it('(f) a compressed event stream longer than the body limit is streamed in full, not refused with 502', async () => {
+    const big = randomBytes(48 * 1024).toString('base64');
+    const body = `event: message_start\ndata: {"type":"message_start","message":{"id":"m8","model":"acme-small","content":[]}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"${big}"}}\n\n`;
+    const gzipped = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' });
+      res.end(zlib.gzipSync(body));
+    });
+    const c = newCase('long-sse', {});
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, gzipped.url, ['--max-body-bytes', '1024']);
+    const answer = await post(port, JSON.stringify(text('long')), 'sess-long');
+    expect(answer.status).toBe(200);
+    expect(answer.text).toBe(body.replace('"model":"acme-small"', `"model":"${VIRTUAL}"`));
   });
 
   it('(f) a routed request that falls back to a translated profile names the virtual model id in the answer', async () => {

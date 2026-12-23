@@ -111,6 +111,8 @@ const BUDGET_BYTES: Record<string, number> = {
   vision: 650,
   tts: 1600,
   music: 2000,
+  review: 3000,
+  secrets: 1100,
 };
 
 let savedHome: string | undefined;

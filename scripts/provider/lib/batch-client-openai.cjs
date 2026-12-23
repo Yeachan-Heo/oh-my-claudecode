@@ -35,14 +35,14 @@ const MAX_PAGES = 20;
 const ENDED = Object.freeze(['completed', 'failed', 'expired', 'cancelled']);
 
 class WireError extends Error {
-  constructor(message, definite, inputRef = null, { transient = false, retryAfterMs = null, httpStatus = null } = {}) {
+  constructor(message, definite, inputRef = null, { transient = false, retryAfterMs = null, status = null } = {}) {
     super(message);
     this.name = 'WireError';
     this.definite = definite;
     this.inputRef = inputRef;
     this.transient = transient;
     this.retryAfterMs = retryAfterMs;
-    this.httpStatus = httpStatus;
+    this.status = status;
   }
 }
 
@@ -117,7 +117,7 @@ async function request(method, url, apiKey, { body, multipart, signal = AbortSig
     // A 4xx answer is a refusal; a 5xx answer or a dropped connection leaves the outcome unknown. 429 and 5xx are transient for the reads.
     const refused = response.status >= 400 && response.status < 500;
     const transient = response.status === 429 || response.status >= 500;
-    throw new WireError(mask(text), refused, null, { transient, retryAfterMs: retryAfterOf(response), httpStatus: response.status });
+    throw new WireError(mask(text), refused, null, { transient, retryAfterMs: retryAfterOf(response), status: response.status });
   }
   return response;
 }
@@ -220,7 +220,7 @@ async function submit({ baseUrl, apiKey, requests }) {
     // No batch exists before the upload is answered: nothing is billed and no batch can be matched, so the refusal is definite.
     // A lost answer or a 5xx may still have stored the file; a 4xx refusal did not.
     error.definite = true;
-    error.uploadMayRemain = !(error.httpStatus >= 400 && error.httpStatus < 500);
+    error.uploadMayRemain = !(error.status >= 400 && error.status < 500);
     throw error;
   }
   if (typeof upload?.id !== 'string' || upload.id === '') throw new WireError('the upload answer names no file id', true);
@@ -325,7 +325,7 @@ async function results({ baseUrl, apiKey, resultsUrl = null, errorUrl = null, de
     } catch (error) {
       // The paid answers of the output file are kept when the error file is missing (404): its items have no row, and the engine
       // fails them with 'no result line'. Any other failure of either file still fails the collect.
-      if (url !== errorUrl || error.httpStatus !== 404) throw error;
+      if (url !== errorUrl || error.status !== 404) throw error;
     }
   }
   return out;
@@ -373,7 +373,7 @@ async function deleteFile(baseUrl, apiKey, id) {
   try {
     await request('DELETE', `${baseUrl}/files/${encodeURIComponent(id)}`, apiKey);
   } catch (error) {
-    if (error.httpStatus !== 404) throw error; // already gone
+    if (error.status !== 404) throw error; // already gone
   }
 }
 
@@ -386,7 +386,7 @@ async function removeFiles({ baseUrl, apiKey, remoteId, inputRef }) {
     try {
       batch = await readJson(`${baseUrl}/batches/${encodeURIComponent(remoteId)}`, apiKey);
     } catch (error) {
-      if (error.httpStatus !== 404) throw error;
+      if (error.status !== 404) throw error;
     }
     // The batch's own input file too: a record that lost its input file id still reaches it through the batch.
     for (const id of [batch?.input_file_id, batch?.output_file_id, batch?.error_file_id]) {
