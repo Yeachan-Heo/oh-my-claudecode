@@ -495,8 +495,9 @@ export async function writeWorkerOverlay(
 
 /**
  * Creates the protocol files of a read-role worker before its launch: the ready sentinel, and the files it changes with Edit
- * (status, heartbeat, shutdown ack). An existing file keeps its content. The placeholders are the values the readers already
- * take as no state: an ack that is neither accept nor reject reads as no ack (readShutdownAck).
+ * (status, heartbeat, shutdown ack). An existing file keeps its content. Each placeholder reads as no state: the heartbeat {}
+ * has no last_turn_at, so teamReadWorkerHeartbeat and the nudge hook take it as a missing file; the status is the unknown state;
+ * an ack that is neither accept nor reject reads as no ack (readShutdownAck).
  */
 export async function ensureReadOnlyWorkerFiles(
   teamName: string,
@@ -507,7 +508,7 @@ export async function ensureReadOnlyWorkerFiles(
   await mkdir(workerDir, { recursive: true });
   await createIfAbsent(join(workerDir, '.ready'), '');
   await createIfAbsent(join(workerDir, 'status.json'), '{"state":"unknown","updated_at":""}\n');
-  await createIfAbsent(join(workerDir, 'heartbeat.json'), '{"alive":false}\n');
+  await createIfAbsent(join(workerDir, 'heartbeat.json'), '{}\n');
   await createIfAbsent(join(workerDir, 'shutdown-ack.json'), '{"status":"pending","updated_at":""}\n');
 }
 

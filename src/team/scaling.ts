@@ -1474,29 +1474,30 @@ export async function scaleUpOwned(
               : {}),
           };
 
-          if (worktree) {
-            try {
-              const workerOverlayParams = {
-                teamName: sanitized,
-                workerName,
-                agentType: workerAgentType,
-                tasks: tasks.map((t, idx) => ({
-                  id: String(idx + 1),
-                  subject: t.subject,
-                  description: t.description,
-                })),
-                cwd: leaderCwd,
-                instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
-                // A reviewer role gets no publication step, as at team start (runtime-v2 startTeamV2 and spawnV2Worker).
-                ...(prFlowPublishBase(canonical, config.pr_flow_base_branch) !== undefined
-                  ? { prFlowBaseBranch: config.pr_flow_base_branch }
-                  : {}),
-                ...(canonical && shouldInjectContract(canonical, workerAgentType)
-                  ? { reviewerRole: true }
-                  : {}),
-                readOnlyRole: isReadOnlyTeamWorker(workerAgentType, permissionRole),
-              };
-              const overlayPath = await writeWorkerOverlay(workerOverlayParams);
+          try {
+            const workerOverlayParams = {
+              teamName: sanitized,
+              workerName,
+              agentType: workerAgentType,
+              tasks: tasks.map((t, idx) => ({
+                id: String(idx + 1),
+                subject: t.subject,
+                description: t.description,
+              })),
+              cwd: leaderCwd,
+              instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
+              // A reviewer role gets no publication step, as at team start (runtime-v2 startTeamV2 and spawnV2Worker).
+              ...(prFlowPublishBase(canonical, config.pr_flow_base_branch) !== undefined
+                ? { prFlowBaseBranch: config.pr_flow_base_branch }
+                : {}),
+              ...(canonical && shouldInjectContract(canonical, workerAgentType)
+                ? { reviewerRole: true }
+                : {}),
+              readOnlyRole: isReadOnlyTeamWorker(workerAgentType, permissionRole),
+            };
+            // The overlay and the read role's protocol files are written with or without a worktree, as at team start.
+            const overlayPath = await writeWorkerOverlay(workerOverlayParams);
+            if (worktree) {
               const overlayContent = await readFile(overlayPath, "utf-8");
               installWorktreeRootAgents(
                 sanitized,
@@ -1505,13 +1506,13 @@ export async function scaleUpOwned(
                 worktree.path,
                 overlayContent,
               );
-            } catch (error) {
-              const reason =
-                error instanceof Error ? error.message : String(error);
-              return await rollbackScaleUp(
-                `Failed to install worker overlay for ${workerName}: ${reason}`,
-              );
             }
+          } catch (error) {
+            const reason =
+              error instanceof Error ? error.message : String(error);
+            return await rollbackScaleUp(
+              `Failed to install worker overlay for ${workerName}: ${reason}`,
+            );
           }
 
           // Allocate an empty pane through the guarded provider API so the exact

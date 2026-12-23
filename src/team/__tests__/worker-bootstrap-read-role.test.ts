@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { evaluateRoleBash } from '../../../scripts/lib/role-bash-guard.mjs';
 import { generateWorkerOverlay, writeWorkerOverlay, type WorkerBootstrapParams } from '../worker-bootstrap.js';
+import { readShutdownAck } from '../monitor.js';
+import { teamReadWorkerHeartbeat, teamReadWorkerStatus } from '../team-ops.js';
 import { teamStateRoot } from '../state-paths.js';
 
 const TEAM = 'read-team';
@@ -86,12 +88,20 @@ describe('read-role worker overlay', () => {
 
     expect(await readFile(join(workerDir, '.ready'), 'utf-8')).toBe('');
     expect(JSON.parse(await readFile(join(workerDir, 'status.json'), 'utf-8'))).toEqual({ state: 'unknown', updated_at: '' });
-    expect(JSON.parse(await readFile(join(workerDir, 'heartbeat.json'), 'utf-8'))).toEqual({ alive: false });
+    expect(JSON.parse(await readFile(join(workerDir, 'heartbeat.json'), 'utf-8'))).toEqual({});
     expect(JSON.parse(await readFile(join(workerDir, 'shutdown-ack.json'), 'utf-8')).status).toBe('pending');
 
     await writeFile(join(workerDir, 'status.json'), '{"state":"working"}\n', 'utf-8');
     await writeWorkerOverlay(readParams(cwd));
     expect(await readFile(join(workerDir, 'status.json'), 'utf-8')).toBe('{"state":"working"}\n');
+  });
+
+  it('reads the placeholders as no state: no heartbeat, no ack and the unknown status', async () => {
+    await writeWorkerOverlay(readParams(cwd));
+
+    expect(await teamReadWorkerHeartbeat(TEAM, WORKER, cwd)).toBeNull();
+    expect(await readShutdownAck(TEAM, WORKER, cwd)).toBeNull();
+    expect(await teamReadWorkerStatus(TEAM, WORKER, cwd)).toMatchObject({ state: 'unknown' });
   });
 
   it('keeps the ordinary overlay for a role that is not a read role: mkdir and Write as before, no files created', async () => {

@@ -467,7 +467,9 @@ export async function teamReadWorkerHeartbeat(
   cwd: string,
 ): Promise<WorkerHeartbeat | null> {
   const p = absPath(cwd, TeamPaths.heartbeat(teamName, workerName));
-  return readJsonSafe<WorkerHeartbeat>(p);
+  const heartbeat = await readJsonSafe<WorkerHeartbeat>(p);
+  // A file without last_turn_at holds no heartbeat yet (a read role's placeholder is {}): it reads as a missing file.
+  return heartbeat && typeof heartbeat.last_turn_at === 'string' ? heartbeat : null;
 }
 
 export async function teamUpdateWorkerHeartbeat(

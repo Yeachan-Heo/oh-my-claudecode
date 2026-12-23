@@ -1,40 +1,51 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { explicitWorkerRole } from '../scaling.js';
-import { getWorkerEnv } from '../worker-bootstrap.js';
 
-// The child env of a worker carries OMC_TEAM_ROLE only as the explicit role: the start, the recovery and the scale-up
-// each pass that role to getWorkerEnv (runtime-v2 start, runtime-v2 recoverDeadWorker from worker.permission_role,
-// scaling scale-up from explicitWorkerRole of the owned tasks).
-const childRole = (role: string | undefined) => getWorkerEnv('env-team', 'worker-1', 'claude', {}, role).OMC_TEAM_ROLE;
+// A worker's OMC_TEAM_ROLE reaches it through three connections: the start, the recovery and the scale-up. Each one passes
+// the role to getWorkerEnv and to the worker's protocol files, and each source is checked here with whitespace collapsed
+// (the same source check as tmux-session.herdr-arms.test.ts), so cutting one connection fails this file.
+const runtimeSource = readFileSync(new URL('../runtime-v2.ts', import.meta.url), 'utf8').replace(/\s+/g, ' ');
+const scalingSource = readFileSync(new URL('../scaling.ts', import.meta.url), 'utf8').replace(/\s+/g, ' ');
 
-describe('worker child env: the explicit role on start', () => {
-  it('a start task without a role gives no OMC_TEAM_ROLE, whatever its text says', () => {
-    const start = [{ role: undefined }];
-    expect(childRole(explicitWorkerRole(start))).toBeUndefined();
+describe('scale-up role of the owned tasks', () => {
+  it('a task without a role gives no role, whatever its text says', () => {
+    expect(explicitWorkerRole([{ role: undefined }])).toBeUndefined();
   });
 
-  it('a start task that names a role gives that role as OMC_TEAM_ROLE', () => {
-    expect(childRole(explicitWorkerRole([{ role: 'code-reviewer' }]))).toBe('code-reviewer');
-  });
-});
-
-describe('worker child env: the recovered worker keeps its role', () => {
-  it('the role comes from the worker record permission_role', () => {
-    expect(childRole('code-reviewer')).toBe('code-reviewer');
+  it('a task that names a role gives that role', () => {
+    expect(explicitWorkerRole([{ role: 'code-reviewer' }])).toBe('code-reviewer');
   });
 
-  it('a worker record without permission_role (an older record) gives no OMC_TEAM_ROLE', () => {
-    expect(childRole(undefined)).toBeUndefined();
+  it('owned tasks that name different roles, or a role and none, give no role', () => {
+    expect(explicitWorkerRole([{ role: 'architect' }, { role: 'executor' }])).toBeUndefined();
+    expect(explicitWorkerRole([{ role: 'executor' }, {}])).toBeUndefined();
+  });
+
+  it('owned tasks that all name one role give that role', () => {
+    expect(explicitWorkerRole([{ role: 'executor' }, { role: 'executor' }])).toBe('executor');
   });
 });
 
-describe('worker child env: the scale-up role', () => {
-  it('owned tasks that name different roles give no OMC_TEAM_ROLE', () => {
-    expect(childRole(explicitWorkerRole([{ role: 'architect' }, { role: 'executor' }]))).toBeUndefined();
-    expect(childRole(explicitWorkerRole([{ role: 'executor' }, {}]))).toBeUndefined();
+describe('start, recovery and scale-up connections of the role', () => {
+  it('start: the role reaches the child env, the persisted record and the protocol overlay', () => {
+    expect(runtimeSource).toMatch(/getModelWorkerEnv\([^;]*?process\.env, opts\.permissionRole,/);
+    expect(runtimeSource).toContain('? { permissionRole: prepared.permissionRole } : {})');
+    expect(runtimeSource).toContain('permission_role: preparedLaunches.get(wName)!.permissionRole');
+    expect(runtimeSource).toContain('readOnlyRole: isReadOnlyTeamWorker(prepared.agentType, prepared.permissionRole)');
   });
 
-  it('owned tasks that all name one role give that role as OMC_TEAM_ROLE', () => {
-    expect(childRole(explicitWorkerRole([{ role: 'executor' }, { role: 'executor' }]))).toBe('executor');
+  it('recovery: the role recorded on the worker reaches the child env', () => {
+    expect(runtimeSource).toMatch(
+      /getModelWorkerEnv\(\s*input\.teamName,\s*sagaInput\.workerName,\s*agentType,\s*withPrFlowEnv\(process\.env, recoveryConfig\?\.pr_flow_base_branch\),\s*worker\.permission_role,/,
+    );
+  });
+
+  it('scale-up: the role of the owned tasks reaches the child env, the persisted record and the protocol overlay', () => {
+    expect(scalingSource).toContain('const permissionRole = explicitWorkerRole(workerTasks);');
+    expect(scalingSource).toMatch(
+      /getModelWorkerEnv\(\s*sanitized,\s*workerName,\s*workerAgentType,\s*withPrFlowEnv\(env, config\.pr_flow_base_branch\),\s*permissionRole,/,
+    );
+    expect(scalingSource).toContain('readOnlyRole: isReadOnlyTeamWorker(workerAgentType, permissionRole)');
   });
 });
