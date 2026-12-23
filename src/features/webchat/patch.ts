@@ -16,10 +16,11 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicReplaceUserFileSync, atomicWriteFileSync, type UserFileSnapshot } from '../../lib/atomic-write.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
 import { type AdvisorInputLib, loadAdvisorInput } from './advisor-input.js';
-import { WebchatError } from './types.js';
+import { WEBCHAT_HEADER } from './pack.js';
+import { UNSAFE_PATH_CHARS, WebchatError } from './types.js';
 
 const FENCE = /^(`{3,})/;
-/** The text the package shows in place of a secret (redactPatterns in scripts/provider/lib/advisor-input.cjs). */
+/** The text the package shows in place of a secret (maskSecrets in scripts/provider/lib/advisor-input.cjs). */
 const MASK = '[REDACTED]';
 // A path line may hold valid file-name characters (spaces, route brackets and parentheses, non-ASCII); control characters,
 // the Windows-invalid characters and the path separator of another platform are not part of a path line here.
@@ -28,6 +29,17 @@ const BOM = '\uFEFF';
 const SEARCH_MARKER = '<<<<<<< SEARCH';
 const DIVIDER = '=======';
 const REPLACE_MARKER = '>>>>>>> REPLACE';
+const HEADER_FIRST_LINE = WEBCHAT_HEADER.split('\n')[0];
+// A heading, a list item or a quote is prose, never a path.
+const MARKDOWN_PREFIX = /^(?:#|>|[-+*]\s|\d+[.)]\s)/;
+// The prefix that a heading, a list item or a quote puts in front of a path line; emphasis marks may stand between the marker and its space (`**1.** a.ts`).
+const MARKDOWN_LEAD = /^(?:#+|>|[-+*]|\d+[.)])[`*]*\s+/;
+// A name with a space that ends in a file extension and has a directory in it (`docs/My Notes.md`, `Updated src/a.ts`). A URL is prose.
+const SPACED_PATH = /(?:^|\s)[^\s]*\/[^\n]*\.[A-Za-z][A-Za-z0-9]{0,9}$/;
+// A Windows 8.3 short name (GIT~1, PROGRA~1.TXT). The native realpath expands one that exists; one that does not cannot be checked.
+const SHORT_NAME = /~\d+(?:\.[^.]*)?$/;
+// Windows resolves with the native realpath, which expands 8.3 short names; the JS realpath keeps them.
+const NATIVE_REALPATH = process.platform === 'win32';
 
 export interface WebchatEdit {
   search: string;
@@ -43,12 +55,35 @@ export interface WebchatChange {
   action: 'create' | 'overwrite' | 'edit';
 }
 
+/** A fenced block that parseWebchatAnswer passed over because the line above its fence is not a path. */
+export interface SkippedBlock {
+  /** The 1-based line of the opening fence. */
+  line: number;
+  /** The line above the fence, masked, without control characters and cut to 80 characters; null when the fence is the first line. */
+  above: string | null;
+}
+
+const ABOVE_LIMIT = 80;
+
+/** True when root holds a regular file at candidate. */
+function isExistingFile(candidate: string, root: string | undefined): boolean {
+  if (root === undefined) return false;
+  try {
+    return statSync(join(root, candidate)).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * A path needs a directory part, an extension or a leading dot (a heading such as `Usage` is not one; a line that ends with a period, such as
  * `Example.` or `...`, is prose). A bare name such as `Makefile` is a path only when that file exists in the repository.
  */
 function isPathCandidate(candidate: string, root: string | undefined): boolean {
-  if (!PATH_LINE.test(candidate) || candidate.endsWith('.')) return false;
+  if (!PATH_LINE.test(candidate) || UNSAFE_PATH_CHARS.test(candidate) || candidate.endsWith('.')) return false;
+  if (MARKDOWN_PREFIX.test(candidate)) return false;
+  // A sentence or a heading with spaces (`Usage (macOS/Linux)`, `Updated src/a.ts`) is a path only when that file already exists.
+  if (/\s/.test(candidate)) return isExistingFile(candidate, root);
   if (candidate.includes('/')) return true;
   if (/\.[A-Za-z0-9_-]+$/.test(candidate) || /^\.[A-Za-z0-9_-]/.test(candidate)) return true;
   if (root === undefined) return false;
@@ -59,11 +94,41 @@ function isPathCandidate(candidate: string, root: string | undefined): boolean {
   }
 }
 
-/** The path on the line directly above index, or null when that line is not a path. */
+/**
+ * The name a line carries once the decoration around a path is removed: a markdown prefix, emphasis marks, a trailing colon, comma or
+ * semicolon and a note in parentheses (`### src/b.ts (new file)`, `**src/b.ts** (updated)`, `src/b.ts (new):`).
+ */
+function pathName(line: string): string {
+  let name = line.trim();
+  for (;;) {
+    const next = name
+      .replace(/[`*:,;\s]+$/, '')
+      .replace(/^[`*]+/, '')
+      .replace(MARKDOWN_LEAD, '')
+      .replace(/\s*\([^()]*\)$/, '')
+      .trim();
+    if (next === name) return name;
+    name = next;
+  }
+}
+
+/**
+ * The path on the line directly above index, or null when that line is not a bare path. A line whose name is a path once its decoration (a heading,
+ * a list marker, a quote, a note in parentheses, a trailing colon or emphasis) is removed refuses the answer: that path cannot be taken. Any other
+ * line, such as a label (`File: a.ts`), a sentence around a name or an unknown name with a space, returns null; the caller lists the block as skipped.
+ */
 function pathAbove(lines: string[], index: number, root: string | undefined): string | null {
   if (index === 0) return null;
-  const candidate = lines[index - 1].trim().replace(/^[`*]+|[`*]+$/g, '');
-  return isPathCandidate(candidate, root) ? candidate : null;
+  const raw = lines[index - 1].trim();
+  const line = raw.replace(/^[`*]+|[`*]+$/g, '');
+  if (isPathCandidate(line, root)) return line;
+  const named = pathName(raw);
+  if (!UNSAFE_PATH_CHARS.test(named) && !named.includes('://') && (isPathCandidate(named, root) || SPACED_PATH.test(named))) {
+    throw new WebchatError(
+      `line ${index} ("${raw}") reads as a file path but is not a bare path line, so the answer is refused: put only the path on the line above the fence (no heading, list marker, note, colon or sentence) and ask again`,
+    );
+  }
+  return null;
 }
 
 function joinSection(lines: string[]): string {
@@ -85,6 +150,9 @@ function parseSection(lines: string[], start: number): { edit: WebchatEdit; next
   if (divider < 0) throw new WebchatError(`line ${start + 1}: the SEARCH section has no ${DIVIDER} line`);
   const end = findMarker(lines, divider + 1, REPLACE_MARKER);
   if (end < 0) throw new WebchatError(`line ${start + 1}: the SEARCH section is not closed by ${REPLACE_MARKER}`);
+  if (lines.slice(start + 1, end).filter((line) => line.trim() === DIVIDER).length > 1) {
+    throw new WebchatError(`line ${start + 1}: more than one ${DIVIDER} line between SEARCH and REPLACE; the section is ambiguous`);
+  }
   const search = joinSection(lines.slice(start + 1, divider));
   if (search === '') throw new WebchatError(`line ${start + 1}: the SEARCH text is empty`);
   return { edit: { search, replace: joinSection(lines.slice(divider + 1, end)) }, next: end + 1 };
@@ -135,14 +203,27 @@ function unbalancedFence(body: string[]): boolean {
 
 /**
  * A whole-file block closed at a bare fence line that holds a fence of its own: the lines after the close, up to the next fence, belong to
- * the file's text rather than to the answer. When the next fence has no path line above it, the block is ambiguous and is refused.
+ * the file's text rather than to the answer. The next fence starts a block only when it is bare and at least as long as the opener (a shorter
+ * one or one with a language is prose), and its path line sits directly under a blank line that comes after the close. Otherwise the block is
+ * ambiguous and is refused. A Markdown file closed by a three-backtick fence is refused whenever a bare fence follows: the file needs four.
  */
-function refuseAmbiguousClose(lines: string[], close: number, path: string, root: string | undefined): void {
-  for (let j = close + 1; j < lines.length && lines[j].trim() !== ''; j++) {
-    if (!FENCE.test(lines[j].trim())) continue;
-    if (pathAbove(lines, j, root) === null) {
+function refuseAmbiguousClose(lines: string[], close: number, ticks: number, path: string, root: string | undefined): void {
+  // Blank lines do not end the scan: the file's text can hold them before its next fence.
+  for (let j = close + 1; j < lines.length; j++) {
+    const trimmed = lines[j].trim();
+    if (!FENCE.test(trimmed)) continue;
+    if (!/^`+$/.test(trimmed) || trimmed.length < ticks) return;
+    if (ticks === 3 && /\.mdx?$/i.test(path)) {
       throw new WebchatError(
-        `line ${close + 1}: the block for ${path} is ambiguous: a code fence follows it with no path line (use a longer outer fence for a file that holds fences)`,
+        `line ${close + 1}: the block for ${path} is ambiguous: the bare code fence at line ${j + 1} follows a three-backtick close; open the Markdown file with a four-backtick fence and ask again (the file may hold fences of its own)`,
+      );
+    }
+    // The path line of the next block must sit directly under a blank line that comes after the close: text that runs straight into the
+    // path line belongs to the file.
+    const blankAbove = j - 2 > close && lines[j - 2].trim() === '';
+    if (!blankAbove || pathAbove(lines, j, root) === null) {
+      throw new WebchatError(
+        `line ${close + 1}: the block for ${path} is ambiguous: the bare code fence at line ${j + 1} would start another block, but the line above it is not a path line set off by a blank line after the close (use a longer outer fence for a file that holds fences, or leave a blank line above the next path line)`,
       );
     }
     return;
@@ -165,13 +246,17 @@ function blockFromBody(path: string, body: string[], openedAt: number): WebchatB
 }
 
 /**
- * Reads every block of an answer. A fenced block with no path line above it is prose
- * and is skipped; a block that cannot be read (a fence never closed, a broken section)
+ * Reads every block of an answer. A fenced block with no path line above it is prose:
+ * it is not a block, and it is listed in `skipped`. A block that cannot be read (a fence never closed, a broken section)
  * is a WebchatError, so a cut-off answer changes nothing. `root` lets a bare file name
  * (such as Makefile) count as a path when that file exists.
  */
-export function parseWebchatBlocks(text: string, options: { root?: string } = {}): WebchatBlock[] {
+export function parseWebchatAnswer(text: string, options: { root?: string } = {}): { blocks: WebchatBlock[]; skipped: SkippedBlock[] } {
   const { root } = options;
+  const skipped: SkippedBlock[] = [];
+  if (text.trimStart().startsWith(HEADER_FIRST_LINE)) {
+    throw new WebchatError('the text is the context package itself, not an answer');
+  }
   const lines = text.split(/\r?\n/);
   const blocks: WebchatBlock[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -183,10 +268,12 @@ export function parseWebchatBlocks(text: string, options: { root?: string } = {}
       const path = pathAbove(lines, i, root);
       if (path !== null) {
         const block = blockFromBody(path, body, i + 1);
-        if (block.kind === 'file') refuseAmbiguousClose(lines, close, path, root);
+        if (block.kind === 'file') refuseAmbiguousClose(lines, close, fence[1].length, path, root);
         blocks.push(block);
       } else if (body.some((line) => line.trim() === SEARCH_MARKER)) {
         throw new WebchatError(`line ${i + 1}: SEARCH/REPLACE sections without a path line above the fence`);
+      } else {
+        skipped.push(skippedBlock(lines, i));
       }
       i = close;
     } else if (trimmed === SEARCH_MARKER) {
@@ -197,7 +284,30 @@ export function parseWebchatBlocks(text: string, options: { root?: string } = {}
       i = parsed.next - 1;
     }
   }
-  return blocks;
+  return { blocks, skipped };
+}
+
+/** The blocks of an answer, without the skipped list; see parseWebchatAnswer. */
+export function parseWebchatBlocks(text: string, options: { root?: string } = {}): WebchatBlock[] {
+  return parseWebchatAnswer(text, options).blocks;
+}
+
+/** The warning that names a skipped block: its line and the line above it. */
+export function skippedMessage(skip: SkippedBlock): string {
+  return skip.above === null
+    ? `line ${skip.line}: block skipped, there is no line above the fence to name a path`
+    : `line ${skip.line}: block skipped, the line above is not a path: "${skip.above}"`;
+}
+
+/** The skipped block of the fence at index: the line above it is masked as the package masks secrets, then stripped of control characters and cut. */
+function skippedBlock(lines: string[], index: number): SkippedBlock {
+  if (index === 0) return { line: 1, above: null };
+  const masked = loadAdvisorInput()
+    .maskSecrets(lines[index - 1])
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
+    .trim();
+  const chars = Array.from(masked);
+  return { line: index + 1, above: chars.length > ABOVE_LIMIT ? `${chars.slice(0, ABOVE_LIMIT).join('')}...` : masked };
 }
 
 function refuse(path: string, reason: string): WebchatError {
@@ -229,13 +339,20 @@ function checkedTarget(root: string, realRoot: string, path: string): string {
   const refusal = loadAdvisorInput().writeRefusal(path, parts.join('/'));
   if (refusal !== null) throw refuse(path, refusal);
   let current = root;
+  let missing = false;
   for (const part of parts) {
     current = join(current, part);
-    const stats = lstatOrNull(current);
-    if (stats === null) break;
+    const stats = missing ? null : lstatOrNull(current);
+    if (stats === null) {
+      // Below the first missing name there is nothing to expand, so a short name that does not exist cannot be checked.
+      missing = true;
+      if (SHORT_NAME.test(part)) throw refuse(path, 'a Windows short name (8.3) that does not exist cannot be checked');
+      continue;
+    }
     if (stats.isSymbolicLink()) throw refuse(path, 'symbolic links are not followed');
   }
-  const realRel = relative(realRoot, safeRealpath(absolute, { strict: true }));
+  // The native realpath expands the 8.3 short names of an existing path (GIT~1 is .git on Windows); the JS one keeps them.
+  const realRel = relative(realRoot, safeRealpath(absolute, { strict: true, native: NATIVE_REALPATH }));
   if (realRel === '..' || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) {
     throw refuse(path, 'it resolves outside the repository');
   }
@@ -302,9 +419,13 @@ interface PlannedFile {
  * edit that names only text the package showed is not affected.
  */
 function refuseMaskedWrite(file: PlannedFile, lib: AdvisorInputLib): void {
-  if (file.content === null || !file.current.exists) return;
+  if (file.content === null) return;
+  if (!file.current.exists) {
+    if (file.content.includes(MASK)) throw refuse(file.path, `the answer writes the placeholder ${MASK} into a new file`);
+    return;
+  }
   const before = file.current.content ?? '';
-  if (file.wholeFile && lib.redactPatterns(before) !== before) {
+  if (file.wholeFile && lib.maskSecrets(before) !== before) {
     throw refuse(file.path, 'the file holds a secret that the package shows masked; a whole-file answer would lose it, so change it with SEARCH/REPLACE');
   }
   if (file.content.includes(MASK) && !before.includes(MASK)) {
@@ -322,20 +443,33 @@ function eolOf(text: string): '\r\n' | '\n' {
 /** The text with every line ending set to eol. */
 const withEol = (text: string, eol: string): string => text.replace(/\r?\n/g, eol);
 
+/** The offsets where search occurs in content as whole lines: the match starts at a line start and ends at a line end. */
+function lineMatches(content: string, search: string): number[] {
+  const found: number[] = [];
+  for (let at = content.indexOf(search); at >= 0; at = content.indexOf(search, at + 1)) {
+    const end = at + search.length;
+    // A first line that starts with the byte order mark (readCurrent keeps it) starts at offset 1.
+    const startsLine = at === 0 || content[at - 1] === '\n' || (at === 1 && content[0] === BOM);
+    const endsLine = search.endsWith('\n') || end === content.length || content[end] === '\n' || content[end] === '\r';
+    if (startsLine && endsLine) found.push(at);
+  }
+  return found;
+}
+
 function applyEdit(content: string, edit: WebchatEdit, path: string): string {
   const eol = eolOf(content);
   let search = withEol(edit.search, eol);
   let replace = withEol(edit.replace, eol);
   // A file with no final newline ends in its last line: a SEARCH that ends the file matches there without the newline its section adds.
-  if (!content.includes(search) && search.endsWith(eol) && content.endsWith(search.slice(0, -eol.length))) {
+  let hits = lineMatches(content, search);
+  if (hits.length === 0 && search.endsWith(eol) && content.endsWith(search.slice(0, -eol.length))) {
     search = search.slice(0, -eol.length);
     if (replace.endsWith(eol)) replace = replace.slice(0, -eol.length);
+    hits = lineMatches(content, search);
   }
-  const first = content.indexOf(search);
-  if (first < 0) throw new WebchatError(`${path}: the SEARCH text is not in the file`);
-  if (content.indexOf(search, first + 1) >= 0) {
-    throw new WebchatError(`${path}: the SEARCH text occurs more than once; it must occur exactly once`);
-  }
+  if (hits.length === 0) throw new WebchatError(`${path}: the SEARCH text is not in the file (as whole lines)`);
+  if (hits.length > 1) throw new WebchatError(`${path}: the SEARCH text occurs more than once; it must occur exactly once`);
+  const first = hits[0];
   return content.slice(0, first) + replace + content.slice(first + search.length);
 }
 
@@ -361,7 +495,7 @@ function rollBack(written: PlannedFile[]): string[] {
  * Nothing is written when any block fails: the checks run on the text in memory first.
  */
 export function applyWebchatBlocks(root: string, blocks: WebchatBlock[], options: { dryRun: boolean }): WebchatChange[] {
-  const realRoot = safeRealpath(root, { strict: true });
+  const realRoot = safeRealpath(root, { strict: true, native: NATIVE_REALPATH });
   const planned = new Map<string, PlannedFile>();
   for (const block of blocks) {
     const target = checkedTarget(root, realRoot, block.path);

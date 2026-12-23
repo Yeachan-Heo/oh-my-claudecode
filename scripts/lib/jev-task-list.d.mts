@@ -86,10 +86,11 @@ export interface JournalRecord {
 export interface JournalRead {
   truncated: boolean;
   since: number;
-  floor: number;
+  /** The oldest number on disk; null when the records were read in order without a listing. */
+  floor: number | null;
   head: number;
   records: JournalRecord[];
-  /** The number of a listed record that cannot be read, after the returned records: the batch stops before it. */
+  /** The number of a listed record that cannot be read, or a number missing at or below head: after the returned records the batch stops before it. */
   hole?: number;
 }
 
