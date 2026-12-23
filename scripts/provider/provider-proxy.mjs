@@ -2292,7 +2292,7 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
 // What the server serves: the model id, wireApi and tool shim switch of each tier of the profile and of the fallback profile, and the router settings. A
-// running server keeps what it started with; `start` compares it (see alreadyRunning) and replaces it for another target, another wire API or another model id of a translated tier. The health document carries it as `settings`.
+// running server keeps what it started with; `start` compares it (see alreadyRunning) and replaces it for another target, another wire API, another model id of a translated tier or another tool shim switch. The health document carries it as `settings`.
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
 // A tier with the tool shim on adds a field, so switching the shim on or off changes the value and `start` replaces the server.
 const tiersOf = (models) => TIER_ORDER.map((tier) => {
@@ -2330,6 +2330,10 @@ const wireApisDiffer = (running, wanted) => tierWireApisOf(running.models) !== t
 const translatedIdsOf = (tiers) => JSON.stringify(tiers?.filter((tier) => tier[1] !== 'anthropic').map((tier) => tier[0]) ?? null);
 const translatedIdsDiffer = (running, wanted) => translatedIdsOf(running.models) !== translatedIdsOf(wanted.models)
   || Boolean(running.fallback && wanted.fallback && translatedIdsOf(running.fallback) !== translatedIdsOf(wanted.fallback));
+// The tool shim switch of each tier of a settings part: a tier with the shim on carries the 'toolShim' field (see tiersOf).
+const toolShimsOf = (tiers) => JSON.stringify(tiers?.map((tier) => tier[2] === 'toolShim') ?? null);
+const toolShimsDiffer = (running, wanted) => toolShimsOf(running.models) !== toolShimsOf(wanted.models)
+  || Boolean(running.fallback && wanted.fallback && toolShimsOf(running.fallback) !== toolShimsOf(wanted.fallback));
 // True when the profile or the fallback profile translates a tier.
 const translatesOf = (opts) => wire.usesTranslation(opts.profile ? opts.profile.models : null) || wire.usesTranslation(opts.fallbackModels);
 
@@ -2358,7 +2362,7 @@ export async function commandStart(opts, env) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
-  // A running server on another target, with other wire APIs or with other ids of a translated tier is replaced. The wire APIs and the
+  // A running server on another target, with other wire APIs, other ids of a translated tier or another tool shim switch is replaced. The wire APIs and the
   // translated ids of the fallback profile count only when the running server and this start both have one. A server that reports no
   // settings is replaced when this start translates. Any other difference (router, ids of an anthropic tier, or a fallback profile that
   // appears, disappears or breaks) keeps the server with a warning: stopping it would cut the sessions that use it.
@@ -2373,7 +2377,7 @@ export async function commandStart(opts, env) {
     if (health && health.settings !== settingsOf(opts)) {
       const running = parsedSettingsOf(health);
       const wanted = settingsObjectOf(opts);
-      if (running && wireApisDiffer(running, wanted)) return replaceServer(state, 'other wire APIs');
+      if (running && (wireApisDiffer(running, wanted) || toolShimsDiffer(running, wanted))) return replaceServer(state, 'other wire APIs or another tool shim switch');
       if (running ? translatedIdsDiffer(running, wanted) : translatesOf(opts)) {
         return replaceServer(state, running ? 'other model ids of a translated tier' : 'settings it does not report while the profile translates');
       }

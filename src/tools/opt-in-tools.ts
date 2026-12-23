@@ -58,7 +58,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts a coding agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes via Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot, fork, release worktrees.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot, fork, destroy, release, list.',
   [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends protected effects.',
   [TOOL_CATEGORIES.CUSTOM]: 'custom: user-defined tools.',
   [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read reads docx/xlsx/pptx.',

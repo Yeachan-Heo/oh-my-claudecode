@@ -1882,6 +1882,72 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   });
 
+  it('tool shim: a provider error answer without a stream keeps its message, and an overflow keeps its capability token', async () => {
+    let answer = { error: { message: 'boom' } };
+    const fake = await fakeProvider((rec, res) => json(res, 200, { id: 'c-e', ...answer }));
+    const c = newCase('shim-error', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const failed = await post(port, '/v1/messages', shimUser);
+      expect(failed.status).toBe(502);
+      expect(failed.json()).toEqual({ type: 'error', error: { type: 'api_error', message: 'boom' } });
+      answer = { error: { code: 'context_length_exceeded', message: 'too long' } };
+      const overflow = await post(port, '/v1/messages', shimUser);
+      expect(overflow.status).toBe(400);
+      expect(overflow.json()).toEqual({ type: 'error', error: { type: 'invalid_request_error', message: 'capability_rejected: prompt_too_long. too long' } });
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim: a server tool such as web_search is refused with 400 in shim mode too, and no provider request is made', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const c = newCase('shim-server-tool', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 8 }];
+      const reply = await post(port, '/v1/messages', { ...shimUser, tools });
+      expect(reply.status).toBe(400);
+      expect(reply.text).toContain('web_search');
+      expect(fake.requests).toHaveLength(0);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim switch in the fallback profile: a running server is replaced when the switch changes, both ways', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
+    const fallbackModels = {
+      opus: { id: 'backup-chat', wireApi: 'chat-completions', toolShim: true },
+      sonnet: { id: 'backup-chat', wireApi: 'chat-completions' },
+      haiku: { id: 'backup-chat', wireApi: 'chat-completions' },
+    };
+    const c = newCase('shim-switch-fallback', { pool: true, fallback: { baseUrl: fake.url, models: fallbackModels } });
+    const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
+      '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    try {
+      const off = await run(args, c.env);
+      expect(off.code, off.err).toBe(0);
+      const offPid = pid();
+      const on = await run(args, { ...c.env, OMC_PROVIDER_TOOL_SHIM: '1' });
+      expect(on.code, on.err).toBe(0);
+      expect(on.out).not.toContain('already running');
+      expect(on.err).not.toContain('it is kept');
+      expect(pid()).not.toBe(offPid);
+      const onPid = pid();
+      const back = await run(args, c.env);
+      expect(back.code, back.err).toBe(0);
+      expect(back.out).not.toContain('already running');
+      expect(back.err).not.toContain('it is kept');
+      expect(pid()).not.toBe(onPid);
+    } finally {
+      await run(['stop', '--state-dir', c.stateDir], c.env);
+    }
+  }, 60000);
+
   it('tool shim on a model whose wireApi is anthropic is refused with the name of the field', async () => {
     const c = newCase('shim-anthropic', { models: { ...PLAIN, haiku: { id: 'plain-model', toolShim: true } } });
     const result = await run(['start', '--profile', 'acme', '--upstream', 'http://127.0.0.1:9', '--state-dir', c.stateDir, '--port', '0'], c.env);

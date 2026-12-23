@@ -124,11 +124,16 @@ function imageUrl(block) {
   throw new WireError('image source is neither base64 nor url');
 }
 
-function toolDefinition(tool) {
-  // Only custom tools reach the provider. A server tool (web_search, ...) would become a function the provider cannot run.
+// Only custom tools reach the provider. A server tool (web_search, ...) would become a function the provider cannot run.
+// The same check runs with and without the tool shim, so a server tool is refused the same way in both.
+function checkCustomTool(tool) {
   if (typeof tool.type === 'string' && tool.type !== 'custom') {
     throw new WireError(`tool "${tool.name}" is a server tool (${tool.type}) and cannot be translated`);
   }
+}
+
+function toolDefinition(tool) {
+  checkCustomTool(tool);
   const definition = {
     name: tool.name,
     parameters: isObject(tool.input_schema) ? tool.input_schema : { type: 'object', properties: {} },
@@ -307,6 +312,7 @@ const offersCalls = (body) => callableTools(body).length > 0;
 
 // The request body for a model that runs the tool shim: no tools, and the tool prompt in the system text.
 function shimRequest(body) {
+  if (Array.isArray(body.tools)) body.tools.filter(isObject).forEach(checkCustomTool);
   const tools = callableTools(body);
   const parts = [systemText(body.system), tools.length > 0 ? textShim.toolShimPrompt(tools, body.tool_choice) : ''].filter((part) => part !== '');
   return { ...body, system: parts.join('\n\n'), messages: shimMessages(body.messages ?? []), tools: undefined, tool_choice: undefined };
@@ -421,6 +427,8 @@ function shimMessage(message, ids) {
 // options.toolShim: the answer text may hold calls of the tool shim (see tool-shim.cjs).
 function toAnthropicResponse(wireApi, json, model, ids, { toolShim = false } = {}) {
   if (!isObject(json)) throw new WireError('upstream answer is not a JSON object', 502);
+  const failure = answerFailure(json);
+  if (failure) throw failure;
   const message = wireApi === 'responses' ? responsesToAnthropic(json, model, ids) : chatToAnthropic(json, model, ids);
   return toolShim ? shimMessage(message, ids) : message;
 }
