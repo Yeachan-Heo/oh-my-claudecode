@@ -22,10 +22,11 @@ import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { telegramTools } from './telegram-tools.js';
+import { remoteTools } from './remote-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
-import { telegramTools } from './telegram-tools.js';
-import { sqliteTools } from './sqlite-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
@@ -36,21 +37,22 @@ export type OptInEnv = Record<string, string | undefined>;
 
 /** One short line per opt-in group, shown in the server instructions while the group is enabled. */
 const GROUP_INSTRUCTIONS: Record<string, string> = {
-  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite databases read-only.',
+  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite, read-only.',
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders diagrams.',
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists, reads zip files.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, conflict_resolve.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs and diffs.',
-  [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a file to chat.',
-  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries the code index.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs, diffs.',
+  [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a file.',
+  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_exec, research_complete, research_ledger.',
-  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
+  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a host.',
+  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task runs a task on another host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image makes, edits images.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits a JSON, YAML or Markdown value.',
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local database.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts an external coding agent.',
-  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts a coding agent.',
+  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open reads a binary with Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete.',
   [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot, fork, destroy, release, list worktrees.',
   [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends a protected effect.',
@@ -123,6 +125,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(imageTools, TOOL_CATEGORIES.IMAGE)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.REMOTE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(remoteTools as unknown as ToolDef[], TOOL_CATEGORIES.REMOTE)
       : []),
   ];
 }
