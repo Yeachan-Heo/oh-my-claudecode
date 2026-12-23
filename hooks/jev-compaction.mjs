@@ -1101,7 +1101,11 @@ async function hookJevProfile($, env) {
     const home = profileEnv.OS === 'Windows_NT' ? profileEnv.USERPROFILE || profileEnv.HOME : profileEnv.HOME;
     const primaryEnv = { ...profileEnv, OMC_JEV_ENDPOINT: chosen.endpoint, TYPESAFE_API_KEY: chosen.key ?? '' };
     const shared = await sharedSettings(primaryEnv, chosen.endpoint, home);
-    if (await readSharedBreaker($, shared, Date.now())) chosen = resolveJevProfile(profileEnv, text, true);
+    if (await readSharedBreaker($, shared, Date.now())) {
+      const fallbackChosen = resolveJevProfile(profileEnv, text, true);
+      // A fallback with no key is not taken (as selectJevProfile): the primary stays, and its open breaker holds the requests back.
+      if (fallbackChosen.reason || fallbackChosen.key || isLoopbackJevEndpoint(fallbackChosen.endpoint)) chosen = fallbackChosen;
+    }
   }
   // A profile that cannot be used turns Jev off (the same as jevEnvWithProfile in scripts/lib/jev-profile.mjs).
   if (chosen.reason) return { OMC_JEV: 'off', TYPESAFE_API_KEY: '' };
@@ -1235,8 +1239,10 @@ export async function readConfig($) {
     }
   }
   // The endpoint profile (OMC_JEV_ENDPOINT_PROFILE, OMC_JEV_FALLBACK_PROFILE) replaces the address, model and key before the mode is read.
-  // With Jev off it is not read at all: no registry file and no shared breaker.
-  if (activation !== 'off') Object.assign(env, await hookJevProfile($, env));
+  // With Jev off it is not read at all: no registry file and no shared breaker. The mode is read after the settings' fill, so an off from the
+  // settings counts too; an unset or blank OMC_JEV is off (pointMode), so it is not read either.
+  const filledMode = String(env.OMC_JEV ?? '').trim();
+  if (filledMode && filledMode !== 'off') Object.assign(env, await hookJevProfile($, env));
   // Short-circuit: if mode is 'off' after filling from settings, don't read the other settings.
   const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT, String(env.OMC_JEV_SESSION_STRICT ?? '').trim() === '1');
   // Every other variable that is a gap (the options of the stages, the breaker and the shared request limit) is read from the settings too, also when

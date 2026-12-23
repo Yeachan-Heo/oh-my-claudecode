@@ -97,7 +97,9 @@ export function jevRegistryText(env) {
 export function selectJevProfile(env, registryText) {
   const primary = resolveJevProfile(env, registryText, false);
   if (!nonEmpty(env.OMC_JEV_FALLBACK_PROFILE) || !primaryBreakerOpen(env, primary)) return primary;
-  return resolveJevProfile(env, registryText, true);
+  const fallback = resolveJevProfile(env, registryText, true);
+  // A fallback with no key is not taken: the primary stays, and its open breaker holds the requests back with the pause notice.
+  return fallback.reason || jevSelectionUsable(fallback) ? fallback : primary;
 }
 
 // The shared breaker of the primary endpoint and key (lib/jev-breaker.mjs): open while a recorded state is not yet over.
