@@ -47,7 +47,10 @@ export class ChatObserver {
   private readonly collector: WindowCollector;
   private readonly queue: WindowQueue;
   private readonly clock: () => number;
-  /** The latest time the observer was given. The queue is timed on it, so a replay and a live run use one clock. */
+  /**
+   * The latest time the observer was given by a live event or a tick. The live queue is timed on it. A history read does
+   * not move it: its event times can be far in the past.
+   */
   private lastSeen: number;
   private pumping = false;
   private idleWaiters: Array<() => void> = [];
@@ -69,7 +72,8 @@ export class ChatObserver {
 
   /** Add one event, after the direct-chat and chat-list filters. A chat without a known name is not written. */
   accept(event: ChatEvent, now: number = this.clock(), run: RunOptions = {}): void {
-    this.lastSeen = now;
+    const delivery = this.deliveryOf(run);
+    this.moveLastSeen(now, delivery);
     if (event.direct && !this.options.includeDirect) return;
     if (!event.chatName) {
       this.options.log(`${this.options.sourceId}: skipped a chat with no known name`);
@@ -77,7 +81,6 @@ export class ChatObserver {
     }
     if (this.options.onlyChats.length > 0 && !this.options.onlyChats.includes(event.chatId)) return;
     const key = windowKey(event);
-    const delivery = this.deliveryOf(run);
     // A live event that finds no open window starts a live window, even where a history window was closed by an unsend.
     if (!delivery.replay && !this.collector.isOpen(key)) this.historyKeys.delete(key);
     // A window a history event opens stays a history read until it is handed over, also when a live tick closes it.
@@ -96,8 +99,9 @@ export class ChatObserver {
    * uses this, so an event from one thread does not close the window of its channel.
    */
   tickKey(key: string, now: number, run: RunOptions = {}): void {
-    this.lastSeen = now;
-    this.enqueue(this.collector.tickKey(key, now), now, this.deliveryOf(run));
+    const delivery = this.deliveryOf(run);
+    this.moveLastSeen(now, delivery);
+    this.enqueue(this.collector.tickKey(key, now), now, delivery);
   }
 
   /**
@@ -122,6 +126,10 @@ export class ChatObserver {
         this.idleWaiters.push(resolve);
       });
     }
+  }
+
+  private moveLastSeen(now: number, delivery: Delivery): void {
+    if (!delivery.replay) this.lastSeen = now;
   }
 
   private deliveryOf(run: RunOptions): Delivery {

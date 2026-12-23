@@ -214,6 +214,41 @@ describe('live windows and history reads share the queue', () => {
   });
 });
 
+describe('a history read does not move the live clock', () => {
+  it('retries a live window with the time it was queued at, not with the time of a history event', async () => {
+    let now = T0;
+    const written: string[] = [];
+    let failed = false;
+    const observer: ChatObserver = new ChatObserver({
+      sourceId: 'slack',
+      windows: { ...DEFAULT_WINDOW_OPTIONS, maxLines: 1 },
+      includeDirect: false,
+      onlyChats: [],
+      now: () => now,
+      log: () => {},
+      retryBaseMs: 1,
+      wait: async ms => {
+        // The retry waits on the clock, and the timer moves the observer's clock along with it.
+        now += ms;
+        observer.tick(now);
+      },
+      handle: async window => {
+        if (window.chatId === 'chat-a' && !failed) {
+          failed = true;
+          throw new Error('model unreachable');
+        }
+        written.push(window.lines[0].text);
+      },
+    });
+    observer.accept(event({ id: 'a1', ts: T0, chatId: 'chat-a', chatName: 'Live', text: 'live a' }), T0);
+    // A history event from a day earlier arrives while the live window waits for its retry.
+    const day = 24 * 60 * 60_000;
+    observer.accept(event({ id: 'b1', ts: T0 - day, chatId: 'chat-b', chatName: 'Backlog', text: 'history b' }), T0 - day, { replay: true });
+    await observer.settle();
+    expect(written.sort()).toEqual(['history b', 'live a']);
+  });
+});
+
 describe('model extraction', () => {
   it('sends the window with the secret masked and asks for a single answer', async () => {
     const prompts: string[] = [];
