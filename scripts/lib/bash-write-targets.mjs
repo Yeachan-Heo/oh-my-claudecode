@@ -523,8 +523,8 @@ function extraCommand(name, args) {
       else { skipping = false; members.push(a); }
     }
     if (!dirs.length && typeof scanCwd === 'string') dirs.push(scanCwd); // without -d the members go to the directory of the session
-    if (activeJudge.namesEntries) return null; // the claim judge claims no directory of an extraction: the file names are not read
-    for (const value of dirs) { const f = hit(changedIn(value)); if (f) return f; }
+    // the claim judge claims no directory of an extraction, only the named members below
+    if (!activeJudge.namesEntries) for (const value of dirs) { const f = hit(changedIn(value)); if (f) return f; }
     return takeEach(name, archiveTargets(dirs.map((d) => (d.startsWith('/') || typeof scanCwd !== 'string' ? d : posix.join(scanCwd, d))).filter((d) => d.startsWith('/')).map((d) => posix.normalize(d)), shorts.includes('j') ? [] : members)); // -j drops the directories of the members
   }
   if (name === 'awk' || name === 'gawk') { // -i inplace, --include=inplace: the gawk extension that rewrites the files
@@ -547,19 +547,30 @@ const shellOf = (text, depth) => {
 
 // The commands whose first operand is a mode (chmod, chattr) or an owner or group (chown, chgrp), not a file, unless --reference is given.
 const MODE_OPERAND = new Set(['chattr', 'chmod', 'chown', 'chgrp']);
+// The long options of rsync that take their value as the next word (the claim judge reads no value as a file).
+const RSYNC_VALUE_LONG = new Set(['--address', '--backup-dir', '--block-size', '--bwlimit', '--chmod', '--chown', '--compare-dest', '--contimeout', '--copy-dest', '--debug', '--early-input', '--exclude', '--exclude-from', '--files-from', '--filter', '--groupmap', '--include', '--include-from', '--info', '--iconv', '--link-dest', '--log-file', '--log-file-format', '--max-delete', '--max-size', '--min-size', '--modify-window', '--only-write-batch', '--out-format', '--outbuf', '--partial-dir', '--password-file', '--port', '--protocol', '--read-batch', '--remote-option', '--rsh', '--rsync-path', '--skip-compress', '--sockopts', '--stop-after', '--stop-at', '--suffix', '--temp-dir', '--timeout', '--usermap', '--write-batch']);
 
 // The claim judge (namesEntries) names the file that a copy, move, link or install writes into a directory: the base name of each source.
 // A target is entered when the command gave it as a directory option, with a trailing slash, or when it is an existing directory. A source
 // that ends with a slash under rsync (which copies its contents) or holds an unread word names no file, so no claim is taken for it.
-function intoTarget(target, resolved, sources, fromDirOption, keepSlash) {
-  if (!(fromDirOption || target.endsWith('/') || activeJudge.isDirectory(resolved))) return [resolved];
+function intoTarget(target, resolved, sources, fromDirOption, keepSlash, replaces) {
+  if (replaces || !(fromDirOption || target.endsWith('/') || activeJudge.isDirectory(resolved))) return [resolved]; // -T and ln -n replace the target itself
   const names = [];
   for (const source of sources) {
-    if (typeof source !== 'string' || source === '' || source.includes('\u0000') || (keepSlash && source.endsWith('/'))) continue;
+    if (typeof source !== 'string' || source === '' || (keepSlash && source.endsWith('/'))) continue;
     const base = posix.basename(source.replace(/\/+$/, ''));
-    if (base !== '' && base !== '.' && base !== '..') names.push(posix.join(resolved, base));
+    if (base === '' || base === '.' || base === '..' || base.includes('\u0000')) continue; // an expansion in the name leaves no name to claim
+    if (sourceIsDirectory(source)) continue; // a directory is copied; no record is made for it
+    names.push(posix.join(resolved, base));
   }
   return names;
+}
+
+// Whether a source is a directory on disk. A source with an expansion is not resolved, and a relative one needs the directory of the walk.
+function sourceIsDirectory(source) {
+  if (source.includes('\u0000')) return false;
+  if (source.startsWith('/')) return activeJudge.isDirectory(source);
+  return typeof scanCwd === 'string' && activeJudge.isDirectory(posix.join(scanCwd, source));
 }
 
 // A finding { what, path } when the command `name args` changes a path under /dev; fed: scripts fed to it on stdin.
@@ -602,16 +613,19 @@ function writeCommand(name, args, fed, depth) {
       if (moved) return moved;
       for (const t of targets) {
         const d = changedIn(t, entered, true);
-        for (const p of d ? intoTarget(t, d, sources, dirs.includes(t), false) : []) { const f = hit(p); if (f) return f; }
+        for (const p of d ? intoTarget(t, d, sources, dirs.includes(t), false, noTargetDir(shorts, longs)) : []) { const f = hit(p); if (f) return f; }
       }
       return null;
     }
     return hit(firstChanged(sources, false) ?? targets.map((t) => changedIn(t, entered, true)).find(Boolean)); // a source link is moved itself, a target link to a directory is entered
   }
   if (name === 'cp' || name === 'install' || name === 'ln' || name === 'link' || name === 'rsync') {
-    // rsync has no target directory option (-t is --times there), so no option of it takes a value here.
-    const valueLetters = name === 'rsync' ? '' : `tS${name === 'install' ? 'mog' : ''}`;
-    const { shorts, longs, operands, values } = parseGetopt(args, valueLetters, (n) => name !== 'rsync' && (isTargetDirOption(n) || longIs(n, '--suffix', 4)));
+    // rsync: -e, -f, -B, -M and -T take a value (-t is --times there, so it names no target directory).
+    const valueLetters = name === 'rsync' ? 'efBMT' : `tS${name === 'install' ? 'mog' : ''}`;
+    const takesLong = (n) => (name === 'rsync'
+      ? RSYNC_VALUE_LONG.has(n)
+      : isTargetDirOption(n) || longIs(n, '--suffix', 4) || (name === 'install' && (longIs(n, '--mode', 3) || longIs(n, '--owner', 3) || longIs(n, '--group', 3))));
+    const { shorts, longs, operands, values } = parseGetopt(args, valueLetters, takesLong);
     const dirs = values.filter(([key]) => isTargetDirOption(key)).map(([, value]) => value);
     const directories = name === 'install' && (shorts.includes('d') || longs.some((l) => longIs(l, '--directory', 5)));
     const targets = dirs.length ? dirs : directories ? operands : operands.length >= 2 ? [operands[operands.length - 1]] : [];
@@ -623,7 +637,8 @@ function writeCommand(name, args, fed, depth) {
     for (const p of targets) {
       const d = changedIn(p, follow, !plainCopy);
       if (!d || (plainCopy && activeJudge.sinkDevice(d))) continue;
-      const paths = activeJudge.namesEntries && !directories ? intoTarget(p, d, sources, dirs.includes(p), name === 'rsync') : [d];
+      if (activeJudge.namesEntries && directories) continue; // the claim judge claims no directory that install -d makes
+      const paths = activeJudge.namesEntries ? intoTarget(p, d, sources, dirs.includes(p), name === 'rsync', replaces) : [d];
       for (const x of paths) { const f = hit(x); if (f) return f; }
     }
     return null;

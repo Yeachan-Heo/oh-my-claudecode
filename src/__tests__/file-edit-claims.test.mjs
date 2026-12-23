@@ -369,6 +369,54 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(claimCount()).toBe(1);
   });
 
+  it('claims the target itself for cp -T and ln -n, not a path inside the directory they name', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    mkdirSync(file('dir'), { recursive: true });
+    mkdirSync(join(project, 'releases', 'v1'), { recursive: true });
+    symlinkSync(join(project, 'releases', 'v1'), file('current'));
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp -T ${file('a.ts')} ${file('dir')}` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `ln -sfn releases/v2 ${file('current')}` } }))).toBeNull();
+    expect(existsSync(fileClaimPath(stateDir, file('dir')))).toBe(true);
+    expect(existsSync(fileClaimPath(stateDir, join(file('dir'), 'a.ts')))).toBe(false);
+    expect(existsSync(fileClaimPath(stateDir, file('current')))).toBe(true);
+    expect(existsSync(fileClaimPath(stateDir, join(project, 'releases', 'v1', 'v2')))).toBe(false);
+  });
+
+  it('claims no file for the value of an rsync option, nor for a source with a trailing slash', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `rsync -a --exclude node_modules ${file('a')}/ ${file('out')}/` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `rsync -a --exclude node_modules ${file('b')}/ ${file('out')}/` } }))).toBeNull();
+    expect(claimCount()).toBe(0);
+  });
+
+  it('claims the file an install writes into a directory, not the value of a long option such as --mode', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `install --mode 755 ${file('x.sh')} ${file('dir')}/` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `install --mode 755 ${file('y.sh')} ${file('dir')}/` } }))).toBeNull();
+    expect(claimCount()).toBe(2);
+  });
+
+  it('claims a named member of an unzip, so an edit of that file by another agent is denied', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `unzip -o ${file('pkg.zip')} src/x.ts` } }))).toBeNull();
+    expect(decisionOf(hook(editOf('a2', 'src/x.ts')))).toBe('deny');
+  });
+
+  it('claims no directory that install -d makes', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `install -d ${file('out')}` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `install -d ${file('out')}` } }))).toBeNull();
+    expect(claimCount()).toBe(0);
+  });
+
+  it('claims no file for a copy of a source directory into a directory', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    mkdirSync(file('pkgdir'), { recursive: true });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp -r ${file('pkgdir')} ${file('dst')}/` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `cp -r ${file('pkgdir')} ${file('dst')}/` } }))).toBeNull();
+    expect(claimCount()).toBe(0);
+  });
+
   it('claims a scratch file under /dev/shm, so a second agent is denied for it', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     const scratch = `/dev/shm/omc-w2-e14-${process.pid}.txt`;
