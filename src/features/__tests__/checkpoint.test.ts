@@ -750,6 +750,75 @@ describe("rollback of .omc files and of paths", () => {
     expect(() => rollbackToCheckpoint(dir, id, false, { paths: ["*"] })).toThrow(/neither the checkpoint nor the worktree snapshot/);
     expect(git(dir, ["ls-files", "base.txt"])).toBe("base.txt");
   });
+
+  (process.platform === "linux" ? it : it.skip)("refuses a path rollback over a name that is not valid UTF-8, and changes nothing", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "conf"));
+    // The byte 0xFF is not UTF-8, so the file is created through a Buffer path.
+    const name = Buffer.concat([Buffer.from(join(dir, "conf", "klucz")), Buffer.from([0xff])]);
+    writeFileSync(name, "checkpointed\n");
+    const id = createCheckpoint(dir, "before changes");
+    appendFileSync(join(dir, ".gitignore"), "conf/\n");
+    writeFileSync(name, "ignored work\n");
+
+    expect(() => rollbackToCheckpoint(dir, id, false, { paths: ["conf"] })).toThrow(CheckpointError);
+
+    expect(readFileSync(name, "utf8")).toBe("ignored work\n");
+  });
+
+  it("restores a path that holds an initialized submodule and leaves the submodule intact", () => {
+    const dir = makeRepo();
+    const lib = mkdtempSync(join(tmpdir(), "omc-checkpoint-submodule-"));
+    tempDirs.push(lib);
+    git(lib, ["init", "-q"]);
+    writeFileSync(join(lib, "lib.txt"), "lib\n");
+    git(lib, ["add", "."]);
+    commit(lib, "lib");
+    mkdirSync(join(dir, "vendor"));
+    writeFileSync(join(dir, "vendor", "own.txt"), "v1\n");
+    git(dir, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "vendor/lib"]);
+    git(dir, ["add", "vendor/own.txt"]);
+    commit(dir, "add a submodule and a file beside it");
+    const id = createCheckpoint(dir, "before changes");
+    writeFileSync(join(dir, "vendor", "own.txt"), "v2\n");
+
+    rollbackToCheckpoint(dir, id, false, { paths: ["vendor"] });
+
+    expect(readFileSync(join(dir, "vendor", "own.txt"), "utf8")).toBe("v1\n");
+    expect(existsSync(join(dir, "vendor", "lib", "lib.txt"))).toBe(true);
+  });
+
+  it("refuses a path under an ignored link to a directory outside the repository, and leaves the link and its target alone", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "d"));
+    writeFileSync(join(dir, "d", "x"), "x\n");
+    const id = createCheckpoint(dir, "before changes");
+    appendFileSync(join(dir, ".gitignore"), "d\n");
+    rmSync(join(dir, "d"), { recursive: true });
+    const outside = mkdtempSync(join(tmpdir(), "omc-checkpoint-outside-"));
+    tempDirs.push(outside);
+    writeFileSync(join(outside, "x"), "outside\n");
+    symlinkSync(outside, join(dir, "d"));
+
+    expect(() => rollbackToCheckpoint(dir, id, false, { paths: ["d/x"] })).toThrow(CheckpointError);
+
+    expect(lstatSync(join(dir, "d")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(outside, "x"), "utf8")).toBe("outside\n");
+  });
+
+  it("refuses a path under a directory that became a repository after the checkpoint, and keeps the changed file", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "app"));
+    writeFileSync(join(dir, "app", "f"), "v1\n");
+    const id = createCheckpoint(dir, "before changes");
+    git(join(dir, "app"), ["init", "-q"]);
+    writeFileSync(join(dir, "app", "f"), "v2\n");
+
+    expect(() => rollbackToCheckpoint(dir, id, false, { paths: ["app/f"] })).toThrow(CheckpointError);
+
+    expect(readFileSync(join(dir, "app", "f"), "utf8")).toBe("v2\n");
+    expect(existsSync(join(dir, "app", ".git"))).toBe(true);
+  });
 });
 
 describe("snapshots of directories outside the tracked tree", () => {
