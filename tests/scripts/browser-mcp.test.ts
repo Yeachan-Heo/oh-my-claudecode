@@ -24,7 +24,6 @@ import {
   parseCdpUrl,
   PLAYWRIGHT_MCP_VERSION,
   redactUrl,
-  resolveExecutable,
   resolveNpx,
 } from '../../scripts/lib/browser-profiles.mjs';
 import {
@@ -419,46 +418,6 @@ describe('endpoint shapes and redaction', () => {
     expect(both).not.toContain('u2:p2');
   });
 
-  it('finds chrome.exe on PATH and the standard Program Files install on Windows', () => {
-    const sb = makeSandbox({ chrome: false });
-    writeExecutable(join(sb.bin, 'chrome.exe'), '');
-    expect(resolveExecutable({ env: { PATH: sb.bin }, platform: 'win32' })).toBe(join(sb.bin, 'chrome.exe'));
-
-    const programFiles = join(sb.root, 'Program Files');
-    const installed = join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe');
-    mkdirSync(dirname(installed), { recursive: true });
-    writeExecutable(installed, '');
-    expect(resolveExecutable({ env: { PATH: '', ProgramFiles: programFiles }, platform: 'win32' })).toBe(installed);
-  });
-
-  it('resolves CHROME_PATH before PATH names and reports a missing binary', () => {
-    const sb = makeSandbox({ chrome: true });
-    expect(resolveExecutable({ env: { CHROME_PATH: join(sb.bin, 'chrome'), PATH: '' }, platform: 'linux' })).toBe(join(sb.bin, 'chrome'));
-    expect(resolveExecutable({ env: { CHROME_PATH: join(sb.bin, 'absent'), PATH: sb.bin }, platform: 'linux' })).toBeNull();
-    writeExecutable(join(sb.bin, 'chromium'), '');
-    expect(resolveExecutable({ env: { PATH: sb.bin }, platform: 'linux' })).toBe(join(sb.bin, 'chromium'));
-  });
-
-  it('a valid CHROME_PATH wins over a chromium on PATH', () => {
-    const sb = makeSandbox({ chrome: false });
-    const pinned = join(sb.root, 'pinned-chrome');
-    writeExecutable(pinned, '');
-    writeExecutable(join(sb.bin, 'chromium'), '');
-    expect(resolveExecutable({ env: { CHROME_PATH: pinned, PATH: sb.bin }, platform: 'linux' })).toBe(pinned);
-  });
-
-  it('an invalid CHROME_PATH gives null even with a chromium on PATH: no fallback', () => {
-    const sb = makeSandbox({ chrome: false });
-    writeExecutable(join(sb.bin, 'chromium'), '');
-    expect(resolveExecutable({ env: { CHROME_PATH: join(sb.root, 'absent-chrome'), PATH: sb.bin }, platform: 'linux' })).toBeNull();
-  });
-
-  it('finds the Chrome app of macOS, which is never on PATH', () => {
-    const chromeApp = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-    expect(resolveExecutable({ env: { PATH: '' }, platform: 'darwin', isExecutable: (path: string) => path === chromeApp })).toBe(chromeApp);
-    expect(resolveExecutable({ env: { PATH: '' }, platform: 'darwin', isExecutable: () => false })).toBeNull();
-  });
-
   it("rejects auto_accept for an attach profile, whose browser is the user's own", async () => {
     await expect(loadBrowserProfiles(JSON.stringify({
       browser: { profiles: { x: { mode: 'attach', cdpUrl: 'http://127.0.0.1:9222', dialogPolicy: 'auto_accept' } } },
@@ -612,8 +571,7 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     const sb = makeSandbox({ chrome: true });
     const result = launcher(sb, ['doctor'], { CHROME_PATH: join(sb.root, 'absent-chrome') });
     expect(result.status).toBe(1);
-    expect(`${result.stdout}${result.stderr}`).toContain('CHROME_PATH is set but is not an executable file');
-    expect(`${result.stdout}${result.stderr}`).not.toContain('CHROME_PATH unset');
+    expect(`${result.stdout}${result.stderr}`).toContain('CHROME_PATH is not an executable file');
   });
 
   it('doctor fails on an executablePath that is not executable, even when CHROME_PATH points at a working Chrome', () => {
@@ -759,16 +717,18 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     await waitFor(() => !isAlive(chromePid));
   }, 90_000);
 
-  it('doctor exits 1 and names chrome when no browser is installed', () => {
+  it('doctor exits 1 and names chrome when CHROME_PATH names no file', () => {
+    // CHROME_PATH is set to a missing file, so the host's own browsers (/usr/bin, the Playwright cache) cannot be found.
+    // The no-browser case with a fixed tree is in browser-detect.test.ts.
     const sb = makeSandbox({ chrome: false });
     const result = spawnSync(process.execPath, [SCRIPT, 'doctor'], {
       cwd: sb.root,
-      env: { PATH: sb.bin, HOME: sb.home, FAKE_ROOT: sb.root, OMC_STATE_DIR: sb.state },
+      env: { PATH: sb.bin, HOME: sb.home, FAKE_ROOT: sb.root, OMC_STATE_DIR: sb.state, CHROME_PATH: join(sb.root, 'absent-chrome') },
       encoding: 'utf8',
       timeout: 60_000,
     });
     expect(result.status).toBe(1);
-    expect(`${result.stdout}${result.stderr}`).toMatch(/chrome/);
+    expect(`${result.stdout}${result.stderr}`).toMatch(/fail chrome: CHROME_PATH is not an executable file/);
   });
 
   it('doctor exits 0 with a Chrome binary and warns about X11 for a windowed profile', () => {
@@ -844,6 +804,40 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     const leases = join(browserStateDir(sb), 'omc', 'leases');
     expect(existsSync(leases) ? readdirSync(leases) : []).toEqual([]);
   }, 60_000);
+
+  it('run refuses a managed profile whose data dir is a symlink to a personal Chrome profile, before Chrome starts', () => {
+    const sb = makeSandbox({ chrome: true });
+    const personal = join(sb.home, '.config', 'google-chrome', 'Default');
+    mkdirSync(personal, { recursive: true });
+    mkdirSync(join(sb.home, '.omc', 'browser'), { recursive: true });
+    symlinkSync(personal, join(sb.home, '.omc', 'browser', 'omc'));
+    const result = launcher(sb, ['run']);
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toMatch(/refusing personal browser profile/);
+    expect(existsSync(join(sb.root, 'chrome-starts.log'))).toBe(false);
+    expect(existsSync(join(sb.home, '.omc', 'browser', '.state'))).toBe(false);
+  });
+
+  it('doctor reports a personal profile reached through a symlink as a failure', () => {
+    const sb = makeSandbox({ chrome: true });
+    const personal = join(sb.home, '.config', 'google-chrome', 'Default');
+    mkdirSync(personal, { recursive: true });
+    mkdirSync(join(sb.home, '.omc', 'browser'), { recursive: true });
+    symlinkSync(personal, join(sb.home, '.omc', 'browser', 'omc'));
+    const result = launcher(sb, ['doctor']);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toMatch(/fail profile: refusing personal browser profile/);
+  });
+
+  it('doctor accepts a data dir that only shares a name prefix with a personal profile', () => {
+    const sb = makeSandbox({ chrome: true });
+    mkdirSync(join(sb.home, '.config', 'google-chrome-old'), { recursive: true });
+    mkdirSync(join(sb.home, '.omc', 'browser'), { recursive: true });
+    symlinkSync(join(sb.home, '.config', 'google-chrome-old'), join(sb.home, '.omc', 'browser', 'omc'));
+    const result = launcher(sb, ['doctor']);
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(result.stdout).toMatch(/ok profile/);
+  });
 
   it('refuses an attach profile declared in the project file, which a cloned repository controls', () => {
     const sb = makeSandbox({ chrome: true });

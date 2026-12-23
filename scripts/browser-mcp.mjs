@@ -23,6 +23,7 @@ import {
   readBrowserProfiles,
   redactUrl,
   profileExecutable,
+  refusePersonalProfile,
   resolveNpx,
   selectProfile,
   browserDataDir,
@@ -229,11 +230,12 @@ async function doctor({ profile, deep, env, out, problem }) {
   if (problem !== null) report('fail', 'node', problem);
 
   if (profile.mode === 'managed') {
-    const chrome = profileExecutable(profile, env);
-    if (chrome) report('ok', 'chrome', chrome);
-    else if (profile.executablePath) report('fail', 'chrome', `executablePath is not an executable file: ${profile.executablePath}`);
-    else if (env.CHROME_PATH) report('fail', 'chrome', `CHROME_PATH is set but is not an executable file: ${env.CHROME_PATH}`);
-    else report('fail', 'chrome', 'not found (CHROME_PATH unset; tried google-chrome, chromium, chromium-browser, and on macOS the Chrome and Chromium apps)');
+    try {
+      const chrome = profileExecutable(profile, env);
+      report('ok', 'chrome', `${chrome.name} ${chrome.path}`);
+    } catch (error) {
+      report('fail', 'chrome', error.message);
+    }
   } else {
     report('ok', 'chrome', 'not needed: profile attaches to a running browser');
   }
@@ -256,7 +258,14 @@ async function doctor({ profile, deep, env, out, problem }) {
     // lstat, not existsSync: a SingletonLock is a symlink to `<host>-<pid>`, and existsSync reads through it to a pid that
     // may be gone. The lock of the managed Chrome that the state file records as running is this launcher's own.
     const dataDir = browserDataDir(profile.name);
-    if (lockPresent(join(dataDir, 'SingletonLock')) && !state?.running) {
+    let refusal = null;
+    try {
+      refusePersonalProfile(profile, { env });
+    } catch (error) {
+      refusal = error.message;
+    }
+    if (refusal !== null) report('fail', 'profile', refusal);
+    else if (lockPresent(join(dataDir, 'SingletonLock')) && !state?.running) {
       report('warn', 'profile', `${dataDir} has a SingletonLock: a Chrome may be running on it outside this launcher`);
     } else {
       report('ok', 'profile', dataDir);
