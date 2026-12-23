@@ -41,7 +41,10 @@ vi.mock('../standalone-shutdown.js', () => ({
   },
 }));
 vi.mock('../tool-registry.js', () => ({
+  allTools: [],
+  buildAllTools: () => [],
   buildListToolsResponse: () => ({ tools: [] }),
+  builtinToolNames: () => [],
   getEnabledTools: () => [],
 }));
 vi.mock('../../tools/opt-in-tools.js', () => ({ optInInstructions: () => undefined }));
