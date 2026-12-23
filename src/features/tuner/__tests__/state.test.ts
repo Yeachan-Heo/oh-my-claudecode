@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runTuneCommand } from '../../../cli/commands/tune.js';
@@ -10,6 +11,7 @@ import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { acquireFileLockSync, releaseFileLockSync } from '../../../lib/file-lock.js';
 import { askTunerModel } from '../model.js';
 import { tunePreferences } from '../preferences.js';
+import { scheduleTunerRun, type TunerSpawn } from '../schedule.js';
 import { readTunerState, tunerLockPath } from '../state.js';
 import { HOUR, readCalls, sandbox, setAnswer, skillText, writeTranscript, type Sandbox } from './helpers.js';
 
@@ -262,5 +264,62 @@ describe('tune commands on corrections and skills', () => {
     expect(result.code).toBe(0);
     expect(result.out).toMatch(/^restored .*flaky\.md$/);
     expect(readFileSync(file, 'utf8')).toBe(skillText('flaky', 'Newest body.'));
+  });
+});
+
+describe('tuner state from a subdirectory of a git repository', () => {
+  let repo: string;
+  let sub: string;
+
+  beforeEach(() => {
+    // Without OMC_STATE_DIR the state lives in <root>/.omc, the layout a subdirectory used to get its own copy of.
+    delete process.env.OMC_STATE_DIR;
+    const made = join(box.root, 'repo');
+    mkdirSync(made);
+    execFileSync('git', ['init', '-q'], { cwd: made });
+    repo = realpathSync(made);
+    sub = join(repo, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+  });
+
+  it('tune on from a subdirectory writes the state file to the repository root only', async () => {
+    const code = await runTuneCommand(['on'], { cwd: sub, now: NOW, log: () => {}, error: () => {} });
+
+    expect(code).toBe(0);
+    expect(existsSync(join(repo, '.omc', 'state', 'tuner.json'))).toBe(true);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+    expect(readTunerState(repo).mode).toBe('on');
+  });
+
+  it('status from the subdirectory reads the switch set at the repository root', async () => {
+    const out: string[] = [];
+    await runTuneCommand(['on'], { cwd: repo, now: NOW, log: () => {}, error: () => {} });
+    const code = await runTuneCommand(['status'], { cwd: sub, now: NOW, log: (line: string) => out.push(line), error: () => {} });
+
+    expect(code).toBe(0);
+    expect(out).toContain('tuner: on');
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+
+  it('a scheduled run from a subdirectory honours the session activity of the root and records its start there', async () => {
+    await runTuneCommand(['on'], { cwd: repo, now: NOW, log: () => {}, error: () => {} });
+    const activity = join(repo, '.omc', 'state', 'sessions', 'other-session');
+    mkdirSync(activity, { recursive: true });
+    writeFileSync(join(activity, 'state.json'), '{}');
+    const spawned: string[][] = [];
+    const spawnFn: TunerSpawn = (_command, args) => {
+      spawned.push(args);
+      return { on: () => undefined, unref: () => undefined };
+    };
+    const now = Date.now();
+
+    expect(scheduleTunerRun({ directory: sub, now, spawnFn })).toBe(false);
+    expect(spawned).toHaveLength(0);
+
+    const later = now + 31 * 60 * 1000;
+    expect(scheduleTunerRun({ directory: sub, now: later, spawnFn })).toBe(true);
+    expect(readTunerState(repo).lastRunAt).toBe(later);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+    expect(spawned).toHaveLength(1);
   });
 });

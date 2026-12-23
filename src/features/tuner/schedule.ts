@@ -8,9 +8,8 @@ import { readdirSync, statSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import { childEnv } from '../../utils/windows-search.js';
-import { DAY_MS, readTunerState, writeTunerState, type TunerState } from './state.js';
+import { DAY_MS, readTunerState, tunerProjectRoot, writeTunerState, type TunerState } from './state.js';
 
 export const IDLE_MS = 30 * 60 * 1000;
 
@@ -93,7 +92,7 @@ export function scheduleTunerRun({
   env?: NodeJS.ProcessEnv;
   spawnFn?: TunerSpawn;
 }): boolean {
-  const projectRoot = resolveProjectMemoryRoot(directory);
+  const projectRoot = tunerProjectRoot(directory);
   const state = readTunerState(projectRoot);
   if (!isTunerDue({ state, now, sessionsMtimeMs: sessionsMtimeOf(projectRoot, sessionId) })) return false;
   // The start is recorded here, so a session start that comes before the child runs does not start a second one.

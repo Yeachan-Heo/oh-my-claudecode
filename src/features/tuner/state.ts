@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { acquireFileLockSync, releaseFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 
 export type TunerName = 'skills' | 'preferences';
@@ -35,8 +35,18 @@ export function emptyTunerState(): TunerState {
   return { mode: 'off', calls: { skills: [], preferences: [] }, skillTunedAt: {} };
 }
 
+/**
+ * The project root of the tuners: the anchor the session hooks use (the git worktree root, or the literal git top-level under
+ * OMC_STATE_DIR), then the project memory root. Every directory of one repository gives the same root, so a run from a
+ * subdirectory reads and writes the state and the project memory of the repository root.
+ */
+export function tunerProjectRoot(directory: string): string {
+  return resolveProjectMemoryRoot(resolveSessionStateAnchor(directory));
+}
+
 function tunerRoot(directory: string): string {
-  return getOmcRoot(resolveProjectMemoryRoot(directory));
+  const projectRoot = tunerProjectRoot(directory);
+  return getOmcRoot(projectRoot);
 }
 
 export function tunerStatePath(directory: string): string {

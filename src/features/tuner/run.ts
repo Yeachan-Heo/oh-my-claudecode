@@ -2,10 +2,9 @@
  * One run of the tuners, started by `omc tune run` (manual) or by the scheduler (scheduled).
  */
 
-import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import { tunePreferences } from './preferences.js';
 import { tuneSkills } from './skills.js';
-import { isTunerOn, readTunerState, writeTunerState } from './state.js';
+import { isTunerOn, readTunerState, tunerProjectRoot, writeTunerState } from './state.js';
 
 export type RunTarget = 'all' | 'skills' | 'preferences';
 
@@ -17,7 +16,7 @@ export type RunResult =
  * Runs the named tuners now. With the tuner off nothing starts and no model is called.
  */
 export async function runTuner({ directory, target, now = Date.now() }: { directory: string; target: RunTarget; now?: number }): Promise<RunResult> {
-  const projectRoot = resolveProjectMemoryRoot(directory);
+  const projectRoot = tunerProjectRoot(directory);
   if (!isTunerOn(projectRoot)) return { status: 'off' };
   writeTunerState(projectRoot, { ...readTunerState(projectRoot), lastRunAt: now });
 
