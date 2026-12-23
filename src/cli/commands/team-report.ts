@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { getNotificationConfig } from '../../notifications/config.js';
-import { redactTokens } from '../../notifications/redact.js';
+import { redactConversationText } from '../../notifications/redact.js';
 import type { IntakeRunner } from './intake.js';
 import { generateTeamReport } from '../../team-report/generate.js';
 import { REPORT_PERIODS, type ReportPeriod } from '../../team-report/collect-github.js';
@@ -172,7 +172,7 @@ export function teamReportCommand(overrides: Partial<TeamReportDeps> = {}): Comm
         const id = parseId(idText);
         const text = readFileSync(options.textFile, 'utf8').trim();
         if (text === '') throw new Error('summary file is empty');
-        if (!store.setSummary(id, redactTokens(text))) throw new Error(`no team report with id ${idText}`);
+        if (!store.setSummary(id, redactConversationText(text))) throw new Error(`no team report with id ${idText}`);
         console.log(`summary saved for report ${id}`);
       });
     });

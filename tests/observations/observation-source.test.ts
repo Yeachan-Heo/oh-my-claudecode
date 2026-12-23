@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getMem, indexMemSources, openMemStore, searchMem } from '../../src/features/mem-search/index.js';
+import { encodeProjectPath } from '../../src/utils/encode-project-path.js';
 import { getOmcRoot } from '../../src/lib/worktree-paths.js';
 import { observationIndexLines } from '../../scripts/lib/observation-index.mjs';
 import {
@@ -21,11 +22,17 @@ describe('observation source of the mem index', () => {
   let omcRoot: string;
   const saved = process.env.OMC_OBSERVATIONS;
   const savedStateDir = process.env.OMC_STATE_DIR;
+  const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'omc-obs-source-'));
     execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
     process.env.OMC_STATE_DIR = join(root, 'state');
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    // The transcript of session s1 of root: the mem index owns a session's observations only when it has one.
+    const projects = join(root, 'claude', 'projects', encodeProjectPath(root));
+    mkdirSync(projects, { recursive: true });
+    writeFileSync(join(projects, 's1.jsonl'), `${JSON.stringify({ type: 'user', sessionId: 's1', timestamp: '2026-12-01T10:00:00.000Z', cwd: root, message: { role: 'user', content: 'start' } })}\n`);
     omcRoot = getOmcRoot(root);
     const db = openEvents(omcRoot)!;
     try {
@@ -39,6 +46,8 @@ describe('observation source of the mem index', () => {
   afterEach(() => {
     if (saved === undefined) delete process.env.OMC_OBSERVATIONS;
     else process.env.OMC_OBSERVATIONS = saved;
+    if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
     if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = savedStateDir;
     rmSync(root, { recursive: true, force: true });
@@ -55,11 +64,14 @@ describe('observation source of the mem index', () => {
     expect(hits.every((hit) => hit.kind === 'observation')).toBe(true);
   });
 
-  it('indexes nothing without the switch', () => {
+  it('indexes no observation without the switch, though the transcript is indexed', () => {
     delete process.env.OMC_OBSERVATIONS;
     const store = openMemStore(root);
 
-    expect(indexMemSources(store, root)).toBe(0);
+    indexMemSources(store, root);
+
+    expect(searchMem(store, root, { query: 'start' })).toHaveLength(1);
+    expect(searchMem(store, root, { query: 'auth', kind: 'observation' })).toEqual([]);
   });
 
   it('leaves observations out of a default search, and finds summaries with kind summary', () => {

@@ -108,6 +108,8 @@ const BUDGET_BYTES: Record<string, number> = {
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
   document: 550,
+  review: 3000,
+  secrets: 1100,
 };
 
 let savedHome: string | undefined;
@@ -196,9 +198,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
   // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
-  const GROUPS_WITHOUT_TOOLS = [
-    'image',
-  ];
+  const GROUPS_WITHOUT_TOOLS: string[] = [];
   const toolsOfGroup = (group: string) =>
     buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
 

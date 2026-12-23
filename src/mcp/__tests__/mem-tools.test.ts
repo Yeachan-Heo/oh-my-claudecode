@@ -10,7 +10,7 @@ import { buildAllTools, buildListToolsResponse } from '../tool-registry.js';
 import { memTools } from '../../tools/mem-tools.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
 import { getOmcRoot, resolveToWorktreeRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
-import { closeEvents, openEvents } from '../../../scripts/lib/observation-store.mjs';
+import { closeEvents, eventsDbPath, memRowId, openEvents } from '../../../scripts/lib/observation-store.mjs';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 
 const MEM_NAMES = ['mem_search', 'mem_timeline', 'mem_get'];
@@ -124,6 +124,7 @@ describe('mem tool handlers', () => {
 
 describe('mem_search layer argument', () => {
   let savedObservations: string | undefined;
+  let otherId = '';
 
   beforeAll(() => {
     savedObservations = process.env.OMC_OBSERVATIONS;
@@ -135,7 +136,8 @@ describe('mem_search layer argument', () => {
         'INSERT INTO observations (session, ts, type, title, narrative, files, concepts) VALUES (?, ?, ?, ?, ?, ?, ?)',
       );
       insertObservation.run('sess-a', Date.parse('2026-12-01T10:00:03.000Z'), 'discovery', 'Pool timeout', 'postgres pool timed out', '', '');
-      insertObservation.run('sess-other', Date.parse('2026-12-01T10:00:04.000Z'), 'discovery', 'Other project', 'quasar cache warmed', '', '');
+      const other = insertObservation.run('sess-other', Date.parse('2026-12-01T10:00:04.000Z'), 'discovery', 'Other project', 'quasar cache warmed', '', '');
+      otherId = memRowId('observation', eventsDbPath(getOmcRoot(PROJECT_ROOT)), Number(other.lastInsertRowid));
       db.prepare('INSERT INTO summaries (session, ts, investigated, learned, completed, notes) VALUES (?, ?, ?, ?, ?, ?)')
         .run('sess-a', Date.parse('2026-12-01T10:00:05.000Z'), 'pool limits', 'connections are capped', 'done', '');
     } finally {
@@ -173,9 +175,41 @@ describe('mem_search layer argument', () => {
     expect(search.content[0].text).not.toContain('Other project');
   });
 
+  it('mem_get does not return an observation of another project by its id', async () => {
+    const entry = await callTool('mem_get', { ids: [otherId] });
+    expect(entry.content[0].text).toContain('not found in the current project');
+    expect(entry.content[0].text).not.toContain('quasar cache warmed');
+  });
+
+  it('mem_timeline does not return an observation of another project by its id', async () => {
+    const result = await callTool('mem_timeline', { id: otherId, before: 1, after: 1 });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).not.toContain('Other project');
+  });
+
   it('rejects a layer that is neither observation nor summary', async () => {
     const result = await callTool('mem_search', { query: 'postgres', layer: 'transcript-000000000000' });
     expect(result.isError).toBe(true);
+  });
+
+  it('finds its own observation behind more than 20 newer rows of other sessions', async () => {
+    const db = openEvents(getOmcRoot(PROJECT_ROOT))!;
+    try {
+      const insertObservation = db.prepare(
+        'INSERT INTO observations (session, ts, type, title, narrative, files, concepts) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      );
+      for (let i = 0; i < 25; i += 1) {
+        insertObservation.run('sess-other', Date.parse('2026-12-02T10:00:00.000Z') + i * 1000, 'discovery', `Other ${i}`, 'postgres postgres postgres pool timed out', '', '');
+      }
+    } finally {
+      closeEvents(db);
+    }
+    const search = await callTool('mem_search', { query: 'postgres', layer: 'observation' });
+    expect(search.isError).toBeFalsy();
+    expect(search.content[0].text).toContain('Pool timeout');
+    expect(search.content[0].text).not.toContain('Other ');
+    const entry = await callTool('mem_get', { ids: [firstId(search.content[0].text)] });
+    expect(entry.content[0].text).toContain('postgres pool timed out');
   });
 });
 

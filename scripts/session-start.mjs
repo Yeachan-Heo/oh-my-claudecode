@@ -28,6 +28,7 @@ import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import {
   markStarReminderShown,
   readStarReminderState,
@@ -38,9 +39,9 @@ import {
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
-import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
+import { clearBridgeContext } from './lib/memory-bridge.mjs';
+import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
-import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
 
@@ -1992,14 +1993,37 @@ const EXTERNAL_START_MAX_MS = 3000;
 // The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
 async function observationIndexMessage(omcRoot) {
   if (!observationsOn(process.env)) return null;
-  const db = openEvents(omcRoot, { create: false });
-  if (!db) return null;
+  // The store opens inside the guard: a damaged or foreign events database leaves out the index, never the start context.
+  let db = null;
   try {
+    db = openEvents(omcRoot, { create: false });
+    if (!db) return null;
     const rows = observationRows(db, INDEX_ROWS);
     if (rows.length === 0) return null;
     return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot) });
   } catch {
     return null;
+  } finally {
+    closeEvents(db);
+  }
+}
+
+// Observation state of a session at SessionStart (OMC_OBSERVATIONS=1 only). After a compaction the host drops the index block that the
+// memory bridge added, so the bridge adds it again on the next memory call. A resumed session is live again: its end marker is removed,
+// so the observer does not close it early.
+function observationSessionStart(omcRoot, source, sessionId) {
+  if (!observationsOn(process.env) || !sessionId) return;
+  if (source === 'compact') {
+    clearBridgeContext({ omcRoot, sessionId });
+    return;
+  }
+  if (source !== 'resume') return;
+  let db = null;
+  try {
+    db = openEvents(omcRoot, { create: false });
+    if (db) unmarkSessionEnded(db, sessionId);
+  } catch {
+    // Without the removal the observer treats the session as ended and processes its partial batch: session start goes on.
   } finally {
     closeEvents(db);
   }
@@ -2108,6 +2132,12 @@ async function main() {
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
         await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
+      // The observation state of a session outside a workspace lives under the root the hooks resolve for its cwd.
+      if (observationsOn(process.env) && noWorkspaceSessionId) {
+        try {
+          observationSessionStart(await resolveOmcStateRoot(rawDirectory), data.source, noWorkspaceSessionId);
+        } catch { /* best-effort: session start goes on */ }
+      }
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
@@ -2160,6 +2190,7 @@ async function main() {
     if (readDedupEnabled() && sessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
       await clearReadDedupSession(directory, sessionId);
     }
+    observationSessionStart(omcRoot, data.source, sessionId);
     startAutoMemoryInBackground(directory, sessionId);
     // The observer takes the queue of the sessions before this one; the current session is still running.
     startObserverInBackground({ directory, exclude: sessionId ?? '' });
