@@ -369,6 +369,9 @@ describe('git-guardrails hook', () => {
     ['{ A+=1 git push; }', 'git push'],
     ['A[1]=x git push', 'git push'],
     ['{ A[1]=x git push; }', 'git push'],
+    // A word longer than 512 characters is an assignment prefix as well when it is NAME=v or NAME+=v: bash runs the command word after it.
+    [`X=${'a'.repeat(600)} git push --force origin main`, 'git push'],
+    [`X+=${'a'.repeat(600)} git reset --hard`, 'git reset --hard'],
     // A subscript with a nested or an escaped ']' is still an assignment prefix: bash runs git push after it.
     ['A[x[1]]=7 git push', 'git push'],
     ['{ A[1\\]]=x git push; }', 'git push'],
@@ -1218,6 +1221,8 @@ describe('git-guardrails hook', () => {
     '{ A+=1 git status; }',
     'A[1]=x git status',
     'env A+=1 git status',
+    // The same long word before a command that is not destructive: the assignment is skipped, and git status runs.
+    `X=${'a'.repeat(600)} git status`,
     'git add -A && git commit -m "fix: safe work"',
     // A --no-verify or -n that is the value of -m or -F, or text in a quoted argument, is not the flag (the false positive that closed #1772).
     'git commit -m "--no-verify"',

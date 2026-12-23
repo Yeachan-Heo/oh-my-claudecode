@@ -400,10 +400,10 @@ function wrapperOption(spec, a) {
 }
 
 // NAME=v, NAME+=v and NAME[i]=v: bash takes each as a prefix word before the command word. A subscript may nest or escape brackets,
-// so it runs to the last `]` before the `=`. A longer word counts as an assignment when it opens a subscript: a false match only blocks more,
-// and the scan stays linear in the word length.
+// so it runs to the last `]` before the `=`. A word longer than 512 characters counts as an assignment when its name is followed by `[`, `=` or
+// `+=`: the rest of the word is not read, so the test is linear in the word length, and a false match only blocks more.
 const isAssignment = (word) =>
-  (word.length > 512 ? /^[A-Za-z_][A-Za-z0-9_]*\[/ : /^[A-Za-z_][A-Za-z0-9_]*(\[[\s\S]*\])?\+?=/).test(word);
+  (word.length > 512 ? /^[A-Za-z_][A-Za-z0-9_]*(\[|\+?=)/ : /^[A-Za-z_][A-Za-z0-9_]*(\[[\s\S]*\])?\+?=/).test(word);
 const joinTexts = (first, second) => (first === undefined ? second : `${first}\n${second}`);
 // The shell text a text option runs: its value. For env -S the words after the option are the words env runs after the text, so they are
 // quoted and added to it, each one kept as one word.
