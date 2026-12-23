@@ -420,6 +420,16 @@ describe('deliveryTargets', () => {
     ['a variable program and subcommand in find -exec, both assigned', 'c=git; sub=push; find . -exec $c $sub \\;', ['push']],
     ['a variable find operand with a push argument', 'find "$DIR" -name push', []],
     ['a variable program behind strace, its first operand', 'strace $c push origin main', ['push']],
+    ['a variable program behind strace, its subcommand a variable, both assigned', 'c=git; sub=push; strace $c $sub origin main', ['push']],
+    ['a program assigned a path ending in python, with a variable argument', 'PY="$VENV/bin/python"; git status; "$PY" "$SCRIPT"', []],
+    ['a program assigned g++, with a variable operand', 'CXX=g++; git status; $CXX "$SRC" -o out', []],
+    ['a program assigned make with an option, with a variable target', 'M="make -j4"; git status; $M $target', []],
+    ['a program assigned an empty value, with a variable subcommand', 'SUDO=""; git status; $SUDO $PM install', []],
+    ['a program assigned a substitution that may be git or gh, with a variable subcommand', 'G=$(which git); $G $sub origin main', ['merge', 'push']],
+    ['a program assigned git, subcommand with a default', 'c=git; $c ${sub:-push} origin main', ['push']],
+    ['a program assigned git, subcommand with two variables', 'c=git; a=pu; b=sh; $c $a$b origin main', ['push']],
+    ['a program assigned git, subcommand a quoted "$@"', 'c=git; $c "$@" origin main', ['push']],
+    ['a program assigned gh, action with two variables', 'p=gh; a=me; b=rge; $p pr $a$b 7', ['merge']],
   ];
 
   it.each(UNREAD_FORMS)('%s: %s', (_name, command, stages) => {

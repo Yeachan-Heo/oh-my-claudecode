@@ -1913,7 +1913,10 @@ function substitutedStage(words) {
   if (at >= words.length) return null;
   // A parameter in the program of a call (the command word after its wrappers, or a command that find -exec runs): what runs is unread. A push or merge
   // in its subcommand position is a hit (programParameterHit); any other call goes on to the subcommand rules below.
-  for (const run of [words, ...execCommands(words)]) {
+  // The copies of the -exec commands are over the scan budget: what they run is not read, so the call is refused as an unread push.
+  const runs = execCommands(words);
+  if (runs === null) return 'push';
+  for (const run of [words, ...runs]) {
     const hit = parameterProgramHit(run);
     if (hit !== null) return hit;
   }
@@ -1937,15 +1940,18 @@ function substitutedStage(words) {
 const EXEC_OPTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 // A word that is one variable, $NAME or ${NAME}, once its quotes are removed. The name is the first group.
 const SINGLE_VARIABLE = /^\$\{?([A-Za-z_]\w*)\}?$/;
-// A value that is a plain word: no quote, $, substitution or space. A value that is not one may name either program (programReadings).
-const PLAIN_WORD = /^[\w./\\-]+$/;
+// A program name that is literal: letters, digits, _, ., + and - only. A name with any other character (a $, a quote, a substitution, a glob) is not literal.
+const LITERAL_NAME = /^[\w.+-]*$/;
 
+// Null when the copies of the words after the -exec options do not fit the scan budget: what those commands run is not read, so the callers refuse the call.
 function execCommands(words) {
   const command = commandStart(words);
   if (!command || command.label || command.scanner !== 'find') return [];
   const runs = [];
   for (let j = command.index; j < words.length; j += 1) {
-    if (EXEC_OPTIONS.has(words[j])) runs.push(words.slice(j + 1));
+    if (!EXEC_OPTIONS.has(words[j])) continue;
+    if (!chargeScan(words.length - j - 1)) return null;
+    runs.push(words.slice(j + 1));
   }
   return runs;
 }
@@ -1959,25 +1965,30 @@ function parameterProgramHit(words) {
   return programParameterHit(words, command);
 }
 
-// The programs a variable can hold, from the values the text assigns to it: git or gh for a plain word whose name is that program (`git`, `/usr/bin/gh`,
-// `gh.exe`). A plain word of another name holds neither. A value that is not a plain word (a quote, a $, a substitution) may be either, so both are read.
+// The programs a variable can hold, from the values the text assigns to it. The program of a value is its first word, and its name is the last segment of that
+// word's path. A literal name is read as itself: git or gh holds that program (`git`, `/usr/bin/gh`, `gh.exe`), any other literal name holds neither, and so does
+// an empty value (`PY="$VENV/bin/python"` names python, `CXX=g++` names g++). A name that is not literal (a $, a quote, a substitution) may be either, so both are
+// read (`G=$(which git)`).
 function programReadings(values) {
   const readings = new Set();
   for (const value of values) {
-    if (!PLAIN_WORD.test(value)) return new Set(['git', 'gh']);
-    const name = value.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+    const first = value.trim().split(/\s+/)[0];
+    if (first === '') continue;
+    const segment = first.split(/[\\/]/).pop();
+    if (!LITERAL_NAME.test(segment)) return new Set(['git', 'gh']);
+    const name = segment.toLowerCase().replace(/\.exe$/, '');
     if (name === 'git' || name === 'gh') readings.add(name);
   }
   return readings;
 }
 
 // The stages of a call whose program is a variable that the text assigns (`c=git; sub=push; $c $sub origin main`), and whose subcommand, gh group or gh
-// action is a variable too. The values assigned to the program say which program it is (programReadings): a plain name of another program is not read. A
-// variable program the text does not assign is not read (`$cmd $args`, `"$PY" x.py merge`): the rule covers the variables of the same text, and the rest
-// is the limit documented in docs/HOOKS.md.
+// action holds a parameter (PARAMETER_TEXT: `$sub`, `${sub:-push}`, `$a$b`, `"$@"`). The values assigned to the program say which program it is (programReadings).
+// A variable program the text does not assign is not read (`$cmd $args`, `"$PY" x.py merge`): the rule covers the variables of the same text, and the rest
+// is the limit documented in docs/HOOKS.md. A find operand is a path, not its program; the other scanning wrappers take their first operand as the program.
 function assignedProgramStages(words, assigned) {
   const command = commandStart(words);
-  if (!command || command.label || command.executable === SCANNED) return [];
+  if (!command || command.label || command.scanner === 'find') return [];
   const program = SINGLE_VARIABLE.exec(words[command.index] ?? '');
   if (program === null || !assigned.has(program[1])) return [];
   const readings = programReadings(assigned.get(program[1]));
@@ -1985,10 +1996,10 @@ function assignedProgramStages(words, assigned) {
   const stages = [];
   if (readings.has('git')) {
     const invocation = gitInvocation(['git', ...rest]);
-    if (invocation && !invocation.label && SINGLE_VARIABLE.test(invocation.subcommand)) stages.push('push');
+    if (invocation && !invocation.label && PARAMETER_TEXT.test(invocation.subcommand)) stages.push('push');
   }
   if (readings.has('gh')) {
-    if (SINGLE_VARIABLE.test(ghGroup(['gh', ...rest]) ?? '') || SINGLE_VARIABLE.test(ghPrAction(['gh', ...rest]) ?? '')) stages.push('merge');
+    if (PARAMETER_TEXT.test(ghGroup(['gh', ...rest]) ?? '') || PARAMETER_TEXT.test(ghPrAction(['gh', ...rest]) ?? '')) stages.push('merge');
   }
   return stages;
 }
@@ -1996,6 +2007,8 @@ function assignedProgramStages(words, assigned) {
 // The assigned-variable stages of a command: those of the call itself, or of each command that a find -exec runs.
 function assignedParameterStages(words, assigned) {
   const runs = execCommands(words);
+  // Over the scan budget (see execCommands): refused as an unread push, as substitutedStage refuses it.
+  if (runs === null) return ['push'];
   return (runs.length > 0 ? runs : [words]).flatMap((run) => assignedProgramStages(run, assigned));
 }
 
