@@ -13,6 +13,7 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import { join, basename, dirname, isAbsolute, win32 } from "path";
 import { tmpdir } from "os";
+import { CLI_HOME_VARIABLE_BY_PROVIDER } from "../shared/types.js";
 import { loadConfig } from "../config/loader.js";
 import { validateTeamName } from "./team-name.js";
 import {
@@ -2427,6 +2428,11 @@ function getLaunchWords(config: WorkerPaneConfig): string[] {
   );
 }
 
+// Variables that point a CLI at the home of a role's account (CODEX_HOME). They are exported again after the login shell and the rc file.
+const CLI_HOME_VARIABLES = new Set<string>(
+  Object.values(CLI_HOME_VARIABLE_BY_PROVIDER).filter((name): name is string => name !== undefined),
+);
+
 export function buildWorkerStartCommand(config: WorkerPaneConfig): string {
   const shell = getDefaultShell();
   const launchSpec = buildWorkerLaunchSpec(process.env.SHELL);
@@ -2501,13 +2507,19 @@ export function buildWorkerStartCommand(config: WorkerPaneConfig): string {
       ? `${process.env.HOME}/.config/fish/config.fish`
       : `${process.env.HOME}/.${shellName}rc`;
   }
-  const script = isFish
-    ? shouldSourceRc && rcFile
-      ? `test -f ${shellEscape(rcFile)}; and source ${shellEscape(rcFile)}; ${execArgsCommand}`
-      : execArgsCommand
-    : shouldSourceRc && rcFile
-      ? `[ -f ${shellEscape(rcFile)} ] && . ${shellEscape(rcFile)}; ${execArgsCommand}`
-      : execArgsCommand;
+  const sourceRc = shouldSourceRc && rcFile
+    ? isFish
+      ? `test -f ${shellEscape(rcFile)}; and source ${shellEscape(rcFile)}`
+      : `[ -f ${shellEscape(rcFile)} ] && . ${shellEscape(rcFile)}`
+    : "";
+  // The env prefix runs before the login shell and the rc file, which can export the same variable again. The account home of the
+  // role is therefore exported after them, so the worker runs on the account the team configuration names.
+  const cliHomeExports = Object.entries(envVars)
+    .filter(([key]) => CLI_HOME_VARIABLES.has(key))
+    .map(([key, value]) =>
+      isFish ? `set -gx ${key} ${shellEscape(value)}` : `export ${key}=${shellEscape(value)}`,
+    );
+  const script = [sourceRc, ...cliHomeExports, execArgsCommand].filter((part) => part !== "").join("; ");
   const shellFlags = isFish ? ["-l", "-c"] : ["-lc"];
   return [
     shellEscape("env"),
