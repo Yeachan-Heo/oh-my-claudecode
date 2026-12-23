@@ -831,7 +831,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   // Checked after the key-file override, so it covers the account the child would get.
   if (profile.accountPool.transport === 'process') {
     const other = accountsOf(profile).find((entry) => entry.type !== 'oauth-token');
-    if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes oauth-token accounts only; account ${other.id} is ${other.type}`);
+    if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes only oauth-token accounts; account ${other.id} is ${other.type}`);
   }
   checkRouter(profile, chosen);
   if (pin) enforcePin(pin, chosen, warn);
