@@ -120,7 +120,7 @@ const SECRET_PAIR_VALUE_TEXT = String.raw`"([A-Za-z_]{0,40}(?:value|val))"(\s*:\
 const SECRET_PAIR_TEXT = new RegExp(SECRET_PAIR_NAME_TEXT + SECRET_PAIR_GAP + SECRET_PAIR_VALUE_TEXT, 'gi')
 const SECRET_PAIR_TEXT_BACK = new RegExp(SECRET_PAIR_VALUE_TEXT + SECRET_PAIR_GAP_BACK + SECRET_PAIR_NAME_TEXT, 'gi')
 const secretPairGap = (gap) => [...gap.matchAll(new RegExp(SECRET_PAIR_NAME_TEXT, 'gi'))].some((m) => secretPairName(m[3]))
-const SECRET_PEM = /(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g
+const SECRET_PEM = /(-{4,5} ?BEGIN [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END [A-Z0-9 ]*(?:-(?!-)[A-Z0-9 ]*)*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g
 const SECRET_TEXT_RULES = [
   [SECRET_PEM, '$1***$2'],
   [/(^|[^A-Za-z0-9+/=])(?=[A-Za-z0-9+/]{0,200}[A-Z])(?=[A-Za-z0-9+/]{0,200}[a-z])(?=[A-Za-z0-9+/]{0,200}\d)(?=[A-Za-z0-9+/]{0,200}[+/])[A-Za-z0-9+/]{40,}={0,2}/g, '$1***'],
@@ -211,16 +211,53 @@ function maskSecretProse(text) {
 }
 const SECRET_WORD = /(?<![\p{L}\p{N}_])(?:has[\u0142l](?:o|a|em|u|ach|ami|om)?|has[e\u0119][\u0142l]|ha\u015ble|klucz(?:a|e|em|u|y|om|ami|ach)?|pin(?:u|em|y|\u00f3w)?|token(?:a|u|em|ie)?|sekret(?:u|em|y|\u00f3w|ami|ach)?|secrets?|passwords?|passwd|passphrase|passcode|api[ _-]?keys?|apikeys?|private[ _-]?keys?|credentials?)(?![\p{L}\p{N}_])/iu
 const SECRET_LINE = '[line omitted: secret path]'
+// The password of a URL with credentials, as in the userinfo rule of jev-mask.mjs, read in one scan (a regular expression over a password
+// with many slashes overflows the regex stack). The reading: no length limit, the password runs to the last @ before a whitespace or a
+// `//`, quotes and backticks included. This file imports nothing (hooks/jev-compaction.mjs imports it), so the scan is its own copy.
+const URL_USER_STOP = /[/\s:@]/;
+const URL_SPACE = /\s/;
+function maskUrlPasswords(text) {
+  let out = '';
+  let kept = 0;
+  let at = text.indexOf('//');
+  while (at >= 0) {
+    let j = at + 2;
+    while (j < text.length && !URL_USER_STOP.test(text[j])) j++;
+    let next = -1;
+    if (text[j] === ':') {
+      const from = j + 1;
+      let end = from;
+      while (end < text.length && !URL_SPACE.test(text[end]) && !(text[end] === '/' && text[end + 1] === '/')) end++;
+      let last = end - 1;
+      while (last >= from && text[last] !== '@') last--;
+      if (last > from) {
+        out += text.slice(kept, from) + '***';
+        kept = last;
+        next = last;
+      }
+    }
+    at = text.indexOf('//', next >= 0 ? next : at + 1);
+  }
+  return out + text.slice(kept);
+}
+
 // A value on the line after its name: a name line that holds a secret keyword and its separator, with no value after the separator on the
 // line (a closing quote alone is no value: `TOKEN:`, `X-Api-Key=`, `echo "API_TOKEN:"`), takes as its value the first run of the next line that holds a letter or a digit
 // (after blank lines), the last such run of that line (`echo <value>`), and any run of at least four characters with a letter and a digit.
-// A line that is no value is skipped: a markdown heading, a `---` delimiter (a PEM header), or a `Name: value` field of its own (a header
-// or a key). A serialized line break (`\n` in a JSON text) is a line break too. Where a value starts on the name line, the KEY= and name:
+// A line that is no value is skipped: a markdown heading, a `---` delimiter, or a `Name: value` field of its own (a header or a key).
+// A PEM private key header is no value either, but the rest of its line is one: the header is kept (after an optional quote or escaped
+// quote, as the key rule leaves it, `-----BEGIN PRIVATE KEY-----***-----END PRIVATE KEY-----`, or with its first word masked by a value
+// rule, `"*** PRIVATE KEY-----`), and the words after it on that line are masked, so a secret placed after a key's END is read.
+// A serialized line break (`\n` in a JSON text) is a line break too. Where a value starts on the name line, the KEY= and name:
 // value rules read it (their whitespace crosses the line break), so this rule reads only the rest. Linear: every line is read once.
 const SPLIT_BREAK = /(\r\n?|[\n\u0085\u2028\u2029]|(?<!\\)\\+(?:(?:r\\+)?[nr]|u(?:00(?:0[a-dA-D]|85)|202[89])))/;
 const SPLIT_KEYWORD = String.raw`(?=[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?))[A-Za-z0-9_]+`;
-const SPLIT_NAME = new RegExp(String.raw`(?:^|[^\p{L}\p{N}_])(?=${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=])${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'iu');
+const SPLIT_NAME = new RegExp(String.raw`(?:^|[^\p{L}\p{N}_])(?=${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=])${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:(?!\\+$)[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'iu');
 const SPLIT_NOT_VALUE = /^[^\S\n]*(?:#{1,6}(?:\s|$)|-{3,}|[A-Za-z][A-Za-z0-9_.-]*:(?:\s|$))/;
+// The PEM private key header of a value line: an indent, an optional quote or escaped quote, then `-----BEGIN ` (or the `*** ` of a value
+// rule that masked its first word), the type, `PRIVATE KEY`, and the END part the key rule leaves on the same line. The prefix is
+// mandatory, so a run of spaces before it is read once, not once per start.
+const SPLIT_KEY_HEAD = /^[^\S\n]*(?:\\*["'`])?(?:-{4,5} ?BEGIN |\*\*\* )[A-Z0-9 -]*PRIVATE KEY(?: BLOCK)? ?-{4,5}(?:\*\*\*(?:-{4,5} ?END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)? ?-{4,5})?)?/;
 const SPLIT_VALUE_RUN = /[^\s"'&;|()]+/g;
 const SPLIT_VALUE_WORD = /[\p{L}\p{N}]/u;
 function splitValueLineMasked(line) {
@@ -246,18 +283,19 @@ function maskSplitValues(text, name = SPLIT_NAME) {
     if (!name.test(lines[i])) continue;
     let at = i + 2;
     while (at < lines.length && /^[ \t]*$/.test(lines[at])) at += 2; // blank lines between the name and the value
-    if (at >= lines.length || SPLIT_NOT_VALUE.test(lines[at])) continue;
-    const masked = splitValueLineMasked(lines[at]);
+    if (at >= lines.length) continue;
+    const keyHead = SPLIT_KEY_HEAD.exec(lines[at])?.[0] ?? '';
+    if (!keyHead && SPLIT_NOT_VALUE.test(lines[at])) continue;
+    const masked = keyHead + splitValueLineMasked(lines[at].slice(keyHead.length));
     if (masked !== lines[at]) { lines[at] = masked; changed = true; }
   }
   return changed ? lines.join('') : text;
 }
 
 function maskSecrets(text) {
-  return maskSplitValues(String(text ?? ''))
-    .replace(/(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2')
-    .replace(/(\/\/[^/\s:@]+:)[^/\s@]+@/g, '$1***@')
-    .replace(/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi, '$1***')
+  const plain = maskSplitValues(String(text ?? '').replace(SECRET_PEM, '$1***$2'));
+  return maskUrlPasswords(plain)
+    .replace(/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*(?:["']\s*(?=(?:bearer|basic|token)\s+))?)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi, '$1***')
     .replace(/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi, '$1***')
     .replace(/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***')
     .replace(/((?:^|\s)(?:-u|--user)(?:\s+|=)["']?[^\s:"']+:)[^\s"']+/g, '$1***')
@@ -269,10 +307,11 @@ function maskSecrets(text) {
     .replace(/(?<![A-Za-z0-9])((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g, '$1***')
     // These keys are also found behind `_` and behind an escape that ends in a letter or a digit (`\t`, `\u0009`, `%20`), where `\b` sees no start.
     .replace(/(?:(?<![A-Za-z0-9])|(?<=\\(?:[bfnrtv]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|%[0-9A-Fa-f]{2}))(gsk_|xai-)[A-Za-z0-9_-]{8,}/g, '$1***')
-    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\(?:[bfnrtv]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|%[0-9A-Fa-f]{2}))(AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, '$1***')
+    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\(?:[bfnrtv]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|%[0-9A-Fa-f]{2}))(AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, '$1***')
+    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\(?:[bfnrtv]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|%[0-9A-Fa-f]{2}))(AIza)[0-9A-Za-z_-]{35}/g, '$1***')
     .replace(/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (match) => (match.includes('.') ? 'eyJ***' : match))
-    .replace(/(\b(?=[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?))[A-Za-z0-9_]+\b["'\]]*\s*[=:]\s*["']?)[^\s"'&;|)]+/gi, '$1***')
-    .replace(/((?:api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret)["']?\s*[:=]\s*["']?)[^\s"'&;|,}]+/gi, '$1***')
+    .replace(/(\b(?=[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?))[A-Za-z0-9_]+\b["'\]]*\s*[=:]\s*["']?)(?!\\+[\r\n\u0085\u2028\u2029])[^\s"'&;|)]+/gi, '$1***')
+    .replace(/((?:api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|token|secret)["']?\s*[:=]\s*["']?)(?!\\+[\r\n\u0085\u2028\u2029])[^\s"'&;|,}]+/gi, '$1***')
     .replace(/((?:^|[^\p{L}\p{N}_])(?:has[\u0142l]o|klucz(?:[ \t]+API)?|PIN|token|sekret)[ \t]*[:=][ \t]*["']?)[^\s"'&;|,}]+/giu, '$1***')
     .replace(/(^|[^A-Za-z0-9+_-])(?=[A-Za-z0-9+_-]*\d)(?=[A-Za-z0-9+_-]*[A-Za-z])[A-Za-z0-9+_-]{32,}={0,2}/g, '$1***')
 }

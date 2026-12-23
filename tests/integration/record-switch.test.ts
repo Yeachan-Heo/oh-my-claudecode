@@ -149,6 +149,11 @@ describe("record switch: prompt commands and skill injection", () => {
     expect(context).toMatch(/cancel/i);
   });
 
+  it("omc: no-recall reads the slash command at the start of the rest of the prompt", async () => {
+    const out = hookOutput(await runScript("keyword-detector.mjs", { prompt: "omc: no-recall /ralplan plan the cache", cwd, session_id: SESSION }, env, cwd));
+    expect(out.hookSpecificOutput?.additionalContext ?? "").toContain("[RALPLAN INIT]");
+  });
+
   it("control: omc: no-recall without OMC_OFF_RECORD adds no note", async () => {
     delete env.OMC_OFF_RECORD;
     const out = hookOutput(await runScript("keyword-detector.mjs", { prompt: "omc: no-recall cancelomc", cwd, session_id: SESSION }, env, cwd));

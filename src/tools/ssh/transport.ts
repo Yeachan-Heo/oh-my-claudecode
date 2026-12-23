@@ -7,6 +7,7 @@
  */
 
 import { execFile, type ChildProcess } from 'child_process';
+import { childEnv } from '../../utils/windows-search.js';
 import { existsSync } from 'fs';
 import { win32 as windowsPath } from 'path';
 import { sshTargetArgs, type SshHostEntry } from '../../lib/ssh-hosts.js';
@@ -89,7 +90,7 @@ export function runSsh(args: string[], timeoutMs: number, input = ''): Promise<S
     const child = execFile(
       sshBinary(),
       args,
-      { maxBuffer: MAX_BUFFER_BYTES, encoding: 'utf8', windowsHide: true },
+      { maxBuffer: MAX_BUFFER_BYTES, encoding: 'utf8', windowsHide: true, env: childEnv(process.env) },
       (error, stdout, stderr) => {
         if (timedOut) {
           resolve({ stdout, stderr, timedOut: true, outputCut: false });

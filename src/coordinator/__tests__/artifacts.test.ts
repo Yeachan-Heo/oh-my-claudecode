@@ -1,12 +1,14 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { updateRegistry } from '../registry.js';
 import { readEvents } from '../events.js';
 import { callCoordinatorTool } from '../tools.js';
 import { coordinatorStateDir } from '../paths.js';
+import { omcRootOf } from '../artifacts.js';
+import { getOmcRoot, WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
 
 // The artifact reader works under <worktree root>/.omc for the directory a session runs in. The repository is a real
 // git repository so that the worktree root is the test directory itself.
@@ -72,6 +74,22 @@ describe('read_artifacts', () => {
     expect(await callCoordinatorTool('read_artifacts', { session: KEY, path: 'artifacts/link.txt' }, CALL)).toMatchObject({ error: { code: 'path_not_allowed' } });
   });
 
+  it('a session outside git reads the directory it runs in, never the repository of the server', async () => {
+    const plain = mkdtempSync(join(tmpdir(), 'coordinator-plain-'));
+    mkdirSync(join(plain, '.omc', 'plans'), { recursive: true });
+    writeFileSync(join(plain, '.omc', 'plans', 'own.md'), 'own plan\n');
+    updateRegistry((entries) => ({
+      entries: [...entries, {
+        key: 'artifacts-plain', id: 'dddddddd', sessionId: null, settingsPath: null, cwd: plain, idempotencyKey: null, name: 'p',
+        profile: null, registered: false, forked: false, createdAt: '', updatedAt: '',
+      }],
+      value: undefined,
+    }));
+    const result = await callCoordinatorTool('read_artifacts', { session: 'artifacts-plain' }, CALL);
+    expect((result as { data: { files: Array<{ path: string }> } }).data.files.map((file) => file.path)).toEqual(['plans/own.md']);
+    rmSync(plain, { recursive: true, force: true });
+  });
+
   it('a file over 256 KiB is file_too_large', async () => {
     writeFileSync(join(repo, '.omc', 'artifacts', 'big.bin'), Buffer.alloc(300 * 1024, 'a'));
     expect(await callCoordinatorTool('read_artifacts', { session: KEY, path: 'artifacts/big.bin' }, CALL)).toMatchObject({ error: { code: 'file_too_large' } });
@@ -85,5 +103,41 @@ describe('report_status', () => {
     expect(result).toMatchObject({ ok: true, data: { recorded: true } });
     expect(readEvents(KEY, 0, 100).map((event) => [event.type, event.note])).toEqual([['status', 'halfway through the migration']]);
     expect(existsSync(join(coordinatorStateDir(), 'events'))).toBe(true);
+  });
+});
+
+describe('omcRootOf outside git', () => {
+  it('reads the state root of OMC_STATE_DIR, where a session outside git keeps its state', () => {
+    const base = mkdtempSync(join(tmpdir(), 'coordinator-omc-state-'));
+    const stateDir = join(base, 'state');
+    const dir = join(base, 'plain');
+    mkdirSync(dir, { recursive: true });
+    const previous = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    try {
+      expect(omcRootOf(dir)).toBe(getOmcRoot(dir));
+      expect(omcRootOf(dir).startsWith(stateDir)).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('reads the state root of a workspace marker above the directory, when the directory is not a repository', () => {
+    // The OS temp dir is a sensitive root for state anchors, so the workspace sits under the home directory instead.
+    const base = mkdtempSync(join(homedir(), 'coordinator-omc-workspace-'));
+    const workspace = join(base, 'workspace');
+    const dir = join(workspace, 'plain');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(workspace, WORKSPACE_MARKER), '{}\n');
+    const previous = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    try {
+      expect(omcRootOf(dir)).toBe(join(workspace, '.omc'));
+    } finally {
+      if (previous !== undefined) process.env.OMC_STATE_DIR = previous;
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

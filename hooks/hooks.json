@@ -154,6 +154,20 @@
             ]
           }
         ]
+      },
+      {
+        "matcher": "^mcp__(?:(?!__).)*[Cc][Uu][Aa]",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/computer-guard.mjs"
+            ]
+          }
+        ]
       }
     ],
     "PermissionRequest": [
@@ -431,22 +445,6 @@
               "failure"
             ]
           },
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 5,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/channel-stream-hook.mjs"
-            ]
-          }
-        ]
-      }
-    ],
-    "Interrupt": [
-      {
-        "matcher": "*",
-        "hooks": [
           {
             "type": "command",
             "command": "node",
