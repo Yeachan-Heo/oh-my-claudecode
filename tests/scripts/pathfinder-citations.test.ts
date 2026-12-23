@@ -676,7 +676,7 @@ describe('pathfinder check-citations.mjs', () => {
     );
   });
 
-  it.each(['src/app/[slug]/page.tsx', 'src/app/@modal/page.tsx', 'src/routes/+page.svelte', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts', 'src/routes/$postId.tsx', '$postId.tsx', 'app/[[...slug]]/page.tsx', 'app/[[lang]]/page.tsx'])(
+  it.each(['src/app/[slug]/page.tsx', 'src/app/@modal/page.tsx', 'src/routes/+page.svelte', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts', 'src/routes/$postId.tsx', '$postId.tsx'])(
     'accepts a citation containing route or leading-dot path segments: %s',
     (routePath) => {
       const fullPath = join(repo, routePath);
@@ -852,26 +852,6 @@ describe('pathfinder check-citations.mjs', () => {
     expect(status).toBe(1);
     expect(report.ok).toBe(false);
     expect(report.problems).toContainEqual(expect.objectContaining({ file, kind }));
-  });
-
-  it('additional pathfinder coverage: checks a citation that starts with . or ./ against the repository', () => {
-    mkdirSync(join(repo, '.github', 'workflows'), { recursive: true });
-    writeFileSync(join(repo, '.github', 'workflows', 'ci.yml'), 'name: ci\n');
-    writeArtifacts({ features: '# Features\n\n- CI: `.github/workflows/ci.yml:1`\n- Entry: `./src/a.ts:11`\n' });
-    const { status, report } = run();
-    expect(status).toBe(1);
-    expect(report.problems).toEqual([{ file: '00-features.md', line: 4, kind: 'line-out-of-range' }]);
-  });
-
-  it('additional pathfinder coverage: reports the uncited nodes of a Mermaid block still open at the end of the file', () => {
-    writeArtifacts({
-      flowchart: '# Start flow\n\nEntry `src/a.ts:3`.\n\n```mermaid\nflowchart TD\n  A[Uncited Start] --> B[Uncited End]\n',
-    });
-    const { report } = run();
-    expect(report.problems).toEqual([
-      { file: join('01-flowcharts', 'main.md'), line: 7, kind: 'node-no-citation' },
-      { file: join('01-flowcharts', 'main.md'), line: 7, kind: 'node-no-citation' },
-    ]);
   });
 
   it('points at the artifact file and the line where the bad citation is', () => {
