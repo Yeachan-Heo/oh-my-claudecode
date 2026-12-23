@@ -125,6 +125,9 @@ describe('council diff masking', () => {
     'token = response.oauth2_token',
     'apiKey: process.env.S3_KEY_ID,',
     'const key = item.sha256Value;',
+    'const token = "a1";',
+    'const token = "abcdefgh";',
+    'const token = "12345678";',
   ];
   const GITHUB_TOKEN = `ghp_${'a1'.repeat(18)}`;
   // Each secret line of a source file with its secret value, which must go, and a name that must stay. A secret that is not quoted is
@@ -137,6 +140,9 @@ describe('council diff masking', () => {
     ['"client_secret": "Zq8vTr51xW",', 'Zq8vTr51xW', 'client_secret'],
     ['const google = "AIzaSyD9mKq3vT7xLp2wNc8rBh4YjE6uFgHs1Qa";', 'AIzaSyD9mKq3vT7xLp2wNc8rBh4YjE6uFgHs1Qa', 'const google'],
     [`login(user, ${GITHUB_TOKEN});`, GITHUB_TOKEN, 'login(user'],
+    ["const apiKey = '9f8a77c1d2e3';", '9f8a77c1d2e3', 'const apiKey'],
+    ['const cfg = { label: "user\'s key", apiKey: "9f8a77c1d2e3" };', '9f8a77c1d2e3', 'const cfg'],
+    ['const url = "postgres://app:correcthorse@db.internal";', 'correcthorse', 'const url'],
   ];
   // Each secret line of a configuration file (.env, .yml, .properties) with its secret value, which must go, and a name that must stay.
   const CONFIG_SECRET_LINES: Array<[string, string, string, string]> = [
@@ -254,6 +260,49 @@ describe('council diff masking', () => {
       ['docs/notes.md', true],
       ['src/auth.ts', false],
     ]);
+  });
+
+  it('masks a configuration value on a line with a marker that starts with a range', () => {
+    const masked = maskDiff(hunkOf('.env', '@@ token=Zq8vTr51xW @@'));
+    expect(masked).not.toContain('Zq8vTr51xW');
+    expect(masked.split('\n')[4]?.[0]).toBe('+');
+  });
+
+  it('reads each file of a diff on its own rules, in either order of the files', () => {
+    const code = 'diff --git a/src/auth.ts b/src/auth.ts\n@@ -1 +1 @@\n+const key = item.id;\n';
+    const env = 'diff --git a/.env b/.env\n@@ -1 +1 @@\n+password: correct-horse-battery\n';
+    const codeThenEnv = maskDiff(code + env);
+    expect(codeThenEnv).toContain('+const key = item.id;');
+    expect(codeThenEnv).not.toContain('correct-horse-battery');
+    const envThenCode = maskDiff(env + code);
+    expect(envThenCode).toContain('+const key = item.id;');
+    expect(envThenCode).not.toContain('correct-horse-battery');
+  });
+
+  const CONFIG_HEADERS: Array<[string, string]> = [
+    ['a quoted name', 'diff --git "a/config/caf\\303\\251.yml" "b/config/caf\\303\\251.yml"'],
+    ['a prefix other than a/ and b/', 'diff --git c/config/app.yml w/config/app.yml'],
+  ];
+  it.each(CONFIG_HEADERS)('gives a file with %s in its header the configuration rules after a code file', (_form, header) => {
+    const code = 'diff --git a/src/auth.ts b/src/auth.ts\n@@ -1 +1 @@\n+const key = item.id;\n';
+    const masked = maskDiff(`${code}${header}\n@@ -1 +1 @@\n+password: correct-horse-battery\n`);
+    expect(masked).toContain('+const key = item.id;');
+    expect(masked).not.toContain('correct-horse-battery');
+  });
+
+  it('reads a rename as code only when both of its names are code files', () => {
+    const diff = [
+      'diff --git a/config/app.yml b/config/app.ts',
+      'similarity index 80%',
+      'rename from config/app.yml',
+      'rename to config/app.ts',
+      '--- a/config/app.yml',
+      '+++ b/config/app.ts',
+      '@@ -1 +1 @@',
+      '-password: correct-horse-battery',
+      '',
+    ].join('\n');
+    expect(maskDiff(diff)).not.toContain('correct-horse-battery');
   });
 
   it('lets a quote of an ordinary added line pass the grounding check', () => {
@@ -476,6 +525,18 @@ describe('omc council run, wait and status', () => {
     const prompts = promptsOf();
     expect(prompts.length).toBe(10);
     expect(prompts.every((prompt) => prompt.includes('-----BEGIN PRIVATE KEY-----') && !prompt.includes('MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7'))).toBe(true);
+  });
+
+  it('reads the diff of a source file as code when the repository sets diff.mnemonicPrefix', async () => {
+    git(['init', '-q']);
+    git(['config', 'diff.mnemonicPrefix', 'true']);
+    git(['add', 'src/service.ts']);
+    git(['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '-m', 'base']);
+    writeFileSync(join(wd, 'src', 'service.ts'), 'export const limit = 3;\nconst key = item.id;\n', 'utf8');
+    await runCouncil(councilEnv());
+    const prompts = promptsOf();
+    expect(prompts.length).toBe(10);
+    expect(prompts.every((prompt) => prompt.includes('+const key = item.id;') && !prompt.includes('key = ***'))).toBe(true);
   });
 
   it('stays off unless OMC_COUNCIL=1 is set', async () => {
