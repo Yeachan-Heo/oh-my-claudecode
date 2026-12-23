@@ -6,6 +6,7 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import {
   getBackgroundBashPermissionFallback,
   getBackgroundTaskPermissionFallback,
+  hasClaudePermissionAsk,
   isSafeCommand,
   isSafeRepoInspectionCommand,
   isActiveModeRunning,
@@ -740,6 +741,96 @@ describe('permission-handler', () => {
           shouldFallback: true,
           missingTools: ['Bash'],
         });
+      });
+    });
+
+    describe('ask rules against the words the shell runs', () => {
+      let previousConfigDir: string | undefined;
+
+      beforeEach(() => {
+        previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+        process.env.CLAUDE_CONFIG_DIR = path.join(testDir, 'claude-config');
+      });
+
+      afterEach(() => {
+        if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+      });
+
+      const writeAskRules = (ask: string[]) => {
+        fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+        fs.writeFileSync(
+          path.join(testDir, '.claude', 'settings.json'),
+          JSON.stringify({ permissions: { ask } }, null, 2),
+        );
+      };
+
+      it('does not auto-approve a quoted command name or extra spaces that an ask rule covers', () => {
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
+        initializeGitRepo(testDir);
+
+        expect(processPermissionRequest(createInput('"cat" src/safe.ts')).hookSpecificOutput?.decision?.behavior).toBe(
+          'allow',
+        );
+
+        writeAskRules(['Bash(cat:*)', 'Bash(ls -la)']);
+        for (const command of ['"cat" src/safe.ts', "'cat' src/safe.ts", 'ls  -la']) {
+          const result = processPermissionRequest(createInput(command));
+          expect(result.continue).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
+        }
+      });
+
+      it('applies a wildcard-only or mid-pattern ask rule to the command', () => {
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
+        initializeGitRepo(testDir);
+
+        const cases: Array<[string, string]> = [
+          ['Bash(*)', 'git status'],
+          ['Bash(:*)', 'cat src/safe.ts'],
+          ['Bash(cat *.ts)', 'cat src/safe.ts'],
+          ['Bash(gh * view*)', 'gh pr view 1'],
+          ['Bash(gh * view:*)', 'gh pr view 1'],
+        ];
+        for (const [rule, command] of cases) {
+          writeAskRules([rule]);
+          const result = processPermissionRequest(createInput(command));
+          expect(result.continue, `${rule} ${command}`).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior, `${rule} ${command}`).not.toBe('allow');
+        }
+      });
+
+      it.each([
+        ['cat config/secrets', 'config/secrets'],
+        ['cat submodules/lib/.git', 'submodules/lib/.git'],
+        ['head -n 20 packages/api/secrets', 'packages/api/secrets'],
+        ['cat keys/.ssh', 'keys/.ssh'],
+        ['cat pkg/node_modules/.cache', 'pkg/node_modules/.cache'],
+      ])('does not auto-approve %s, a sensitive file nested under a directory named secrets, .ssh, .git or node_modules/.cache', (command, file) => {
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
+        fs.mkdirSync(path.join(testDir, path.dirname(file)), { recursive: true });
+        fs.writeFileSync(path.join(testDir, file), 'API_KEY=fake\n');
+        initializeGitRepo(testDir);
+
+        const result = processPermissionRequest(createInput(command));
+        expect(result.continue).toBe(true);
+        expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
+
+        const control = processPermissionRequest(createInput('cat src/safe.ts'));
+        expect(control.hookSpecificOutput?.decision?.behavior).toBe('allow');
+      });
+
+      it('matches a glob with several wildcards on a long command in linear time', () => {
+        writeAskRules(['Bash(*git*commit*-m*z)']);
+        const longCommand = 'git commit -m '.repeat(200);
+
+        const started = Date.now();
+        expect(hasClaudePermissionAsk(testDir, 'Bash', longCommand)).toBe(false);
+        expect(hasClaudePermissionAsk(testDir, 'Bash', `${longCommand}z`)).toBe(true);
+        expect(Date.now() - started).toBeLessThan(1000);
       });
     });
 

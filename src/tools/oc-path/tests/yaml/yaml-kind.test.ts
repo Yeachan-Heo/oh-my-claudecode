@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { LineCounter, parseDocument } from "yaml";
 import { inferKind } from "../../dispatch.js";
 import { findOcPaths } from "../../find.js";
 import { parseOcPath } from "../../oc-path.js";
@@ -223,6 +224,50 @@ describe("YAML", () => {
   ])("rejects sentinel-bearing YAML before raw emit: %s at %s", (raw, address, value) => {
     expect(() => set(raw, address, value)).toThrow(OcEmitSentinelError);
   });
+  it.each([
+    "a: 1\na: 2\n",
+    "{a: 1, a: 2}\n",
+    "outer:\n  - x: 1\n    x: 2\n",
+    "n: 1\nn: 2\nm:\n  k: 1\n  k: 1\n",
+    "1: x\n0x1: y\n",
+    ": 1\n: 2\n",
+    "!!set\n? a\n? a\n",
+    "k: !!pairs {a: 1, a: 2}\n",
+    "k: !!pairs [{a: 1, a: 2}]\n",
+    "k: !!omap [{a: 1, a: 2}]\n",
+  ])("reports repeated map keys exactly as the library parses them: %j", (raw) => {
+    const errors = (doc: { errors: readonly { code: string; message: string; pos: readonly number[] }[] }) =>
+      doc.errors.map(({ code, message, pos }) => ({ code, message, pos }));
+    const library = parseDocument(raw, { prettyErrors: false });
+    expect(errors(library)).toContainEqual(expect.objectContaining({ code: "DUPLICATE_KEY" }));
+    expect(errors(parseYaml(raw).doc)).toEqual(errors(library));
+  });
+
+  it.each(["k: !!pairs [{a: 1, a: 2}]\n", "k: !!omap [{a: 1, a: 2}]\n"])(
+    "reports a repeated key inside an ordered pair list as the library does: %j",
+    (raw) => {
+      const errors = parseYaml(raw).doc.errors.map(({ code, message }) => ({ code, message }));
+      expect(errors).toEqual([
+        { code: "DUPLICATE_KEY", message: "Map keys must be unique" },
+        { code: "TAG_RESOLVE_FAILED", message: "Each pair must have its own sequence indicator" },
+      ]);
+    },
+  );
+
+  it("reports a repeated key on the same line as a single library read", () => {
+    const raw = "ok: 1\nname: a\nname: b\n";
+    const single = new LineCounter();
+    const library = parseDocument(raw, { prettyErrors: false, lineCounter: single });
+    const ours = parseYaml(raw);
+    const offset = library.errors[0].pos[0];
+    expect(single.linePos(offset)).toEqual({ line: 3, col: 1 });
+    expect(ours.lineCounter.linePos(ours.doc.errors[0].pos[0])).toEqual(single.linePos(offset));
+  });
+
+  it("parses a map with distinct keys without errors", () => {
+    expect(parseYaml("a: 1\nb: [1, 2]\n.nan: x\n").doc.errors).toEqual([]);
+  });
+
   it("stops recursive alias cycles without dropping the first edge", () => {
     const ast = parseYaml("root: &root\n  label: ok\n  self: *root\n");
     const matches = findOcPaths(ast, path("**/label"));
