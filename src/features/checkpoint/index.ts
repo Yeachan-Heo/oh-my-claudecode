@@ -17,8 +17,8 @@
  *   which keeps ignored paths like node_modules) and requires --force
  *   when the working tree is dirty, because it discards uncommitted work.
  *   Every rollback first records a `pre-rollback` point, so it can be undone.
- * - The `.omc/` state directory is never part of a snapshot and never removed
- *   by a rollback: OMC writes its own state there while the run is active.
+ * - The `.omc/` state directory is never part of an automatic checkpoint and never removed
+ *   by a rollback: OMC writes its own state there while the run is active. A sandbox snapshot keeps it (`includeOmcState`).
  */
 
 import { createHash } from "crypto";
@@ -48,8 +48,6 @@ const AUTO_KEEP_DEFAULT = 50;
 const AUTO_DAYS_DEFAULT = 7;
 /** Pathspec that keeps the OMC state directory out of snapshots (at any depth). */
 const OMC_STATE_EXCLUDE = ":(exclude,glob)**/.omc/**";
-/** Pathspec of the OMC state directory itself, at any depth: the inverse of OMC_STATE_EXCLUDE. */
-const OMC_STATE_INCLUDE = ":(glob)**/.omc/**";
 
 /** Author/committer identity for shadow commits (never uses user git config). */
 const SHADOW_IDENTITY = [
@@ -88,10 +86,11 @@ export interface CheckpointOptions {
   /** Whether a nested repository is left out of the snapshot (`skip`, the default) or recorded as a gitlink (`record`). */
   readonly nested?: NestedRepositoryMode;
   /**
-   * Keeps the tracked files of the OMC state directory in the snapshot, with their uncommitted changes. Untracked ones stay
-   * out. A sandbox fork restores the whole tree, so a tracked state file missing from it would look deleted.
+   * Keeps the OMC state directory (`.omc/`) in the snapshot: its tracked files with their uncommitted changes, and its untracked
+   * files that the ignore rules do not cover. Automatic checkpoints leave it out. A sandbox fork restores the whole tree, so a
+   * state file missing from it would look deleted, or never have been written.
    */
-  readonly trackedState?: boolean;
+  readonly includeOmcState?: boolean;
 }
 
 /** A nested repository without a commit, which the snapshot cannot record. `path` is its directory, relative to the worktree. */
@@ -289,9 +288,10 @@ function ancestorReplaced(toplevel: string, path: Buffer): boolean {
 /**
  * Re-applies the entries a sparse checkout keeps out of the working tree. The temporary index is seeded without the
  * skip-worktree flag, so `git add -A --sparse` reads those absent files as deletions; the snapshot keeps the content
- * the real index holds for them. Paths stay raw bytes: a name need not be UTF-8, and re-encoding it would change it.
+ * the real index holds for them, within `scope`, the pathspec the snapshot stages. Paths stay raw bytes: a name need not be
+ * UTF-8, and re-encoding it would change it.
  */
-function restoreSkippedEntries(repo: Repo, tmpIndexEnv: NodeJS.ProcessEnv): void {
+function restoreSkippedEntries(repo: Repo, tmpIndexEnv: NodeJS.ProcessEnv, scope: readonly string[]): void {
   const toplevel = repo.cwd;
   const skipped = new Set(
     nulRecords(gitBytes(repo, ["ls-files", "-z", "-t"]))
@@ -300,7 +300,7 @@ function restoreSkippedEntries(repo: Repo, tmpIndexEnv: NodeJS.ProcessEnv): void
       .map((record) => record.subarray(2).toString("hex")),
   );
   if (skipped.size === 0) return;
-  const entries = nulRecords(gitBytes(repo, ["ls-files", "--stage", "-z", "--", ".", OMC_STATE_EXCLUDE])).filter((record) => {
+  const entries = nulRecords(gitBytes(repo, ["ls-files", "--stage", "-z", "--", ...scope])).filter((record) => {
     const tab = record.indexOf(0x09);
     if (tab < 0) return false;
     const path = record.subarray(tab + 1);
@@ -397,12 +397,12 @@ function snapshotTree(
   repo: Repo,
   exclude: readonly string[] = [],
   nested: NestedRepositoryMode = "skip",
-  trackedState = false,
+  includeOmcState = false,
 ): string {
   const tmpIndexDir = mkdtempSync(join(tmpdir(), "omc-checkpoint-"));
   try {
     if (nested === "record") {
-      const unborn = unbornNestedRepository(repo, exclude);
+      const unborn = unbornNestedRepository(repo, exclude, includeOmcState);
       if (unborn !== undefined) throw new UnbornNestedRepositoryError(unborn);
     }
     const tmpIndexEnv = { ...repo.env, GIT_INDEX_FILE: join(tmpIndexDir, "index") };
@@ -413,9 +413,9 @@ function snapshotTree(
     // executables and symlinks as plain files when core.fileMode or
     // core.symlinks is false. Without stat data or assume-unchanged bits,
     // every tracked file is still read from the worktree.
-    // Tracked .omc files are left out too, unless the caller keeps them: then they are seeded here and staged again below.
-    const seed = trackedState ? ["."] : [".", OMC_STATE_EXCLUDE];
-    const trackedEntries = gitBytes(repo, ["ls-files", "--stage", "-z", "--", ...seed]);
+    // The OMC state directory is left out of the seed and of the staging unless the caller keeps it; both share this scope.
+    const scope = includeOmcState ? ["."] : [".", OMC_STATE_EXCLUDE];
+    const trackedEntries = gitBytes(repo, ["ls-files", "--stage", "-z", "--", ...scope]);
     gitBytes(repo, ["update-index", "-z", "--index-info"], { env: tmpIndexEnv, input: trackedEntries });
     // A sparse checkout's cone refuses a path outside it, and the sandbox's own files sit outside the cone whenever
     // `.omc/` is not part of it. Staging with `--sparse` allows them, and the exclusions are applied while staging so
@@ -430,20 +430,10 @@ function snapshotTree(
     // can refuse what a fork cannot restore.
     const excluded = [...exclude, ...(nested === "skip" ? nestedRepositories(repo) : [])];
     const exclusions = excluded.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude,literal)${path}`);
-    gitBytesGroupKilled(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ".", OMC_STATE_EXCLUDE, ...exclusions], {
+    gitBytesGroupKilled(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...scope, ...exclusions], {
       env: tmpIndexEnv,
     });
-    if (trackedState) {
-      // The add above skips the state directory, so its tracked files keep the blobs of the seed. They are staged again by
-      // name: that reads their worktree content, and records a deletion for a tracked file that is gone.
-      const tracked = nulRecords(gitBytes(repo, ["ls-files", "-z", "--", OMC_STATE_INCLUDE])).map(
-        (record) => `:(literal)${record.toString("utf8")}`,
-      );
-      if (tracked.length > 0) {
-        gitBytesGroupKilled(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...tracked], { env: tmpIndexEnv });
-      }
-    }
-    if (sparse) restoreSkippedEntries(repo, tmpIndexEnv);
+    if (sparse) restoreSkippedEntries(repo, tmpIndexEnv, scope);
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
     // match, and `git rm --cached` is limited to the sparse cone, so the entries are listed from the index and removed
     // by name.
@@ -475,7 +465,7 @@ function nestedRepositories(repo: Repo): string[] {
     const children: string[] = [];
     for (const dir of level) {
       // A `.git` entry is only a candidate: git decides whether it makes a repository root.
-      if (existsSync(join(repo.cwd, dir, ".git")) && isRepositoryRoot(repo.cwd, dir, repo.deadline)) {
+      if (isNestedRepository(repo, dir)) {
         nested.push(dir);
         continue;
       }
@@ -489,13 +479,13 @@ function nestedRepositories(repo: Repo): string[] {
 
 /**
  * The first nested repository that the snapshot would record and that has no commit: `git add` cannot write a gitlink for it,
- * and fails the whole snapshot with a message that names no fix. The state directory and the caller's excludes are left out of
- * the search, as the snapshot leaves them out.
+ * and fails the whole snapshot with a message that names no fix. The state directory is searched only when the snapshot keeps
+ * it, and the caller's excludes are left out of the search, as the snapshot leaves them out.
  */
-function unbornNestedRepository(repo: Repo, exclude: readonly string[]): string | undefined {
+function unbornNestedRepository(repo: Repo, exclude: readonly string[], includeOmcState: boolean): string | undefined {
   return nestedRepositories(repo).find(
     (dir) =>
-      !dir.split("/").includes(".omc") &&
+      (includeOmcState || !dir.split("/").includes(".omc")) &&
       !exclude.some((path) => dir === path || dir.startsWith(`${path}/`)) &&
       !repositoryHasCommit(repo, dir),
   );
@@ -518,19 +508,64 @@ function repositoryHasCommit(repo: Repo, dir: string): boolean {
 }
 
 /**
- * The nested repository a full rollback would overwrite or remove, with the checkpoint path that reaches it, or undefined.
- * The restore writes every checkpoint file: one inside a nested repository would be written into a repository that the
- * pre-rollback point does not hold, and one standing where a nested repository is replaces it with its `.git`.
+ * The nested repository a full rollback would write into or replace, with the checkpoint path that reaches it, or undefined.
+ * The restore writes every checkpoint file, so a repository on or above such a path is in the way whatever the ignore rules
+ * say: the pre-rollback point does not hold its contents. A gitlink names a repository by its directory and writes nothing
+ * into it, so it is not a checkpoint path. A directory standing where a checkpoint file goes is searched, since the restore
+ * replaces it.
  */
 function nestedRepositoryInTheWay(repo: Repo, full: string): { dir: string; path: string } | undefined {
-  const nested = nestedRepositories(repo);
-  if (nested.length === 0) return undefined;
-  const files = nulRecords(gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", full])).map((record) => record.toString("utf8"));
-  for (const dir of nested) {
-    const path = files.find((file) => file === dir || file.startsWith(`${dir}/`) || dir.startsWith(`${file}/`));
-    if (path !== undefined) return { dir, path };
+  // Each directory that a checkpoint file reaches, with the first such file.
+  const reached = new Map<string, string>();
+  const files: string[] = [];
+  for (const record of nulRecords(gitBytes(repo, ["ls-tree", "-r", "-z", full]))) {
+    const tab = record.indexOf(0x09);
+    if (tab < 0 || record.subarray(0, tab).toString("utf8").startsWith("160000 ")) continue;
+    const file = record.subarray(tab + 1).toString("utf8");
+    files.push(file);
+    const parts = file.split("/");
+    for (let depth = 1; depth <= parts.length; depth += 1) {
+      const dir = parts.slice(0, depth).join("/");
+      if (!reached.has(dir)) reached.set(dir, file);
+    }
+  }
+  for (const [dir, path] of reached) {
+    if (isNestedRepository(repo, dir)) return { dir, path };
+  }
+  for (const file of files) {
+    if (!isDirectoryEntry(join(repo.cwd, file))) continue;
+    const dir = repositoryBelow(repo, file);
+    if (dir !== undefined) return { dir, path: file };
   }
   return undefined;
+}
+
+/** Whether `path` is itself a directory, not a symbolic link to one. A path that cannot be read is not a directory here. */
+function isDirectoryEntry(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The first repository at or below `dir` (relative to the worktree), or undefined. The ignore rules do not apply here, as the
+ * restore does not apply them. A `.git` directory is not searched into: it belongs to the repository that holds it.
+ */
+function repositoryBelow(repo: Repo, dir: string): string | undefined {
+  if (isNestedRepository(repo, dir)) return dir;
+  for (const name of subdirectories(join(repo.cwd, dir))) {
+    if (name === ".git") continue;
+    const found = repositoryBelow(repo, `${dir}/${name}`);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/** Whether `dir` (relative to the worktree) holds a `.git` that git takes for a repository root. */
+function isNestedRepository(repo: Repo, dir: string): boolean {
+  return existsSync(join(repo.cwd, dir, ".git")) && isRepositoryRoot(repo.cwd, dir, repo.deadline);
 }
 
 /** The names of the subdirectories of `dir`. A directory that cannot be read, or vanished, holds nothing the snapshot takes. */
@@ -615,12 +650,12 @@ function snapshotCommit(
     refPrefix?: string;
     tree?: string;
     nested?: NestedRepositoryMode;
-    trackedState?: boolean;
+    includeOmcState?: boolean;
   } = {},
 ): string {
-  const { exclude, refPrefix = REF_PREFIX, nested, trackedState } = options;
+  const { exclude, refPrefix = REF_PREFIX, nested, includeOmcState } = options;
   const subject = label.replace(/\s+/g, " ").trim();
-  const tree = options.tree ?? snapshotTree(repo, exclude, nested, trackedState);
+  const tree = options.tree ?? snapshotTree(repo, exclude, nested, includeOmcState);
 
   // Parent onto HEAD when the repository has commits; orphan trees are
   // valid snapshots for freshly-initialized repositories and shadow repositories.
@@ -653,7 +688,12 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
   const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
   return withCheckpointGitTimeout(gitTimeoutMs, () => {
     const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
-    return snapshotCommit(repo, label, { exclude, refPrefix, nested, trackedState: options.trackedState === true }).slice(0, 12);
+    return snapshotCommit(repo, label, {
+      exclude,
+      refPrefix,
+      nested,
+      includeOmcState: options.includeOmcState === true,
+    }).slice(0, 12);
   });
 }
 

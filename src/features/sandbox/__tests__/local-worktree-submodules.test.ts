@@ -105,12 +105,14 @@ describe('local_worktree sandbox provider', () => {
     );
     expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).toBe('');
   });
-  it('forks a tracked .omc file with its uncommitted change, and leaves an untracked .omc file out', () => {
+  it('forks the OMC state directory: a tracked file with its uncommitted change, and untracked files too', () => {
     mkdirSync(join(repo, '.omc', 'skills'), { recursive: true });
     writeFileSync(join(repo, '.omc', 'skills', 'README.md'), 'committed\n');
     git(repo, ['add', '.omc/skills/README.md']);
     git(repo, ['commit', '-q', '-m', 'track the omc skills']);
     writeFileSync(join(repo, '.omc', 'skills', 'README.md'), 'uncommitted\n');
+    mkdirSync(join(repo, '.omc', 'skills', 'new'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'skills', 'new', 'SKILL.md'), 'new skill\n');
     writeFileSync(join(repo, '.omc', 'untracked.txt'), 'untracked\n');
     const provider = createLocalWorktreeProvider(repo);
 
@@ -118,7 +120,8 @@ describe('local_worktree sandbox provider', () => {
     const branch = provider.fork(snapshot.snapshot_id);
 
     expect(readFileSync(join(branch.location, '.omc', 'skills', 'README.md'), 'utf8')).toBe('uncommitted\n');
-    expect(existsSync(join(branch.location, '.omc', 'untracked.txt'))).toBe(false);
+    expect(readFileSync(join(branch.location, '.omc', 'skills', 'new', 'SKILL.md'), 'utf8')).toBe('new skill\n');
+    expect(readFileSync(join(branch.location, '.omc', 'untracked.txt'), 'utf8')).toBe('untracked\n');
   });
   it('leaves an embedded repository out of an automatic checkpoint, while the sandbox still refuses it', () => {
     const embedded = join(repo, 'embedded');

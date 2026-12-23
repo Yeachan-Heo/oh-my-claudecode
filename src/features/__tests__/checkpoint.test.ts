@@ -967,6 +967,99 @@ describe("snapshots of directories outside the tracked tree", () => {
   });
 });
 
+describe("OMC state directory in a snapshot that keeps it", () => {
+  it("keeps a tracked state file that a sparse checkout leaves out of the working tree", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, ".omc", "skills"), { recursive: true });
+    writeFileSync(join(dir, ".omc", "skills", "README.md"), "committed\n");
+    mkdirSync(join(dir, "sub"));
+    writeFileSync(join(dir, "sub", "included.txt"), "in\n");
+    git(dir, ["add", "."]);
+    git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add state and sub"]);
+    git(dir, ["sparse-checkout", "init", "--cone"]);
+    git(dir, ["sparse-checkout", "set", "sub"]);
+    expect(existsSync(join(dir, ".omc", "skills", "README.md"))).toBe(false);
+
+    const id = createCheckpoint(dir, "sparse state", { includeOmcState: true });
+
+    expect(git(dir, ["show", `${id}:.omc/skills/README.md`])).toBe("committed");
+    expect(git(dir, ["show", `${id}:sub/included.txt`])).toBe("in");
+  });
+
+  it("keeps an untracked state file that the ignore rules do not cover, and an automatic point leaves it out", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, ".omc", "skills", "new"), { recursive: true });
+    writeFileSync(join(dir, ".omc", "skills", "new", "SKILL.md"), "new skill\n");
+
+    const automatic = createCheckpoint(dir, "automatic");
+    expect(git(dir, ["ls-tree", "-r", "--name-only", automatic]).split("\n")).not.toContain(".omc/skills/new/SKILL.md");
+
+    const id = createCheckpoint(dir, "with state", { includeOmcState: true });
+    expect(git(dir, ["show", `${id}:.omc/skills/new/SKILL.md`])).toBe("new skill");
+  });
+
+  it("keeps the other files of a snapshot when a tracked state directory became a symbolic link", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, ".omc", "skills"), { recursive: true });
+    writeFileSync(join(dir, ".omc", "skills", "README.md"), "committed\n");
+    git(dir, ["add", "."]);
+    git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "track state"]);
+    const outside = mkdtempSync(join(tmpdir(), "omc-checkpoint-outside-"));
+    tempDirs.push(outside);
+    rmSync(join(dir, ".omc"), { recursive: true, force: true });
+    symlinkSync(outside, join(dir, ".omc"));
+
+    const id = createCheckpoint(dir, "state link", { includeOmcState: true });
+
+    expect(git(dir, ["show", `${id}:base.txt`])).toBe("v1");
+  });
+
+  it("refuses a full rollback where a checkpoint file would replace a repository that an ignore rule covers", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "lib"), "a plain file\n");
+    const id = createCheckpoint(dir, "file at lib");
+    rmSync(join(dir, "lib"), { force: true });
+    appendFileSync(join(dir, ".gitignore"), "lib/\n");
+    git(dir, ["init", "-q", "lib"]);
+    writeFileSync(join(dir, "lib", "own.txt"), "own\n");
+
+    expect(() => rollbackToCheckpoint(dir, id, true)).toThrow(/nested repository lib is in the way of checkpoint path lib/);
+    expect(readFileSync(join(dir, "lib", "own.txt"), "utf8")).toBe("own\n");
+    expect(listCheckpoints(dir)).toHaveLength(1);
+  });
+
+  it("refuses a full rollback where a checkpoint file would replace a directory holding an ignored repository", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "lib"), "a plain file\n");
+    const id = createCheckpoint(dir, "file at lib");
+    rmSync(join(dir, "lib"), { force: true });
+    appendFileSync(join(dir, ".gitignore"), "lib/\n");
+    mkdirSync(join(dir, "lib", "inner"), { recursive: true });
+    git(join(dir, "lib", "inner"), ["init", "-q"]);
+    writeFileSync(join(dir, "lib", "inner", "own.txt"), "own\n");
+
+    expect(() => rollbackToCheckpoint(dir, id, true)).toThrow(
+      /nested repository lib\/inner is in the way of checkpoint path lib/,
+    );
+    expect(readFileSync(join(dir, "lib", "inner", "own.txt"), "utf8")).toBe("own\n");
+  });
+
+  it("does not refuse a full rollback over a checkpoint gitlink, which names the repository already there", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "lib"));
+    git(join(dir, "lib"), ["init", "-q"]);
+    writeFileSync(join(dir, "lib", "lib.txt"), "lib\n");
+    git(join(dir, "lib"), ["add", "."]);
+    commit(join(dir, "lib"), "lib");
+    const id = createCheckpoint(dir, "record lib", { nested: "record" });
+    expect(git(dir, ["ls-tree", id, "lib"])).toContain("160000 commit");
+
+    expect(() => rollbackToCheckpoint(dir, id, true)).not.toThrow();
+    expect(existsSync(join(dir, "lib", ".git"))).toBe(true);
+    expect(readFileSync(join(dir, "lib", "lib.txt"), "utf8")).toBe("lib\n");
+  });
+});
+
 describe("shadow repositories of directories outside git", () => {
   /** Runs `run` with OMC_HOME pointed at a fresh state home, and restores the previous value afterwards. */
   function withStateHome(run: (stateHome: string) => void): void {

@@ -773,8 +773,8 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
       // the same shadow commit, so a release that ran between the two could delete that very ref, and the update would
       // then register a snapshot whose commit no longer exists.
       return withGitTimeout(gitTimeoutMs, () => update((registry) => {
-        // A nested repository is recorded, not skipped: the checks below refuse what a fork cannot restore. The tracked files
-        // of the OMC state directory are kept, so a fork restores them with their uncommitted changes.
+        // A nested repository is recorded, not skipped: the checks below refuse what a fork cannot restore. The OMC state
+        // directory is kept, so a fork restores the state the run left behind, uncommitted changes included.
         let shortId: string;
         try {
           shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, {
@@ -782,7 +782,7 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
             refPrefix,
             gitTimeoutMs,
             nested: 'record',
-            trackedState: true,
+            includeOmcState: true,
           });
         } catch (error) {
           if (error instanceof UnbornNestedRepositoryError) {
