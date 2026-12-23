@@ -11,7 +11,7 @@ const headings = (text: string): Set<string> =>
 
 // Limits are the measured size after the split, rounded up to 1000 bytes.
 const LIMITS: Record<string, number> = {
-  'skills/omc-doctor/SKILL.md': 43000,
+  'skills/omc-doctor/SKILL.md': 44000,
   'skills/team/SKILL.md': 32000,
 };
 

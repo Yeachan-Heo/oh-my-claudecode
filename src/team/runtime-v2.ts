@@ -44,6 +44,7 @@ import {
   teamWorkspaceHash,
 } from "./state-paths.js";
 import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
+import { resolveHostBashSessionId } from "../lib/session-id.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
 import type {
   TaskAllocationInput,
@@ -182,6 +183,7 @@ import {
   normalizeTeamWorktreeMode,
   type TeamWorktreeMode,
   resolveLeaderBranch,
+  isStackBaseEnabled,
 } from "./git-worktree.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
@@ -258,6 +260,7 @@ import {
 } from "./task-recovery-checkpoint.js";
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
 import {
+  completionMetadataFor,
   teamAdoptRecoveryReservations,
   teamListTasks,
   teamMarkTaskCompleted,
@@ -1955,6 +1958,7 @@ const CLAIM_ERROR_CODES = new Set([
   "claim_conflict",
   "invalid_input",
   "operation_failed",
+  "stack_base_unavailable",
   "task_not_found",
   "worker_not_found",
 ]);
@@ -7923,8 +7927,9 @@ async function rollbackStartedNativeWorktreeStartup(args: {
 // ---------------------------------------------------------------------------
 
 function resolveLeaderClaudeSessionId(): string | undefined {
+  // The host sets the session id in a Bash command as CLAUDE_CODE_SESSION_ID; the shared resolver reads it with the others.
   for (const raw of [
-    process.env.CLAUDE_SESSION_ID,
+    resolveHostBashSessionId(),
     process.env.OMC_SESSION_ID,
   ]) {
     const candidate = typeof raw === "string" ? raw.trim() : "";
@@ -8573,6 +8578,7 @@ export async function startTeamV2(
       workspace_mode: workspaceMode,
       worktree_mode: worktreeMode,
       ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
+      ...(isStackBaseEnabled() ? { stack_base: true } : {}),
       lifecycle_state: "starting",
       service_descriptor: config.autoMerge
         ? {
@@ -8642,6 +8648,7 @@ export async function startTeamV2(
       workspace_mode: teamConfig.workspace_mode,
       worktree_mode: teamConfig.worktree_mode,
       ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
+      ...(teamConfig.stack_base === true ? { stack_base: true } : {}),
       leader_pane_id: leaderPaneId,
       hud_pane_id: null,
       resize_hook_name: null,
@@ -9973,6 +9980,9 @@ async function processCliWorkerVerdictsUnderLock(
                       verdict_findings: payload.findings,
                       verdict_role: payload.role,
                       verdict_source: "cli_worker_output_contract",
+                      ...(terminalStatus === "completed"
+                        ? await completionMetadataFor(sanitized, cwd, worker.name)
+                        : {}),
                     },
                     ...(terminalStatus === "failed"
                       ? {

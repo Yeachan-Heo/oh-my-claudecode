@@ -18,6 +18,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ADAPT",
+      "class": "public"
+    },
+    {
       "name": "OMC_AFK_INCLUDE_USER_SETTINGS",
       "class": "public"
     },
@@ -114,6 +118,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNEL",
+      "class": "public"
+    },
+    {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
     },
@@ -132,6 +140,10 @@
     {
       "name": "OMC_CONFIG_PATH",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CONNECTORS",
+      "class": "public"
     },
     {
       "name": "OMC_CONTENT_RULES",
@@ -370,6 +382,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_HERDR_BRIDGE",
+      "class": "public"
+    },
+    {
       "name": "OMC_HINDSIGHT_API_KEY",
       "class": "public"
     },
@@ -428,6 +444,10 @@
     {
       "name": "OMC_HUD_UNBUILT_VERSION",
       "class": "internal"
+    },
+    {
+      "name": "OMC_INTEGRATION_BRANCH",
+      "class": "public"
     },
     {
       "name": "OMC_INTEROP_TOOLS_ENABLED",
@@ -627,6 +647,10 @@
     },
     {
       "name": "OMC_NOTIFY_COMPACTION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTIFY_LAST_REPLY",
       "class": "public"
     },
     {
@@ -938,6 +962,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SESSION_OWNER_PID",
+      "class": "internal"
+    },
+    {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
       "class": "public"
     },
@@ -1019,6 +1047,14 @@
     },
     {
       "name": "OMC_SUBAGENT_TOKEN_LIMIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TASK_EVENTS_HEARTBEAT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TASK_JOURNAL",
       "class": "public"
     },
     {
@@ -1115,6 +1151,10 @@
     },
     {
       "name": "OMC_TEAM_SKIP_READY_WAIT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_STACK_BASE",
       "class": "internal"
     },
     {
@@ -1294,6 +1334,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_TRUST_PROJECT_TOOLS",
       "class": "public"
     },
@@ -1336,6 +1380,26 @@
     {
       "name": "OMC_UPDATE_RECONCILE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WATCH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_COPY_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_MAP_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_PASTE_CMD",
+      "class": "public"
     },
     {
       "name": "OMC_WEBHOOK",

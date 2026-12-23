@@ -16,7 +16,11 @@ import {
 
 import { resolveRunDirHandle } from "./run-dir.js";
 import type { RunDirHandle } from "./run-dir.js";
-import { readContainedFileNoFollow, withContainedOperations } from "./safe-fs.js";
+import {
+  readContainedFileNoFollow,
+  removeOrphanedRollbackLinks,
+  withContainedOperations,
+} from "./safe-fs.js";
 import type {
   ProjectionSnapshotEnvelope,
   ProjectionStore,
@@ -134,6 +138,17 @@ export function sameSnapshotBinding(left: SnapshotBinding, right: SnapshotBindin
   );
 }
 
+/** Clears the orphaned rollback link of `projection.json`; a run directory that does not exist has none. */
+function clearOrphanedSnapshotLink(runDir: RunDirHandle): void {
+  try {
+    withContainedOperations(runDir, (operations) =>
+      removeOrphanedRollbackLinks(operations, PROJECTION_FILE_NAME),
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
 /** Load/save surface over one run's `<run_id>/projection.json`. */
 export class FileProjectionStore implements ProjectionStore {
   private readonly runsRoot: string;
@@ -214,6 +229,7 @@ export class FileProjectionStore implements ProjectionStore {
   async load(): Promise<ProjectionSnapshotEnvelope | null> {
     const runDir = this.runDir();
     const filePath = join(runDir.path, PROJECTION_FILE_NAME);
+    clearOrphanedSnapshotLink(runDir);
     let content: string;
     try {
       content = readContainedFileNoFollow(runDir, PROJECTION_FILE_NAME);

@@ -91,7 +91,7 @@ describe('whats-new consent', () => {
   }, 600_000);
 
   afterAll(() => {
-    if (buildRoot !== undefined) rmSync(buildRoot, { recursive: true, force: true });
+    if (buildRoot !== undefined) rmSync(buildRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
   });
 
   let home: string;

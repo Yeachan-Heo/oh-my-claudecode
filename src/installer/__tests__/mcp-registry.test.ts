@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 
@@ -917,6 +917,212 @@ describe('unified MCP registry sync', () => {
     expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'))).toEqual({
       mcpServers: {
         customLocal: { command: 'custom-local', args: ['serve'] },
+        gitnexus: { command: 'gitnexus', args: ['mcp'] },
+      },
+    });
+  });
+
+  it('keeps foreign servers and the fields the registry does not know when syncing another server', () => {
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+    }, null, 2));
+    const remote = {
+      type: 'http',
+      url: 'https://mcp.example.com/mcp',
+      headers: { Authorization: 'Bearer token' },
+      oauth: { clientId: 'client-id', callbackPort: 8080 },
+      headersHelper: '/usr/local/bin/mcp-headers',
+    };
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({
+      mcpServers: { remote },
+    }, null, 2));
+
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'))).toEqual({
+      mcpServers: {
+        remote,
+        gitnexus: { command: 'gitnexus', args: ['mcp'] },
+      },
+    });
+  });
+
+  it('keeps foreign entries that have neither command nor url, and non-object entries', () => {
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+    }, null, 2));
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({
+      mcpServers: {
+        notes: { cwd: '/home/user/notes', comment: 'no transport yet' },
+        scalar: 'not-an-object',
+      },
+    }, null, 2));
+
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'))).toEqual({
+      mcpServers: {
+        notes: { cwd: '/home/user/notes', comment: 'no transport yet' },
+        scalar: 'not-an-object',
+        gitnexus: { command: 'gitnexus', args: ['mcp'] },
+      },
+    });
+  });
+
+  it('keeps the unknown fields of a registry server whose command and url still match', () => {
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+      swapped: { command: 'new-tool' },
+    }, null, 2));
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({
+      mcpServers: {
+        gitnexus: { command: 'gitnexus', args: ['old'], cwd: '/home/user/repo' },
+        swapped: { command: 'old-tool', cwd: '/home/user/other' },
+      },
+    }, null, 2));
+
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'))).toEqual({
+      mcpServers: {
+        gitnexus: { cwd: '/home/user/repo', command: 'gitnexus', args: ['mcp'] },
+        swapped: { command: 'new-tool' },
+      },
+    });
+    const status = inspectUnifiedMcpRegistrySync();
+    expect(status.claudeMissing).toEqual([]);
+    expect(status.claudeMismatched).toEqual([]);
+  });
+
+  it('keeps cwd and other unknown fields when the registry is first bootstrapped from Claude settings', () => {
+    const settings = {
+      theme: 'dark',
+      mcpServers: {
+        gitnexus: { command: 'gitnexus', args: ['mcp'], cwd: '/home/user/repo' },
+      },
+    };
+
+    const { settings: syncedSettings, result } = syncUnifiedMcpRegistryTargets(settings);
+
+    expect(result.bootstrappedFromClaude).toBe(true);
+    expect(syncedSettings).toEqual({ theme: 'dark' });
+    expect(JSON.parse(readFileSync(getUnifiedMcpRegistryPath(), 'utf-8'))).toEqual({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+    });
+    expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'))).toEqual({
+      mcpServers: {
+        gitnexus: { cwd: '/home/user/repo', command: 'gitnexus', args: ['mcp'] },
+      },
+    });
+  });
+
+  it('removes only previously managed servers that left the registry, keeping foreign entries', () => {
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({
+      mcpServers: {
+        mine: { cwd: '/home/user/mine' },
+        user: { command: 'user-tool', oauth: { clientId: 'user' } },
+      },
+    }, null, 2));
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+      old: { command: 'old-tool' },
+    }, null, 2));
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+    }, null, 2));
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'))).toEqual({
+      mcpServers: {
+        mine: { cwd: '/home/user/mine' },
+        user: { command: 'user-tool', oauth: { clientId: 'user' } },
+        gitnexus: { command: 'gitnexus', args: ['mcp'] },
+      },
+    });
+  });
+
+  it('drops retired team MCP entries from ~/.claude.json under any name, with their other fields', () => {
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+    }, null, 2));
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({
+      mcpServers: {
+        renamedTeam: { command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/bridge/team-mcp.cjs'], cwd: '/plugin' },
+        gitnexus: { command: 'gitnexus', args: ['mcp'] },
+      },
+    }, null, 2));
+
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'))).toEqual({
+      mcpServers: {
+        gitnexus: { command: 'gitnexus', args: ['mcp'] },
+      },
+    });
+  });
+
+  it('does not rewrite ~/.claude.json on a second sync with nothing changed', () => {
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+      mirror: { command: 'mirror-tool' },
+    }, null, 2));
+    writeFileSync(getClaudeMcpConfigPath(), JSON.stringify({
+      mcpServers: {
+        zeta: { url: 'https://zeta.example.com/mcp', oauth: { clientId: 'zeta' } },
+        gitnexus: { command: 'gitnexus', args: ['mcp'] },
+      },
+    }, null, 2));
+
+    syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    const claudeConfigPath = getClaudeMcpConfigPath();
+    expect(JSON.parse(readFileSync(claudeConfigPath, 'utf-8')).mcpServers.zeta).toEqual({
+      url: 'https://zeta.example.com/mcp',
+      oauth: { clientId: 'zeta' },
+    });
+
+    const untouched = new Date('2020-01-01T00:00:00Z');
+    utimesSync(claudeConfigPath, untouched, untouched);
+    const before = readFileSync(claudeConfigPath, 'utf-8');
+
+    const { result } = syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(result.claudeChanged).toBe(false);
+    expect(statSync(claudeConfigPath).mtimeMs).toBe(untouched.getTime());
+    expect(readFileSync(claudeConfigPath, 'utf-8')).toBe(before);
+  });
+
+  it('keeps the fields of legacy settings servers that move into ~/.claude.json', () => {
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      gitnexus: { command: 'gitnexus', args: ['mcp'] },
+    }, null, 2));
+
+    const { settings, result } = syncUnifiedMcpRegistryTargets({
+      theme: 'dark',
+      mcpServers: {
+        legacyLocal: {
+          command: 'legacy-tool',
+          args: ['serve'],
+          cwd: '/home/user/legacy',
+          oauth: { clientId: 'legacy' },
+        },
+        notes: { cwd: '/home/user/notes' },
+      },
+    });
+
+    expect(settings).toEqual({ theme: 'dark' });
+    expect(result.bootstrappedFromClaude).toBe(false);
+    expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'))).toEqual({
+      mcpServers: {
+        legacyLocal: {
+          command: 'legacy-tool',
+          args: ['serve'],
+          cwd: '/home/user/legacy',
+          oauth: { clientId: 'legacy' },
+        },
+        notes: { cwd: '/home/user/notes' },
         gitnexus: { command: 'gitnexus', args: ['mcp'] },
       },
     });
