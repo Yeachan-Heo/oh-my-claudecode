@@ -168,7 +168,7 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(out.env.ANTHROPIC_BASE_URL).toBe(profile.baseUrl);
     expect(out.apiKeyHelper).toContain('--profile');
     expect(out.permissions.allow).toEqual(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
-    expect(out.hooks.PreToolUse.at(-1).matcher).toBe('Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob');
+    expect(out.hooks.PreToolUse.at(-1).matcher).toBe('Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob');
     expect(out.hooks.PreToolUse.at(-1).hooks[0].timeout).toBe(10);
     const withKey = settings.addProvider({ apiKeyHelper: 'old' }, { profile, env, file: 'x', target, guardPath: 'g', key: 'fixture-token' });
     expect(withKey.env.ANTHROPIC_AUTH_TOKEN).toBe('fixture-token');
