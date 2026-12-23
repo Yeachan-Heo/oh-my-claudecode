@@ -1,16 +1,16 @@
 /**
  * `omc jq` (src/cli/commands/jq.ts): the filter runs in the tool worker, so the worker script (bridge/tool-worker.cjs)
- * is built here when it is missing. Exit codes are jq's: 3 for a filter that does not compile, 124 for the time limit.
+ * is rebuilt from the current sources before the tests run. Exit codes are jq's: 3 for a filter that does not compile,
+ * 124 for the time limit.
  */
 import { execFileSync } from 'child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { jqCommand } from '../jq.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../../..');
-const WORKER_SCRIPT = join(REPO_ROOT, 'bridge', 'tool-worker.cjs');
 
 let TMP: string;
 
@@ -20,9 +20,8 @@ const noStdin = async (): Promise<string> => {
 };
 
 beforeAll(() => {
-  if (!existsSync(WORKER_SCRIPT) || !readFileSync(WORKER_SCRIPT, 'utf8').includes('runJqTask')) {
-    execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
-  }
+  // Rebuilt on every run: a bridge/tool-worker.cjs left by an earlier build must not answer for these tests.
+  execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
   TMP = mkdtempSync(join(tmpdir(), 'omc-jq-cli-'));
   writeFileSync(join(TMP, 'data.json'), '{"a":"from file"}');
 }, 60_000);

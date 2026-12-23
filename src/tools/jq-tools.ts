@@ -69,7 +69,7 @@ const jqQueryTool: ToolDef = {
     'Parameters: filter (the jq program); input (JSON text) or file (a path inside the project, at most 10 MB); ' +
     'raw (jq -r), compact (jq -c), slurp (jq -s); args ({name: string}, jq --arg); argjson ({name: JSON value}, jq --argjson); ' +
     'timeoutMs (default 5000; a run past it is stopped). The output is capped at 64 KB. ' +
-    'Examples: filter ".a | map(. * 2)" on input [1,2,3] gives [2,4,6]; filter ".name" with raw on input {"name":"x"} gives x; ' +
+    'Examples: filter ". | map(. * 2)" on input [1,2,3] gives [2,4,6]; filter ".name" with raw on input {"name":"x"} gives x; ' +
     'filter "$n" with argjson {"n":7} and input "null" gives 7. ' +
     'For a jq pipeline in Bash, use omc jq instead.',
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

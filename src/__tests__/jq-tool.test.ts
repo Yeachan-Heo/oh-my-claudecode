@@ -1,16 +1,15 @@
 /**
  * jq_query (src/tools/jq-tools.ts): the built-in jq in the opt-in group `jq`. The filter runs in the tool worker, so the
- * worker script (bridge/tool-worker.cjs) is built here when it is missing or was built before the jq task existed.
+ * worker script (bridge/tool-worker.cjs) is rebuilt from the current sources before the tests run.
  */
 import { execFileSync, spawn } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../..');
-const WORKER_SCRIPT = join(REPO_ROOT, 'bridge', 'tool-worker.cjs');
 
 const sandbox = vi.hoisted(() => ({ root: '' }));
 
@@ -31,9 +30,8 @@ const call = async (args: Record<string, unknown>): Promise<ToolResult> =>
   (await jqTool().handler(args)) as ToolResult;
 
 beforeAll(() => {
-  if (!existsSync(WORKER_SCRIPT) || !readFileSync(WORKER_SCRIPT, 'utf8').includes('runJqTask')) {
-    execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
-  }
+  // Rebuilt on every run: a bridge/tool-worker.cjs left by an earlier build must not answer for these tests.
+  execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-jq-tool-')));
   sandbox.root = join(base, 'project');
   mkdirSync(sandbox.root);
