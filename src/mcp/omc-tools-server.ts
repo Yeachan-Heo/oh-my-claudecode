@@ -12,6 +12,7 @@ import { getInteropTools } from "../interop/mcp-bridge.js";
 import { TOOL_CATEGORIES, type ToolCategory } from "../constants/index.js";
 import { bindCodegraphTool, codegraphTool } from "../tools/codegraph-tools.js";
 import { createSshTools } from "../tools/ssh-tools.js";
+import { createSshFileTools } from "../tools/ssh-file-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
@@ -38,8 +39,9 @@ const interopTools: ToolDef[] = interopToolsEnabled
   : [];
 
 // The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first.
-const allTools: ToolDef[] = [
-  ...(registryTools as unknown as ToolDef[]),
+// Custom tools are loaded by the standalone server only, so custom_tools_reload would answer with an error here.
+export const allTools: ToolDef[] = [
+  ...(registryTools as unknown as ToolDef[]).filter((tool) => tool.category !== TOOL_CATEGORIES.CUSTOM),
   ...interopTools,
 ];
 
@@ -47,13 +49,15 @@ const allTools: ToolDef[] = [
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
 // A session-scoped tool reads its project from the session directory, so bind that directory into the tool itself:
-// CodeGraph resolves its project from it, and ssh_exec reads that project's ssh host registry.
+// CodeGraph resolves its project from it, and the ssh tools read that project's ssh host registry.
 function bindToSession(t: ToolDef, context?: OmcToolContext): ToolDef {
   const workingDirectory = context?.workingDirectory;
   if (workingDirectory === undefined) return t;
   if (t.name === codegraphTool.name) return bindCodegraphTool(workingDirectory) as ToolDef;
-  if (t.name === 'ssh_exec') return { ...t, ...(createSshTools(workingDirectory)[0] as unknown as ToolDef) };
-  return t;
+  const sshTool = [...createSshTools(workingDirectory), ...createSshFileTools(workingDirectory)].find(
+    (tool) => tool.name === t.name,
+  );
+  return sshTool ? { ...t, ...(sshTool as unknown as ToolDef) } : t;
 }
 
 /** Build an in-process MCP server whose tool handlers receive the given session context. */

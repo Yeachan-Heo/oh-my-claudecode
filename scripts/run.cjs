@@ -152,6 +152,7 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['context-guard-stop.mjs', { event: 'Stop' }],
   ['pre-compact.mjs', { event: 'PreCompact' }],
   ['permission-handler.mjs', { event: 'PermissionRequest' }],
+  ['computer-guard.mjs', { event: 'PreToolUse' }],
 ]);
 
 function resolveTrustedWorkerTimeoutMs(targetPath, manifestHook) {

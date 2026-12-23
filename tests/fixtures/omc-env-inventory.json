@@ -154,6 +154,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_COMPUTER",
+      "class": "public"
+    },
+    {
       "name": "OMC_CONFIG_PATH",
       "class": "internal"
     },
@@ -176,6 +180,10 @@
     {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CUSTOM_TOOLS_PATHS",
+      "class": "public"
     },
     {
       "name": "OMC_DAEMON_CONFIG_FILE",
@@ -786,6 +794,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROFILES_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROJECT_MEMORY_FRAME",
       "class": "public"
     },
@@ -1163,7 +1175,7 @@
     },
     {
       "name": "OMC_TEAM_REPORT",
-      "class": "internal"
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_RESUME_BRANCH",
@@ -1371,6 +1383,10 @@
     },
     {
       "name": "OMC_TRUST_PROJECT_SKILLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_TOOLS",
       "class": "public"
     },
     {

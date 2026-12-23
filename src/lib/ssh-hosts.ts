@@ -116,7 +116,8 @@ export function bareSshHost(host: string): string {
  */
 export function sshTargetArgs(entry: SshHostEntry, knownHostsFile?: string): string[] {
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
-  if (knownHostsFile !== undefined) args.push('-o', `UserKnownHostsFile=${knownHostsFile}`);
+  // ssh splits an option value at spaces unless it is quoted; inside the quotes a backslash and a quote are escaped.
+  if (knownHostsFile !== undefined) args.push('-o', `UserKnownHostsFile="${knownHostsFile.replace(/[\\"]/g, '\\$&')}"`);
   if (entry.port !== undefined) args.push('-p', String(entry.port));
   if (entry.key !== undefined) args.push('-i', entry.key);
   const host = bareSshHost(entry.host);

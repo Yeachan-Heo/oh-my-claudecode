@@ -114,7 +114,10 @@ export function runMobileDoctor(
   }
 
   const pinned = `${MOBILE_PACKAGE}@${MOBILE_PACKAGE_VERSION}`;
-  const resolves = toolAnswers(runner, 'npm', ['view', pinned, 'version']);
+  // npm on Windows is npm.cmd, which only a shell runs, so the check goes through cmd.exe as the other npm calls do.
+  const resolves = host === 'win32'
+    ? toolAnswers(runner, process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', `npm view ${pinned} version`])
+    : toolAnswers(runner, 'npm', ['view', pinned, 'version']);
   if (!resolves) {
     console.log(`warning: npm cannot resolve ${pinned}; npx cannot start the mobile server.`);
   }

@@ -5,7 +5,8 @@
  * 100 items a page; every item is checked against the report window again on
  * this side, because the endpoints filter by different fields. A pull request
  * or issue counts by the time it was opened, and a commit by its commit date,
- * the field the commits endpoint filters on. Bot accounts are not counted.
+ * the field the commits endpoint filters on. Bot accounts are not counted. Commits come from the default branch only (the commits
+ * endpoint without a sha), so work on another branch counts once it is merged into the default branch.
  */
 
 import type { IntakeRunner } from '../cli/commands/intake.js';
@@ -14,13 +15,26 @@ import { defaultIntakeRunner } from '../cli/commands/intake.js';
 export const REPORT_PERIODS = ['day', 'week', 'month'] as const;
 export type ReportPeriod = (typeof REPORT_PERIODS)[number];
 
-const PERIOD_MS: Record<ReportPeriod, number> = {
+const PERIOD_MS: Record<Exclude<ReportPeriod, 'month'>, number> = {
   day: 24 * 3600_000,
   week: 7 * 24 * 3600_000,
-  month: 30 * 24 * 3600_000,
 };
 
-/** A rolling window that ends at the generation time. */
+/**
+ * The start of the calendar month before `end`, in local time: the same day and time, clamped to the last day of a shorter month.
+ * A month window is therefore its real length (28 to 31 days), so no day falls between two monthly reports.
+ */
+export function calendarMonthStart(end: Date): Date {
+  const start = new Date(end.getTime());
+  const day = end.getDate();
+  start.setDate(1);
+  start.setMonth(start.getMonth() - 1);
+  const lastDay = new Date(start.getFullYear(), start.getMonth() + 1, 0).getDate();
+  start.setDate(Math.min(day, lastDay));
+  return start;
+}
+
+/** A window that ends at the generation time: a day or a week has a fixed length, a month is the calendar month before. */
 export interface ReportWindow {
   period: ReportPeriod;
   /** ISO 8601 UTC */
@@ -31,7 +45,8 @@ export interface ReportWindow {
 
 export function reportWindow(period: ReportPeriod, now: Date): ReportWindow {
   const end = now.getTime();
-  return { period, start: new Date(end - PERIOD_MS[period]).toISOString(), end: new Date(end).toISOString() };
+  const startMs = period === 'month' ? calendarMonthStart(now).getTime() : end - PERIOD_MS[period];
+  return { period, start: new Date(startMs).toISOString(), end: new Date(end).toISOString() };
 }
 
 export function inWindow(at: string, window: ReportWindow): boolean {
