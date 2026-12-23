@@ -314,7 +314,7 @@ export interface ContentRuleLoadOptions {
 }
 
 /**
- * Read one content rule file. Returns null for a file without a `condition` (a path rule), a rule, or the reason the
+ * Read one content rule file. Returns null for a file without a `condition` or `when` (a path rule), a rule, or the reason the
  * file is skipped. A condition is checked here: a field with an invalid value, a pattern that does not compile, and a
  * pattern that `isSafe` refuses all skip the rule.
  */

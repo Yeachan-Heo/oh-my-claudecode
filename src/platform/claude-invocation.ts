@@ -1,6 +1,6 @@
 /**
  * How to launch the claude command: directly on POSIX, or through cmd.exe on Windows so a .cmd shim works there.
- * Every caller that starts claude takes its invocation from here, so the platform rule lives in one place.
+ * `omc term` and `omc attention` take their invocation from here, so the platform rule lives in one place.
  */
 import { quoteForCmd } from '../cli/tmux-utils.js';
 

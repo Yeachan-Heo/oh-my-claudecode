@@ -21,6 +21,6 @@
 `omc attention reply <session-id> <text>`:
 
 - Uses the newest notification mapping of the session. The registry appends, so the first match may be a stale event.
-- Refuses, sends nothing, and exits 1 when the host does not answer or the session waits for anything a reply cannot answer: a permission prompt, a sandbox request, an open dialog (`dialog open`), or a blocked session without a known wait. The answer to such a session is given in its terminal.
+- Refuses, sends nothing, and exits 1 when the host does not answer, when the host does not list the session, or when the session waits for anything a reply cannot answer: a permission prompt, a sandbox request, an open dialog (`dialog open`), or a blocked session without a known wait. The answer to such a session is given in its terminal.
 - Records an approval gate by its decision (`approve` or `deny`) and never types the text into the pane.
 - Exits 1 when no panel is known for the session; the message names `claude attach`.
