@@ -217,27 +217,32 @@ function isRalphMember(node: ts.Node, member: string): boolean {
     && ts.isIdentifier(node.expression) && node.expression.text === 'ralph';
 }
 
+/** A write to the Ralph state. `persists` marks `writeJsonFile(ralph.path, ...)`, the write that puts the state on disk. */
+export interface RalphStateWriter extends StatusWriter {
+  persists: boolean;
+}
+
 /**
  * Finds every write to the Ralph state in the Stop hook script: `ralph.state.<name> = ...`, `ralph.state = ...`
  * and `writeJsonFile(ralph.path, ...)`. Syntactic, not typed: the receiver is matched by the name `ralph`.
  * `text` defaults to the file on disk; a probe passes a modified copy.
  */
-export function findRalphStateWriters(cwd: string, text = readFileSync(join(cwd, RALPH_STATE_FILE), 'utf-8')): StatusWriter[] {
+export function findRalphStateWriters(cwd: string, text = readFileSync(join(cwd, RALPH_STATE_FILE), 'utf-8')): RalphStateWriter[] {
   const sourceFile = ts.createSourceFile(RALPH_STATE_FILE, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-  const writers: StatusWriter[] = [];
-  const record = (node: ts.Node): void => {
+  const writers: RalphStateWriter[] = [];
+  const record = (node: ts.Node, persists: boolean): void => {
     const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
-    writers.push({ file: RALPH_STATE_FILE, line, fn: enclosingFunctionName(node) });
+    writers.push({ file: RALPH_STATE_FILE, line, fn: enclosingFunctionName(node), persists });
   };
   const visit = (node: ts.Node): void => {
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
       && ts.isPropertyAccessExpression(node.left)
       && (isRalphMember(node.left, 'state') || isRalphMember(node.left.expression, 'state'))) {
-      record(node.left);
+      record(node.left, false);
     }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'writeJsonFile') {
       const [path] = node.arguments;
-      if (path && isRalphMember(path, 'path')) record(node);
+      if (path && isRalphMember(path, 'path')) record(node, true);
     }
     ts.forEachChild(node, visit);
   };

@@ -9,6 +9,7 @@ import {
   findUltragoalStatusWriters,
   productionSourceFiles,
   RALPH_STATE_FILE,
+  type RalphStateWriter,
 } from './status-writers.js';
 
 const REPO_ROOT = resolve(process.cwd());
@@ -22,6 +23,29 @@ function loadTree(name: string): VerifyTree {
 
 function ownersOf(tree: VerifyTree): Set<string> {
   return new Set(tree.nodes.map((node) => node.owner));
+}
+
+/** The number of persisted ralph state writes per owner. */
+function persistedWritesPerOwner(writers: readonly RalphStateWriter[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const writer of writers) {
+    if (!writer.persists) continue;
+    const owner = `${writer.file}#${writer.fn}`;
+    counts.set(owner, (counts.get(owner) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/**
+ * The owners whose persisted ralph writes differ from their ralph.json nodes, which should be one write per node.
+ * An owner with no persisted write is not listed: completeModeFromJev persists through its statePath argument.
+ */
+function unpinnedPersistOwners(writers: readonly RalphStateWriter[], tree: VerifyTree): string[] {
+  const nodesPerOwner = new Map<string, number>();
+  for (const node of tree.nodes) nodesPerOwner.set(node.owner, (nodesPerOwner.get(node.owner) ?? 0) + 1);
+  return [...persistedWritesPerOwner(writers)]
+    .filter(([owner, count]) => count !== nodesPerOwner.get(owner))
+    .map(([owner]) => owner);
 }
 
 /** The title of an `it(...)`, `test(...)` or `.only` call; undefined for any other call. */
@@ -169,5 +193,16 @@ describe('verify tree drift guard', () => {
     const line = text.slice(0, text.indexOf(statement)).split('\n').length;
     const writers = findRalphStateWriters(REPO_ROOT, text);
     expect(() => assertOwned(writers, ownersOf(loadTree('ralph.json')))).toThrow(`unowned status writer at ${RALPH_STATE_FILE}:${line}`);
+  });
+
+  it('gives every persisted ralph state write one ralph.json node per write in its owner', () => {
+    expect(unpinnedPersistOwners(findRalphStateWriters(REPO_ROOT), loadTree('ralph.json'))).toEqual([]);
+  });
+
+  it('fails when a persisted ralph state write lands in main, beyond the three nodes it owns', () => {
+    const original = readFileSync(join(REPO_ROOT, RALPH_STATE_FILE), 'utf-8');
+    const text = original.replace(/function main\(\) \{/, (head) => `${head}\n  writeJsonFile(ralph.path, ralph.state);`);
+    expect(text).not.toBe(original);
+    expect(unpinnedPersistOwners(findRalphStateWriters(REPO_ROOT, text), loadTree('ralph.json'))).toEqual([`${RALPH_STATE_FILE}#main`]);
   });
 });
