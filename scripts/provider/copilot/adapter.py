@@ -22,6 +22,9 @@ INSTALL = ("The GitHub Copilot SDK is not installed for the interpreter in OMC_C
 LOGIN_URL = "https://github.com/login/device"
 
 
+# Status contract, passed on unchanged by the gateway: 400 for a missing SDK, a bad configuration or a request that cannot
+# be answered as sent; 502 for a Copilot-side failure that a retry may fix. A permanent failure must not be 5xx, or the
+# proxy retries it.
 class CopilotError(Exception):
     def __init__(self, message: str, status: int = 400) -> None:
         super().__init__(message)
@@ -31,7 +34,7 @@ class CopilotError(Exception):
 def sdk_dir() -> str:
     path = os.environ.get("OMC_COPILOT_SDK_DIR", "")
     if not path:
-        raise CopilotError("OMC_COPILOT_SDK_DIR is not set; the gateway sets it.", 500)
+        raise CopilotError("OMC_COPILOT_SDK_DIR is not set; the gateway sets it.")
     return path
 
 
@@ -140,7 +143,7 @@ class Turn:
                 return
             # Service exceptions can carry headers, URLs or tokens. Only a fixed explanation crosses the pipe.
             self.error = CopilotError("Copilot could not complete the request. Check the selected model, "
-                                      "subscription, organization policies and network.", data.get("statusCode") or 400)
+                                      "subscription, organization policies and network.", data.get("statusCode") or 502)
             self.done.set()
         elif kind == "session.idle":
             self.done.set()
@@ -156,7 +159,7 @@ class Turn:
         if self.refusal:
             return {"text": "", "tool_calls": [], "usage": self.usage, "finish": "content_filter", "context_window": self.window}
         if not self.messages:
-            raise CopilotError("Copilot ended the request without an assistant response.")
+            raise CopilotError("Copilot ended the request without an assistant response.", 502)
         calls, seen = [], set()
         for message in self.messages:
             for call in message.get("toolRequests") or []:
@@ -279,7 +282,7 @@ async def serve(emit: Callable[[dict], Any]) -> None:
         import copilot.rpc as sdk
         from copilot._generated.rpc import _InternalServerRpc
     except (ImportError, SyntaxError):
-        emit({"error": INSTALL, "status": 500})
+        emit({"error": INSTALL, "status": 400})
         return
     try:
         base = sdk_dir()
@@ -315,12 +318,16 @@ async def serve(emit: Callable[[dict], Any]) -> None:
                 emit({"error": str(exc), "status": exc.status})
             except Exception:
                 emit({"error": "The Copilot SDK could not complete this operation. Check its runtime installation, "
-                      "sign-in, model access and network.", "status": 400})
+                      "sign-in, model access and network.", "status": 502})
     finally:
         await client.stop()
 
 
 def main() -> None:
+    # The gateway sends and reads UTF-8 on every platform. Python takes the code page of the console or locale instead
+    # (cp1252 on Windows), which mangles non-ASCII prompts and can end the loop on an undefined byte. Set before any read.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     output = sys.stdout
 
     def emit(message: dict) -> None:

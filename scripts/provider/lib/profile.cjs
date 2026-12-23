@@ -727,6 +727,7 @@ module.exports = {
   WORKER_TOOLS,
   GUARD_BLOCKED,
   loadProfile,
+  readDocument,
   accountsOf,
   subscriptionNeedsGateway,
   profilesFilePath,
