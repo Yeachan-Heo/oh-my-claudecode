@@ -414,6 +414,8 @@ If a remote host already exposes an MCP endpoint, add it to your MCP registry (o
 }
 ```
 
+Sync rewrites only the fields the registry defines for a server. Fields it does not know (such as `cwd`, `oauth` or `headersHelper`) stay in `~/.claude.json`, and so do entries without a `command` or `url`. A server whose `command` or `url` changed in the registry takes the registry entry as a whole.
+
 This gives OMC a coherent remote connection surface for MCP-backed tools. It does **not** make all remote files magically appear as a local workspace, and it does **not** replace SSH for arbitrary shell access.
 
 If you need richer cross-machine behavior in the future, that would require a separate authenticated remote execution/filesystem design rather than stretching the current local-workspace architecture.
