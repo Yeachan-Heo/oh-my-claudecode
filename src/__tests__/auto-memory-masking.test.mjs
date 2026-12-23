@@ -9,9 +9,11 @@ const FILLER = 'ab '.repeat(496);
 
 describe('auto memory masks before every cut', () => {
   it('masks a token that the per-entry cut would split', () => {
-    // 1980 characters, then the token: the entry is 2020 characters, so clip cuts it at 2000, inside the token.
-    const out = condense([{ kind: 'user', text: 'word '.repeat(396) + TOKEN }]);
-    expect(out).toContain('ghp_[REDACTED]');
+    // 1990 characters, then the token: the entry is 2030 characters. The mask replaces the token whole first (2004 characters),
+    // then clip cuts at 2000, so the output keeps the start of the mask, "ghp_[REDAC", and no part of the token. Cutting first
+    // would keep "ghp_ABCDEF", which the patterns do not match, and the token would leak.
+    const out = condense([{ kind: 'user', text: 'word '.repeat(398) + TOKEN }]);
+    expect(out).toContain('ghp_[REDAC');
     expect(out).not.toContain('ABCDEF');
   });
 

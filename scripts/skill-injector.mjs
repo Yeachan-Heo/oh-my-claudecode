@@ -102,8 +102,8 @@ function summarizeSkillContent(content) {
   return compactText(firstUsefulLine || content.replace(/\s+/g, ' ').trim(), 240);
 }
 
-// With the text cleaning switch on (`sanitize` is the cleaning module). The name, the scope and the summary are prose and are
-// cleaned. The path is an identifier: it is written exactly, never cleaned and never cut, with each character that cleaning
+// With a cleaner (`sanitize` is the cleaning module: the switch's, or the envelope's when only the envelope is on). The name, the
+// scope and the summary are prose and are cleaned. The path is an identifier: it is written exactly, never cleaned and never cut, with each character that cleaning
 // removes as a \uXXXX escape (see escapeIdentifier), and a path whose written form is over 2000 characters is replaced by a
 // notice. The descriptor limit counts the text as written, after the escapes: the heading and the load line with the whole
 // path stay; the metadata tag stays whole or is left out, so it is never cut off before its closing tag; the summary takes
@@ -134,17 +134,18 @@ function formatPlainSkillDescriptor(skill, metadata, summary, max) {
   ].filter(Boolean).join('\n'), max);
 }
 
-// A project-scoped descriptor is text read from the repository. It is framed after it is cut, and the frame counts against the
-// descriptor limit: the body gets the room that the frame leaves. Escaping a closing marker in the body makes the frame longer,
-// so the room shrinks by the overflow and the body is cut again until the whole descriptor fits.
-function formatFramedSkillDescriptor(skill, metadata, summary, sanitize, envelope) {
-  const frameLength = envelope.untrustedEnvelopeAround('', 'file-content').length;
-  const body = (max) => (sanitize
-    ? formatCleanedSkillDescriptor(skill, metadata, summary, sanitize, max)
-    : formatPlainSkillDescriptor(skill, metadata, summary, max));
+// A project-scoped descriptor is text read from the repository. Its untrusted parts are cleaned by formatCleanedSkillDescriptor, and
+// the descriptor is framed as a whole without a second cleaning, so its own `</skill-metadata>` stays whole. The frame counts against
+// the descriptor limit: the body gets the room that the frame leaves. Escaping a closing marker in the body makes the frame longer,
+// so the room shrinks by the overflow and the body is built again until the whole descriptor fits.
+function formatFramedSkillDescriptor(skill, metadata, summary, cleaner, envelope) {
+  const frameLength = envelope.untrustedEnvelopeOfCleaned('', 'file-content').length;
   let room = MAX_LEARNED_SKILL_DESCRIPTOR_CHARS - frameLength;
   for (;;) {
-    const framed = envelope.untrustedEnvelopeAround(body(room), 'file-content');
+    const framed = envelope.untrustedEnvelopeOfCleaned(
+      formatCleanedSkillDescriptor(skill, metadata, summary, cleaner, room),
+      'file-content',
+    );
     if (framed.length <= MAX_LEARNED_SKILL_DESCRIPTOR_CHARS || room <= 0) return framed;
     room -= framed.length - MAX_LEARNED_SKILL_DESCRIPTOR_CHARS;
   }
@@ -158,7 +159,7 @@ function formatSkillDescriptor(skill, sanitize = null, envelope = null) {
     scope: skill.scope
   };
   const summary = skill.description || skill.summary || summarizeSkillContent(skill.content);
-  if (envelope && skill.scope === 'project') return formatFramedSkillDescriptor(skill, metadata, summary, sanitize, envelope);
+  if (envelope && skill.scope === 'project') return formatFramedSkillDescriptor(skill, metadata, summary, sanitize ?? envelope, envelope);
   if (sanitize) return formatCleanedSkillDescriptor(skill, metadata, summary, sanitize);
   return formatPlainSkillDescriptor(skill, metadata, summary, MAX_LEARNED_SKILL_DESCRIPTOR_CHARS);
 }
