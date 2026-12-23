@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { listCheckpoints } from '../../features/checkpoint/index.js';
+import { listCheckpoints, recordTurnPoint } from '../../features/checkpoint/index.js';
 import { checkpointCommand } from '../checkpoint.js';
 
 const tempDirs: string[] = [];
@@ -182,7 +182,8 @@ describe('omc checkpoint rollback', () => {
 
   it('restores the first automatic checkpoint of a turn with --turn', async () => {
     const dir = makeRepo();
-    await runCheckpoint(dir, ['create', '--label', 'auto t1 sess1/agent: before the edit']);
+    // The turn point is written as the hook writes it: recordTurnPoint sets the turn alias that --turn reads.
+    recordTurnPoint(dir, 'sess1', 1, 'auto t1 sess1/agent: before the edit');
     writeFileSync(join(dir, 'base.txt'), 'v2\n');
     commitAll(dir, 'v2');
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
