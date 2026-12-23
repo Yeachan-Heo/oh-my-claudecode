@@ -235,7 +235,7 @@ describe("crash rows of an off-record session", () => {
 describe("a prompt that only resembles the off-record command", () => {
   it.each([
     ["omc: off-record.", true],
-    ["OMC: Off-Record", true],
+    ["OMC: Off-Record", false], // the command word is read in any letter case, so this one switches
     ["omc: off-record please", true],
     ["omc: off-record", false],
     ["omc: on-record.", false],

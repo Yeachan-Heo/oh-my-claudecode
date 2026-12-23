@@ -776,10 +776,10 @@ Once the request budget is exhausted, all remaining points run heuristic twins.
 - A session without an id is on record for the gates. For the compaction module a session without a readable id counts as off-record: the module passes it on without sending and writes no reason to its log.
 - `omc: on-record` removes the marker. The gates read only the current marker, so the work after it, including the Jev requests and the compaction that follow, covers the history of the off-record period.
 - The embedding provider is refused also for a loopback address (for example a local Ollama).
-- A prompt whose first line only resembles the command (`omc: off-record.`, another letter case) does not switch the session; the reply says that the switch did not start.
+- The command word is read in any letter case. A prompt whose first line only resembles the command (`omc: off-record.`, `omc: off-record please`) does not switch the session; the reply says that the switch did not start.
 - An MCP server keeps the session id it started with, so after `/clear` or a resume its crash rows can name an unmarked session and are sent while the current session is off-record. A crash row without any session id is written only where `CLAUDE_CODE_SESSION_ID` is unset (outside Claude Code); such rows are sent as before.
 
-Memory writes are not covered by this switch.
+The switch stops `<remember>` entries and the wiki capture at session end. Other memory writes are not covered by it: project memory learned from tool output and auto-memory.
 
 ### Example Configurations
 
