@@ -1,13 +1,30 @@
 /* global process */
 // The Stop hook that commits the turn is killed by run.cjs at its hook timeout. The git commit inside it must give up before
 // that, so the failure cleanup (unstaging the turn's files) and the notice still run.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as autoCommit from '../../scripts/lib/auto-commit.mjs';
+
+// Reads of HEAD made by the turn commit: `pass` reads run for real, then `fail` reads throw as a timed-out git call does.
+const headReads = vi.hoisted(() => ({ pass: 0, fail: 0 }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal();
+  const execFileSync = (file, args, options) => {
+    if (file === 'git' && args[0] === 'rev-parse' && args[1] === '--verify' && args[3] === 'HEAD') {
+      if (headReads.pass > 0) headReads.pass -= 1;
+      else if (headReads.fail > 0) {
+        headReads.fail -= 1;
+        throw Object.assign(new Error('git rev-parse timed out'), { code: 'ETIMEDOUT' });
+      }
+    }
+    return actual.execFileSync(file, args, options);
+  };
+  return { ...actual, execFileSync };
+});
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 // scripts/lib/hook-timeout.cjs: run.cjs ends a Windows hook this much before the manifest timeout.
@@ -67,6 +84,11 @@ describe('turn commit behaviour in a temporary repository', () => {
   }
 
   const turn = { sessionId: 's1', turn: 1, prompt: 'edit', startDirty: {} };
+
+  afterEach(() => {
+    headReads.pass = 0;
+    headReads.fail = 0;
+  });
 
   it('commits a rename and a deletion by their paths', () => {
     const dir = repo();
@@ -147,6 +169,34 @@ describe('turn commit behaviour in a temporary repository', () => {
 
     expect(outcome).toEqual({ committed: false, failed: true });
     expect(git(dir, ['diff', '--cached', '--name-only'])).toBe('staged.txt');
+  });
+
+  it('fails without staging when HEAD cannot be read before the commit', () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'a.txt'), 'agent\n');
+    const head = git(dir, ['rev-parse', 'HEAD']);
+    headReads.fail = 1;
+
+    const outcome = autoCommit.commitTurnChanges(dir, { ...turn, budgetMs: 5000 });
+
+    expect(outcome).toEqual({ committed: false, failed: true });
+    expect(git(dir, ['rev-parse', 'HEAD'])).toBe(head);
+    expect(git(dir, ['diff', '--cached', '--name-only'])).toBe('');
+  });
+
+  it('fails, and does not report a commit, when HEAD cannot be read after a refused commit', () => {
+    const dir = repo();
+    writeFileSync(join(dir, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n');
+    chmodSync(join(dir, '.git', 'hooks', 'pre-commit'), 0o755);
+    writeFileSync(join(dir, 'a.txt'), 'agent\n');
+    const head = git(dir, ['rev-parse', 'HEAD']);
+    headReads.pass = 1;
+    headReads.fail = 1;
+
+    const outcome = autoCommit.commitTurnChanges(dir, { ...turn, budgetMs: 5000 });
+
+    expect(outcome).toEqual({ committed: false, failed: true });
+    expect(git(dir, ['rev-parse', 'HEAD'])).toBe(head);
   });
 
   it('gives up on a commit that runs past the budget and leaves the index clean', () => {

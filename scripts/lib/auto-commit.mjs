@@ -78,12 +78,14 @@ function headBlob(root, path, budget) {
   }
 }
 
-/** The commit HEAD points to, or null when there is none. */
+/** The commit HEAD points to, or null when there is none. A read that fails (timeout, git error) throws. */
 function headOf(root, budget) {
   try {
     return git(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], undefined, timeFor(budget)).trim() || null;
-  } catch {
-    return null;
+  } catch (error) {
+    // With --quiet, git exits 1 alone when HEAD names no commit.
+    if (error.status === 1) return null;
+    throw error;
   }
 }
 
@@ -126,9 +128,9 @@ function saveIndex(root, budget) {
 }
 
 /** Put the index back as it was before staging. The working files are not touched. */
-function restoreIndex(root, tree) {
+function restoreIndex(root, tree, budget = { deadline: Date.now() + RESTORE_TIMEOUT_MS }) {
   try {
-    git(root, ['read-tree', tree], undefined, RESTORE_TIMEOUT_MS);
+    git(root, ['read-tree', tree], undefined, timeFor(budget));
   } catch {
     // The index could not be written (for example a lock held by a hook process): the staged paths stay staged.
   }
@@ -185,15 +187,29 @@ export function commitTurnChanges(cwd, { sessionId, turn, prompt, startDirty, bu
 
   const summary = (prompt ?? '').slice(0, SUBJECT_CHARS).trim() || `turn ${turn}`;
   const message = commitMessage(`chore(omc): ${summary}`, changed, [`OMC-Session: ${sessionId}`, `OMC-Turn: ${turn}`]);
+  let headBefore;
+  try {
+    headBefore = headOf(root, budget);
+  } catch {
+    // Nothing is staged yet, so a HEAD that cannot be read is a failed turn commit with nothing to clean up.
+    return { committed: false, failed: true };
+  }
   let index = null;
-  const headBefore = headOf(root, budget);
   try {
     index = saveIndex(root, budget);
     return { committed: commitPaths(root, changed, message, budget), failed: false };
   } catch {
-    // A commit that landed before the failure (a hook killed after it) stays; restoring the index then would undo the turn.
-    const landed = headOf(root, { deadline: Date.now() + RESTORE_TIMEOUT_MS }) !== headBefore;
-    if (index && !landed) restoreIndex(root, index);
+    // Whether a commit landed before the failure (a hook killed after it) decides the cleanup: restoring the index after a
+    // landed commit would undo the turn. A HEAD that cannot be read leaves that unknown, so nothing is restored.
+    const restore = { deadline: Date.now() + RESTORE_TIMEOUT_MS };
+    let headAfter;
+    try {
+      headAfter = headOf(root, restore);
+    } catch {
+      return { committed: false, failed: true };
+    }
+    const landed = headAfter !== headBefore;
+    if (index && !landed) restoreIndex(root, index, restore);
     return { committed: landed, failed: !landed };
   }
 }
