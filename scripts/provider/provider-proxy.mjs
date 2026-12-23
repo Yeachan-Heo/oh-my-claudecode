@@ -1043,17 +1043,38 @@ function forward(res, upstreamRes, heldChunks, complete) {
   });
 }
 
+// Media type of a Content-Type header: lower case, without parameters.
+function mediaTypeOf(contentType) {
+  return String(contentType ?? '').split(';')[0].trim().toLowerCase();
+}
+
+// The decoding streams of a Content-Encoding (gzip, x-gzip, deflate, br), in the order the bytes pass them; null for any other encoding.
+function streamDecoders(contentEncoding) {
+  const decoders = [];
+  for (const encoding of connectionTokens(contentEncoding).filter((e) => e !== 'identity').reverse()) {
+    if (encoding === 'gzip' || encoding === 'x-gzip') decoders.push(zlib.createGunzip());
+    else if (encoding === 'deflate') decoders.push(zlib.createInflate());
+    else if (encoding === 'br') decoders.push(zlib.createBrotliDecompress());
+    else return null;
+  }
+  return decoders;
+}
+
 // Answers a success of a routed request. The model the provider named is replaced by the virtual id the client asked for
-// (see lib/router.cjs). An uncompressed event stream is rewritten as it passes; other answers are read whole, decoded and sent
+// (see lib/router.cjs). An event stream is decoded and rewritten as it passes; other answers are read whole, decoded and sent
 // again, and an answer whose text cannot be rewritten is sent as it came.
 function forwardRouted(res, upstreamRes, virtualModel, maxBytes) {
   const statusCode = upstreamRes.statusCode;
-  if (String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream') && !upstreamRes.headers['content-encoding']) {
+  const decoders = mediaTypeOf(upstreamRes.headers['content-type']) === 'text/event-stream'
+    ? streamDecoders(upstreamRes.headers['content-encoding'])
+    : null;
+  if (decoders !== null) {
     return new Promise((done) => {
-      // The rewrite changes the byte count, so the provider's Content-Length is not forwarded.
+      // The rewrite changes the byte count and the decoded stream has no encoding, so the provider's Content-Length and
+      // Content-Encoding are not forwarded. Once the headers are out, a decoder error closes the response (no 502 is possible).
       res.writeHead(statusCode, upstreamRes.statusMessage, keptHeaders(upstreamRes.rawHeaders));
       res.flushHeaders();
-      pipeline(upstreamRes, new routerLib.FirstEventRewriter(virtualModel), res, () => done());
+      pipeline(upstreamRes, ...decoders, new routerLib.FirstEventRewriter(virtualModel), res, () => done());
     });
   }
   return collectBody(upstreamRes, maxBytes).then((buffer) => {
@@ -1062,10 +1083,7 @@ function forwardRouted(res, upstreamRes, virtualModel, maxBytes) {
       return;
     }
     const decoded = decodeBody(buffer, upstreamRes.headers['content-encoding']);
-    const isStream = String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream');
-    const rewritten = decoded === null ? null : (isStream
-      ? routerLib.rewriteFirstEvent(decoded, virtualModel)
-      : routerLib.rewriteJsonModel(decoded, virtualModel));
+    const rewritten = decoded === null ? null : routerLib.rewriteJsonModel(decoded, virtualModel);
     if (rewritten === null) {
       res.writeHead(statusCode, upstreamRes.statusMessage, filterResponseHeaders(upstreamRes.rawHeaders));
       res.end(buffer);

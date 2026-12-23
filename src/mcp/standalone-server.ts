@@ -22,7 +22,7 @@ import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { stopAllResearchRunners } from '../lib/research-runner.js';
-import { allTools, buildAllTools, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
+import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { shutdownDebugSessions } from '../tools/debug/session.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
@@ -34,6 +34,8 @@ import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
+import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
+import { recordClientCapabilities } from '../secrets/probe.js';
 import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
 import { killActiveCustomCommands } from '../tools/custom/command-tool.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
@@ -252,10 +254,15 @@ async function main() {
       log: (line) => console.error(`OMC custom tools: ${line}`),
       onChange: notifyToolListChanged,
     });
-    // The custom tools load once the host has initialized the session, so a slow or broken custom file cannot hold up the
-    // handshake or the built-in tools. The load ends with the same notification as a reload.
+  }
+  // Owner probe (OMC_SECRETS_PROBE=1): the capabilities that the client declares are recorded (scripts/secret-probe.mjs).
+  const secretsProbe = process.env.OMC_SECRETS_PROBE === '1';
+  // The custom tools load once the host has initialized the session, so a slow or broken custom file cannot hold up the
+  // handshake or the built-in tools. The load ends with the same notification as a reload.
+  if (customToolsEnabled || secretsProbe) {
     server.oninitialized = () => {
-      customToolsStartup = loadCustomToolsAtStart();
+      if (customToolsEnabled) customToolsStartup = loadCustomToolsAtStart();
+      if (secretsProbe) recordClientCapabilities(server.getClientCapabilities());
     };
   }
   if (extManagerEnabled) {
