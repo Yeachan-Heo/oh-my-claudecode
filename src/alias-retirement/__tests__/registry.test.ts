@@ -158,7 +158,9 @@ describe('alias-retirement registry', () => {
     // not an alias retirement.
     // Raised 154 -> 155 canonical when migrate-config shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 155 -> 159 canonical when computer-use, repo-recap,
+    // Raised 155 -> 156 canonical when streamdeck-cmux shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 156 -> 160 canonical when computer-use, repo-recap,
     // semantic-grep-install and stuck shipped as real skill directories; additions,
     // not alias retirements.
     const all = createBuiltinSkills();
