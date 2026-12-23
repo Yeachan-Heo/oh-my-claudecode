@@ -23,7 +23,7 @@ A concurrency limit must be a whole number of at least 1; any other value falls 
 
 ## Evidence
 
-Every seat and the chair receive the attached context files and the working-tree diff against `OMC_COUNCIL_DIFF_BASE` as untrusted data. Secrets in the diff are masked before it is sent. A diff longer than 256 KiB is cut and the cut is marked in the text; quotes from the cut part are not in the evidence. A diff longer than 16 MiB is not shown, and the text says so.
+Every seat and the chair receive the attached context files and the working-tree diff against `OMC_COUNCIL_DIFF_BASE` as untrusted data. Secrets in the diff are masked before it is sent. The rules follow the file of each hunk, read from its `diff --git` line: a source code file (by extension, a closed list: ts, tsx, js, jsx, mjs, cjs, mts, cts, py, go, rs, java, kt, rb, php, c, h, cc, cpp, hpp, cs, swift, scala) gets the full rules on a quoted value of 8 or more characters with a letter and a digit, the high-confidence rules on a line that holds a digit or a URL credential, and no change on any other line. Every other file, configuration included (env, yml, json, ini, toml, properties, sh, md, no extension or an unknown name), gets the full rules on every line. A hunk with no `diff --git` line counts as configuration. Known limit: an unquoted secret in a source code file, such as `aws_secret_access_key = wJalr7XUtnFEMI`, is sent unmasked. A diff longer than 256 KiB is cut and the cut is marked in the text; quotes from the cut part are not in the evidence. A diff longer than 16 MiB is not shown, and the text says so.
 
 ## Phases
 
