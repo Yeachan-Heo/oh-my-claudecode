@@ -171,16 +171,14 @@ async function runAndAnswer(language: SandboxLanguage, code: string, intent: str
   }
   if (result.timedOut) return reply(`sandbox_run: timed out after ${RUN_TIMEOUT_MS / 1000} s`, true);
 
-  const status = result.exitCode === 0 ? '' : `[exit ${result.exitCode ?? 'signal'}]`;
-  const text = fullText(result);
-  const whole = status === '' ? text : `${text}\n${status}`;
-  if (bytes(whole) <= REPLY_MAX_BYTES && !result.cut) return reply(whole);
-
-  // The stored secret literals are masked in the output before it is kept, answered or hashed. A store that cannot be read leaves
+  // The stored secret literals are masked in the output before it is answered, kept or hashed. A store that cannot be read leaves
   // the output neither kept nor answered: it cannot be masked.
   const secrets = loadSecretLiterals();
   if (secrets.notice !== '') return reply(`sandbox_run: ${UNMASKABLE_REFUSAL}`, true);
-  const kept = maskStoredSecretsIn(text, secrets.literals);
+  const kept = maskStoredSecretsIn(fullText(result), secrets.literals);
+  const status = result.exitCode === 0 ? '' : `[exit ${result.exitCode ?? 'signal'}]`;
+  const whole = status === '' ? kept : `${kept}\n${status}`;
+  if (bytes(whole) <= REPLY_MAX_BYTES && !result.cut) return reply(whole);
 
   // The run has already happened: with the index off, its output is answered as head and tail, without a sha, not lost.
   if (ftsStoreUnavailableReason() !== null) {

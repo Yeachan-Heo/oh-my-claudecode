@@ -563,3 +563,48 @@ describe('the hook process', () => {
     expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-store'))).toBe(true);
   });
 });
+
+describe('composeToolOutput: a stored secret literal in a compressed result', () => {
+  // A value outside every secret pattern: only the literal masks it. It sits in the head, the middle and the tail of the log.
+  const PLAIN = 'zaq-plain-4411';
+  const plainLog = () => {
+    const lines = Array.from({ length: 700 }, (_, i) => `${i} ${'x'.repeat(80)} ok`);
+    lines[0] = `token ${PLAIN} at the start`;
+    lines[300] = `middle ${PLAIN}`;
+    lines[699] = `summary ${PLAIN}`;
+    return lines.join('\n');
+  };
+  const filesUnder = (dir: string): string[] =>
+    readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)]));
+
+  it('answers the cut without the stored value, and keeps the original and the index row masked', () => {
+    process.env.OMC_OUTPUT_INDEX = '1';
+    try {
+      const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
+        composeToolOutput({ tool_name: 'Bash', session_id: 'sess-plain', tool_response: bashResult(plainLog()) }, '', { stateRoot, literals: [PLAIN] }),
+      );
+      expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
+      expect(out.updatedToolOutput.stdout).not.toContain(PLAIN);
+      const dir = join(stateRoot, 'state', 'compress', 'sess-plain');
+      expect(readdirSync(dir).filter((name) => name.endsWith('.txt'))).toHaveLength(1);
+      const files = filesUnder(stateRoot);
+      expect(files.length).toBeGreaterThan(0);
+      for (const file of files) expect(readFileSync(file).includes(PLAIN), file).toBe(false);
+      expect(readFileSync(join(dir, readdirSync(dir).find((name) => name.endsWith('.txt')) as string), 'utf8')).toContain('[REDACTED]');
+    } finally {
+      delete process.env.OMC_OUTPUT_INDEX;
+    }
+  });
+
+  it('writes no original and answers no cut while the secret store cannot be read', () => {
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
+      composeToolOutput(
+        { tool_name: 'Bash', session_id: 'sess-unreadable', tool_response: bashResult(plainLog()) },
+        '',
+        { stateRoot, literals: [], secretNotice: '[SECRETS] the secret store cannot be read' },
+      ),
+    );
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(existsSync(join(stateRoot, 'state', 'compress', 'sess-unreadable'))).toBe(false);
+  });
+});

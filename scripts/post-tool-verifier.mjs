@@ -1606,9 +1606,10 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
  * both written by the caller. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }`
  * or null; commit runs once the text is part of the message. `stateRoot` is the OMC state root, needed by `on` mode.
  * `literals` are the stored secret values (secret-mask.mjs): they are masked in the result and in the message whenever there are any,
- * with either switch off too, and a failed masking then withholds the text the same way as with OMC_REDACT_TOOL_OUTPUT=1.
+ * with either switch off too, and a failed masking then withholds the text the same way as with OMC_REDACT_TOOL_OUTPUT=1. `secretNotice` is set when the secret store cannot be read: then nothing is masked here,
+ * and the result is not compressed, so no original is written unmasked.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, literals = [] } = {}) {
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, stateRoot = null, literals = [], secretNotice = '' } = {}) {
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
   const composed = { message: text, updatedToolOutput: undefined, rows: [], savings: [] };
@@ -1677,7 +1678,8 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
     }
   }
 
-  if (mode && masked && !treeHandled && !NO_REPLACE.has(toolName) && compressTools().has(toolName)) {
+  // A store that cannot be read gives no literals: an original stored now would be kept unmasked, so the result is not compressed.
+  if (mode && masked && !treeHandled && !NO_REPLACE.has(toolName) && compressTools().has(toolName) && secretNotice === '') {
     try {
       compressResult(composed, toolName, masked.value, data, mode, stateRoot);
     } catch {
@@ -2057,7 +2059,7 @@ async function main() {
           ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget, secretLiterals)
           : '',
       ),
-      { contentRules, stateRoot: stateRootForCompose, literals: secretLiterals },
+      { contentRules, stateRoot: stateRootForCompose, literals: secretLiterals, secretNotice },
     );
 
     const response = { continue: true };
