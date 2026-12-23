@@ -1,10 +1,10 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { execFileSync, spawn } from 'child_process';
 import { pathToFileURL } from 'url';
 import type { WorkerOptions } from 'worker_threads';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { runInChildProcess, runInWorker, toolWorkerScriptPath } from '../run-in-worker.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../..');
@@ -43,6 +43,24 @@ beforeAll(() => {
   // of the same CI workspace can predate this checkout's entry.
   execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
 }, 60_000);
+
+describe('toolWorkerScriptPath', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('returns the bundle named by OMC_TOOL_WORKER_SCRIPT', () => {
+    const script = join(dir, 'named-worker.cjs');
+    writeFileSync(script, '');
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', script);
+    expect(toolWorkerScriptPath()).toBe(script);
+  });
+
+  it('refuses a missing bundle named by OMC_TOOL_WORKER_SCRIPT instead of falling back to the bridge bundle', () => {
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', join(dir, 'missing-worker.cjs'));
+    expect(() => toolWorkerScriptPath()).toThrow(/not found/);
+  });
+});
 
 describe('runInChildProcess', () => {
   it('returns the payload of the echo task', async () => {

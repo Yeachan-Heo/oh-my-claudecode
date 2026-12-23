@@ -26,9 +26,15 @@ export class ToolTaskTimeoutError extends Error {
 
 /**
  * The worker script. It is <package root>/bridge/tool-worker.cjs when this module is in the package, or the file next
- * to this module when it is inside the bundled bridge script. Built by `npm run build:tool-worker`.
+ * to this module when it is inside the bundled bridge script. Built by `npm run build:tool-worker`. OMC_TOOL_WORKER_SCRIPT
+ * names another bundle built elsewhere; the tests use it for a worker built into a temporary directory.
  */
 export function toolWorkerScriptPath(): string {
+  const override = process.env.OMC_TOOL_WORKER_SCRIPT;
+  if (override) {
+    if (!existsSync(override)) throw new Error(`Tool worker script not found (OMC_TOOL_WORKER_SCRIPT=${override}).`);
+    return override;
+  }
   const moduleDir = typeof __dirname !== 'undefined' ? __dirname : dirname(fileURLToPath(import.meta.url));
   const candidates = [join(moduleDir, '..', '..', 'bridge', 'tool-worker.cjs'), join(moduleDir, 'tool-worker.cjs')];
   const found = candidates.find((candidate) => existsSync(candidate));

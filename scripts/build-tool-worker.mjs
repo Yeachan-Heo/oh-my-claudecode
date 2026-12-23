@@ -7,14 +7,16 @@
 
 import * as esbuild from 'esbuild';
 import { mkdir, rename } from 'fs/promises';
+import { dirname, join } from 'path';
 
-// Output to bridge/ directory (not gitignored), next to the other plugin bundles.
-const outfile = 'bridge/tool-worker.cjs';
+// Output to bridge/ directory (not gitignored), next to the other plugin bundles. A path given as the first argument
+// replaces it: the jq tests build the worker into a temporary directory so that the tracked bridge file is not rewritten.
+const outfile = process.argv[2] ?? 'bridge/tool-worker.cjs';
 // esbuild truncates its outfile before it writes. A run that reads the bundle meanwhile would load half of it, so the bundle
 // is written to a per-process file and renamed over the output, which replaces it in one step.
-const tempFile = `bridge/.tool-worker.${process.pid}.tmp.cjs`;
+const tempFile = join(dirname(outfile), `.tool-worker.${process.pid}.tmp.cjs`);
 
-await mkdir('bridge', { recursive: true });
+await mkdir(dirname(outfile), { recursive: true });
 
 await esbuild.build({
   entryPoints: ['src/tools/worker/entry.ts'],

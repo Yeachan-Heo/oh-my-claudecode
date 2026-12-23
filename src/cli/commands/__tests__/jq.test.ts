@@ -1,6 +1,7 @@
 /**
- * `omc jq` (src/cli/commands/jq.ts): the filter runs in the tool worker, so the worker script (bridge/tool-worker.cjs)
- * is rebuilt from the current sources before the tests run. Exit codes are jq's: 3 for a filter that does not compile,
+ * `omc jq` (src/cli/commands/jq.ts): the filter runs in the tool worker, which is built from the current sources into a
+ * temporary directory before the tests run. OMC_TOOL_WORKER_SCRIPT points the tool worker at it; the tracked
+ * bridge/tool-worker.cjs is not rewritten. Exit codes are jq's: 3 for a filter that does not compile,
  * 124 for the time limit.
  */
 import { execFileSync } from 'child_process';
@@ -19,14 +20,21 @@ const noStdin = async (): Promise<string> => {
   throw new Error('stdin must not be read');
 };
 
+let WORKER_DIR: string;
+
 beforeAll(() => {
-  // Rebuilt on every run: a bridge/tool-worker.cjs left by an earlier build must not answer for these tests.
-  execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
+  // Built on every run into a directory of its own: a worker left by an earlier build must not answer for these tests.
+  WORKER_DIR = mkdtempSync(join(tmpdir(), 'omc-jq-cli-worker-'));
+  const script = join(WORKER_DIR, 'tool-worker.cjs');
+  execFileSync(process.execPath, ['scripts/build-tool-worker.mjs', script], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
+  vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', script);
   TMP = mkdtempSync(join(tmpdir(), 'omc-jq-cli-'));
   writeFileSync(join(TMP, 'data.json'), '{"a":"from file"}');
 }, 60_000);
 
 afterAll(() => {
+  vi.unstubAllEnvs();
+  if (WORKER_DIR) rmSync(WORKER_DIR, { recursive: true, force: true });
   if (TMP) rmSync(TMP, { recursive: true, force: true });
 });
 

@@ -1,6 +1,7 @@
 /**
  * jq_query (src/tools/jq-tools.ts): the built-in jq in the opt-in group `jq`. The filter runs in the tool worker, so the
- * worker script (bridge/tool-worker.cjs) is rebuilt from the current sources before the tests run.
+ * worker is built from the current sources into a temporary directory before the tests run, and OMC_TOOL_WORKER_SCRIPT
+ * points the tool worker at it. The tracked bridge/tool-worker.cjs is not rewritten.
  */
 import { execFileSync, spawn } from 'child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
@@ -11,6 +12,7 @@ import { buildAllTools } from '../mcp/tool-registry.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../..');
 
+let workerDir = '';
 const sandbox = vi.hoisted(() => ({ root: '' }));
 
 vi.mock('../lib/worktree-paths.js', async () => {
@@ -30,8 +32,11 @@ const call = async (args: Record<string, unknown>): Promise<ToolResult> =>
   (await jqTool().handler(args)) as ToolResult;
 
 beforeAll(() => {
-  // Rebuilt on every run: a bridge/tool-worker.cjs left by an earlier build must not answer for these tests.
-  execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
+  // Built on every run into a directory of its own: a worker left by an earlier build must not answer for these tests.
+  workerDir = mkdtempSync(join(tmpdir(), 'omc-jq-worker-'));
+  const script = join(workerDir, 'tool-worker.cjs');
+  execFileSync(process.execPath, ['scripts/build-tool-worker.mjs', script], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
+  vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', script);
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-jq-tool-')));
   sandbox.root = join(base, 'project');
   mkdirSync(sandbox.root);
@@ -39,6 +44,8 @@ beforeAll(() => {
 }, 60_000);
 
 afterAll(() => {
+  vi.unstubAllEnvs();
+  if (workerDir) rmSync(workerDir, { recursive: true, force: true });
   if (sandbox.root) rmSync(join(sandbox.root, '..'), { recursive: true, force: true });
 });
 
