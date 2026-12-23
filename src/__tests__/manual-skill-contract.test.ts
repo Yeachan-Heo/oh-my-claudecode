@@ -1,37 +1,86 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { compactPluginSkillPayload } from '../installer/index.js';
+import { parseFrontmatter } from '../utils/frontmatter.js';
 
-const ROOT = join(import.meta.dirname, '..', '..');
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const SKILLS_DIR = join(REPO_ROOT, 'skills');
 
-// Manually invoked skills (`disable-model-invocation: true`), one per line,
-// sorted by name. `maxBytes` caps the SKILL.md size.
+/**
+ * Skills that are run by hand only: each has disable-model-invocation: true, its
+ * relative references/ and scripts/ links resolve, and its SKILL.md stays under
+ * maxBytes. One entry per skill, sorted by name.
+ */
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'actions-audit', maxBytes: 7000 },
+  { name: 'adversarial-qa', maxBytes: 6500 },
+  { name: 'agent-reproduce-align', maxBytes: 8192 },
+  { name: 'agent-reproduce-feature', maxBytes: 8192 },
   { name: 'api-design', maxBytes: 4000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'bot-webhook-ui', maxBytes: 4000 },
+  { name: 'ccg', maxBytes: 700 },
   { name: 'co-change', maxBytes: 6000 },
   { name: 'compress-file', maxBytes: 6000 },
+  { name: 'connectors', maxBytes: 2048 },
+  { name: 'curate-skills', maxBytes: 3000 },
   { name: 'data-analysis', maxBytes: 4500 },
+  { name: 'deep-dive', maxBytes: 700 },
+  { name: 'find-simplifications', maxBytes: 6000 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'graph-design', maxBytes: 8000 },
+  { name: 'healthcheck', maxBytes: 3600 },
+  { name: 'learner', maxBytes: 700 },
+  { name: 'mcp-setup', maxBytes: 700 },
+  { name: 'merge-readiness', maxBytes: 700 },
+  { name: 'omc-reference', maxBytes: 700 },
+  { name: 'omc-teams', maxBytes: 700 },
+  { name: 'plan-attest', maxBytes: 1280 },
   { name: 'pr-program', maxBytes: 8192 },
+  { name: 'prompt-craft', maxBytes: 5120 },
+  { name: 'refactor', maxBytes: 6144 },
   { name: 'refine', maxBytes: 6000 },
   { name: 'repo-health', maxBytes: 6000 },
+  { name: 'repo-hygiene', maxBytes: 6000 },
+  { name: 'sciomc', maxBytes: 700 },
   { name: 'screenpipe', maxBytes: 4096 },
   { name: 'string-review', maxBytes: 4000 },
+  { name: 'tech-debt-audit', maxBytes: 6000 },
+  { name: 'test-audit', maxBytes: 4096 },
+  { name: 'ultraqa', maxBytes: 700 },
+  { name: 'ultrawork', maxBytes: 700 },
+  { name: 'webchat', maxBytes: 1400 },
+  { name: 'writer-memory', maxBytes: 700 },
 ];
 
-const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
-const RELATIVE_LINK = /(?:^|[\s(`'"])((?:references|scripts)\/[\w./-]+)/g;
+// Repo-level scripts a skill tells the user to run from the repository root, by skill name.
+const REPO_ROOT_LINKS: Partial<Record<string, string[]>> = {
+  'prompt-craft': ['scripts/tool-prompt-probe.mjs'],
+  refine: ['scripts/rubric-score.mjs'],
+};
 
-function linksIn(text: string): string[] {
-  return [...text.matchAll(RELATIVE_LINK)].map((match) => (match[1] ?? '').replace(/\.+$/, ''));
+// A relative link starts at the beginning of a token: after whitespace, a
+// backtick, a quote, an opening parenthesis, a closing brace of a variable such
+// as ${CLAUDE_SKILL_DIR}, or a slash after it.
+const RELATIVE_LINK = /(?:^|[\s`"'(}/])((?:references|scripts)\/[A-Za-z0-9_./-]+)/gm;
+
+function skillDir(name: string): string {
+  return join(SKILLS_DIR, name);
+}
+
+function relativeLinks(text: string): string[] {
+  const links = new Set<string>();
+  for (const match of text.matchAll(RELATIVE_LINK)) {
+    links.add(match[1].replace(/\.+$/, ''));
+  }
+  return [...links].sort();
 }
 
 describe('refine controller switch', () => {
-  const text = readFileSync(join(ROOT, 'skills', 'refine', 'SKILL.md'), 'utf8');
+  const text = readFileSync(join(SKILLS_DIR, 'refine', 'SKILL.md'), 'utf8');
 
   it('names the OMC_REFINE=1 switch and the manual steps it falls back to', () => {
     expect(text).toContain('OMC_REFINE=1');
@@ -44,38 +93,58 @@ describe('refine controller switch', () => {
 });
 
 describe('manual skill contract', () => {
-  it('lists skills sorted by name', () => {
-    const names = MANUAL_SKILLS.map((skill) => skill.name);
+  it('lists manual skills sorted by name, one entry each', () => {
+    const names = MANUAL_SKILLS.map((entry) => entry.name);
     expect(names).toEqual([...names].sort());
     expect(new Set(names).size).toBe(names.length);
   });
 
-  for (const { name, maxBytes } of MANUAL_SKILLS) {
-    const skillDir = join(ROOT, 'skills', name);
-    const skillPath = join(skillDir, 'SKILL.md');
-    const text = readFileSync(skillPath, 'utf8');
+  it.each(MANUAL_SKILLS)('$name is manual-only, links to existing files, and stays small', ({ name, maxBytes }) => {
+    const skillPath = join(skillDir(name), 'SKILL.md');
+    const source = readFileSync(skillPath, 'utf-8');
+    const { metadata } = parseFrontmatter(source);
 
-    it(`${name}: declares disable-model-invocation: true`, () => {
-      const frontmatter = text.match(FRONTMATTER)?.[1] ?? '';
-      expect(frontmatter).toMatch(/^disable-model-invocation: true$/m);
-    });
+    expect(metadata['disable-model-invocation'], `${name} disable-model-invocation`).toBe('true');
 
-    it(`${name}: every relative references/ and scripts/ link exists`, () => {
-      const missing = linksIn(text).filter((link) => !existsSync(join(skillDir, link)));
-      expect(missing).toEqual([]);
-    });
+    // Links resolve against the skill directory. A repo-level script is accepted only
+    // when REPO_ROOT_LINKS lists it for that skill.
+    for (const link of relativeLinks(source)) {
+      const resolved =
+        existsSync(join(skillDir(name), link)) ||
+        (REPO_ROOT_LINKS[name]?.includes(link) === true && existsSync(join(REPO_ROOT, link)));
+      expect(resolved, `${name} links to missing ${link}`).toBe(true);
+    }
 
-    it(`${name}: SKILL.md stays below ${maxBytes} bytes`, () => {
-      expect(Buffer.byteLength(text, 'utf8')).toBeLessThan(maxBytes);
-    });
-  }
+    expect(statSync(skillPath).size, `${name} SKILL.md bytes`).toBeLessThan(maxBytes);
+  });
 
   it('compress-file is a manual skill, so the contract checks apply to it', () => {
     expect(MANUAL_SKILLS.map((skill) => skill.name)).toContain('compress-file');
   });
 
   it('compress-file is routed from the skill map', () => {
-    expect(readFileSync(join(ROOT, 'skills', 'map', 'SKILL.md'), 'utf8')).toContain('compress-file');
+    expect(readFileSync(join(REPO_ROOT, 'skills', 'map', 'SKILL.md'), 'utf8')).toContain('compress-file');
+  });
+});
+
+describe('plan-attest argument handoff', () => {
+  it('the compacted plugin shim points at the archived body, which hands the arguments over without a shell $ARGUMENTS', () => {
+    const plugin = mkdtempSync(join(tmpdir(), 'omc-plan-attest-compact-'));
+    try {
+      mkdirSync(join(plugin, 'skills'), { recursive: true });
+      cpSync(join(SKILLS_DIR, 'plan-attest'), join(plugin, 'skills', 'plan-attest'), { recursive: true });
+
+      expect(compactPluginSkillPayload(plugin)).toMatchObject({ compacted: 1, errors: [] });
+
+      const shim = readFileSync(join(plugin, 'skills', 'plan-attest', 'SKILL.md'), 'utf8');
+      expect(shim).toContain('skill-bodies/plan-attest/SKILL.md');
+      const body = readFileSync(join(plugin, 'skill-bodies', 'plan-attest', 'SKILL.md'), 'utf8');
+      expect(body).not.toContain('$ARGUMENTS');
+      expect(body).toContain('`ARGUMENTS:`');
+      expect(body).toContain('with none, run it bare');
+    } finally {
+      rmSync(plugin, { recursive: true, force: true });
+    }
   });
 });
 
@@ -130,7 +199,7 @@ describe('review units brief', () => {
 });
 
 describe('actions-audit --report-only and decision log', () => {
-  const text = readFileSync(join(ROOT, 'skills', 'actions-audit', 'SKILL.md'), 'utf8');
+  const text = readFileSync(join(REPO_ROOT, 'skills', 'actions-audit', 'SKILL.md'), 'utf8');
 
   it('writes the decision log under the OMC state root, only when the decision file is ignored', () => {
     expect(text).toContain('.omc/state/actions-audit/decisions.md');

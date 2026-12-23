@@ -7,7 +7,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -97,6 +97,13 @@ describe('scoreRubric', () => {
     expect(result.verdict).toBe('fail');
   });
 
+  it('passes at exactly the aggregate target when every criterion is at least 3', () => {
+    const result = scoreRubric(profileRubric('plan'), [3, 4, 4, 4, 4]);
+    expect(result.aggregate).toBe(95);
+    expect(result.failingCriteria).toEqual([]);
+    expect(result.verdict).toBe('pass');
+  });
+
   it('passes when every criterion is 4', () => {
     const result = scoreRubric(profileRubric('plan'), [4, 4, 4, 4, 4]);
     expect(result.aggregate).toBe(100);
@@ -106,15 +113,16 @@ describe('scoreRubric', () => {
   it('returns unverified, never pass, when a criterion is null', () => {
     const result = scoreRubric(profileRubric('plan'), [4, 4, null, 4, 4]);
     expect(result.verdict).toBe('unverified');
+    expect(result.aggregate).toBe(80);
     expect(result.unverifiedCriteria).toEqual([PLAN_NAMES[2]]);
     expect(result.failingCriteria).toEqual([]);
   });
 
-  it('returns unverified, not fail, when a null criterion comes with a criterion below the minimum', () => {
-    const result = scoreRubric(profileRubric('plan'), [4, 4, 4, 2, null]);
-    expect(result.verdict).toBe('unverified');
-    expect(result.unverifiedCriteria).toEqual([PLAN_NAMES[4]]);
-    expect(result.failingCriteria).toEqual([PLAN_NAMES[3]]);
+  it('gives fail, not unverified, when a null criterion sits beside a failing one', () => {
+    const result = scoreRubric(profileRubric('plan'), [4, 4, null, 4, 2]);
+    expect(result.verdict).toBe('fail');
+    expect(result.failingCriteria).toEqual([PLAN_NAMES[4]]);
+    expect(result.unverifiedCriteria).toEqual([PLAN_NAMES[2]]);
   });
 
   it('rejects scores of the wrong length or outside 0-4', () => {
@@ -156,6 +164,7 @@ describe('scripts/rubric-score.mjs CLI', () => {
   it('prints unverified criteria by name', () => {
     const { json } = cliScore('plan', [4, 4, null, 4, 4]);
     expect(json.verdict).toBe('unverified');
+    expect(json.aggregate).toBe(80);
     expect(json.unverifiedCriteria).toEqual([PLAN_NAMES[2]]);
   });
 
@@ -169,6 +178,15 @@ describe('scripts/rubric-score.mjs CLI', () => {
   it('accepts a repeated call with the same profile in the same run dir', () => {
     expect(cliScore('plan', [4, 4, 4, 4, 4]).status).toBe(0);
     expect(cliScore('plan', [3, 3, 3, 3, 3]).status).toBe(0);
+  });
+
+  it('exits 1 with no stdout when the run dir is an existing file', () => {
+    const notADir = join(runDir, 'file');
+    writeFileSync(notADir, '');
+    const result = cli(['--run-dir', notADir, '--profile', 'plan', '--scores', '[4,4,4,4,4]']);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('rubric-score:');
   });
 
   it('exits 2 on an unknown profile, bad JSON or a wrong number of scores', () => {
@@ -206,6 +224,7 @@ describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
   const stepStart = (n: number) => skill.indexOf(`**${n}.`);
   const step0 = skill.slice(stepStart(0), stepStart(1));
   const step2 = skill.slice(stepStart(2), stepStart(3));
+  const step3 = skill.slice(stepStart(3), stepStart(4));
   const step4 = skill.slice(stepStart(4), skill.indexOf('## Stop rules'));
 
   it('documents every non-zero exit code the CLI returns', () => {
@@ -235,6 +254,15 @@ describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
     expect(step2).toMatch(/criterion names[^.]*in order[^.]*references\/rubrics\.json/);
   });
 
+  it('stops on unverified when no scored criterion is below 3', () => {
+    const stopRules = skill.slice(skill.indexOf('## Stop rules'), skill.indexOf('## Report'));
+    expect(stopRules).toMatch(/`unverified`[^\n]*no scored criterion is below 3[^\n]*stop/);
+  });
+
+  it('never edits a null criterion in step 3', () => {
+    expect(step3).toMatch(/lowest-scored non-null criterion/);
+  });
+
   it('describes the prd profile as the four PRD categories only', () => {
     expect(skill).toMatch(/prd[^\n]*four PRD categories/);
   });
@@ -243,5 +271,94 @@ describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
     const map = readFileSync(join(REPO, 'skills', 'map', 'SKILL.md'), 'utf8');
     expect(map).not.toMatch(/frozen rubric/);
     expect(map).toContain('point-and-fix rounds scored per criterion against a rubric profile');
+  });
+
+  it('runs the guards on every copy and sends guards.md to every critic', () => {
+    const step1 = skill.slice(stepStart(1), stepStart(2));
+    expect(step1).toMatch(/`guards\.md`/);
+    expect(step1).toMatch(/For `code-change`, run them in a separate git worktree/);
+    expect(step2).toMatch(/`anchors\.md` and `guards\.md`/);
+    expect(step4).toMatch(/Run the step 1 guards on the copy/);
+    expect(step4).toMatch(/`## round-N`/);
+    expect(step4).toMatch(/the updated `guards\.md` path/);
+  });
+
+  it('never gives pass to a copy with a failed or unverified guard and reports every guard', () => {
+    const stopRules = skill.slice(skill.indexOf('## Stop rules'), skill.indexOf('## Report'));
+    const report = skill.slice(skill.indexOf('## Report'));
+    expect(stopRules).toMatch(/verdict `pass` and every guard `pass`/);
+    expect(step4).toMatch(/A copy with a `fail` or `unverified` guard never gets `pass`/);
+    expect(report).toMatch(/every guard with its result/);
+    expect(report).toMatch(/`fail` guard/);
+  });
+
+  it('copies round 1 from the original, round N from round-(N-1), and picks the best copy without a failed guard', () => {
+    expect(step3).toMatch(/Round 1 copies the original; round N copies round-\(N-1\)/);
+    expect(step3).toMatch(/highest aggregate without a `fail` guard/);
+  });
+});
+
+describe('skills/refine guards, stop rules and LICENSE', () => {
+  const skillDir = join(REPO, 'skills', 'refine');
+  const refineSkill = readFileSync(join(skillDir, 'SKILL.md'), 'utf8');
+  const refineGuards = readFileSync(join(skillDir, 'references', 'guards.md'), 'utf8');
+  const step1 = refineSkill.slice(refineSkill.indexOf('**1.'), refineSkill.indexOf('**2.'));
+  const step3 = refineSkill.slice(refineSkill.indexOf('**3.'), refineSkill.indexOf('**4.'));
+  const step4 = refineSkill.slice(refineSkill.indexOf('**4.'), refineSkill.indexOf('## Stop rules'));
+  const report = refineSkill.slice(refineSkill.indexOf('## Report'));
+  const stopRule2 = refineSkill.split('\n').find((line) => line.startsWith('2. verdict `unverified`')) ?? '';
+
+  it('rule 1: the code-change worktree carries the disk state and never touches the checkout', () => {
+    expect(step1).toMatch(/built from the state on disk/);
+    expect(refineGuards).toMatch(/uncommitted changes and untracked files are part of the artifact/);
+    expect(refineGuards).toMatch(/`git diff --binary HEAD`/);
+    expect(refineGuards).toMatch(/`git ls-files --others --exclude-standard`/);
+    expect(refineGuards).toMatch(/Do not run `git stash` or `git commit`/);
+  });
+
+  it('rule 1: a state that cannot be reproduced makes the dependent checks unverified', () => {
+    expect(refineGuards).toMatch(/cannot be reproduced exactly[^\n]*every check that depends on it is `unverified`/);
+  });
+
+  it('rule 2: restores the copy-only sentence in step 3 and the do-not-apply sentence in Report', () => {
+    expect(step3).toMatch(/The copy is the only thing it edits\./);
+    expect(report).toMatch(/Do not apply it here\./);
+  });
+
+  it('rule 3: stop rule 2 fires only when every scored criterion is 4 and no fixable guard fails', () => {
+    expect(stopRule2).toMatch(/every scored criterion is 4/);
+    expect(stopRule2).toMatch(/no fixable guard `fail`/);
+    expect(stopRule2).toMatch(/stop and report them/);
+  });
+
+  it('rule 3: a fail already on the baseline does not keep the loop running', () => {
+    expect(stopRule2).toMatch(/or a baseline `fail`,/);
+    expect(refineGuards).toMatch(/every copy has a `fail` guard[^\n]*highest aggregate and names its failed guards/);
+  });
+
+  it('rule 4: only fixable fail guards are fixed, a baseline fail is reported, and tests and acceptance commands stay unchanged', () => {
+    expect(refineGuards).toMatch(/The executor fixes only fixable `fail` guards\./);
+    expect(refineGuards).toMatch(/A `fail` already present on the baseline is a found state/);
+    expect(refineGuards).toMatch(/does not keep the loop running/);
+    expect(refineGuards).toMatch(/Never change a test or an acceptance command to make a check pass\./);
+    expect(step3).toMatch(/fixable `fail` guards first/);
+  });
+
+  it('rule 4: a copy of a document with relative links is checked where it has the original path layout', () => {
+    expect(refineGuards).toMatch(/relative links is checked where the copy has the same path layout as the original/);
+  });
+
+  it('rule 5: the copy verdict follows its guards whatever the script printed', () => {
+    expect(refineGuards).toMatch(/set by its guards, whatever the script printed/);
+    expect(refineGuards).toMatch(/`fail` when any guard is `fail`;/);
+    expect(refineGuards).toMatch(/`unverified` when no guard is `fail` and any guard is `unverified`;/);
+    expect(step4).toMatch(/its verdict follows its guards/);
+  });
+
+  it('ships the MIT text with the octopus copyright line next to rubrics.json', () => {
+    const license = readFileSync(join(skillDir, 'references', 'LICENSE-claude-octopus.txt'), 'utf8');
+    expect(license).toMatch(/^MIT License\n\nCopyright \(c\) 2026 nyldn\n/);
+    expect(license).toMatch(/Permission is hereby granted, free of charge/);
+    expect(license).toMatch(/THE SOFTWARE IS PROVIDED "AS IS"/);
   });
 });

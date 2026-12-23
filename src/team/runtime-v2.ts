@@ -44,6 +44,7 @@ import {
   teamWorkspaceHash,
 } from "./state-paths.js";
 import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
+import { resolveHostBashSessionId } from "../lib/session-id.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
 import type {
   TaskAllocationInput,
@@ -3578,6 +3579,7 @@ export async function buildRecoveryPaneContext(
     ...(descriptor.binary_attestation && isWorkerBinaryAttestEnabled()
       ? { binaryAttestation: descriptor.binary_attestation }
       : {}),
+    ...(isWorkerBinaryAttestEnabled() ? { attestationRequired: true } : {}),
     cwd: workerCwd,
     env: providerEnv,
     timeoutMs: 300_000,
@@ -6691,6 +6693,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 replacement_generation: sagaInput.replacementGeneration,
                 pane_attempt_id: paneAttemptId,
               },
+              // The gate's attestation is what the pane's bootstrap spec must carry when the switch requires it.
+              ...(pending.gate.binaryAttestation
+                ? { binaryAttestation: pending.gate.binaryAttestation }
+                : {}),
               ...(ownershipResult.ownership.tmuxServerIdentity
                 ? {
                     tmuxServerIdentity:
@@ -7918,8 +7924,9 @@ async function rollbackStartedNativeWorktreeStartup(args: {
 // ---------------------------------------------------------------------------
 
 function resolveLeaderClaudeSessionId(): string | undefined {
+  // The host sets the session id in a Bash command as CLAUDE_CODE_SESSION_ID; the shared resolver reads it with the others.
   for (const raw of [
-    process.env.CLAUDE_SESSION_ID,
+    resolveHostBashSessionId(),
     process.env.OMC_SESSION_ID,
   ]) {
     const candidate = typeof raw === "string" ? raw.trim() : "";

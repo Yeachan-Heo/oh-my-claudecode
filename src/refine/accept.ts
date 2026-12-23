@@ -70,7 +70,8 @@ export function judgeRound(input: { incumbent: Incumbent; judges: ScoredJudge[];
   const failing = Math.max(...judges.map((judge) => judge.failingCriteria.length));
   const blockers = judges.reduce((sum, judge) => sum + judge.blockers, 0);
   let verdict: RoundVerdict = 'fail';
-  if (judges.some((judge) => judge.verdict === 'unverified')) verdict = 'unverified';
+  // A null criterion makes the round unverified even when a scored criterion fails.
+  if (judges.some((judge) => judge.unverifiedCriteria.length > 0)) verdict = 'unverified';
   else if (judges.every((judge) => judge.verdict === 'pass')) verdict = 'pass';
 
   let reason: string;
@@ -100,6 +101,7 @@ interface IterationRow {
   pairId: string;
   sha256: string;
   rubricSha256: string;
+  rubricVersion: number;
   verdict: RoundVerdict;
   kept: boolean;
   progress: boolean;
@@ -164,6 +166,7 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
   // The scores are read against the rubric the run froze; a rubric edited by hand is refused, and only a correction changes it.
   assertRubricUnchanged(runDir, loadRunRubric(runDir));
   if (assessment.judges.length !== 2) throw new RefineError('judges', 'two judge responses are required');
+  // A judge result must be an object before its provider is read: a null entry is an invalid assessment, not a TypeError.
   for (const judge of assessment.judges) {
     if (typeof judge?.ok !== 'boolean' || (judge.ok && (!Array.isArray(judge.criteria) || !Array.isArray(judge.blockers)))) {
       throw invalid('a judge result has no criteria or blockers');
@@ -171,6 +174,11 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
     if (judge.ok && judge.criteria.some((criterion) => typeof criterion !== 'object' || criterion === null)) {
       throw invalid('a criterion entry is not an object');
     }
+  }
+  // The pair must be the two providers the run pinned: a hand-made assessment from other providers would bypass the pair the run was set up with.
+  const pinned = [...run.judges].sort().join(',');
+  if (assessment.judges.map((judge) => judge.provider).sort().join(',') !== pinned) {
+    throw new RefineError('judges', `the assessment must come from the run's judges: ${run.judges.join(', ')}`);
   }
   // Only a pair that beginPair reserved is scored, once: the call budget and the secret scan were paid for it.
   if (!isPairReserved(runDir, assessment.pairId)) throw new RefineError('invalid-assessment', `pair ${assessment.pairId} was not reserved`);
@@ -191,6 +199,10 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
     throw new RefineError('sha256-mismatch', 'the baseline must be the original file the run started from');
   }
   if (run.reviewOnly && kind !== 'original') throw new RefineError('review-only', 'this run is review-only: it scores the original and does not accept candidates');
+  // The kept best is rescored only to replace its incumbent after a correction; otherwise a new pair could lower or raise the bar on noise.
+  if (kind === 'best' && !run.rescoreRequired.includes('best')) {
+    throw new RefineError('rescore-not-required', 'the kept best is rescored only after a rubric correction that requires it');
+  }
   // A candidate is not scored while a correction waits for its rescore: the incumbent would be measured under the old rubric.
   if (kind === 'candidate' && run.rescoreRequired.length > 0) {
     throw new RefineError('rescore-required', `rescore first: ${run.rescoreRequired.join(', ')}`);
@@ -208,6 +220,7 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
     pairId: assessment.pairId,
     sha256: candidateSha,
     rubricSha256: run.rubricSha256,
+    rubricVersion: run.rubricVersion,
     guardsPassed,
     at: now.toISOString(),
   };
@@ -248,7 +261,7 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
       kept: true,
       progress: false,
       reason: kind === 'original' ? 'baseline' : 'rebaseline',
-      verdict: scored.some((judge) => judge.verdict === 'unverified') ? 'unverified' : scored.every((judge) => judge.verdict === 'pass') ? 'pass' : 'fail',
+      verdict: scored.some((judge) => judge.unverifiedCriteria.length > 0) ? 'unverified' : scored.every((judge) => judge.verdict === 'pass') ? 'pass' : 'fail',
       conservative: baseline.conservative,
       disagreement: Math.max(...scored.map((judge) => judge.aggregate)) - baseline.conservative,
       failing: baseline.failing,

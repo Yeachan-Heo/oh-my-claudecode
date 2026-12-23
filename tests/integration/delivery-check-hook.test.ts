@@ -7,10 +7,10 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { commandLabels, LABELS } from '../../scripts/git-guardrails.mjs';
+import { commandLabels, deliveryTargets, LABELS } from '../../scripts/git-guardrails.mjs';
 
 const root = process.cwd();
 const hookScript = join(root, 'scripts', 'delivery-check-hook.mjs');
@@ -106,6 +106,43 @@ describe('git-guardrails commandLabels', () => {
 
   it('returns no push label for a dry run', () => {
     expect(commandLabels('git push --dry-run origin main')).not.toContain(LABELS.push);
+  });
+});
+
+describe('deliveryTargets', () => {
+  it('reads a home-relative cd as the home directory', () => {
+    expect(deliveryTargets('cd ~/omc-target && git push', '/work')).toEqual([
+      { stage: 'push', dir: join(homedir(), 'omc-target'), targetUncertain: false },
+    ]);
+  });
+
+  it('keeps the directory of a cd whose pipe comes after the push', () => {
+    expect(deliveryTargets('cd /work/repo && git push 2>&1 | tail -3', '/work')).toEqual([
+      { stage: 'push', dir: '/work/repo', targetUncertain: false },
+    ]);
+  });
+
+  it('adds an uncertain push for a redirected push that only the second reading sees', () => {
+    expect(deliveryTargets('git push>/dev/null', '/work')).toEqual([{ stage: 'push', dir: '/work', targetUncertain: true, unread: true }]);
+  });
+
+  it('marks a push after a cd in a pipeline as uncertain', () => {
+    expect(deliveryTargets('echo x | cd /work/repo && git push', '/work')).toEqual([{ stage: 'push', dir: '/work', targetUncertain: true }]);
+  });
+
+  it.each([
+    ['a multi-line subshell with a cd', '(\n  cd ../inne\n  make\n)\ngit push'],
+    ['a subshell with semicolons', '(true; cd ../inne; true); git push'],
+    ['a subshell after a comment with an apostrophe', "# it's a rebuild\n(cd ../inne && make)\ngit push"],
+    ['a subshell with a cd the reading cannot resolve', '(cd "$dir" && make)\ngit push'],
+  ])('keeps the directory of the shell after %s, which the subshell leaves', (_name, command) => {
+    expect(deliveryTargets(command, '/work')).toEqual([{ stage: 'push', dir: '/work', targetUncertain: false }]);
+  });
+
+  it('follows a cd inside the subshell that holds the push', () => {
+    expect(deliveryTargets('(cd /work/repo && git push origin main)', '/work')).toEqual([
+      { stage: 'push', dir: '/work/repo', targetUncertain: false },
+    ]);
   });
 });
 
@@ -212,6 +249,122 @@ describe('delivery check hook', () => {
     });
     expect(run.status).toBe(2);
     expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).stage).toBe('merge');
+  });
+
+  it.each([
+    ['a push that redirects its output', 'git push>/dev/null'],
+    ['a push after a redirection word', '>log git push'],
+    ['a push with a quoted subcommand', "git $'push' origin main"],
+    ['a push after a here-document with an apostrophe', "cat <<EOF > b.md\ndon't\nEOF\ngit push"],
+    ['a merge that redirects its output', 'gh pr merge>log'],
+    ['a merge after a here-document with an apostrophe', "cat <<EOF > b.md\ndon't\nEOF\ngh pr merge 7"],
+  ])('refuses %s, which only the second reading sees', (_name, command) => {
+    const repo = makeRepo();
+    const { script } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('cannot be read');
+  });
+
+  it.each([
+    ['a loop', (repo: string) => `for d in ${repo}; do cd $d && git push origin main; done`],
+    ['an if', (repo: string) => `if cd ${repo}; then git push origin main; fi`],
+    ['a brace group', (repo: string) => `{ cd ${repo} && git push origin main; }`],
+    ['a command wrapper', (repo: string) => `command cd ${repo} && git push origin main`],
+    ['an env -C wrapper', (repo: string) => `env -C ${repo} git push origin main`],
+  ])('refuses a push under %s, whose directory is not read', (_name, build) => {
+    const repo = makeRepo();
+    const { script } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(build(repo), repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('cannot be read');
+  });
+
+  it('accepts a cd to the repository before a push with a pipe after it, and checks that directory', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(`cd ${repo} && git push origin main 2>&1 | tail -3`, repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
+  });
+
+  it.each([
+    ['commit', 'git add -A && git commit -m x && git push origin main'],
+    ['checkout', 'git checkout inna && git push origin main'],
+  ])('refuses a %s before a push in the same call, without running the check', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('separate call');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a revert', 'git revert HEAD --no-edit && git push origin main'],
+    ['an am', 'git am p.patch && git push origin main'],
+    ['a gh pr checkout', 'gh pr checkout 12 && git push origin main'],
+    ['a commit under a directory option of a command substitution', 'git -C "$(git rev-parse --show-toplevel)" commit -m x && git push origin main'],
+    ['a reset to a revision', 'git reset --hard HEAD~1 && git push origin main'],
+  ])('refuses %s before a push in the same call, without running the check', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('separate call');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a commit whose message names push', 'git commit -m "$(cat <<\'EOF\'\nExplain how git push is guarded\nEOF\n)"'],
+    ['a commit before a gh pr create whose title names a merge', 'git commit -m x && gh pr create --title "fix merge conflict"'],
+    ['a commit before an echo that names a push', 'git commit -m x && echo "then git push"'],
+  ])('does not run the check for %s, which publishes nothing', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.each([
+    ['a checkout of a path', 'git checkout -- README.md && git push origin main'],
+    ['a reset of a path', 'git reset HEAD README.md && git push origin main'],
+    ['a log search for merge', 'git log --grep merge && git push origin main'],
+    ['a config write', 'git config pull.rebase true && git push origin main'],
+  ])('checks a push after %s, which does not move HEAD', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).stage).toBe('push');
+  });
+
+  it('checks a push after a subshell in the repository the call runs in', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('(\n  cd /nonexistent-omc-dir\n  true\n)\ngit push origin main', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
+  });
+
+  it('checks a push that no HEAD move precedes in the same call', () => {
+    const repo = makeRepo();
+    const { script } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('git status && git push origin main', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+  });
+
+  it('refuses a hook payload that cannot be parsed while the switch is on', () => {
+    const repo = makeRepo();
+    const { script } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook('{"tool_input":', repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('payload cannot be read');
   });
 
   it('exits 0 quickly for a push when the variable is unset', () => {

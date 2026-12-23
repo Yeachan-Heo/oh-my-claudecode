@@ -18,7 +18,8 @@
  * become `Z` and three hex digits). The host then no longer joins it. Nothing else in the row changes. The rows of one
  * message between the same two compaction boundaries get the same new id, so they stay one message. Only rows that stand
  * in the file before the first row of the chain are changed; such a row after it is reported (exit 2), and so is a chain
- * that would still repeat a `server_tool_use` id without the changed rows.
+ * that would still repeat a `server_tool_use` id without the changed rows, and rows that would share one new id while
+ * repeating a `server_tool_use` id among themselves.
  *
  * Usage: node scripts/jev-repair-transcript.mjs <transcript.jsonl>... [--write] [--json]
  *   default   check only: lists the rows that would change and writes nothing
@@ -38,13 +39,14 @@ import {
   fsyncSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
 import { openRegularFile } from './lib/regular-file.mjs';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 // 'Z' + three hex digits: how many distinct new ids one message id can get.
 export const SUFFIX_VALUES = 4096;
@@ -167,14 +169,20 @@ export function planRepair(buffer) {
     const group = rowsOfMessage.get(messageId);
     if (!repeatsServerId(group)) continue; // the join would not repeat a server_tool_use id
     const newIds = new Map(); // one new id per stretch between boundaries: the rows of one message stay one message
+    const rowsOfStretch = new Map();
     for (const row of group) {
       if (chain.has(row)) continue;
       if (row.offset > chainStart) throw new RepairError(`line ${row.line}: a row of ${messageId} off the chain stands after the start of the chain, so it is not a copy from before a compaction; nothing was changed`);
       const stretch = stretchOf(row);
       if (!newIds.has(stretch)) newIds.set(stretch, freshId(messageId, used, counter));
       const newId = newIds.get(stretch);
+      if (!rowsOfStretch.has(stretch)) rowsOfStretch.set(stretch, []);
+      rowsOfStretch.get(stretch).push(row);
       fixes.push({ line: row.line, offset: row.offset, messageId, newId, uuid: row.object.uuid ?? null, fixed: rewriteRow(row, newId) });
       affected.add(messageId);
+    }
+    for (const stretchRows of rowsOfStretch.values()) {
+      if (repeatsServerId(stretchRows)) throw new RepairError(`line ${stretchRows[0].line}: the rows of ${messageId} off the chain would share one new id and repeat a server_tool_use id, so the host would still refuse the transcript; nothing was changed`);
     }
     if (repeatsServerId(group.filter((row) => chain.has(row)))) throw new RepairError(`${messageId} repeats a server_tool_use id on the chain itself, which changing rows off the chain does not repair; nothing was changed`);
   }
@@ -338,5 +346,5 @@ export function main(argv) {
   return exit;
 }
 
-const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = (() => { try { return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } })(); // also through a symlink (a wrapper on PATH), never for an importing test
 if (isMain) process.exitCode = main(process.argv.slice(2));
