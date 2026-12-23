@@ -26,3 +26,23 @@ describe('readEmbedConfig credentials in the URL', () => {
     expect(read('https://api.example.com/v1/')()?.baseUrl).toBe('https://api.example.com/v1');
   });
 });
+
+describe('readEmbedConfig key', () => {
+  const env = (key: string) => ({ OMC_EMBED_URL: 'https://api.example.com/v1', OMC_EMBED_MODEL: 'model-one', OMC_EMBED_KEY_ENV: 'EMBED_KEY', EMBED_KEY: key });
+
+  it('trims white space around the key', () => {
+    expect(readEmbedConfig(env('  sk-abc \n'))?.apiKey).toBe('sk-abc');
+  });
+
+  it('refuses a key with a character outside printable ASCII, without echoing the key', () => {
+    let message = '';
+    try {
+      readEmbedConfig(env('sk-abc\ncomment'));
+    } catch (error) {
+      message = String((error as Error).message);
+    }
+    expect(message).toContain('OMC_EMBED_KEY_ENV');
+    expect(message).not.toContain('sk-abc');
+    expect(message).not.toContain('comment');
+  });
+});
