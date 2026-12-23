@@ -2902,6 +2902,8 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
   purgeLegacyToolFailureState(omcRoot, waitMs)
     .catch(() => {})
     .finally(() => process.exit(0));
+} else if (process.argv[2] === CHECK_STAR_REMINDER_FLAG) {
+  checkStarReminderAndExit();
 } else if (process.argv[2] === SEMANTIC_INDEX_BUILD_FLAG) {
   // The detached semantic index build stops at the deadline of build-lock.ts. The files it finished are kept, so the next session goes on.
   const semanticIndexDir = join(getRuntimeBaseDir(), 'dist', 'features', 'semantic-index');
@@ -2916,8 +2918,6 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
     })
     .catch(() => {})
     .finally(() => process.exit(0));
-} else if (process.argv[2] === CHECK_STAR_REMINDER_FLAG) {
-  checkStarReminderAndExit();
 } else if (process.argv[2] === REFRESH_MCP_HEALTH_FLAG) {
   refreshMcpHealthAndExit(process.argv[3]);
 } else if (process.argv[2] === STABILIZE_TOOL_FAILURE_CLEANUP_FLAG) {
