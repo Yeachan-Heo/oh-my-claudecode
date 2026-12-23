@@ -106,6 +106,35 @@ describe('omc undo', () => {
     expect(headSubject()).toBe('chore: base');
     expect(readFileSync(join(repo, 'a.ts'), 'utf8')).toBe('a0\n');
   });
+  it('refuses when an ignored file differs from a path of HEAD~1 only in case on a case-insensitive repository', () => {
+    // The turn removed b.ts; the user then has an ignored B.ts. On a case-insensitive filesystem the reset would write over it.
+    git(['rm', '-q', 'b.ts']);
+    commitAll('chore(omc): drop b', ['OMC-Session: s1', 'OMC-Turn: 2']);
+    git(['config', 'core.ignorecase', 'true']);
+    writeFileSync(join(repo, '.gitignore'), 'B.ts\n');
+    writeFileSync(join(repo, 'B.ts'), 'mine\n');
+
+    const result = undoLastAutoCommit(repo, { yes: true });
+
+    expect(result.code).toBe(1);
+    expect(result.message).toMatch(/would be overwritten.*b\.ts/);
+    expect(readFileSync(join(repo, 'B.ts'), 'utf8')).toBe('mine\n');
+  });
+
+  it('undoes the turn with --yes when an ignored file and an untracked file sit beside the tree', () => {
+    mkdirSync(join(repo, 'node_modules'));
+    writeFileSync(join(repo, 'node_modules', 'x'), 'x\n');
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+    writeFileSync(join(repo, 'notes.txt'), 'mine\n');
+
+    const result = undoLastAutoCommit(repo, { yes: true });
+
+    expect(result.code).toBe(0);
+    expect(headSubject()).toBe('chore: base');
+    expect(readFileSync(join(repo, 'node_modules', 'x'), 'utf8')).toBe('x\n');
+    expect(readFileSync(join(repo, 'notes.txt'), 'utf8')).toBe('mine\n');
+  });
+
   it('refuses when an untracked file would be overwritten by the reset to HEAD~1', () => {
     // The turn commit deleted b.ts; a new untracked b.ts must not be replaced by the old version the reset writes back.
     git(['rm', '-q', 'b.ts']);
