@@ -129,6 +129,22 @@ describe('Kiro model discovery', () => {
     expect(calls).toHaveLength(2);
   });
 
+  it('drops an id with a control character from a fetched roster, and fetches again a cache that holds one', async () => {
+    const path = profileFile('ctl');
+    calls = [];
+    globalThis.fetch = async (url) => {
+      calls.push({ url: String(url) });
+      return json({ models: [{ modelId: 'auto' }, { modelId: 'auto\u001b[2J' }, { modelId: 'bad\u0007id' }, { modelId: 'claude-sonnet' }] });
+    };
+    expect(await models.discover(env, { name: 'ctl', file: path })).toEqual(['auto', 'claude-sonnet']);
+    const cacheDir = join(dir, 'state-ctl', 'kiro-models');
+    const [name] = readdirSync(cacheDir);
+    writeFileSync(join(cacheDir, name), JSON.stringify({ fetchedAt: new Date().toISOString(), models: ['auto', 'evil\u001b[2J'] }));
+    fakeRoster();
+    expect(await models.discover(env, { name: 'ctl', file: path })).toEqual(['auto', 'claude-sonnet', 'deepseek-v3']);
+    expect(calls).toHaveLength(2);
+  });
+
   it('stops after 50 pages when every answer carries a new nextToken', async () => {
     calls = [];
     globalThis.fetch = async (url, init) => {

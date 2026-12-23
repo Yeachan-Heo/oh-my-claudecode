@@ -29,6 +29,8 @@ const KIRO_RUNTIME = /^https:\/\/runtime\.([a-z]{2}(?:-[a-z0-9]+)+-\d+)\.kiro\.d
 const MODELS_BODY_LIMIT_BYTES = 4 * 1024 * 1024;
 // C0 and C1 controls and DEL: an id with one of them would change the terminal (or the clipboard) when printed, so such an id is dropped.
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+// A model id that a fetched or cached list may carry: a non-empty string without controls.
+const validModelId = (id) => typeof id === 'string' && id !== '' && !CONTROL_CHARS.test(id);
 
 // Engines on their default addresses. Ollama takes its address from OLLAMA_HOST, as Ollama itself does.
 function defaultEngines(env = process.env) {
@@ -104,7 +106,7 @@ async function listModels(baseUrl, headers) {
     throw new Error(`${shown} answered something other than JSON`);
   }
   if (!body || !Array.isArray(body.data)) throw new Error(`${shown} has no data list of models`);
-  return body.data.map((entry) => entry && entry.id).filter((id) => typeof id === 'string' && id !== '' && !CONTROL_CHARS.test(id));
+  return body.data.map((entry) => entry && entry.id).filter(validModelId);
 }
 
 const usesKiro = (profile) => Object.values(profile.models).some((entry) => entry && entry.wireApi === 'kiro');
@@ -135,11 +137,12 @@ async function kiroListPage(region, key, body) {
 const KIRO_ROSTER_TTL_MS = 24 * 60 * 60 * 1000;
 const KIRO_ROSTER_MAX_PAGES = 50;
 
+// A cache with an id that is not a valid model id (tampered or written by another version) is not used: it is fetched again.
 function cachedKiroRoster(file) {
   try {
     const doc = JSON.parse(readFileSync(file, 'utf8'));
     const age = Date.now() - Date.parse(doc.fetchedAt);
-    if (Array.isArray(doc.models) && doc.models.length > 0 && age >= 0 && age < KIRO_ROSTER_TTL_MS) return doc.models;
+    if (Array.isArray(doc.models) && doc.models.length > 0 && doc.models.every(validModelId) && age >= 0 && age < KIRO_ROSTER_TTL_MS) return doc.models;
   } catch {
     // Not a readable roster: the caller fetches it again.
   }
@@ -165,7 +168,7 @@ async function discoverKiro(profile, env, key) {
     if (pages > KIRO_ROSTER_MAX_PAGES) throw new Error(`Kiro ListAvailableModels paged more than ${KIRO_ROSTER_MAX_PAGES} times`);
     const page = await kiroListPage(region, key, { origin: kiro.KIRO_ORIGIN, ...(nextToken ? { nextToken } : {}) });
     for (const raw of Array.isArray(page.models) ? page.models : []) {
-      if (raw && typeof raw.modelId === 'string' && raw.modelId !== '' && !ids.includes(raw.modelId)) ids.push(raw.modelId);
+      if (raw && validModelId(raw.modelId) && !ids.includes(raw.modelId)) ids.push(raw.modelId);
     }
     nextToken = typeof page.nextToken === 'string' && page.nextToken !== '' && !seen.has(page.nextToken) ? page.nextToken : undefined;
     if (nextToken) seen.add(nextToken);

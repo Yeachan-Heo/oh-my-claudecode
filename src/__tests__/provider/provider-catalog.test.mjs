@@ -71,6 +71,11 @@ describe.skipIf(process.platform === 'win32')('provider catalog', () => {
       expect(catalog.validateProviderCatalog(DOC)).toEqual(DOC);
     });
 
+    it('accepts a kiro wire format, as the profile schema does', () => {
+      const kiroDoc = { schema: 1, providers: { k: { wireApi: 'kiro', baseUrl: 'https://runtime.us-east-1.kiro.dev/', models: [{ id: 'auto' }] } } };
+      expect(() => catalog.validateProviderCatalog(kiroDoc)).not.toThrow();
+    });
+
     it('rejects a model without an id', () => {
       const bad = { schema: 1, providers: { x: { ...ENTRY, models: [{ name: 'no id' }] } } };
       expect(() => catalog.validateProviderCatalog(bad)).toThrow(/providers\.x\.models\.0\.id/);
@@ -370,6 +375,15 @@ describe.skipIf(process.platform === 'win32')('provider catalog', () => {
       expect(p.models.opus).not.toHaveProperty('maxOutput');
       expect(p.models.opus).not.toHaveProperty('pricing');
       expect(p.models.sonnet.name).toBe('Mine');
+    });
+
+    it('a kiro entry of the catalog is taken by a profile that extends it, with OMC_KIRO set', () => {
+      const kiroDoc = { schema: 1, providers: { x: { wireApi: 'kiro', baseUrl: 'https://runtime.us-east-1.kiro.dev/', models: [{ id: 'auto' }] } } };
+      stateDir('extends-kiro', { install: kiroDoc });
+      const { env } = extendingProfile('extends-kiro', { models: { opus: { id: 'auto' }, sonnet: { id: 'auto' }, default: 'sonnet' } });
+      const { profile: p } = profile.loadProfile({ ...env, OMC_KIRO: '1' });
+      expect(p.baseUrl).toBe('https://runtime.us-east-1.kiro.dev/');
+      expect(p.models.opus.wireApi).toBe('kiro');
     });
 
     it('the first use writes the host of the catalog address into pins.json', () => {

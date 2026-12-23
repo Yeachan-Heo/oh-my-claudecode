@@ -1095,7 +1095,9 @@ function forward(res, upstreamRes, heldChunks, complete) {
 function startServer(opts, auth, clientToken, onReady) {
   const { stateDir } = opts;
   const { key = null, pool = null, env = {}, fallback = null } = auth;
-  if (opts.profile && Object.values(opts.profile.models).some((entry) => entry && entry.wireApi === 'kiro')) noteKiroFirstUse(stateDir);
+  // A Kiro model of the profile or of its fallback profile (the pool's fallback route) carries the Kiro CLI identity.
+  const kiroModels = (profile) => !!profile && Object.values(profile.models).some((entry) => entry && entry.wireApi === 'kiro');
+  if (kiroModels(opts.profile) || kiroModels(opts.fallbackProfile ?? null)) noteKiroFirstUse(stateDir);
   const perAccount = pool ? opts.profile.accountPool.maxConcurrencyPerAccount : null;
   const limit = perAccount ?? opts.maxConcurrency;
   // Every text the log may print is redacted against the keys of the pools in use and the client token.

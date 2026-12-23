@@ -291,10 +291,11 @@ function imagesOf(content, inToolResult = false) {
 }
 
 // The text of a tool result's content blocks: text as it is, an image as a placeholder; the image itself goes to the user turn (toolResultImagesOf).
+// A block Kiro cannot carry becomes the shared placeholder text (wire.knownBlocks), as on the other translated wires.
 function resultTextOf(content) {
   if (!Array.isArray(content)) return '';
-  return content
-    .map((b) => (isObject(b) && b.type === 'image' ? '[image]' : textOf([b])))
+  return wire.knownBlocks(wire.blocksOf(content), ['text', 'image'])
+    .map((b) => (b.type === 'image' ? '[image]' : textOf([b])))
     .filter((text) => text.length > 0)
     .join('\n');
 }
@@ -336,9 +337,10 @@ function toTurns(messages, ids) {
   for (const message of messages) {
     if (!isObject(message)) continue;
     const role = message.role === 'assistant' ? 'assistant' : 'user';
+    const blocks = wire.knownBlocks(wire.blocksOf(message.content), role === 'assistant' ? ['text', 'tool_use'] : ['text', 'image', 'tool_result']);
     const turn = {
       role,
-      text: textOf(message.content),
+      text: textOf(blocks),
       images: role === 'user' ? [...imagesOf(message.content), ...toolResultImagesOf(message.content)] : [],
       toolResults: role === 'user' ? toolResultsOf(message.content, ids) : [],
       toolUses: role === 'assistant' ? toolUsesOf(message.content, ids) : [],
@@ -369,13 +371,15 @@ function userEntry(turn, modelId, extra) {
 
 // The Kiro request for an Anthropic Messages body. `model` is the profile's model id; the system prompt leads the first user turn.
 function prepareRequest(body, ids, options = {}) {
-  const modelId = String(body.model ?? '');
+  // The provider's name of the model: without the context-window suffix and the local/ prefix, as on the other translated wires.
+  const modelId = String(wire.providerModel(body.model) ?? '');
   const system = typeof body.system === 'string' ? body.system : Array.isArray(body.system) ? textOf(body.system) : '';
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const turns = toTurns(messages, ids);
   if (system !== '') turns[0].text = turns[0].text === '' ? system : `${system}\n\n${turns[0].text}`;
-  const tools = (Array.isArray(body.tools) ? body.tools : [])
-    .filter((tool) => isObject(tool) && typeof tool.name === 'string')
+  // Server tools are refused here (wire.functionToolsOf), as on the other translated wires.
+  const tools = wire.functionToolsOf(body)
+    .filter((tool) => typeof tool.name === 'string')
     .map((tool) => ({
       toolSpecification: {
         name: tool.name,
