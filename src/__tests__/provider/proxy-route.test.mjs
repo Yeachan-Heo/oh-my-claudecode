@@ -587,6 +587,49 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(sent.messages[0].content[1]).toEqual(image);
   });
 
+  // count_tokens guard with fallbackAgents (provider-proxy): the main profile has Anthropic tiers and the vision switch on, the
+  // fallback profile has Anthropic tiers and the given extra models. Only the fallback decides the guard.
+  async function fallbackCountCase(name, extraModels) {
+    const main = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"input_tokens":7}');
+    });
+    const backup = await fakeProvider();
+    const c = newCase(name, { visionModel: true });
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'backup' };
+    doc.profiles.backup = {
+      baseUrl: `${backup.url}/v1`,
+      accounts: [{ id: 'gamma', label: 'gamma', type: 'api-key', key: { file: fakeKeyFile(join(c.dir, 'backup-key'), 'FAKE-KEY-GAMMA-0005') } }],
+      models: MODELS,
+      extraModels,
+      stateDir: join(c.dir, 'state-backup'),
+      accountPool: { enabled: true },
+    };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, main.url);
+    return { main, backup, port };
+  }
+  const countTokens = { model: VIRTUAL, messages: [{ role: 'user', content: 'count' }] };
+
+  it('(f) count_tokens is 404 when the fallback vision agent is a translated model, with Anthropic tiers', async () => {
+    const { main, backup, port } = await fallbackCountCase('ct-agent', { see: { id: 'fb-seer', wireApi: 'chat-completions', vision: true, agent: true } });
+    const answer = await post(port, countTokens, 'sess-ct-agent', '/v1/messages/count_tokens');
+    expect(answer.status).toBe(404);
+    expect(main.seen).toHaveLength(0);
+    expect(backup.seen).toHaveLength(0);
+  });
+
+  it('(f) count_tokens reaches the main provider when the fallback has only a translated extra model without an agent', async () => {
+    const { main, backup, port } = await fallbackCountCase('ct-plain', { plain: { id: 'fb-plain', wireApi: 'chat-completions' } });
+    const answer = await post(port, countTokens, 'sess-ct-plain', '/v1/messages/count_tokens');
+    expect(answer.status).toBe(200);
+    expect(main.seen).toHaveLength(1);
+    expect(main.seen[0].url).toBe('/v1/messages/count_tokens');
+    expect(backup.seen).toHaveLength(0);
+  });
+
   // The method check of the router: only a POST to the messages path is routed (the gateway case is covered by the unit below).
   it('(f) the router routes a POST and passes a GET with a virtual model id in its body without calling the module', async () => {
     const dir = makeTmp('provider-router-method-');
