@@ -846,6 +846,28 @@ describe('omc mcp servers, tools and call', () => {
       expect(String(errorSpy.mock.calls[0]?.[0])).toContain('computer-use guard');
     });
 
+    it('refuses a driver named through a ${VAR} in its command, and never starts it', async () => {
+      const started = join(root, 'started');
+      vi.stubEnv('OMC_TEST_DRIVER', '/opt/bin/qwen-cua-driver');
+      writeUserConfig({ ops: { ...markerEntry(started), command: '${OMC_TEST_DRIVER}' } });
+
+      expect(await run(['call', 'ops', 'echo', 'text=hi'])).toBe(2);
+
+      expect(String(errorSpy.mock.calls[0]?.[0])).toContain('computer-use guard');
+      expect(existsSync(started)).toBe(false);
+    });
+
+    it('refuses a driver named through a ${VAR} in its arguments, and never starts it', async () => {
+      const started = join(root, 'started');
+      vi.stubEnv('OMC_TEST_DRIVER', '/opt/bin/qwen-cua-driver');
+      writeUserConfig({ ops: markerEntry(started, ['${OMC_TEST_DRIVER}']) });
+
+      expect(await run(['call', 'ops', 'echo', 'text=hi'])).toBe(2);
+
+      expect(String(errorSpy.mock.calls[0]?.[0])).toContain('computer-use guard');
+      expect(existsSync(started)).toBe(false);
+    });
+
     it('does not refuse a directory on the path that contains cua-driver', async () => {
       writeUserConfig({ docs: { command: process.execPath, args: [join(root, 'cua-driver-dir', 'missing.mjs')] } });
 
