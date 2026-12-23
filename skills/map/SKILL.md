@@ -71,12 +71,14 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A repo needs a reference wiki with architecture and Mermaid diagrams | `code-wiki`; run `/oh-my-claudecode:code-wiki` manually |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A structural refactor needs a code map, test assessment, and checked steps | `refactor`; run `/oh-my-claudecode:refactor` manually |
+| Cross-project status, a periodic report, or a correction to owed work | `manager` (manual: `/oh-my-claudecode:manager`) |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
 | A draft needs point-and-fix rounds scored per criterion against a rubric profile | `refine` — run `/oh-my-claudecode:refine` manually |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
 | A prompt the model reads needs rewriting, or a tool description needs measuring | `prompt-craft`; run `/oh-my-claudecode:prompt-craft` manually |
 | An open question needs grounded answers | `research`; external docs: `external-context` |
 | Knowledge should compound across sessions | `wiki`; durable project memory: `remember` |
+| A decision has several viable approaches | `one-three-one` — run `/oh-my-claudecode:one-three-one` manually |
 | A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal` |
 | A session needs reorientation across its pivots and outcomes | `session-flow` — run `/oh-my-claudecode:session-flow` manually |
 | Visual work needs verdicts or diagrams | `visual-verdict`; `diagram` |
