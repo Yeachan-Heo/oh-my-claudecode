@@ -115,7 +115,7 @@ export const executionAdapter: PipelineStageAdapter = {
     if (isTeam) {
       const unavailableNote =
         unavailableAgentTypes.length > 0
-          ? `\n\n### Unavailable Worker Types\n\n${unavailableAgentTypes.join(", ")}: the custom provider entry in team.customProviders is invalid, so these workers are not launched. Do not launch them.`
+          ? `\n\n### Unavailable Worker Types\n\n${unavailableAgentTypes.join(", ")}: the team.customProviders section could not be registered, or it has no entry for these providers, so these workers are not launched. Do not launch them.`
           : "";
       const teamRuntimeGuidance = useCliTeamRuntime
         ? getCliTeamRuntimeGuidance(requestedAgentTypes, planPath)
