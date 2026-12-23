@@ -558,6 +558,27 @@ describe('year-review.mjs', () => {
     expect(existsSync(join(repo, '.omc', 'journey', 'year-2026.html'))).toBe(true);
   });
 
+  it('writes under the .omc of the main checkout when it runs inside a git worktree', () => {
+    writeYear();
+    const worktree = join(root, 'side-tree');
+    git(parent, ['worktree', 'add', '-q', '-b', 'side', worktree]);
+    const result = run(YEAR, ['--year', '2026'], worktree, { OMC_STATE_DIR: '', CLAUDE_PLUGIN_ROOT: '' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(parent, '.omc', 'journey', 'year-2026.html'))).toBe(true);
+    expect(existsSync(join(worktree, '.omc', 'journey'))).toBe(false);
+  });
+
+  it('writes under the .omc of the worktree of a bare repository', () => {
+    writeYear();
+    const bare = join(root, 'bare.git');
+    const worktree = join(root, 'bare-tree');
+    git(root, ['clone', '-q', '--bare', parent, bare]);
+    git(bare, ['worktree', 'add', '-q', '-b', 'side', worktree]);
+    const result = run(YEAR, ['--year', '2026'], worktree, { OMC_STATE_DIR: '', CLAUDE_PLUGIN_ROOT: '' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(worktree, '.omc', 'journey', 'year-2026.html'))).toBe(true);
+  });
+
   it('reports the figures of the year, counting only the sessions and commits inside it', () => {
     writeYear();
     // The year boundary: a prompt at 23:59 on the last day of 2025 and one at midnight on 1 January 2027 are outside 2026.

@@ -5,7 +5,7 @@
 // `key: value` lines. Nothing leaves the machine. Prompt text appears in the file only with --with-titles.
 //
 // Usage: year-review.mjs [--year YYYY] [--with-titles]
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -162,7 +162,9 @@ async function main(argv) {
     return;
   }
   const cwd = process.cwd();
-  const outDir = join(await resolveOmcStateRoot(projectRootOf(cwd) ?? cwd), 'journey');
+  // A root without `.git` is not a checkout (a bare repository): the state root is then the one of the working directory.
+  const root = projectRootOf(cwd);
+  const outDir = join(await resolveOmcStateRoot(root !== null && existsSync(join(root, '.git')) ? root : cwd), 'journey');
   mkdirSync(outDir, { recursive: true });
   const file = resolve(outDir, `year-${year}.html`);
   writeFileSync(file, renderHtml(summary, { withTitles: values['with-titles'] }));
