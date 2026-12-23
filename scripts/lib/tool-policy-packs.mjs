@@ -7,6 +7,7 @@
 
 import { spawnSync } from 'child_process';
 import { promises as dnsPromises } from 'dns';
+import https from 'https';
 import { isIP } from 'net';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
@@ -206,58 +207,138 @@ function unpack(archive, into) {
 
 const MAX_REDIRECTS = 5;
 
-// True when an address is not public: unspecified, loopback, private, link-local, shared (100.64/10), multicast or reserved IPv4, or the
-// IPv6 equivalents. An IPv4-mapped IPv6 address is judged by the IPv4 address it holds.
-function isPrivateAddress(address) {
-  const mapped = /^::ffff:(.+)$/i.exec(address);
-  if (mapped) {
-    const tail = mapped[1];
-    if (tail.includes('.')) return isPrivateAddress(tail);
-    const [high, low] = tail.split(':').map((part) => Number.parseInt(part, 16));
-    return isPrivateAddress(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`);
+// The non-public ranges of src/utils/ssrf-guard.ts (NON_PUBLIC_IPV4_RANGES and NON_PUBLIC_IPV6_RANGES). That file is TypeScript and
+// this script runs without a build step, so the tables are kept here as well: change both together.
+const NON_PUBLIC_IPV4_RANGES = [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.0.2.0', 24],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],
+  ['198.51.100.0', 24],
+  ['203.0.113.0', 24],
+  ['224.0.0.0', 4],
+  ['240.0.0.0', 4],
+];
+const NON_PUBLIC_IPV6_RANGES = [
+  ['::', 96],
+  ['::ffff:0:0', 96],
+  ['64:ff9b::', 96],
+  ['64:ff9b:1::', 48],
+  ['100::', 64],
+  ['2001::', 32],
+  ['2001:db8::', 32],
+  ['3fff::', 20],
+  ['2002::', 16],
+  ['fc00::', 7],
+  ['fe80::', 10],
+  ['fec0::', 10],
+  ['ff00::', 8],
+];
+
+const ipv4ToNumber = (address) => address.split('.').reduce((value, octet) => value * 256 + Number(octet), 0);
+
+// The eight 16-bit groups of an IPv6 address, or null when the text is not one. An embedded dotted IPv4 tail becomes two groups.
+function ipv6Groups(address) {
+  let text = address.toLowerCase();
+  const tail = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (tail) {
+    const value = ipv4ToNumber(tail[1]);
+    text = `${text.slice(0, text.length - tail[1].length)}${Math.floor(value / 65536).toString(16)}:${(value % 65536).toString(16)}`;
   }
-  if (isIP(address) === 4) {
-    const [a, b] = address.split('.').map(Number);
-    return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19));
-  }
-  const ip = address.toLowerCase();
-  return ip === '::' || ip === '::1' || /^f[cd]/.test(ip) || /^fe[89ab]/.test(ip) || ip.startsWith('ff');
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const rest = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const fill = halves.length === 2 ? 8 - head.length - rest.length : 0;
+  if (fill < 0) return null;
+  const parts = [...head, ...new Array(fill).fill('0'), ...rest];
+  if (parts.length !== 8) return null;
+  return parts.map((part) => Number.parseInt(part, 16));
 }
 
-// Throws unless the URL is https and its host is public: a literal IP address, or every address the name resolves to.
-async function assertPublicUrl(href) {
+const NON_PUBLIC_IPV4 = NON_PUBLIC_IPV4_RANGES.map(([network, prefix]) => ({ base: ipv4ToNumber(network), size: 2 ** (32 - prefix) }));
+const NON_PUBLIC_IPV6 = NON_PUBLIC_IPV6_RANGES.map(([network, prefix]) => ({ base: ipv6Groups(network), prefix }));
+
+// True when the first prefix bits of the groups are those of the base.
+function inIpv6Range(groups, base, prefix) {
+  let remaining = prefix;
+  for (let index = 0; index < 8 && remaining > 0; index += 1) {
+    const bits = Math.min(16, remaining);
+    const size = 2 ** (16 - bits);
+    if (Math.floor(groups[index] / size) !== Math.floor(base[index] / size)) return false;
+    remaining -= bits;
+  }
+  return true;
+}
+
+// True for an address outside the public internet, and for a value that is not an IP address at all.
+function isNonPublicAddress(address) {
+  const family = isIP(address);
+  if (family === 4) {
+    const value = ipv4ToNumber(address);
+    return NON_PUBLIC_IPV4.some((range) => Math.floor(value / range.size) === Math.floor(range.base / range.size));
+  }
+  if (family === 6) {
+    const groups = ipv6Groups(address);
+    return groups === null || NON_PUBLIC_IPV6.some((range) => inIpv6Range(groups, range.base, range.prefix));
+  }
+  return true;
+}
+
+// The addresses of an https URL, each one checked: the literal IP address, or every address the name resolves to. Throws unless all of
+// them are public. The name is resolved once, here; getPinned connects to these addresses and performs no lookup of its own.
+async function publicAddresses(href) {
   const url = new URL(href);
   if (url.protocol !== 'https:') throw new Error(`download of ${href} is not https; only https:// responses are accepted`);
   const host = url.hostname.replace(/^\[(.*)\]$/, '$1');
   const addresses = isIP(host) ? [host] : (await dnsPromises.lookup(host, { all: true })).map((item) => item.address);
-  if (addresses.some(isPrivateAddress)) {
+  if (addresses.length === 0 || addresses.some((address) => isNonPublicAddress(address))) {
     throw new Error(`download of ${href} reaches ${host}, which is not a public address; only public hosts are accepted`);
   }
+  return addresses;
+}
+
+// One https GET to the URL over the given addresses. The socket connects through the pinned lookup, so the name is not resolved again
+// between the check and the connection (DNS rebinding). Resolves to the response, its body not read yet.
+function getPinned(href, addresses, signal) {
+  return new Promise((resolve, reject) => {
+    const request = https.request(href, {
+      signal,
+      lookup: (_hostname, options, callback) => {
+        if (options.all) callback(null, addresses.map((address) => ({ address, family: isIP(address) })));
+        else callback(null, addresses[0], isIP(addresses[0]));
+      },
+    }, resolve);
+    request.on('error', reject);
+    request.end();
+  });
 }
 
 // The bytes of an https download, under a timeout that also covers the body and a cap on its size: a response over the cap is refused
-// while it is read, so a server cannot fill the memory. Redirects are followed by hand, so each hop is checked before it is requested.
+// while it is read, so a server cannot fill the memory. Redirects are followed by hand: each hop is checked, and requested over the
+// addresses its own check accepted, before it is requested.
 async function download(url) {
   const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
   let target = url;
   let response;
   for (let hop = 0; ; hop += 1) {
-    await assertPublicUrl(target);
-    response = await fetch(target, { signal, redirect: 'manual' });
-    const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
-    if (location === null) break;
+    response = await getPinned(target, await publicAddresses(target), signal);
+    const location = response.statusCode >= 300 && response.statusCode < 400 ? response.headers.location : undefined;
+    if (location === undefined) break;
+    response.resume();
     if (hop === MAX_REDIRECTS) throw new Error(`download of ${url} redirects more than ${MAX_REDIRECTS} times`);
     target = new URL(location, target).href;
   }
-  if (!response.ok) throw new Error(`download failed: HTTP ${response.status} for ${url}`);
-  // The final URL is https too: checked per hop above, and kept for a response that names its own URL.
-  if (response.url && !response.url.startsWith('https://')) {
-    throw new Error(`download of ${url} ended at ${response.url}: only https:// responses are accepted`);
-  }
+  if (response.statusCode < 200 || response.statusCode > 299) throw new Error(`download failed: HTTP ${response.statusCode} for ${url}`);
   const chunks = [];
   let size = 0;
-  for await (const chunk of response.body ?? []) {
+  for await (const chunk of response) {
     size += chunk.byteLength;
     if (size > MAX_DOWNLOAD_BYTES) throw new Error(`download of ${url} is larger than ${MAX_DOWNLOAD_BYTES} bytes`);
     chunks.push(chunk);
