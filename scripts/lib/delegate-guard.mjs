@@ -30,22 +30,21 @@ const DELEGATE_FILE_REASON = '[DELEGATE] the delegate file .omc/delegate.jsonc i
 // is changed outside the session only. A write target is refused when the path as written ends in .omc/delegate.jsonc, when the
 // kernel reaches a path that does (links followed, and the file need not exist yet), or when it reaches the same file as the delegate
 // file that governs the session (findDelegateConfigPath, expanded the same way). When the walk fails, the path as written is compared.
+// `writeTargets` are the absolute targets the hook reads from every other writer (patch, text and conflict_resolve tools).
 // The shell match is by name only: a command that reaches the file another way is not caught, and the permission rules are
 // the boundary there.
-function namesDelegateFile(toolName, data, cwd) {
+function namesDelegateFile(toolName, data, cwd, writeTargets) {
   const input = data?.tool_input ?? data?.toolInput ?? {};
-  if (WRITE_TOOLS.has(toolName)) {
-    const target = input.file_path ?? input.notebook_path;
-    if (typeof target !== 'string') return false;
-    const path = resolve(cwd, target);
+  if (SHELL_TOOLS.has(toolName)) return typeof input.command === 'string' && input.command.toLowerCase().includes(DELEGATE_FILE_NAME);
+  const own = WRITE_TOOLS.has(toolName) ? input.file_path ?? input.notebook_path : undefined;
+  const targets = typeof own === 'string' ? [resolve(cwd, own), ...writeTargets] : writeTargets;
+  return targets.some((path) => {
     const reached = (walkKernelPath(path, cwd) ?? path).toLowerCase();
     if (path.toLowerCase().endsWith(DELEGATE_FILE_SUFFIX) || reached.endsWith(DELEGATE_FILE_SUFFIX)) return true;
     const governing = findDelegateConfigPath(cwd);
     if (governing === null) return false;
     return reached === (walkKernelPath(governing, cwd) ?? governing).toLowerCase();
-  }
-  if (SHELL_TOOLS.has(toolName)) return typeof input.command === 'string' && input.command.toLowerCase().includes(DELEGATE_FILE_NAME);
-  return false;
+  });
 }
 
 function sessionIdOf(data) {
@@ -80,10 +79,10 @@ function journal({ stateDir, env, now, data, toolName, klass, level, decision })
 /**
  * The refusal text for a call of the tool `toolName`, or null when the guard gives no decision. `data` is the hook input;
  * `cwd` is the working directory of the session: the delegate file is looked up from it to its working tree root; `stateDir`
- * holds the journal.
+ * holds the journal; `writeTargets` are the absolute paths the call writes, when the hook knows them.
  */
-export function delegateGuardDenial(toolName, data, { cwd, stateDir, env = {}, now = new Date() }) {
-  if (namesDelegateFile(toolName, data, cwd)) return DELEGATE_FILE_REASON;
+export function delegateGuardDenial(toolName, data, { cwd, stateDir, env = {}, now = new Date(), writeTargets = [] }) {
+  if (namesDelegateFile(toolName, data, cwd, writeTargets)) return DELEGATE_FILE_REASON;
   let loaded;
   try {
     loaded = readDelegateConfig(cwd);

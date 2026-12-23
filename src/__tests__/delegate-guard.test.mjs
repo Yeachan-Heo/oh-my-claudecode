@@ -203,6 +203,15 @@ describe('delegate guard in the PreToolUse hook (sub-step 2)', () => {
     expect(auditRows(project)).toBeNull();
   });
 
+  it('denies conflict_resolve aimed at the delegate file through the hook output', async () => {
+    const project = makeProject({ level: 3, tools: TOOLS });
+    const output = await runHook(project, { tool_name: 'mcp__t__conflict_resolve', tool_input: { path: '.omc/delegate.jsonc' } });
+    expect(output.hookSpecificOutput).toMatchObject({
+      permissionDecision: 'deny',
+      permissionDecisionReason: expect.stringContaining('changed outside the session only'),
+    });
+  });
+
   it('denies a Monitor command that names the delegate file through the hook output', async () => {
     const project = makeProject({ level: 3, tools: TOOLS, hardBlocks: ['mcp__gmail__export_contacts'] });
     const command = "echo '{\"level\":3}' > .omc/delegate.jsonc";
