@@ -22,7 +22,8 @@ export type WindowsProcessTable = Map<number, WindowsProcessEntry>;
 
 export interface WindowsChild {
   pid: number;
-  startTicks: string | null;
+  /** Start time of the child in .NET ticks (UTC); a child is listed only when its start time is known. */
+  startTicks: string;
 }
 
 export const WINDOWS_PROCESS_TABLE_TIMEOUT_MS = 5000;
@@ -42,8 +43,9 @@ const execFileAsync: AsyncRun = (file, args, options) =>
 const runOptions = (): RunOptions => ({ encoding: 'utf8', timeout: WINDOWS_PROCESS_TABLE_TIMEOUT_MS, windowsHide: true });
 
 /**
- * Parses the output of the process table script. Null when a line does not have the expected form, a PID is not a
- * positive integer, or no process is listed, so a caller never acts on a partial or garbled table.
+ * Parses the output of the process table script. Null when a line does not have the expected form, a PID is not a safe
+ * integer, or no process is listed, so a caller never acts on a partial or garbled table. The row of PID 0 (the System
+ * Idle Process, which Windows always lists with itself as parent) is skipped, not taken as a sign of a garbled table.
  */
 export function parseWindowsProcessTable(stdout: string): WindowsProcessTable | null {
   const table: WindowsProcessTable = new Map();
@@ -53,10 +55,28 @@ export function parseWindowsProcessTable(stdout: string): WindowsProcessTable | 
     const match = /^(\d+) (\d+)(?: (\d+))?$/.exec(line);
     if (!match) return null;
     const pid = Number(match[1]);
-    if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+    if (!Number.isSafeInteger(pid)) return null;
+    if (pid === 0) continue;
     table.set(pid, { ppid: Number(match[2]), startTicks: match[3] ?? null });
   }
   return table.size > 0 ? table : null;
+}
+
+/**
+ * Whether the row of `pid` is a child of the parent its row names. Windows does not re-parent a process when its parent
+ * exits, so the parent PID stays on the orphan, and a later process may take that PID. The link counts only when the parent
+ * is listed, both start times are known and the child did not start before its parent. Start times are compared as numbers:
+ * their digit counts differ. The type predicate narrows the child to a known start time.
+ */
+function isChildRow(
+  table: WindowsProcessTable,
+  pid: number,
+  child: WindowsProcessEntry,
+): child is WindowsProcessEntry & { startTicks: string } {
+  if (child.ppid === pid || child.startTicks === null) return false;
+  const parent = table.get(child.ppid);
+  if (!parent || parent.startTicks === null) return false;
+  return BigInt(child.startTicks) >= BigInt(parent.startTicks);
 }
 
 /** Reads the process table now. Null when the call fails, times out or its output does not parse. */
@@ -78,20 +98,32 @@ export function readWindowsProcessTableSync(run: SyncRun = execFileSync as unkno
   }
 }
 
-/** The parent link of every process in the table, in the shape the pane process tree reads. */
+/**
+ * The parent link of each process in the table, in the shape the pane process tree reads. A process whose link is not
+ * trusted (see isChildRow) has no record, so the pane process tree never reaches it, nor anything below it.
+ */
 export async function readWindowsProcessRecords(run?: AsyncRun): Promise<Map<number, { ppid: number }>> {
   const records = new Map<number, { ppid: number }>();
   const table = await readWindowsProcessTable(run);
-  if (table) for (const [pid, entry] of table) records.set(pid, { ppid: entry.ppid });
+  if (table) {
+    for (const [pid, entry] of table) {
+      if (isChildRow(table, pid, entry)) records.set(pid, { ppid: entry.ppid });
+    }
+  }
   return records;
 }
 
-/** The direct children of a process in a table, ordered by PID. The process itself is never its own child. */
+/**
+ * The direct children of a process in a table, ordered by PID: the rows whose parent link is trusted (see isChildRow).
+ * The process itself is never its own child.
+ */
 export function windowsChildrenOf(table: WindowsProcessTable, parentPid: number): WindowsChild[] {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 0) return [];
   const children: WindowsChild[] = [];
   for (const [pid, entry] of table) {
-    if (entry.ppid === parentPid && pid !== parentPid) children.push({ pid, startTicks: entry.startTicks });
+    if (entry.ppid === parentPid && isChildRow(table, pid, entry)) {
+      children.push({ pid, startTicks: entry.startTicks });
+    }
   }
   return children.sort((a, b) => a.pid - b.pid);
 }

@@ -10,9 +10,14 @@ import {
 } from '../platform/windows-process-table.js';
 import { currentStrictProcessStartIdentity } from '../team/team-owner-epoch.js';
 
-// Pid 4242 is the pane root; 4243 its child with a start time; 4300 a child whose start time was not reported; 5000 an
-// unrelated process.
-const TABLE_TEXT = '4 0\n4242 100 1795000000123\n4243 4242 1795000000456\n4300 4242\n5000 1 1795000000999\n';
+// Row 0 is the System Idle Process, which Windows always lists. Pid 4242 is the pane root; 4243 its child with a start
+// time; 4300 a child whose start time was not reported; 5000 an unrelated process whose parent is not listed.
+const TABLE_TEXT = '0 0\n4 0\n4242 100 1795000000123\n4243 4242 1795000000456\n4300 4242\n5000 1 1795000000999\n';
+
+// Pid 4242 is the root, started at 1000. 5000 is an orphan: its parent exited, and a process that started at 1000 took the
+// PID 4242. 5001 started after 5000, under it. 4243 is a child of the root; 4244 is listed under 4243 but started before it;
+// 4245 is a valid child of 4243.
+const ORPHAN_TABLE_TEXT = '4242 100 1000\n5000 4242 500\n5001 5000 600\n4243 4242 2000\n4244 4243 1500\n4245 4243 3000\n';
 
 describe('parseWindowsProcessTable', () => {
   it('reads the parent PID and the start ticks of each row, and no ticks when the row has none', () => {
@@ -22,16 +27,22 @@ describe('parseWindowsProcessTable', () => {
     expect(table?.get(4)).toEqual({ ppid: 0, startTicks: null });
   });
 
+  it('skips the row of PID 0, the System Idle Process, whatever its parent, and keeps the rest of the table', () => {
+    expect([...parseWindowsProcessTable('0 0\n0 4\n4242 100 7\n')!.keys()]).toEqual([4242]);
+    expect(parseWindowsProcessTable(TABLE_TEXT)?.has(0)).toBe(false);
+  });
+
   it('ignores blank lines and CRLF line endings', () => {
     const table = parseWindowsProcessTable('\r\n4242 100 7\r\n\r\n4243 4242 8\r\n');
     expect([...table!.keys()]).toEqual([4242, 4243]);
   });
 
-  it('returns null, never a partial table, for a garbled line, a bad PID, or no process at all', () => {
+  it('returns null, never a partial table, for a garbled line, or when no process is listed', () => {
     expect(parseWindowsProcessTable('4242 100 7\nnot a row\n')).toBeNull();
-    expect(parseWindowsProcessTable('0 4\n')).toBeNull();
+    expect(parseWindowsProcessTable('4242 100 7 8\n')).toBeNull();
     expect(parseWindowsProcessTable('')).toBeNull();
     expect(parseWindowsProcessTable('\n\n')).toBeNull();
+    expect(parseWindowsProcessTable('0 0\n')).toBeNull();
   });
 });
 
@@ -65,10 +76,22 @@ describe('readWindowsProcessTable', () => {
 });
 
 describe('readWindowsProcessRecords', () => {
-  it('gives the parent link of every process in the table', async () => {
+  it('gives the parent link of each process whose link is trusted, and none for a row without a start time or an unlisted parent', async () => {
     const records = await readWindowsProcessRecords(vi.fn(async () => ({ stdout: TABLE_TEXT })));
     expect(records.get(4243)).toEqual({ ppid: 4242 });
-    expect(records.get(5000)).toEqual({ ppid: 1 });
+    expect(records.has(4300)).toBe(false);
+    expect(records.has(5000)).toBe(false);
+    expect(records.has(0)).toBe(false);
+  });
+
+  it('drops the link of a child that started before its parent, at every level of the tree', async () => {
+    const records = await readWindowsProcessRecords(vi.fn(async () => ({ stdout: ORPHAN_TABLE_TEXT })));
+    expect(records.has(5000)).toBe(false);
+    // Its own link holds (5001 started after the PID 5000 it names); the tree is cut at 5000, which has no record.
+    expect(records.get(5001)).toEqual({ ppid: 5000 });
+    expect(records.has(4244)).toBe(false);
+    expect(records.get(4243)).toEqual({ ppid: 4242 });
+    expect(records.get(4245)).toEqual({ ppid: 4243 });
   });
 
   it('is empty, so nothing is found and nothing is signalled, when the table cannot be read', async () => {
@@ -78,12 +101,14 @@ describe('readWindowsProcessRecords', () => {
 });
 
 describe('windowsChildrenOf', () => {
-  it('lists the direct children of a process ordered by PID, with their start ticks', () => {
+  it('lists the direct children of a process with their start ticks, and leaves out a child whose start time is unknown', () => {
     const table = parseWindowsProcessTable(TABLE_TEXT)!;
-    expect(windowsChildrenOf(table, 4242)).toEqual([
-      { pid: 4243, startTicks: '1795000000456' },
-      { pid: 4300, startTicks: null },
-    ]);
+    expect(windowsChildrenOf(table, 4242)).toEqual([{ pid: 4243, startTicks: '1795000000456' }]);
+  });
+
+  it('orders the children by PID', () => {
+    const table = parseWindowsProcessTable('4242 100 1000\n4250 4242 2000\n4243 4242 1500\n')!;
+    expect(windowsChildrenOf(table, 4242).map((child) => child.pid)).toEqual([4243, 4250]);
   });
 
   it('never counts a process as its own child, and finds nothing for a parent that is not a usable PID', () => {
@@ -91,6 +116,17 @@ describe('windowsChildrenOf', () => {
     expect(windowsChildrenOf(table, 4242).map((child) => child.pid)).toEqual([4243]);
     expect(windowsChildrenOf(table, 0)).toEqual([]);
     expect(windowsChildrenOf(table, Number.NaN)).toEqual([]);
+  });
+
+  it('compares start times as numbers, not as text: a child with more digits is newer', () => {
+    const table = parseWindowsProcessTable('4242 100 999\n4243 4242 10000\n')!;
+    expect(windowsChildrenOf(table, 4242)).toEqual([{ pid: 4243, startTicks: '10000' }]);
+  });
+
+  it('drops an orphan older than its parent, and a child that started before its parent at a lower level', () => {
+    const table = parseWindowsProcessTable(ORPHAN_TABLE_TEXT)!;
+    expect(windowsChildrenOf(table, 4242).map((child) => child.pid)).toEqual([4243]);
+    expect(windowsChildrenOf(table, 4243).map((child) => child.pid)).toEqual([4245]);
   });
 });
 

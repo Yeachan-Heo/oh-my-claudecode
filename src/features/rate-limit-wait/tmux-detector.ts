@@ -1040,6 +1040,9 @@ export const panelQuotaTmux = {
  * A provider started through a shell wrapper script shows the shell as `pane_current_command`, so a shell
  * name alone does not mean the provider is gone: the terminal's foreground process group tells. At the
  * prompt it is the shell's own group; while a wrapper script or the provider runs it is another group.
+ *
+ * Native Windows has no process groups, so a shell there is never a provider that can be told apart from its own prompt:
+ * the result is false and no key goes to the shell.
  */
 function paneProviderRunning(paneId: string, socket?: string, server?: string): boolean | null {
   if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
@@ -1063,6 +1066,7 @@ function paneProviderRunning(paneId: string, socket?: string, server?: string): 
     if (!paneCurrentCommandLooksReady(command)) {
       return true;
     }
+    if (process.platform === 'win32') return false;
     return shellHasForegroundJob(panePid);
   } catch {
     return null;
@@ -1125,18 +1129,13 @@ function windowsProgramIdentity(panePid: number): string | null {
   const children = readWindowsChildrenSync(panePid);
   if (children === null || children.length !== 1) return null;
   const [child] = children;
-  return child.startTicks === null ? null : `${child.pid}:${child.startTicks}`;
+  return `${child.pid}:${child.startTicks}`;
 }
 
 /** True when a job other than the shell itself holds the terminal of the pane's shell; null when ps cannot tell. */
 function shellHasForegroundJob(shellPid: string): boolean | null {
   if (!/^\d+$/.test(shellPid)) {
     return null;
-  }
-  // Native Windows has no process groups: a child of the shell is the job that runs in its foreground.
-  if (process.platform === 'win32') {
-    const children = readWindowsChildrenSync(Number(shellPid));
-    return children === null ? null : children.length > 0;
   }
   try {
     const [pgid, tpgid] = execFileSync('ps', ['-o', 'pgid=,tpgid=', '-p', shellPid], {

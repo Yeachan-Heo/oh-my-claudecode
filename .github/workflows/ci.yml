@@ -159,6 +159,8 @@ jobs:
           src/hooks/project-memory/__tests__/hot-path-tracker.test.ts
           src/hooks/rules-injector/finder-github-instructions.test.ts
           src/__tests__/windows-prompt-hook-runner.test.ts
+          src/__tests__/windows-process-table.test.ts
+          src/__tests__/rate-limit-wait/panel-quota-windows-identity.test.ts
           src/__tests__/provider/advisor.test.mjs
           src/__tests__/png-resize.test.ts
           src/__tests__/run-cjs-generic-timeout.test.ts

@@ -4690,7 +4690,7 @@ export async function killWorkerPaneProcessTree(
 }
 
 function readProcessRecords(): Promise<Map<number, { ppid: number }>> {
-  // Native Windows has no `ps`: its parent links come from Win32_Process (one shared read, see windows-process-table.ts).
+  // Native Windows has no `ps`: its parent links come from Win32_Process, one powershell call per read (see windows-process-table.ts).
   if (process.platform === "win32") return readWindowsProcessRecords();
   return execFileAsync("ps", ["-eo", "pid=,ppid="], { timeout: 2e3 }).then(
     (result) => {

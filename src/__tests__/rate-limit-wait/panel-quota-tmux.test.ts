@@ -255,6 +255,15 @@ describe('panelQuotaTmux adapter', () => {
   });
 
   describe('providerIdentity', () => {
+    // The process group identity is the Linux and macOS path: the platform is pinned, so a Windows runner takes the same branch.
+    const REAL_PLATFORM = Object.getOwnPropertyDescriptor(process, 'platform');
+    beforeEach(() => {
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    });
+    afterEach(() => {
+      if (REAL_PLATFORM) Object.defineProperty(process, 'platform', REAL_PLATFORM);
+    });
+
     it('is the foreground process group of the pane terminal and the start time of its leader', () => {
       vi.mocked(tmuxExec).mockReset();
       vi.mocked(execFileSync).mockReset();

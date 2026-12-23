@@ -2,7 +2,7 @@
  * The tmux adapter of the panel quota wait on native Windows (providerIdentity and providerRunning in tmux-detector.ts).
  * tmux is replaced by the mocked tmux-utils wrappers and Win32_Process by a mocked execFileSync; the platform is set to
  * win32 for each test. Native Windows has no process groups: the program in a pane is the one direct child of the pane's
- * root process.
+ * root process, and a shell in the pane is never sent a key.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { panelQuotaTmux } from '../../features/rate-limit-wait/tmux-detector.js';
@@ -21,8 +21,8 @@ import { execFileSync } from 'node:child_process';
 import { tmuxExec, tmuxSpawn } from '../../cli/tmux-utils.js';
 
 const PANE = { id: '%7', session: 'omc-team-a', windowIndex: 0, paneIndex: 1 } as TmuxPane;
-// Pane root 4242 (parent 100); its one child 4243 with a start time; 5000 is unrelated.
-const TABLE = '4242 100 7000\n4243 4242 1795000000123\n5000 1 9\n';
+// Pane root 4242 (parent 100) started at 7000; its one child 4243 started later; 5000 is unrelated.
+const TABLE = '0 0\n4242 100 7000\n4243 4242 1795000000123\n5000 1 9\n';
 const REAL_PLATFORM = Object.getOwnPropertyDescriptor(process, 'platform');
 
 describe('panel quota wait on native Windows', () => {
@@ -50,19 +50,25 @@ describe('panel quota wait on native Windows', () => {
 
     it('is null when the pane root has no child: the program cannot be named, so no wait starts', () => {
       vi.mocked(tmuxExec).mockReturnValueOnce('0 4242\n');
-      vi.mocked(execFileSync).mockReturnValueOnce('4242 100 7000\n5000 1 9\n');
+      vi.mocked(execFileSync).mockReturnValueOnce('0 0\n4242 100 7000\n5000 1 9\n');
       expect(panelQuotaTmux.providerIdentity?.(PANE)).toBeNull();
     });
 
     it('is null when the pane root has two children', () => {
       vi.mocked(tmuxExec).mockReturnValueOnce('0 4242\n');
-      vi.mocked(execFileSync).mockReturnValueOnce('4242 100 7000\n4243 4242 1\n4244 4242 2\n');
+      vi.mocked(execFileSync).mockReturnValueOnce('0 0\n4242 100 7000\n4243 4242 1795000000123\n4244 4242 1795000000456\n');
+      expect(panelQuotaTmux.providerIdentity?.(PANE)).toBeNull();
+    });
+
+    it('is null when the only child is older than the pane root: a PID that a process reused is not the pane\'s program', () => {
+      vi.mocked(tmuxExec).mockReturnValueOnce('0 4242\n');
+      vi.mocked(execFileSync).mockReturnValueOnce('0 0\n4242 100 7000\n4243 4242 1000\n');
       expect(panelQuotaTmux.providerIdentity?.(PANE)).toBeNull();
     });
 
     it('is null when the child start time is not reported', () => {
       vi.mocked(tmuxExec).mockReturnValueOnce('0 4242\n');
-      vi.mocked(execFileSync).mockReturnValueOnce('4242 100 7000\n4243 4242\n');
+      vi.mocked(execFileSync).mockReturnValueOnce('0 0\n4242 100 7000\n4243 4242\n');
       expect(panelQuotaTmux.providerIdentity?.(PANE)).toBeNull();
     });
 
@@ -79,32 +85,28 @@ describe('panel quota wait on native Windows', () => {
     it('differs when the child with the same PID has another start time: the wait is bound to that incarnation', () => {
       vi.mocked(tmuxExec).mockReturnValue('0 4242\n');
       vi.mocked(execFileSync)
-        .mockReturnValueOnce('4242 100 7000\n4243 4242 1\n')
-        .mockReturnValueOnce('4242 100 7000\n4243 4242 2\n');
+        .mockReturnValueOnce('0 0\n4242 100 7000\n4243 4242 1795000000123\n')
+        .mockReturnValueOnce('0 0\n4242 100 7000\n4243 4242 1795000000456\n');
       const first = panelQuotaTmux.providerIdentity?.(PANE);
       const second = panelQuotaTmux.providerIdentity?.(PANE);
-      expect(first).toBe('4243:1');
-      expect(second).toBe('4243:2');
+      expect(first).toBe('4243:1795000000123');
+      expect(second).toBe('4243:1795000000456');
     });
   });
 
   describe('providerRunning', () => {
-    it('a shell in the pane with a child is busy: the provider runs', () => {
+    it('a shell in the pane is never sent a key, with a child or without one: the table is not read', () => {
       vi.mocked(tmuxExec).mockReturnValueOnce('0 4242 pwsh\n');
-      vi.mocked(execFileSync).mockReturnValueOnce(TABLE);
-      expect(panelQuotaTmux.providerRunning(PANE)).toBe(true);
-    });
-
-    it('a shell in the pane with no child is at its prompt: the provider does not run', () => {
-      vi.mocked(tmuxExec).mockReturnValueOnce('0 4242 pwsh\n');
-      vi.mocked(execFileSync).mockReturnValueOnce('4242 100 7000\n5000 1 9\n');
       expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
+      vi.mocked(tmuxExec).mockReturnValueOnce('0 4242 cmd.exe\n');
+      expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
+      expect(vi.mocked(execFileSync)).not.toHaveBeenCalled();
     });
 
-    it('is null when the process table cannot be read', () => {
-      vi.mocked(tmuxExec).mockReturnValueOnce('0 4242 pwsh\n');
-      vi.mocked(execFileSync).mockImplementationOnce(() => { throw new Error('timed out'); });
-      expect(panelQuotaTmux.providerRunning(PANE)).toBeNull();
+    it('a program in the pane that is not a shell runs in the foreground: the key goes to it, through the identity check', () => {
+      vi.mocked(tmuxExec).mockReturnValueOnce('0 4242 node.exe\n');
+      expect(panelQuotaTmux.providerRunning(PANE)).toBe(true);
+      expect(vi.mocked(execFileSync)).not.toHaveBeenCalled();
     });
   });
 });
