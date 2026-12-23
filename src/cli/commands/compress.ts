@@ -13,7 +13,7 @@
 import { Buffer } from 'node:buffer';
 import { existsSync } from 'node:fs';
 import { createInterface } from 'readline/promises';
-import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { readSavingsRows, savingsLogPath, type SavingsRow } from '../../../scripts/lib/compress-savings-log.mjs';
 import {
   findCompressRule,
@@ -60,6 +60,10 @@ interface Totals {
   saved: number;
   pct: number;
   shadow: number;
+  shadowBefore: number;
+  shadowAfter: number;
+  shadowSaved: number;
+  shadowPct: number;
 }
 
 interface GroupTotals extends Totals {
@@ -97,9 +101,13 @@ function totalsOf(rows: SavingsRow[]): Totals {
   let after = 0;
   let applied = 0;
   let shadow = 0;
+  let shadowBefore = 0;
+  let shadowAfter = 0;
   for (const row of rows) {
     if (row.shadow) {
       shadow++;
+      shadowBefore += row.before;
+      shadowAfter += row.after;
       continue;
     }
     applied++;
@@ -107,7 +115,19 @@ function totalsOf(rows: SavingsRow[]): Totals {
     after += row.after;
   }
   const saved = before - after;
-  return { rows: applied, before, after, saved, pct: percent(saved, before), shadow };
+  const shadowSaved = shadowBefore - shadowAfter;
+  return {
+    rows: applied,
+    before,
+    after,
+    saved,
+    pct: percent(saved, before),
+    shadow,
+    shadowBefore,
+    shadowAfter,
+    shadowSaved,
+    shadowPct: percent(shadowSaved, shadowBefore),
+  };
 }
 
 function groupsOf(rows: SavingsRow[], field: GroupField): GroupTotals[] {
@@ -141,7 +161,7 @@ export function compressStatsCommand(
   }
   let rows: SavingsRow[];
   try {
-    rows = readSavingsRows(savingsLogPath(getOmcRoot(directory)), windowStart(since, now));
+    rows = readSavingsRows(savingsLogPath(getOmcRoot(resolveSessionStateAnchor(directory))), windowStart(since, now));
   } catch (error) {
     console.error(`omc compress stats: ${(error as Error).message}`);
     return 1;
@@ -158,10 +178,18 @@ export function compressStatsCommand(
     totalsLine(total),
     `tokens, approximate (bytes / 4): before ${tokens(total.before)}, after ${tokens(total.after)}, saved ${tokens(total.saved)}`,
   ];
-  if (total.shadow > 0) lines.push(`shadow calls (not replaced, left out of the totals): ${total.shadow}`);
+  if (total.shadow > 0) {
+    lines.push(
+      `shadow calls (not replaced, left out of the totals): ${total.shadow}, which would save ${total.shadowSaved} B ` +
+        `(${total.shadowPct.toFixed(1)}%)`,
+    );
+  }
   if (groups !== undefined) {
     lines.push(`by ${by}:`);
-    for (const group of groups) lines.push(`  ${group.key}: ${group.rows} calls, ${totalsLine(group)}`);
+    for (const group of groups) {
+      const shadowNote = group.shadow > 0 ? `; shadow ${group.shadow} calls would save ${group.shadowSaved} B` : '';
+      lines.push(`  ${group.key}: ${group.rows} calls, ${totalsLine(group)}${shadowNote}`);
+    }
   }
   lines.push(NOTE);
   console.log(lines.join('\n'));

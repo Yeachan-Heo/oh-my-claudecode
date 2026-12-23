@@ -238,8 +238,10 @@ function chunkText(text) {
 }
 
 /**
- * Stores one source (keyed by `sourceKey`, the first write wins) and indexes its chunks. `kind` starts with `tool:`, `run:`
- * or `doc:`. Returns `{ sha, added }`, where `sha` is the 12-character prefix of the text's sha256, or null when the index is off.
+ * Stores one source keyed by `sourceKey` and indexes its chunks. `kind` starts with `tool:`, `run:` or `doc:`. Returns
+ * `{ sha, added }`, where `sha` is the 12-character prefix of the text's sha256, or null when the index is off. A repeated
+ * `sourceKey` keeps the stored text, sha and chunks (`added` is false) and moves the source's `created` to now, never back,
+ * so the source counts as fresh for the `recent` sort and for retention.
  */
 export function add(store, { sourceKey, kind, session = null, agent = null, tool = null, text }) {
   if (typeof sourceKey !== 'string' || sourceKey === '') throw new TypeError('add needs a sourceKey');
@@ -253,8 +255,11 @@ export function add(store, { sourceKey, kind, session = null, agent = null, tool
   const bytes = Buffer.byteLength(text, 'utf8');
   const chunks = chunkText(text);
   return run(store, null, (db) => db.transaction(() => {
-    const existing = db.prepare('SELECT sha FROM sources WHERE source_key = ?').get(sourceKey);
-    if (existing) return { sha: existing.sha, added: false };
+    const existing = db.prepare('SELECT id, sha FROM sources WHERE source_key = ?').get(sourceKey);
+    if (existing) {
+      db.prepare('UPDATE sources SET created = MAX(created, ?) WHERE id = ?').run(Date.now(), existing.id);
+      return { sha: existing.sha, added: false };
+    }
     const info = db.prepare(
       'INSERT INTO sources (source_key, kind, session, agent, tool, sha, bytes, created, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(sourceKey, kind, session, agent, tool, sha, bytes, Date.now(), text);

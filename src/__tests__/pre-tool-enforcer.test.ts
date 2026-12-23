@@ -3383,6 +3383,64 @@ describe('pre-tool-enforcer read budget enforcement (issue #4054)', () => {
     expect(second.updatedInput).toBeDefined();
   });
 
+  describe('OMC_READ_SKELETON with a file that must not be shown in skeleton form', () => {
+    const skeletonSource = (): string => {
+      const lines: string[] = [];
+      for (let f = 1; f <= 10; f++) {
+        lines.push(`export function fn${f}(a: number): number {`);
+        for (let i = 0; i < 72; i++) lines.push(`  const v${i} = a + ${i};`);
+        lines.push('  return a;', '}', '');
+      }
+      return `${lines.join('\n')}\n`;
+    };
+
+    it('gives no skeleton for a file that a Read deny rule covers, and gates it instead', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      writeFileSync(join(tempDir, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(big.ts)'] } }));
+      const filePath = join(tempDir, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(readFullFile(filePath, 'session-rb-skel-deny', { OMC_READ_SKELETON: '1' }));
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+
+    it('gives no skeleton for a file outside the working directory', () => {
+      writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+      const outside = mkdtempSync(join(tmpdir(), 'pre-tool-enforcer-outside-'));
+      try {
+        const filePath = join(outside, 'big.ts');
+        writeFileSync(filePath, skeletonSource());
+
+        const out = hookOutputOf(readFullFile(filePath, 'session-rb-skel-outside', { OMC_READ_SKELETON: '1' }));
+        expect(out.updatedInput).toBeUndefined();
+        expect(out.permissionDecision).toBe('deny');
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it('gives no skeleton for a file a root settings rule covers when the session works in a subdirectory', () => {
+      const sub = join(tempDir, 'src');
+      mkdirSync(sub, { recursive: true });
+      writeJson(join(sub, '.omc', 'config.json'), { context: { readBudget: { maxLines: 50, mode: 'deny' } } });
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      writeFileSync(join(tempDir, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(src/big.ts)'] } }));
+      const filePath = join(sub, 'big.ts');
+      writeFileSync(filePath, skeletonSource());
+
+      const out = hookOutputOf(
+        runPreToolEnforcerWithEnv(
+          { tool_name: 'Read', toolInput: { file_path: filePath }, cwd: sub, session_id: 'session-rb-skel-sub' },
+          { OMC_READ_SKELETON: '1' },
+        ),
+      );
+      expect(out.updatedInput).toBeUndefined();
+      expect(out.permissionDecision).toBe('deny');
+    });
+  });
+
   it('gates a bare cat but allows piped, redirected, and ranged shell reads', () => {
     writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
     const filePath = writeFileWithLines('big.ts', 400);
