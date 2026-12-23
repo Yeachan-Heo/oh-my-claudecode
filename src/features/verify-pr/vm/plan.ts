@@ -112,8 +112,6 @@ export function roundDeadlineMs(timeoutSec: number): number {
 
 export interface VmConfig {
   vmm: VmKind;
-  /** VMM executable; absolute path. Without it the runner looks the VMM name up on the host PATH. */
-  binary?: string;
   kernel: string;
   rootfs: string;
   vcpus: number;
@@ -128,7 +126,7 @@ export interface VmConfig {
   manifestSha256?: string;
 }
 
-const CONFIG_KEYS = ['binary', 'entropyHex', 'guestCid', 'kernel', 'manifestSha256', 'maxBundleBytes', 'memMiB', 'rootfs', 'timeoutSec', 'vcpus', 'vmm'];
+const CONFIG_KEYS = ['entropyHex', 'guestCid', 'kernel', 'manifestSha256', 'maxBundleBytes', 'memMiB', 'rootfs', 'timeoutSec', 'vcpus', 'vmm'];
 
 function intField(fields: Record<string, unknown>, key: string, fallback: number, min: number, max: number): number {
   const value = fields[key] ?? fallback;
@@ -159,14 +157,10 @@ export function parseVmConfig(text: string): VmConfig {
     if (!CONFIG_KEYS.includes(key)) throw new Error(`VM config has an unknown key ${key}`);
   }
   if (!VM_KINDS.includes(fields.vmm as VmKind)) throw new Error(`VM config vmm must be one of ${VM_KINDS.join(', ')}`);
-  if (fields.binary !== undefined && (typeof fields.binary !== 'string' || !isAbsolute(fields.binary))) {
-    throw new Error('VM config binary must be an absolute path');
-  }
   if (fields.entropyHex !== undefined) matchField(fields.entropyHex, 'VM config entropyHex', SHA64);
   if (fields.manifestSha256 !== undefined) matchField(fields.manifestSha256, 'VM config manifestSha256', SHA64);
   return {
     vmm: fields.vmm as VmKind,
-    binary: fields.binary as string | undefined,
     kernel: pathField(fields, 'kernel'),
     rootfs: pathField(fields, 'rootfs'),
     vcpus: intField(fields, 'vcpus', 2, 1, 64),

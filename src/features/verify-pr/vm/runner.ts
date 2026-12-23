@@ -5,8 +5,8 @@
  * logs/exec-N-base.log, one pair per exec.
  */
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, delimiter, join } from 'node:path';
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, isAbsolute, join, sep } from 'node:path';
 import type { PrepareContext } from '../prepare.js';
 import { listenForOutput, serveInputs, stageBundle, type ChannelServer, type GuestLog, type GuestOutput, type OutputChannel } from './channel.js';
 import {
@@ -57,6 +57,11 @@ export async function runVmRound(options: VmRunOptions): Promise<VmRunResult> {
   for (const asset of [config.kernel, config.rootfs]) {
     if (!existsSync(asset)) throw new Error(`VM asset is missing: ${asset}`);
   }
+  // The host reads the VMM, kernel and root image: a path the PR code can write would let it swap them before the VMM starts.
+  const binary = resolveBinary(config);
+  assertOutsideWritableTrees('VMM', binary, roundDir);
+  assertOutsideWritableTrees('kernel', config.kernel, roundDir);
+  assertOutsideWritableTrees('rootfs', config.rootfs, roundDir);
   // Short directory under /tmp: UDS paths are length-limited, and the directory is removed in every case.
   const work = mkdtempSync('/tmp/omc-vm-');
   const socketBase = join(work, 'vsock');
@@ -101,7 +106,7 @@ export async function runVmRound(options: VmRunOptions): Promise<VmRunResult> {
       bundleBytes: bundle.bytes,
     });
     writeFileSync(configPath, invocation.configText, { mode: 0o600 });
-    vmm = launchVmm(config, invocation.args);
+    vmm = launchVmm(binary, invocation.args);
     const deadlineMs = options.deadlineMs ?? roundDeadlineMs(config.timeoutSec);
     const output = await awaitOutput(outputs.result, vmm, deadlineMs);
     return writeLogs(roundDir, basename(options.scriptPath), output, digest);
@@ -132,11 +137,10 @@ interface RunningVmm {
   stop(): void;
 }
 
-/** The VMM binary: the configured absolute path, or the first executable of that name on the host PATH. */
+/** The VMM binary: the first executable of that name in an absolute host PATH entry. A relative entry is skipped, since the PR code could write under it. */
 function resolveBinary(config: VmConfig): string {
-  if (config.binary !== undefined) return config.binary;
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-    if (!dir) continue;
+    if (!isAbsolute(dir)) continue;
     const candidate = join(dir, config.vmm);
     try {
       accessSync(candidate, constants.X_OK);
@@ -145,12 +149,34 @@ function resolveBinary(config: VmConfig): string {
       // not here; keep looking
     }
   }
-  throw new Error(`${config.vmm} is not an executable on PATH`);
+  throw new Error(`${config.vmm} is not an executable in an absolute PATH entry`);
+}
+
+/** The real trees the PR code can write to: the round, and the working tree this process runs in. */
+function writableTrees(roundDir: string): string[] {
+  const trees = [realpathSync(roundDir)];
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).trim();
+    trees.push(realpathSync(top));
+  } catch {
+    // Not inside a git working tree: there is no working tree to protect.
+  }
+  return trees;
+}
+
+/** Refuses a file the host reads when its real path lies in a tree the PR code can write; a symlink or a /proc alias names its target. */
+export function assertOutsideWritableTrees(label: string, path: string, roundDir: string): void {
+  const real = realpathSync(path);
+  for (const tree of writableTrees(roundDir)) {
+    if (real === tree || real.startsWith(tree + sep)) {
+      throw new Error(`VM ${label} lies in ${tree}, which the PR code can write; put it outside the round and the working tree`);
+    }
+  }
 }
 
 /** Starts the VMM with PATH as its only environment variable. Its console output is discarded; stderr is kept for diagnostics. */
-function launchVmm(config: VmConfig, args: string[]): RunningVmm {
-  const child: ChildProcess = spawn(resolveBinary(config), args, {
+function launchVmm(binary: string, args: string[]): RunningVmm {
+  const child: ChildProcess = spawn(binary, args, {
     env: { PATH: process.env.PATH ?? '' },
     stdio: ['ignore', 'ignore', 'pipe'],
   });

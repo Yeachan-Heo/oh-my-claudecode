@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installFakeTools, makeOrigin, prependPath, prViewJson, setGhRules, type GitOrigin } from '../../__tests__/fakes.js';
 import { prepareRound, type PrepareContext } from '../../prepare.js';
@@ -130,6 +130,24 @@ describe.skipIf(!HAS_PYTHON)('verify-pr VM runner (fake firecracker, real guest 
     expect(again.headExit).toBe(3);
     await expect(runVmRound({ roundDir, context, config: config({ entropyHex: 'b'.repeat(64), manifestSha256: first.manifestSha256 }), scriptPath: scenarioPath }))
       .rejects.toThrow(/does not match manifestSha256/);
+  });
+
+  it('refuses a kernel whose real path lies in the round, which the PR code can write', async () => {
+    writeFileSync(join(roundDir, 'vmlinux'), 'kernel');
+    await expect(runVmRound({ roundDir, context, config: config({ kernel: join(roundDir, 'vmlinux') }), scriptPath: scenarioPath }))
+      .rejects.toThrow(/VM kernel lies in/);
+    expect(existsSync(join(binDir, 'firecracker-env.json'))).toBe(false);
+  });
+
+  it('finds the VMM only in absolute PATH entries, so a relative entry that holds it is refused', async () => {
+    const saved = process.env.PATH;
+    process.env.PATH = relative(process.cwd(), binDir);
+    try {
+      await expect(runVmRound({ roundDir, context, config: config(), scriptPath: scenarioPath })).rejects.toThrow(/absolute PATH entry/);
+    } finally {
+      process.env.PATH = saved;
+    }
+    expect(existsSync(join(binDir, 'firecracker-env.json'))).toBe(false);
   });
 
   it('refuses a round whose approval is not the microvm mode', async () => {

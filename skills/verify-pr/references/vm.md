@@ -13,7 +13,8 @@ given with `--execution vm` is refused.
 `vm.json` keys (unknown keys are refused):
 
 - `vmm`: `firecracker` (Linux with KVM). vfkit is not supported: its argv gave no root device, so the image could not boot.
-- `binary`: optional absolute path to the VMM; otherwise the name is looked up on the host PATH.
+- The VMM is looked up on the absolute entries of the host PATH only; a relative PATH entry is skipped. There is no `binary` key.
+- The config file, `kernel`, `rootfs` and the VMM must not really lie in the round or in the working tree (symlinks and `/proc/self/cwd` aliases are followed): the PR code writes there, so such a path is refused.
 - `kernel`, `rootfs`: absolute paths to the guest kernel and the guest root image.
 - `vcpus` (default 2), `memMiB` (default 1024), `guestCid` (default 3).
 - `timeoutSec` (default 600, at most 3600): the limit for each scenario run, head and base alike. The host puts it in the

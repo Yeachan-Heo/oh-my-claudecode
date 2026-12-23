@@ -13,7 +13,7 @@ import { prepareRound, watchStateDir, type ExecutionMode, EXECUTION_MODES, type 
 import { consentOf, startContainer, execInRound, scanArtifacts, stopRound } from '../../features/verify-pr/container.js';
 import { publishRound, secretFindings } from '../../features/verify-pr/publish.js';
 import { MAX_TIMEOUT_SEC, parseVmConfig } from '../../features/verify-pr/vm/plan.js';
-import { runVmRound } from '../../features/verify-pr/vm/runner.js';
+import { assertOutsideWritableTrees, runVmRound } from '../../features/verify-pr/vm/runner.js';
 import { completeHead, releaseWatch, restartWatch, registerRound, runWatchGate } from '../../features/verify-pr/watch.js';
 import { defaultLedgerPath } from '../../features/verification-ledger/ledger.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
@@ -76,6 +76,7 @@ async function execVmRound(dir: string, command: string[], options: ExecOptions)
     || context.headSha !== consent.headSha || canonical(context.executionApproval) !== canonical(consent.approval)) {
     throw new Error('context.json does not match the consent prepare recorded for this round');
   }
+  assertOutsideWritableTrees('config', options.config, dir);
   const config = parseVmConfig(readFileSync(options.config, 'utf8'));
   const result = await runVmRound({
     roundDir: dir,

@@ -102,4 +102,8 @@ describe('verify-pr VMM invocation', () => {
     expect(body).not.toHaveProperty('network-interfaces');
     expect(body).not.toHaveProperty('shared_directories');
   });
+
+  it('refuses a binary key: the VMM is looked up on the absolute PATH only', () => {
+    expect(() => parseVmConfig(config({ binary: '/opt/vm/firecracker' }))).toThrow(/unknown key binary/);
+  });
 });
