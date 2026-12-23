@@ -151,7 +151,7 @@ describe('default registry', () => {
   });
 
   it('keeps the default ListTools payload free of instructions', () => {
-    expect(optInInstructions([])).toBeUndefined();
+    expect(optInInstructions(getEnabledTools(undefined, buildAllTools({})))).toBeUndefined();
   });
 
   it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
@@ -185,7 +185,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     'image',
   ];
   const toolsOfGroup = (group: string) =>
-    buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
+    buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
