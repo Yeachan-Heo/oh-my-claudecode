@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { buildProviderEnv, shouldPipePromptViaStdin } from '../../scripts/lib/provider-args.mjs';
 import { verifyGrounding } from '../../scripts/lib/council/grounding.mjs';
-import { dispatch } from '../../scripts/lib/council/runner.mjs';
+import { dispatch, maskDiff } from '../../scripts/lib/council/runner.mjs';
 import { clearSecurityConfigCache } from '../lib/security-config.js';
 import { councilCommand, councilRunStatus, startCouncilRun, waitCouncilRun } from '../cli/commands/council.js';
 
@@ -89,6 +89,73 @@ describe('provider argument helpers used by omc council', () => {
     const env = { CLAUDECODE: '1', CLAUDE_SESSION_ID: 's', RUST_LOG: 'debug', KEEP: 'yes' };
     expect(buildProviderEnv('claude', env)).toEqual({ RUST_LOG: 'debug', KEEP: 'yes' });
     expect(buildProviderEnv('codex', env)).toEqual({ KEEP: 'yes' });
+  });
+});
+
+describe('council diff masking', () => {
+  it('keeps ordinary code that names a key, a token or a password unchanged', () => {
+    const diff = [
+      '@@ -1,3 +1,4 @@',
+      '+const key = item.id;',
+      '+key: string;',
+      '+if (token === expected) {',
+      '-if (token == expected) {',
+      ' const password = resolve(name);',
+      '',
+    ].join('\n');
+    expect(maskDiff(diff)).toBe(diff);
+  });
+
+  it('keeps the text BEGIN PRIVATE KEY without its END line unchanged', () => {
+    const diff = '@@ -1 +1 @@\n+const marker = "BEGIN PRIVATE KEY";\n+const next = 1;\n';
+    expect(maskDiff(diff)).toBe(diff);
+  });
+
+  it('masks a real token in an added line', () => {
+    const token = `ghp_${'a1'.repeat(18)}`;
+    const masked = maskDiff(`@@ -1 +1 @@\n+const github = "${token}";\n`);
+    expect(masked).not.toContain(token);
+    expect(masked).toContain('const github = "ghp_');
+  });
+
+  it('masks the body of a private key block and keeps the lines after its END line', () => {
+    const diff = [
+      '@@ -0,0 +1,3 @@',
+      '+-----BEGIN OPENSSH PRIVATE KEY-----',
+      '+b3BlbnNzaC1rZXktdjEAAAAABG5vbmU',
+      '+-----END OPENSSH PRIVATE KEY-----',
+      '+const key = item.id;',
+      '',
+    ].join('\n');
+    const masked = maskDiff(diff);
+    expect(masked).not.toContain('b3BlbnNzaC');
+    expect(masked).toContain('+const key = item.id;');
+  });
+
+  it('ends a private key block that has no END line at the end of its hunk', () => {
+    const diff = [
+      '@@ -1 +1 @@',
+      '+-----BEGIN RSA PRIVATE KEY-----',
+      '+MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu',
+      'diff --git a/src/next.ts b/src/next.ts',
+      '--- a/src/next.ts',
+      '+++ b/src/next.ts',
+      '@@ -1 +1 @@',
+      '+const key = item.id;',
+      '',
+    ].join('\n');
+    const masked = maskDiff(diff);
+    expect(masked).not.toContain('MIIBOgIB');
+    expect(masked).toContain('+const key = item.id;');
+  });
+
+  it('lets a quote of an ordinary added line pass the grounding check', () => {
+    const text = maskDiff('@@ -1 +1 @@\n+const key = item.id;\n');
+    const result = verifyGrounding('The seat reads `const key = item.id;` here.', {
+      sources: [{ name: 'git diff', text, doc: false }],
+    });
+    expect(result.status).toBe('valid-grounded');
+    expect(result.quotes.verified).toBe(1);
   });
 });
 

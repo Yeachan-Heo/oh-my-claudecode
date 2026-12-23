@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'child_process';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { cleanTextBlock, untrustedEnvelopeAround } from '../context-text-sanitize.mjs';
-import { maskSecrets } from '../jev-mask.mjs';
+import { maskHighConfidenceSecrets, maskPrivateKeys } from '../jev-mask.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs, buildProviderEnv, shouldPipePromptViaStdin } from '../provider-args.mjs';
 import { sourceFromFile, verifyGrounding } from './grounding.mjs';
 
@@ -128,6 +128,24 @@ export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIME
   });
 }
 
+// Masks the secrets of a diff, and only the shapes maskHighConfidenceSecrets reads as certain. Each line is read without its diff
+// marker (`+`, `-` or a space), so ordinary code such as `const key = item.id;` stays as it is. A private key block runs at most to
+// the end of its hunk: a `diff --git` or `@@` line starts the next one.
+export function maskDiff(diff) {
+  return diff
+    .split(/(?=^(?:@@|diff --git))/m)
+    .map((hunk) =>
+      maskPrivateKeys(hunk)
+        .split('\n')
+        .map((line) => {
+          const marker = /^[+\- ]/.test(line) ? line[0] : '';
+          return marker + maskHighConfidenceSecrets(line.slice(marker.length));
+        })
+        .join('\n'),
+    )
+    .join('');
+}
+
 // Working-tree diff against the base, as the seats see it. Null when the directory is not a repository or git fails.
 // Secrets are masked before the cut. A diff longer than DIFF_SHOW_BYTES is cut and the cut is marked; a diff longer than
 // DIFF_READ_BYTES is not shown.
@@ -143,7 +161,7 @@ function readDiff(cwd, base) {
   if (result.status !== 0) return null;
   const bytes = Buffer.byteLength(result.stdout, 'utf8');
   // Masked before the cut, so a secret cut in half at the limit is masked too.
-  const masked = maskSecrets(result.stdout, { keepGitHashes: true });
+  const masked = maskDiff(result.stdout);
   if (Buffer.byteLength(masked, 'utf8') <= DIFF_SHOW_BYTES) return masked;
   const shown = Buffer.from(masked, 'utf8').subarray(0, DIFF_SHOW_BYTES).toString('utf8');
   return `${shown}\n[diff truncated: showing the first ${DIFF_SHOW_BYTES} of ${bytes} bytes]\n`;
