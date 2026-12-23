@@ -264,6 +264,12 @@ describe('session link', () => {
   });
 
   it('continues a respawned pane without asking tmux for the program start, so the marker of the same session is kept', () => {
+    // The atrapa answers the one call a respawn makes. Any other call, such as a question about the program's pid, throws.
+    tmuxExecMock.mockImplementation((rawArgs: string[]) => {
+      const args = withoutSocket(rawArgs);
+      if (args[0] === 'respawn-pane') return '';
+      throw new Error(`unexpected tmux call: ${args.join(' ')}`);
+    });
     writeMarker(omcRoot, 'sess-resume', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET, started_at: '2026-01-01T10:00:00.000Z' });
     respawnPane('%7', 'sess-resume', TEST_TMUX_SOCKET);
     const link = { paneId: '%7', panePid: '4242', tmuxSocket: TEST_TMUX_SOCKET, sessionId: 'sess-resume', transcriptPath: null };
