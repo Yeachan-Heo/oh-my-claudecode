@@ -13,7 +13,7 @@ import { basename } from "path";
 const KNOWN_VARIABLES = new Set<string>([
   // Raw payload fields
   "event", "sessionId", "message", "timestamp", "tmuxSession",
-  "projectPath", "projectName", "modesUsed", "contextSummary",
+  "projectPath", "projectName", "modesUsed", "contextSummary", "lastAssistantMessage",
   "durationMs", "agentsSpawned", "agentsCompleted",
   "reason", "activeMode", "iteration", "maxIterations",
   "question", "questionOptions", "incompleteTasks", "agentName", "agentType",
@@ -98,6 +98,7 @@ export function computeTemplateVariables(
   vars.projectName = payload.projectName || "";
   vars.modesUsed = payload.modesUsed?.join(", ") || "";
   vars.contextSummary = payload.contextSummary || "";
+  vars.lastAssistantMessage = payload.lastAssistantMessage || "";
   vars.durationMs =
     payload.durationMs != null ? String(payload.durationMs) : "";
   vars.agentsSpawned =
