@@ -273,7 +273,7 @@ describe('fts-store: damaged index and concurrent writers', () => {
       const { default: Database } = await import(process.env.FTS_SQLITE);
       const db = new Database(process.env.FTS_FILE);
       db.exec('BEGIN IMMEDIATE');
-      process.stdout.write('locked\n');
+      process.stdout.write('locked');
       setTimeout(() => { db.exec('COMMIT'); db.close(); }, 500);
     `;
     const child = spawn(process.execPath, ['--input-type=module', '-e', locker], {
