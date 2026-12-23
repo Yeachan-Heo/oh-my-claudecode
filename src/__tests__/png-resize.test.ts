@@ -23,6 +23,10 @@ const copyOff = orgPolicyPresent(join(tmpdir(), 'omc-png-resize-no-config'), { .
 it.runIf(onWin32 && process.env.CI)('the Windows CI runner holds no organization policy source, so the copy tests run', () => {
   expect(copyOff).toBe(false);
 });
+// The short-name tests are skipped where os.tmpdir() has no short name; on the Windows CI runner they must run, so the runner must give one.
+it.runIf(onWin32 && process.env.CI)('the Windows CI runner gives os.tmpdir() a short name, so the short-name tests run', () => {
+  expect(shortTmpName).toBe(true);
+});
 
 function solid(width: number, height: number, rgba: [number, number, number, number]): { width: number; height: number; data: Uint8Array } {
   const data = new Uint8Array(width * height * 4);
@@ -336,6 +340,30 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     symlinkSync(source, join(dir, 'alias.png'));
     const env = { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: realpathSync(join(dir, 'private')) };
     expect(updatedInputOf(runRead({ file_path: join(dir, 'alias.png') }, env))).toBeUndefined();
+  });
+
+  it.skipIf(onWin32 || copyOff)('leaves a file alone when its private entry is a link to the directory the file is read from', () => {
+    mkdirSync(join(dir, 'private'), { recursive: true });
+    const source = writePng('private/wide.png', 2400, 1600);
+    symlinkSync(join(dir, 'private'), join(dir, 'link'));
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeDefined();
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: join(dir, 'link') }))).toBeUndefined();
+  });
+
+  it.skipIf(copyOff)('leaves a file alone when its private entry is the 150th of the list, past the first 100 entries', () => {
+    mkdirSync(join(dir, 'private'), { recursive: true });
+    const source = writePng('private/wide.png', 2400, 1600);
+    const unused = Array.from({ length: 149 }, (_, index) => join(dir, 'unused', String(index)));
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: unused.join(',') }))).toBeDefined();
+    const listed = [...unused, join(dir, 'private')].join(',');
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: listed }))).toBeUndefined();
+  });
+
+  it.skipIf(!shortTmpName || copyOff)('leaves a file alone when its private entry has the short name of its directory and the file is read by the long name', () => {
+    mkdirSync(join(dir, 'private'), { recursive: true });
+    const source = realpathSync.native(writePng('private/wide.png', 2400, 1600));
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }))).toBeDefined();
+    expect(updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1', OMC_JEV_COMPACT_PRIVATE_PATHS: join(dir, 'private') }))).toBeUndefined();
   });
 
   it.skipIf(copyOff)('leaves the read alone in auto permission mode, as the Bash rewrite does', () => {
