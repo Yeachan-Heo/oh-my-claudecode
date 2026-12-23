@@ -36,6 +36,7 @@ import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
+import { ttsTools } from './tts/tool.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -56,18 +57,19 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image makes/edits.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits JSON/YAML/MD.',
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local DB.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts a coding agent.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run runs an agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open runs Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish/_list/_delete.',
   [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot/fork/destroy worktrees.',
-  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit: protected effects.',
-  [TOOL_CATEGORIES.CUSTOM]: 'custom: user-defined tools.',
+  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit.',
+  [TOOL_CATEGORIES.CUSTOM]: 'custom: user tools.',
   [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read: docx/xlsx/pptx.',
   [TOOL_CATEGORIES.REVIEW]: 'review: report_findings.',
-  [TOOL_CATEGORIES.SECRETS]: 'secrets: secret_request/list/delete; values stay hidden.',
+  [TOOL_CATEGORIES.SECRETS]: 'secrets: secret_request/list/delete.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch, _undo.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read/text_edit.',
+  [TOOL_CATEGORIES.TTS]: 'tts: tts writes speech.',
 };
 
 /**
@@ -134,6 +136,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(imageTools, TOOL_CATEGORIES.IMAGE)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.TTS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(ttsTools, TOOL_CATEGORIES.TTS)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)
