@@ -20,7 +20,7 @@ import process from 'node:process';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { withStateFileLockAtPathSync } from './state-lock.mjs';
 import { resolveSessionStatePathsForHook } from './state-root.mjs';
-import { judgeRule } from './content-rule-judge.mjs';
+import { JUDGE_BUDGET_MS, judgeRule } from './content-rule-judge.mjs';
 import { callSignature, isExempt, loopWarningConfig } from '../tool-loop-warning.mjs';
 
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/; // the pattern of the canonical session path helper
@@ -163,7 +163,7 @@ function stoppedDeny(tool) {
 // The judge answers only for the wording of the spiral note; a missing, late or off judge leaves the default wording.
 function spiralVerdict(tool, file, sessionId) {
   try {
-    const answer = judgeRule({ classifier: SPIRAL_CLASSIFIER, state: { tool, input: file, intent: '' }, sessionId });
+    const answer = judgeRule({ classifier: SPIRAL_CLASSIFIER, state: { tool, input: file, intent: '' }, sessionId, budget: { left: JUDGE_BUDGET_MS } });
     return answer?.facts?.choice?.verdict;
   } catch {
     return undefined;
