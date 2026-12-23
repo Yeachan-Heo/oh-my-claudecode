@@ -226,6 +226,14 @@ describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
     expect(result.content[0].text).toContain('too_large');
   });
 
+  it('refuses an edit that would grow the file past 16 MiB with too_large, and leaves the file as it was', async () => {
+    writeFileSync(join(rootDir, 'grow.txt'), 'x\n');
+    const grown = await tool('ssh_edit').handler({ host: 'prod', path: 'grow.txt', old_text: 'x', new_text: 'a'.repeat(17 * MIB) });
+    expect(grown.isError).toBe(true);
+    expect(grown.content[0].text).toContain('too_large');
+    expect(readFileSync(join(rootDir, 'grow.txt'), 'utf8')).toBe('x\n');
+  });
+
   it('reports connection_failed when ssh exits 255 without a result, and a write is sent only once', async () => {
     process.env.FAKE_SSH_MODE = 'unreachable';
     const result = await tool('ssh_write').handler({ host: 'prod', path: 'never.txt', content: 'x\n' });

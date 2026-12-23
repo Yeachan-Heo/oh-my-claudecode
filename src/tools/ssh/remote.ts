@@ -302,6 +302,8 @@ def op_edit(req, root):
         last = match.end()
     parts.append(text[last:])
     out = (BOM if bom else b'') + ''.join(parts).encode('utf-8')
+    if len(out) > LIMIT_BYTES:
+        refuse('too_large', 'the edited file would be larger than 16 MiB')
     write_atomic(path, out, existing_stat(path))
     return {'replacements': len(chosen), 'bytes': len(out), 'sha256': sha256(out)}
 

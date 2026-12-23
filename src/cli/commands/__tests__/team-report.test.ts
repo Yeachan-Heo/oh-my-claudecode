@@ -197,6 +197,19 @@ describe('omc team-report', () => {
     expect(at).toBeLessThan(out.indexOf('## Totals'));
   });
 
+  it('summarize keeps prose that names a bearer or a bot, and masks an Authorization value', async () => {
+    await run(['generate', '--period', 'day', '--org', 'acme']);
+    const file = join(dir, 'prose.md');
+    writeFileSync(file, 'Bearer of bad news; the bot handled it.\nAuthorization: Bearer shortcred1\n');
+    expect(await run(['summarize', '1', '--text-file', file])).toBe(0);
+    written = [];
+    expect(await run(['show', '1'])).toBe(0);
+    const out = written.join('');
+    expect(out).toContain('Bearer of bad news; the bot handled it.');
+    expect(out).toContain('Authorization: Bearer ****');
+    expect(out).not.toContain('shortcred1');
+  });
+
   it('summarize refuses an unknown report id and an empty file', async () => {
     await run(['generate', '--period', 'day', '--org', 'acme']);
     const empty = join(dir, 'empty.md');
