@@ -760,13 +760,14 @@ describe('media notice at SessionStart (session-start.mjs)', () => {
    * The SessionStart output for `cwd`, with the media group on or off. HOME is its own directory, so the hook reads no state
    * of the developer's home, and the state variables that would move the state root are unset.
    */
-  function sessionStart(cwd: string, home: string, media: boolean): string {
+  function sessionStart(cwd: string, home: string, media: boolean, extraEnv: Record<string, string> = {}): string {
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: join(home, 'claude') };
     delete env.OMC_STATE_DIR;
     delete env.CLAUDE_PLUGIN_ROOT;
     delete env.OMC_ENABLE_TOOLS;
     delete env.OMC_DISABLE_TOOLS;
     if (media) env.OMC_ENABLE_TOOLS = 'media';
+    Object.assign(env, extraEnv);
     const result = spawnSync(process.execPath, [SESSION_START], {
       cwd,
       input: JSON.stringify({
@@ -783,8 +784,9 @@ describe('media notice at SessionStart (session-start.mjs)', () => {
   }
 
   /** The state root that the hook resolves for a checkout under this HOME. */
-  async function stateRootOf(project: string, home: string): Promise<string> {
+  async function stateRootOf(project: string, home: string, extraEnv: Record<string, string> = {}): Promise<string> {
     vi.stubEnv('HOME', home);
+    for (const [key, value] of Object.entries(extraEnv)) vi.stubEnv(key, value);
     try {
       return await resolveOmcStateRoot(project);
     } finally {
@@ -798,6 +800,45 @@ describe('media notice at SessionStart (session-start.mjs)', () => {
     expect(spawnSync('git', ['init', '-q'], { cwd: project }).status).toBe(0);
     return project;
   }
+
+  it('a team worker start reports no media notice and leaves the job undelivered', async () => {
+    const project = makeCheckout();
+    const home = join(root, 'home-team-worker');
+    mkdirSync(home);
+    const stateRoot = await stateRootOf(project, home);
+    const job = createJob(stateRoot, { kind: 'video', prompt: 'p', candidates: ['fal'] }, 1_000);
+    updateJob(stateRoot, job.id, { status: 'succeeded', outputPath: '/x.mp4', finishedAt: 1_000 });
+
+    expect(sessionStart(project, home, true, { OMC_TEAM_WORKER: '1' })).not.toContain(job.id);
+    expect(readJob(stateRoot, job.id)?.delivered).toBe(false);
+  });
+
+  it('a notice that does not fit the SessionStart budget is not delivered and its jobs stay undelivered', async () => {
+    const project = makeCheckout();
+    const home = join(root, 'home-budget');
+    mkdirSync(home);
+    const stateRoot = await stateRootOf(project, home);
+    const job = createJob(stateRoot, { kind: 'video', prompt: 'p', candidates: ['fal'] }, 1_000);
+    updateJob(stateRoot, job.id, { status: 'succeeded', outputPath: '/x.mp4', finishedAt: 1_000 });
+
+    expect(sessionStart(project, home, true, { OMC_SESSION_START_CONTEXT_BUDGET: '1' })).not.toContain(job.id);
+    expect(readJob(stateRoot, job.id)?.delivered).toBe(false);
+  });
+
+  it('reads the job from the state root of the tool when HOME is a repository and OMC_STATE_DIR is set', async () => {
+    const stateDir = join(root, 'state-dir');
+    // A checkout under the working directory, not under tmpdir(): OMC does not anchor state in tmpdir (isSensitiveStateLocation).
+    const home = mkdtempSync(join(process.cwd(), 'omc-media-home-'));
+    expect(spawnSync('git', ['init', '-q'], { cwd: home }).status).toBe(0);
+    const project = join(home, 'project');
+    mkdirSync(project);
+    const stateRoot = await stateRootOf(project, home, { OMC_STATE_DIR: stateDir });
+    const job = createJob(stateRoot, { kind: 'video', prompt: 'p', candidates: ['fal'] }, 1_000);
+    updateJob(stateRoot, job.id, { status: 'succeeded', outputPath: '/x.mp4', finishedAt: 1_000 });
+
+    expect(sessionStart(project, home, true, { OMC_STATE_DIR: stateDir })).toContain(job.id);
+    expect(readJob(stateRoot, job.id)?.delivered).toBe(true);
+  });
 
   it('reports a finished job in a checkout, and marks it delivered only once the notice is in the output', async () => {
     const project = makeCheckout();
