@@ -3,13 +3,13 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { spawnSync } from 'child_process';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { parseAskArgs } from '../ask.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..', '..', '..');
 const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli', 'index.ts');
-const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
+const TSX_LOADER = pathToFileURL(join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs')).href;
 const REVIEW_TIMEOUT_MS = 120_000;
 // A Windows command line holds 32 767 characters (CreateProcess); cmd.exe runs a line of at most 8 191.
 const WINDOWS_COMMAND_LINE_LIMIT = 32_767;
@@ -60,7 +60,7 @@ function makeRepo(root: string): void {
 }
 
 // Fake reviewer: reads the prompt from stdin and answers GO with a citation the gate accepts. FAKE_PROMPT_COPY keeps the prompt it
-// read and FAKE_ARGV_FILE its argument list. On Windows the script sits beside a .cmd shim, as an npm bin does.
+// read and FAKE_ARGV_FILE its argument list. FAKE_ENV_FILE records whether OMC_ASK_ORIGINAL_TASK is set. On Windows the script sits beside a .cmd shim, as an npm bin does.
 function writeFakeProvider(dir: string, provider: string): string {
   const binDir = join(dir, 'bin');
   mkdirSync(binDir, { recursive: true });
@@ -74,6 +74,7 @@ function writeFakeProvider(dir: string, provider: string): string {
     "try { prompt = fs.readFileSync(0, 'utf8'); } catch { prompt = ''; }",
     "if (process.env.FAKE_PROMPT_COPY) fs.writeFileSync(process.env.FAKE_PROMPT_COPY, prompt);",
     "if (process.env.FAKE_ARGV_FILE) fs.writeFileSync(process.env.FAKE_ARGV_FILE, JSON.stringify(argv));",
+    "if (process.env.FAKE_ENV_FILE) fs.writeFileSync(process.env.FAKE_ENV_FILE, 'OMC_ASK_ORIGINAL_TASK' in process.env ? 'set' : 'unset');",
     "const token = (prompt.match(/INPUT TOKEN: (\\S+)/) || [])[1] || 'missing';",
     "process.stdout.write(['TOKEN: ' + token, 'VERDICT: GO', 'SOURCE: src/large-0.txt:1', 'SUMMARY: reviewed'].join('\\n') + '\\n');",
     '',
@@ -123,8 +124,11 @@ describe('omc extragoal review with a prompt over 32 000 characters', () => {
   it('sends the whole prompt to the reviewer on stdin and approves', () => {
     withRepo((root, binDir, scratch) => {
       const promptCopy = join(scratch, 'prompt.txt');
-      const result = review(root, binDir, { FAKE_PROMPT_COPY: promptCopy });
+      const envFile = join(scratch, 'env.txt');
+      const result = review(root, binDir, { FAKE_PROMPT_COPY: promptCopy, FAKE_ENV_FILE: envFile, OMC_ASK_ORIGINAL_TASK: 'caller task' });
       expect(result.status, result.stderr).toBe(0);
+      // The reviewer runs without the original task, even when the caller has one: the prompt goes on stdin and ask drops the variable.
+      expect(readFileSync(envFile, 'utf8')).toBe('unset');
       const prompt = readFileSync(promptCopy, 'utf8');
       expect(Buffer.byteLength(prompt)).toBeGreaterThan(WINDOWS_COMMAND_LINE_LIMIT);
       expect(prompt).toContain(`file ${LARGE_FILES - 1} row ${String(ROWS_PER_FILE - 1).padStart(3, '0')}`);

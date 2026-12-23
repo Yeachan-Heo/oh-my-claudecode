@@ -409,7 +409,7 @@ function reviewRound(root: string, provider: string, options: Options, branch: s
     );
   }
   const prompt = `${role}\n\n${built.prompt}`;
-  // The input cap counts characters; the prompt goes to the provider as one argument, which is limited in bytes. A prompt over
+  // The input cap counts characters; PROMPT_BYTES is the review budget for the whole prompt, counted in bytes. A prompt over
   // the byte limit is not sent: the review is incomplete, not failed.
   if (Buffer.byteLength(prompt) > PROMPT_BYTES) {
     throw new GateExit(
