@@ -920,21 +920,24 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   }, 60000);
 
-  it('a start with a fallback profile that has extra headers keeps a running server without a fallback, and replaces one whose fallback headers differ', async () => {
+  it('a start with a fallback profile that has extra headers keeps a running server without a fallback, replaces one whose fallback headers differ, and keeps one whose fallback disappears', async () => {
     const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
     const c = newCase('fallback-values', { pool: true, models: PLAIN });
     const args = ['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0',
       '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'];
     const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
-    const setBackup = (extraHeaders) => {
+    const editDoc = (edit) => {
       const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+      edit(doc);
+      writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    };
+    const setBackup = (extraHeaders) => editDoc((doc) => {
       doc.profiles.acme.accountPool.fallbackProfile = 'backup';
       doc.profiles.backup = {
         baseUrl: fake.url, stateDir: join(c.dir, 'state-backup'), accounts: [poolAccount(c.dir, 'gamma', BACKUP_KEY)],
         accountPool: { enabled: true }, models: PLAIN, extraHeaders,
       };
-      writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
-    };
+    });
     try {
       const first = await run(args, c.env);
       expect(first.code, first.err).toBe(0);
@@ -947,16 +950,39 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       expect(appeared.err).toContain('other fallback');
       expect(appeared.err).not.toContain('other request values');
       expect(pid()).toBe(running);
+      // The running server has no fallback values. It is stopped and started again, so it runs with the fallback profile that has extra headers.
+      const stopped = await run(['stop', '--state-dir', c.stateDir], c.env);
+      expect(stopped.code, stopped.err).toBe(0);
+      const restarted = await run(args, c.env);
+      expect(restarted.code, restarted.err).toBe(0);
+      expect(restarted.out).not.toContain('already running');
+      const withOne = pid();
+      expect(withOne).not.toBe(running);
       // Both profiles have a fallback and its extra headers differ: the server is replaced.
       setBackup({ 'x-zapas': 'two' });
       const changed = await run(args, c.env);
       expect(changed.code, changed.err).toBe(0);
       expect(changed.out).not.toContain('already running');
-      expect(pid()).not.toBe(running);
+      expect(pid()).not.toBe(withOne);
+      const withTwo = pid();
+      // The main profile gets an extra body: the server is replaced for the request values, the fallback stays.
+      editDoc((doc) => { doc.profiles.acme.extraBody = { top_k: 20 }; });
+      const bodyChanged = await run(args, c.env);
+      expect(bodyChanged.code, bodyChanged.err).toBe(0);
+      expect(bodyChanged.out).not.toContain('already running');
+      expect(pid()).not.toBe(withTwo);
+      const withBody = pid();
+      // The fallback profile disappears: the running server is kept with a warning and keeps its pid.
+      editDoc((doc) => { delete doc.profiles.acme.accountPool.fallbackProfile; });
+      const disappeared = await run(args, c.env);
+      expect(disappeared.code, disappeared.err).toBe(0);
+      expect(disappeared.out).toContain('already running');
+      expect(disappeared.err).toContain('other fallback');
+      expect(pid()).toBe(withBody);
     } finally {
       await run(['stop', '--state-dir', c.stateDir], c.env);
     }
-  }, 60000);
+  }, 120000);
 
   it('a start that changes the model ids of a fallback profile replaces the server for a translated tier and keeps it for an anthropic one', async () => {
     const fake = await fakeProvider((rec, res) => json(res, 200, chatOk('ok')));
