@@ -589,7 +589,7 @@ describe("Feishu reply channel", () => {
       // The batch waits for its debounce on the clock: the test moves the clock past it before delivery
       vi.useFakeTimers({ toFake: ["Date"] });
       // Replies to a registered notification go to the notification path, so no parent is registered here
-      vi.mocked(lookupByMessageId).mockReturnValue(undefined);
+      vi.mocked(lookupByMessageId).mockReturnValue(null);
     });
 
     afterEach(() => {
