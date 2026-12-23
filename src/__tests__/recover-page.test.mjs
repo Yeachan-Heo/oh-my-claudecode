@@ -212,6 +212,15 @@ describe('validateBody and recoverPage failure reasons', () => {
     expect(validateBody(bytes(markdown), 'jina', ARTICLE_URL)).toBe('interstitial:just a moment');
   });
 
+  it('does not hand over a Jina page that reports the target answered with an error', async () => {
+    const markdown = `Title: Page not found\n\nURL Source: https://ex.com/a\n\nWarning: Target URL returned error 403: Forbidden\n\nMarkdown Content:\n${'x'.repeat(1024)}`;
+    expect(validateBody(bytes(markdown), 'jina', ARTICLE_URL)).toBe('target_error:403');
+    const web = fakeWeb((url) => (url.startsWith('https://r.jina.ai/') ? { body: markdown } : null));
+    const result = await recoverPage(ARTICLE_URL, { fetch: web.fetch, env: { JINA_API_KEY: 'key-1' }, now: () => 0 });
+    expect(result.ok).toBe(false);
+    expect(result.tried).toContain('jina:target_error:403');
+  });
+
   it('applies the rate-limit title check to a Jina markdown page too', async () => {
     const markdown = `Title: Too Many Requests\n\nURL Source: https://ex.com/a\n\n${'x'.repeat(1024)}`;
     const web = fakeWeb((url) => (url.startsWith('https://r.jina.ai/') ? { body: markdown } : null));
