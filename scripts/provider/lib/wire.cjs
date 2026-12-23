@@ -16,6 +16,10 @@ const ERROR_TYPES = Object.freeze({
   413: 'request_too_large', 429: 'rate_limit_error',
 });
 const OVERFLOW = /context_length_exceeded|maximum context length/i;
+const PROMPT_TOO_LONG = 'capability_rejected: prompt_too_long.';
+// Content blocks the translation carries, and the ones it drops on purpose. Any other block becomes a text notice (noticeBlock).
+const TRANSLATED_BLOCKS = new Set(['text', 'image', 'tool_use', 'tool_result']);
+const DROPPED_BLOCKS = new Set(['thinking', 'redacted_thinking']);
 const TOOL_ID_LIMIT = 10000;
 const MAX_ERROR_TEXT = 2000;
 // Largest line or event a stream translator holds. A Responses completed event carries the whole answer, so the limit is generous.
@@ -26,8 +30,6 @@ const PING_FRAME = 'event: ping\ndata: {"type":"ping"}\n\n';
 const CONTEXT_SUFFIX = /\[\d+[mk]\]$/i;
 // The prefix of a local server's model name; the server knows the id without it.
 const LOCAL_PREFIX = 'local/';
-// Content blocks with no provider equivalent that are dropped on purpose: the model's own reasoning.
-const DROPPED_BLOCKS = Object.freeze(['thinking', 'redacted_thinking']);
 // OpenAI reasoning models (o-series and gpt-5) refuse max_tokens and take max_completion_tokens instead.
 const REASONING_MODEL = /^(o\d|gpt-5)/i;
 
@@ -42,6 +44,7 @@ class WireError extends Error {
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const count = (value) => (Number.isFinite(value) ? value : 0);
+const isOverflow = (code, message) => OVERFLOW.test(code) || OVERFLOW.test(message);
 const bareModelId = (id) => id.trim().replace(CONTEXT_SUFFIX, '');
 
 // True when at least one tier of the profile needs translation.
@@ -80,6 +83,7 @@ class ToolIds {
     this.providerByClient = new Map();
   }
 
+  // A fresh id on every call: a provider may number its calls from 0 in each answer, so the id cannot derive from the provider id.
   toClient(providerId) {
     const clientId = `toolu_${randomBytes(12).toString('hex')}`;
     if (this.providerByClient.size >= this.limit) this.providerByClient.delete(this.providerByClient.keys().next().value);
@@ -92,19 +96,30 @@ class ToolIds {
   }
 }
 
-// Anthropic content as a list of blocks (a plain string is one text block).
+// Anthropic content as a list of blocks (a plain string is one text block). A block the translation cannot carry stays
+// in the history of every later turn, so it becomes a text notice in its place: the turn goes on, and the model sees
+// that something was left out.
 function blocksOf(content) {
-  if (typeof content === 'string') return [{ type: 'text', text: content }];
-  return Array.isArray(content) ? content.filter(isObject) : [];
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content.filter(isObject) : [];
+  return blocks.map((block) => (TRANSLATED_BLOCKS.has(block.type) || DROPPED_BLOCKS.has(block.type) ? block : noticeBlock(block)));
 }
 
-// The blocks this wire format can carry. A block it cannot carry becomes a text block that names it and says its content was not
-// sent, so the loss is never silent and the session goes on. Dropped blocks are skipped.
+// The text that stands in for a block the translation cannot carry. Brackets and line breaks keep it apart from the text
+// around it, because chat messages join their text parts without a separator.
+function noticeBlock(block) {
+  if (block.type === 'tool_reference') {
+    return { type: 'text', text: `\n[tool reference: ${typeof block.tool_name === 'string' ? block.tool_name : 'unknown'}]\n` };
+  }
+  const type = typeof block.type === 'string' ? block.type : 'unknown';
+  return { type: 'text', text: `\n[content block of type ${type} was not passed on because the model cannot read it]\n` };
+}
+
+// The blocks one message role can carry in the provider format. A translated block type the role cannot carry (an image in an
+// assistant turn, for example) becomes the same text notice as an unknown one, so the loss is never silent. Dropped blocks are skipped.
 function knownBlocks(blocks, allowed) {
   return blocks.flatMap((block) => {
     if (allowed.includes(block.type)) return [block];
-    if (DROPPED_BLOCKS.includes(block.type)) return [];
-    return [{ type: 'text', text: `[content block "${block.type}" has no equivalent in this wire format; its content was not sent]` }];
+    return DROPPED_BLOCKS.has(block.type) ? [] : [noticeBlock(block)];
   });
 }
 
@@ -145,7 +160,8 @@ function functionToolsOf(body) {
   const choice = isObject(body.tool_choice) ? body.tool_choice : null;
   const forced = choice !== null && choice.type === 'tool' && !functions.some((tool) => tool.name === choice.name);
   if (tools.length > 0 && (functions.length === 0 || forced)) {
-    throw new WireError('server tools (web search and the like) are not supported by this wire format');
+    const refused = forced ? choice.name : tools[0].name;
+    throw new WireError(`server tools (web search and the like) are not supported by this wire format: "${refused}"`);
   }
   return functions;
 }
@@ -172,6 +188,18 @@ function toolInput(text) {
   }
   if (!isObject(value)) throw new WireError('upstream tool call arguments are not an object', 502);
   return value;
+}
+
+// Arguments of a tool call as an object, or null when they are not a complete JSON object (empty text is not complete).
+function completeInput(text) {
+  if (typeof text !== 'string' || text === '') return null;
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return isObject(value) ? value : null;
 }
 
 function toolUseBlock(providerId, name, argumentsText, ids) {
@@ -269,7 +297,8 @@ function toResponsesRequest(body, ids) {
     }
     if (parts.length > 0) input.push({ role: 'user', content: parts });
   }
-  const out = { model: body.model, input, stream: body.stream === true };
+  // The history of each turn travels in full, so nothing is kept on the provider side.
+  const out = { model: body.model, input, stream: body.stream === true, store: false };
   const instructions = systemText(body.system);
   if (instructions !== '') out.instructions = instructions;
   if (body.max_tokens !== undefined) out.max_output_tokens = body.max_tokens;
@@ -286,7 +315,8 @@ function toResponsesRequest(body, ids) {
 }
 
 // The provider request for an Anthropic request body: { path, body } with path relative to the provider base URL.
-// Fields without a provider equivalent (thinking, cache_control, metadata, output_config except effort) are not copied.
+// Fields without a provider equivalent (thinking, cache_control, metadata) are not copied. output_config.effort becomes
+// reasoning.effort on Responses only: the profile has no switch that says a chat-completions provider accepts reasoning_effort.
 // The model name goes out without the context-window suffix and without the local/ prefix (see providerModel).
 // The local/ rule follows claw-code docs/local-openai-compatible-providers.md (MIT).
 function prepareRequest(wireApi, body, ids) {
@@ -316,7 +346,10 @@ function chatToAnthropic(json, model, ids) {
   if (!isObject(choice) || !isObject(choice.message)) throw new WireError('upstream answer has no message', 502);
   const content = [];
   if (typeof choice.message.content === 'string' && choice.message.content !== '') content.push({ type: 'text', text: choice.message.content });
+  // An answer cut at the output limit may stop inside a call's arguments; such a call is left out, so the client never runs it.
+  const cut = choice.finish_reason === 'length';
   for (const call of Array.isArray(choice.message.tool_calls) ? choice.message.tool_calls : []) {
+    if (cut && completeInput(call.function?.arguments) === null) continue;
     content.push(toolUseBlock(call.id, call.function?.name, call.function?.arguments, ids));
   }
   const usage = isObject(json.usage) ? json.usage : {};
@@ -330,19 +363,23 @@ function chatToAnthropic(json, model, ids) {
   });
 }
 
+// Arguments cut at the output limit are incomplete, so the answer is max_tokens even when a call was started.
 function responsesStopReason(toolUsed, incompleteReason) {
-  if (toolUsed) return 'tool_use';
-  return incompleteReason === 'max_output_tokens' ? 'max_tokens' : 'end_turn';
+  if (incompleteReason === 'max_output_tokens') return 'max_tokens';
+  return toolUsed ? 'tool_use' : 'end_turn';
 }
 
 function responsesToAnthropic(json, model, ids) {
   const content = [];
+  const cut = json.incomplete_details?.reason === 'max_output_tokens';
   for (const item of Array.isArray(json.output) ? json.output : []) {
     if (item.type === 'message') {
       for (const part of Array.isArray(item.content) ? item.content : []) {
         if (part.type === 'output_text' && typeof part.text === 'string' && part.text !== '') content.push({ type: 'text', text: part.text });
       }
     } else if (item.type === 'function_call') {
+      // A call cut at the output limit is left out, as in chatToAnthropic.
+      if (cut && completeInput(item.arguments) === null) continue;
       content.push(toolUseBlock(item.call_id, item.name, item.arguments, ids));
     }
   }
@@ -426,8 +463,8 @@ function messageOf(error) {
 // A context overflow becomes a 400 invalid_request_error that carries the capability token the host recognizes.
 function errorEnvelope(status, message, code, redact) {
   const text = redact(message).slice(0, MAX_ERROR_TEXT);
-  if (OVERFLOW.test(code) || OVERFLOW.test(message)) {
-    return { status: 400, error: { type: 'invalid_request_error', message: `capability_rejected: prompt_too_long. ${text}` } };
+  if (isOverflow(code, message)) {
+    return { status: 400, error: { type: 'invalid_request_error', message: `${PROMPT_TOO_LONG} ${text}` } };
   }
   return { status, error: { type: ERROR_TYPES[status] ?? 'api_error', message: text } };
 }

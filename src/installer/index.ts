@@ -293,6 +293,7 @@ export { isOmcStatusLine };
  */
 const OMC_HOOK_FILENAMES = new Set([
   'keyword-detector.mjs',
+  'skill-state-expansion.mjs',
   'session-start.mjs',
   'session-end.mjs',
   'pre-tool-use.mjs',
@@ -334,6 +335,8 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'shell-parse.mjs',
   'shell-wrappers.mjs',
   'skill-entitlements.mjs',
+  'skill-state-gates.mjs',
+  'skill-states.mjs',
   'state-root.mjs',
   'stdin.mjs',
   'utf8-bom.mjs',
@@ -901,6 +904,7 @@ const STANDALONE_HOOK_TEMPLATE_FILES = [
   'post-tool-use-failure.mjs',
   'persistent-mode.mjs',
   'code-simplifier.mjs',
+  'skill-state-expansion.mjs',
 ] as const;
 
 function readStandalonePackageIdentity(packageDir: string): { root: string; name: string; version: string; helperPath: string } {
