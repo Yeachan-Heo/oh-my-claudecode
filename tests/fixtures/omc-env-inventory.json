@@ -126,6 +126,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_BUDGET_CEILING",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHANNEL",
       "class": "public"
     },
@@ -159,6 +163,14 @@
     },
     {
       "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COST_FORECAST",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COST_THRESHOLD",
       "class": "public"
     },
     {
