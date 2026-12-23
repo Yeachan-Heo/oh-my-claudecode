@@ -1550,6 +1550,17 @@ function maskStoredSecretsIn(value, literals) {
   return value;
 }
 
+// The fields of a hook input that carry the call's own text: its input, its response (both spellings) and its error. The Jev compaction
+// state and the context-pruning excerpt read them, so they get the text with the stored secret literals masked, keys included, as the rest
+// of the output does. Without stored secrets the input is returned as it is.
+const CALL_TEXT_FIELDS = ['tool_input', 'toolInput', 'tool_response', 'toolOutput', 'error'];
+export function maskedCallData(data, literals) {
+  if (literals.length === 0) return data;
+  const masked = { ...data };
+  for (const field of CALL_TEXT_FIELDS) if (field in data) masked[field] = maskStoredSecretsIn(data[field], literals);
+  return masked;
+}
+
 // The keys whose value may be the task list as a JSON string (a model sends an array argument of an MCP tool as a string).
 const LIST_JSON_FIELDS = new Set(['items', 'todos']);
 
@@ -1644,6 +1655,8 @@ async function main() {
     // The stored secrets (secret-mask.mjs) are masked before anything is cut from the output: a cut can split a value, and a split value
     // is no longer a literal. The analysis and the messages read only this masked text.
     const { literals: secretLiterals, notice: secretNotice } = await loadSecretLiterals();
+    // The call's text as the Jev compaction state and the context-pruning excerpt may keep it: masked with the stored secret literals.
+    const maskedCallInput = maskedCallData(data, secretLiterals);
     const rawOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
     const toolOutput = maskSecretLiterals(rawOutput, secretLiterals);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
@@ -1699,7 +1712,7 @@ async function main() {
     // changed no file and resolves no error, so it is not recorded.
     if ((process.env.OMC_JEV || '').includes('compaction') && !structuredWriteFailure) {
       try {
-        (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', data, process.env, listRecord);
+        (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', maskedCallInput, process.env, listRecord);
       } catch { /* never breaks the hook */ }
     }
 
@@ -1873,7 +1886,7 @@ async function main() {
         structuredWriteFailure,
         toolInput,
       }),
-      await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+      await maybeBuildPreemptiveCompactionMessage(toolName, maskedCallInput, directory),
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory, secretLiterals);
