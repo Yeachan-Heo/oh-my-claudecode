@@ -118,6 +118,8 @@ const WRAPPER_LONG_VALUE_OPTIONS = new Map([
 ]);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 const SHELL_WRAPPERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'eval']);
+/** The shell option that names the script to run: `-c`, or a cluster that ends or contains it such as `-lc` or `-ec`. */
+const SHELL_C_OPTION = /^-[A-Za-z]*c[A-Za-z]*$/;
 /** Text that names an `.omc` directory or the effect journal directory. */
 const STATE_TEXT = /\.omc|state[\\/]effects/i;
 const HEREDOC_OPERATORS = new Set(['<<', '<<-']);
@@ -251,7 +253,7 @@ function commandsOf(command, powershell) {
     for (const c of simpleCommands(src, tokens, powershell)) {
       commands.push(c);
       if (!SHELL_WRAPPERS.has(c.verb)) continue;
-      const at = c.args.indexOf('-c');
+      const at = c.args.findIndex((arg) => SHELL_C_OPTION.test(arg));
       const script = c.verb === 'eval' ? c.args.join(' ') : at >= 0 ? c.args[at + 1] : undefined;
       if (script !== undefined) texts.push(script);
     }
@@ -276,13 +278,19 @@ function isRemoval(c) {
   return REMOVAL_VERBS.has(c.verb) || ((c.verb === 'xargs' || c.verb === 'find') && c.args.some((arg) => REMOVAL_VERBS.has(commandName(arg))));
 }
 
-/** The subcommand of a git command: its first word that is not an option or the value of `-C` or `-c`. */
-function gitSubcommand(c) {
+/** The index of the subcommand of a git command: its first word that is not an option or the value of `-C` or `-c`; -1 when none. */
+function gitSubcommandIndex(c) {
   for (let i = 0; i < c.args.length; i++) {
     if (c.args[i] === '-C' || c.args[i] === '-c') i += 1;
-    else if (!c.args[i].startsWith('-')) return c.args[i];
+    else if (!c.args[i].startsWith('-')) return i;
   }
-  return undefined;
+  return -1;
+}
+
+/** The subcommand of a git command: see gitSubcommandIndex. */
+function gitSubcommand(c) {
+  const at = gitSubcommandIndex(c);
+  return at < 0 ? undefined : c.args[at];
 }
 
 /**
@@ -349,21 +357,25 @@ function shellCandidates(command, commands, dirs, powershell) {
   return paths;
 }
 
-/** `git clean` with force and directories or ignored files, aimed at the whole working tree rather than a named path. */
-function isDirectoryWideCleanup(command) {
-  const tokens = shellTokens(command);
-  if (tokens[0] !== 'git' || tokens[1] !== 'clean') return false;
+/**
+ * `git clean` with force and directories or ignored files, aimed at the whole working tree rather than a named path. It reads a parsed
+ * simple command, so a wrapper (`sudo`, `env`, `command`), a `cd` before it or a `bash -c` script does not hide it.
+ */
+function isDirectoryWideCleanup(c) {
+  const sub = gitSubcommandIndex(c);
+  if (c.verb !== 'git' || sub < 0 || c.args[sub] !== 'clean') return false;
   let force = false;
   let directories = false;
   let ignored = false;
   let namedPath = false;
-  for (const token of tokens.slice(2)) {
-    if (token.startsWith('-')) {
-      if (token.includes('f') || token === '--force') force = true;
-      if (token.includes('d')) directories = true;
-      if (token.includes('x')) ignored = true;
-    } else if (token !== '.' && token !== './') {
-      namedPath = true;
+  for (const arg of c.args.slice(sub + 1)) {
+    if (arg.startsWith('-')) {
+      if (arg.includes('f') || arg === '--force') force = true;
+      if (arg.includes('d')) directories = true;
+      if (arg.includes('x')) ignored = true;
+    } else {
+      const path = arg.replace(/\/+$/, '');
+      if (path !== '' && path !== '.') namedPath = true;
     }
   }
   return force && (directories || ignored) && !namedPath;
@@ -448,9 +460,9 @@ function leavesJournalRootsAlone(c, dirs, effectsDir) {
   const effects = resolve(effectsDir);
   const movesOrWrites = (word) => WRITE_VERBS.has(commandName(word)) || MOVE_VERBS.has(commandName(word));
   if (WRITE_VERBS.has(c.verb) || ((c.verb === 'find' || c.verb === 'xargs') && c.args.some(movesOrWrites))) return false;
-  const positional = c.args.filter((arg) => !arg.startsWith('-'));
-  const toDirectory = c.args.some((arg) => arg === '-t' || arg.startsWith('--target-directory') || /^-destination/i.test(arg));
-  const moved = MOVE_VERBS.has(c.verb) ? (toDirectory ? positional : positional.slice(-1)) : [];
+  // Only the destination of a move is checked: a source that is a journal root leaves it, which is what this allows.
+  const destination = MOVE_VERBS.has(c.verb) ? moveOperands(c.args).destination : undefined;
+  const moved = destination === undefined ? [] : [destination];
   const written = c.targets.filter(isFileRedirection).map((target) => target.value);
   return [...moved, ...written].every((value) =>
     dirs.every((dir) => {
@@ -460,6 +472,34 @@ function leavesJournalRootsAlone(c, dirs, effectsDir) {
       return !roots.has(target) && !isWithin(effects, target);
     }),
   );
+}
+
+/**
+ * The operands of a move: its sources and its destination. The destination is the value of -t, --target-directory or PowerShell's
+ * -Destination when one is given; otherwise it is the last operand.
+ */
+function moveOperands(args) {
+  const sources = [];
+  let destination;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '-t' || arg === '--target-directory' || /^-destination$/i.test(arg)) destination = args[++i];
+    else if (arg.startsWith('--target-directory=')) destination = arg.slice('--target-directory='.length);
+    else if (!arg.startsWith('-')) sources.push(arg);
+  }
+  if (destination === undefined) destination = sources.pop();
+  return { sources, destination };
+}
+
+/**
+ * The operands a removal or a move takes away from their place: every operand of a removal (a find that deletes names its search roots),
+ * and the sources of a move, not its destination. Words that are empty or options are not operands.
+ */
+function removedOperands(c) {
+  const moves = MOVE_VERBS.has(c.verb);
+  if (!moves && !isRemoval(c) && !(c.verb === 'find' && c.args.includes('-delete'))) return [];
+  const operands = moves ? moveOperands(c.args).sources : c.args;
+  return operands.filter((arg) => arg !== '' && !arg.startsWith('-'));
 }
 
 /** Whether a call can rewrite a path; a dry-run preview cannot. */
@@ -555,6 +595,12 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled, a
     if (mentionsJournal(shellPaths, effectsDir, enabled, always) && writes) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
     }
+    // While effect state exists, a removal or move of a directory that contains the journal removes the journal with it.
+    const removed = shellCommands.flatMap(removedOperands);
+    const journal = resolve(effectsDir);
+    if (enabled && removed.some((value) => shellDirs.some((dir) => isWithin(resolve(dir, readWord(value, dir) ?? value), journal)))) {
+      return `[EFFECT GUARD] this ${toolName} call removes or moves a directory that holds the effect journal under ${effectsDir}. Only effect_commit writes the journal; remove only paths that do not contain it.`;
+    }
     const roots = journalRoots(effectsDir);
     if (always && !enabled && writes && shellPaths.some((path) => roots.has(path)) && (shellCommands.length === 0 || !shellCommands.every((c) => leavesJournalRootsAlone(c, shellDirs, effectsDir)))) {
       return `[EFFECT GUARD] this ${toolName} call writes into ${effectsDir} or the .omc that holds it, and no effect state exists. Without state only a removal, or a move out of those paths, passes, so a first journal record cannot be forged.`;
@@ -623,8 +669,10 @@ export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
   const enabled = stateRoots.some((root) => hasEffectState(root));
   const targetWrite = policyTargetReason(toolName, toolInput, rulesPath, baseDir);
   if (targetWrite) return { reason: targetWrite };
-  // A name of the rules file is refused in every case. A removal of a .omc directory is refused only while a root it names has effect state.
-  const rulesRefusal = isEffectRulesWrite(toolName, toolInput, enabled)
+  // A name of the rules file is refused in every case. A removal of a .omc directory is refused only while a .omc that the call names
+  // has effect state, so an unrelated one passes.
+  const namedState = paths.some((path) => basename(path).toLowerCase() === '.omc' && hasEffectState(path));
+  const rulesRefusal = isEffectRulesWrite(toolName, toolInput, namedState)
     ? `${toolName} writes ${EFFECT_ACCEPT_RULES_FILE} or its directory. The effect rules file is owner-managed: ` +
       'only the owner edits it, so the model cannot remove the guard it applies.'
     : undefined;
@@ -651,12 +699,7 @@ export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
         'while effect state exists. Run it with literal paths.',
     };
   }
-  if (
-    enabled &&
-    SHELL_TOOLS.has(toolName) &&
-    typeof input.command === 'string' &&
-    isDirectoryWideCleanup(input.command)
-  ) {
+  if (enabled && commands?.some(isDirectoryWideCleanup)) {
     return {
       reason:
         `[EFFECT GUARD] this ${toolName} call cleans the whole working tree, which would remove ${EFFECT_ACCEPT_RULES_FILE} ` +
