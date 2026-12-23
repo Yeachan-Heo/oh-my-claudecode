@@ -56,20 +56,27 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// Tracked markdown only, at most DOC_DEPTH path segments deep, outside SKIP_DIRS. An untracked or ignored draft is not
-// listed, so it is never reported as clean or edited. Root documents sort first, then the deeper ones.
-function findMarkdownDocs() {
-  const tracked = git(['ls-files', '-z']).split('\0').filter((path) => path.endsWith('.md'));
-  return tracked
-    .filter((path) => path.split('/').length <= DOC_DEPTH)
-    .filter((path) => !path.split('/').slice(0, -1).some((dir) => SKIP_DIRS.has(dir)))
+// Every tracked markdown file that exists and is not a symlink, at any depth. An untracked or ignored draft is not listed,
+// so it is never reported as clean or edited.
+function trackedMarkdown() {
+  return git(['ls-files', '-z'])
+    .split('\0')
+    .filter((path) => path.endsWith('.md'))
     .filter((path) => {
       try {
         return existsSync(path) && !lstatSync(path).isSymbolicLink();
       } catch {
         return false;
       }
-    })
+    });
+}
+
+// The automatic list: tracked markdown at most DOC_DEPTH path segments deep, outside SKIP_DIRS. Root documents sort first,
+// then the deeper ones.
+function findMarkdownDocs(tracked) {
+  return tracked
+    .filter((path) => path.split('/').length <= DOC_DEPTH)
+    .filter((path) => !path.split('/').slice(0, -1).some((dir) => SKIP_DIRS.has(dir)))
     .sort((a, b) => a.split('/').length - b.split('/').length || (a < b ? -1 : a > b ? 1 : 0));
 }
 
@@ -433,9 +440,12 @@ function staleFindings(text, facts, docPath) {
 
 function scan(args) {
   let explicitBase;
+  const extraDocs = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--base' && i + 1 < args.length) {
       explicitBase = args[++i];
+    } else if (args[i] === '--doc' && i + 1 < args.length) {
+      extraDocs.push(args[++i]);
     } else {
       fail(`unknown or incomplete option for scan: ${args[i]}`);
     }
@@ -447,8 +457,14 @@ function scan(args) {
   const base = resolveBase(explicitBase);
   const facts = diffFacts(base);
   const dirty = dirtyDocs();
-  const found = findMarkdownDocs();
-  const docs = found.slice(0, DOC_CAP).map((path) => {
+  const tracked = trackedMarkdown();
+  const found = findMarkdownDocs(tracked);
+  // A --doc page is reported even past the cap and at any depth, so a page the caller maps is never skipped.
+  for (const path of extraDocs) {
+    if (!tracked.includes(path)) fail(`--doc is not a tracked Markdown file of this repository: ${path}`);
+  }
+  const selected = [...new Set([...found.slice(0, DOC_CAP), ...extraDocs])];
+  const docs = selected.map((path) => {
     const text = readFileSync(path, 'utf8');
     return {
       path,
@@ -505,7 +521,7 @@ try {
   } else if (command === 'pr-section') {
     prSection(rest);
   } else {
-    fail('usage: doc-sync-scan.mjs scan [--base REF] | pr-section --body-file FILE --section-file FILE');
+    fail('usage: doc-sync-scan.mjs scan [--base REF] [--doc PATH]... | pr-section --body-file FILE --section-file FILE');
   }
 } catch (error) {
   fail(error instanceof Error ? error.message : String(error));
