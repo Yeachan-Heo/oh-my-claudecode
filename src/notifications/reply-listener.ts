@@ -1994,7 +1994,8 @@ export async function pollTelegram(
         continue;
       }
 
-      const text = msg.text || "";
+      // composeInboundText drops the separator, so the sender's text is cut to maxMessageLength
+      const text = composeInboundText(msg.text || "", []);
       if (!text) {
         const media = msg.voice ?? msg.audio;
         if (media && process.env.OMC_VOICE_TELEGRAM === "1") {
@@ -2397,7 +2398,7 @@ async function handleTelegramVoice(
     }
     const success = await injectReply(
       mapping.tmuxPaneId,
-      `[voice] ${transcript.text}`,
+      composeInboundText(`[voice] ${transcript.text}`, []),
       "telegram",
       config,
       mapping,
@@ -2618,7 +2619,7 @@ async function handleFeishuMessage(
 
   // The envelope names the sender, the chat and the send time; injectReply applies sanitizeReplyInput
   const sentAt = new Date(Number(msg.create_time)).toISOString();
-  const envelope = `[Feishu | ${senderId} | ${msg.chat_id} | ${sentAt}] ${text}`;
+  const envelope = `[Feishu | ${senderId} | ${msg.chat_id} | ${sentAt}] ${composeInboundText(text, [])}`;
   const success = await injectReply(mapping.tmuxPaneId, envelope, "feishu", config, mapping);
   if (!success) {
     state.errors++;
@@ -3396,7 +3397,7 @@ export async function processSlackSocketMessage(
   }
 
   // 5. Inject reply (applies sanitization + pane verification)
-  const success = await injectReply(paneId, text, "slack", config);
+  const success = await injectReply(paneId, composeInboundText(text, []), "slack", config);
   if (success) {
     state.messagesInjected++;
   } else {

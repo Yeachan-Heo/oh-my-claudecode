@@ -183,6 +183,20 @@ describe("Feishu reply channel", () => {
     expect(api.sends[0].body.content).toBe(JSON.stringify({ text: "Injected into Claude Code session." }));
   });
 
+  it("cuts a long reply at maxMessageLength even when the sender types the separator", async () => {
+    installFeishuFetch([
+      listPage([message({ body: { content: JSON.stringify({ text: `${"x".repeat(600)}\uE000tail` }) } })]),
+    ]);
+
+    await pollFeishu(config, freshState(), new RateLimiter(10));
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    const injected = vi.mocked(sendToPane).mock.calls[0][1];
+    expect(injected.startsWith("[Feishu | ou_alice | oc_chat1 | ")).toBe(true);
+    expect(injected).toHaveLength(500);
+    expect(injected).not.toContain("tail");
+  });
+
   it("injects nothing from a sender outside the authorized open_id list and still moves the cursor", async () => {
     installFeishuFetch([
       listPage([message({ sender: { id: "ou_mallory", id_type: "open_id", sender_type: "user" } })]),
