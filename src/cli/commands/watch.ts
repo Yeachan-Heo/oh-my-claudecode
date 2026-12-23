@@ -130,7 +130,7 @@ function requireEnv(name: string, message: string): boolean {
 
 /**
  * The .mcp.json entry for the omc-channel server with the inbox source, or null when its bundle is missing.
- * The entry starts the inbox source, so a session launched from it still gets the AI comments.
+ * The entry starts the inbox source only when the shell that starts Claude Code exports OMC_CHANNEL=1: the entry itself does not set it.
  */
 export function channelMcpConfig(
   moduleDir: string,

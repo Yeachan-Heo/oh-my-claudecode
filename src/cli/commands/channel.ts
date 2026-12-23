@@ -35,7 +35,7 @@ export function channelCommand(): Command {
 
   channel
     .command('print-config')
-    .description('Print the MCP config that launch writes')
+    .description('Print the MCP config for .mcp.json (without OMC_CHANNEL, which the shell that starts claude exports)')
     .option('--sources <list>', 'comma-separated channel sources', DEFAULT_SOURCES)
     .action((options: ChannelOptions) => runPrintConfig(options));
 

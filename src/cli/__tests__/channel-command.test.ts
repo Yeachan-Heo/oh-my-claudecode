@@ -169,7 +169,7 @@ describe('omc channel', () => {
     expect(config.mcpServers['omc-channel'].env.OMC_CHANNEL_SOURCES).toBe('inbox');
   });
 
-  it('prints the same MCP config without starting claude', async () => {
+  it('prints the MCP config without OMC_CHANNEL, which launch adds to its private config', async () => {
     process.env.OMC_CHANNEL = '1';
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     await channelCommand().parseAsync(['print-config', '--sources', 'fake,inbox'], { from: 'user' });
