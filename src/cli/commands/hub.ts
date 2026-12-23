@@ -68,6 +68,10 @@ export async function hubCommand(subcommand: string | undefined, args: string[] 
     console.error(`OMC_HUB_SECRET must be at least ${SECRET_MIN_LENGTH} characters`);
     return 1;
   }
+  if (secret !== undefined && !/^[A-Za-z0-9_-]+$/.test(secret)) {
+    console.error('OMC_HUB_SECRET may use only letters, digits, "_" and "-": the first visit sends it in a URL');
+    return 1;
+  }
   if ((!isLoopbackHost(parsed.host) || parsed.publicUrl !== undefined) && secret === undefined) {
     console.error('a non-loopback --host or a --public-url needs OMC_HUB_SECRET');
     return 1;

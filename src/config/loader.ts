@@ -802,6 +802,46 @@ export function validateAutopilotWorkflows(config: unknown, source: string): voi
   }
 }
 
+/** The plain-object value of a role entry, or null for anything else. */
+function roleRecordOf(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+/**
+ * A role's `account` is the CLI home of the provider the user set it for. When a later layer (the project file, a model profile, or the environment) moves that role to another provider
+ * and sets no account of its own, the inherited account would name a home variable the new provider does not have. It is dropped from
+ * the layer it is given, so the later layer alone decides the role. A layer without such a role is returned unchanged.
+ */
+function dropAccountsOfChangedProviders(userConfig: PluginConfig, projectConfig: Partial<PluginConfig> | null): PluginConfig {
+  const userRouting = roleRecordOf((userConfig.team as Record<string, unknown> | undefined)?.roleRouting);
+  const projectRouting = roleRecordOf((projectConfig?.team as Record<string, unknown> | undefined)?.roleRouting);
+  if (!userRouting || !projectRouting) return userConfig;
+
+  const projectSpecs = new Map<string, Record<string, unknown>>();
+  for (const [rawRole, rawSpec] of Object.entries(projectRouting)) {
+    const spec = roleRecordOf(rawSpec);
+    if (spec) projectSpecs.set(normalizeDelegationRole(rawRole), spec);
+  }
+
+  let changed = false;
+  const roleRouting: Record<string, unknown> = { ...userRouting };
+  for (const [rawRole, rawSpec] of Object.entries(userRouting)) {
+    const spec = roleRecordOf(rawSpec);
+    // An account without a provider is invalid in the user file on its own: it is left for validation to report.
+    if (!spec || spec.account === undefined || spec.provider === undefined) continue;
+    const projectSpec = projectSpecs.get(normalizeDelegationRole(rawRole));
+    if (!projectSpec || projectSpec.provider === undefined || projectSpec.provider === spec.provider) continue;
+    if (projectSpec.account !== undefined) continue;
+    const withoutAccount = { ...spec };
+    delete withoutAccount.account;
+    roleRouting[rawRole] = withoutAccount;
+    changed = true;
+  }
+
+  if (!changed) return userConfig;
+  return { ...userConfig, team: { ...userConfig.team, roleRouting } } as PluginConfig;
+}
+
 function composeAutopilotWorkflows(
   config: PluginConfig,
   userConfig: PluginConfig | null,
@@ -921,17 +961,57 @@ function applyModelProfile(config: PluginConfig, envName: string | undefined): P
     }
     throw new Error(`activeModelProfile "${name}" is not defined in modelProfiles (defined: ${known})`);
   }
-  return deepMerge(config, pickModelProfileOverlay(profile));
+  const overlay = pickModelProfileOverlay(profile);
+  return deepMerge(dropAccountsOfChangedProviders(config, overlay), overlay);
 }
 
 /**
- * `team.accounts` names credential directories that become a worker's CODEX_HOME. The project file is part of the
- * repository, so only the user config may define accounts.
+ * `team.accounts` names credential directories that become a worker's CODEX_HOME, and `team.workerAllow` widens a
+ * worker's tools. The project file is part of the repository, so only the user config may define either.
  */
 function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
   const team = (projectConfig as Record<string, unknown>).team;
-  if (team && typeof team === "object" && (team as Record<string, unknown>).accounts !== undefined) {
+  if (!team || typeof team !== "object") return;
+  const teamRecord = team as Record<string, unknown>;
+  if (teamRecord.accounts !== undefined) {
     throw new Error("[OMC] project team.accounts: not allowed in .claude/omc.jsonc; define CLI accounts in the user config");
+  }
+  if (teamRecord.workerAllow !== undefined) {
+    throw new Error("[OMC] project team.workerAllow: not allowed in .claude/omc.jsonc; define worker tool rules in the user config");
+  }
+}
+
+/**
+ * Under a guarded or probe worker permission switch the project file cannot choose a worker's provider. A provider
+ * without a profile keeps the bypass, so `team.roleRouting`, `team.ops.defaultAgentType` and the `roleRouting` of a
+ * project model profile are read from the user config only: the project copies are dropped with a warning.
+ */
+function ignoreProjectWorkerProviders(projectConfig: PluginConfig): void {
+  const permissions = process.env.OMC_TEAM_WORKER_PERMISSIONS?.trim().toLowerCase();
+  if (permissions !== "guarded" && permissions !== "probe") return;
+  const record = projectConfig as Record<string, unknown>;
+  const team = record.team;
+  if (team && typeof team === "object") {
+    const teamRecord = team as Record<string, unknown>;
+    if (teamRecord.roleRouting !== undefined) {
+      console.warn(`[OMC] project team.roleRouting ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+      delete teamRecord.roleRouting;
+    }
+    const ops = teamRecord.ops as Record<string, unknown> | undefined;
+    if (ops && typeof ops === "object" && ops.defaultAgentType !== undefined) {
+      console.warn(`[OMC] project team.ops.defaultAgentType ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+      delete ops.defaultAgentType;
+    }
+  }
+  const profiles = record.modelProfiles as Record<string, Record<string, unknown> | undefined> | undefined;
+  if (profiles && typeof profiles === "object") {
+    for (const profile of Object.values(profiles)) {
+      const profileTeam = profile?.team as Record<string, unknown> | undefined;
+      if (profileTeam && typeof profileTeam === "object" && profileTeam.roleRouting !== undefined) {
+        console.warn(`[OMC] project modelProfiles team.roleRouting ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+        delete profileTeam.roleRouting;
+      }
+    }
   }
 }
 
@@ -944,12 +1024,14 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // Validate workflow profiles in each file before ordinary merging so a malformed
   // project replacement can never mask a malformed user profile.
   const userConfig = loadJsoncFile(paths.user);
+  const projectConfig = loadJsoncFile(paths.project);
+  // Before the user layer is merged: a project provider that is ignored must not drop the account of a user role.
+  if (projectConfig) ignoreProjectWorkerProviders(projectConfig);
   if (userConfig) {
     validateAutopilotWorkflows(userConfig, "user");
-    config = deepMerge(config, userConfig);
+    config = deepMerge(config, dropAccountsOfChangedProviders(userConfig, projectConfig));
   }
 
-  const projectConfig = loadJsoncFile(paths.project);
   if (projectConfig) {
     validateAutopilotWorkflows(projectConfig, "project");
     rejectProjectTeamAccounts(projectConfig);
@@ -966,7 +1048,7 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // Merge environment variables (highest precedence); environment has no workflow
   // profile inputs and therefore cannot define or replace profiles.
   const envConfig = loadEnvConfig();
-  config = deepMerge(config, envConfig);
+  config = deepMerge(dropAccountsOfChangedProviders(config, envConfig), envConfig);
 
   // Auto-enable forceInherit for non-standard providers (issues #1201, #1025)
   // Only auto-enable if user hasn't explicitly set it via config or env var.

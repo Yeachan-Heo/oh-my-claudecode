@@ -69,6 +69,33 @@ describe('policy file, scope validation', () => {
     expect(parsed.policy).not.toBeNull();
   });
 
+  it('rejects a scope that turns off a flag the global policy requires, at the scope flag', () => {
+    const parsed = parsePolicy(
+      JSON.stringify({
+        sandbox: { requireEnabled: true },
+        scopes: { readers: { roles: ['critic'], sandbox: { requireEnabled: false } } },
+      }),
+    );
+    expect(parsed.policy).toBeNull();
+    expect(parsed.findings).toEqual([
+      expect.objectContaining({
+        checkId: 'policy/policy-jsonc-invalid',
+        ocPath: 'policy.jsonc:scopes.readers.sandbox.requireEnabled',
+      }),
+    ]);
+  });
+
+  it('accepts a role scope that narrows the profile list to read under guarded, since read is stricter', () => {
+    const parsed = parsePolicy(
+      JSON.stringify({
+        team: { workers: { allowPermissionProfiles: ['guarded'] } },
+        scopes: { readers: { roles: ['critic'], team: { workers: { allowPermissionProfiles: ['read'] } } } },
+      }),
+    );
+    expect(parsed.findings).toEqual([]);
+    expect(parsed.policy).not.toBeNull();
+  });
+
   it('rejects a scope that names both roles and channels, or neither, or a section its selector does not cover', () => {
     const both = parsePolicy(JSON.stringify({ scopes: { s: { roles: ['critic'], channels: ['slack-bot'] } } }));
     const neither = parsePolicy(JSON.stringify({ scopes: { s: { permissions: { allowModes: ['plan'] } } } }));
@@ -119,6 +146,24 @@ describe('effective policy of a selector', () => {
     expect(effectiveDocument(POLICY, { channel: 'discord-bot' }).ingress).toBeUndefined();
   });
 
+  it('intersects the allow-lists of two scopes of one role, keeping the stricter profile', () => {
+    const policy: PolicyDocument = {
+      scopes: {
+        first: { roles: ['critic'], team: { workers: { allowPermissionProfiles: ['guarded', 'read'] } } },
+        second: { roles: ['critic'], team: { workers: { allowPermissionProfiles: ['read', 'bypass'] } } },
+      },
+    };
+    expect(effectiveDocument(policy, { role: 'critic' }).team?.workers?.allowPermissionProfiles).toEqual(['read']);
+  });
+
+  it('keeps read when the global profile list allows guarded and the role scope narrows it to read', () => {
+    const policy: PolicyDocument = {
+      team: { workers: { allowPermissionProfiles: ['guarded'] } },
+      scopes: { readers: { roles: ['critic'], team: { workers: { allowPermissionProfiles: ['read'] } } } },
+    };
+    expect(effectiveDocument(policy, { role: 'critic' }).team?.workers?.allowPermissionProfiles).toEqual(['read']);
+  });
+
   it('does not change the policy it reads', () => {
     effectiveDocument(POLICY, { role: 'critic' });
     expect(POLICY.permissions?.requireDeny).toEqual(['Read(.env)']);
@@ -144,6 +189,13 @@ describe('comparison of a policy with a base that has scopes', () => {
 
   it('accepts a file whose global rule meets the rule of the base scope for the same role', () => {
     expect(comparePolicyFiles(BASE, { permissions: { requireDeny: ['Write(*)'] } })).toEqual([]);
+  });
+
+  it('treats read as contained in guarded when comparing profile lists', () => {
+    const guarded: PolicyDocument = { team: { workers: { allowPermissionProfiles: ['guarded'] } } };
+    const read: PolicyDocument = { team: { workers: { allowPermissionProfiles: ['read'] } } };
+    expect(comparePolicyFiles(guarded, read)).toEqual([]);
+    expect(comparePolicyFiles(read, guarded).map((finding) => finding.checkId)).toEqual(['policy/policy-conformance-weaker']);
   });
 
   it('reports a file that does not require the base scope rule for the selected role', () => {

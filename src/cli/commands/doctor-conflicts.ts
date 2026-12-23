@@ -61,8 +61,8 @@ export interface ConflictReport {
   windowsUnsafePluginHooks: { pluginRoot: string; event: string; command: string }[];
   mcpRegistrySync: ReturnType<typeof inspectUnifiedMcpRegistrySync>;
   workspaceMarker: WorkspaceMarkerStatus;
-  /** The findings of .omc/policy.jsonc, present only when OMC_POLICY=1. `error` names a policy file that cannot be read. */
-  policy?: { findings: PolicyFinding[]; error?: string };
+  /** The findings of .omc/policy.jsonc, present only when OMC_POLICY=1. `missing` names a directory with no policy file, so nothing was checked; `error` names a policy file that cannot be read. */
+  policy?: { findings: PolicyFinding[]; missing?: boolean; error?: string };
   hasConflicts: boolean;
 }
 
@@ -673,10 +673,11 @@ export function checkWorkspaceMarker(): WorkspaceMarkerStatus {
   return { markerRoot, stateDirEnvSet, stateDirEnvValue, precedenceConflict };
 }
 
-/** The findings of the policy file of the working directory; a file that cannot be read is reported as `error`. */
+/** The findings of the policy file of the working directory; a file that cannot be read is reported as `error`, and a directory without one as `missing`. */
 function policyForReport(): NonNullable<ConflictReport['policy']> {
   try {
-    return { findings: evaluatePolicyState(process.cwd())?.findings ?? [] };
+    const state = evaluatePolicyState(process.cwd());
+    return state === null ? { findings: [], missing: true } : { findings: state.findings };
   } catch (error) {
     return { findings: [], error: error instanceof Error ? error.message : String(error) };
   }
@@ -920,6 +921,8 @@ export function formatReport(report: ConflictReport, json: boolean): string {
     lines.push('');
     if (report.policy.error) {
       lines.push(`  ${colors.red('✗')} ${report.policy.error}`);
+    } else if (report.policy.missing) {
+      lines.push(`  ${colors.blue('ℹ')} No .omc/policy.jsonc in this directory, so nothing was checked`);
     } else if (report.policy.findings.length === 0) {
       lines.push(`  ${colors.green('✓')} No policy findings`);
     } else {

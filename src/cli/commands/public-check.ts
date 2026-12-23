@@ -7,7 +7,7 @@
  */
 
 import { execFileSync } from 'child_process';
-import { readFileSync } from 'fs';
+import { lstatSync, readFileSync, readlinkSync } from 'fs';
 import { join } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { addedLinesByFile, readPublicBoundarySettings, scanLines } from '../../../scripts/lib/public-boundary.mjs';
@@ -78,34 +78,96 @@ function addHits(file: string, lines: NumberedLine[], settings: Settings, findin
   }
 }
 
-function scanTracked(root: string, settings: Settings, findings: PublicCheckFinding[]): void {
-  // Each entry is `<mode> <object> <stage>\t<path>`. A submodule (160000) is a directory and a symlink (120000) has no
-  // content of its own: neither is read, though their names are still checked.
-  const entries = git(root, ['ls-files', '-z', '-s']).split('\0').filter((entry) => entry !== '');
-  for (const entry of entries) {
-    const tab = entry.indexOf('\t');
-    const mode = entry.slice(0, entry.indexOf(' '));
-    const file = entry.slice(tab + 1);
-    checkPath(file, findings);
-    if (mode === '160000' || mode === '120000') continue;
-    let content: Buffer;
-    try {
-      content = readFileSync(join(root, file));
-    } catch {
-      throw new PublicCheckError(`cannot read ${file}`);
-    }
-    if (content.subarray(0, BINARY_PROBE_BYTES).includes(0)) continue;
-    const lines = content.toString('utf8').split('\n').map((text, index) => ({ number: index + 1, text }));
-    addHits(file, lines, settings, findings);
+// Paths of the sparse checkout that the index holds but the working tree does not: the tag `S` of `git ls-files -t`.
+function skipWorktreePaths(root: string): Set<string> {
+  const tagged = git(root, ['ls-files', '-z', '-t']).split('\0');
+  return new Set(tagged.filter((entry) => entry.startsWith('S ')).map((entry) => entry.slice(2)));
+}
+
+// The blobs of the given objects, in order, from one `git cat-file --batch` run. Each answer is `<object> <type> <size>`
+// and the content, then a newline.
+function indexBlobs(root: string, objects: string[]): Buffer[] {
+  if (objects.length === 0) return [];
+  let output: Buffer;
+  try {
+    output = execFileSync('git', ['cat-file', '--batch'], {
+      cwd: root,
+      input: `${objects.join('\n')}\n`,
+      maxBuffer: GIT_MAX_BUFFER,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } catch {
+    throw new PublicCheckError('git cat-file failed');
+  }
+  const blobs: Buffer[] = [];
+  let start = 0;
+  for (const object of objects) {
+    const eol = output.indexOf(0x0a, start);
+    const [name, type, size] = output.subarray(start, eol).toString('utf8').split(' ');
+    if (name !== object || type !== 'blob') throw new PublicCheckError(`cannot read indexed object ${object}`);
+    const from = eol + 1;
+    blobs.push(output.subarray(from, from + Number(size)));
+    start = from + Number(size) + 1;
+  }
+  return blobs;
+}
+
+// The content a tracked working-tree entry publishes. A symlink (120000) is its target, the text its blob holds. Without
+// core.symlinks the entry is a plain file holding that text, so only a symlink on disk is read as a link.
+function workingContent(root: string, file: string, mode: string): Buffer {
+  const path = join(root, file);
+  try {
+    return mode === '120000' && lstatSync(path).isSymbolicLink() ? Buffer.from(readlinkSync(path)) : readFileSync(path);
+  } catch {
+    throw new PublicCheckError(`cannot read ${file}`);
   }
 }
 
-function scanDiff(root: string, args: string[], settings: Settings, findings: PublicCheckFinding[]): void {
-  const diff = git(root, ['diff', '--unified=0', '--no-color', '--no-ext-diff', ...args]);
-  for (const [file, lines] of addedLinesByFile(diff)) {
+function scanContent(file: string, content: Buffer, settings: Settings, findings: PublicCheckFinding[]): void {
+  if (content.subarray(0, BINARY_PROBE_BYTES).includes(0)) return;
+  const lines = content.toString('utf8').split('\n').map((text, index) => ({ number: index + 1, text }));
+  addHits(file, lines, settings, findings);
+}
+
+function scanTracked(root: string, settings: Settings, findings: PublicCheckFinding[]): void {
+  // Each entry is `<mode> <object> <stage>\t<path>`. A submodule (160000) is a directory, so it is not read, though its
+  // name is checked. An entry the sparse checkout keeps off disk is read from its blob in the index.
+  const entries = git(root, ['ls-files', '-z', '-s']).split('\0').filter((entry) => entry !== '');
+  const skipped = skipWorktreePaths(root);
+  const indexed: { file: string; object: string }[] = [];
+  for (const entry of entries) {
+    const tab = entry.indexOf('\t');
+    const [mode, object] = entry.slice(0, tab).split(' ');
+    const file = entry.slice(tab + 1);
     checkPath(file, findings);
-    addHits(file, lines, settings, findings);
+    if (mode === '160000') continue;
+    if (skipped.has(file)) {
+      indexed.push({ file, object });
+      continue;
+    }
+    scanContent(file, workingContent(root, file, mode), settings, findings);
   }
+  const blobs = indexBlobs(root, indexed.map((entry) => entry.object));
+  indexed.forEach((entry, index) => scanContent(entry.file, blobs[index], settings, findings));
+}
+
+function scanDiff(root: string, args: string[], settings: Settings, findings: PublicCheckFinding[]): void {
+  // The paths come from the name list, so a file with no added line (empty, binary, a pure rename) is checked too.
+  const names = git(root, ['diff', '--name-only', '-z', '--diff-filter=d', ...args]).split('\0');
+  for (const file of names) if (file !== '') checkPath(file, findings);
+  // The prefixes are fixed here, so diff.mnemonicPrefix and diff.noprefix in the user's config do not change the paths.
+  const diff = git(root, [
+    'diff',
+    '--unified=0',
+    '--no-color',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+    ...args,
+  ]);
+  for (const [file, lines] of addedLinesByFile(diff)) addHits(file, lines, settings, findings);
 }
 
 function collectFindings(options: PublicCheckOptions): PublicCheckFinding[] {

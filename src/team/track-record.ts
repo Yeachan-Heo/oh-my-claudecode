@@ -2,7 +2,7 @@ import { mkdir, readFile, rename } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 
 /**
  * Trust tiers follow the completion-count idea from gastown (MIT): a worker gains
@@ -43,7 +43,7 @@ export function trustLevelFor(completions: number): TrustLevel {
 }
 
 export function trackRecordPath(cwd: string): string {
-  return join(getOmcRoot(cwd), 'state', 'team-track-record.json');
+  return join(getOmcRoot(resolveSessionStateAnchor(cwd)), 'state', 'team-track-record.json');
 }
 
 export async function readTrackRecord(cwd: string): Promise<TrackRecord> {

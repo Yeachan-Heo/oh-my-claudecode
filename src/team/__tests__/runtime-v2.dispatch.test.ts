@@ -1884,7 +1884,40 @@ describe('runtime v2 startup inbox dispatch', () => {
       const launchConfig = mocks.spawnWorkerInPane.mock.calls[0]?.[2] as { launchArgs?: string[] } | undefined;
       expect(launchConfig?.launchArgs).toEqual(expect.arrayContaining(['--permission-mode', 'dontAsk']));
       expect(launchConfig?.launchArgs).not.toContain('--dangerously-skip-permissions');
-      expect(launchConfig?.launchArgs?.some(arg => arg.startsWith('Edit('))).toBe(false);
+      // The read profile lets the worker write its protocol files in its own directory only: one Edit rule, on that directory.
+      const edits = launchConfig?.launchArgs?.filter(arg => arg.startsWith('Edit(')) ?? [];
+      expect(edits).toHaveLength(1);
+      expect(edits[0]?.startsWith('Edit(//')).toBe(true);
+      expect(edits[0]?.endsWith('/workers/worker-1/**)')).toBe(true);
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it('gives no read profile to a role that only the task text names', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-text-role-');
+    await useActualModelContractLaunchBuilder();
+    const previous = {
+      OMC_TEAM_WORKER_PERMISSIONS: process.env.OMC_TEAM_WORKER_PERMISSIONS,
+      CLAUDE_PLUGIN_ROOT: process.env.CLAUDE_PLUGIN_ROOT,
+    };
+    Object.assign(process.env, { OMC_TEAM_WORKER_PERMISSIONS: 'guarded', CLAUDE_PLUGIN_ROOT: '' });
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        // The text names a read-only review, but the task has no role field, so the permission profile is the guarded one.
+        tasks: [{ subject: 'Review the change', description: 'Read only review of the patch.' }],
+        cwd,
+      });
+      const launchConfig = mocks.spawnWorkerInPane.mock.calls[0]?.[2] as { launchArgs?: string[] } | undefined;
+      expect(launchConfig?.launchArgs).not.toContain('dontAsk');
+      expect(launchConfig?.launchArgs).toContain('acceptEdits');
     } finally {
       for (const [key, value] of Object.entries(previous)) {
         if (value === undefined) delete process.env[key];
@@ -8077,6 +8110,70 @@ describe('runtime v2 startup inbox dispatch', () => {
           outcome: 'failed',
           result: { error: 'worker_binary_attestation_failed' },
         });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('marks the recovery gate as requiring attestation when the switch is on', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-required-on');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'recovered', committed: true });
+        const launch = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1)?.[2] as { envVars?: Record<string, string> };
+        expect(JSON.parse(launch.envVars?.OMC_RECOVERY_GATE_SPEC ?? '{}')).toMatchObject({ attestationRequired: true });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('leaves the recovery gate without an attestation requirement when the switch is off', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-required-off');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'recovered', committed: true });
+        const launch = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1)?.[2] as { envVars?: Record<string, string> };
+        expect(JSON.parse(launch.envVars?.OMC_RECOVERY_GATE_SPEC ?? '{}')).not.toHaveProperty('attestationRequired');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('hands the attestation to the recovery gate spawn, and the bootstrap spec built from it requires it', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('gate-spawn-attestation');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'recovered', committed: true });
+        const [, ownership, config] = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1) as [
+          string,
+          { paneId: string },
+          Parameters<typeof import('../tmux-session.js').spawnOwnedWorkerInPane>[2],
+        ];
+        const { attestBinary } = await import('../binary-attestation.js');
+        const attestation = attestBinary(binaryPath);
+        expect(config.binaryAttestation).toEqual(attestation);
+        const launchActual = await vi.importActual<typeof import('../worker-launch-ack.js')>('../worker-launch-ack.js');
+        const attempt = await launchActual.prepareWorkerLaunchAttempt({
+          cwd: config.launchStateCwd!,
+          teamName: config.teamName,
+          workerName: config.workerName,
+          instanceId: config.instanceId!,
+          paneId: ownership.paneId,
+          provider: config.provider!,
+          runtimeCliPath: config.launchBootstrapPath!,
+          context: config.launchContext,
+        });
+        const spec = launchActual.buildWorkerLaunchBootstrapSpec(
+          attempt,
+          [process.execPath, '-e', 'process.exit(0)'],
+          config.cwd,
+          { binaryAttestation: config.binaryAttestation },
+        );
+        expect(spec.binary_attestation).toEqual(attestation);
+        expect(spec.binary_attestation_required).toBe(true);
       } finally {
         vi.unstubAllEnvs();
       }

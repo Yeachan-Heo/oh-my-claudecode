@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   teleportListCommand: vi.fn(),
   teleportRemoveCommand: vi.fn(),
   doctorConflictsCommand: vi.fn(),
+  doctorPolicyCommand: vi.fn(),
 }));
 
 vi.mock('../commands/wait.js', async (importOriginal) => ({
@@ -20,6 +21,9 @@ vi.mock('../commands/teleport.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../commands/teleport.js')>()),
   teleportListCommand: mocks.teleportListCommand,
   teleportRemoveCommand: mocks.teleportRemoveCommand,
+}));
+vi.mock('../commands/doctor-policy.js', () => ({
+  doctorPolicyCommand: mocks.doctorPolicyCommand,
 }));
 vi.mock('../commands/doctor-conflicts.js', () => ({
   doctorConflictsCommand: mocks.doctorConflictsCommand,
@@ -82,6 +86,13 @@ describe('--json on subcommands whose parent also defines --json', () => {
   it('passes --json to doctor conflicts', async () => {
     await parse(['doctor', 'conflicts', '--json']);
     expect(mocks.doctorConflictsCommand).toHaveBeenCalledWith({ json: true });
+    expect(exitSpy).toHaveBeenCalledWith(0);
+  });
+
+  it('passes --json to doctor policy and exits with its code', async () => {
+    mocks.doctorPolicyCommand.mockReturnValue(0);
+    await parse(['doctor', 'policy', '--json']);
+    expect(mocks.doctorPolicyCommand).toHaveBeenCalledWith({ json: true });
     expect(exitSpy).toHaveBeenCalledWith(0);
   });
 
