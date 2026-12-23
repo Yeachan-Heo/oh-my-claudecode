@@ -1753,7 +1753,6 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `debug` | `debug` |
 | `patch` | `apply_patch`, `apply_patch_undo` |
 | `encoding` | `text_read`, `text_edit` |
-| `memory-directives` | `project_memory_remove_directive` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `mem` | `mem_search`, `mem_timeline`, `mem_get` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
