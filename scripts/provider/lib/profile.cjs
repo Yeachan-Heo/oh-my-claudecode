@@ -103,6 +103,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   accountPool: Object.freeze({
     enabled: false,
     transport: 'gateway',
+    ranking: 'balanced',
     quotaRetryAfterSeconds: 60,
     quotaBodyPatterns: Object.freeze([]),
     throttleBenchAfter: 3,
@@ -381,7 +382,8 @@ const SCHEMA = {
   },
   accountPool: {
     enabled: rule.bool,
-    transport: rule.oneOf('gateway'),
+    transport: rule.oneOf('gateway', 'process'),
+    ranking: rule.oneOf('balanced', 'earliest-reset'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
     throttleBenchAfter: rule.int(1),
@@ -629,6 +631,10 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   if (profile.apiKey !== undefined) {
     profile.accounts = [singleAccount(profile.apiKey)];
     delete profile.apiKey;
+  }
+  // The process transport puts the account token into the child as CLAUDE_CODE_OAUTH_TOKEN: an api-key account there would be sent as a login token.
+  if (profile.accountPool.transport === 'process' && accountsOf(profile).some((entry) => entry.type !== 'oauth-token')) {
+    throw new ProfileError('bad_field', `provider profile "${chosen}": accountPool.transport "process" takes only oauth-token accounts; an api-key account cannot be its login token`);
   }
   for (const field of warnings) warn(`provider profile: unknown field ${field} ignored`);
 
