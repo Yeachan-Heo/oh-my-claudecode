@@ -632,9 +632,11 @@ function findWorkerDispatchTarget(
 {
   return teamReadConfig(teamName, cwd).then((config) => {
     if (toWorker === 'leader-fixed') {
-      // A leader started at the state root keeps the relative default. One started elsewhere names the root absolutely, so it does not resolve the mailbox against its own cwd.
+      // The relative default resolves against the leader's own cwd (config.leader_cwd), so it is kept only when that cwd is the
+      // state root's repository root. Any other leader, or a config without leader_cwd, gets the absolute state root.
       const stateRoot = teamStateRoot(cwd, teamName);
-      const startedAtRoot = stateRoot === join(resolvePath(cwd), TeamPaths.root(teamName));
+      const leaderCwd = config?.leader_cwd;
+      const startedAtRoot = leaderCwd !== undefined && stateRoot === join(resolvePath(leaderCwd), TeamPaths.root(teamName));
       return { paneId: config?.leader_pane_id ?? undefined, instructionStateRoot: startedAtRoot ? undefined : stateRoot };
     }
     const recipient = config?.workers.find((worker) => worker.name === toWorker);

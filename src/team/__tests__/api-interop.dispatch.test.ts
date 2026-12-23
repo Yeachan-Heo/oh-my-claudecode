@@ -53,6 +53,7 @@ describe('team api dispatch-aware messaging', () => {
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
   let previousOmcStateDir: string | undefined;
+  let previousPluginRoot: string | undefined;
   const teamName = 'dispatch-team';
 
   beforeEach(async () => {
@@ -62,9 +63,12 @@ describe('team api dispatch-aware messaging', () => {
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
     previousOmcStateDir = process.env.OMC_STATE_DIR;
+    previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
     process.env.HOME = cwd;
     process.env.USERPROFILE = cwd;
     delete process.env.OMC_STATE_DIR;
+    // The leader read command takes the plugin-bridge prefix when this is set; the assertions expect plain `omc`.
+    delete process.env.CLAUDE_PLUGIN_ROOT;
 
     const base = teamStatePath(cwd, teamName);
     await mkdir(join(base, 'tasks'), { recursive: true });
@@ -98,6 +102,8 @@ describe('team api dispatch-aware messaging', () => {
     else process.env.USERPROFILE = previousUserProfile;
     if (previousOmcStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = previousOmcStateDir;
+    if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+    else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
     await rm(cwd, { recursive: true, force: true });
   });
 
