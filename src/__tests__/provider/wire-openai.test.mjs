@@ -1643,6 +1643,17 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       { answer: `- \`\`\`\n  code\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``, content: text(`- \`\`\`\n  code\n\nExample:\n\`\`\`\n${SHIM_CALL}\n\`\`\``), stop: 'end_turn' },
       { answer: `- a\n  - b\n    - \`\`\`\n      ls\n      \`\`\`\n\n${SHIM_CALL}`, content: [...text('- a\n  - b\n    - ```\n      ls\n      ```'), readUse], stop: 'tool_use' },
       { answer: `- a\n  - b\n    - \`\`\`\n      ls\n      \`\`\`\n\n\`\`\`\n${SHIM_CALL}\n\`\`\``, content: text(`- a\n  - b\n    - \`\`\`\n      ls\n      \`\`\`\n\n\`\`\`\n${SHIM_CALL}\n\`\`\``), stop: 'end_turn' },
+      { answer: `- Example:\n\n\t~~~\n\t${SHIM_CALL}\n\t~~~`, content: text(`- Example:\n\n\t~~~\n\t${SHIM_CALL}\n\t~~~`), stop: 'end_turn' },
+      { answer: `- Example:\n\n\t\`\`\`\n\n\t${SHIM_CALL}\n\t\`\`\``, content: text(`- Example:\n\n\t\`\`\`\n\n\t${SHIM_CALL}\n\t\`\`\``), stop: 'end_turn' },
+      { answer: `1.\tExample:\n\n\t~~~\n\t${SHIM_CALL}\n\t~~~`, content: text(`1.\tExample:\n\n\t~~~\n\t${SHIM_CALL}\n\t~~~`), stop: 'end_turn' },
+      { answer: `-\t~~~\n\t${SHIM_CALL}\n\t~~~`, content: text(`-\t~~~\n\t${SHIM_CALL}\n\t~~~`), stop: 'end_turn' },
+      { answer: `>\t~~~\n>\t${SHIM_CALL}\n>\t~~~`, content: text(`>\t~~~\n>\t${SHIM_CALL}\n>\t~~~`), stop: 'end_turn' },
+      { answer: `- a\n\n  ~~~\n  x\n\t~~~\n\n  ${SHIM_CALL}`, content: [...text('- a\n\n  ~~~\n  x\n\t~~~'), readUse], stop: 'tool_use' },
+      { answer: `1. Example:\n   \`\`\`\n${SHIM_CALL}\n   \`\`\``, content: text(`1. Example:\n   \`\`\`\n${SHIM_CALL}\n   \`\`\``), stop: 'end_turn' },
+      { answer: `- Format:\n  ~~~\n${SHIM_CALL}\n  ~~~`, content: text(`- Format:\n  ~~~\n${SHIM_CALL}\n  ~~~`), stop: 'end_turn' },
+      { answer: `- a\n## Format\n  ~~~\n${SHIM_CALL}\n  ~~~`, content: text(`- a\n## Format\n  ~~~\n${SHIM_CALL}\n  ~~~`), stop: 'end_turn' },
+      { answer: `- a\n---\n  ~~~\n${SHIM_CALL}\n  ~~~`, content: text(`- a\n---\n  ~~~\n${SHIM_CALL}\n  ~~~`), stop: 'end_turn' },
+      { answer: `- a\n  \`\`\`\n\n${SHIM_CALL}`, content: text(`- a\n  \`\`\`\n\n${SHIM_CALL}`), stop: 'end_turn' },
     ];
     const fake = await fakeProvider((rec, res, n) => json(res, 200, {
       id: `chatcmpl-q${n}`,
@@ -1680,6 +1691,27 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
       const reply = await post(port, '/v1/messages', shimUser);
       expect(Date.now() - started).toBeLessThan(1000);
       expect(reply.json().content).toEqual([{ type: 'text', text: prose }, readUse]);
+      expect(reply.json().stop_reason).toBe('tool_use');
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim: containers nested deeper than 32 are text, so 5000 list markers and 20 000 blank lines are read in time', async () => {
+    const markers = '- '.repeat(5000).trim();
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'chatcmpl-depth',
+      choices: [{ message: { role: 'assistant', content: `${markers}${'\n'.repeat(20000)}${SHIM_CALL}` }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+    const c = newCase('shim-depth', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const started = Date.now();
+      const reply = await post(port, '/v1/messages', shimUser);
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(reply.json().content).toEqual([{ type: 'text', text: markers }, expect.objectContaining({ type: 'tool_use', name: 'Read', input: { file_path: '/a' } })]);
       expect(reply.json().stop_reason).toBe('tool_use');
     } finally {
       await c.stop();

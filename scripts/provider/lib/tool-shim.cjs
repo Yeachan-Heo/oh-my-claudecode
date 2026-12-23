@@ -73,23 +73,37 @@ function readCall(text, open) {
 // the open paragraph (a lazy line). A fence is a run of at least three backticks or tildes indented at most 3 columns
 // from its container's content; a backtick fence's info string has no backtick. It closes with a run of the same
 // character, at least as long, indented at most 3 columns. A fence ends with its container: the first line that leaves
-// a blockquote or a list item ends a fence inside it. A list marker may have any indentation inside a container and
+// a blockquote ends a fence inside it; a fence in a list item is also read to its closing run (see readCode). A list
+// marker may have any indentation inside a container and
 // at most 3 columns at the top level; an indented line of 4 columns or more that is not a list item is not a fence. A
 // span is a backtick run closed by the next run of the same length in its paragraph; a run with no such closer is text.
-const BLOCKQUOTE = /^[ \t]*>/;
-const LIST_ITEM = /^([ \t]*)([-+*]|\d{1,9}[.)])( *)/;
-const FENCE_OPEN = /^[ \t]*(`{3,}|~{3,})([^\n]*)$/;
-const FENCE_CLOSE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
+// Lines are read after expandTabs, so the patterns see spaces only. A line that starts an ATX heading or a thematic break
+// is not a lazy continuation. At most MAX_DEPTH containers are open; a marker deeper than that is text. A fence inside a
+// list item is read in two ways (see readCode): it ends with the item, or it ends only at its closing run. A call inside
+// code in either way is quoted.
+const MAX_DEPTH = 32;
+const BLOCKQUOTE = /^ *>/;
+const LIST_ITEM = /^( *)([-+*]|\d{1,9}[.)])( *)/;
+const FENCE_OPEN = /^ *(`{3,}|~{3,})([^\n]*)$/;
+const FENCE_CLOSE = /^ *(`{3,}|~{3,}) *$/;
+const ATX_HEADING = /^ {0,3}#{1,6}(?: |$)/;
+const THEMATIC_BREAK = /^ {0,3}([-*_])(?: *\1){2,} *$/;
 
-// The width of the leading spaces and tabs of s, a tab reaching the next multiple of 4.
-function indent(s) {
-  let width = 0;
-  for (const ch of s) {
-    if (ch === ' ') width += 1;
-    else if (ch === '\t') width += 4 - (width % 4);
-    else break;
+// The number of leading spaces of s.
+const indent = (s) => /^ */.exec(s)[0].length;
+
+// The line with each tab replaced by the spaces up to the next multiple of 4 columns, so that a column is an index into
+// the line. Columns count characters, the unit of the indexes.
+function expandTabs(line) {
+  if (!line.includes('\t')) return line;
+  let out = '';
+  let from = 0;
+  for (let tab = line.indexOf('\t'); tab !== -1; tab = line.indexOf('\t', from)) {
+    out += line.slice(from, tab);
+    out += ' '.repeat(4 - (out.length % 4));
+    from = tab + 1;
   }
-  return width;
+  return out + line.slice(from);
 }
 
 // The length of the blockquote marker that starts rest (at most 3 columns of indentation, and one optional space after
@@ -111,7 +125,8 @@ function listItem(rest, nested) {
 
 // True when rest starts a block that cannot be a lazy continuation of a paragraph.
 function startsBlock(rest) {
-  return quoteLen(rest) !== -1 || listItem(rest, true) !== null || fenceOpen(rest) !== null;
+  return quoteLen(rest) !== -1 || listItem(rest, true) !== null || fenceOpen(rest) !== null
+    || ATX_HEADING.test(rest) || THEMATIC_BREAK.test(rest);
 }
 
 // The fence that rest opens, or null.
@@ -149,6 +164,7 @@ function continued(line, stack) {
 // Pushes the containers that open at pos on the line and returns the index where the rest of the line begins.
 function openNew(line, pos, stack) {
   for (;;) {
+    if (stack.length >= MAX_DEPTH) return pos;
     const rest = line.slice(pos);
     const quote = quoteLen(rest);
     if (quote !== -1) {
@@ -184,9 +200,16 @@ function spanRanges(text, from, to, out) {
   }
 }
 
-// The code of a text as [start, end) ranges in order: the fenced blocks, from the opening line through the closing line
-// (or to the line that leaves the fence's container, or to the end of the text), and the code spans of each paragraph.
+// The code of a text as [start, end) ranges, in both readings (see readCode), in no particular order.
 function codeRanges(text) {
+  return [...readCode(text, false), ...readCode(text, true)];
+}
+
+// The code of a text in one reading, as [start, end) ranges in order: the fenced blocks, from the opening line through the
+// closing line (or to the line that leaves the fence's container, or to the end of the text), and the code spans of each
+// paragraph. Strict: a fence ends with its container. Lenient: a fence that opens in a list item ignores the containers
+// until a line whose text from the item's content column closes it; with no such line it runs to the end of the text.
+function readCode(text, lenient) {
   const ranges = [];
   const stack = [];
   let fence = null;
@@ -199,7 +222,14 @@ function codeRanges(text) {
   for (const raw of text.split('\n')) {
     const lineStart = start;
     start += raw.length + 1;
-    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    const line = expandTabs(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
+    if (fence?.col !== undefined) {
+      if (fenceCloses(line.slice(fence.col), fence)) {
+        ranges.push([fence.start, start]);
+        fence = null;
+      }
+      continue;
+    }
     const { matched, pos: kept } = continued(line, stack);
     if (fence) {
       if (matched === stack.length) {
@@ -232,7 +262,8 @@ function codeRanges(text) {
     const opened = fenceOpen(rest);
     if (opened) {
       endPara(lineStart);
-      fence = { ...opened, start: lineStart };
+      const item = lenient ? stack.findLast((container) => !container.quote) : undefined;
+      fence = { ...opened, start: lineStart, col: item?.col };
       continue;
     }
     if (para === -1) para = lineStart;
