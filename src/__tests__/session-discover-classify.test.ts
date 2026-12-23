@@ -111,6 +111,14 @@ describe.skipIf(process.platform === 'win32')('rewritableVerdicts', () => {
     expect(rewritableVerdicts([call('git status', 4000)])).toBeNull();
   });
 
+  it('returns null when rtk is not on PATH and every command was skipped before rtk was asked', () => {
+    const empty = join(root, 'empty');
+    mkdirSync(empty, { recursive: true });
+    process.env.PATH = empty;
+    // A secret placeholder keeps the command away from rtk, so no answer of rtk is ever seen; only the probe can tell a missing rtk.
+    expect(rewritableVerdicts([call('curl -H {{omc-secret:TOKEN}} https://example.test', 4000)])).toBeNull();
+  });
+
   it('returns an empty map when every command already starts with rtk', () => {
     expect(rewritableVerdicts([call('rtk git log', 300)])).toEqual(new Map());
     expect(rtkLog()).toEqual([]);

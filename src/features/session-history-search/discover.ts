@@ -88,6 +88,7 @@ export function rewritableVerdicts(calls: ReadonlyArray<{ command: string; resul
     .sort(([a, weightA], [b, weightB]) => weightB - weightA || (a < b ? -1 : 1))
     .slice(0, CLASSIFY_LIMIT);
   const verdicts = new Map<string, boolean | null>();
+  let asked = false;
   let probed = false;
   for (const [command] of heaviest) {
     // The hook never sends a command with a secret placeholder to rtk, so rtk does not rewrite it.
@@ -96,6 +97,7 @@ export function rewritableVerdicts(calls: ReadonlyArray<{ command: string; resul
       continue;
     }
     const { code, rewritten } = classifyWithRtk(command);
+    asked = true;
     // The probe runs once, after the first missing answer, so a run where rtk answers never spends a call on it.
     if (code === null && !probed) {
       probed = true;
@@ -103,6 +105,8 @@ export function rewritableVerdicts(calls: ReadonlyArray<{ command: string; resul
     }
     verdicts.set(command, code === null || !RTK_ANSWER_CODES.has(code) ? null : isRewrite(command, code, rewritten));
   }
+  // When every command was skipped before rtk was asked, the probe is the only way to tell a missing rtk from a skipped run.
+  if (!asked && heaviest.length > 0 && classifyWithRtk(PROBE_COMMAND).code === null) return null;
   return verdicts;
 }
 
