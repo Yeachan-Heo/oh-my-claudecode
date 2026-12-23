@@ -1,7 +1,7 @@
 /**
  * The PostToolUse and the PostToolUseFailure hook run as processes with a stored secret: the value sits in the command and in the error
  * of a call, and nothing under the sandbox HOME keeps it (the state files, the shell history, the registry). The store is the only file
- * that holds the value.
+ * that holds the value. Each opt-in switch that writes call text gets its own case, so a sink that loses its masking fails its case.
  */
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -37,8 +37,15 @@ function filesHoldingValue(): string[] {
   return filesUnder(home).filter((file) => !file.startsWith(storeDir) && readFileSync(file, 'utf8').includes(VALUE));
 }
 
-// One hook process on the payload, with the sandbox HOME, the secrets group on and the Jev registry point on.
-function runHook(script: string, payload: Record<string, unknown>): string {
+// The text of the files under the sandbox HOME that match, joined. A case expects its sink file to exist.
+function textOfFiles(match: (file: string) => boolean): string {
+  const files = filesUnder(home).filter(match);
+  expect(files.length).toBeGreaterThan(0);
+  return files.map((file) => readFileSync(file, 'utf8')).join('\n');
+}
+
+// One hook process on the payload, with the sandbox HOME, the secrets group on, the Jev registry point on and the opt-in switches of `env`.
+function runHook(script: string, payload: Record<string, unknown>, env: Record<string, string> = {}): string {
   return execFileSync('node', [script], {
     cwd: home,
     input: JSON.stringify({ session_id: 'sess-process', cwd: home, ...payload }),
@@ -55,6 +62,7 @@ function runHook(script: string, payload: Record<string, unknown>): string {
       OMC_ENABLE_TOOLS: 'secrets',
       OMC_JEV: 'compaction:active',
       OMC_JEV_ENDPOINT: 'http://127.0.0.1:1',
+      ...env,
     },
     timeout: 20_000,
   });
@@ -99,8 +107,80 @@ describe('the hooks as processes with a stored secret', () => {
   });
 
   it('says in the guidance that the secret store cannot be read, and masks nothing', () => {
-    writeFileSync(join(home, 'omc', 'secrets', 'store.json'), '{ not json');
+    const storeFile = join(home, 'omc', 'secrets', 'store.json');
+    // beforeEach wrote the store through setSecret into OMC_HOME/secrets: the hooks read that same file.
+    expect(readFileSync(storeFile, 'utf8')).toContain(VALUE);
+    writeFileSync(storeFile, '{ not json');
+    expect(() => store.loadEntries(join(home, 'omc', 'secrets'))).toThrow('secret store is not valid JSON');
     const out = runHook(FAILURE, { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'ls' }, error: 'boom' });
     expect(out).toContain('the secret store cannot be read');
+  });
+
+  it('OMC_SHELL_CHECKS: keeps the value out of errors.jsonl when the result of a shell call carries it', () => {
+    runHook(POST, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: `git status ${VALUE}` },
+      tool_response: { stdout: '', stderr: `spawn ENAMETOOLONG ${VALUE}`, interrupted: false, isImage: false },
+    }, { OMC_SHELL_CHECKS: '1' });
+    expect(textOfFiles((file) => file.endsWith('errors.jsonl'))).toContain('spawn ENAMETOOLONG [REDACTED]');
+    expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it('OMC_SHELL_CHECKS: keeps the value out of errors.jsonl when the error of a shell call carries it', () => {
+    runHook(FAILURE, {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: `echo ${VALUE}` },
+      error: `spawn ENAMETOOLONG ${VALUE}`,
+    }, { OMC_SHELL_CHECKS: '1' });
+    expect(textOfFiles((file) => file.endsWith('errors.jsonl'))).toContain('spawn ENAMETOOLONG [REDACTED]');
+    expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it('OMC_TOOL_ERROR_TRACE: keeps the value out of the session trace when the error of a call carries it', () => {
+    runHook(FAILURE, {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: 'ls' },
+      error: `auth failed for ${VALUE}`,
+    }, { OMC_TOOL_ERROR_TRACE: '1' });
+    expect(textOfFiles((file) => readFileSync(file, 'utf8').includes('"tool_error"'))).toContain('auth failed for [REDACTED]');
+    expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it('OMC_PROBE_TOOL_RESPONSE: keeps the value out of the probe file when the result of a call carries it', () => {
+    const probe = join(home, 'probe.jsonl');
+    runHook(POST, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: `echo ${VALUE}` },
+      tool_response: { stdout: `committed ${VALUE}`, stderr: '', interrupted: false, isImage: false },
+    }, { OMC_PROBE_TOOL_RESPONSE: probe });
+    expect(readFileSync(probe, 'utf8')).toContain('committed [REDACTED]');
+    expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it('OMC_TDD_GUARD: keeps the value out of the stored command of a test run in the background', () => {
+    runHook(POST, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: `npx vitest run ${VALUE}`, run_in_background: true },
+      tool_response: `Command running in background with ID: bg-5874h. Output is being written to: ${join(home, 'bg-5874h.output')}`,
+    }, { OMC_TDD_GUARD: '1' });
+    expect(textOfFiles((file) => file.endsWith('tdd-guard.json'))).toContain('"command": "npx vitest run [REDACTED]"');
+    expect(filesHoldingValue()).toEqual([]);
+  });
+
+  it('OMC_PLAN_REMINDER: keeps the value out of the plan pointer when the plan file of the call carries it', () => {
+    const plan = join(home, `plan-${VALUE}.md`);
+    runHook(POST, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'ExitPlanMode',
+      tool_input: { planFilePath: plan },
+      tool_response: { filePath: plan },
+    }, { OMC_PLAN_REMINDER: '1' });
+    expect(textOfFiles((file) => file.endsWith('plan-pointer.jsonl'))).toContain('plan-[REDACTED].md');
+    expect(filesHoldingValue()).toEqual([]);
   });
 });
