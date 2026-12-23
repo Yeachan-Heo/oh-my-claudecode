@@ -335,7 +335,9 @@ function stateDirOf(root) {
 function isOwnWorktree(root, worktree) {
   if (worktree === root) return true;
   const common = gitOptional(worktree, ['rev-parse', '--git-common-dir']);
-  return common !== null && resolve(worktree, common.replace(/\n$/, '')) === commonDirOf(root);
+  // git cannot tell where a worktree of a moved repository keeps its common directory, so the worktree stays listed while its config exists.
+  if (common === null) return existsSync(configOf(worktree));
+  return realpathSync(resolve(worktree, common.replace(/\n$/, ''))) === realpathSync(commonDirOf(root));
 }
 
 // The hooks, the SSH wrapper and the locator are shared by every worktree of the repository, so they live in the git common
@@ -454,7 +456,7 @@ export function installChangeWindow(root, config) {
       NODE: process.execPath,
       ENTRY: entry,
       HOOK: name,
-      PREVIOUS: previousHooksDirFor(root, locator),
+      PREVIOUS: resolve(root, previousHooksDirFor(root, locator)),
     });
   }
   git(root, ['config', '--local', 'core.hooksPath', hooksDir]);
@@ -491,7 +493,7 @@ function syncSshWiring(root, locator, entry) {
  */
 export function uninstallChangeWindow(root) {
   const locator = readLocator(root);
-  if (locator === null) return { installed: false, remaining: [], left: [] };
+  if (locator === null) return { installed: false, remaining: [], left: [], restored: false };
   const installed = locator.worktrees.includes(root);
   rmSync(configOf(root), { force: true });
   locator.worktrees = locator.worktrees.filter((worktree) => worktree !== root && existsSync(configOf(worktree)) && isOwnWorktree(root, worktree));
@@ -499,7 +501,7 @@ export function uninstallChangeWindow(root) {
     adoptUserWiring(root, locator);
     syncSshWiring(root, locator, scriptPath(ENTRY_NAME));
     atomicWriteFileSync(locatorOf(root), `${JSON.stringify(locator, null, 2)}\n`);
-    return { installed, remaining: [...locator.worktrees], left: [] };
+    return { installed, remaining: [...locator.worktrees], left: [], restored: false };
   }
   const left = [];
   if (!restoreWindowConfig(root, 'core.hooksPath', locator.hooksPath)) left.push('core.hooksPath');
@@ -507,7 +509,7 @@ export function uninstallChangeWindow(root) {
     left.push('core.sshCommand');
   }
   rmSync(wiringDirOf(root), { recursive: true, force: true });
-  return { installed, remaining: [], left };
+  return { installed, remaining: [], left, restored: true };
 }
 
 function wrapperIsIntact(path, entry) {
@@ -647,15 +649,18 @@ function commitLanded(root, entry) {
 }
 
 // A push is landed when the remote-tracking ref of each branch it sent holds the commit it sent. The target is the remote and the
-// remote ref of the pre-push line. A push that is not a fast forward, or whose replaced sha is not known locally, lands only when that ref holds the sent commit. A push
+// remote ref of the pre-push line. A push that is not a fast forward, or whose replaced sha is not known locally, lands only when that ref holds
+// the sent commit and did not hold it when the push was refused. A push
 // without a known target (the SSH route, a tag) and a push with a deletion stay pending.
 function pushLanded(root, entry) {
   if (!entry.remote || entry.pushes.length === 0) return false;
-  return entry.pushes.every(({ ref, sha, remoteSha }) => {
+  return entry.pushes.every(({ ref, sha, remoteSha, trackedSha }) => {
     if (ZERO_OID.test(sha) || !ref.startsWith('refs/heads/')) return false;
     const tracking = `refs/remotes/${entry.remote}/${ref.slice('refs/heads/'.length)}`;
     if (!isFastForward(root, remoteSha, sha)) {
-      return gitOptional(root, ['rev-parse', '-q', '--verify', tracking])?.trim() === sha;
+      // The ref held the sent sha when the push was refused: that says nothing about this push, so the entry waits for resolve.
+      if (trackedSha === sha) return false;
+      return trackedShaOf(root, entry.remote, ref) === sha;
     }
     const holders = gitOptional(root, ['for-each-ref', '--contains', sha, '--format=%(refname)', tracking]);
     return holders !== null && holders.split('\n').includes(tracking);
@@ -791,8 +796,15 @@ function pushIdentity(root, target, input) {
     // An address is hashed without its credentials, and the ledger keeps neither the address nor a secret.
     diffSha256: digest(`${remote ?? withoutCredentials(target)}\n${input}`),
     remote,
-    pushes,
+    pushes: pushes.map((push) => ({ ...push, trackedSha: trackedShaOf(root, remote, push.ref) })),
   };
+}
+
+// The sha that the remote-tracking ref of a pushed branch holds, or null. A refused push keeps it, so that reconcile can tell whether
+// the ref already held the sent commit before the push.
+function trackedShaOf(root, remote, ref) {
+  if (remote === null || !ref.startsWith('refs/heads/')) return null;
+  return gitOptional(root, ['rev-parse', '-q', '--verify', `refs/remotes/${remote}/${ref.slice('refs/heads/'.length)}`])?.trim() ?? null;
 }
 
 // The name of a configured remote, or null: a push to an address names no remote.

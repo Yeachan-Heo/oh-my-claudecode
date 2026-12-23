@@ -60,10 +60,11 @@ export function changeWindowInstall({ cwd, windows = [], tz, mode, out = console
 
 export function changeWindowUninstall({ cwd, out = console.log }: ChangeWindowCommonOptions): number {
   try {
-    const { installed, remaining, left } = uninstallChangeWindow(repoRoot(cwd)) as {
+    const { installed, remaining, left, restored } = uninstallChangeWindow(repoRoot(cwd)) as {
       installed: boolean;
       remaining: string[];
       left: string[];
+      restored: boolean;
     };
     if (remaining.length > 0) {
       const here = installed ? "uninstalled in this worktree" : "not installed in this worktree";
@@ -74,7 +75,8 @@ export function changeWindowUninstall({ cwd, out = console.log }: ChangeWindowCo
       out(`change window uninstalled; ${left.join(" and ")} was changed after the install and is not restored`);
       return 0;
     }
-    out(installed ? "change window uninstalled; the previous git hook settings are restored" : "change window is not installed");
+    // A copy that was never installed still holds the wiring of its original: it is removed here, so the settings are restored.
+    out(installed || restored ? "change window uninstalled; the previous git hook settings are restored" : "change window is not installed");
     return 0;
   } catch (error) {
     return failure(out, "uninstall", error);
