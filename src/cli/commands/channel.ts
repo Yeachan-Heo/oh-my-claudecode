@@ -94,7 +94,9 @@ function spawnClaude(args: string[]): ReturnType<typeof spawnSync> {
  */
 function cmdArgument(arg: string): string {
   if (/[\0\r\n%]/.test(arg)) {
-    throw new Error('an argument has a line break, a NUL or a % sign, which claude.cmd cannot receive through cmd.exe');
+    throw new Error(
+      `an argument ${JSON.stringify(arg)} has a line break, a NUL or a % sign, which claude.cmd cannot receive through cmd.exe`,
+    );
   }
   if (/\\"/.test(arg)) {
     throw new Error('an argument has a backslash before a quote, which claude.cmd cannot receive through cmd.exe');

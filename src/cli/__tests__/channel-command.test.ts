@@ -118,6 +118,20 @@ describe('omc channel', () => {
       expect(process.exitCode).toBe(0);
     });
 
+    it('names the path holding a % sign in the refusal', async () => {
+      process.env.OMC_CHANNEL = '1';
+      // The MCP config is written under OMC_STATE_DIR, so its path holds the % sign.
+      process.env.OMC_STATE_DIR = join(dir, 'state-90%');
+      process.env.PATH = join(dir, 'empty');
+      await launchOnWindows([]);
+
+      expect(process.exitCode).toBe(1);
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringMatching(/^Cannot start claude: an argument ".*state-90%.*mcp-config.json" has a line break/),
+      );
+      expect(() => readFileSync(argvFile)).toThrow();
+    });
+
     it('starts claude through cmd.exe, which looks it up on PATH', async () => {
       process.env.OMC_CHANNEL = '1';
       process.env.PATH = join(dir, 'empty');
