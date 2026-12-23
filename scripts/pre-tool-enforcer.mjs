@@ -3345,17 +3345,29 @@ function fileEditTargets(toolName, data, directory) {
   return targets.filter((target) => typeof target === 'string' && target !== '/dev' && !PSEUDO_DEVICE.test(target));
 }
 
+// The directory of the tracker's agent state (subagent-tracking-state.json), which the liveness of a claim owner reads. The tracker writes that
+// state under getOmcRoot of the directory it runs in, so the liveness reads it under the same call (the plugin's dist, as the tracker's writes do).
+async function trackerStateDirOf(directory, stateDir) {
+  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+  if (!pluginRoot) return stateDir;
+  try {
+    const mod = await import(pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href);
+    return join(mod.getOmcRoot(directory), 'state');
+  } catch { return stateDir; }
+}
+
 async function evaluateFileEditClaim(toolName, data, directory, stateDir) {
   if (!fileLocksOn(process.env)) return null;
   const targets = fileEditTargets(toolName, data, directory);
   if (targets.length === 0) return null;
+  const trackerStateDir = await trackerStateDirOf(directory, stateDir);
   try {
     const rawAgent = data.agent_id ?? data.agentId;
     const agentId = typeof rawAgent === 'string' && rawAgent !== '' ? rawAgent : 'main';
     const sessionId = String(data.session_id || data.sessionId || '');
     const taken = []; // the new claims and takeovers of this call; a renewal was taken by an earlier call
     for (const target of targets) {
-      const claim = claimFile({ stateDir, filePath: target, agentId, sessionId, tool: toolName, env: process.env });
+      const claim = claimFile({ stateDir, trackerStateDir, filePath: target, agentId, sessionId, tool: toolName, env: process.env });
       if (claim.status === 'held_by_other') {
         for (const earlier of taken) unclaimFile({ stateDir, filePath: earlier, agentId, sessionId });
         const holder = claim.record;

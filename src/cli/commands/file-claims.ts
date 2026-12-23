@@ -6,7 +6,7 @@
 
 import { join, resolve } from 'path';
 import { Command } from 'commander';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { listFileClaims, releaseFileClaim } from '../../../scripts/lib/file-edit-claims.mjs';
 
@@ -22,14 +22,20 @@ interface FileClaim {
   live: boolean;
 }
 
-function stateDirOf(directory: string): string {
+/** The claims live under the state root the hook uses (the git toplevel, as resolveOmcStateRoot), not under the directory the command runs in. */
+function claimStateDirOf(directory: string): string {
+  return join(getOmcRoot(resolveToWorktreeRoot(directory)), 'state');
+}
+
+/** The tracker writes the agent state under the state root of the directory it runs in; the liveness of a claim owner reads it there. */
+function trackerStateDirOf(directory: string): string {
   return join(getOmcRoot(directory), 'state');
 }
 
 /** Runs `omc locks list`: one line per claim. Returns the exit code. */
 export function listLocks(options: LocksOptions = {}): number {
   const directory = resolve(options.directory ?? process.cwd());
-  const claims = listFileClaims({ stateDir: stateDirOf(directory) }) as FileClaim[];
+  const claims = listFileClaims({ stateDir: claimStateDirOf(directory), trackerStateDir: trackerStateDirOf(directory) }) as FileClaim[];
   if (claims.length === 0) {
     console.log('no file claims');
     return 0;
@@ -50,7 +56,7 @@ export interface ReleaseLockOptions extends LocksOptions {
 export function releaseLock(filePath: string, options: ReleaseLockOptions = {}): number {
   const directory = resolve(options.directory ?? process.cwd());
   const target = resolve(directory, filePath);
-  const result = releaseFileClaim({ stateDir: stateDirOf(directory), filePath: target, force: options.force === true }) as {
+  const result = releaseFileClaim({ stateDir: claimStateDirOf(directory), trackerStateDir: trackerStateDirOf(directory), filePath: target, force: options.force === true }) as {
     status: 'released' | 'absent' | 'refused' | 'unavailable';
     record: FileClaim | null;
   };

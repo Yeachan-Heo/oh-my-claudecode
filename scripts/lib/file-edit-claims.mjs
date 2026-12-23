@@ -86,9 +86,9 @@ function runningAgents(stateDir, sessionId) {
 }
 
 /** A claim is live while its lease is fresh, and an agent owner also still runs. The main thread needs only the lease. */
-export function fileClaimIsLive(record, { stateDir, now = Date.now() }) {
+export function fileClaimIsLive(record, { stateDir, trackerStateDir = stateDir, now = Date.now() }) {
   if (now - record.renewed_at >= record.lease_ms) return false;
-  return record.owner.agent_id === MAIN || runningAgents(stateDir, record.owner.session_id).has(record.owner.agent_id);
+  return record.owner.agent_id === MAIN || runningAgents(trackerStateDir, record.owner.session_id).has(record.owner.agent_id);
 }
 
 function sameOwner(a, b) {
@@ -114,14 +114,14 @@ function appendIncident(stateDir, row) {
  * previous owner was no longer live; an incident row is written), "held_by_other" (record is the live holder), or
  * "unavailable" (the record lock was not obtained within OMC_FILE_LOCK_WAIT_MS).
  */
-export function claimFile({ stateDir, filePath, agentId, sessionId, tool, env = process.env, now = Date.now() }) {
+export function claimFile({ stateDir, trackerStateDir, filePath, agentId, sessionId, tool, env = process.env, now = Date.now() }) {
   const path = realClaimPath(filePath);
   const recordPath = fileClaimPath(stateDir, path);
   const owner = { agent_id: agentId, session_id: sessionId ?? null };
   const outcome = withClaimLock(recordPath, waitMsOf(env), () => {
     const current = readClaim(recordPath);
     if (current && !sameOwner(current.owner, owner)) {
-      if (fileClaimIsLive(current, { stateDir, now })) return { status: 'held_by_other', record: current };
+      if (fileClaimIsLive(current, { stateDir, trackerStateDir, now })) return { status: 'held_by_other', record: current };
       const record = { schema: FILE_CLAIM_SCHEMA, path, owner, tool, claimed_at: now, renewed_at: now, lease_ms: leaseMsOf(env) };
       writeClaim(recordPath, record);
       appendIncident(stateDir, {
@@ -186,12 +186,12 @@ export function unclaimFile({ stateDir, filePath, agentId, sessionId }) {
  * Operator release by path. A live owner is refused unless `force` is set; the record is removed only here, never taken
  * over silently. Returns { status: "released" | "refused" | "absent" | "unavailable", record }.
  */
-export function releaseFileClaim({ stateDir, filePath, force = false, env = process.env, now = Date.now() }) {
+export function releaseFileClaim({ stateDir, trackerStateDir, filePath, force = false, env = process.env, now = Date.now() }) {
   const recordPath = fileClaimPath(stateDir, filePath);
   const outcome = withClaimLock(recordPath, waitMsOf(env), () => {
     const current = readClaim(recordPath);
     if (!current) return { status: 'absent', record: null };
-    if (!force && fileClaimIsLive(current, { stateDir, now })) return { status: 'refused', record: current };
+    if (!force && fileClaimIsLive(current, { stateDir, trackerStateDir, now })) return { status: 'refused', record: current };
     unlinkSync(recordPath);
     return { status: 'released', record: current };
   });
@@ -199,12 +199,12 @@ export function releaseFileClaim({ stateDir, filePath, force = false, env = proc
 }
 
 /** Every readable claim record, with `live` set from fileClaimIsLive. */
-export function listFileClaims({ stateDir, now = Date.now() }) {
+export function listFileClaims({ stateDir, trackerStateDir, now = Date.now() }) {
   const dir = join(stateDir, CLAIMS_DIR);
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
     .filter((name) => name.endsWith('.json'))
     .map((name) => readClaim(join(dir, name)))
     .filter((record) => record !== null)
-    .map((record) => ({ ...record, live: fileClaimIsLive(record, { stateDir, now }) }));
+    .map((record) => ({ ...record, live: fileClaimIsLive(record, { stateDir, trackerStateDir, now }) }));
 }

@@ -316,6 +316,21 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(claimCount()).toBe(1);
   });
 
+  it('reads the liveness of agents from the tracker state of a session run in a subdirectory of a git repository', () => {
+    spawnSync('git', ['init', '-q'], { cwd: project });
+    const sub = join(project, 'packages', 'a');
+    const subSession = join(sub, '.omc', 'state', 'sessions', 's1');
+    mkdirSync(subSession, { recursive: true });
+    const started_at = new Date().toISOString();
+    writeFileSync(join(subSession, 'subagent-tracking-state.json'), JSON.stringify({ agents: [
+      { agent_id: 'a1', agent_type: 'executor', status: 'running', started_at },
+      { agent_id: 'a2', agent_type: 'executor', status: 'running', started_at },
+    ] }));
+    const edit = (agent) => hook({ tool_name: 'Edit', agent_id: agent, session_id: 's1', cwd: sub, tool_input: { file_path: file('src/x.ts'), old_string: 'a', new_string: 'b' } }, PLUGIN);
+    expect(decisionOf(edit('a1'))).toBeNull();
+    expect(decisionOf(edit('a2'))).toBe('deny');
+  });
+
   it('claims the file a chmod names, not its mode operand, so two agents on different files do not block each other', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `chmod +x ${file('src/a.sh')}` } }))).toBeNull();
@@ -415,6 +430,16 @@ describe('omc locks', () => {
     expect(releaseLock(file('src/x.ts'), { directory: project })).toBe(1);
     expect(claimCount()).toBe(1);
     expect(releaseLock(file('src/x.ts'), { directory: project, force: true })).toBe(0);
+    expect(claimCount()).toBe(0);
+  });
+
+  it('releases a claim from a subdirectory of a git repository, where the hook keeps the claims', () => {
+    spawnSync('git', ['init', '-q'], { cwd: project });
+    trackerState('s1', {});
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'main', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    const sub = join(project, 'packages', 'a');
+    mkdirSync(sub, { recursive: true });
+    expect(releaseLock(file('src/x.ts'), { directory: sub, force: true })).toBe(0);
     expect(claimCount()).toBe(0);
   });
 
