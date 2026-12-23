@@ -260,11 +260,15 @@ export async function startDiscordVoice(
   /** guild id -> user id -> voice channel id, from VOICE_STATE_UPDATE. */
   const voiceStates = new Map<string, Map<string, string>>();
   /** guild id -> the join in flight for it: its channel, and the promise the next join for the guild waits on. */
-  const pendingJoins = new Map<string, { channelId: string; done: Promise<void> }>();
+  const pendingJoins = new Map<string, { channelId: string; epoch: number; done: Promise<void> }>();
   /** guild id -> how many times /vc leave or stop came for it. A join requested under an older count is cancelled. */
   const guildEpoch = new Map<string, number>();
   /** Recognitions run one at a time, in the order the utterances ended. */
   let recognitions: Promise<void> = Promise.resolve();
+  /** Utterances queued for recognition or being recognised: the lines stop drops if it comes first. */
+  let unsaved = 0;
+  /** Meetings whose end is queued behind their recognitions. stop ends them at once. */
+  const closingMeetings = new Set<string>();
   let botUserId: string | null = null;
   let applicationId: string | null = null;
   let connectionSeq = 0;
@@ -312,11 +316,19 @@ export async function startDiscordVoice(
   }
 
   function queueRecognition(meetingId: string, speaker: string, pcm: Buffer, startedAt: Date): void {
-    enqueue(() => recognise(meetingId, speaker, pcm, startedAt));
+    unsaved += 1;
+    enqueue(async () => {
+      try {
+        await recognise(meetingId, speaker, pcm, startedAt);
+      } finally {
+        unsaved -= 1;
+      }
+    });
   }
 
   /** Writes the end marker of a meeting. A failure is logged: the meeting then stays open, as before. */
   function endMeeting(meetingId: string): void {
+    closingMeetings.delete(meetingId);
     try {
       markEnded(meetingId);
     } catch (error) {
@@ -386,7 +398,7 @@ export async function startDiscordVoice(
       () => undefined,
       () => undefined,
     );
-    pendingJoins.set(guildId, { channelId, done });
+    pendingJoins.set(guildId, { channelId, epoch, done });
     void done.then(() => {
       if (pendingJoins.get(guildId)?.done === done) pendingJoins.delete(guildId);
     });
@@ -397,7 +409,15 @@ export async function startDiscordVoice(
     return guildEpoch.get(guildId) ?? 0;
   }
 
+  /** True when a join of this channel is in flight and no leave or stop has cancelled it since. */
+  function joinPending(guildId: string, channelId: string): boolean {
+    const pending = pendingJoins.get(guildId);
+    return pending !== undefined && pending.channelId === channelId && pending.epoch === epochOf(guildId);
+  }
+
   async function joinConnection(guildId: string, channelId: string, epoch: number): Promise<JoinResult> {
+    // A join cancelled while it waited its turn never reaches the library: it would enter the channel for nothing.
+    if (epochOf(guildId) !== epoch) return { status: 'refused', reason: 'cancelled' };
     dropConnection(guildId);
     try {
       const conn = await libs.voice.join({
@@ -440,8 +460,12 @@ export async function startDiscordVoice(
       deps.log(`discord voice connection in guild ${guildId} was already gone: ${error instanceof Error ? error.message : String(error)}`);
     }
     // The meeting ends after the recognitions queued so far have written their lines, so the last line is not refused.
-    if (endNow) endMeeting(entry.meetingId);
-    else enqueue(() => endMeeting(entry.meetingId));
+    if (endNow) {
+      endMeeting(entry.meetingId);
+    } else {
+      closingMeetings.add(entry.meetingId);
+      enqueue(() => endMeeting(entry.meetingId));
+    }
   }
 
   /** Drops the guild's connection, if it holds one. */
@@ -526,7 +550,7 @@ export async function startDiscordVoice(
       channelId !== previous &&
       allowed.has(channelId) &&
       connections.get(guildId)?.channelId !== channelId &&
-      pendingJoins.get(guildId)?.channelId !== channelId
+      !joinPending(guildId, channelId)
     ) {
       void joinChannel(guildId, channelId);
     }
@@ -574,11 +598,14 @@ export async function startDiscordVoice(
     leaveChannel,
     meetingId: (guildId) => connections.get(guildId)?.meetingId ?? null,
     connections: () => [...connections].map(([guildId, entry]) => ({ guildId, channelId: entry.channelId })),
-    // Shutdown does not wait: the meetings are marked ended at once, and a line still being recognised is refused and logged.
+    // Shutdown does not wait: the meetings are marked ended at once, and the lines not yet recognised are dropped and counted in the log.
     stop: () => {
       try {
         for (const guildId of [...pendingJoins.keys()]) cancelJoins(guildId);
         for (const [guildId, entry] of [...connections]) destroyConnection(guildId, entry, true);
+        for (const meetingId of [...closingMeetings]) endMeeting(meetingId);
+        // Logged here, before the process exits: a recognition still running then never writes its line.
+        if (unsaved > 0) deps.log(`discord voice stopped with ${unsaved} utterance(s) not yet written; they are dropped`);
       } finally {
         shard.destroy();
       }

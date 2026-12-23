@@ -762,6 +762,7 @@ describe('Discord voice channel open utterances at a close', () => {
     session?.leaveChannel(GUILD);
     // The library ends the stream after the connection is destroyed: that late end must not queue a second recognition.
     conn.listeners.get(ALICE)?.onEnd();
+    expect(h.decoders[0].destroyed).toBe(1);
     await vi.waitFor(() => expect(isEnded(id)).toBe(true));
     expect(readUtterances(id)).toEqual([expect.objectContaining({ speaker: ALICE, text: 'hello' })]);
     expect(h.wavs).toHaveLength(1);
@@ -850,6 +851,32 @@ describe('Discord voice channel stop', () => {
     expect(isEnded(id)).toBe(true);
     await vi.waitFor(() => expect(h.logs.some((line) => line.includes('has ended'))).toBe(true));
   });
+
+  it('stop ends a meeting whose end is still queued behind its open line, at once', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    await session?.joinChannel(GUILD, CHANNEL);
+    const id = session?.meetingId(GUILD) ?? '';
+    const conn = h.voice.conns[0];
+    conn.speakingStart?.(ALICE);
+    conn.listeners.get(ALICE)?.onPacket(Buffer.from([1, 2]));
+    session?.leaveChannel(GUILD);
+    session?.stop();
+    expect(isEnded(id)).toBe(true);
+    await vi.waitFor(() => expect(h.logs.some((line) => line.includes('has ended'))).toBe(true));
+  });
+
+  it('stop logs the lines it drops before it returns', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    await session?.joinChannel(GUILD, CHANNEL);
+    const conn = h.voice.conns[0];
+    conn.speakingStart?.(ALICE);
+    conn.listeners.get(ALICE)?.onPacket(Buffer.from([1, 2]));
+    session?.stop();
+    expect(h.logs).toContain('discord voice stopped with 1 utterance(s) not yet written; they are dropped');
+    await vi.waitFor(() => expect(h.logs.some((line) => line.includes('has ended'))).toBe(true));
+  });
 });
 
 describe('Discord voice channel join cancelled by leave', () => {
@@ -886,6 +913,41 @@ describe('Discord voice channel join cancelled by leave', () => {
     expect(h.voice.conns[0].destroyed).toBe(true);
     expect(h.voice.conns[1].destroyed).toBe(false);
     expect(session?.connections()).toEqual([{ guildId: GUILD, channelId: CHANNEL }]);
+  });
+
+  it('a join cancelled by leave while it waits its turn never enters the channel', async () => {
+    const h = harness();
+    let release: () => void = () => undefined;
+    h.voice.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const session = await startWith(CONFIG, h);
+    const first = session?.joinChannel(GUILD, CHANNEL);
+    const second = session?.joinChannel(GUILD, CHANNEL);
+    await vi.waitFor(() => expect(h.voice.joins).toHaveLength(1));
+    session?.leaveChannel(GUILD);
+    release();
+    await expect(first).resolves.toEqual({ status: 'refused', reason: 'cancelled' });
+    await expect(second).resolves.toEqual({ status: 'refused', reason: 'cancelled' });
+    expect(h.voice.joins).toHaveLength(1);
+    expect(session?.connections()).toEqual([]);
+  });
+
+  it('a followed user who re-enters while a cancelled join is still pending gets the bot back', async () => {
+    const h = harness();
+    let release: () => void = () => undefined;
+    h.voice.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const session = await startWith({ ...CONFIG, autoJoin: true }, h);
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's3' });
+    await vi.waitFor(() => expect(h.voice.joins).toHaveLength(1));
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: null, user_id: ALICE, session_id: 's3' });
+    expect(session?.leaveChannel(GUILD)).toBe(true);
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's3' });
+    release();
+    await vi.waitFor(() => expect(h.voice.joins).toHaveLength(2));
+    await vi.waitFor(() => expect(session?.connections()).toEqual([{ guildId: GUILD, channelId: CHANNEL }]));
   });
 });
 
