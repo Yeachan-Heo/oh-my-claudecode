@@ -51,6 +51,8 @@ export const TOOL_CATEGORIES = {
   CUSTOM: 'custom',
   DOCUMENT: 'document',
   OFFLOAD: 'offload',
+  REVIEW: 'review',
+  SECRETS: 'secrets',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 
