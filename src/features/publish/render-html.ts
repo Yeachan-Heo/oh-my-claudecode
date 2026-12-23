@@ -50,13 +50,16 @@ function escapeHtml(text: string): string {
 }
 
 /**
- * Escapes a user text for one line and ends it with a zero-width entity, never with a line break. The text is trimmed
- * first. The strict scan reads a bare value up to a space or a line break, so the closing tag must not follow a value on
- * the same line: `<p>tokens: ****</p>` would have the value `****</p>`. A line break after `bot` would also let the Bot and
- * Bearer rules, which match `\s+`, take the closing tag as their value, and the final check would refuse the page.
+ * Escapes a user text for one line and ends it with a zero-width entity. The text is trimmed first. The strict scan reads
+ * a bare value up to a space or a line break, so the closing tag must not follow a value on the same line: `<p>tokens: ****</p>`
+ * would have the value `****</p>`. The Bot and Bearer rules match `\s+` and then `\S+`, so after a word `bot` the entity would
+ * join the closing tag to the value, and the final check would refuse the page. A masked value ends with `****`, which the
+ * line break closes instead: a line break after `bot` would still let the rules take the closing tag as their value, but after
+ * `****` it cannot.
  */
 function escapedLine(text: string): string {
-  return `${escapeHtml(text.trimEnd())}&#8203;`;
+  const line = text.trimEnd();
+  return escapeHtml(line) + (line.endsWith('*') ? '\n' : '&#8203;');
 }
 
 /** A password, passwd or passphrase with a value of no quotes: the rest of its line is masked, spaces included. */

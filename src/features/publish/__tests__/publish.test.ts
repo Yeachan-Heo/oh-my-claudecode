@@ -352,6 +352,23 @@ describe('T2b ordinary code does not block the publish', () => {
     },
   );
 
+  it.each(['fix the telegram bot handler', 'close the Dependabot PR', 'Authorization: Bearer abc123def456'])(
+    'publishes a message whose Bot or Bearer value is masked, %j',
+    async (text) => {
+      const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+      const result = await publishSession({
+        projectRoot: root,
+        sessionId: 'abc',
+        targets: [textTarget([text])],
+        confirm: true,
+        env: CLOUD_ENV,
+        fetchFn,
+      });
+      expect(result.exitCode).toBe(0);
+      expect((await pageTexts(calls)).join('\n')).not.toContain('abc123def456');
+    },
+  );
+
   it.each([
     ['export API_KEY=\\"zmyslone123\\"', 'zmyslone123'],
     ['sh -c "export TOKEN=\\"$TOKEN\\""', '$TOKEN'],
