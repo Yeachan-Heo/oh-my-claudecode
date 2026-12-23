@@ -3588,16 +3588,17 @@ function runsBaselineStore(src, depth = 0, heredocBody = false) {
   collect(tokens);
   const joined = words.join(' ');
   if (/(?:^|\s)hook-integrity\s+store(?=\s|$)/.test(joined)) return true;
-  // After a bin name (omc, omc-cli, oh-my-claudecode, oh-my-claudecode.js, the bundled cli.cjs) come the hook-integrity word, which may itself be
-  // partly unreadable (hook-"$X"), and its verb. An unreadable verb may be store and is refused, and so is a literal store. A literal verify, another
-  // literal word or no word passes: `grep -rn hook-integrity "$DIR"` is a search, not a store.
+  // After a bin name (omc, omc-cli, oh-my-claudecode, oh-my-claudecode.js, the bundled cli.cjs: the whole last path segment) come the hook-integrity
+  // word, which may itself be partly unreadable (hook-"$X"), and its verb. `--` is no verb: commander reads the word after it. A literal store is
+  // refused. An unreadable verb (an expansion, or a brace such as {store,}) is refused only after a hook-integrity word with a literal part, so
+  // `node "$ROOT/bridge/cli.cjs" "$A" "$B"` passes. A literal verify, another literal word or no word passes: `grep -rn hook-integrity "$DIR"` is a search.
   // A here-document body the tokenizer cannot read (an apostrophe in a commit message) keeps only the name rule above: its backtick name is text.
   if (!heredocBody || errors.length === 0) {
-    const parts = joined.split(/\s+/);
+    const parts = joined.split(/\s+/).filter((w) => w !== '--');
     for (let i = 0; i + 1 < parts.length; i += 1) {
-      if (!/\b(?:omc|omc-cli|oh-my-claudecode(?:\.js)?|cli\.cjs)$/.test(parts[i]) || !mayRead(parts[i + 1], 'hook-integrity')) continue;
+      if (!/(?:^|[\\/])(?:omc|omc-cli|oh-my-claudecode(?:\.js)?|cli\.cjs)$/.test(parts[i]) || !mayRead(parts[i + 1], 'hook-integrity')) continue;
       const verb = parts[i + 2];
-      if (verb !== undefined && (verb === 'store' || verb.includes('\u0000'))) return true;
+      if (verb !== undefined && (verb === 'store' || (/[\u0000{]/.test(verb) && /[^\u0000]/.test(parts[i + 1])))) return true;
     }
   }
   for (const [list, fromBody] of [[bodies, true], [texts, false]]) {

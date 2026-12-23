@@ -615,6 +615,10 @@ describe('hook integrity baseline and verification', () => {
     'omc hook-integrity verify',
     'omc hook-integrity "verify"',
     'omc hook-"$X" verify',
+    'omc hook-integrity -- verify',
+    'cd ~/.omc && "$EDITOR" "$FILE"',
+    'echo "omc $OLD $NEW"',
+    'node "$ROOT/bridge/cli.cjs" "$A" "$B"',
     'touch ~/unrelated-file',
     `git commit -m "fix: hook-integrity doesn't skip"`,
     'grep -rn hook-integrity "$DIR"',
@@ -647,6 +651,11 @@ describe('hook integrity baseline and verification', () => {
     'S=st; omc hook-integrity "$S"ore',
     'S=store; node bin/oh-my-claudecode.js hook-integrity "$S"',
     'omc hook-"$X" store',
+    'omc hook-integrity -- store',
+    'S=store; omc hook-integrity -- "$S"',
+    'bash -c "omc hook-integrity -- store"',
+    'omc hook-integrity {store,}',
+    'omc hook-integrity stor{e,}',
   ])('pre-tool-enforcer refuses a Bash command that runs omc hook-integrity store: %s', (command) => {
     const run = bashGuard(command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
     expect(run.stdout).toContain('"permissionDecision":"deny"');
