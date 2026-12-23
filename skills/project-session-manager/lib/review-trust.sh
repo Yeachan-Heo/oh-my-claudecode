@@ -234,7 +234,7 @@ psm_review_skill_guard() {
     if [[ -z "$mode" || "$mode" == off ]]; then
         return 0
     fi
-    echo "error|OMC_PSM_REVIEW_SANDBOX=${mode}: SKILL.md review step $1 is refused; run the review with: (cd <skill directory> && bash psm.sh review <ref>)"
+    echo "error|OMC_PSM_REVIEW_SANDBOX=${mode}: SKILL.md review step $1 is refused; run the review as step 2 of SKILL.md says: bash \"<skill directory>/psm.sh\" review \"<ref>\" <no_claude> <no_tmux>"
     return 4
 }
 

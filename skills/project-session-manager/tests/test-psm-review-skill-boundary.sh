@@ -236,7 +236,8 @@ for mode in required auto tiered requierd; do
     setup_case "$case_dir" false
     run_block psm-review-context "$case_dir" "$mode"
     assert_equals "switch ${mode}: step 4 exits 4" "4" "$BLOCK_RC"
-    assert_contains "switch ${mode}: step 4 names psm.sh review" "psm.sh review" "$BLOCK_OUT"
+    assert_contains "switch ${mode}: step 4 gives the step 2 command with the flags" 'bash "<skill directory>/psm.sh" review "<ref>" <no_claude> <no_tmux>' "$BLOCK_OUT"
+    assert_equals "switch ${mode}: step 4 gives no cd form" "no" "$(case "$BLOCK_OUT" in *'(cd '*) echo yes ;; *) echo no ;; esac)"
     assert_equals "switch ${mode}: step 4 creates no worktree" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
     assert_equals "switch ${mode}: step 4 fetches no PR branch" "no" "$(branch_exists "${case_dir}/local" pr-1-review)"
     assert_equals "switch ${mode}: step 4 calls no gh" "no" "$(exists "${case_dir}/gh.log")"
@@ -252,7 +253,8 @@ for mode in required auto tiered requierd; do
     make_worktree_with_metadata "$case_dir"
     run_block psm-review-send "$case_dir" "$mode"
     assert_equals "switch ${mode}: step 8 exits 4" "4" "$BLOCK_RC"
-    assert_contains "switch ${mode}: step 8 names psm.sh review" "psm.sh review" "$BLOCK_OUT"
+    assert_contains "switch ${mode}: step 8 gives the step 2 command with the flags" 'bash "<skill directory>/psm.sh" review "<ref>" <no_claude> <no_tmux>' "$BLOCK_OUT"
+    assert_equals "switch ${mode}: step 8 gives no cd form" "no" "$(case "$BLOCK_OUT" in *'(cd '*) echo yes ;; *) echo no ;; esac)"
     assert_equals "switch ${mode}: step 8 sends no prompt" "no" "$(exists "${case_dir}/tmux.log")"
     assert_equals "switch ${mode}: step 8 starts no claude" "no" "$(exists "${case_dir}/claude.log")"
 done
@@ -340,7 +342,7 @@ for mode in unset "" off required auto requierd; do
     fi
     rm -f "$hook_index" "$hook_commit"
 
-    touch "${wt}/touched.txt"
+    touch "${wt}/pr.txt"
     git -C "$wt" status >/dev/null 2>&1
     assert_equals "hook, switch ${label}: post-index-change runs on git status: ${want}" "$want" "$(exists "$hook_index")"
 
@@ -378,6 +380,26 @@ for key in core.bare core.worktree; do
     assert_equals "refuse ${key}: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
     assert_equals "refuse ${key}: no PR branch is left in the clone" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
 done
+
+echo ""
+echo "=== review refused when the clone's config is locked after the worktree is added ==="
+
+case_dir="$(new_case "refuse-config-lock")"
+make_pr_repo "$case_dir"
+touch "${case_dir}/local/.git/config.lock"
+rc=0
+out="$(
+    export HOME="${case_dir}/home" OMC_PSM_REVIEW_SANDBOX=required
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1 2>/dev/null
+)" || rc=$?
+assert_equals "refuse config.lock: the worktree function fails" "1" "$rc"
+assert_contains "refuse config.lock: the result is an error record" "error|review refused" "$out"
+assert_equals "refuse config.lock: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+assert_equals "refuse config.lock: no PR branch is left in the clone" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
+assert_equals "refuse config.lock: extensions.worktreeConfig is not set" "no" "$(git -C "${case_dir}/local" config --get extensions.worktreeConfig >/dev/null 2>&1 && echo yes || echo no)"
 
 echo ""
 echo "=== psm.sh review: #1 from the clone reads example/demo; no_claude decides whether claude is sent ==="
