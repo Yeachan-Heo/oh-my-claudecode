@@ -50,6 +50,7 @@ import { recordTurnTool } from './lib/plan-turn-guard.mjs';
 import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
+import { historyPathOf } from './lib/transcript-reader.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { writeDeckEntry } from './lib/deck-events.mjs';
@@ -3937,6 +3938,8 @@ async function main() {
         sessionId: typeof data.session_id === 'string' ? data.session_id : '',
         agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
         stateDir,
+        // A subagent reads only its own transcript: without one its history is '' (see historyPathOf).
+        transcriptPath: historyPathOf(typeof data.transcript_path === 'string' ? data.transcript_path : '', typeof data.session_id === 'string' ? data.session_id : '', typeof data.agent_id === 'string' ? data.agent_id : ''),
       });
       if (contentSession) contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {} });
     } catch { /* the content rules are skipped for this call */ }

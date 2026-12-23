@@ -316,7 +316,7 @@ export interface ContentRuleLoadOptions {
 }
 
 /**
- * Read one content rule file. Returns null for a file without a `condition` (a path rule), a rule, or the reason the
+ * Read one content rule file. Returns null for a file without a `condition` or `when` (a path rule), a rule, or the reason the
  * file is skipped. A condition is checked here: a field with an invalid value, a pattern that does not compile, and a
  * pattern that `isSafe` refuses all skip the rule.
  */
@@ -331,7 +331,9 @@ export function loadContentRule(
     return { skip: 'unreadable' };
   }
   const { metadata, body } = parseRuleFrontmatter(raw);
-  if (metadata.condition === undefined && metadata.when === undefined) return null;
+  // A when map that does not parse leaves no when value, but its invalid field still makes the file a content rule that is skipped.
+  const whenInvalid = metadata.invalidFields?.includes('when') ?? false;
+  if (metadata.condition === undefined && metadata.when === undefined && !whenInvalid) return null;
   if (file.hostLoaded) return { skip: 'host-loaded-dir' };
   if (metadata.invalidFields?.length) return { skip: 'invalid-field' };
   // A judge answers the call after the deny check has to be final: a deny rule must not wait on a model.
@@ -345,7 +347,7 @@ export function loadContentRule(
   const content = body.trim();
   // The state key of the rule: its file and everything that decides when it applies, not the body alone (two rule files can
   // share a body with different conditions, and a disabled condition must not disable the other rule).
-  const stateKey = [
+  const stateKey: unknown[] = [
     file.path,
     metadata.condition,
     metadata.conditionFlags ?? 'i',
@@ -356,6 +358,10 @@ export function loadContentRule(
     metadata.globs ?? null,
     content,
   ];
+  // The when block and the classifier decide when the rule applies, so a change of either is a new rule. Each is added only when
+  // set: the key of a rule without them stays the same.
+  if (metadata.when !== undefined) stateKey.push(metadata.when);
+  if (metadata.classifier !== undefined) stateKey.push(metadata.classifier);
   return {
     rule: {
       path: file.path,
