@@ -19,23 +19,31 @@ import {
 } from './lib/keep-awake.mjs';
 import { withStateFileLockSync } from './lib/state-lock.mjs';
 
+// On WSL the inhibitor gets this long to exit after the end of its stdin, before the holder kills it. Other inhibitors are killed at once.
+const WSL_EXIT_WAIT_MS = 5000;
+
 function run() {
   const dir = keepAwakeDir();
   const record = holderPath();
   const pollMs = keepAwakePollMs(process.env);
+  const platform = keepAwakePlatform(process.env);
   let inhibitor = null;
   let inhibitorStarted = false;
+  let ending = false;
 
   // Started once. An inhibitor that fails or ends while a lease is live cannot keep the computer awake: the holder records the
   // failure (the next touch reports it and waits before it starts a holder again) and ends like a signalled holder.
   const startInhibitor = () => {
     if (inhibitorStarted) return;
     inhibitorStarted = true;
-    const platform = keepAwakePlatform(process.env);
-    const [command, ...args] = inhibitorCommand(platform, process.pid) ?? [];
+    const [command, ...args] = inhibitorCommand(platform, process.pid, pollMs) ?? [];
     if (!command) return;
     inhibitor = spawn(command, args, { stdio: inhibitorStdio(platform), windowsHide: true });
+    // A line written to an inhibitor that has already ended fails with EPIPE. Its exit is handled below, so the error is ignored.
+    inhibitor.stdin?.on('error', () => {});
     const failed = () => {
+      // The holder ends the inhibitor on purpose when it ends, so that exit is not a failure.
+      if (ending) return;
       inhibitor = null;
       try {
         recordInhibitorFailure(command);
@@ -48,13 +56,27 @@ function run() {
     inhibitor.on('exit', failed);
   };
 
-  // The WSL inhibitor ends when its stdin closes, which the exit of this process also does: that covers a holder that is killed.
+  // The WSL inhibitor reads one line per poll while a lease is live (see inhibitorCommand). Other platforms have no stdin to write to.
+  const feed = () => {
+    if (inhibitor?.stdin?.writable) inhibitor.stdin.write('\n');
+  };
+
+  // Ends the holder once. On WSL the inhibitor ends at the end of its stdin, so the holder closes stdin and waits for the exit, and
+  // kills the inhibitor only when the wait runs out. Elsewhere the inhibitor is killed at once. A killed holder closes stdin too.
   const finish = () => {
-    if (inhibitor) {
-      inhibitor.stdin?.destroy();
-      inhibitor.kill();
+    if (ending) return;
+    ending = true;
+    const child = inhibitor;
+    if (!child || platform !== 'wsl') {
+      child?.kill();
+      process.exit(0);
     }
-    process.exit(0);
+    child.once('exit', () => process.exit(0));
+    setTimeout(() => {
+      child.kill();
+      process.exit(0);
+    }, WSL_EXIT_WAIT_MS);
+    child.stdin?.end();
   };
 
   // Removes this holder's record, under the same lock that ensureHolder takes before it starts a holder.
@@ -79,6 +101,7 @@ function run() {
       beatHolder(record);
       if (hasLiveLease(dir, Date.now())) {
         startInhibitor();
+        feed();
       } else {
         // The lease check repeats under the lock, so a touch that wrote a lease just before this point is seen.
         const outcome = withStateFileLockSync(record, () => {
@@ -86,11 +109,11 @@ function run() {
           if (readHolder(record).pid === process.pid) rmSync(record, { force: true });
           return true;
         });
-        if (outcome.value === true) finish();
+        if (outcome.value === true) return finish();
       }
     } catch {
       // An unreadable lease directory ends the holder; the next touch starts a new one.
-      finish();
+      return finish();
     }
     setTimeout(check, pollMs);
   };
