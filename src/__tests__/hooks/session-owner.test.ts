@@ -64,12 +64,17 @@ afterEach(async () => {
   for (const child of hosts) child.kill();
   hosts = [];
   const linux = process.platform === 'linux';
-  if (linux) {
-    const deadline = Date.now() + 10_000;
-    while (sandboxProcesses().length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(sandboxProcesses()).toEqual([]);
+  try {
+    if (linux) {
+      // Well below the default 10000 ms hookTimeout (vitest.config.ts sets none), so a leftover
+      // process fails this expect instead of timing out the hook.
+      const deadline = Date.now() + 5_000;
+      while (sandboxProcesses().length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(sandboxProcesses()).toEqual([]);
+    }
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true, maxRetries: linux ? 0 : 10, retryDelay: 100 });
   }
-  rmSync(sandbox, { recursive: true, force: true, maxRetries: linux ? 0 : 10, retryDelay: 100 });
 });
 
 function writeOwner(pid: number, pidStartedAt: string | null) {
@@ -257,6 +262,7 @@ function runHook(script: string, input: Record<string, unknown>, env: Record<str
     encoding: 'utf-8',
     env: {
       PATH: process.env.PATH ?? '',
+      NODE_ENV: 'test',
       HOME: sandbox,
       XDG_STATE_HOME: join(sandbox, 'state'),
       CLAUDE_CONFIG_DIR: join(sandbox, '.claude'),
@@ -371,6 +377,7 @@ describe('session owner through the runner (scripts/run.cjs, no PID set by hand)
   const RUN_CJS = fileURLToPath(new URL('../../../scripts/run.cjs', import.meta.url));
   const runnerEnv = () => ({
     PATH: process.env.PATH ?? '',
+    NODE_ENV: 'test',
     HOME: sandbox,
     XDG_STATE_HOME: join(sandbox, 'state'),
     CLAUDE_CONFIG_DIR: join(sandbox, '.claude'),
