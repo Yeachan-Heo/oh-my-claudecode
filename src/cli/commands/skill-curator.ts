@@ -25,7 +25,7 @@ import {
   skillCuratorPaths,
   type CuratorSkill,
   type CurationEntry,
-  liveUsageRecord,
+  usageRecordForPath,
 } from '../../hooks/learner/curator.js';
 import { scanCuratorSkills } from '../../hooks/learner/curator-scan.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
@@ -172,7 +172,7 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
       const note = idleClockNote(now);
       if (note) fail(note);
       const rows = skills.map((skill) => {
-        const record = liveUsageRecord(usage[skill.path]);
+        const record = usageRecordForPath(usage, skill.path);
         return {
           name: basename(skill.path, '.md'),
           path: skill.path,
@@ -238,7 +238,7 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
           fail(`project skills are reported only: ${skill.path}`);
           return 1;
         }
-        const usage = liveUsageRecord(readSkillUsage()[skill.path]);
+        const usage = usageRecordForPath(readSkillUsage(), skill.path);
         if (usage?.pinned || usage?.locked) {
           fail(`${usage.pinned ? 'pinned' : 'locked'} skills are not archived: ${skill.path}`);
           return 1;

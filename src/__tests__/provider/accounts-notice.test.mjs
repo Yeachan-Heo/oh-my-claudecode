@@ -317,6 +317,16 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(JSON.parse(readFileSync(join(p.accounts, 'failures.jsonl'), 'utf8')).error).toBe('rate_limit');
     });
 
+    it('names the spare account as next in the notice, and benches the account that hit the limit', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const notice = JSON.parse(readFileSync(join(p.accounts, 'notices', 's1.json'), 'utf8'));
+      expect(notice).toMatchObject({ account: 'main', next: 'spare' });
+      const main = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((item) => item.id === 'main');
+      expect(main.benched.length).toBeGreaterThan(0);
+    });
+
     it('writes no notice in a gateway session, where the gateway moves the requests', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
@@ -337,6 +347,23 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       const benched = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((item) => item.id === 'main').benched;
       expect(benched).toEqual([{ model: null, reason: 'retry_after', reset: resetAt }]);
       expect(JSON.parse(r.out).terminalSequence).not.toContain('\x1b]2;');
+    });
+
+    it('writes no notice for a pool worker (OMC_ACCOUNTS_WORKER_ID): the wrapper resumes it, and the terminal sequence has no command', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      const r = p.run(rateLimit('s1'), { ...p.hookEnv, OMC_ACCOUNTS_WORKER_ID: 'worker-1' });
+      expect(existsSync(join(p.accounts, 'notices', 's1.json'))).toBe(false);
+      expect(JSON.parse(r.out).terminalSequence).not.toContain('\x1b]2;');
+    });
+
+    it('keeps a longer bench of another reason when the limit benches the same account', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      ACCOUNTS.markFailure(p.loaded, p.env, { account: 'main', reason: 'auth_rejected', resetAt: Date.now() + 3_600_000 });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const state = JSON.parse(readFileSync(join(p.accounts, 'state.json'), 'utf8'));
+      expect(state.bench.accounts.main.reason).toBe('auth_rejected');
     });
 
     it('removes the notice when the session ends a turn', () => {

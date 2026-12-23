@@ -643,7 +643,7 @@ describe('layout element ordering', () => {
     const command = "OMC_PROVIDER_PROFILE='acme' '/usr/bin/node' '/opt/omc/scripts/provider/provider-accounts-launch.cjs' --resume-on b --session s2";
     const context: HudRenderContext = {
       ...createMockContext(),
-      accountPool: { accountId: 'a', mode: 'auto', benched: null, lastChange: null, gatewayDown: false, notice: { session: 's2', account: 'a', next: 'b', command } },
+      accountPool: { accountId: 'a', mode: 'auto', benched: null, lastChange: null, gatewayDown: false, notice: { session: 's2', account: 'a', next: 'b', command, file: '/state/accounts/notices/s2.json' } },
     };
     const output = await render(context, createLayoutConfig());
     expect(output.endsWith(`\n${command}`)).toBe(true);
@@ -659,7 +659,7 @@ describe('layout element ordering', () => {
     expect(command.length).toBeGreaterThan(100);
     const context: HudRenderContext = {
       ...createMockContext(),
-      accountPool: { accountId: 'a', mode: 'auto', benched: null, lastChange: null, gatewayDown: false, notice: { session: 's2', account: 'a', next: 'b', command } },
+      accountPool: { accountId: 'a', mode: 'auto', benched: null, lastChange: null, gatewayDown: false, notice: { session: 's2', account: 'a', next: 'b', command, file: '/state/accounts/notices/s2.json' } },
     };
     const output = await render(context, { ...createLayoutConfig(), maxWidth: 100 });
     expect(output.split('\n').at(-1)).toBe(command);
