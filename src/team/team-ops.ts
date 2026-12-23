@@ -772,6 +772,24 @@ export async function teamClaimTask(
   });
 }
 
+/**
+ * Track record write for a finished task. The switch is decided at team start and stored in the config:
+ * worker processes never get OMC_TEAM_TRACK_RECORD. Shared by the status transition and the CLI verdict publish.
+ */
+export async function recordTeamTrackRecordOutcome(
+  teamName: string,
+  cwd: string,
+  owner: string,
+  outcome: 'completed' | 'failed',
+  durationMs: number,
+): Promise<void> {
+  const config = await teamReadConfig(teamName, cwd);
+  if (!config || config.track_record_enabled !== true) return;
+  const worker = config.workers.find((candidate) => candidate.name === owner);
+  if (!worker?.worker_cli) return;
+  await recordTrackRecordOutcome(cwd, trackRecordKey(worker.worker_cli, worker.role), { kind: outcome, durationMs });
+}
+
 export async function teamTransitionTaskStatus(
   teamName: string,
   taskId: string,
@@ -794,14 +812,7 @@ export async function teamTransitionTaskStatus(
     writeAtomic,
     appendTeamEvent: teamAppendEvent,
     markTaskCompleted: teamMarkTaskCompleted,
-    recordOutcome: async ({ owner, outcome, durationMs }) => {
-      // The switch is decided at team start and stored in the config: worker processes never get OMC_TEAM_TRACK_RECORD.
-      const config = await teamReadConfig(teamName, cwd);
-      if (!config || config.track_record_enabled !== true) return;
-      const worker = config.workers.find((candidate) => candidate.name === owner);
-      if (!worker?.worker_cli) return;
-      await recordTrackRecordOutcome(cwd, trackRecordKey(worker.worker_cli, worker.role), { kind: outcome, durationMs });
-    },
+    recordOutcome: ({ owner, outcome, durationMs }) => recordTeamTrackRecordOutcome(teamName, cwd, owner, outcome, durationMs),
   });
 }
 

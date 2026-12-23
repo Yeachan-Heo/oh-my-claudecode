@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { executeTeamApiOperation } from '../api-interop.js';
 import { getWorkerEnv } from '../model-contract.js';
+import { recordTeamTrackRecordOutcome } from '../team-ops.js';
 import { readTrackRecord, trackRecordPath } from '../track-record.js';
 
 const TRACK_RECORD = 'OMC_TEAM_TRACK_RECORD';
@@ -110,6 +111,24 @@ describe('track record: outcome of a completed task', () => {
     await startTeam(undefined);
 
     await completeTask();
+
+    expect(existsSync(trackRecordPath(cwd))).toBe(false);
+  });
+
+  // The CLI verdict publish completes a task without a status transition and records the outcome through the same helper.
+  it('records a verdict outcome when the team stored the switch on', async () => {
+    await startTeam(true);
+
+    await recordTeamTrackRecordOutcome(teamName, cwd, 'worker-1', 'failed', 42);
+
+    await expect(readTrackRecord(cwd)).resolves.toMatchObject({ 'codex:executor': { completions: 0, failures: 1, total_ms: 42 } });
+  });
+
+  it('writes no verdict outcome when the team stored the switch off', async () => {
+    process.env[TRACK_RECORD] = '1';
+    await startTeam(false);
+
+    await recordTeamTrackRecordOutcome(teamName, cwd, 'worker-1', 'completed', 42);
 
     expect(existsSync(trackRecordPath(cwd))).toBe(false);
   });
