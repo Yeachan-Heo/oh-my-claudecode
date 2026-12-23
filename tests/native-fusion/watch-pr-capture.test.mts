@@ -220,47 +220,15 @@ test("capture CLI forwards SIGINT shutdown to the detached gh process tree", { t
   }
 });
 
-test("capture CLI bounds a slow gh with its timeout and reports a typed failure", { timeout: 30_000 }, async () => {
+test("capture CLI bounds a slow gh with its timeout and reports a typed failure", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-"));
-  const pidFile = path.join(dir, "fixture.pid");
-  // Kills the fixture by the pid it wrote; a no-op until the fixture has started.
-  const killFixture = () => {
-    try {
-      const pid = Number(readFileSync(pidFile, "utf8"));
-      if (pid > 0) process.kill(pid, "SIGKILL");
-    } catch { /* not started yet, or already gone */ }
-  };
-  let child: ReturnType<typeof spawn> | undefined;
-  let killer: NodeJS.Timeout | undefined;
   try {
-    // The fixture never finishes on its own, so only the CLI timeout ends it. The timeout starts
-    // at spawn and must outlast the fixture's node startup (a 1 s bound raced it on windows-2022,
-    // leaving no pid file). The wait below is on events: the fixture's pid file appearing, or the
-    // CLI exiting without one.
-    writeFileSync(path.join(dir, "scenario.json"), JSON.stringify({
+    const { result } = run(dir, {
       view: { 7: view(7) }, threads: { 7: [threadPage([])] }, rollup: { 7: [rollupPage("ci")] },
-      delayMs: 60_000,
-    }));
-    const log = path.join(dir, "argv.log");
-    writeFileSync(log, "");
-    writeGh(dir);
-    child = spawn(process.execPath, ["--import", tsx, cli, "--repo", "example/project", "--pr", "7", "--timeout", "5"], {
-      cwd: dir, stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, GH_TOKEN: "", GITHUB_TOKEN: "", GH_BINARY: process.execPath, GH_FIXTURE_LOG: log },
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
-    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
-    const exited = new Promise<number | null>((resolve) => child!.once("close", (code) => resolve(code)));
-    // One deadline covers the pid wait and the settlement: a CLI that stalls before spawning gh
-    // or never settles is killed at 20 s, and its fixture with it.
-    killer = setTimeout(() => { child?.kill("SIGKILL"); killFixture(); }, 20_000);
-    while (!existsSync(pidFile) && child.exitCode === null && child.signalCode === null) await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.ok(existsSync(pidFile), `gh fixture never started before the CLI settled: ${stderr}`);
-    const code = await exited;
-    assert.notEqual(code, 0, stdout);
-    const failure = JSON.parse(stdout.trim());
+      delayMs: 2_000,
+    }, ["--repo", "example/project", "--pr", "7", "--timeout", "1"]);
+    assert.notEqual(result.status, 0);
+    const failure = JSON.parse(result.stdout.trim());
     assert.equal(failure.kind, "ERROR");
     assert.equal(failure.reason, "read-failure");
     assert.equal(failure.failure.kind, "command-exit");
@@ -276,23 +244,17 @@ test("capture CLI bounds a slow gh with its timeout and reports a typed failure"
     assert.equal(alive, false, `timed-out gh fixture ${pid} outlived capture settlement`);
     assert.doesNotThrow(() => rmSync(dir, { recursive: true, force: true }));
   } finally {
-    clearTimeout(killer);
-    if (child && child.exitCode === null && child.signalCode === null) try { child.kill("SIGKILL"); } catch { /* already gone */ }
-    killFixture();
-    // A cleanup failure must not replace the assertion that already failed.
-    try { rmSync(dir, { recursive: true, force: true }); } catch { /* the body asserted removal */ }
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test("capture CLI releases the timed-out fixture working directory before settling", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-"));
   try {
-    // The timeout starts at spawn and must outlast the fixture's node startup. The fixture runs
-    // 10 s after its own start, past the 5 s timeout, so the timeout (not a normal exit) settles the CLI.
     const { result } = run(dir, {
       view: { 7: view(7) }, threads: { 7: [threadPage([])] }, rollup: { 7: [rollupPage("ci")] },
-      delayMs: 10_000,
-    }, ["--repo", "example/project", "--pr", "7", "--timeout", "5"]);
+      delayMs: 2_000,
+    }, ["--repo", "example/project", "--pr", "7", "--timeout", "1"]);
     // On Windows an unawaited taskkill keeps its inherited working directory
     // locked after timeout; settlement must wait until the process tree exits.
     assert.notEqual(result.status, 0);

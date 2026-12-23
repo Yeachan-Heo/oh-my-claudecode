@@ -854,7 +854,7 @@ describe('workflow-drift-guard Stop hook', () => {
     const hooksDir = mkdtempSync(join(tmpdir(), 'omc-workflow-drift-broken-lib-'));
     mkdirSync(join(hooksDir, 'lib'), { recursive: true });
     writeFileSync(join(hooksDir, 'workflow-drift-guard.mjs'), readFileSync(TEMPLATE));
-    for (const name of ['stdin.mjs', 'windows-search.mjs', 'completion-claim.mjs']) {
+    for (const name of ['stdin.mjs', 'windows-search.mjs']) {
       writeFileSync(join(hooksDir, 'lib', name), readFileSync(join(ROOT, 'scripts', 'lib', name)));
     }
     writeFileSync(join(hooksDir, 'lib', 'plan-turn-guard.mjs'), "throw new Error('bridge identity mismatch');\n");
