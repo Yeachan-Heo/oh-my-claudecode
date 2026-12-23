@@ -3,13 +3,16 @@
 //
 // The file is streamed line by line. A line that is not a JSON object is counted in `skipped` and left out.
 // Each record gives one entry per content block:
-//   { ts, role, model, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent, line }
+//   { ts, role, model, kind, tool, toolUseId, target, targetKey, text, chars, usage, messageId, isSidechain, agent, line }
+// A tool_result entry also has `isError`: the is_error flag of its block (a failed tool call).
 // kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
 // such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
 // written by the assistant; or a system notice: promptSource system, or the interruption marker unless promptSource is typed),
 // 'notification' (task-notification envelopes in user-role text: origin task-notification, a bare envelope, or an envelope in
 // a system notice, wherever it sits in the text), 'text' (assistant text), 'thinking', 'tool_use',
 // 'tool_result', 'image', 'compaction'.
+// `target` of a tool_use entry is the first target field of its input, and `targetKey` names that field (file_path, path,
+// notebook_path, command, pattern, url or description); both are null for other entries.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
 // `line` numbers the records of one file from 1 (lines that are not JSON objects are not numbered), so the entries
 // of one record share it. `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript.
@@ -41,7 +44,7 @@ const TARGET_KEYS = ['file_path', 'path', 'notebook_path', 'command', 'pattern',
 
 function targetOf(input) {
   if (!isObject(input)) return null;
-  for (const key of TARGET_KEYS) if (typeof input[key] === 'string') return input[key];
+  for (const key of TARGET_KEYS) if (typeof input[key] === 'string') return { key, value: input[key] };
   return null;
 }
 
@@ -89,7 +92,7 @@ export function entriesOf(record, agent = null) {
   const entries = [];
   for (const block of blocks) {
     if (!isObject(block)) continue;
-    const base = { ts, role, model, tool: null, toolUseId: null, target: null, text: null, chars: 0, messageId, isSidechain, agent };
+    const base = { ts, role, model, tool: null, toolUseId: null, target: null, targetKey: null, text: null, chars: 0, messageId, isSidechain, agent };
     if (block.type === 'text' && typeof block.text === 'string') {
       const kind = role === 'user' ? (meta ? 'meta' : isTaskNotification(record, block.text) ? 'notification' : isSystemNotice(record, block.text) ? 'meta' : 'user') : 'text';
       entries.push({ ...base, kind, text: block.text, chars: block.text.length });
@@ -97,10 +100,11 @@ export function entriesOf(record, agent = null) {
       entries.push({ ...base, kind: 'thinking' });
     } else if (block.type === 'tool_use') {
       const serialized = JSON.stringify(block.input ?? null) ?? '';
-      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: targetOf(block.input), chars: serialized.length });
+      const named = targetOf(block.input);
+      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: named?.value ?? null, targetKey: named?.key ?? null, chars: serialized.length });
     } else if (block.type === 'tool_result') {
       const text = resultText(block.content);
-      entries.push({ ...base, kind: 'tool_result', toolUseId: typeof block.tool_use_id === 'string' ? block.tool_use_id : null, text, chars: text.length });
+      entries.push({ ...base, kind: 'tool_result', toolUseId: typeof block.tool_use_id === 'string' ? block.tool_use_id : null, isError: block.is_error === true, text, chars: text.length });
     } else if (block.type === 'image') {
       entries.push({ ...base, kind: 'image' });
     }
