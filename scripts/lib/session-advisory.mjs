@@ -35,6 +35,9 @@ process.once('message', async ({ step, options, deadline, budgetMs }) => {
       const notice = await batchAutocollectLine({ directory: options.directory, budgetMs });
       result = notice?.line ?? null;
       confirm = notice?.confirm ?? null;
+    } else if (step === 'repo-map') {
+      const { repoMapStartBlock } = await import('./repo-map-start.mjs');
+      result = repoMapStartBlock(options.directory, await resolveOmcStateRoot(options.directory), { budgetTokens: options.budgetTokens });
     } else {
       options.stateRoot ??= await resolveOmcStateRoot(options.directory);
       if (step === 'stale') {
