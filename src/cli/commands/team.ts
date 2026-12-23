@@ -47,7 +47,7 @@ function printProviderErrorHints(codes: Array<string | undefined>): void {
 }
 
 const TEAM_HELP = `
-Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] "<task description>"
+Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] [--dry-run] "<task description>"
        omc team [N:agent-type[:role]] --task "<task description>"
        omc team status <team-name>
        omc team shutdown <team-name> [--force]
@@ -78,6 +78,9 @@ Auto-merge (v2-only):
                         Bursts of rapid worker commits coalesce to a single merge of HEAD.
                         Requires OMC_RUNTIME_V2=1. Leader branch must not be 'main' or 'master'.
                         Equivalent to OMC_TEAMS_AUTO_MERGE=1.
+
+Startup preview:
+  --dry-run            Print the startup preview as JSON (trust, roles, task assignments, future gates); starts nothing.
 
 Runtime safety:
   Instance-bound team startup and shutdown require runtime v2. Setting
@@ -323,6 +326,8 @@ export interface ParsedTeamArgs {
   autoMerge: boolean;
   explicitWorkerSpec: boolean;
   noDecompose: boolean;
+  /** Print the startup preview without starting workers or writing team state. */
+  dryRun: boolean;
 }
 
 interface NormalizedWorkerSpecSegment {
@@ -429,6 +434,7 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
   let newWindow = false;
   let autoMerge: boolean = process.env.OMC_TEAMS_AUTO_MERGE === '1';
   let noDecompose = false;
+  let dryRun = false;
   let taskFromFlag: string | undefined;
   const normalizedDefaultAgentType = isKnownProvider(defaultAgentType)
     ? defaultAgentType
@@ -446,6 +452,8 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
       autoMerge = true;
     } else if (arg === '--no-decompose' || arg === '--fixed-workers' || arg === '--preformed-plan') {
       noDecompose = true;
+    } else if (arg === '--dry-run') {
+      dryRun = true;
     } else if (arg === '--task') {
       if (taskFromFlag !== undefined || args[index + 1] === undefined) {
         throw new Error('Usage: omc team [N:agent-type[:role]] --task "<task description>"');
@@ -551,7 +559,7 @@ export function parseTeamArgs(tokens: string[], defaultAgentType: string = 'clau
   }
 
   const teamName = slugifyTask(task);
-  return { workerCount, agentTypes, workerSpecs, role, task, teamName, json, newWindow, autoMerge, explicitWorkerSpec, noDecompose };
+  return { workerCount, agentTypes, workerSpecs, role, task, teamName, json, newWindow, autoMerge, explicitWorkerSpec, noDecompose, dryRun };
 }
 
 export function buildStartupTasks(parsed: ParsedTeamArgs): Array<{ subject: string; description: string; owner?: string; delegation?: TeamTaskDelegationPlan }> {
@@ -783,6 +791,38 @@ async function collectStartRolePromptOptions(parsed: ParsedTeamArgs): Promise<{
   };
 }
 
+/** Print the startup preview for `--dry-run`; starts nothing and writes no team state. */
+async function printTeamStartupDryRun(
+  parsed: ParsedTeamArgs,
+  tasks: TeamLaunchTask[],
+  workerCount: number,
+  teamName: string,
+  cwd: string,
+): Promise<void> {
+  const { resolveTeamStartupPlan, resolveLeaderBranch } = await import('../../team/runtime-v2.js');
+  const { resolvePreflightBinaryPath } = await import('../../team/cli-detection.js');
+  const { buildTeamStartupPreview } = await import('../../team/startup-preview.js');
+  const { loadTeamRoutingState } = await import('../../team/routing-state.js');
+  const config = {
+    teamName,
+    workerCount,
+    agentTypes: parsed.agentTypes.slice(0, workerCount),
+    tasks,
+    cwd,
+    workerRoles: parsed.workerSpecs.map((spec) => spec.role ?? spec.agentType),
+    ...(parsed.autoMerge ? { autoMerge: true } : {}),
+  };
+  const plan = resolveTeamStartupPlan(config, {
+    pluginConfig: loadConfig(),
+    env: process.env,
+    resolveBinaryPath: (agentType) => resolvePreflightBinaryPath(agentType).path,
+    resolveLeaderBranch,
+    routing: await loadTeamRoutingState(cwd),
+  });
+  const preview = buildTeamStartupPreview(config, plan);
+  console.log(parsed.json ? JSON.stringify(preview) : JSON.stringify(preview, null, 2));
+}
+
 async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<void> {
   const { isRuntimeV2Enabled, startTeamV2, monitorTeamV2 } = await import('../../team/runtime-v2.js');
   if (!isRuntimeV2Enabled()) {
@@ -804,6 +844,11 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 
   const tasks = buildTeamLaunchTasks(parsed, decomposition, effectiveWorkerCount);
   const launchTeamName = resolveAvailableTeamName(parsed.teamName, cwd);
+
+  if (parsed.dryRun) {
+    await printTeamStartupDryRun(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
+    return;
+  }
 
   const rolePromptOptions = await collectStartRolePromptOptions(parsed);
 

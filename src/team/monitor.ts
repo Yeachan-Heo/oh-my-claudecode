@@ -107,6 +107,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     workspace_mode: manifest.workspace_mode,
     worktree_mode: manifest.worktree_mode,
     ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
+    ...(manifest.track_record_enabled !== undefined ? { track_record_enabled: manifest.track_record_enabled } : {}),
     ...(manifest.stack_base === true ? { stack_base: true } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,
