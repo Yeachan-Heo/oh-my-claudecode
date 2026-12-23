@@ -3,6 +3,10 @@ name: perf-diagnosis
 description: Diagnose where time or memory goes in a slow local operation by planning a profiler run and reading the capture back. Manual only; the script never runs the target and never installs a profiler.
 argument-hint: "[plan --tool <tool> ... | inspect --profile-json <file>]"
 level: 3
+metadata:
+  credits:
+    heap-leak: qwen-code
+    license: Apache-2.0
 disable-model-invocation: true
 ---
 

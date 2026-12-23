@@ -159,6 +159,8 @@ describe('alias-retirement registry', () => {
     // Raised 154 -> 158 canonical when computer-use, repo-recap,
     // semantic-grep-install and stuck shipped as real skill directories; additions,
     // not alias retirements.
+    // Raised 158 -> 160 canonical when eval-integrity and moonshot shipped as real
+    // skill directories; additions, not alias retirements.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(166);
     const canonical = all.filter((s) => !s.aliasOf);
