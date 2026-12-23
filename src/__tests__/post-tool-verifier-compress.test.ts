@@ -283,7 +283,7 @@ describe('composeToolOutput: the other default tools and OMC_COMPRESS_TOOLS', ()
   });
 
   it('keeps an object result of a default tool whose shape is not known', () => {
-    const out = compressed({ tool_name: 'Grep', tool_response: { content: bigLog() } }, { OMC_COMPRESS_OUTPUT: '1' });
+    const out = compressed({ tool_name: 'Grep', tool_response: { content: bigLog() } }, { OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: 'Grep' });
     expect(out.updatedToolOutput).toBeUndefined();
   });
 
@@ -292,6 +292,48 @@ describe('composeToolOutput: the other default tools and OMC_COMPRESS_TOOLS', ()
     expect(compressed(data, { OMC_COMPRESS_OUTPUT: '1' }).updatedToolOutput).toBeUndefined();
     const named = compressed(data, { OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: 'mcp__srv__search' });
     expect(named.updatedToolOutput).toEqual(expect.stringContaining('[omc-compressed: '));
+  });
+});
+
+describe('composeToolOutput: an MCP result in content blocks', () => {
+  const image = { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' };
+  const mcpOn = { OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: 'mcp__srv__search' };
+  type Block = { type: string; text?: string };
+
+  it('cuts each text block of an array, and keeps the array and the other blocks', () => {
+    const out = compressed({ tool_name: 'mcp__srv__search', session_id: 'sess-mcp-array', tool_response: [{ type: 'text', text: bigLog() }, image] }, mcpOn);
+    const blocks = out.updatedToolOutput as Block[];
+
+    expect(Array.isArray(blocks)).toBe(true);
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0].type).toBe('text');
+    expect(blocks[0].text).toContain('[omc-compressed: ');
+    expect(bytes(blocks[0].text!)).toBeLessThan(bytes(bigLog()));
+    expect(blocks[1]).toEqual(image);
+    expect(out.savings).toHaveLength(1);
+  });
+
+  it('cuts the content list of an object result, and returns the cut blocks', () => {
+    const out = compressed({ tool_name: 'mcp__srv__search', session_id: 'sess-mcp-content', tool_response: { content: [{ type: 'text', text: bigLog() }, image] } }, mcpOn);
+    const blocks = out.updatedToolOutput as Block[];
+
+    expect(Array.isArray(blocks)).toBe(true);
+    expect(blocks[0].text).toContain('[omc-compressed: ');
+    expect(blocks[1]).toEqual(image);
+  });
+
+  it('keeps a block list whose texts are short as it is', () => {
+    const out = compressed({ tool_name: 'mcp__srv__search', session_id: 'sess-mcp-small', tool_response: [{ type: 'text', text: 'short' }, image] }, mcpOn);
+
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toEqual([]);
+  });
+
+  it('counts the cut block in shadow mode and replaces nothing', () => {
+    const out = compressed({ tool_name: 'mcp__srv__search', session_id: 'sess-mcp-shadow', tool_response: [{ type: 'text', text: bigLog() }] }, { OMC_COMPRESS_OUTPUT: 'shadow', OMC_COMPRESS_TOOLS: 'mcp__srv__search' });
+
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toHaveLength(1);
   });
 });
 
@@ -363,6 +405,21 @@ describe('the hook process', () => {
     const sessions = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line).session);
     expect(sessions).toContain('old-again');
     expect(sessions).toContain('hook-same-day');
+  });
+
+  it('prunes the log again once the stamp is more than a day old', () => {
+    const old = new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString();
+    appendFileSync(savingsPath(), JSON.stringify({ ts: old, session: 'old-stale', agent: null, tool: 'Bash', kind: 'log', rule: null, before: 60000, after: 3000, shadow: true }) + '\n');
+    const stamp = `${savingsPath()}.pruned`;
+    writeFileSync(stamp, '');
+    const dayAgo = new Date(Date.now() - 2 * 24 * 3600 * 1000);
+    utimesSync(stamp, dayAgo, dayAgo);
+
+    runHook({ tool_name: 'Bash', session_id: 'hook-stale-stamp', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+
+    const sessions = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line).session);
+    expect(sessions).not.toContain('old-stale');
+    expect(sessions).toContain('hook-stale-stamp');
   });
 
   it('removes the stored originals of sessions idle for 30 days, with the old rows', () => {
