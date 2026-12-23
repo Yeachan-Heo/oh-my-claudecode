@@ -46,6 +46,10 @@ const __dirname = dirname(__filename);
 const SAFE_CONTINUE = { continue: true, suppressOutput: true };
 // One turn ends once: the coordinator's turn_completed row is written by the first exit that ends the turn.
 let turnRecorded = false;
+// The Stop input of this run, once it is read. A release (an output that lets the Stop through) ends the turn, and the turn is
+// recorded in the session coordinator's log from here, so every release path records it, not only the last one. A block never
+// ends the turn. turnEnds: false is for the one release that leaves the turn open (owned async work still running).
+let stopInput = null;
 // Below the 20 s hooks.json timeout minus the run.cjs cushion (1.5 s on Windows), so that the
 // Jev requests and the bridge delegation of one Stop event are not cut by this watchdog.
 const DEFAULT_SAFETY_TIMEOUT_MS = 18000;
@@ -1869,10 +1873,7 @@ const wholeTexts = [];
 // With the switch on, every text that a Stop output carries is cleaned and bounded here, at the one place where the hook emits, so
 // that no branch (a delegation to the bridge, a fallback, a tool error notice, a workflow stage prompt) can skip it. With the
 // switch off the output is written as it is.
-// The Stop input of this run, once it is read. A release (an output that lets the Stop through) ends the turn, and the turn is
-// recorded in the session coordinator's log from here, so every release path records it, not only the last one. A block never
-// ends the turn. turnEnds: false is for the one release that leaves the turn open (owned async work still running).
-let stopInput = null;
+
 // The channel stream module, loaded only when OMC_CHANNEL_STREAM is set (it reads dist/ at load time).
 let channelStreamRows = null;
 /** Channel stream end row (OMC_CHANNEL_STREAM): every exit that lets the turn end writes it, so the reply daemon settles the draft. */
