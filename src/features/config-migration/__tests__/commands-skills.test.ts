@@ -38,7 +38,10 @@ describe('config migration: commands, skills and symlinks', () => {
   });
 
   afterEach(() => {
-    process.env = originalEnv;
+    for (const key of Object.keys(process.env)) {
+      if (!(key in originalEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, originalEnv);
     rmSync(testRoot, { recursive: true, force: true });
   });
 

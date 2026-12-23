@@ -191,7 +191,7 @@ function isLiveMenuContextSeparator(line: string): boolean {
   return LIVE_MENU_DIVIDER_PATTERN.test(line) || LIVE_MENU_LABEL_PATTERN.test(line);
 }
 
-function hasLiveResumeMenuPrompt(lines: string[]): boolean {
+export function hasLiveResumeMenuPrompt(lines: string[]): boolean {
   const lastLine = lines.at(-1) ?? '';
   const hasConfirmation = LIVE_CONFIRMATION_PROMPT_PATTERN.test(lastLine);
   if (!hasConfirmation && !LIVE_RESUME_OPTION_PATTERN.test(lastLine)) return false;
@@ -233,7 +233,7 @@ function hasLiveResumeMenuPrompt(lines: string[]): boolean {
   return false;
 }
 
-function hasLiveWaitAndContinuePrompt(lines: string[]): boolean {
+export function hasLiveWaitAndContinuePrompt(lines: string[]): boolean {
   const promptIndex = lines.length - 1;
   if ((lines[promptIndex] ?? '').trim() !== '>') return false;
 
@@ -1077,11 +1077,31 @@ export function providerRunningInPane(paneId: string, socket?: string): boolean 
 }
 
 /**
+ * Whether tmux says the pane's process has exited (`#{pane_dead}`, set by remain-on-exit). Only an explicit answer counts:
+ * a tmux error, a timeout or an unknown pane is 'unknown', never a death.
+ */
+export function paneLiveness(paneId: string, socket?: string): 'alive' | 'dead' | 'unknown' {
+  if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
+    return 'unknown';
+  }
+  try {
+    const call = tmuxCall(socket, undefined, ['display-message', '-t', paneId, '-p', '#{pane_dead}']);
+    if (call === null) return 'unknown';
+    const flag = tmuxExec(call.args, { stripTmux: true, stdio: 'pipe', timeout: 3000 }).trim();
+    if (call.marker !== null && flag.includes(call.marker)) return 'unknown';
+    if (flag === '1') return 'dead';
+    return flag === '0' ? 'alive' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
  * What identifies the program that holds the pane's terminal: its process group (the foreground group of the pane's
  * terminal) and the start time of that group's leader. Two reads give the same value only while the same program runs
  * in the foreground; null when it cannot be told (dead pane, no terminal, ps unavailable).
  */
-function paneProviderIdentity(paneId: string, socket?: string, server?: string): string | null {
+export function paneProviderIdentity(paneId: string, socket?: string, server?: string): string | null {
   if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
     return null;
   }
