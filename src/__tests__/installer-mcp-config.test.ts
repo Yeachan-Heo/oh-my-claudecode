@@ -24,7 +24,10 @@ vi.mock('fs', async () => {
       actual.existsSync(withRedirect(pathLike))
     ),
     readFileSync: vi.fn((pathLike: Parameters<typeof actual.readFileSync>[0], options?: Parameters<typeof actual.readFileSync>[1]) =>
-      actual.readFileSync(withRedirect(pathLike), options as never)
+      // A numeric file descriptor is not a path; it passes through unchanged.
+      typeof pathLike === 'number'
+        ? actual.readFileSync(pathLike, options as never)
+        : actual.readFileSync(withRedirect(pathLike), options as never)
     ),
   };
 });
