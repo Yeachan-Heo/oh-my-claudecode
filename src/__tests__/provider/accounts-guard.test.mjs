@@ -86,6 +86,14 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     expect(denied(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(accountsDir, 'journal.jsonl') } }, ENV))).toBe(true);
   });
 
+  it('Monitor takes the credential rules too: a command that reads the key file or prints the environment is refused, an ordinary watch passes', () => {
+    const keyFile = join(tmp.dir, 'keys', 'acme', 'main', 'token');
+    const monitor = (command) => guard.guardResponse({ tool_name: 'Monitor', tool_input: { command } }, ENV);
+    expect(denied(monitor(`cat ${keyFile}`)), 'cat of the key file').toBe(true);
+    expect(denied(monitor('printenv')), 'printenv').toBe(true);
+    expect(monitor('tail -f build.log'), 'an ordinary watch').toBe(null);
+  });
+
   it('refuses the environment through ps options, a glob that spells a printer, and env with options or assignments before the printing command', () => {
     const yes = ['ps eww -o args', 'ps e', 'ps auxe', 'printe?v', '/usr/bin/pr*nv', 'env -u HOME', 'env -C /tmp', 'env FOO=1 printenv ANTHROPIC_CUSTOM_HEADERS', 'env FOO=1 env', 'sudo env', 'bash -c printenv'];
     expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
