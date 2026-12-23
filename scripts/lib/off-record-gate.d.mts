@@ -8,6 +8,9 @@ export function offRecordSwitchOn(env?: Record<string, string | undefined>): boo
 /** "off" or "on" when the first line of the prompt is the switch command, else undefined. */
 export function offRecordCommand(prompt: unknown): "off" | "on" | undefined;
 
+/** True when the first line starts like the off-record command but is not it (`omc: off-record.`, another letter case). */
+export function offRecordNearMiss(prompt: unknown): boolean;
+
 /** The marker file of a session, or undefined when no session id or no home directory is known. */
 export function offRecordMarkerPath(sessionId: string | undefined, env?: Record<string, string | undefined>): string | undefined;
 
