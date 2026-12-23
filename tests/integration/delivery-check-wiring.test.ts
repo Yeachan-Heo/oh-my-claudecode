@@ -571,10 +571,12 @@ describe('delivery check budget', () => {
   it('creates the hook budget once, before the checks, and passes it to every check', () => {
     const source = readFileSync(hookScript, 'utf8');
     expect(source.match(/const deadlineMs = /g)).toHaveLength(1);
-    const loop = source.indexOf('for (const { stage, dir, targetUncertain, unread } of checks) {');
+    // The loop header lists the fields of each check; a field added to it must not break this test.
+    const loop = source.search(/for \(const \{[^}]*\} of checks\) \{/);
     expect(loop).toBeGreaterThan(-1);
     expect(source.indexOf('const deadlineMs = ')).toBeLessThan(loop);
-    expect(source).toMatch(/runDeliveryCheck\(\{[^}]*\bdeadlineMs\b[^}]*\}\)/);
+    const call = source.search(/runDeliveryCheck\(\{[^}]*\bdeadlineMs\b[^}]*\}\)/);
+    expect(call).toBeGreaterThan(loop);
   });
 });
 
