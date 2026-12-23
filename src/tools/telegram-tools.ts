@@ -13,6 +13,7 @@ import { getNotificationConfig } from '../notifications/config.js';
 import { sendTelegramDocument } from '../notifications/dispatcher.js';
 import { redactTokens } from '../notifications/redact.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { verifyPath } from '../../scripts/provider/lib/advisor-input.cjs';
 import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
 
@@ -40,6 +41,10 @@ async function handler(args: unknown) {
   const parsed = argsSchema.safeParse(args);
   if (!parsed.success) {
     return reply('Invalid arguments: path is required; caption is at most 1024 characters.', true);
+  }
+
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    return reply('Not sent: this session is off-record.', true);
   }
 
   const telegram = getNotificationConfig()?.telegram;
@@ -77,7 +82,7 @@ export const telegramTools: ToolDef[] = [
   {
     name: TOOL_NAME,
     description:
-      'Send a project file to the Telegram chat as a document. Needs OMC_TELEGRAM_BOT_TOKEN and OMC_TELEGRAM_CHAT_ID, or the notification config. Refused: files under .git, .omc or .claude, .env*, *.pem, id_rsa*, or over 50 MiB; other secret files are not.',
+      'Send a project file to Telegram as a document. Needs OMC_TELEGRAM_BOT_TOKEN and OMC_TELEGRAM_CHAT_ID or the notification config. Refused: files under .git, .omc, .claude, .env*, *.pem, id_rsa*, and files over 50 MiB. Other secret files are not refused.',
     annotations: { openWorldHint: true },
     schema: telegramSendFileSchema,
     handler,

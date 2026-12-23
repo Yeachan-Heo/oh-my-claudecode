@@ -79,7 +79,7 @@ const server = new Server(
 
 // Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
 if (sessionResources) {
-  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR));
+  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR), process.env.CLAUDE_PROJECT_DIR);
 }
 // The built-in tools, and the custom tools once main() has loaded them.
 let serverTools: ToolDef[] = allTools;
