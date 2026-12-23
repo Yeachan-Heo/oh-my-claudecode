@@ -76,6 +76,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'shell-options.mjs',
   'shell-parse.mjs',
   'shell-wrappers.mjs',
+  'skill-curator-lock.mjs',
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',
@@ -207,6 +208,9 @@ describe('install() standalone hook reconciliation', () => {
             CLAUDE_PLUGIN_ROOT: '',
             OMC_STATE_DIR: '',
             OMC_NOTIFY: '0',
+            // A detached update-cache refresh would write under CLAUDE_CONFIG_DIR after the hook returns, racing afterEach's
+            // rmSync. The guard OMC_HOOK_BACKGROUND_CHILD=1 is the existing way to stop that spawn; the test does not need it.
+            OMC_HOOK_BACKGROUND_CHILD: '1',
             ...extraEnv,
           },
         },
