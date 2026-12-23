@@ -226,6 +226,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_DISCIPLINE",
+      "class": "public"
+    },
+    {
       "name": "OMC_DISCORD",
       "class": "internal"
     },
@@ -1387,6 +1391,10 @@
     },
     {
       "name": "OMC_TODO_STOP_REASON_FIELDS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TOOL_POLICIES",
       "class": "public"
     },
     {

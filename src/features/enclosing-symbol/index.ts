@@ -163,11 +163,12 @@ function toSymbol(candidate: Candidate): EnclosingSymbol {
   return { name: candidate.name, kind: candidate.kind, startLine: candidate.startLine, endLine: candidate.endLine };
 }
 
-/**
- * The innermost symbol of each requested line (1-based) of `file`, read as one parse. Synchronous, so a
- * caller with a time budget counts the parse of a file of up to MAX_FILE_BYTES in full.
- */
-export function enclosingSymbols(file: string, lines: readonly number[]): EnclosingResult {
+type ParsedFile =
+  | { status: 'parsed'; rule: LanguageRule; root: SgNode }
+  | Exclude<EnclosingResult, { status: 'ok' }>;
+
+/** The syntax tree of `file` with its language rule; the size limit and the load rule apply to every reader of the tree. */
+function parseFile(file: string): ParsedFile {
   const rule = LANGUAGE_BY_EXTENSION[extname(file).toLowerCase()];
   if (!rule) return { status: 'skipped', reason: 'unsupported' };
 
@@ -184,14 +185,72 @@ export function enclosingSymbols(file: string, lines: readonly number[]): Enclos
 
   try {
     const source = readFileSync(file, 'utf8');
-    const root = mod.parse(mod.Lang[rule.lang], source).root();
-    const candidates = candidatesOf(root, rule);
+    return { status: 'parsed', rule, root: mod.parse(mod.Lang[rule.lang], source).root() };
+  } catch (error) {
+    return { status: 'error', reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * The innermost symbol of each requested line (1-based) of `file`, read as one parse. Synchronous, so a
+ * caller with a time budget counts the parse of a file of up to MAX_FILE_BYTES in full.
+ */
+export function enclosingSymbols(file: string, lines: readonly number[]): EnclosingResult {
+  const parsed = parseFile(file);
+  if (parsed.status !== 'parsed') return parsed;
+  try {
+    const candidates = candidatesOf(parsed.root, parsed.rule);
     const symbols = new Map<number, EnclosingSymbol | null>();
     for (const line of lines) {
       const hit = innermost(candidates, line);
       symbols.set(line, hit ? toSymbol(hit) : null);
     }
     return { status: 'ok', symbols };
+  } catch (error) {
+    return { status: 'error', reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** A parse error the grammar recovered from: `line` is 1-based, `column` is 0-based. */
+export interface SyntaxErrorAt {
+  line: number;
+  column: number;
+}
+
+export type SyntaxErrorResult =
+  | { status: 'ok'; errors: SyntaxErrorAt[] }
+  | Exclude<EnclosingResult, { status: 'ok' }>;
+
+/**
+ * The parse errors under `root`, in document order: the ERROR nodes, and the MISSING tokens the parser inserts while it
+ * recovers, which are nodes of zero width. The tree is walked and kinds are compared by name, because a kind rule did not
+ * match ERROR nodes here. The root is never a missing token: an empty file is a zero-width root and parses cleanly.
+ */
+function errorNodesOf(root: SgNode): SgNode[] {
+  const found: SgNode[] = [];
+  const stack: SgNode[] = [root];
+  for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+    const range = node.range();
+    const missing = node.parent() !== null && range.start.index === range.end.index;
+    if (node.kind() === 'ERROR' || missing) found.push(node);
+    stack.push(...node.children());
+  }
+  return found.sort((a, b) => a.range().start.index - b.range().start.index);
+}
+
+/**
+ * The ERROR nodes of `file`, read as one parse with the same language table, size limit and load rule as
+ * enclosingSymbols. A file that parses cleanly gives an empty list.
+ */
+export function syntaxErrorLines(file: string): SyntaxErrorResult {
+  const parsed = parseFile(file);
+  if (parsed.status !== 'parsed') return parsed;
+  try {
+    const errors = errorNodesOf(parsed.root).map((node) => {
+      const start = node.range().start;
+      return { line: start.line + 1, column: start.column };
+    });
+    return { status: 'ok', errors };
   } catch (error) {
     return { status: 'error', reason: error instanceof Error ? error.message : String(error) };
   }

@@ -1791,6 +1791,25 @@ async function main() {
       } catch { /* the content rules are skipped for this call */ }
     }
 
+    // Opt-in discipline mode (OMC_DISCIPLINE or ~/.omc/discipline.json): counts a successful edit and a passing check for the
+    // Stop gate (lib/discipline.mjs). Loaded only here, so the hook stays cheap while the mode is off.
+    try {
+      const discipline = await import(pathToFileURL(join(__dirname, 'lib', 'discipline.mjs')).href);
+      if (discipline.disciplineOn()) {
+        const { writePath } = await resolveSessionStatePathsForHook(directory, discipline.DISCIPLINE_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: discipline.DISCIPLINE_STATE_FILE });
+        discipline.recordDisciplineEvent(writePath, {
+          toolName,
+          command: toolInput?.command,
+          filePath: toolInput?.file_path ?? toolInput?.notebook_path,
+          // A Bash check fails by its exit code, as the TDD guard above reads it; an edit fails by its structured result.
+          failed: toolName === 'Bash'
+            ? isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput)
+            : structuredWriteFailure === true,
+          background: isBackgroundToolInvocation(toolInput),
+        });
+      }
+    } catch { /* never breaks the hook */ }
+
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
     const baseMessage = combineMessages(
