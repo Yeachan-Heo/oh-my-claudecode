@@ -54,6 +54,8 @@ export type SandboxErrorCode =
   | 'git_failed'
   | 'registry_invalid'
   | 'unsafe_branch_location'
+  | 'branch_has_descendants'
+  | 'branch_has_snapshots'
   | 'submodule_dirty'
   | 'embedded_repository';
 
