@@ -912,19 +912,19 @@ omc checkpoint prune
 - `create` never touches HEAD or the working tree; restore points appear only under `refs/omc/checkpoints/`
 - `diff` lists the paths that differ between a checkpoint and the working tree
 - `rollback` restores the worktree and index and removes files created after the snapshot (`git clean -fd` keeps ignored paths such as `node_modules`)
-- `rollback --path <p>` restores only the given paths and keeps the rest of the working tree; it refuses, before anything is written, a restore that would overwrite or remove something the worktree snapshot does not hold (ignored, nested-repository, `.git` or `.omc` content), and it removes only files the snapshot holds and the checkpoint lacks; a submodule is restored to its commit only, the files inside it are not restored and stay as they are
-- `rollback --turn <n>` uses the first automatic checkpoint of turn `n`
+- `rollback --path <p>` restores only the given paths and keeps the rest of the working tree; it refuses, before anything is written, a restore that would overwrite or remove something the worktree snapshot does not hold (ignored, nested-repository, `.git` or `.omc` content), and it removes only files the snapshot holds and the checkpoint lacks; for a submodule only the recorded commit in the index is restored; its checkout is not touched
+- `rollback --turn <n>` uses the first automatic checkpoint of turn `n`; when several sessions have a turn `n` it refuses and asks for `--session <id>`
 - `rollback` refuses to discard uncommitted changes unless `--force` is passed (whole-tree rollback); every rollback first writes a `pre-rollback <id>` checkpoint
 - Requires a git repository for `create`; no external storage is involved
 
 #### Automatic checkpoints (`OMC_AUTO_CHECKPOINT=1`, default off)
 
-With `OMC_AUTO_CHECKPOINT=1`, the UserPromptSubmit and PreToolUse hooks take one checkpoint per turn and agent (label `auto t<turn> <agent>: <prompt>`) before the first `Write`, `Edit`, `MultiEdit`, `NotebookEdit` or `Bash` call. Subagent calls are covered too. The first checkpoint of a turn writes no new ref when the tree is unchanged since the previous checkpoint; later agents of the same turn always get their own. A snapshot takes at most 8 seconds; a failed snapshot never blocks the tool.
+With `OMC_AUTO_CHECKPOINT=1`, the UserPromptSubmit and PreToolUse hooks take one checkpoint per turn and agent (label `auto t<turn> <session>/<agent>: <prompt>`) before the first call of a write tool: `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Bash`, `PowerShell`, or the OMC tools `ast_grep_replace`, `lsp_rename` and `python_repl` (under either MCP server name). Subagent calls are covered too. A checkpoint writes no new ref when the tree is unchanged since the previous checkpoint, whichever agent asks. A snapshot takes at most 8 seconds; a failed snapshot never blocks the tool.
 
 - `OMC_AUTO_CHECKPOINT_KEEP` (default `50`): newest automatic checkpoints kept; older ones are pruned after each snapshot. Other labels are never pruned automatically.
 - `OMC_AUTO_CHECKPOINT_DAYS` (default `7`): automatic checkpoints older than this many days are pruned.
 - Outside a git repository, automatic checkpoints go to a shadow git directory under the OMC state root (`<OMC_HOME>/state/checkpoints/<project>.git`); the directory itself gets no `.git`.
-- `omc checkpoint list`, `diff` and `rollback` in a terminal read the shadow directory only when `OMC_AUTO_CHECKPOINT=1` is set in that shell too (the hooks get it from the `env` block of the settings file, a plain terminal does not). Without it, a directory outside git reports no checkpoints.
+- `omc checkpoint list`, `diff` and `rollback` in a terminal read the shadow directory only when `OMC_AUTO_CHECKPOINT=1` is set in that shell too (the hooks get it from the `env` block of the settings file, a plain terminal does not). Without it, these commands in a directory outside git fail with `not inside a git repository`.
 - The `.omc/` state directory is never part of a snapshot and never removed by a rollback.
 
 #### Turn commits and `omc undo` (`OMC_AUTO_COMMIT=1`, default off)
