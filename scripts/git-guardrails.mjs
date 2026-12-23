@@ -1876,20 +1876,27 @@ function substitutionResult(text) {
 }
 // The last segment of a program word (after the last / or \) ends in a variable, or in git or gh: only such a program makes its push or merge a hit.
 const PROGRAM_NAME_END = /(git|gh)(\.exe)?$/i;
-// The push or merge that stands in the subcommand position of a call whose program holds a parameter ($P/git push, $DOCKER push, "$P/gh" pr merge).
-// The subcommand position is the word after the program, after the global options of git, or the action after pr of gh. Null for any other word
-// (find "$DIR" -name push, "$PY" x.py merge) and for a program that is neither a variable nor ends in git or gh.
+// The push or merge that stands in the subcommand position of a call whose program holds a parameter ($P/git push, "$P/git" --no-pager push,
+// $g -C dir push, $g -c k=v merge x, $P pr merge, "$P/gh" pr $(echo merge) 7). A program that ends in git is read as git: its subcommand is the word after
+// the global options of git, as gitInvocation reads them. A program that ends in gh is read as gh: its action is the word after pr (ghPrAction). A variable
+// program may be either, so the words after it are read both ways: as the words of a git call (gitInvocation, the same option list) and as the words of a
+// gh call (ghPrAction). A substitution of echo that names merge is read as merge. Null for any other word (find "$DIR" -name push, "$PY" x.py merge,
+// "$PY" -m pytest push) and for a program that is neither a variable nor ends in git or gh.
 function programParameterHit(words, command) {
   const name = words[command.index].split(/[\\/]/).pop();
   if (!PARAMETER_TEXT.test(name) && !PROGRAM_NAME_END.test(name)) return null;
+  if (command.executable === 'gh' || command.executable === 'gh.exe') return ghPrAction(words) === 'merge' ? 'merge' : null;
   if (command.executable === 'git') {
     const invocation = gitInvocation(words);
     const subcommand = invocation && !invocation.label ? invocation.subcommand : null;
     return subcommand === 'push' || subcommand === 'merge' ? subcommand : null;
   }
-  if (command.executable === 'gh' || command.executable === 'gh.exe') return ghPrAction(words) === 'merge' ? 'merge' : null;
-  const subcommand = words[command.index + 1];
-  return subcommand === 'push' || subcommand === 'merge' ? subcommand : null;
+  const rest = words.slice(command.index + 1);
+  const invocation = gitInvocation(['git', ...rest]);
+  const subcommand = invocation && !invocation.label ? invocation.subcommand : null;
+  if (subcommand === 'push' || subcommand === 'merge') return subcommand;
+  const action = ghPrAction(['gh', ...rest]);
+  return action === 'merge' || (action !== null && SUBSTITUTED_TEXT.test(action) && /\bmerge\b/.test(action)) ? 'merge' : null;
 }
 // True when words name a push argument: a separate word equal to push, also after an option (`git --no-pager push`, `git -p push`). The guard does not know
 // which options take a value, so `--event push` and `--grep push` count too: the refusal is an unread target, not a claim that they push. `src/push.test.ts`

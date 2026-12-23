@@ -380,6 +380,11 @@ describe('deliveryTargets', () => {
     ['a push that a substitution of echo names after a variable program', '"$P/git" $(echo push) origin main', 'push'],
     ['a push after a variable program and a -C option', '"$DIR/git" -C "$d" push origin main', 'push'],
     ['a merge that a substitution of echo names after a variable gh program', '"$P/gh" pr $(echo merge) 7', 'merge'],
+    ['a push after a variable program and a global -C option', '$g -C dir push origin main', 'push'],
+    ['a push after a quoted variable program and a global option', '"$g" --no-pager push origin main', 'push'],
+    ['a merge after a variable program and a global -c option', '$g -c k=v merge x', 'merge'],
+    ['a merge after a variable program and pr', '$P pr merge', 'merge'],
+    ['a merge that a substitution of echo names after a variable program and pr', '$P pr $(echo merge)', 'merge'],
   ])('refuses %s as an unread %s target', (_name, command, stage) => {
     expect(deliveryTargets(command, '/here').some((target) => target.unread === true && target.stage === stage)).toBe(true);
   });
@@ -393,6 +398,7 @@ describe('deliveryTargets', () => {
     ['a push argument of find after a variable path', 'find "$DIR" -name push'],
     ['a merge argument of a script held in a variable', '"$PY" x.py merge'],
     ['a grep for push after a variable git program', '"$P/git" log --grep push'],
+    ['a push argument of a python -m option after a variable program', '"$PY" -m pytest push'],
   ])('does not read %s as a push or merge', (_name, command) => {
     expect(deliveryTargets(command, '/here')).toEqual([]);
   });
