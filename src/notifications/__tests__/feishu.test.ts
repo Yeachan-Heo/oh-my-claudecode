@@ -179,8 +179,51 @@ describe("Feishu reply channel", () => {
     expect(state.feishuLastMessageIds).toEqual(["om_msg_1"]);
     expect(api.lists[0].searchParams.get("start_time")).toBe("1000");
     expect(api.lists[0].searchParams.get("container_id")).toBe(CHAT);
+    expect(lookupByMessageId).toHaveBeenCalledWith("feishu", "om_bot_1");
     expect(api.sends).toHaveLength(1);
     expect(api.sends[0].body.content).toBe(JSON.stringify({ text: "Injected into Claude Code session." }));
+  });
+
+  it("does not inject the same reply again when a later poll lists it again in the same second", async () => {
+    installFeishuFetch([listPage([message()]), listPage([message()])]);
+    const state = freshState();
+
+    await pollFeishu(config, state, new RateLimiter(10));
+    await pollFeishu(config, state, new RateLimiter(10));
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(state.feishuLastMessageIds).toEqual(["om_msg_1"]);
+  });
+
+  it("injects two messages that share a create_time once each and not again on the next poll", async () => {
+    const pair = [message({ message_id: "om_msg_1" }), message({ message_id: "om_msg_2" })];
+    installFeishuFetch([listPage(pair), listPage(pair)]);
+    const state = freshState();
+
+    await pollFeishu(config, state, new RateLimiter(10));
+    expect(sendToPane).toHaveBeenCalledTimes(2);
+    expect(state.feishuLastMessageIds).toEqual(["om_msg_1", "om_msg_2"]);
+
+    await pollFeishu(config, state, new RateLimiter(10));
+    expect(sendToPane).toHaveBeenCalledTimes(2);
+  });
+
+  it("injects only the new message when a later poll lists the old one again", async () => {
+    const later = message({
+      message_id: "om_msg_2",
+      create_time: "1000600",
+      body: { content: JSON.stringify({ text: "second reply" }) },
+    });
+    installFeishuFetch([listPage([message()]), listPage([message(), later])]);
+    const state = freshState();
+
+    await pollFeishu(config, state, new RateLimiter(10));
+    await pollFeishu(config, state, new RateLimiter(10));
+
+    expect(sendToPane).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(sendToPane).mock.calls[1][1]).toContain("second reply");
+    expect(state.feishuLastCreateTimeMs).toBe(1000600);
+    expect(state.feishuLastMessageIds).toEqual(["om_msg_2"]);
   });
 
   it("injects nothing from a sender outside the authorized open_id list and still moves the cursor", async () => {
