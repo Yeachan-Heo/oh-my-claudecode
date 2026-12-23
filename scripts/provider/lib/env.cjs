@@ -40,10 +40,15 @@ function windowOf(profile, tier) {
 // then be a guess.
 function compactWindowEnv(profile) {
   if (!profile.windows) return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(profile.contextWindow) };
-  const smallest = Math.min(...Object.values(profile.windows).map((window) => window.contextWindow));
-  const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(MIN_COMPACT_WINDOW, smallest)) };
-  if (profile.windows[profile.models.default]?.fallback !== true) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(smallest);
-  return env;
+  // One window for the session: the smallest window of the tiers it uses (fallback tiers count with the profile default), so no tier is sent
+  // more than its model accepts.
+  const window = Math.min(...Object.values(profile.windows).map((tier) => tier.contextWindow));
+  // With a hard window (the default tier's window is known) compaction must start before that window, so the compaction window is the hard window
+  // itself; the minimum of 100000 applies only without a hard window.
+  if (profile.windows[profile.models.default]?.fallback !== true) {
+    return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window), CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(window) };
+  }
+  return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(MIN_COMPACT_WINDOW, window)) };
 }
 
 function displayDescription(profile, tier) {
@@ -167,8 +172,8 @@ function advisorControls(env, skipped = () => {}) {
 }
 
 // Allow-list for executor environments (built from these names, not by removing known ones).
-const BASE_ENV = Object.freeze(['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', 'TZ', 'TERM', 'COLORTERM', 'TMUX', 'TMUX_PANE', 'SHELL', 'LOGNAME', 'DISABLE_AUTOUPDATER', 'DISABLE_ERROR_REPORTING']);
-const SESSION_ENV = Object.freeze(['SSH_AUTH_SOCK', 'CLAUDE_CONFIG_DIR', 'XDG_RUNTIME_DIR']);
+const BASE_ENV = Object.freeze(['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', 'TZ', 'TERM', 'COLORTERM', 'TMUX', 'TMUX_PANE', 'SHELL', 'LOGNAME', 'DISABLE_AUTOUPDATER', 'DISABLE_ERROR_REPORTING', 'OMC_KIRO']);
+const SESSION_ENV = Object.freeze(['SSH_AUTH_SOCK', 'CLAUDE_CONFIG_DIR', 'XDG_RUNTIME_DIR', 'OMC_STATE_DIR']);
 const WORKER_ENV = Object.freeze(['OMC_WORKER_LAUNCH_ATTEMPT_ID', 'OMC_STATE_DIR']);
 const BASE_PREFIXES = Object.freeze(['LC_', 'OMC_TEAM_']);
 const SESSION_PREFIXES = Object.freeze(['OMC_JEV']);
@@ -248,6 +253,14 @@ function isForeignProvider(env) {
   return !isAnthropicUrl(base);
 }
 
+// The ANTHROPIC_BASE_URL of the env block of a settings object when it names an address outside Anthropic, else null. The account token must not go
+// there, so the launcher and the process-transport worker refuse a start with it. The caller prints nothing of the value.
+function foreignBaseUrlIn(settings) {
+  const block = settings && settings.env && typeof settings.env === 'object' ? settings.env : null;
+  const base = block ? block.ANTHROPIC_BASE_URL : undefined;
+  return typeof base === 'string' && !isAnthropicUrl(base) ? base : null;
+}
+
 module.exports = {
   providerEnv,
   PROVIDER_ENV_KEYS,
@@ -265,4 +278,5 @@ module.exports = {
   isAccountPoolGateway,
   isAnthropicUrl,
   isForeignProvider,
+  foreignBaseUrlIn,
 };

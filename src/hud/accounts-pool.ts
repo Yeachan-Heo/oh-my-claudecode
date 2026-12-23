@@ -147,7 +147,7 @@ function lastChangeLabel(change: AccountChange): string {
 
 // The notice: the account that hit the limit, then the command that resumes this session on the next free account.
 function noticeLabel(notice: NonNullable<AccountPoolView['notice']>): string {
-  if (notice.command !== null) return `limit on ${notice.account}, continue: ${notice.command}`;
+  if (notice.command !== null) return `limit on ${notice.account}, continue with the command printed below`;
   if (notice.next === null) return `limit on ${notice.account}, no free account`;
   return `limit on ${notice.account}, free account: ${notice.next}`;
 }
@@ -160,4 +160,9 @@ export function renderAccountPool(view: AccountPoolView): string {
   if (view.lastChange) parts.push(lastChangeLabel(view.lastChange));
   if (view.gatewayDown) parts.push('account gateway down');
   return parts.join(' · ');
+}
+
+/** The resume command of the notice, or null. The HUD prints it whole on its own line, never inside the pool line that is truncated to the width. */
+export function noticeCommandOf(view: AccountPoolView): string | null {
+  return view.notice?.command ?? null;
 }

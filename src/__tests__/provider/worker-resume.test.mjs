@@ -6,12 +6,16 @@
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { makeTmp, fakeKeyFile, writeProfile } from './_helpers.mjs';
 
 const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
 const NOTICE_SCRIPT = fileURLToPath(new URL('../../../scripts/accounts-notice.mjs', import.meta.url));
+const require = createRequire(import.meta.url);
+const ACCOUNTS = require('../../../scripts/provider/lib/accounts.cjs');
+const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
 
 const GATEWAY_PORT = 41008;
 // The gateway keys the lead of an account session carries (see worker-accounts.test.mjs).
@@ -27,7 +31,8 @@ const LEAD_GATEWAY = {
 // Fake `claude`. It records each run (argv, token, worker id, state directory) in <home>/runs/<n>.json. The first FAKE_FAIL_RUNS runs
 // report FAKE_ERROR through the real hook. A failing run then stays alive (FAKE_ALIVE=1, until killed; it ends by itself after 15 s so
 // that a failing test cannot leave it behind) or exits with code 1. Later runs succeed. A run that receives SIGTERM leaves the marker
-// <home>/sigterm-<n> before it exits (the wrapper stops a limited run this way).
+// <home>/sigterm-<n> before it exits (the wrapper stops a limited run this way). With FAKE_UNBENCH=<account> the last failing run clears that account's
+// bench once the worker has written aborted-no-account to workers.jsonl, and only then sends its row again (no timer decides the test).
 const FAKE_CLAUDE = [
   `#!${process.execPath}`,
   "const fs = require('node:fs');",
@@ -41,8 +46,22 @@ const FAKE_CLAUDE = [
   "const sessionId = at('--session-id') || at('--resume');",
   "fs.writeFileSync(home + '/runs/' + n + '.json', JSON.stringify({ argv, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, workerId: process.env.OMC_ACCOUNTS_WORKER_ID ?? null, stateDir: process.env.OMC_ACCOUNTS_STATE_DIR ?? null }));",
   "if (process.env.FAKE_ALIEN === '1') { fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: 'another-start' }) + '\\n'); process.exit(1); }",
+  "const notice = () => spawnSync(process.execPath, [process.env.FAKE_NOTICE], { input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: sessionId, error: process.env.FAKE_ERROR }), env: process.env, encoding: 'utf8' });",
   'if (n <= Number(process.env.FAKE_FAIL_RUNS || 0)) {',
-  "  spawnSync(process.execPath, [process.env.FAKE_NOTICE], { input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: sessionId, error: process.env.FAKE_ERROR }), env: process.env, encoding: 'utf8' });",
+  '  notice();',
+  "  if (process.env.FAKE_UNBENCH && n === Number(process.env.FAKE_FAIL_RUNS)) {",
+  "    // The last failing run waits until the worker has refused its resume (aborted-no-account in workers.jsonl), clears the bench of the account",
+  "    // FAKE_UNBENCH in the state file and only then sends the row again.",
+  "    const refused = () => fs.existsSync(process.env.FAKE_WORKERS_FILE) && fs.readFileSync(process.env.FAKE_WORKERS_FILE, 'utf8').includes('aborted-no-account');",
+  "    const freeAndRetry = () => {",
+  "      if (!refused()) { setTimeout(freeAndRetry, 50); return; }",
+  "      const state = JSON.parse(fs.readFileSync(process.env.FAKE_STATE_FILE, 'utf8'));",
+  "      delete state.bench.accounts[process.env.FAKE_UNBENCH];",
+  "      fs.writeFileSync(process.env.FAKE_STATE_FILE, JSON.stringify(state));",
+  '      notice();',
+  '    };',
+  '    setTimeout(freeAndRetry, 50);',
+  '  }',
   "  if (process.env.FAKE_ALIVE === '1') setTimeout(() => process.exit(1), 15000);",
   '  else process.exit(1);',
   '} else {',
@@ -141,6 +160,29 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     expect(rows.some((row) => row.result === 'resumed_on' && row.resume === 2)).toBe(false);
   }, 60_000);
 
+  it('a limit row of a child that found no free account is decided again once an account frees up: the child is stopped and resumed on that account', () => {
+    const f = fixture(pool(['a', 'b', 'c']), 'process');
+    // c is benched for an hour, so no timer decides anything. The first limit (a) resumes on b; the second (b) finds no free account and the worker
+    // writes aborted-no-account while the child goes on. Only then the fake child clears the bench of c and sends its row again: that row is decided
+    // now, the child is stopped and the session resumes on c.
+    const { profile } = loadProfile(f.env);
+    ACCOUNTS.markFailure(profile, f.env, { account: 'c', reason: 'retry_after', resetAt: Date.now() + 3600_000 });
+    const r = f.run({
+      FAKE_FAIL_RUNS: '2',
+      FAKE_ERROR: 'rate_limit',
+      FAKE_ALIVE: '1',
+      FAKE_UNBENCH: 'c',
+      FAKE_WORKERS_FILE: join(f.dir, 'cfg', 'state', 'workers.jsonl'),
+      FAKE_STATE_FILE: join(f.state, 'state.json'),
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(f.runs().map((run) => run.token)).toEqual([tokenOf('a'), tokenOf('b'), tokenOf('c')]);
+    expect(existsSync(join(f.home, 'sigterm-2'))).toBe(true);
+    const rows = f.rowsOf('workers.jsonl');
+    expect(rows.some((row) => row.result === 'aborted-no-account')).toBe(true);
+    expect(rows.some((row) => row.result === 'resumed_on' && row.account === 'c')).toBe(true);
+  }, 60_000);
+
   it('a child that exits by itself after a failure row is resumed the same way', () => {
     const f = fixture(pool(['a', 'b']), 'process');
     const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'billing_error' });
@@ -205,6 +247,24 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     mkdirSync(join(f.dir, 'work', '.claude'), { recursive: true });
     writeFileSync(join(f.dir, 'work', '.claude', 'settings.local.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }));
     const r = f.run();
+    expect(r.status, r.stderr).toBe(2);
+    expect(f.runs()).toHaveLength(0);
+  }, 60_000);
+
+  it('process transport in a linked work tree: an apiKeyHelper in settings.local.json of the main checkout is refused, as in the work tree', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const main = join(f.dir, 'main');
+    const tree = join(f.dir, 'tree');
+    mkdirSync(main, { recursive: true });
+    spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: main });
+    writeFileSync(join(main, 'file.txt'), 'x\n');
+    spawnSync('git', ['add', '.'], { cwd: main });
+    spawnSync('git', ['-c', 'user.email=a@example.com', '-c', 'user.name=a', 'commit', '-q', '-m', 'base'], { cwd: main });
+    const add = spawnSync('git', ['worktree', 'add', '-q', tree, 'HEAD'], { cwd: main, encoding: 'utf8' });
+    expect(add.status, add.stderr).toBe(0);
+    mkdirSync(join(main, '.claude'), { recursive: true });
+    writeFileSync(join(main, '.claude', 'settings.local.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }));
+    const r = f.run({ OMC_TEAM_WORKER_CWD: tree });
     expect(r.status, r.stderr).toBe(2);
     expect(f.runs()).toHaveLength(0);
   }, 60_000);
