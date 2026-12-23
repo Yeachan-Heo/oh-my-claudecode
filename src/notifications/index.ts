@@ -177,8 +177,9 @@ export async function notify(
   }
 
   try {
-    // An off-record session sends nothing (OMC_OFF_RECORD=1 and the session is switched off).
-    if (isOffRecordEgress({ sessionId: data.sessionId })) {
+    // An off-record session sends nothing (OMC_OFF_RECORD=1 and the session is switched off). A graph run names its run,
+    // not its session, so the Claude Code session this process runs in is checked as well.
+    if (isOffRecordEgress({ sessionId: data.sessionId }) || isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
       return null;
     }
 

@@ -10,7 +10,7 @@ import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES, SESSION_METRICS_MODE_FILES } from '../../lib/mode-names.js';
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
-import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob, setSessionEndOffRecord } from './cleanup-manifest.js';
+import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareSessionEndManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
@@ -1141,8 +1141,6 @@ function buildDurableSessionEndPayload(directory: string, input: SessionEndInput
     initialTeamNames: teamName ? [teamName] : [],
     notificationProfile: typeof process.env.OMC_NOTIFY_PROFILE === 'string' ? process.env.OMC_NOTIFY_PROFILE : undefined,
     openClawEnabled: process.env.OMC_OPENCLAW === '1',
-    // Read here, where the hook still has the real environment: the deferred actions run in children without it.
-    ...(isOffRecordEgress({ sessionId: input.session_id }) ? { offRecord: true } : {}),
   };
 }
 
@@ -1162,10 +1160,8 @@ export async function processSessionEnd(input: SessionEndInput): Promise<HookOut
     const metrics = recordSessionMetrics(directory, input);
     const payload = buildDurableSessionEndPayload(directory, input, metrics);
     const chain = planChainEnqueue(directory, input.session_id, input.reason);
-    const manifest = prepareCoreManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
+    const manifest = prepareSessionEndManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
     if (!manifest) return { continue: true };
-    // A repeated end gets the job of the first end back, with that end's off-record state: this end's state is written to it.
-    if ((manifest.actions.callback.payload?.offRecord === true) !== (payload.offRecord === true)) setSessionEndOffRecord(directory, input.session_id, payload.offRecord === true);
     exportSessionSummary(directory, metrics);
     // The manifest already carries the enqueued chain, so the worker must be
     // launched even when inline cleanup or core sealing fails — the worker's
