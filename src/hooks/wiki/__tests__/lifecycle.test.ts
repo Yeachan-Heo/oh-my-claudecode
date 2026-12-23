@@ -1445,6 +1445,34 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     }));
 
 
+    it('finishes an undo of a merge that an interruption stopped after it gave a moved claim back', () => withClaims(() => {
+      const { toId, fromId } = seedMergeRelations();
+      runWikiLifecycle(tempDir, {
+        action: 'merge',
+        page: 'seu.md',
+        other: 'southeast-university.md',
+        requestId: 'req-merge-claims-undo',
+        reason: 'same university',
+      });
+      // The stopped undo wrote the claim back to the merged page, and stopped before it restored the archived page.
+      const moved = readClaim(tempDir, toId);
+      if (moved === null) throw new Error('the moved claim is missing');
+      writeClaimUnsafe(tempDir, { frontmatter: { ...moved.frontmatter, to: 'southeast-university.md' }, text: moved.text });
+
+      runWikiLifecycle(tempDir, {
+        action: 'undo',
+        target: 'req-merge-claims-undo',
+        requestId: 'req-undo-claims',
+        reason: 'merged by mistake',
+      });
+
+      expect(fs.existsSync(wikiPath('southeast-university.md'))).toBe(true);
+      expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(false);
+      expect(readClaim(tempDir, toId)?.frontmatter).toMatchObject({ subject: 'ana.md', to: 'southeast-university.md' });
+      expect(readClaim(tempDir, fromId)?.frontmatter).toMatchObject({ subject: 'southeast-university.md', from: 'southeast-university.md', to: 'ana.md' });
+      expect(JSON.parse(fs.readFileSync(wikiPath('.receipts/req-merge-claims-undo.json'), 'utf-8')).undoneBy).toBe('req-undo-claims');
+    }));
+
     it('refuses an undo whose restored text is blacklisted before any page is restored', () => {
       seed('seu.md', 'seu', 'SEU is a university.');
       seed('southeast-university.md', 'Southeast University', 'The same university.');

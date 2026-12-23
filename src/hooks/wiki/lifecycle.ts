@@ -547,8 +547,9 @@ function merge(
 
 /**
  * The claims an undo of a merge writes back: each claim the merge moved, and each claim that replaced one of them. A link
- * that still names the survivor goes back to the page it named; a link that names another page was changed by someone
- * else, and the undo refuses. The rest of each record stays as it is.
+ * that still names the survivor goes back to the page it named; a link already at that page was put back by an undo that
+ * stopped after this step, so it is left as it is. A link that names another page was changed by someone else, and the
+ * undo refuses. The rest of each record stays as it is.
  */
 function claimsToRestore(root: string, target: WikiLifecycleReceipt, targetId: string): Claim[] {
   const moved = new Map<string, Extract<WikiLifecycleEffect, { kind: 'claim' }>>();
@@ -557,7 +558,8 @@ function claimsToRestore(root: string, target: WikiLifecycleReceipt, targetId: s
     const claim = readClaim(root, effect.claimId);
     if (!claim) throw new Error(`claim ${effect.claimId} is gone; undo refused`);
     for (const field of CLAIM_LINK_FIELDS) {
-      if (effect.before[field] !== undefined && claim.frontmatter[field] !== effect.survivor) {
+      const before = effect.before[field];
+      if (before !== undefined && claim.frontmatter[field] !== effect.survivor && claim.frontmatter[field] !== before) {
         throw new Error(`${field} of claim ${effect.claimId} changed since ${targetId}; undo refused`);
       }
     }
