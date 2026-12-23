@@ -1937,9 +1937,12 @@ async function main() {
     }
 
     // No blocking needed. A finalize or research release keeps its system message.
-    const messages = [endGate?.systemMessage, researchGate?.decision === "release" ? researchGate.systemMessage : undefined].filter(Boolean);
-    const release = { continue: true, suppressOutput: true };
-    console.log(JSON.stringify(messages.length ? { ...release, systemMessage: messages.join("\n") } : release));
+    const release = endGate ?? { continue: true, suppressOutput: true };
+    const systemMessage = [
+      release.systemMessage,
+      researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
+    ].filter(Boolean).join("\n");
+    console.log(JSON.stringify(systemMessage ? { ...release, systemMessage } : release));
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     // CRITICAL: Use process.stdout.write instead of console.log to avoid
