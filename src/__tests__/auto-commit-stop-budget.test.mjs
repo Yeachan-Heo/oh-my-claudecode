@@ -82,8 +82,8 @@ describe('turn commit behaviour in a temporary repository', () => {
     return dir;
   }
 
-  function git(dir, args) {
-    return execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  function git(dir, args, input) {
+    return execFileSync('git', args, { cwd: dir, encoding: 'utf8', input }).trim();
   }
 
   const turn = { sessionId: 's1', turn: 1, prompt: 'edit', startDirty: {} };
@@ -322,6 +322,87 @@ describe('turn commit behaviour in a temporary repository', () => {
     expect(autoCommit.commitTurnChanges(dir, turn)).toEqual({ committed: true, failed: false });
     expect(git(dir, ['ls-tree', '-r', '--name-only', 'HEAD']).split('\n')).not.toContain('staged.txt');
     expect(git(dir, ['diff', '--cached', '--name-only'])).toBe('staged.txt');
+  });
+
+  it('keeps a deletion out of the save commit while the status holds a submodule addition', () => {
+    const dir = repo();
+    const sub = join(dir, 'vendor', 'lib');
+    mkdirSync(sub, { recursive: true });
+    git(sub, ['init', '-q']);
+    git(sub, ['commit', '-q', '--allow-empty', '-m', 'sub']);
+    git(dir, ['add', 'vendor/lib']);
+    rmSync(join(dir, 'pages', 'd.ts'));
+
+    expect(autoCommit.saveDirtyTracked(dir)).toEqual({ saved: false, failed: false });
+    expect(git(dir, ['show', 'HEAD:pages/d.ts'])).toBe('d base');
+  });
+
+  it('saves a deletion of a tracked file while the status holds no addition', () => {
+    const dir = repo();
+    rmSync(join(dir, 'pages', 'd.ts'));
+
+    expect(autoCommit.saveDirtyTracked(dir)).toEqual({ saved: true, failed: false });
+    expect(git(dir, ['ls-tree', '-r', '--name-only', 'HEAD']).split('\n')).not.toContain('pages/d.ts');
+  });
+
+  it('keeps a tracked file the user removed from the index out of the save commit when an untracked file has its name', () => {
+    const dir = repo();
+    git(dir, ['rm', '-q', '--cached', 'a.txt']);
+    writeFileSync(join(dir, 'a.txt'), 'untracked\n');
+
+    expect(autoCommit.saveDirtyTracked(dir)).toEqual({ saved: false, failed: false });
+    expect(git(dir, ['show', 'HEAD:a.txt'])).toBe('base');
+  });
+
+  it('leaves a file added to the index and deleted from disk at the turn start out of the turn commit, also when the agent writes it again', () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'staged.txt'), 'staged\n');
+    git(dir, ['add', 'staged.txt']);
+    rmSync(join(dir, 'staged.txt'));
+    const startDirty = autoCommit.dirtySnapshot(dir);
+    writeFileSync(join(dir, 'staged.txt'), 'agent\n');
+    writeFileSync(join(dir, 'a.txt'), 'agent\n');
+
+    expect(autoCommit.commitTurnChanges(dir, { ...turn, startDirty })).toEqual({ committed: true, failed: false });
+
+    expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n')).toEqual(['a.txt']);
+    expect(git(dir, ['diff', '--cached', '--name-only'])).toBe('staged.txt');
+  });
+
+  it('leaves a credential file the agent adds with git add out of the turn commit', () => {
+    const dir = repo();
+    const startDirty = autoCommit.dirtySnapshot(dir);
+    writeFileSync(join(dir, '.env'), 'TOKEN=agent\n');
+    git(dir, ['add', '-A']);
+    writeFileSync(join(dir, 'a.txt'), 'agent\n');
+
+    expect(autoCommit.commitTurnChanges(dir, { ...turn, startDirty })).toEqual({ committed: true, failed: false });
+
+    expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n')).toEqual(['a.txt']);
+    expect(git(dir, ['diff', '--cached', '--name-only'])).toBe('.env');
+  });
+
+  it.each([
+    ['AA', [2, 3]],
+    ['AU', [2]],
+  ])('commits the resolution of an unmerged %s path that HEAD has', (code, stages) => {
+    const dir = repo();
+    writeFileSync(join(dir, 'c.txt'), 'head\n');
+    git(dir, ['add', 'c.txt']);
+    git(dir, ['commit', '-q', '-m', 'c']);
+    const blob = git(dir, ['rev-parse', 'HEAD:c.txt']);
+    git(dir, ['rm', '-q', '--cached', 'c.txt']);
+    git(dir, ['update-index', '--index-info'], stages.map((stage) => `100644 ${blob} ${stage}\tc.txt\n`).join(''));
+    expect(git(dir, ['status', '--porcelain'])).toContain(`${code} c.txt`);
+    const startDirty = autoCommit.dirtySnapshot(dir);
+    writeFileSync(join(dir, 'c.txt'), 'resolved\n');
+    git(dir, ['add', 'c.txt']);
+    writeFileSync(join(dir, 'a.txt'), 'agent\n');
+
+    expect(autoCommit.commitTurnChanges(dir, { ...turn, startDirty })).toEqual({ committed: true, failed: false });
+
+    expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n')).toEqual(['a.txt', 'c.txt']);
+    expect(git(dir, ['show', 'HEAD:c.txt'])).toBe('resolved');
   });
 
   it('hashes all dirty tracked files in one git call', () => {
