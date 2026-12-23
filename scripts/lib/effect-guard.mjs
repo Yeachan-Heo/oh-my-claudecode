@@ -274,11 +274,12 @@ function isFileRedirection(target) {
 }
 
 /**
- * Whether a command removes, moves or renames a path: a removal verb, or `xargs` or `find` given one as an argument or as a word of a
- * script argument (`find . -exec sh -c 'rm -f {}' \;`).
+ * Whether a command removes, moves or renames a path: a removal verb, or `xargs` or `find` given one as an argument, or as a word of the
+ * script that a shell `-c` runs there (`find . -exec sh -c 'rm -f {}' \;`). Any other argument is one word: `git rm` is text.
  */
 function isRemoval(c) {
-  return REMOVAL_VERBS.has(c.verb) || ((c.verb === 'xargs' || c.verb === 'find') && c.args.some((arg) => arg.split(/\s+/).some((word) => REMOVAL_VERBS.has(commandName(word)))));
+  if (REMOVAL_VERBS.has(c.verb)) return true;
+  return (c.verb === 'xargs' || c.verb === 'find') && c.args.some((arg, i) => REMOVAL_VERBS.has(commandName(arg)) || (SHELL_C_OPTION.test(c.args[i - 1] ?? '') && arg.split(/\s+/).some((word) => REMOVAL_VERBS.has(commandName(word)))));
 }
 
 /** The index of the subcommand of a git command: its first word that is not an option or the value of `-C` or `-c`; -1 when none. */
@@ -361,10 +362,26 @@ function shellCandidates(command, commands, dirs, powershell) {
 }
 
 /**
- * `git clean` with force and directories or ignored files, aimed at the whole working tree rather than a named path. It reads a parsed
- * simple command, so a wrapper (`sudo`, `env`, `command`), a `cd` before it or a `bash -c` script does not hide it.
+ * Whether a pathspec of git clean names a state root or a directory above one, or is a magic pathspec such as `:/`: git then cleans the
+ * whole tree that holds the state. The pathspec is read from each directory the call runs in.
  */
-function isDirectoryWideCleanup(c) {
+function coversState(pathspec, dirs, stateRoots) {
+  if (pathspec.startsWith(':')) return true;
+  return dirs.some((dir) => {
+    const path = canonicalPath(resolve(dir, pathspec)) ?? resolve(dir, pathspec);
+    return stateRoots.some((state) => {
+      const root = canonicalPath(state) ?? resolve(state);
+      return path === root || isWithin(path, root);
+    });
+  });
+}
+
+/**
+ * `git clean` with force and directories or ignored files, aimed at the whole working tree rather than a named path. A pathspec that
+ * covers the state (see coversState) counts as the whole tree. It reads a parsed simple command, so a wrapper (`sudo`, `env`, `command`),
+ * a `cd` before it or a `bash -c` script does not hide it.
+ */
+function isDirectoryWideCleanup(c, dirs, stateRoots) {
   const sub = gitSubcommandIndex(c);
   if (c.verb !== 'git' || sub < 0 || c.args[sub] !== 'clean') return false;
   let force = false;
@@ -378,7 +395,7 @@ function isDirectoryWideCleanup(c) {
       if (arg.includes('x')) ignored = true;
     } else {
       const path = arg.replace(/\/+$/, '');
-      if (path !== '' && path !== '.') namedPath = true;
+      if (path !== '' && path !== '.' && !coversState(arg, dirs, stateRoots)) namedPath = true;
     }
   }
   return force && (directories || ignored) && !namedPath;
@@ -389,8 +406,6 @@ const DESCRIPTOR_REDIRECTION = /\d*>&\s*(?:\d+|-)(?=["']*(?:[\s;&|()<>`]|$))/g;
 const DEVNULL_REDIRECTION = /(?:&|\d)?>>?\s*\/dev\/null(?![\w./\\-])/g;
 const POWERSHELL_NULL_REDIRECTION = /(?:&|\d)?>>?\s*\$null(?![\w./\\-])/gi;
 const ARROW = /[-=]>/g;
-/** A character that no ordinary shape contains: a newline, a separator, a subshell, a substitution or a redirection. */
-const SHAPE_FORBIDDEN = /[\n\r|()<>$`]/;
 /** The endings of the journal and rules names: `<hash>.json`, `<hash>.json.lock`, `<hash>.json.accept.lock` and `effect-accept.json`. */
 const JOURNAL_NAME_ENDINGS = ['.json', '.lock'];
 
@@ -421,122 +436,49 @@ function globMatches(pattern, name) {
   return new RegExp(`^${source}$`).test(name);
 }
 
-/** The directory names a find from `root` passes to reach a state root: the .omc, state and journal names, and the names below root. */
-function dirNamesToState(root, stateRoots) {
-  const names = ['.omc', 'state', 'effects'];
-  for (const state of stateRoots) {
-    const real = canonicalPath(state) ?? resolve(state);
-    if (isWithin(root, real)) names.push(...relative(root, real).split(sep));
-  }
-  return names;
-}
-
-/** Whether a path exists and is unrelated to every state root: it neither holds a state root nor lies inside one. */
-function unrelatedToState(path, stateRoots) {
-  const real = canonicalPath(path);
-  if (real === undefined) return false;
-  return stateRoots.every((state) => {
-    const root = canonicalPath(state) ?? resolve(state);
-    return real !== root && !isWithin(root, real) && !isWithin(real, root);
-  });
-}
-
-/** Whether a path is an existing directory. */
-function isDirectory(path) {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-/** The words after `clean` of a git clean shape: options, and pathspecs that must be unrelated to every state root; `dir` is where git runs. */
-function cleanArgsShape(args, dir, stateRoots) {
-  return args.every((word) => {
-    if (word.startsWith('-')) return word !== '-C' && /^-[A-Za-z-]+$/.test(word);
-    const path = plainWord(word, true);
-    return path !== undefined && unrelatedToState(resolve(dir, path), stateRoots);
+/** The file names the rules file can have in a state root: its own name, and the name of the file its link points at. */
+function ruleNames(stateRoots) {
+  return stateRoots.flatMap((root) => {
+    const link = join(root, EFFECT_ACCEPT_RULES_FILE);
+    return [EFFECT_ACCEPT_RULES_FILE, basename(canonicalPath(link) ?? link)];
   });
 }
 
 /**
- * The find shapes (a): `find <path> -type f -name <pattern> -delete`, or the same with `-exec rm [-f] {} +` or `-exec rm [-f] {} \;`;
- * and `find <path> -name <pattern> -delete`, which passes only when the pattern names no directory on the way to the state. The pattern
- * must not be able to name a journal record, a lock or the rules file.
+ * Whether a whole Bash command is the find shape (a): `find <root> -type f -name <pattern> -delete`, or the same with `-exec rm [-f] {} +`
+ * or `-exec rm [-f] {} \;`. The root is one literal path that is not an option and has no `..` part; the pattern must not name a journal
+ * record, a lock, or the rules file or the file it links to. Every other command, a `cd` or a `git -C` included, is judged by the raw checks.
  */
-function findPatternShape(words, baseDir, stateRoots) {
+function isOrdinaryShape(command, stateRoots) {
+  if (/[\n\r|()<>$`&\\;]/.test(command.trim().replace(/\\;/g, ''))) return false;
+  const words = command.trim().split(/\s+/);
+  if (words[0] !== 'find') return false;
   const root = plainWord(words[1] ?? '');
-  if (root === undefined) return false;
-  const typed = words[2] === '-type' && plainWord(words[3] ?? '') === 'f';
-  const at = typed ? 4 : 2;
-  if (words[at] !== '-name') return false;
-  const pattern = plainWord(words[at + 1] ?? '', true);
-  if (pattern === undefined || patternCanNameJournal(pattern)) return false;
-  const action = words.slice(at + 2).join(' ');
-  if (typed) return action === '-delete' || /^-exec rm( -f)? \{\} (\+|\\;)$/.test(action);
-  if (action !== '-delete') return false;
-  const rootPath = resolve(baseDir, root);
-  return !dirNamesToState(canonicalPath(rootPath) ?? rootPath, stateRoots).some((name) => globMatches(pattern, name));
+  if (root === undefined || root.startsWith('-') || root.split('/').includes('..')) return false;
+  if (words[2] !== '-type' || plainWord(words[3] ?? '') !== 'f' || words[4] !== '-name') return false;
+  const pattern = plainWord(words[5] ?? '', true);
+  if (pattern === undefined || patternCanNameJournal(pattern) || ruleNames(stateRoots).some((name) => globMatches(pattern, name))) return false;
+  const action = words.slice(6).join(' ');
+  return action === '-delete' || /^-exec rm( -f)? \{\} (\+|\\;)$/.test(action);
 }
 
 /**
- * The find shape (b) after `cd <dir> &&`: `find <roots> <tests> -delete`, without an action that runs a command, where every search root
- * is unrelated to every state root. The roots are read from dirPath.
- */
-function findDeleteShape(words, dirPath, stateRoots) {
-  const args = words.slice(1);
-  if (!args.includes('-delete') || args.some((word) => ['-exec', '-execdir', '-ok', '-okdir'].includes(word))) return false;
-  if (!args.every((word) => plainWord(word, true) !== undefined)) return false;
-  const firstTest = args.findIndex((word) => word.startsWith('-'));
-  const roots = firstTest < 0 ? args : args.slice(0, firstTest);
-  return roots.every((word) => {
-    const path = plainWord(word);
-    return path !== undefined && unrelatedToState(resolve(dirPath, path), stateRoots);
-  });
-}
-
-/**
- * Whether a whole Bash command is one of the ordinary shapes: (a) the find forms of findPatternShape, (b) `cd <dir> && find ... -delete`
- * or `cd <dir> && git clean ...`, (c) `git -C <dir> clean ...`. In (b) and (c) the directory is literal and the paths the command names
- * are unrelated to every state root. Any other command is judged by the raw checks.
- */
-function isOrdinaryShape(command, baseDir, stateRoots) {
-  const text = command.trim();
-  const unescaped = text.replace(/\\;/g, '');
-  if (SHAPE_FORBIDDEN.test(text) || unescaped.includes('\\') || unescaped.includes(';')) return false;
-  const pieces = text.split('&&').map((piece) => piece.trim());
-  if (pieces.some((piece) => piece.includes('&'))) return false;
-  if (pieces.length === 1) {
-    const words = pieces[0].split(/\s+/);
-    if (words[0] === 'find') return findPatternShape(words, baseDir, stateRoots);
-    if (words[0] !== 'git' || words[1] !== '-C' || words[3] !== 'clean') return false;
-    const dir = plainWord(words[2] ?? '');
-    if (dir === undefined) return false;
-    const dirPath = resolve(baseDir, dir);
-    return isDirectory(dirPath) && unrelatedToState(dirPath, stateRoots) && cleanArgsShape(words.slice(4), dirPath, stateRoots);
-  }
-  if (pieces.length !== 2) return false;
-  const cd = /^cd\s+(\S+)$/.exec(pieces[0]);
-  const dir = cd === null ? undefined : plainWord(cd[1]);
-  if (dir === undefined) return false;
-  const dirPath = resolve(baseDir, dir);
-  if (!isDirectory(dirPath) || !unrelatedToState(dirPath, stateRoots)) return false;
-  const words = pieces[1].split(/\s+/);
-  if (words[0] === 'find') return findDeleteShape(words, dirPath, stateRoots);
-  return words[0] === 'git' && words[1] === 'clean' && cleanArgsShape(words.slice(2), dirPath, stateRoots);
-}
-
-/**
- * The denial for a removal or a move that takes away a directory holding the effect journal: its root, its .omc or its state. Each
- * removed operand is read from every directory the call runs in (see shellScope). Refused only while the root holds effect state.
+ * The denial for a removal or a move that takes away a directory holding the effect journal of a root, or the file its rules file links
+ * to: the root, its .omc or its state. Each removed operand is read from every directory the call runs in (see shellScope). Refused only
+ * while the root holds effect state.
  * @returns {string | undefined}
  */
-function journalRemovalReason(toolName, effectsDir, enabled, shellCommands, shellDirs) {
-  if (!enabled) return undefined;
-  const journal = resolve(effectsDir);
+function journalRemovalReason(toolName, root, shellCommands, shellDirs) {
+  if (!hasEffectState(root)) return undefined;
+  const journal = join(root, 'state', 'effects');
+  const held = [resolve(journal), canonicalPath(journal), canonicalPath(join(root, EFFECT_ACCEPT_RULES_FILE))].filter((path) => path !== undefined);
   const removed = shellCommands.flatMap(removedOperands);
-  if (!removed.some((value) => shellDirs.some((dir) => isWithin(resolve(dir, readWord(value, dir) ?? value), journal)))) return undefined;
-  return `[EFFECT GUARD] this ${toolName} call removes or moves a directory that holds the effect journal under ${effectsDir}. Only effect_commit writes the journal; remove only paths that do not contain it.`;
+  const holds = (value, dir) => {
+    const operand = resolve(dir, readWord(value, dir) ?? value);
+    return held.some((path) => path === operand || isWithin(operand, path));
+  };
+  if (!removed.some((value) => shellDirs.some((dir) => holds(value, dir)))) return undefined;
+  return `[EFFECT GUARD] this ${toolName} call removes or moves a directory that holds the effect journal under ${journal} or the file the rules file links to. Only effect_commit writes the journal; remove only paths that do not contain it.`;
 }
 
 /** A plain `git commit`: no option before `commit`, and no `-c` that could name a program. */
@@ -652,7 +594,9 @@ function removedOperands(c) {
   const moves = MOVE_VERBS.has(c.verb);
   if (!moves && !isRemoval(c) && !(c.verb === 'find' && c.args.includes('-delete'))) return [];
   const operands = moves ? moveOperands(c.args).sources : c.args;
-  return operands.filter((arg) => arg !== '' && !arg.startsWith('-'));
+  // A find without a root searches the working directory.
+  const implicit = c.verb === 'find' && (c.args[0] ?? '-').startsWith('-') ? ['.'] : [];
+  return [...implicit, ...operands].filter((arg) => arg !== '' && !arg.startsWith('-'));
 }
 
 /** Whether a call can rewrite a path; a dry-run preview cannot. */
@@ -814,16 +758,18 @@ export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
   const paths = shellPaths ?? mutationTargets(toolName, input, baseDir).map((value) => resolvedTarget(value, baseDir));
   const stateRoots = stateRootsOf(omcRoot, paths);
   const enabled = stateRoots.some((root) => hasEffectState(root));
-  // The shapes of an ordinary Bash command: the only ones that pass the removal and clean checks below while effect state exists.
-  const ordinary = enabled && toolName === 'Bash' && commands !== undefined && isOrdinaryShape(input.command, baseDir, stateRoots);
+  // The find shape (a) of a Bash command: the only one that passes the removal check below while effect state exists.
+  const ordinary = enabled && toolName === 'Bash' && commands !== undefined && isOrdinaryShape(input.command, stateRoots);
   const targetWrite = policyTargetReason(toolName, toolInput, rulesPath, baseDir);
   if (targetWrite) return { reason: targetWrite };
   // A name of the rules file is refused in every case. A removal of a .omc directory is refused only while a .omc that the call names
   // has effect state, so an unrelated one passes.
-  // A glob or a brace above a .omc, its state or its journal may name the project's own .omc, so it counts while effect state exists.
-  const namedState = paths.some((path) => (basename(path).toLowerCase() === '.omc' && hasEffectState(path)) || (enabled && namesGlobbedOmc(path)));
-  const rulesRefusal = isEffectRulesWrite(toolName, toolInput, namedState)
-    ? `${toolName} writes ${EFFECT_ACCEPT_RULES_FILE} or its directory. The effect rules file is owner-managed: ` +
+  const namedState = paths.some((path) => basename(path).toLowerCase() === '.omc' && hasEffectState(path));
+  // A removal or a move whose operand is a glob or a brace that may name the project's .omc, its state or its journal is refused while
+  // effect state exists: the glob is not read, so the policy-directory pattern cannot tell it from the project's own .omc.
+  const globbedRemoval = enabled && commands !== undefined && commands.some((c) => removedOperands(c).some(namesGlobbedOmc));
+  const rulesRefusal = isEffectRulesWrite(toolName, toolInput, namedState) || globbedRemoval
+    ? `${toolName} writes ${EFFECT_ACCEPT_RULES_FILE} or its directory, or removes a glob that may name it. The effect rules file is owner-managed: ` +
       'only the owner edits it, so the model cannot remove the guard it applies.'
     : undefined;
   for (const root of stateRoots) {
@@ -842,10 +788,7 @@ export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
     if (journalWrite) return { reason: rulesRefusal ? `${journalWrite} ${rulesRefusal}` : journalWrite };
   }
   // A removal of the journal's directory is judged after the unknown-value check, so an unreadable value is the reason reported.
-  const journalRemoval =
-    ordinary || commands === undefined
-      ? undefined
-      : stateRoots.map((root) => journalRemovalReason(toolName, join(root, 'state', 'effects'), hasEffectState(root), commands, scope.dirs)).find(Boolean);
+  const journalRemoval = ordinary || commands === undefined ? undefined : stateRoots.map((root) => journalRemovalReason(toolName, root, commands, scope.dirs)).find(Boolean);
   if (rulesRefusal) return { reason: journalRemoval ? `${journalRemoval} ${rulesRefusal}` : `[EFFECT GUARD] ${rulesRefusal}` };
   if (scope?.unknown && enabled) {
     return {
@@ -855,7 +798,7 @@ export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
     };
   }
   if (journalRemoval) return { reason: journalRemoval };
-  if (!ordinary && enabled && commands?.some(isDirectoryWideCleanup)) {
+  if (enabled && commands?.some((c) => isDirectoryWideCleanup(c, scope.dirs, stateRoots))) {
     return {
       reason:
         `[EFFECT GUARD] this ${toolName} call cleans the whole working tree, which would remove ${EFFECT_ACCEPT_RULES_FILE} ` +

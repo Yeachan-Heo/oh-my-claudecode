@@ -879,7 +879,7 @@ describe('effect acceptance guard through the production hook entry', () => {
     }
   });
 
-  it('refuses a find or a git clean outside the ordinary shapes, while effect state exists', () => {
+  it('refuses a find or a git clean outside the find shape, while effect state exists', () => {
     writeRules([RELEASE_RULE]);
     mkdirSync(join(ws, 'build'));
     mkdirSync(join(ws, 'sub'));
@@ -908,10 +908,20 @@ describe('effect acceptance guard through the production hook entry', () => {
       'find . -name __pycache__ -exec rm -rf {} +',
       'find .. -name myrepo -exec rm -rf {} +',
       'cd build && find .. -delete',
+      'cd build && find . -delete',
+      'cd sub && git clean -fdx',
+      'cd sub && git clean -fdx ..',
+      'git clean -fdx ..',
+      'git clean -fdx .omc',
+      'git clean -fdx :/',
       `cd /tmp && git --git-dir=${ws}/.git --work-tree=${ws} clean -fdx`,
       `cd ${link} && git clean -fdx`,
+      'git -C sub clean -fdx',
       'git -C sub -C .. clean -fdx',
       'git -C . clean -fdx',
+      'find -delete -type f -name "*.pyc" -delete',
+      'find . -name "*.pyc" -delete',
+      "find . -exec sh -c 'rm -f {}' \\;",
     ]) {
       const run = runHook(BASH(command));
       expect(run.status, run.detail).toBe(0);
@@ -919,29 +929,37 @@ describe('effect acceptance guard through the production hook entry', () => {
     }
   });
 
-  it('lets the ordinary shapes of find and git clean act beside effect state', () => {
+  it('lets the find shape (a) act beside effect state, and other finds reach the raw checks', () => {
     writeRules([RELEASE_RULE]);
     mkdirSync(join(ws, 'build'));
-    mkdirSync(join(ws, 'dist'));
-    mkdirSync(join(ws, 'sub'));
-    const elsewhere = join(ws, '..', 'elsewhere');
-    mkdirSync(elsewhere);
     for (const command of [
-      'cd build && find . -delete',
-      'cd dist && find . -name "*.map" -delete',
-      'find . -name "*.pyc" -delete',
-      'find build -name "*.o" -delete',
       'find . -type f -name "*.pyc" -delete',
+      'find . -type f -name "*.md" -delete',
       'find . -type f -name "*.tmp" -exec rm -f {} \\;',
       'find . -type f -name "*.pyc" -exec rm {} +',
-      'cd sub && git clean -fdx',
-      `git -C ${elsewhere} clean -fdx`,
-      `cd ${elsewhere} && git clean -fdx`,
+      'find build -name "*.o" -delete',
+      'find . -exec grep -n "git rm" {} +',
     ]) {
       const run = runHook(BASH(command));
       expect(run.status, run.detail).toBe(0);
       expect(run.denied, command).toBe(false);
     }
+  });
+
+  it('refuses a find or a removal that reaches the file a symlinked rules file points at, while effect state exists', () => {
+    const target = join(ws, 'config', 'policy.yaml');
+    mkdirSync(join(ws, '.omc'), { recursive: true });
+    mkdirSync(join(ws, 'config'));
+    writeFileSync(target, JSON.stringify([RELEASE_RULE]));
+    symlinkSync(target, join(ws, '.omc', 'effect-accept.json'));
+    for (const command of ['find config -type f -name "*.yaml" -delete', 'rm -rf config', 'cd config && find . -delete']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+    }
+    const md = runHook(BASH('find config -type f -name "*.md" -delete'));
+    expect(md.status, md.detail).toBe(0);
+    expect(md.denied).toBe(false);
   });
 
   it('denies a model call that writes the rules file, by file tool or shell', () => {
