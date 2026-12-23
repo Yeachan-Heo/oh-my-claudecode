@@ -22,10 +22,14 @@ import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { telegramTools } from './telegram-tools.js';
+import { remoteTools } from './remote-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
-import { telegramTools } from './telegram-tools.js';
-import { sqliteTools } from './sqlite-tools.js';
+import { documentTools } from './document-tools.js';
+import { getCustomTools } from './custom/state.js';
+import { customToolsReloadTool } from './custom/reload-tool.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { sshFileTools } from './ssh-file-tools.js';
@@ -35,28 +39,31 @@ export type OptInEnv = Record<string, string | undefined>;
 
 /** One short line per opt-in group, shown in the server instructions while the group is enabled. */
 const GROUP_INSTRUCTIONS: Record<string, string> = {
-  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read, read-only SQLite access',
-  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders diagrams',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zips',
-  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, conflict_resolve',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs, diffs',
-  [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends files to chats',
-  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries the code index',
-  [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect',
-  [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger',
-  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs commands on registered hosts',
-  [TOOL_CATEGORIES.SSH_FILES]: 'ssh-files: ssh_read, _write, _edit, _search in host roots',
-  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates, edits images',
-  [TOOL_CATEGORIES.PATH]: 'path: oc_path edits one JSON/YAML/Markdown value',
-  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup from a local database',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts an external coding agent',
-  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes binaries via Ghidra',
-  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot, fork, destroy, release, list worktrees',
-  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends protected effects',
-  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive',
-  [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch, _undo',
-  [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read, text_edit',
+  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read, read-only.',
+  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid: diagrams as text.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists/reads zips.',
+  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, _resolve.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs, diffs.',
+  [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends files.',
+  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries a code index.',
+  [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect.',
+  [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
+  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec on registered hosts.',
+  [TOOL_CATEGORIES.SSH_FILES]: 'ssh-files: ssh_read/write/edit/search.',
+  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task runs on another OMC host.',
+  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image makes/edits images.',
+  [TOOL_CATEGORIES.PATH]: 'path: oc_path edits JSON/YAML/MD.',
+  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local database.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts a coding agent.',
+  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes via Ghidra.',
+  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot/fork/destroy/release/list worktrees.',
+  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends protected effects.',
+  [TOOL_CATEGORIES.CUSTOM]: 'custom: user-defined tools.',
+  [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read reads docx/xlsx/pptx.',
+  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
+  [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch, _undo.',
+  [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read, text_edit.',
 };
 
 /**
@@ -121,7 +128,24 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.REMOTE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(remoteTools as unknown as ToolDef[], TOOL_CATEGORIES.REMOTE)
+      : []),
   ];
+}
+
+/**
+ * Tools of the custom group: custom_tools_reload and the custom tools loaded by the standalone server. The group is served by
+ * the standalone registry only (tool-registry.ts buildAllTools). Only the standalone server configures the custom tool source
+ * (standalone-server.ts main), so the in-process server (omc-tools-server.ts) and the SDK aggregate (tools/index.ts) leave it out.
+ */
+export function buildCustomTools(env: OptInEnv = process.env): ToolDef[] {
+  return isToolGroupEnabled(TOOL_CATEGORIES.CUSTOM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+    ? tagCategory([customToolsReloadTool, ...getCustomTools()], TOOL_CATEGORIES.CUSTOM)
+    : [];
 }
 
 /** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */

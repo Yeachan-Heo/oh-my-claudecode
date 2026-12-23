@@ -5,13 +5,14 @@
  * Profiles come from `browser.profiles` in two files: the user config (claude-omc/config.jsonc under the user config
  * directory), which is trusted, and the project file `.claude/omc.jsonc`, which a cloned repository controls and which may
  * only add managed profiles. This module starts no process; findFreePort only probes a listening socket and
- * resolveExecutable only checks files.
+ * resolveNpx only looks up files.
  */
-import { accessSync, constants, readFileSync, existsSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { dirname, join, posix, win32 } from 'node:path';
 import { stripJsoncComments } from './agent-model-config.mjs';
+import { findOnPath } from './browser-detect.mjs';
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
 export const PLAYWRIGHT_MCP_VERSION = '0.0.88';
@@ -21,15 +22,6 @@ export const PORT_RANGE_COUNT = 100;
 export const DIALOG_POLICIES = ['must_respond', 'auto_dismiss', 'auto_accept'];
 
 const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const CHROME_NAMES = ['google-chrome', 'chromium', 'chromium-browser'];
-// Windows installs chrome.exe, which is not on PATH by default; it is also searched in the Program Files directories.
-const WINDOWS_CHROME_NAMES = [...CHROME_NAMES, 'chrome'];
-const WINDOWS_INSTALL_DIRS = ['ProgramFiles', 'ProgramFiles(x86)'];
-// macOS installs Chrome and Chromium as application bundles, which are never on PATH.
-const MAC_CHROME_APPS = [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/Applications/Chromium.app/Contents/MacOS/Chromium',
-];
 // A query key that names a secret: token, key, secret, password, auth, signature, credential, in any casing and with any
 // prefix or suffix (apiKey, api_key, access_token, X-Amz-Signature).
 const SECRET_QUERY = /([?&][^=&#\s]*(?:token|key|secret|pass(?:word)?|auth|sig(?:nature)?|credential)[^=&#\s]*=)[^&#\s]*/gi;
@@ -192,52 +184,125 @@ export function browserStateDir() {
   return join(homedir(), '.omc', 'browser', '.state');
 }
 
-function isExecutableFile(path) {
+/**
+ * Directories of a personal browser profile of Chrome (stable, Beta, Dev, Canary, unstable), Chromium, Edge and Brave. A
+ * managed profile must not use one of them, nor lie inside one. Linux roots are ~/.config and XDG_CONFIG_HOME; CHROME_CONFIG_HOME
+ * is taken whole; Windows folders sit under LOCALAPPDATA, or home/AppData/Local when that is unset.
+ */
+export function personalBrowserDirs({ home = homedir(), env = process.env } = {}) {
+  const linuxNames = [
+    'google-chrome',
+    'google-chrome-beta',
+    'google-chrome-unstable',
+    'chromium',
+    'BraveSoftware',
+    'microsoft-edge',
+    'microsoft-edge-beta',
+    'microsoft-edge-dev',
+  ];
+  const dirs = [];
+  for (const root of [join(home, '.config'), env.XDG_CONFIG_HOME]) {
+    if (root) for (const name of linuxNames) dirs.push(join(root, name));
+  }
+  if (env.CHROME_CONFIG_HOME) dirs.push(env.CHROME_CONFIG_HOME);
+  dirs.push(
+    join(home, 'snap', 'chromium', 'common', 'chromium'),
+    join(home, 'snap', 'brave', 'current', '.config', 'BraveSoftware'),
+    join(home, '.var', 'app', 'org.chromium.Chromium', 'config', 'chromium'),
+    join(home, '.var', 'app', 'com.google.Chrome', 'config', 'google-chrome'),
+    join(home, '.var', 'app', 'com.brave.Browser', 'config', 'BraveSoftware'),
+    join(home, '.var', 'app', 'com.microsoft.Edge', 'config', 'microsoft-edge'),
+  );
+  const appSupport = join(home, 'Library', 'Application Support');
+  dirs.push(
+    join(appSupport, 'Google', 'Chrome'),
+    join(appSupport, 'Google', 'Chrome Beta'),
+    join(appSupport, 'Google', 'Chrome Dev'),
+    join(appSupport, 'Google', 'Chrome Canary'),
+    join(appSupport, 'Chromium'),
+    join(appSupport, 'BraveSoftware'),
+    join(appSupport, 'Microsoft Edge'),
+    join(appSupport, 'Microsoft Edge Beta'),
+    join(appSupport, 'Microsoft Edge Dev'),
+  );
+  const localAppData = env.LOCALAPPDATA || win32.join(home, 'AppData', 'Local');
+  dirs.push(
+    win32.join(localAppData, 'Google', 'Chrome', 'User Data'),
+    win32.join(localAppData, 'Google', 'Chrome Beta', 'User Data'),
+    win32.join(localAppData, 'Google', 'Chrome Dev', 'User Data'),
+    win32.join(localAppData, 'Google', 'Chrome SxS', 'User Data'),
+    win32.join(localAppData, 'Chromium', 'User Data'),
+    win32.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data'),
+    win32.join(localAppData, 'Microsoft', 'Edge', 'User Data'),
+    win32.join(localAppData, 'Microsoft', 'Edge Beta', 'User Data'),
+    win32.join(localAppData, 'Microsoft', 'Edge Dev', 'User Data'),
+  );
+  return dirs;
+}
+
+function entryExists(path) {
   try {
-    if (!statSync(path).isFile()) return false;
-    accessSync(path, constants.X_OK);
+    lstatSync(path);
     return true;
   } catch {
     return false;
   }
 }
 
-/** Find an executable on PATH; returns its full path or null. */
-export function findOnPath(name, env = process.env) {
-  for (const dir of (env.PATH ?? '').split(delimiter)) {
-    if (!dir) continue;
-    const candidate = join(dir, name);
-    if (isExecutableFile(candidate)) return candidate;
+function readLinkOrNull(path) {
+  try {
+    return readlinkSync(path);
+  } catch {
+    return null;
   }
-  return null;
 }
 
 /**
- * CHROME_PATH wins, and a CHROME_PATH that is not an executable file gives null. Otherwise the first Chrome name found on
- * PATH; on macOS the Chrome and Chromium applications; on Windows also the Chrome install under a Program Files directory.
- * Returns null when none exists. `isExecutable` is injectable for tests.
+ * The longest existing prefix of an absolute path with its symlinks resolved, plus the missing rest. A dangling symlink is
+ * followed to its target, so a link to a directory that does not exist yet still points where the launcher would write.
  */
-export function resolveExecutable({ env = process.env, platform = process.platform, isExecutable = isExecutableFile } = {}) {
-  if (env.CHROME_PATH) return isExecutable(env.CHROME_PATH) ? env.CHROME_PATH : null;
-  const windows = platform === 'win32';
-  const suffix = windows ? '.exe' : '';
-  for (const name of windows ? WINDOWS_CHROME_NAMES : CHROME_NAMES) {
-    const found = findOnPath(`${name}${suffix}`, env);
-    if (found) return found;
+function realPathOf(path, pathMod, hops = 0) {
+  let existing = path;
+  const rest = [];
+  while (!entryExists(existing)) {
+    const parent = pathMod.dirname(existing);
+    if (parent === existing) break;
+    rest.unshift(pathMod.basename(existing));
+    existing = parent;
   }
-  if (platform === 'darwin') {
-    for (const app of MAC_CHROME_APPS) {
-      if (isExecutable(app)) return app;
+  try {
+    return pathMod.join(realpathSync(existing), ...rest);
+  } catch {
+    // Not resolvable on this host (a Windows path on another host, or a dangling link).
+    const link = readLinkOrNull(existing);
+    if (link !== null && hops < 40) {
+      // A relative link is relative to the directory the kernel reaches, so that directory is resolved first.
+      const parent = realPathOf(pathMod.dirname(existing), pathMod, hops + 1);
+      return realPathOf(pathMod.resolve(parent, link, ...rest), pathMod, hops + 1);
+    }
+    return pathMod.join(existing, ...rest);
+  }
+}
+
+/**
+ * Throw when the profile's data dir (~/.omc/browser/<name>, after symlinks are resolved) is a personal browser profile,
+ * lies inside one, or contains one. Case is folded on macOS and Windows. Returns the profile unchanged otherwise.
+ */
+export function refusePersonalProfile(
+  profile,
+  { home = homedir(), platform = process.platform, env = process.env, dataDir = browserDataDir(profile.name) } = {},
+) {
+  const pathMod = platform === 'win32' ? win32 : posix;
+  const fold = platform === 'darwin' || platform === 'win32' ? (path) => path.toLowerCase() : (path) => path;
+  const withSep = (path) => (path.endsWith(pathMod.sep) ? path : path + pathMod.sep);
+  const target = fold(realPathOf(pathMod.resolve(dataDir), pathMod));
+  for (const dir of personalBrowserDirs({ home, env })) {
+    const personal = fold(realPathOf(pathMod.resolve(dir), pathMod));
+    if (target === personal || target.startsWith(withSep(personal)) || personal.startsWith(withSep(target))) {
+      throw new Error(`refusing personal browser profile: ${dataDir} overlaps ${dir}`);
     }
   }
-  if (windows) {
-    for (const key of WINDOWS_INSTALL_DIRS) {
-      if (!env[key]) continue;
-      const installed = join(env[key], 'Google', 'Chrome', 'Application', 'chrome.exe');
-      if (isExecutable(installed)) return installed;
-    }
-  }
-  return null;
+  return profile;
 }
 
 /** Mask secrets in a URL or message before it reaches output: query values of token-like keys, and userinfo. */
