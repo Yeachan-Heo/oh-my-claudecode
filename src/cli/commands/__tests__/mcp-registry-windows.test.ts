@@ -17,7 +17,7 @@ function icacls(...args: string[]): void {
 }
 
 function currentUserSid(): string {
-  const csv = execFileSync('whoami', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true });
+  const csv = execFileSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true });
   const sid = csv.trim().split(',')[1]?.replace(/"/g, '');
   if (!sid?.startsWith('S-1-')) throw new Error(`cannot read the current user SID from: ${csv}`);
   return sid;
