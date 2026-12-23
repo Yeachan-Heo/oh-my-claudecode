@@ -3,6 +3,7 @@ import { connect } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { startIngress, type IngressServer } from '../http.js';
 
+const TOKEN = ['ingress', 'upgrade', 'test', 'token'].join('-');
 let server: IngressServer | undefined;
 
 afterEach(async () => {
@@ -31,6 +32,7 @@ describe('upgrade requests', () => {
   it('closes only the upgrading socket when the upgrade handler throws', async () => {
     server = await startIngress({
       port: 0,
+      token: TOKEN,
       routes: [],
       upgrade: () => {
         throw new Error('bad upgrade');
@@ -43,7 +45,7 @@ describe('upgrade requests', () => {
 
   it('closes the socket of an address that does not parse and never calls the handler', async () => {
     const upgrade = vi.fn();
-    server = await startIngress({ port: 0, routes: [], upgrade });
+    server = await startIngress({ port: 0, token: TOKEN, routes: [], upgrade });
     await upgradeAndWaitForClose(server.port, '//');
     expect(upgrade).not.toHaveBeenCalled();
     const response = await fetch(`http://127.0.0.1:${server.port}/`);
