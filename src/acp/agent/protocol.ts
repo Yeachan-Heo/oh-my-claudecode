@@ -173,6 +173,8 @@ class AcpAgentServer {
       session.close();
       throw new JsonRpcError(-32603, 'the agent is shutting down');
     }
+    // Parallel session/load calls for one id can both finish starting: the later one replaces the earlier, which is closed here.
+    this.sessions.get(record.id)?.session.close();
     this.sessions.set(record.id, { session, record });
     saveAgentSession(record);
   }

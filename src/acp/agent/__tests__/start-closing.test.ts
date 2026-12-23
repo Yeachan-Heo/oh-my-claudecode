@@ -1,9 +1,10 @@
 import { mkdtempSync } from 'node:fs';
+import { ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { query } from '@anthropic-ai/claude-agent-sdk';
-import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 import { AgentSession } from '../engine.js';
 import { startServe } from '../http.js';
 import { runAcpAgent } from '../protocol.js';
@@ -49,10 +50,28 @@ function delayStart(): DelayedStart {
   return { calls: () => calls, started, release: () => open() };
 }
 
-/** Polls for up to two seconds: the server finishes its start-up work asynchronously. */
+/** Polls for up to ten seconds: the server and the sessions finish their work asynchronously. */
 async function until(check: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 200 && !check(); attempt++) await new Promise((resolve) => setTimeout(resolve, 10));
+  const deadline = Date.now() + 10_000;
+  while (!check() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
 }
+
+/**
+ * Spies on the server's responses. A response emits 'close' when its client leaves, and that is when its
+ * destroyed flag is set, so the spy tells the test that the server has seen the client go.
+ */
+function watchResponseCloses(): MockInstance {
+  return vi.spyOn(ServerResponse.prototype, 'emit');
+}
+
+function responseClosed(spy: MockInstance): boolean {
+  return spy.mock.calls.some(([event]) => event === 'close');
+}
+
+beforeAll(async () => {
+  // The session factory loads src/index.js on first use. Load it here, so no test waits for a cold import.
+  await import('../../../index.js');
+}, 60_000);
 
 beforeEach(() => {
   vi.mocked(query).mockImplementation(((params: Parameters<typeof query>[0]) => makeQuery(params as never, respond)) as typeof query);
@@ -83,6 +102,7 @@ describe('ACP agent closed while a session starts', () => {
 describe('omc serve closed or disconnected while a session starts', () => {
   it('a client that left while the chat session started gets no prompt', async () => {
     const delayed = delayStart();
+    const closes = watchResponseCloses();
     const local = await startServe({ port: 0, env: SERVE_ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-start-')) });
     try {
       const abort = new AbortController();
@@ -95,8 +115,33 @@ describe('omc serve closed or disconnected while a session starts', () => {
       await until(() => delayed.calls() === 1);
       abort.abort();
       await request;
-      // The server records the closed socket on the event loop; give it a moment before the start finishes.
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      // The start finishes only after the server has seen the client leave.
+      await until(() => responseClosed(closes));
+      delayed.release();
+      await until(() => delayed.started.length === 1 && delayed.started[0].close.mock.calls.length > 0);
+      expect(delayed.started[0].close).toHaveBeenCalled();
+      expect(delayed.started[0].prompt).not.toHaveBeenCalled();
+    } finally {
+      await local.close();
+    }
+  });
+
+  it('a run whose client left while the session started starts no prompt', async () => {
+    const delayed = delayStart();
+    const closes = watchResponseCloses();
+    const local = await startServe({ port: 0, env: SERVE_ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-start-')) });
+    try {
+      const abort = new AbortController();
+      const request = fetch(`http://127.0.0.1:${local.port}/v1/runs`, {
+        method: 'POST',
+        headers: AUTH,
+        body: JSON.stringify({ prompt: 'hi' }),
+        signal: abort.signal,
+      }).catch(() => undefined);
+      await until(() => delayed.calls() === 1);
+      abort.abort();
+      await request;
+      await until(() => responseClosed(closes));
       delayed.release();
       await until(() => delayed.started.length === 1 && delayed.started[0].close.mock.calls.length > 0);
       expect(delayed.started[0].close).toHaveBeenCalled();
