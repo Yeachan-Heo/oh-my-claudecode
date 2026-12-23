@@ -32,11 +32,19 @@ function uniqueRequestedAgentTypes(
 /**
  * The Stop hook runs in a process that never loaded the config, so its custom-provider registry is empty there.
  * With the switch on and a custom provider among the team's agent types, register the providers of the team directory.
+ * A broken `team.customProviders` entry must not stop the hook: it logs one line and returns the custom agent types
+ * that stay unregistered, so the prompt leaves them out.
  */
-function registerStageCustomProviders(agentTypes: readonly string[], directory: string): void {
-  if (process.env.OMC_TEAM_CUSTOM_PROVIDERS !== "1") return;
-  if (agentTypes.every((agentType) => isBuiltinAgentType(agentType))) return;
-  registerTeamCustomProviders(directory);
+function registerStageCustomProviders(agentTypes: readonly string[], directory: string): string[] {
+  if (process.env.OMC_TEAM_CUSTOM_PROVIDERS !== "1") return [];
+  if (agentTypes.every((agentType) => isBuiltinAgentType(agentType))) return [];
+  try {
+    registerTeamCustomProviders(directory);
+    return [];
+  } catch (error) {
+    console.warn(`[OMC] autopilot execution: team.customProviders not registered: ${(error as Error).message}`);
+    return agentTypes.filter((agentType) => !isKnownProvider(agentType));
+  }
 }
 
 function hasCliTeamAgentTypes(agentTypes: readonly string[]): boolean {
@@ -91,14 +99,24 @@ export const executionAdapter: PipelineStageAdapter = {
   getPrompt(context: PipelineContext): string {
     const planPath = context.planPath || resolveAutopilotPlanPath();
     const isTeam = context.config.execution === "team";
-    const requestedAgentTypes = uniqueRequestedAgentTypes(
+    const configuredAgentTypes = uniqueRequestedAgentTypes(
       context.config.team?.agentTypes,
     );
-    registerStageCustomProviders(requestedAgentTypes, context.directory);
+    const unavailableAgentTypes = registerStageCustomProviders(
+      configuredAgentTypes,
+      context.directory,
+    );
+    const requestedAgentTypes = configuredAgentTypes.filter(
+      (agentType) => !unavailableAgentTypes.includes(agentType),
+    );
     const useCliTeamRuntime =
       isTeam && hasCliTeamAgentTypes(requestedAgentTypes);
 
     if (isTeam) {
+      const unavailableNote =
+        unavailableAgentTypes.length > 0
+          ? `\n\n### Unavailable Worker Types\n\n${unavailableAgentTypes.join(", ")}: the custom provider entry in team.customProviders is invalid, so these workers are not launched. Do not launch them.`
+          : "";
       const teamRuntimeGuidance = useCliTeamRuntime
         ? getCliTeamRuntimeGuidance(requestedAgentTypes, planPath)
         : `Use Claude Code's implicit agent team to execute tasks in parallel:`;
@@ -112,7 +130,7 @@ Read the implementation plan at: \`${planPath}\`
 
 ### Team Execution
 
-${teamRuntimeGuidance}
+${teamRuntimeGuidance}${unavailableNote}
 
 ${useCliTeamRuntime ? `1. **Launch CLI executor workers** with \`omc team\` using the requested agent types.
 2. **Decompose executor-style implementation tasks** from the implementation plan and pass them to CLI workers.

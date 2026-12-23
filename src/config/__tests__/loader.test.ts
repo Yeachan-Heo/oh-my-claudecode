@@ -7,6 +7,7 @@ import {
   loadConfig,
   loadContextFromFiles,
   loadEnvConfig,
+  registerTeamCustomProviders,
   validateTeamConfig,
 } from "../loader.js";
 import type { PluginConfig } from "../../shared/types.js";
@@ -1345,6 +1346,55 @@ describe("loadConfig() — team.customProviders is defined only in the user conf
     writeFileSync(join(configHome, "claude-omc", "config.jsonc"), JSON.stringify({ team: { customProviders } }));
 
     expect(loadConfig().team?.customProviders).toEqual(customProviders);
+  });
+});
+
+describe("registerTeamCustomProviders reads only the user team.customProviders", () => {
+  const originalCwd = process.cwd();
+  const originalConfigHome = process.env.XDG_CONFIG_HOME;
+  const customProviders = { mycli: { binary: "bash", launchArgs: ["-c", "true"] } };
+  let tempDir: string;
+  let configHome: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "omc-register-team-custom-providers-"));
+    configHome = join(tempDir, "config");
+    process.env.XDG_CONFIG_HOME = configHome;
+    process.chdir(tempDir);
+    // A broken section in the project file: an unknown role in team.roleRouting.
+    mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(
+      join(tempDir, ".claude", "omc.jsonc"),
+      JSON.stringify({ team: { roleRouting: { notARole: { provider: "codex" } } } }),
+    );
+    mkdirSync(join(configHome, "claude-omc"), { recursive: true });
+    writeFileSync(
+      join(configHome, "claude-omc", "config.jsonc"),
+      JSON.stringify({ team: { customProviders } }),
+    );
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    if (originalConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = originalConfigHome;
+    rmSync(tempDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+    registerCustomProviders(undefined, {});
+  });
+
+  it("does not read the config while the switch is off, so a broken project section is ignored", () => {
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "0");
+
+    expect(() => registerTeamCustomProviders(tempDir)).not.toThrow();
+    expect(getCustomProviderContract("mycli")).toBeUndefined();
+  });
+
+  it("registers the user's custom providers while a broken project section is present", () => {
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "1");
+
+    expect(() => registerTeamCustomProviders(tempDir)).not.toThrow();
+    expect(getCustomProviderContract("mycli")).toBeDefined();
   });
 });
 
