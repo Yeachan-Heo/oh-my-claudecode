@@ -976,8 +976,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
         const text = readText(f.log);
         return /WARNING \(pause-beyond-timeout\): the pause now lasts .* longer than the 21600 s minimum timeout of the hook entry/.test(text) ? text : undefined;
       }, 20000, 'pause-beyond-timeout warning');
+      expect(log).toMatch(/reset slipped: 5h still 97\.0 %, new resume time/);
       expect(log).toMatch(/WARNING \(pause-beyond-timeout\): the pause now lasts .* longer than the 21600 s minimum timeout of the hook entry/);
       expect(existsSync(f.pause), 'the pause goes on').toBe(true);
+      await sleep(600);
+      expect((readText(f.log).match(/WARNING \(pause-beyond-timeout\)/g) ?? []).length, 'reported once').toBe(1);
       // the slip is logged before the pause file is rewritten: wait for the write (under load a read right after the line sees the old file)
       await waitFor(() => existsSync(f.pause) && readJson(f.pause).resume_at > now() + 2900, 20000, 'the pause file extended to the reset plus margin');
     } finally { await stopGuard(g); }
