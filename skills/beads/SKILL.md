@@ -86,6 +86,10 @@ bd close <id> --reason "Implemented with refresh tokens" --json
 
 When `bd dolt pull` reports conflicts, follow [the conflict procedure](resources/dolt-conflicts.md). Resolve one table at a time. Do not resolve every table to one side.
 
+## Plans
+
+To turn a Claude Code plan into an epic with one task per phase, follow [the plan conversion procedure](resources/plan-to-beads.md).
+
 ## Error Handling
 
 | Error | Fix |

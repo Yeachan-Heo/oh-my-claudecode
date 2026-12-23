@@ -107,6 +107,15 @@ export function redactReplyTokens(input: string, options: { keyShapes?: boolean 
   return redactWithRules(input, REPLY_TOKEN_RULES, options);
 }
 
+/**
+ * Redact conversation text (a chat message, a model-written summary) before it is stored. An Authorization value is masked
+ * whatever its length (prose mode), and a bare Bearer or Bot value only when it has the shape of a token, so ordinary
+ * prose such as `the bot handled it` or `Bearer of bad news` is kept.
+ */
+export function redactConversationText(input: string): string {
+  return redactTokens(redactTokens(input, { prose: true }), { tokenShapedAuthorization: true });
+}
+
 function redactWithRules(
   input: string,
   rules: ReadonlyArray<readonly [pattern: RegExp, replacement: string]>,
