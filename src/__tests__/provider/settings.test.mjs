@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
-import { makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
+import { fakeKeyFile, makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const settings = require('../../../scripts/provider/lib/settings.cjs');
@@ -173,6 +173,23 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     const withKey = settings.addProvider({ apiKeyHelper: 'old' }, { profile, env, file: 'x', target, guardPath: 'g', key: 'fixture-token' });
     expect(withKey.env.ANTHROPIC_AUTH_TOKEN).toBe('fixture-token');
     expect('apiKeyHelper' in withKey).toBe(false);
+  });
+
+  it('addProvider sets OMC_PROVIDER_AGENT_ROLES only when the account pool is on and some account lists roles', () => {
+    const dir = join(tmp.dir, 'agent-roles-flag');
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims') };
+    const account = (id, extra = {}) => ({ id, label: `${id} label`, type: 'api-key', key: { file: fakeKeyFile(join(dir, id)) }, ...extra });
+    const flagOf = (name, overrides) => {
+      const { env: profileEnv } = writeProfile(join(dir, name), { apiKey: undefined, ...overrides });
+      const { profile } = loadProfile(profileEnv);
+      return settings.addProvider({}, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard') }).env.OMC_PROVIDER_AGENT_ROLES;
+    };
+    expect(flagOf('pool-roles', { accounts: [account('a1', { roles: ['executor'] })], accountPool: { enabled: true } })).toBe('1');
+    expect(flagOf('pool-no-roles', { accounts: [account('a1')], accountPool: { enabled: true } })).toBeUndefined();
+    expect(flagOf('no-pool-roles', { accounts: [account('a1', { roles: ['executor'] })] })).toBeUndefined();
   });
 
   it('addProvider pins the canonical task root of the session from the effective file-root override', () => {
