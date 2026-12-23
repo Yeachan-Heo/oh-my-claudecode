@@ -18,7 +18,7 @@ const MAX_REASON_CHARS = 300;
 const SYSTEM_HEAD = [
   'You guard a test-first workflow for one edit of a source file.',
   'You see the file path, the tool, the change and the test state. You do not see the test files or their output.',
-  'Answer DENY when the edit breaks one of these rules:',
+  'Answer DENY when the edit does not meet one of these requirements:',
 ];
 const SYSTEM_TAIL = ['Otherwise answer ALLOW.', 'Answer with one line: ALLOW, or DENY: <one short sentence with the reason>.'];
 

@@ -94,8 +94,10 @@ const OPERAND_PREFIX = /^(?:of=|--[\w-]+=|-[A-Za-z][\w-]*:)/;
 const CD_VERBS = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl']);
 /** The commands that remove, move or rename a path. The verb is the command word, so a flag such as `--rm` is not one. */
 const REMOVAL_VERBS = new Set(['rm', 'rmdir', 'unlink', 'mv', 'move', 'ren', 'rename', 'del', 'erase', 'rd', 'remove-item', 'move-item', 'ri', 'rmtree', 'rmsync', 'rmdirsync', 'unlinksync', 'renamesync']);
+/** The commands that move a path: the source leaves its place and the destination is written. */
+const MOVE_VERBS = new Set(['mv', 'move', 'ren', 'rename', 'move-item', 'rename-item']);
 /** The commands that write a file. A redirection with `>` writes too. */
-const WRITE_VERBS = new Set(['tee', 'cp', 'touch', 'truncate', 'sed', 'perl', 'python', 'python3', 'node', 'set-content', 'add-content', 'out-file', 'new-item', 'copy-item']);
+const WRITE_VERBS = new Set(['tee', 'cp', 'touch', 'truncate', 'sed', 'perl', 'python', 'python3', 'node', 'set-content', 'add-content', 'out-file', 'new-item', 'copy-item', 'install', 'ln', 'dd', 'rsync', 'copy', 'tar', 'unzip', 'zip']);
 /** Reserved words and prefixes that may stand before the command word without being it. */
 const PREFIX_WORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time', 'command', 'builtin']);
 /** The prefixes whose option words (`command -v`, `time -p`) stand before the command word. */
@@ -416,16 +418,48 @@ function journalText(command, powershell, commands) {
   return !powershell && arrowsAreText(command, commands) ? text.replace(ARROW, ' ') : text;
 }
 
+/** The `.omc` directory, its state directory and the journal directory of an effects directory: the paths a write must not name. */
+function journalRoots(effectsDir) {
+  const effects = resolve(effectsDir);
+  const stateDir = dirname(effects);
+  return new Set([resolve(dirname(stateDir)), stateDir, effects]);
+}
+
 /**
  * Whether a destructive command names a record or permission below the journal directory, among the absolute `paths` it names. While
- * effect state exists (`enabled`), it also names the journal directory, one of its ancestors or the state directory that holds it:
- * removing those removes the journal. A journal of a root that is not the hook's own (`always` false) is refused only while it has state.
+ * effect state exists (`enabled`), it also names a journal root (see journalRoots): removing those removes the journal. A journal of a
+ * root that is not the hook's own (`always` false) is refused only while it has state. Without state, a write that names the hook's own
+ * roots is refused by journalWriteReason.
  */
 function mentionsJournal(paths, effectsDir, enabled, always) {
   const effects = resolve(effectsDir);
-  const stateDir = dirname(effects);
-  const roots = new Set([resolve(dirname(stateDir)), stateDir, effects]);
+  const roots = journalRoots(effectsDir);
   return paths.some((target) => (enabled && roots.has(target)) || (isWithin(effects, target) && (always || enabled)));
+}
+
+/**
+ * Whether a simple command may run in a call that names a journal root while no effect state exists. It may read or remove, and it may
+ * move a path out of a root; its redirections and the destination of a move must not name a root or lie below the journal. Any command
+ * that writes a file (a write verb, or find or xargs given one, or given a move) is refused. A path is read from each directory the call
+ * runs in; a path that cannot be read is refused when its text names the state (`STATE_TEXT`).
+ */
+function leavesJournalRootsAlone(c, dirs, effectsDir) {
+  const roots = journalRoots(effectsDir);
+  const effects = resolve(effectsDir);
+  const movesOrWrites = (word) => WRITE_VERBS.has(commandName(word)) || MOVE_VERBS.has(commandName(word));
+  if (WRITE_VERBS.has(c.verb) || ((c.verb === 'find' || c.verb === 'xargs') && c.args.some(movesOrWrites))) return false;
+  const positional = c.args.filter((arg) => !arg.startsWith('-'));
+  const toDirectory = c.args.some((arg) => arg === '-t' || arg.startsWith('--target-directory') || /^-destination/i.test(arg));
+  const moved = MOVE_VERBS.has(c.verb) ? (toDirectory ? positional : positional.slice(-1)) : [];
+  const written = c.targets.filter(isFileRedirection).map((target) => target.value);
+  return [...moved, ...written].every((value) =>
+    dirs.every((dir) => {
+      const text = readWord(value, dir);
+      if (text === undefined) return !STATE_TEXT.test(value);
+      const target = resolve(dir, text);
+      return !roots.has(target) && !isWithin(effects, target);
+    }),
+  );
 }
 
 /** Whether a call can rewrite a path; a dry-run preview cannot. */
@@ -495,9 +529,10 @@ function reachesState(omc, path) {
  * @param {boolean} always whether the root is the hook's own: its journal is refused whether or not effect state exists
  * @param {string[] | undefined} shellPaths the absolute paths a shell command names; undefined for a file tool
  * @param {object[] | undefined} shellCommands the simple commands of a shell command; undefined for a file tool
+ * @param {string[] | undefined} shellDirs the directories the shell call runs in; undefined for a file tool
  * @returns {string | undefined}
  */
-function journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled, always, shellPaths, shellCommands) {
+function journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled, always, shellPaths, shellCommands, shellDirs) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const targets = mutationTargets(toolName, input, baseDir);
   if (targets.length > 0) {
@@ -519,6 +554,10 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir, enabled, a
       hasWriteVerb(toolName, journalText(input.command, toolName === 'PowerShell', shellCommands));
     if (mentionsJournal(shellPaths, effectsDir, enabled, always) && writes) {
       return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
+    }
+    const roots = journalRoots(effectsDir);
+    if (always && !enabled && writes && shellPaths.some((path) => roots.has(path)) && (shellCommands.length === 0 || !shellCommands.every((c) => leavesJournalRootsAlone(c, shellDirs, effectsDir)))) {
+      return `[EFFECT GUARD] this ${toolName} call writes into ${effectsDir} or the .omc that holds it, and no effect state exists. Without state only a removal, or a move out of those paths, passes, so a first journal record cannot be forged.`;
     }
   }
   return undefined;
@@ -563,8 +602,9 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
  * target of the same command. While the guard is on it also refuses a removal of the `.omc` directory or of its state, a whole-tree
  * cleanup, a removal, move or write through a value the guard cannot read, and a directory change through one on the same line as a
  * removal, a move, a git clean or a write under `.omc`. Without state it refuses none of these, so a
- * removal of an unrelated .omc or its state passes. A name of the rules file and a write to the journal of the state root are refused
- * in every case: a first record or rules file must not be forged.
+ * removal of an unrelated .omc or its state passes. A name of the rules file is refused in every case. A write that names the hook's own
+ * .omc, its state or its journal directory is refused whether or not state exists, unless it only removes such a path or moves something
+ * out of it (leavesJournalRootsAlone): a first record or rules file must not be forged.
  * @param {string} toolName
  * @param {unknown} toolInput
  * @param {string} omcRoot the .omc root, where the rules file and state live
@@ -601,6 +641,7 @@ export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
       root === resolve(omcRoot),
       shellPaths,
       commands,
+      scope?.dirs,
     );
     if (journalWrite) return { reason: journalWrite };
   }
