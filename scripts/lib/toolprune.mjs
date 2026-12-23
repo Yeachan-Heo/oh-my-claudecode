@@ -9,7 +9,7 @@
  * Every function here reads and writes files only; the hook and the CLI decide when to call them.
  */
 
-import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
+import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, existsSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -47,6 +47,10 @@ export const TOOLPRUNE_CANDIDATES = [
   ...BUILTIN_CANDIDATES,
   ...MCP_CANDIDATES.map((name) => `${TOOLPRUNE_MCP_PREFIX}${name}`),
 ];
+
+// The names that restore may print: the candidates, and lsp_rename, a candidate of older versions. Restore names them and never
+// removes a rule for being one of them.
+const KNOWN_TOOLPRUNE_NAMES = [...TOOLPRUNE_CANDIDATES, `${TOOLPRUNE_MCP_PREFIX}lsp_rename`];
 
 export const TOOLPRUNE_NEVER_PRUNED = [
   'Read', 'Edit', 'Write', 'Bash', 'Grep', 'Glob', 'Agent', 'Task', 'AskUserQuestion', 'TodoWrite',
@@ -227,9 +231,25 @@ function readRecordFile(path) {
   return null;
 }
 
-// The candidate names. restore lists the ones that the settings deny when there is no record at all. Such a rule may be the user's
-// own, so restore never removes a rule that the record does not name.
-const isCandidate = (rule) => TOOLPRUNE_CANDIDATES.includes(rule);
+const isKnownName = (rule) => KNOWN_TOOLPRUNE_NAMES.includes(rule);
+
+// The known names that a file an older version wrote at <project>/.omc/state/toolprune.json lists. The file is only read: its content is
+// untrusted, so the result holds this module's own names that the file matches, never text from the file. A file that is not a regular
+// file, is larger than 1 MiB or is not a record names nothing.
+const OLDER_RECORD_MAX_BYTES = 1024 * 1024;
+
+function olderRecordNames(projectDir) {
+  const path = join(projectDir, '.omc', 'state', 'toolprune.json');
+  try {
+    const info = statSync(path);
+    if (!info.isFile() || info.size > OLDER_RECORD_MAX_BYTES) return [];
+    const state = JSON.parse(readFileSync(path, 'utf8'));
+    if (!isRecord(state) || !Array.isArray(state.tools)) return [];
+    return KNOWN_TOOLPRUNE_NAMES.filter((name) => state.tools.includes(name));
+  } catch {
+    return [];
+  }
+}
 
 // Forgets the record under the state root, once its rules are restored.
 function forgetRecord(projectDir) {
@@ -279,28 +299,33 @@ export function applyTools(projectDir, tools) {
 }
 
 /**
- * Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. With no record at all, it removes
- * nothing and returns in `unrecorded` the candidate rules that the settings deny: restore cannot tell them from the user's own.
+ * Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. The older project file is only read:
+ * `legacy` names the known rules it lists that the settings still deny, and restore removes none of them. With no record at all,
+ * `unrecorded` names the known rules the settings deny (apart from `legacy`): restore cannot tell them from the user's own.
  */
 export function restoreTools(projectDir) {
   try {
     const owned = readOwned(projectDir);
     if (!owned.ok) return owned;
+    const older = olderRecordNames(projectDir);
     if (owned.tools.length === 0) {
       const settings = readSettings(projectDir);
       forgetRecord(projectDir);
-      return { ok: true, removed: [], unrecorded: settings.ok ? settings.deny.filter(isCandidate) : [] };
+      const deny = settings.ok ? settings.deny : [];
+      const legacy = older.filter((rule) => deny.includes(rule));
+      return { ok: true, removed: [], unrecorded: deny.filter((rule) => isKnownName(rule) && !legacy.includes(rule)), legacy };
     }
     const current = readSettings(projectDir);
     if (!current.ok) return current;
     const removed = current.deny.filter((rule) => owned.tools.includes(rule));
+    let deny = current.deny;
     if (removed.length > 0) {
-      const deny = current.deny.filter((rule) => !owned.tools.includes(rule));
+      deny = current.deny.filter((rule) => !owned.tools.includes(rule));
       const settings = { ...current.settings, permissions: { ...current.settings.permissions, deny } };
       writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
     }
     forgetRecord(projectDir);
-    return { ok: true, removed, unrecorded: [] };
+    return { ok: true, removed, unrecorded: [], legacy: older.filter((rule) => deny.includes(rule)) };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
   }

@@ -86,9 +86,14 @@ export function toolpruneCommand(args: string[], options: ToolPruneCommandOption
       }
       if (result.removed.length > 0) {
         console.log(`Removed ${result.removed.length} deny rule(s) added by apply: ${result.removed.join(', ')}`);
-      } else if (result.unrecorded.length > 0) {
+      }
+      if (result.unrecorded.length > 0) {
         console.log(`No record of the deny rules apply added, but .claude/settings.local.json denies candidate tool(s): ${result.unrecorded.join(', ')}. Restore does not remove rules it cannot tie to apply; remove them from permissions.deny by hand if apply added them.`);
-      } else {
+      }
+      if (result.legacy.length > 0) {
+        console.log(`An older version recorded these rules in .omc/state/toolprune.json, and .claude/settings.local.json still denies them: ${result.legacy.join(', ')}. Restore does not remove them and does not change that file; remove them from permissions.deny by hand if apply added them.`);
+      }
+      if (result.removed.length === 0 && result.unrecorded.length === 0 && result.legacy.length === 0) {
         console.log('Nothing to restore.');
       }
       if (result.removed.length > 0 && mode === 'apply') {
