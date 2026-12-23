@@ -31,13 +31,6 @@ import { evaluateReadBudget, skeletonMayShow } from './lib/read-budget-preflight
 import { readDedupDenial } from './lib/read-dedup.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import {
-  EFFECT_ACCEPT_RULES_FILE,
-  findProtectedRule,
-  isEffectRulesWrite,
-  isGuardedToolName,
-  loadEffectAcceptRules,
-} from './lib/effect-accept.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
@@ -3851,7 +3844,7 @@ function evaluateConsentLogGuard(toolName, data, directory) {
 
 // The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
 // the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
-const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit']);
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit']);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -4060,9 +4053,6 @@ async function main() {
         emitPreToolUseOutput(planPhaseDeny, data);
         return;
       }
-    }
-
-    if (process.env.OMC_EFFECT_ACCEPT === '1') {
     }
 
     // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD): the read-only and verify profiles for the roles in OMC_ROLE_BASH_GUARD_ROLES.
