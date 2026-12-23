@@ -371,12 +371,15 @@ describe('standing consents: the consent log is out of the model reach', () => {
     writeFileSync(consentLog(), '');
   });
 
-  it('denies a Write, Edit, MultiEdit or NotebookEdit to the log while the switch is on', () => {
+  it('denies a Write, Edit, MultiEdit, NotebookEdit, apply_patch, text_edit or conflict_resolve to the log while the switch is on', () => {
     const calls: [string, Record<string, unknown>][] = [
       ['Write', { file_path: consentLog(), content: '{}' }],
       ['Edit', { file_path: consentLog(), old_string: 'a', new_string: 'b' }],
       ['MultiEdit', { file_path: consentLog(), edits: [] }],
       ['NotebookEdit', { notebook_path: consentLog(), new_source: 'x' }],
+      ['apply_patch', { input: `*** Begin Patch\n*** Update File: ${consentLog()}\n*** End Patch` }],
+      ['text_edit', { path: consentLog(), old_text: 'a', new_text: 'b' }],
+      ['conflict_resolve', { path: consentLog() }],
     ];
     for (const [toolName, input] of calls) {
       const result = callTool(toolName, input, { env: ON });

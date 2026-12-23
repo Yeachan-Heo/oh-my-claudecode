@@ -3963,6 +3963,14 @@ async function main() {
       } catch { /* keep-awake never breaks the hook */ }
     }
 
+    // Hardening runs before the effect guard, so a refused removal of the state root names the tdd-guard rule.
+    const hardenDeny = await evaluateTddHardenGuard(toolName, data, directory, omcRoot);
+    if (hardenDeny) {
+      hardenDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', hardenDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(hardenDeny, data);
+      return;
+    }
+
     // Effect acceptance guard (.omc/effect-accept.json): a protected Bash or MCP call is denied before it runs, so the
     // effect reaches the provider through effect_commit instead. A model call that writes the rules file is denied too.
     const effectGuard = evaluateEffectGuard(toolName, data.toolInput ?? data.tool_input ?? {}, omcRoot, directory);
@@ -4167,13 +4175,6 @@ async function main() {
     if (integrityDeny) {
       integrityDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('hook-integrity', integrityDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(integrityDeny, data);
-      return;
-    }
-
-    const hardenDeny = await evaluateTddHardenGuard(toolName, data, directory, omcRoot);
-    if (hardenDeny) {
-      hardenDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', hardenDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-      emitPreToolUseOutput(hardenDeny, data);
       return;
     }
 
