@@ -799,7 +799,7 @@ describe("pane process tree on native Windows (platform win32; powershell is a f
   const realPath = process.env.PATH ?? "";
   let fakeDir = "";
 
-  /** A powershell on PATH that prints `table`, the rows of the Win32_Process read: `<pid> <parent pid> <start ticks>`. */
+  /** A powershell on PATH that prints `table`, the rows of the Win32_Process read: `<pid>|<parent pid>|<start ticks>|<name>|<command line>`. */
   function fakePowershell(table: string): void {
     writeFileSync(join(fakeDir, "powershell"), `#!/bin/sh\ncat <<'OMC_TABLE'\n${table}OMC_TABLE\n`, { mode: 0o755 });
   }
@@ -822,7 +822,7 @@ describe("pane process tree on native Windows (platform win32; powershell is a f
 
   it("reads the descendants of the pane root from the Win32_Process table read through powershell", async () => {
     // 0 is the System Idle Process row; 5000 is unrelated, its parent is not listed.
-    fakePowershell("0 0\n4242 100 1000\n4243 4242 2000\n4244 4243 3000\n5000 1 9\n");
+    fakePowershell("0|0|||\n4242|100|1000|pwsh.exe|pwsh\n4243|4242|2000|node.exe|node\n4244|4243|3000|node.exe|node\n5000|1|9|explorer.exe|explorer\n");
     mockPanePid(4242);
 
     const tree = await capturePaneProcessTree(IDENTITY, "%7", { processIdentity });
@@ -834,7 +834,7 @@ describe("pane process tree on native Windows (platform win32; powershell is a f
   it("an orphan that started before the pane root, and everything below it, is never signalled", async () => {
     // 5000 still names PID 4242 as parent, but it started before the root 4242 did: the number was reused. 5001 started after
     // 5000, so its own link holds, yet the tree never reaches 5000.
-    fakePowershell("0 0\n4242 100 1000\n4243 4242 2000\n5000 4242 500\n5001 5000 600\n");
+    fakePowershell("0|0|||\n4242|100|1000|pwsh.exe|pwsh\n4243|4242|2000|node.exe|node\n5000|4242|500|node.exe|node\n5001|5000|600|node.exe|node\n");
     mockPanePid(4242);
     const killProcess = vi.fn();
     const sleep = vi.fn(async () => {});

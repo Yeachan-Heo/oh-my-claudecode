@@ -14,7 +14,7 @@ import { randomBytes } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmuxExec, tmuxSpawn } from '../../cli/tmux-utils.js';
-import { readWindowsChildrenSync } from '../../platform/windows-process-table.js';
+import { readWindowsChildrenSync, type WindowsChild } from '../../platform/windows-process-table.js';
 import { getNewPaneTail } from './pane-fresh-capture.js';
 import type { TmuxPane, PaneAnalysisResult, BlockedPane } from './types.js';
 import {
@@ -1043,9 +1043,8 @@ export const panelQuotaTmux = {
  * name alone does not mean the provider is gone: the terminal's foreground process group tells. At the
  * prompt it is the shell's own group; while a wrapper script or the provider runs it is another group.
  *
- * Native Windows has no process groups, so a shell there counts as running when it has a child in the process table (a
- * wrapper script or the provider started by the shell), and as exited when it has none: the table tells the prompt from
- * a child, see windowsShellHasChild.
+ * Native Windows has no process groups, so a shell there is read through the process table (see windowsShellRunsProvider):
+ * it runs the provider when its only child is the provider or a script that starts it, and has exited otherwise.
  */
 function paneProviderRunning(paneId: string, socket?: string, server?: string): boolean | null {
   if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
@@ -1069,7 +1068,7 @@ function paneProviderRunning(paneId: string, socket?: string, server?: string): 
     if (!paneCurrentCommandLooksReady(command)) {
       return true;
     }
-    if (process.platform === 'win32') return windowsShellHasChild(panePid);
+    if (process.platform === 'win32') return windowsShellRunsProvider(panePid);
     return shellHasForegroundJob(panePid);
   } catch {
     return null;
@@ -1125,8 +1124,9 @@ function paneProviderIdentity(paneId: string, socket?: string, server?: string):
 
 /**
  * The program that holds a pane on native Windows, which has no process groups: the one direct child of the pane's root
- * process, as `<pid>:<start ticks>` (Win32_Process, see windows-process-table.ts). A pane with no child, or with more than
- * one, is not told apart, so null: no wait starts for it, and a key is not sent to a program that cannot be named.
+ * process, as `<pid>:<start ticks>` (Win32_Process, see windows-process-table.ts). A pane with no child, with more than
+ * one, or with a child whose start time is unknown is not told apart, so null: no wait starts for it, and a key is not sent
+ * to a program that cannot be named.
  */
 function windowsProgramIdentity(panePid: number): string | null {
   const children = readWindowsChildrenSync(panePid);
@@ -1136,14 +1136,25 @@ function windowsProgramIdentity(panePid: number): string | null {
 }
 
 /**
- * Whether a shell in the pane runs anything on native Windows: a wrapper script or the provider started by the shell is
- * its child, and the shell at its own prompt has none. Only a child whose start time is known and not older than the shell
- * counts (windowsChildrenOf); null when the process table cannot be read.
+ * Whether a shell in the pane runs the provider on native Windows. True only when the shell has exactly one child and that
+ * child is the provider or a script that starts it (isWindowsProviderChild). False when the shell has no child, several
+ * children, or one child that is not the provider: no key is sent to a shell that runs something else. Null when the process
+ * table cannot tell: unreadable, the shell not listed or without a start time, or a child without one.
  */
-function windowsShellHasChild(shellPid: string): boolean | null {
+function windowsShellRunsProvider(shellPid: string): boolean | null {
   if (!/^\d+$/.test(shellPid)) return null;
   const children = readWindowsChildrenSync(Number(shellPid));
-  return children === null ? null : children.length > 0;
+  if (children === null) return null;
+  return children.length === 1 && isWindowsProviderChild(children[0]);
+}
+
+// The provider's program is named claude (claude.exe). A script that starts it names claude in its command line, as a file
+// (claude.cmd, claude.ps1) or a path segment (npm's claude-code\cli.js).
+const WINDOWS_PROVIDER_NAME = /^claude(\.exe)?$/i;
+const WINDOWS_PROVIDER_COMMAND_LINE = /(?:^|[\\/"'\s])claude(?=[-.\\/"'\s]|$)/i;
+
+function isWindowsProviderChild(child: WindowsChild): boolean {
+  return WINDOWS_PROVIDER_NAME.test(child.name) || WINDOWS_PROVIDER_COMMAND_LINE.test(child.commandLine);
 }
 
 /** True when a job other than the shell itself holds the terminal of the pane's shell; null when ps cannot tell. */
