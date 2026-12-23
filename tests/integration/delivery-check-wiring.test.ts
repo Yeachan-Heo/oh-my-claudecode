@@ -76,10 +76,10 @@ function runHook(command: string, cwd: string, env: Record<string, string>): num
   return result.status;
 }
 
-// The `if` rule of a Bash hook entry: `Bash(<pattern>)`, where each `*` matches any text and the rest is literal. This is how this file
-// reads the rule, not Claude Code's own matcher, which is not in this repository; the rule strings themselves are pinned below.
+// The `if` rule of a delivery entry: `Bash(<pattern>)` or `PowerShell(<pattern>)`, where each `*` matches any text and the rest is literal.
+// This is how this file reads the rule, not Claude Code's own matcher, which is not in this repository; the rule strings themselves are pinned below.
 function matchesIf(rule: string, command: string): boolean {
-  const match = /^Bash\((.*)\)$/.exec(rule);
+  const match = /^(?:Bash|PowerShell)\((.*)\)$/.exec(rule);
   if (!match) return false;
   const source = (match[1] as string).split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*');
   return new RegExp(`^${source}$`).test(command);
@@ -112,12 +112,19 @@ describe('hooks.json delivery entries', () => {
     'sudo git push origin main',
     'GH_TOKEN=x gh pr merge 7 --squash',
     'cd ../other && gh pr merge 7 --squash',
+    "Set-Location '../other'; git push origin main",
+    '& git push origin main',
   ])('start the hook for %s', (command) => {
     expect(DELIVERY_ENTRIES.some((hook) => hook.if !== undefined && matchesIf(hook.if, command))).toBe(true);
   });
 
   it('pins the two `if` rules of the delivery entries as hooks.json writes them', () => {
-    expect(DELIVERY_ENTRIES.map((hook) => hook.if).sort()).toEqual(['Bash(*gh *)', 'Bash(*git *)']);
+    expect(DELIVERY_ENTRIES.map((hook) => hook.if).sort()).toEqual([
+      'Bash(*gh *)',
+      'Bash(*git *)',
+      'PowerShell(*gh *)',
+      'PowerShell(*git *)',
+    ]);
   });
 
   it('gives each entry a timeout that covers the whole check budget of one hook call', () => {

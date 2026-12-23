@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 
 /**
- * PreToolUse Hook: delivery check before `git push` (stage push) and `gh pr merge` (stage merge).
+ * PreToolUse Hook: delivery check before `git push` (stage push) and `gh pr merge` (stage merge), in Bash and in PowerShell calls.
  *
  * Off unless OMC_DELIVERY_CHECK_COMMAND is set; the switch is read before stdin, so the hook costs one process start
  * when it is off. With the switch on, the command decides each push and merge of the call, in the directory the push
  * or merge runs in. Only an accepted verdict lets the call through: exit 0. Any other verdict (pending, repair, refused),
  * a directory or push that cannot be read, and a failure of the hook itself exit 2 with the reason on stderr.
+ * A Bash call is read by the git guard (git-guardrails.mjs); a PowerShell call by its own reader (delivery-powershell.mjs).
  */
 
 import { readStdin } from './lib/stdin.mjs';
 import { MAX_TIMEOUT_S, runDeliveryCheck } from './lib/delivery-check.mjs';
+import { powershellDelivery } from './lib/delivery-powershell.mjs';
 
 function refuse(reason) {
   process.stderr.write(`Delivery check refused: ${reason}\n`);
@@ -54,14 +56,21 @@ async function main() {
   const command = typeof payload?.tool_input?.command === 'string' ? payload.tool_input.command : '';
   if (!command) process.exit(0);
 
-  const guard = await import('./git-guardrails.mjs');
   const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
-  const checks = checksFor(command, cwd, guard);
-  // A call that runs an alias the check cannot read is refused whatever else it names: the push or merge behind the alias is not known.
-  if (checks.some((check) => check.alias)) {
-    refuse('the command uses a git alias that cannot be read; write the git or gh command itself, not through an alias, in its own call');
+  let checks;
+  let headMoves;
+  if (payload.tool_name === 'PowerShell') {
+    ({ checks, headMoves } = powershellDelivery(command, cwd));
+  } else {
+    const guard = await import('./git-guardrails.mjs');
+    checks = checksFor(command, cwd, guard);
+    // A call that runs an alias the check cannot read is refused whatever else it names: the push or merge behind the alias is not known.
+    if (checks.some((check) => check.alias)) {
+      refuse('the command uses a git alias that cannot be read; write the git or gh command itself, not through an alias, in its own call');
+    }
+    headMoves = headMovesBeforeDelivery(command, guard);
   }
-  if (headMovesBeforeDelivery(command, guard)) {
+  if (headMoves) {
     refuse('the call changes HEAD before its push or merge; run the push or merge in a separate call, after the change');
   }
 

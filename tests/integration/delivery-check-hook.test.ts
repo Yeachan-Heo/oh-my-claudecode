@@ -11,6 +11,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { commandLabels, deliveryTargets, LABELS } from '../../scripts/git-guardrails.mjs';
+import { validateCheckPath } from '../../scripts/lib/delivery-check.mjs';
 
 const root = process.cwd();
 const hookScript = join(root, 'scripts', 'delivery-check-hook.mjs');
@@ -554,5 +555,118 @@ describe('delivery check hook', () => {
     const run = runHook(bashPayload('git push origin main', repo), repo, {});
     expect(run.status).toBe(0);
     expect(run.ms).toBeLessThan(bareMs + 1000);
+  });
+});
+
+const psPayload = (command: string, cwd: string) => ({
+  hook_event_name: 'PreToolUse',
+  tool_name: 'PowerShell',
+  tool_input: { command },
+  cwd,
+  session_id: 'delivery-test',
+});
+
+describe('delivery check of PowerShell calls', () => {
+  it.each([
+    ['Invoke-Expression', "Invoke-Expression 'git push origin main'"],
+    ['iex with a double-quoted text', 'iex "git push origin main"'],
+    ['Start-Process', "Start-Process git -ArgumentList 'push origin main'"],
+    ['powershell -Command', 'powershell -NoProfile -Command "git push origin main"'],
+    ['a call through a variable', '& $tool push origin main'],
+    ['a git subcommand in a variable', 'git $sub origin main'],
+    ['a git subcommand that is not known', 'git frobnicate origin main'],
+    ['a gh command that is not known', 'gh frobnicate pr merge 7'],
+    ['a .NET call', "[System.Diagnostics.Process]::Start('git', 'push origin main')"],
+    ['a string that is not closed', "git push origin 'main"],
+  ])('refuses %s, which the reader cannot read', (_name, command) => {
+    const repo = makeRepo();
+    const { script } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('cannot be read');
+  });
+
+  it('reads a push after Set-Location in the directory it names, not in the payload directory', () => {
+    const repo = makeRepo();
+    const elsewhere = tempDir('omc-delivery-elsewhere-');
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload(`Set-Location '${repo}'; git push origin main`, elsewhere), elsewhere, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
+  });
+
+  it('refuses a push that follows a move of HEAD in the same call', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload('git commit -m x; git push origin main', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('changes HEAD');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it('runs the merge stage for gh pr merge, also when -R comes before the subcommand', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'repair', reason: 'stale head' });
+    const run = runHook(psPayload('gh pr -R owner/repo merge 7 --squash', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).stage).toBe('merge');
+  });
+
+  it('does not run the check for a read-only PowerShell call that names a push in a string', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'repair' });
+    const run = runHook(psPayload("Write-Output 'git push origin main'; Get-ChildItem | Select-Object Name; git status", repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(0);
+    expect(() => readFileSync(record, 'utf8')).toThrow();
+  });
+
+  it.runIf(process.platform === 'win32')('lets a real git push through on Windows when the .cjs check accepts it', () => {
+    const remote = tempDir('omc-delivery-remote-');
+    execFileSync('git', ['init', '-q', '--bare', remote], { env: { ...process.env, ...GIT_ENV } });
+    const repo = makeRepo();
+    execFileSync('git', ['remote', 'add', 'origin', remote], { cwd: repo, env: { ...process.env, ...GIT_ENV } });
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('git push origin HEAD', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(readFileSync(record, 'utf8')).stdin).toContain('"stage":"push"');
+  });
+});
+
+// The Windows rules of validateCheckPath (a script Node runs, no owner or mode bits), run on any platform by stubbing process.platform.
+describe('delivery check script path under the Windows rules', () => {
+  function asWindows<T>(run: () => T): T {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      return run();
+    } finally {
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+  }
+
+  it('takes a .mjs script outside the repository, whatever its mode', () => {
+    const repo = makeRepo();
+    const script = join(tempDir('omc-delivery-win-'), 'check.mjs');
+    writeFileSync(script, 'process.stdout.write(\'{"verdict":"accepted"}\');\n');
+    chmodSync(script, 0o644);
+    expect(asWindows(() => validateCheckPath(script, repo))).toBeNull();
+  });
+
+  it('refuses a script that Node does not run as a script', () => {
+    const repo = makeRepo();
+    const script = join(tempDir('omc-delivery-win-'), 'check.sh');
+    writeFileSync(script, 'echo accepted\n');
+    expect(asWindows(() => validateCheckPath(script, repo))).toContain('.mjs, .cjs or .js');
+  });
+
+  it('still refuses a script inside the repository', () => {
+    const repo = makeRepo();
+    const script = join(repo, 'check.mjs');
+    writeFileSync(script, 'process.stdout.write(\'{"verdict":"accepted"}\');\n');
+    expect(asWindows(() => validateCheckPath(script, repo))).toContain('must live outside the repository');
   });
 });

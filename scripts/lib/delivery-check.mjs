@@ -4,8 +4,10 @@
  *
  * OMC_DELIVERY_CHECK_COMMAND holds an absolute path to a script outside the repository. It receives one JSON request
  * on stdin and prints one JSON verdict on stdout: {"verdict": "accepted" | "pending" | "repair" | "refused", "reason"}.
- * The script runs without a shell, with LANG=C only; it sets its own PATH and HOME. Every failure (a bad path, a
- * non-zero exit, a timeout, output that is not a verdict) is reported as "refused": the gate closes on error.
+ * The script runs without a shell, with LANG=C only; it sets its own PATH and HOME. On Windows the script is a .mjs, .cjs
+ * or .js file that Node runs (a Windows file has no shebang), and the POSIX owner and mode checks do not apply there.
+ * Every failure (a bad path, a non-zero exit, a timeout, output that is not a verdict) is reported as "refused": the
+ * gate closes on error.
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -61,10 +63,15 @@ function repositoryTop(cwd) {
   return realpathSync(git(['rev-parse', '--show-toplevel'], cwd));
 }
 
-// Returns null when the script may run, otherwise the reason it may not.
+const WINDOWS_SCRIPT = /\.(mjs|cjs|js)$/i;
+
+// Returns null when the script may run, otherwise the reason it may not. On Windows the owner and mode checks are skipped (POSIX
+// uid and mode bits have no meaning there); the file must be a regular file that Node runs, and outside the repository.
 export function validateCheckPath(scriptPath, cwd) {
   if (!isAbsolute(scriptPath)) return 'the check command must be an absolute path';
-  if (typeof process.getuid !== 'function') return 'the check command needs POSIX file permissions';
+  const windows = process.platform === 'win32';
+  if (windows && !WINDOWS_SCRIPT.test(scriptPath)) return 'on Windows the check command must be a .mjs, .cjs or .js script';
+  if (!windows && typeof process.getuid !== 'function') return 'the check command needs POSIX file permissions';
   let top;
   try {
     top = repositoryTop(cwd);
@@ -79,12 +86,33 @@ export function validateCheckPath(scriptPath, cwd) {
   }
   if (stat.isSymbolicLink()) return 'the check command must not be a symbolic link';
   if (!stat.isFile()) return 'the check command must be a regular file';
-  if (stat.uid !== process.getuid()) return 'the check command must be owned by the current user';
-  if ((stat.mode & 0o022) !== 0) return 'the check command must not be writable by group or others';
-  if ((stat.mode & 0o100) === 0) return 'the check command must be executable';
+  if (!windows) {
+    if (stat.uid !== process.getuid()) return 'the check command must be owned by the current user';
+    if ((stat.mode & 0o022) !== 0) return 'the check command must not be writable by group or others';
+    if ((stat.mode & 0o100) === 0) return 'the check command must be executable';
+  }
   const directory = realpathSync(dirname(scriptPath));
-  if (directory === top || directory.startsWith(top + sep)) return 'the check command must live outside the repository';
+  if (insideDirectory(directory, top, windows)) return 'the check command must live outside the repository';
   return null;
+}
+
+// Windows paths are compared without case (C:\Repo and c:\repo are one directory there).
+function insideDirectory(directory, top, windows) {
+  const dir = windows ? directory.toLowerCase() : directory;
+  const root = windows ? top.toLowerCase() : top;
+  return dir === root || dir.startsWith(root.endsWith(sep) ? root : root + sep);
+}
+
+// The program and arguments that run the check: on Windows Node runs the script; elsewhere the script runs by itself (shebang).
+function checkLaunch(scriptPath) {
+  return process.platform === 'win32' ? { file: process.execPath, args: [scriptPath] } : { file: scriptPath, args: [] };
+}
+
+// The environment of the check: LANG=C, and SYSTEMROOT on Windows, without which Node does not start there.
+function checkEnv() {
+  const env = { LANG: 'C' };
+  if (process.platform === 'win32' && process.env.SYSTEMROOT) env.SYSTEMROOT = process.env.SYSTEMROOT;
+  return env;
 }
 
 // The request the script receives. Stage is push, merge or review.
@@ -123,9 +151,10 @@ export function runDeliveryCheck({ stage, cwd, args = [], env = process.env, dea
 
   let result;
   try {
-    result = spawnSync(scriptPath, [], {
+    const launch = checkLaunch(scriptPath);
+    result = spawnSync(launch.file, launch.args, {
       cwd: top,
-      env: { LANG: 'C' },
+      env: checkEnv(),
       input: JSON.stringify(request),
       encoding: 'utf8',
       timeout: timeoutMs,

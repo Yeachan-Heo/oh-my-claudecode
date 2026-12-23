@@ -129,6 +129,31 @@
             ]
           }
         ]
+      },
+      {
+        "matcher": "PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "if": "PowerShell(*git *)",
+            "timeout": 600,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/delivery-check-hook.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "if": "PowerShell(*gh *)",
+            "timeout": 600,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/delivery-check-hook.mjs"
+            ]
+          }
+        ]
       }
     ],
     "PermissionRequest": [
