@@ -17,6 +17,43 @@ const TOOL_USE_LINE = JSON.stringify({
   message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'npm test' } }] },
 });
 
+/** The provider's own error text, written as an assistant row with the synthetic model. */
+const API_ERROR_LINE = JSON.stringify({
+  type: 'assistant',
+  isApiErrorMessage: true,
+  message: {
+    role: 'assistant',
+    model: '<synthetic>',
+    content: [{ type: 'text', text: 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}' }],
+  },
+});
+
+const PROMPT_TOO_LONG_LINE = JSON.stringify({
+  type: 'assistant',
+  isApiErrorMessage: true,
+  message: { role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: 'Prompt is too long' }] },
+});
+
+/** The row the provider writes when the usage limit is reached: an error row with its own apiError. */
+const USAGE_LIMIT_LINE = JSON.stringify({
+  type: 'assistant',
+  isApiErrorMessage: true,
+  apiError: 'usage_limit_reached',
+  message: { role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: "You've hit your limit · resets 5pm" }] },
+});
+
+function toolCallLine(name: string): string {
+  return JSON.stringify({
+    type: 'assistant',
+    message: { role: 'assistant', content: [{ type: 'tool_use', id: `toolu_${name}`, name, input: {} }] },
+  });
+}
+
+const ASK_RESULT_LINE = JSON.stringify({
+  type: 'user',
+  message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_AskUserQuestion', content: 'Parser A' }] },
+});
+
 let dir: string;
 let path: string;
 
@@ -42,6 +79,33 @@ describe('readTranscriptSnapshot', () => {
 
   it('reads an assistant entry that calls a tool as not finished, even with bookkeeping after it', () => {
     writeTranscript(path, [TOOL_USE_LINE, ...BOOKKEEPING_LINES]);
+    expect(readTranscriptSnapshot(path)?.lastEntry).toBe('other');
+  });
+
+  it('reads a provider error row as api_error, not as a finished turn', () => {
+    writeTranscript(path, [ASSISTANT_TEXT_LINE, API_ERROR_LINE, ...BOOKKEEPING_LINES]);
+    expect(readTranscriptSnapshot(path)?.lastEntry).toBe('api_error');
+  });
+
+  it('reads a provider row that says the prompt is too long as context_full', () => {
+    writeTranscript(path, [ASSISTANT_TEXT_LINE, PROMPT_TOO_LONG_LINE, ...BOOKKEEPING_LINES]);
+    expect(readTranscriptSnapshot(path)?.lastEntry).toBe('context_full');
+  });
+
+  it('reads a usage limit row as usage_limit, not as a provider error', () => {
+    writeTranscript(path, [ASSISTANT_TEXT_LINE, USAGE_LIMIT_LINE, ...BOOKKEEPING_LINES]);
+    expect(readTranscriptSnapshot(path)?.lastEntry).toBe('usage_limit');
+  });
+
+  it('reads an open AskUserQuestion or ExitPlanMode call as window_open', () => {
+    writeTranscript(path, [TOOL_RESULT_LINE, toolCallLine('AskUserQuestion'), ...BOOKKEEPING_LINES]);
+    expect(readTranscriptSnapshot(path)?.lastEntry).toBe('window_open');
+    writeTranscript(path, [TOOL_RESULT_LINE, toolCallLine('ExitPlanMode'), ...BOOKKEEPING_LINES]);
+    expect(readTranscriptSnapshot(path)?.lastEntry).toBe('window_open');
+  });
+
+  it('reads an answered AskUserQuestion, whose result follows the call, as not open', () => {
+    writeTranscript(path, [toolCallLine('AskUserQuestion'), ASK_RESULT_LINE, ...BOOKKEEPING_LINES]);
     expect(readTranscriptSnapshot(path)?.lastEntry).toBe('other');
   });
 

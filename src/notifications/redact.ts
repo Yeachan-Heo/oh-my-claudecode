@@ -7,18 +7,19 @@
  * @see https://github.com/Yeachan-Heo/oh-my-claudecode/issues/1162
  */
 
-type TokenRule = readonly [pattern: RegExp, replacement: string];
-
 // The regex rules, in the order they run, each with its replacement: the captured head stays visible and the
 // rest of the match becomes ****.
-const BEARER_RULE: TokenRule = [/(Bearer\s+)\S+/gi, '$1****'];
-const BOT_RULE: TokenRule = [/(Bot\s+)\S+/gi, '$1****'];
+const BEARER_RULE: readonly [pattern: RegExp, replacement: string] = [/(Bearer\s+)\S+/gi, '$1****'];
+const BOT_RULE: readonly [pattern: RegExp, replacement: string] = [/(Bot\s+)\S+/gi, '$1****'];
 // The same words with a value of token shape only: at least 20 characters of a token alphabet after the word, which must
 // start at a word boundary, so "Slack bot handler" and "robot arm" stay as they are.
-const TOKEN_BEARER_RULE: TokenRule = [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi, '$1****'];
-const TOKEN_BOT_RULE: TokenRule = [/(\bBot\s+)[A-Za-z0-9._~+/=-]{20,}/gi, '$1****'];
+const TOKEN_BEARER_RULE: readonly [pattern: RegExp, replacement: string] = [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi, '$1****'];
+const TOKEN_BOT_RULE: readonly [pattern: RegExp, replacement: string] = [/(\bBot\s+)[A-Za-z0-9._~+/=-]{20,}/gi, '$1****'];
+// In a reply (prose) a Bearer value is always masked (a short opaque credential must not be forwarded), while a Bot
+// value must have the shape of a token, so `chatbot framework` or `telegram bot handler` stay as they are.
+const REPLY_BEARER_RULE: readonly [pattern: RegExp, replacement: string] = [/(\bBearer\s+)\S+/gi, '$1****'];
 
-const TOKEN_RULES_BEFORE_SCHEME: ReadonlyArray<TokenRule> = [
+const TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = [
   // Slack tokens: xoxb-..., xapp-..., xoxp-..., xoxa-...
   [/\b(xox[bpae]-)[A-Za-z0-9-]+/g, '$1****'],
   [/\b(xapp-)[A-Za-z0-9-]+/g, '$1****'],
@@ -26,23 +27,9 @@ const TOKEN_RULES_BEFORE_SCHEME: ReadonlyArray<TokenRule> = [
   [/\/bot(\d+):[A-Za-z0-9_-]+/g, '/bot$1:****'],
   // Telegram bot tokens standalone: 123456789:AAHfoo-bar_Baz
   [/\b(\d{8,12}):[A-Za-z0-9_-]{20,}\b/g, '$1:****'],
-];
-
-// Bearer/Bot authorization values in error strings: the scheme word and the value that follows it.
-const SCHEME_RULES: ReadonlyArray<TokenRule> = [
+  // Bearer/Bot authorization values in error strings
   BEARER_RULE,
   BOT_RULE,
-];
-
-// Prose mode: the Bot and Bearer scheme words are a value only after an Authorization header names them
-// (`Authorization: Bot <token>`). Elsewhere `bot comment` or `robot arm` in text is not a credential. The standalone
-// Bearer rule is not run in prose mode; a caller that also runs maskSecrets still has `bearer <8+ chars>` masked anywhere
-// (see features/session-import/redact.ts).
-const PROSE_SCHEME_RULES: ReadonlyArray<TokenRule> = [
-  [/(authorization["']?\s*[:=]\s*["']?(?:bearer|bot)\s+)\S+/gi, '$1****'],
-];
-
-const TOKEN_RULES_AFTER_SCHEME: ReadonlyArray<TokenRule> = [
   // Anthropic API keys: sk-ant-api...
   [/\b(sk-ant-api)[A-Za-z0-9_-]+/g, '$1****'],
   // GitHub tokens: ghp_, gho_, ghs_, github_pat_
@@ -54,15 +41,23 @@ const TOKEN_RULES_AFTER_SCHEME: ReadonlyArray<TokenRule> = [
   [/\b(AKIA|ASIA)[A-Z0-9]{16}\b/g, '$1****'],
 ];
 
-const TOKEN_RULES: ReadonlyArray<TokenRule> = [...TOKEN_RULES_BEFORE_SCHEME, ...SCHEME_RULES, ...TOKEN_RULES_AFTER_SCHEME];
-const PROSE_TOKEN_RULES: ReadonlyArray<TokenRule> = [
-  ...TOKEN_RULES_BEFORE_SCHEME,
-  ...PROSE_SCHEME_RULES,
-  ...TOKEN_RULES_AFTER_SCHEME,
-];
-
-const TOKEN_SHAPED_RULES: ReadonlyArray<TokenRule> = TOKEN_RULES.map((rule) =>
+const TOKEN_SHAPED_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = TOKEN_RULES.map((rule) =>
   rule === BEARER_RULE ? TOKEN_BEARER_RULE : rule === BOT_RULE ? TOKEN_BOT_RULE : rule,
+);
+const REPLY_TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = TOKEN_RULES.map((rule) =>
+  rule === BEARER_RULE ? REPLY_BEARER_RULE : rule === BOT_RULE ? TOKEN_BOT_RULE : rule,
+);
+
+// Prose mode: the Bot and Bearer scheme words are a value only after an Authorization header names them
+// (`Authorization: Bot <token>`). Elsewhere `bot comment` or `robot arm` in text is not a credential. The standalone
+// Bearer rule is not run in prose mode; a caller that also runs maskSecrets still has `bearer <8+ chars>` masked anywhere
+// (see features/session-import/redact.ts).
+const PROSE_SCHEME_RULE: readonly [pattern: RegExp, replacement: string] = [
+  /(authorization["']?\]?\s*[:=,]\s*["']?(?:bearer|bot)\s+)\S+/gi,
+  '$1****',
+];
+const PROSE_TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = TOKEN_RULES.flatMap((rule) =>
+  rule === BEARER_RULE ? [PROSE_SCHEME_RULE] : rule === BOT_RULE ? [] : [rule],
 );
 
 const MASK = '****';
@@ -96,12 +91,28 @@ type MaskRange = [start: number, end: number, mask: string];
  */
 export function redactTokens(
   input: string,
-  options: { keyShapes?: boolean; prose?: boolean; tokenShapedAuthorization?: boolean } = {},
+  options: { keyShapes?: boolean; tokenShapedAuthorization?: boolean; prose?: boolean } = {},
 ): string {
   // The Bearer and Bot rules mask any word after the word "bot" or "bearer", ordinary prose included. A caller whose text
-  // is prose as well as error strings (mission text, assistant replies) passes tokenShapedAuthorization: only a token-shaped value is masked.
+  // is prose as well as error strings (mission text) passes tokenShapedAuthorization: only a token-shaped value is masked.
   // A caller with conversation text passes prose: only a value named by an Authorization header is masked.
   const rules = options.prose ? PROSE_TOKEN_RULES : options.tokenShapedAuthorization ? TOKEN_SHAPED_RULES : TOKEN_RULES;
+  return redactWithRules(input, rules, options);
+}
+
+/**
+ * Redact a reply of the assistant (prose) for a notification: the same rules as redactTokens, except that a Bot value
+ * must have the shape of a token (20 or more token characters), while a Bearer value is always masked.
+ */
+export function redactReplyTokens(input: string, options: { keyShapes?: boolean } = {}): string {
+  return redactWithRules(input, REPLY_TOKEN_RULES, options);
+}
+
+function redactWithRules(
+  input: string,
+  rules: ReadonlyArray<readonly [pattern: RegExp, replacement: string]>,
+  options: { keyShapes?: boolean },
+): string {
   if (!(options.keyShapes ?? keyShapesEnabled())) {
     return rules.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
   }
@@ -205,13 +216,23 @@ interface KeyShapeTables {
 }
 
 function isSkippable(c: string | undefined): boolean {
-  return c === '"' || c === "'" || c === '[' || c === ']';
+  return c === '"' || c === "'" || c === '[' || c === ']' || c === '\\';
+}
+
+/** The longest run of backslashes read as the escapes of a quote inside a JSON string (`\"`, `\\"`, ...). */
+const JSON_ESCAPE_MAX = 8;
+
+/** How many backslashes stand before a quote at `from` (0 when a quote does not follow them, or the run is too long). */
+function jsonQuoteDepth(input: string, from: number): number {
+  let k = from;
+  while (k < input.length && input[k] === '\\' && k - from < JSON_ESCAPE_MAX) k++;
+  return k > from && input[k] === '"' ? k - from : 0;
 }
 
 /**
- * The positions of the separators (`=` or `:`) that can belong to the NAME that ends at `from`. Quotes, `]` and
- * `[index]` parts of any length may stand between the name and the separator, and spaces and tabs may stand
- * anywhere between those parts (`NAME ["a"] ["b"] = x`). A `[` is read both ways: as the start of an index,
+ * The positions of the separators (`=` or `:`) that can belong to the NAME that ends at `from`. Quotes, backslashes
+ * (the escaped quote of a JSON string), `]` and `[index]` parts of any length may stand between the name and the
+ * separator, and spaces and tabs may stand anywhere between those parts (`NAME ["a"] ["b"] = x`). A `[` is read both ways: as the start of an index,
  * which is jumped over up to the next `]`, and as an ordinary character, so that an index that swallows the
  * separator (`PASSWORD[=x ]`) cannot hide it. A `[` followed by a quoted key is also read as an index that
  * ends at the first `]` after the closing quote, so a `]` inside the key (`CREDENTIALS["a]b"]=x`) does not end
@@ -310,7 +331,10 @@ function valueEnds(input: string, quote: string, escapes: boolean = quote === '"
  *   quotes and `[index]` parts between it, and the spaces and tabs around them, have no length limit (see
  *   separatorsAfter).
  *   A quoted value runs to the matching quote on the same line, or to the end of the line when the quote is
- *   missing (a truncated preview); see valueEnds for escapes and for where a bare value ends.
+ *   missing (a truncated preview); see valueEnds for escapes and for where a bare value ends. Blanks and the rest
+ *   of an operator (`:=`, `=>`, `==`) after the separator are skipped, and a value in a JSON string (`\"value\"`,
+ *   or `\\"value\\"` nested one level deeper, up to JSON_ESCAPE_MAX backslashes) ends before the backslashes of its
+ *   closing quote.
  *
  * Every word boundary is examined on its own, by all three rules, so that nothing a rule has already matched
  * can hide a later one: a value can contain the name of another assignment (a quote that opens the next value
@@ -331,12 +355,18 @@ function keyShapeRanges(input: string): MaskRange[] {
     if (nameEnd >= 0) {
       for (const separator of separatorsAfter(input, nameEnd, tables)) {
         let valueStart = separator + 1;
-        while (valueStart < n && (input[valueStart] === ' ' || input[valueStart] === '\t')) valueStart++;
+        while (valueStart < n && ' \t=:>'.includes(input[valueStart])) valueStart++; // blanks, and the rest of an operator (:=, =>, ==)
         const quote = input[valueStart] === '"' || input[valueStart] === "'" ? input[valueStart] : '';
+        const depth = quote ? 0 : jsonQuoteDepth(input, valueStart); // a value inside a JSON string: \"value\", \\"value\\"
+        const jsonQuote = depth > 0;
         if (quote) valueStart++;
-        let table = tables.ends.get(quote);
-        if (!table) tables.ends.set(quote, (table = valueEnds(input, quote)));
-        if (table[valueStart] > valueStart) ranges.push([valueStart, table[valueStart], MASK]);
+        else if (jsonQuote) valueStart += depth + 1;
+        const key = jsonQuote ? '\\"' : quote;
+        let table = tables.ends.get(key);
+        if (!table) tables.ends.set(key, (table = jsonQuote ? valueEnds(input, '"', false) : valueEnds(input, quote)));
+        let end = table[valueStart];
+        while (jsonQuote && end > valueStart && input[end - 1] === '\\') end--; // the backslashes of the closing quote stay visible
+        if (end > valueStart) ranges.push([valueStart, end, MASK]);
       }
     }
     if (i >= keySkipUntil) {

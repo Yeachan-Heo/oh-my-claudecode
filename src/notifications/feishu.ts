@@ -161,14 +161,18 @@ export async function listMessages(options: {
   };
 }
 
-/** Send a text message to the chat. Returns the id of the new message. */
+/**
+ * Send a text message to the chat. Returns the id of the new message. Feishu sends at most one message per `uuid`
+ * within an hour, so a retry that carries the same uuid cannot post the message twice. The uuid is at most 50 characters.
+ */
 export async function sendText(options: {
   domain: FeishuDomain;
   chatId: string;
   text: string;
+  uuid?: string;
   token: string;
 }): Promise<string | undefined> {
-  const { domain, chatId, text, token } = options;
+  const { domain, chatId, text, uuid, token } = options;
   const body = await callFeishu(`${FEISHU_BASE_URL[domain]}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
     method: "POST",
     headers: {
@@ -179,6 +183,7 @@ export async function sendText(options: {
       receive_id: chatId,
       msg_type: "text",
       content: JSON.stringify({ text }),
+      ...(uuid === undefined ? {} : { uuid }),
     }),
   });
   const messageId = (body.data as { message_id?: unknown } | undefined)?.message_id;
@@ -193,11 +198,12 @@ export async function sendTextWithMentions(options: {
   chatId: string;
   text: string;
   mentions: Array<{ openId: string; name: string }>;
+  uuid?: string;
   token: string;
 }): Promise<string | undefined> {
-  const { domain, chatId, text, mentions, token } = options;
+  const { domain, chatId, text, mentions, uuid, token } = options;
   const tags = mentions.map((mention) => `<at user_id="${mention.openId}">${mention.name}</at>`);
-  return sendText({ domain, chatId, text: [...tags, text].join(" "), token });
+  return sendText({ domain, chatId, text: [...tags, text].join(" "), uuid, token });
 }
 
 /** Open IDs of every member of a group chat, following the pages until the last one. */
