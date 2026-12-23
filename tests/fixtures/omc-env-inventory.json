@@ -1206,6 +1206,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_STACK_BASE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS",
       "class": "internal"
     },
@@ -1427,10 +1431,6 @@
     },
     {
       "name": "OMC_UPDATE_RECONCILE",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_VOICE_TTS_CMD",
       "class": "internal"
     },
     {
