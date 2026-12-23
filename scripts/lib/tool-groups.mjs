@@ -25,6 +25,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'repo-map': 'repo-map',
   'agent': 'agent',
   'report-metric': 'report-metric',
+  'review': 'review',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',
@@ -51,6 +52,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'artifact': 'artifact',
   'custom': 'custom',
   'document': 'document',
+  'secrets': 'secrets',
   'media': 'media',
 };
 
@@ -80,6 +82,8 @@ const OPT_IN_GROUPS = [
   'artifact',
   'custom',
   'document',
+  'review',
+  'secrets',
   'media',
 ];
 

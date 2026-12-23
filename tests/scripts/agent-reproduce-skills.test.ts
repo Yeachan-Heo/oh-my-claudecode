@@ -1133,11 +1133,14 @@ describe("agent-reproduce docs", () => {
   it("runs each state-capture command as its own block that resolves H, because a shell variable does not survive a separate call", () => {
     const text = readFileSync(join(FEATURE_SKILL, "references", "capture-workflow.md"), "utf-8");
     const blocks = text.split("```").filter((_, index) => index % 2 === 1);
+    const found: string[] = [];
     for (const needle of ["snapshot OUT_DIR/state-before", "snapshot OUT_DIR/state-after", "diff OUT_DIR/state-before"]) {
       const block = blocks.find((entry) => entry.includes(needle)) ?? "";
+      found.push(block);
       expect(block, needle).toContain("capture_state.py");
       expect(block, needle).toContain("for H in");
     }
+    expect(new Set(found).size, "each state command sits in its own block").toBe(3);
   });
 
   it("names CODEX_HOME as the codex state root in the capture table and in SKILL.md", () => {
