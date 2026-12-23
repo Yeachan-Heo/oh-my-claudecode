@@ -28,10 +28,12 @@ function ghConfigDir(cwd: string, env: NodeJS.ProcessEnv): string {
   return join(homedir(), '.config', 'gh');
 }
 
-function readHostsFile(cwd: string, env: NodeJS.ProcessEnv): string | undefined {
+function readHostsFile(cwd: string, env: NodeJS.ProcessEnv, strict = false): string | undefined {
   try {
     return readFileSync(join(ghConfigDir(cwd, env), 'hosts.yml'), 'utf8');
-  } catch {
+  } catch (error) {
+    // A missing file is an empty configuration; other read errors surface only to a caller that asked for strictness.
+    if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return undefined;
   }
 }
@@ -270,10 +272,30 @@ function configuredHosts(hosts: string): string[] | undefined {
   return names;
 }
 
+/** GH_HOST as a host: surrounding white space is not part of it, and a value that is blank after trimming is unset. */
+function envGhHost(env: NodeJS.ProcessEnv): string | undefined {
+  const host = env.GH_HOST?.trim();
+  return host ? normalizeGhHost(host) : undefined;
+}
+
 /** gh's default host: GH_HOST, else the only configured host in hosts.yml, else github.com. */
 function defaultGhHost(hosts: string[], env: NodeJS.ProcessEnv): string {
-  if (env.GH_HOST) return normalizeGhHost(env.GH_HOST);
+  const fromEnv = envGhHost(env);
+  if (fromEnv !== undefined) return fromEnv;
   return hosts.length === 1 ? hosts[0] : 'github.com';
+}
+
+/**
+ * gh's default host from GH_HOST and hosts.yml under cwd. Undefined when hosts.yml has a form this reader does not
+ * support, so the caller refuses to guess a host. With strictRead, a hosts.yml that exists but cannot be read throws
+ * instead of counting as absent.
+ */
+export function resolveDefaultGhHost(cwd = process.cwd(), strictRead = false): string | undefined {
+  const fromEnv = envGhHost(process.env);
+  if (fromEnv !== undefined) return fromEnv;
+  const hostsFile = readHostsFile(cwd, process.env, strictRead);
+  const configured = hostsFile === undefined ? [] : configuredHosts(hostsFile);
+  return configured === undefined ? undefined : defaultGhHost(configured, process.env);
 }
 
 /** The host of a `[HOST/]OWNER/REPO` repository, or gh's default host when none is given. */

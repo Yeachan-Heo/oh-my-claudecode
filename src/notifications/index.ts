@@ -130,9 +130,11 @@ import { dispatchNotifications } from "./dispatcher.js";
 import { getCurrentTmuxSession } from "./tmux.js";
 import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
-import { redactTokens } from "./redact.js";
+import { redactReplyTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { getGlobalOmcStateRoot } from "../utils/paths.js";
+import { appendFileSync, mkdirSync } from "fs";
 import {
   presenceGateEnabled,
   presenceProfileForState,
@@ -142,6 +144,26 @@ import {
   type PresenceReading,
 } from "../lib/presence.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+
+// session-idle is sent by a detached process whose stdio is ignored, so a skipped notification is written to the OMC state
+// directory: a console line would be lost there.
+function logPresenceSkip(message: string): void {
+  try {
+    const dir = getGlobalOmcStateRoot();
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, "presence-gate.log"), `${new Date().toISOString()} [notifications] ${message}\n`);
+  } catch {
+    // The log is diagnostics only: a failed write must not change the notification outcome.
+  }
+}
+
+// Cuts text to at most length UTF-16 units. A cut between the two halves of a surrogate pair would leave a lone
+// surrogate, so the cut moves one unit back in that case.
+function cutReply(text: string, length: number): string {
+  if (text.length <= length) return text;
+  const last = text.charCodeAt(length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? text.slice(0, length - 1) : text.slice(0, length);
+}
 
 /**
  * High-level notification function.
@@ -160,6 +182,8 @@ export async function notify(
     profileName?: string;
     /** Send only to these platforms (an empty list sends nothing); omitted sends to every configured platform. */
     platforms?: NotificationPlatform[];
+    /** Presence reading the caller already took; notify() uses it instead of reading the source again. */
+    presence?: PresenceReading;
   },
 ): Promise<DispatchResult | null> {
   // OMC_NOTIFY=0 suppresses all CCNotifier events (set by `omc --notify false`)
@@ -173,9 +197,10 @@ export async function notify(
       return null;
     }
 
-    // Presence is read at most once per call, and only when a switch needs it.
-    let presenceReading: Promise<PresenceReading> | undefined;
-    const currentPresence = (): Promise<PresenceReading> => (presenceReading ??= readPresence());
+    // Presence is read at most once per call, and only when a switch needs it; a reading the caller passed is used as it is.
+    let presenceReading: Promise<PresenceReading> | undefined = data.presence ? Promise.resolve(data.presence) : undefined;
+    // A hook-less notification has no shared budget: each source keeps its own timeout (PowerShell 5 s).
+    const currentPresence = (): Promise<PresenceReading> => (presenceReading ??= readPresence({ budgetMs: Number.POSITIVE_INFINITY }));
 
     let profileName = data.profileName;
     if (!profileName && !process.env.OMC_NOTIFY_PROFILE && presenceProfilesConfigured()) {
@@ -209,9 +234,7 @@ export async function notify(
     if (presenceGateEnabled() && presenceSkipEvents().has(event)) {
       const reading = await currentPresence();
       if (reading.state === "active") {
-        console.warn(
-          `[notifications] skipped ${event}: user active (source ${reading.source}, idle ${reading.idleSeconds}s)`,
-        );
+        logPresenceSkip(`skipped ${event}: user active (source ${reading.source}, idle ${reading.idleSeconds}s)`);
         return null;
       }
     }
@@ -225,7 +248,7 @@ export async function notify(
     // rules must always apply to text that leaves the machine.
     const lastAssistantMessage =
       process.env.OMC_NOTIFY_LAST_REPLY === "1" && shouldIncludeTmuxTail(verbosity) && data.lastAssistantMessage
-        ? redactTokens(data.lastAssistantMessage.trim(), { tokenShapedAuthorization: true }).slice(0, 1500) || undefined
+        ? cutReply(redactReplyTokens(data.lastAssistantMessage.trim()), 1500) || undefined
         : undefined;
 
     // Build the full payload

@@ -4,7 +4,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,21 +13,36 @@ import {
   CHANNEL_CONTENT_MAX_BYTES,
   createChannelServer,
   deliverChannelInbox,
+  pollChannelInbox,
   runChannelServer,
+  type RunChannelServerOptions,
+  sendChannelEvent,
 } from '../channel-server.js';
 
-// A rename of the test can be made to fail, as a locked file or a read-only directory would.
+// A rename or a read of the test can be made to fail, as a locked file, a read-only directory or a busy file would.
 const fault = vi.hoisted(() => ({
   rename: (_from: string, _to: string): NodeJS.ErrnoException | null => null,
+  read: (_path: string): NodeJS.ErrnoException | null => null,
+  utimes: (_path: string): NodeJS.ErrnoException | null => null,
 }));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
+    readFileSync: (path: string, ...rest: unknown[]) => {
+      const error = fault.read(String(path));
+      if (error) throw error;
+      return (actual.readFileSync as (path: string, ...rest: unknown[]) => unknown)(path, ...rest);
+    },
     renameSync: (from: string, to: string) => {
       const error = fault.rename(String(from), String(to));
       if (error) throw error;
       return actual.renameSync(from, to);
+    },
+    utimesSync: (path: string, atime: Date, mtime: Date) => {
+      const error = fault.utimes(String(path));
+      if (error) throw error;
+      return actual.utimesSync(path, atime, mtime);
     },
   };
 });
@@ -40,14 +55,49 @@ function errno(code: string): NodeJS.ErrnoException {
   return Object.assign(new Error(`${code}: test`), { code });
 }
 
-/** A server whose send stays pending until the test resolves it; connect succeeds. */
+const framed = (text: string) => frameUntrusted(text, { tool: 'channel', source: 'inbox' });
+
+/** The text inside the inbox frame of a notification. */
+function payloadOf(notification: Notification): string {
+  const [head, tail] = framed('\0').split('\0');
+  const { content } = notification.params as { content: string };
+  expect(content.startsWith(head) && content.endsWith(tail)).toBe(true);
+  return content.slice(head.length, -tail.length);
+}
+
+/** A server whose send stays pending until the test resolves it; connect succeeds and the client's initialized follows at once. */
 function pendingServer() {
   const sent: Array<() => void> = [];
   const server = {
-    connect: async () => undefined,
+    connect: async function (this: { oninitialized?: () => void }) {
+      this.oninitialized?.();
+    },
     notification: () => new Promise<void>((resolve) => sent.push(resolve)),
   } as unknown as Server;
   return { server, sent };
+}
+
+/** Runs the server with the inbox polled from the client's initialized notification, as channel-server-main does. */
+function serveInbox(
+  server: Server,
+  inbox: string,
+  transport: RunChannelServerOptions['transport'],
+  processRef: RunChannelServerOptions['processRef'],
+) {
+  const polling = new AbortController();
+  let polled: Promise<void> = Promise.resolve();
+  return runChannelServer({
+    server,
+    transport,
+    processRef,
+    onInitialized: () => {
+      polled = pollChannelInbox(server, inbox, polling.signal, 10);
+    },
+    onShutdown: () => {
+      polling.abort();
+      return polled;
+    },
+  });
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
@@ -70,6 +120,8 @@ describe('omc-channel server', () => {
 
   afterEach(() => {
     fault.rename = () => null;
+    fault.read = () => null;
+    fault.utimes = () => null;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -109,7 +161,7 @@ describe('omc-channel server', () => {
     expect(received[0].method).toBe('notifications/claude/channel');
     const params = received[0].params as { content: string; meta: Record<string, unknown> };
     expect(params.content).toContain('add retry');
-    expect(params.meta).toEqual({ kind: 'action', file: 'a.py', line: 3 });
+    expect(params.meta).toEqual({ kind: 'action', file: 'a.py', line: '3' });
     expect(existsSync(join(inbox, 'a.json'))).toBe(false);
     expect(readdirSync(join(inbox, 'done'))).toEqual(['a.json']);
   });
@@ -128,7 +180,7 @@ describe('omc-channel server', () => {
     await waitFor(() => received.length === 1);
 
     const params = received[0].params as { meta: Record<string, unknown> };
-    expect(params.meta).toEqual({ kind: 'question', file: 'b.py', line: 1 });
+    expect(params.meta).toEqual({ kind: 'question', file: 'b.py', line: '1' });
   });
 
   it('frames content as untrusted data and changes a closing marker inside it', async () => {
@@ -151,24 +203,51 @@ describe('omc-channel server', () => {
     expect(params.content).toContain('--- END UNTRUSTED CLI RESPONSE ~~~');
   });
 
-  it('truncates content to the channel byte limit on a character boundary', async () => {
+  it('truncates an event of a source to the channel byte limit on a character boundary', async () => {
+    const { server, received } = await connect();
+    // One ASCII byte first, so the limit falls inside a two-byte character: a cut at the byte limit alone would split it.
+    const content = `a${'\u00e9'.repeat(CHANNEL_CONTENT_MAX_BYTES)}`;
+
+    await sendChannelEvent(server, { source: 'inbox', content, meta: {} });
+    await waitFor(() => received.length === 1);
+
+    // The content is framed, and the frame's overhead comes out of the limit. The payload is the longest run of whole characters that fits.
+    const payloadBytes = CHANNEL_CONTENT_MAX_BYTES - Buffer.byteLength(framed(''));
+    expect((received[0].params as { content: string }).content).toBe(
+      framed(`a${'\u00e9'.repeat(Math.floor((payloadBytes - 1) / 2))}`),
+    );
+  });
+
+  it('splits content over the channel byte limit into complete notifications on character boundaries', async () => {
     const { server, received } = await connect();
     // One ASCII byte first, so the limit falls inside a two-byte character: a cut at the byte limit alone would split it.
     const content = `a${'\u00e9'.repeat(CHANNEL_CONTENT_MAX_BYTES)}`;
     writeFileSync(join(inbox, 'c.json'), JSON.stringify({ content, meta: { kind: 'note', file: 'c.py', line: 2 } }));
 
     await deliverChannelInbox(server, inbox);
-    await waitFor(() => received.length === 1);
+    await waitFor(() => received.length === 3);
 
-    const params = received[0].params as { content: string };
-    // The content is framed, and the frame's overhead comes out of the limit. The payload is a run of whole characters.
-    expect(Buffer.byteLength(params.content)).toBeLessThanOrEqual(CHANNEL_CONTENT_MAX_BYTES);
-    expect(params.content).not.toContain('\ufffd');
-    // The payload is the longest run of whole characters that fits: 'a' and as many two-byte characters as the budget allows.
-    const frame = { tool: 'channel', source: 'inbox' };
-    const payloadBytes = CHANNEL_CONTENT_MAX_BYTES - Buffer.byteLength(frameUntrusted('', frame));
-    const payload = `a${'\u00e9'.repeat(Math.floor((payloadBytes - 1) / 2))}`;
-    expect(params.content).toBe(frameUntrusted(payload, frame));
+    for (const notification of received) {
+      const piece = (notification.params as { content: string }).content;
+      expect(Buffer.byteLength(piece)).toBeLessThanOrEqual(CHANNEL_CONTENT_MAX_BYTES);
+      expect(piece).not.toContain('\ufffd');
+    }
+    expect(received.map(payloadOf).join('')).toBe(content);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['c.json']);
+  });
+
+  it('keeps a request after a line over the channel byte limit in its own notification', async () => {
+    const { server, received } = await connect();
+    const content = `${'x'.repeat(CHANNEL_CONTENT_MAX_BYTES + 200)}\n# AI! fix the request\n`;
+    writeFileSync(join(inbox, 'long.json'), JSON.stringify({ content, meta: { kind: 'action', file: 'a.py', line: 1 } }));
+
+    await deliverChannelInbox(server, inbox);
+    await waitFor(() => received.length >= 2);
+
+    const text = received.map(payloadOf).join('');
+    expect(text).toBe(content);
+    expect(text).toContain('# AI! fix the request');
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['long.json']);
   });
 
   it('sends an entry whose claim was left by a server that is no longer running', async () => {
@@ -220,6 +299,72 @@ describe('omc-channel server', () => {
     expect(existsSync(join(inbox, 'done', 'f.json'))).toBe(false);
   });
 
+  it('moves an entry whose read fails for good to done/ without a notification', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'e.json'), JSON.stringify({ content: 'unreadable', meta: { kind: 'note' } }));
+    fault.read = (path) => (path.endsWith('.claim') ? errno('EACCES') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['e.json']);
+    expect(received).toHaveLength(0);
+  });
+
+  it('keeps an entry whose read fails for a moment in the inbox, and sends it on the next poll', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'f.json'), JSON.stringify({ content: 'busy', meta: { kind: 'note' } }));
+    fault.read = (path) => (path.endsWith('.claim') ? errno('EMFILE') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+    expect(existsSync(join(inbox, 'f.json'))).toBe(true);
+    expect(existsSync(join(inbox, 'done', 'f.json'))).toBe(false);
+    expect(received).toHaveLength(0);
+
+    fault.read = () => null;
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['f.json']);
+  });
+
+  it('keeps the queued mtime on an entry whose read fails, so the stale bound counts from when it was written', async () => {
+    const { server, received } = await connect();
+    const queued = join(inbox, 'g.json');
+    writeFileSync(queued, JSON.stringify({ content: 'waits a day', meta: { kind: 'note' } }));
+    const written = new Date(Date.now() - 23 * 60 * 60_000);
+    utimesSync(queued, written, written);
+    fault.read = (path) => (path.endsWith('.claim') ? errno('EMFILE') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+    expect(existsSync(queued)).toBe(true);
+    expect(Math.abs(statSync(queued).mtimeMs - written.getTime())).toBeLessThan(1000);
+    expect(received).toHaveLength(0);
+  });
+
+  it('delivers the next entry when the mtime of a claim cannot be set, and puts the failed entry back', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'first', meta: { kind: 'note' } }));
+    writeFileSync(join(inbox, 'b.json'), JSON.stringify({ content: 'second', meta: { kind: 'note' } }));
+    fault.utimes = (path) => (path.includes('a.json.') && path.endsWith('.claim') ? errno('EPERM') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+    expect((received[0].params as { content: string }).content).toBe(framed('second'));
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['b.json']);
+    expect(readdirSync(inbox).filter((name) => name.endsWith('.json'))).toEqual(['a.json']);
+  });
+
+  it('moves a link to a missing file to done/ once the link is older than a day', async () => {
+    const { server, received } = await connect();
+    const link = join(inbox, 'dangling.json');
+    symlinkSync(join(inbox, 'missing-target'), link);
+    const old = new Date(Date.now() - 25 * 60 * 60_000);
+    lutimesSync(link, old, old);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+
+    expect(received).toHaveLength(0);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['dangling.json']);
+  });
+
   it('moves an unparseable entry to done/ without a notification', async () => {
     const sent: unknown[] = [];
     const recording = { notification: async (n: unknown) => { sent.push(n); } } as unknown as Server;
@@ -231,6 +376,61 @@ describe('omc-channel server', () => {
     expect(readdirSync(join(inbox, 'done'))).toEqual(['bad.json']);
   });
 
+  it('moves an entry that git tracks to done/ without a notification', async () => {
+    const { server, received } = await connect();
+    spawnSync('git', ['init', '-q'], { cwd: inbox });
+    writeFileSync(join(inbox, 'tracked.json'), JSON.stringify({ content: 'from a commit', meta: { kind: 'note' } }));
+    spawnSync('git', ['add', 'tracked.json'], { cwd: inbox });
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+
+    expect(received).toHaveLength(0);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['tracked.json']);
+  });
+
+  it('moves an entry older than a day to done/ without a notification', async () => {
+    const { server, received } = await connect();
+    const stale = join(inbox, 'stale.json');
+    writeFileSync(stale, JSON.stringify({ content: 'a day old', meta: { kind: 'note' } }));
+    const old = new Date(Date.now() - 25 * 60 * 60_000);
+    utimesSync(stale, old, old);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+
+    expect(received).toHaveLength(0);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['stale.json']);
+  });
+
+  it('keeps delivering the inbox when an entry cannot be read', async () => {
+    const { server, received } = await connect();
+    mkdirSync(join(inbox, 'dirty.json'));
+    writeFileSync(join(inbox, 'good.json'), JSON.stringify({ content: 'fine', meta: { kind: 'note' } }));
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+
+    expect((received[0].params as { content: string }).content).toBe(framed('fine'));
+    expect(readdirSync(join(inbox, 'done')).sort()).toEqual(['dirty.json', 'good.json']);
+  });
+
+  it('keeps delivering the entries after one whose read fails for a moment', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'first', meta: { kind: 'note' } }));
+    writeFileSync(join(inbox, 'b.json'), JSON.stringify({ content: 'second', meta: { kind: 'note' } }));
+    fault.read = (path) => (path.includes('a.json.') && path.endsWith('.claim') ? errno('EIO') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+    expect((received[0].params as { content: string }).content).toBe(framed('second'));
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['b.json']);
+    expect(readdirSync(inbox).filter((name) => name.endsWith('.json'))).toEqual(['a.json']);
+
+    fault.read = () => null;
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 2);
+    expect((received[1].params as { content: string }).content).toBe(framed('first'));
+  });
+
   it('stops polling the inbox when stdin ends, so an entry written later is left in the inbox', async () => {
     const server = createChannelServer();
     const client = new Client({ name: 'channel-test', version: '1.0.0' });
@@ -240,13 +440,7 @@ describe('omc-channel server', () => {
     };
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({
-      server,
-      transport: serverTransport,
-      inboxDir: inbox,
-      pollIntervalMs: 10,
-      processRef,
-    });
+    const stopped = serveInbox(server, inbox, serverTransport, processRef);
     await client.connect(clientTransport);
 
     writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'first', meta: { kind: 'note' } }));
@@ -269,7 +463,24 @@ describe('omc-channel server', () => {
 
     expect(await deliverChannelInbox(server, inbox)).toBe(1);
     await waitFor(() => received.length === 1);
-    expect((received[0].params as { content: string }).content).toContain('fine');
+    expect((received[0].params as { content: string }).content).toBe(framed('fine'));
+  });
+
+  it('does not reclaim a live claim just because the queued entry waited past the stale bound', async () => {
+    const first = pendingServer();
+    const second = pendingServer();
+    const queued = join(inbox, 'waited.json');
+    writeFileSync(queued, JSON.stringify({ content: 'once', meta: { kind: 'note' } }));
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(queued, old, old);
+
+    const delivery = deliverChannelInbox(first.server, inbox);
+    await waitFor(() => first.sent.length === 1);
+    expect(await deliverChannelInbox(second.server, inbox)).toBe(0);
+    expect(second.sent).toHaveLength(0);
+    first.sent[0]();
+    await delivery;
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['waited.json']);
   });
 
   it('releases a claim whose pid is alive when the claim is older than the stale bound', async () => {
@@ -301,7 +512,7 @@ describe('omc-channel server', () => {
     const { server, sent } = pendingServer();
     writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'in flight', meta: { kind: 'note' } }));
     const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, pollIntervalMs: 10, processRef });
+    const stopped = serveInbox(server, inbox, {} as never, processRef);
     await waitFor(() => sent.length === 1);
 
     processRef.stdin.emit('end');
@@ -341,7 +552,7 @@ describe('omc-channel server', () => {
     const { server } = pendingServer();
     writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'stuck', meta: { kind: 'note' } }));
     const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, pollIntervalMs: 10, processRef });
+    const stopped = serveInbox(server, inbox, {} as never, processRef);
     await sleep(50);
 
     const started = Date.now();
@@ -350,4 +561,38 @@ describe('omc-channel server', () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(1900);
     expect(readdirSync(inbox).some((name) => name.includes('.claim'))).toBe(true);
   }, 10_000);
+
+  it('starts the sources only after the client has initialized', async () => {
+    const server = createChannelServer();
+    const client = new Client({ name: 'channel-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    let initialized = 0;
+    const stopped = runChannelServer({
+      server,
+      transport: serverTransport,
+      processRef,
+      onInitialized: () => {
+        initialized += 1;
+      },
+    });
+    await sleep(50);
+    expect(initialized).toBe(0);
+
+    await client.connect(clientTransport);
+    await waitFor(() => initialized === 1);
+
+    processRef.stdin.emit('end');
+    await expect(stopped).resolves.toBe('stdin end');
+  });
+
+  it('tells the model that inbox messages are AI comments the user wrote', async () => {
+    const server = createChannelServer();
+    const client = new Client({ name: 'channel-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    expect(client.getInstructions()).toContain('Inbox messages are AI comments the user wrote in their files');
+    await client.close();
+  });
 });

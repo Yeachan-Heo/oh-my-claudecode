@@ -234,6 +234,19 @@ describe('a command entry that cannot run blocks the verdict, and names the prob
   });
 });
 
+describe('a malformed finalize section blocks; it is never read as NOT_CONFIGURED', () => {
+  it.each([
+    ['commands is a string', { commands: 'npm test' }, /finalize\.commands must be an array/],
+    ['requirePr is a string', { ...CONFIG, requirePr: 'false' }, /finalize\.requirePr must be a boolean/],
+    ['a misspelt key', { ...CONFIG, requirePR: true }, /finalize has an unknown key requirePR/],
+  ])('%s', (label, config, message) => {
+    const repo = makeRepo(`malformed-${label.replace(/\W+/g, '-')}`);
+    const result = evaluateFinalizeFromReceipts(repo, { omcRoot: join(repo, '.omc'), config });
+    expect(result.verdict).toBe('BLOCKED');
+    expect(result.reasons.join('\n')).toMatch(message);
+  });
+});
+
 describe('a pull request receipt is cleared when the network check does not see it open at HEAD', () => {
   it('a PR that is closed after an open check stops counting, so the hook blocks again', async () => {
     const repo = makeRepo('pr-closed');
