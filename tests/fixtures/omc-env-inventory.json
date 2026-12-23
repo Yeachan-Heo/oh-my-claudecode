@@ -546,6 +546,22 @@
       "class": "internal"
     },
     {
+      "name": "OMC_IMAGE_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_IMAGE_PROVIDER",
+      "class": "public"
+    },
+    {
       "name": "OMC_INTEGRATION_BRANCH",
       "class": "public"
     },
@@ -1090,6 +1106,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RESEARCH_MIN_RUNS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
@@ -1128,6 +1148,10 @@
     {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SECRETS_PROBE",
+      "class": "public"
     },
     {
       "name": "OMC_SECURITY",
@@ -1547,6 +1571,14 @@
     },
     {
       "name": "OMC_TODO_STOP_REASON_FIELDS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TOOLS_HTTP_ALLOW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TOOLS_HTTP_TOKEN",
       "class": "public"
     },
     {
