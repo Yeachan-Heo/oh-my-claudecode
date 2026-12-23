@@ -3,6 +3,7 @@ import * as esbuild from 'esbuild';
 import { mkdir } from 'fs/promises';
 import console from 'node:console';
 import process from 'node:process';
+import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const watchMode = process.argv.includes('--watch');
@@ -35,8 +36,10 @@ const cliConfig = {
   plugins: [{
     name: 'external-session-entry',
     setup(build) {
+      // src may be a symlink (tests/index.test.ts links it into a temporary package), so both sides are real paths.
+      const sessionEntry = resolve(realpathSync('src'), 'index.js');
       build.onResolve({ filter: /index\.js$/ }, ({ path, resolveDir, kind }) => {
-        if (kind === 'dynamic-import' && resolve(resolveDir, path) === resolve('src/index.js')) {
+        if (kind === 'dynamic-import' && resolve(realpathSync(resolveDir), path) === sessionEntry) {
           return { path: '../dist/index.js', external: true };
         }
       });

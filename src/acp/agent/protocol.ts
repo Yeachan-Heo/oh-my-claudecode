@@ -60,6 +60,8 @@ interface LiveSession {
 class AcpAgentServer {
   private readonly peer: JsonRpcPeer;
   private readonly sessions = new Map<string, LiveSession>();
+  /** Set when the connection ends: a session that finishes starting after this is closed at once. */
+  private closed = false;
 
   constructor(input: Readable, output: Writable, limit: number, onFatal: (error: AcpError) => void) {
     this.peer = new JsonRpcPeer(
@@ -76,6 +78,7 @@ class AcpAgentServer {
 
   /** Ends every conversation: a running turn is interrupted, then the prompt input closes so the SDK exits. */
   closeSessions(): void {
+    this.closed = true;
     for (const { session } of this.sessions.values()) {
       void session.cancel().catch(() => undefined);
       session.close();
@@ -135,7 +138,11 @@ class AcpAgentServer {
     const record = findAgentSession(cwd, sessionId);
     if (record?.sdkSessionId === undefined) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
     if (record.cwd !== cwd) throw new JsonRpcError(-32602, 'the session was saved for another working directory');
-    this.sessions.get(sessionId)?.session.close();
+    const previous = this.sessions.get(sessionId);
+    if (previous) {
+      previous.session.close();
+      this.sessions.delete(sessionId);
+    }
     await this.start(record, mcpServers, record.sdkSessionId);
     // Claude Code writes each transcript to projects/<encoded working directory>/<session id>.jsonl.
     const transcript = join(getClaudeConfigDir(), 'projects', encodeProjectPath(cwd), `${record.sdkSessionId}.jsonl`);
@@ -162,6 +169,10 @@ class AcpAgentServer {
         }
       },
     });
+    if (this.closed) {
+      session.close();
+      throw new JsonRpcError(-32603, 'the agent is shutting down');
+    }
     this.sessions.set(record.id, { session, record });
     saveAgentSession(record);
   }
