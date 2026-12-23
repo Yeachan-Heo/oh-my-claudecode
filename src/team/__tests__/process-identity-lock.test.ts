@@ -1,10 +1,29 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, type ExecFileSyncOptions } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { withProcessIdentityFileLock, withProcessIdentityFileLockSync } from '../process-identity-lock.js';
-import { currentProcessStartIdentity } from '../team-owner-epoch.js';
+import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../team-owner-epoch.js';
+
+const processProbe = vi.hoisted(() => ({ hang: false, timeouts: [] as Array<number | undefined> }));
+
+// Stands in for a PowerShell start probe that never answers: the child outlives any timeout it is not given.
+const hangingPowerShell = ((_file: string, _args: readonly string[], options: ExecFileSyncOptions) =>
+  execFileSync(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], options)) as unknown as typeof execFileSync;
+
+vi.mock('../team-owner-epoch.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../team-owner-epoch.js')>();
+  return {
+    ...actual,
+    currentProcessStartIdentity: (pid?: number, timeoutMs?: number) => {
+      if (!processProbe.hang) return actual.currentProcessStartIdentity(pid, timeoutMs);
+      processProbe.timeouts.push(timeoutMs);
+      return actual.processStartIdentityForPlatform(pid ?? process.pid, 'win32', hangingPowerShell, timeoutMs);
+    },
+  };
+});
 
 const race = vi.hoisted(() => ({
   lockPath: null as string | null,
@@ -65,7 +84,29 @@ afterEach(() => {
   race.lockPath = null;
   race.failUnlinkPath = null;
   race.swapReclaimOnRead = null;
+  processProbe.hang = false;
+  processProbe.timeouts.length = 0;
   rmSync(cwd, { recursive: true, force: true });
+});
+
+describe('process identity file lock probe bound', () => {
+  it('a start read that never answers leaves a lock it could take over untouched', async () => {
+    const lockPath = join(cwd, 'hung-probe.lock');
+    writeFileSync(lockPath, deadRecord('dead-lock'));
+    const bytes = readFileSync(lockPath, 'utf8');
+    const effect = vi.fn(() => 'ran');
+
+    processProbe.hang = true;
+    const started = Date.now();
+    await expect(withProcessIdentityFileLock(lockPath, effect, 200, PROCESS_START_PROBE_TIMEOUT_MS))
+      .rejects.toThrow('process_start_identity_unavailable');
+
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(processProbe.timeouts).toEqual([PROCESS_START_PROBE_TIMEOUT_MS]);
+    expect(effect).not.toHaveBeenCalled();
+    expect(readFileSync(lockPath, 'utf8')).toBe(bytes);
+    expect(existsSync(`${lockPath}.reclaim`)).toBe(false);
+  });
 });
 
 describe('process identity file lock reclaim', () => {

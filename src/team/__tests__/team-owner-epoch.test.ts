@@ -121,6 +121,19 @@ describe('runtime owner epochs', () => {
     expect(unbounded).not.toHaveProperty('timeout');
     expect(bounded).toMatchObject({ encoding: 'utf8', windowsHide: true, timeout: 1000 });
   });
+  it('bounds the ps probes, after a failed sysctl, when a caller passes a timeout', () => {
+    const psOnly = vi.fn((file: string) => {
+      if (file === '/usr/sbin/sysctl') throw new Error('sysctl missing');
+      return 'Wed Jul 15 23:00:00 2026\n';
+    }) as unknown as typeof import('node:child_process').execFileSync;
+    expect(processStartIdentityForPlatform(42, 'darwin', psOnly, 1000))
+      .toBe(`darwin:${Math.floor(Date.parse('Wed Jul 15 23:00:00 2026') / 1000)}:0`);
+    expect(psOnly).toHaveBeenLastCalledWith('ps', ['-o', 'lstart=', '-p', '42'], {
+      encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', LANG: 'C' }, timeout: 1000,
+    });
+    expect(processStartIdentityForPlatform(42, 'freebsd', psOnly, 1000)).toBe('freebsd:Wed Jul 15 23:00:00 2026');
+    expect(psOnly).toHaveBeenLastCalledWith('ps', ['-o', 'lstart=', '-p', '42'], { encoding: 'utf8', timeout: 1000 });
+  });
   it('uses positive PowerShell creation ticks as a strict Windows process identity', () => {
     const ticks = '638878752000000000';
     const exec = vi.fn(() => `${ticks}\n`) as unknown as typeof import('node:child_process').execFileSync;
