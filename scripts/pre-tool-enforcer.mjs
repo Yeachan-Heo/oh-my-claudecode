@@ -2866,13 +2866,13 @@ ${hookOutput.additionalContext}`
   return merged;
 }
 
-// The real path of `path`; for a path that does not exist yet, the real path of its nearest existing ancestor with the rest appended.
+// The real path of `path` as realpathSync.native spells it: the plain realpathSync keeps an 8.3 short name on Windows (RUNNER~1), where git and os.tmpdir() may give the long one, so the paths compared must come from the native call. For a path that does not exist yet, the real path of its nearest existing ancestor with the rest appended.
 function realpathOfNearest(path) {
   const rest = [];
   let current = resolve(path);
   for (;;) {
     try {
-      return join(realpathSync(current), ...rest);
+      return join(realpathSync.native(current), ...rest);
     } catch {
       const parent = dirname(current);
       if (parent === current) return resolve(path);
@@ -2901,7 +2901,9 @@ function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMo
   const realOriginal = realpathOfNearest(original);
   const realProject = realpathOfNearest(projectDir);
   if (!isWithin(realOriginal, realProject) || !isWithin(realpathOfNearest(join(stateDir, 'images')), realProject)) return null;
-  const hidePaths = privatePathMask(process.env);
+  // A private path counts in both spellings: as the user wrote it (a short 8.3 name stays short) and as realpathOfNearest spells it.
+  const privateEntries = (process.env.OMC_JEV_COMPACT_PRIVATE_PATHS ?? '').split(',').map((entry) => entry.trim()).filter(Boolean);
+  const hidePaths = privatePathMask({ ...process.env, OMC_JEV_COMPACT_PRIVATE_PATHS: privateEntries.flatMap((entry) => (isAbsolute(entry) ? [entry, realpathOfNearest(entry)] : [entry])).join(',') });
   if (hidePaths && (hidePaths(original) !== original || hidePaths(realOriginal) !== realOriginal)) return null;
   // The policy check (a registry read on Windows) runs only for a PNG whose header is above the bound (isDownscaleCandidate): every other Read stops here.
   // That test reads no pixels, so an interlaced, 16-bit or tRNS PNG above the bound still gets the check, and then no copy.

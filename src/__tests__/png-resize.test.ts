@@ -14,6 +14,8 @@ const HOOK_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 // file or registry value (HKLM or HKCU), or CLAUDE_CODE_MANAGED_SETTINGS_PATH. The tests that expect a copy are skipped there (copyOff); on the Windows CI runner
 // the check below requires that no such source exists, so these tests run there and are never skipped silently.
 const onWin32 = process.platform === 'win32';
+// On Windows os.tmpdir() may give an 8.3 short name (RUNNER~1): realpathSync keeps it, realpathSync.native spells the long name, so the two differ.
+const shortTmpName = onWin32 && realpathSync(tmpdir()) !== realpathSync.native(tmpdir());
 const { orgPolicyPresent } = createRequire(import.meta.url)('../../scripts/provider/lib/settings.cjs');
 // Judged with the environment the hook child gets: runRead clears CLAUDE_CODE_MANAGED_SETTINGS_PATH and points the override at a file in a temporary home.
 const copyOff = orgPolicyPresent(join(tmpdir(), 'omc-png-resize-no-config'), { ...process.env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '', OMC_PROVIDER_MANAGED_SETTINGS_FILE: '' });
@@ -122,6 +124,14 @@ describe('PreToolUse downscale of a full Read of a PNG (OMC_IMAGE_DOWNSCALE=1)',
     const source = writePng('win-wide.png', 2400, 1600);
     const updated = updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }));
     expect(updated === undefined).toBe(copyOff);
+  });
+
+  it.skipIf(!shortTmpName || copyOff)('copies a source given by the short name of its directory, when that short name exists', () => {
+    const source = writePng('short-name.png', 2400, 1600);
+    expect(realpathSync.native(source)).not.toBe(source);
+    const updated = updatedInputOf(runRead({ file_path: source }, { OMC_IMAGE_DOWNSCALE: '1' }));
+    expect(String(updated?.file_path)).toMatch(/[\\/]state[\\/]images[\\/][0-9a-f]{12}\.png$/);
+    expect(decodePng(readFileSync(String(updated?.file_path)))?.width).toBe(768);
   });
 
   it.skipIf(copyOff)('points a full Read of a PNG wider than the bound at a copy whose longer side is the bound', () => {
