@@ -47,8 +47,8 @@ export interface VmRunOptions {
 /** Runs the scenario in both checkouts of one prepared round. Protocol and VMM failures throw; the scenario's own exit codes are returned. */
 export async function runVmRound(options: VmRunOptions): Promise<VmRunResult> {
   const { roundDir, context, config } = options;
-  if (context.executionApproval.mode !== 'vm') {
-    throw new Error(`not a vm round: the approval mode is ${context.executionApproval.mode}`);
+  if (context.executionApproval.mode !== 'microvm') {
+    throw new Error(`not a microvm round: the approval mode is ${context.executionApproval.mode}`);
   }
   const scenario = readFileSync(options.scriptPath);
   if (scenario.length === 0 || scenario.length > MAX_SCENARIO_BYTES) {

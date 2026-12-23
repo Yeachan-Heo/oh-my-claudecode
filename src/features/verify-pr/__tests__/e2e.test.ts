@@ -39,8 +39,30 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-describe('verify-pr exec --execution vm arguments', () => {
-  const vmArgs = ['--execution', 'vm', '--context', 'context.json', '--script', 'scenario.sh', '--config', 'vm.json'];
+describe('verify-pr exec --execution microvm', () => {
+  const vmArgs = ['--execution', 'microvm', '--context', 'context.json', '--script', 'scenario.sh', '--config', 'vm.json'];
+
+  /** Prepares a round with --trust-pr-head in the given mode, which writes its consent record and boundary.json. */
+  function trustedRound(execution: 'host' | 'microvm'): { roundDir: string; contextOut: string } {
+    setGhRules(binDir, [
+      { match: 'pr view', stdout: prViewJson(origin) },
+      { match: 'api user', stdout: 'alice\n' },
+      { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
+      { match: 'issues/7/comments', stdout: '11\n' },
+    ]);
+    const contextOut = join(root, `context-${execution}.json`);
+    const { roundDir } = prepareRound({
+      pr: 7,
+      repo: 'octo/repo',
+      execution,
+      trustPrHead: true,
+      contextOut,
+      cloneUrl: origin.url,
+      omcRoot: join(root, 'omc'),
+      cacheRoot: join(root, 'cache'),
+    });
+    return { roundDir, contextOut };
+  }
 
   beforeEach(() => {
     process.env.OMC_ENABLE_VERIFY_PR = '1';
@@ -50,7 +72,14 @@ describe('verify-pr exec --execution vm arguments', () => {
     const program = new Command();
     verifyPrCommand(program);
     await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'exec', root, 'npm', 'test', ...vmArgs], { from: 'node' }))
-      .rejects.toThrow('--execution vm takes no command');
+      .rejects.toThrow('--execution microvm takes no command');
+  });
+
+  it('refuses a round that prepare gave no consent, before the config is read', async () => {
+    const program = new Command();
+    verifyPrCommand(program);
+    await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'exec', root, ...vmArgs], { from: 'node' }))
+      .rejects.toThrow('--execution microvm needs a round prepared with --execution microvm');
   });
 
   it('refuses a --timeout above the guest limit before any file is read', async () => {
@@ -58,6 +87,34 @@ describe('verify-pr exec --execution vm arguments', () => {
     verifyPrCommand(program);
     await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'exec', root, ...vmArgs, '--timeout', '5000'], { from: 'node' }))
       .rejects.toThrow('--timeout must be an integer from 1 to 3600 seconds');
+  });
+
+  it('refuses a host round even though it has a consent record', async () => {
+    const { roundDir, contextOut } = trustedRound('host');
+    const program = new Command();
+    verifyPrCommand(program);
+    await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'exec', roundDir, '--execution', 'microvm', '--context', contextOut, '--script', 'scenario.sh', '--config', 'vm.json'], { from: 'node' }))
+      .rejects.toThrow('--execution microvm needs a round prepared with --execution microvm');
+  });
+
+  it('refuses a context.json that names another head than the consent of the microvm round', async () => {
+    const { roundDir, contextOut } = trustedRound('microvm');
+    const context = JSON.parse(readFileSync(contextOut, 'utf8')) as Record<string, unknown>;
+    const forged = join(root, 'context-forged.json');
+    writeFileSync(forged, JSON.stringify({ ...context, headSha: 'f'.repeat(40) }));
+    const program = new Command();
+    verifyPrCommand(program);
+    await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'exec', roundDir, '--execution', 'microvm', '--context', forged, '--script', 'scenario.sh', '--config', 'vm.json'], { from: 'node' }))
+      .rejects.toThrow('context.json does not match the consent prepare recorded for this round');
+  });
+
+  it('refuses a boundary.json that a PR rewrote in a microvm round', async () => {
+    const { roundDir, contextOut } = trustedRound('microvm');
+    writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify({ mode: 'microvm', planted: true }));
+    const program = new Command();
+    verifyPrCommand(program);
+    await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'exec', roundDir, '--execution', 'microvm', '--context', contextOut, '--script', 'scenario.sh', '--config', 'vm.json'], { from: 'node' }))
+      .rejects.toThrow('boundary.json does not match the approval prepare recorded');
   });
 });
 

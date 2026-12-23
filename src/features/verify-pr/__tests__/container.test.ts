@@ -253,7 +253,7 @@ describe('verify-pr container', () => {
 
 describe('verify-pr host and vm rounds', () => {
   /** Prepares a real round with --trust-pr-head, which writes the consent record and boundary.json, and makes it the round. */
-  function hostRound(mode: 'host' | 'vm'): PrepareContext {
+  function hostRound(mode: 'host' | 'vm' | 'microvm'): PrepareContext {
     setGhRules(binDir, [
       { match: 'pr view', stdout: prViewJson(origin) },
       { match: 'api user', stdout: 'alice\n' },
@@ -409,6 +409,19 @@ describe('verify-pr host and vm rounds', () => {
 
   it('stop has nothing to remove for a host round and makes no docker call', () => {
     hostRound('host');
+    stopRound(roundDir);
+    expect(readDockerCalls(binDir)).toEqual([]);
+  });
+
+  it('refuses an ordinary exec in a microvm round, which runs its commands only through --execution microvm', async () => {
+    hostRound('microvm');
+    await expect(execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] })).rejects.toThrow(/exec them with --execution microvm/);
+    expect(existsSync(join(roundDir, 'logs'))).toBe(false);
+    expect(readDockerCalls(binDir)).toEqual([]);
+  });
+
+  it('stop has nothing to remove for a microvm round and makes no docker call', () => {
+    hostRound('microvm');
     stopRound(roundDir);
     expect(readDockerCalls(binDir)).toEqual([]);
   });

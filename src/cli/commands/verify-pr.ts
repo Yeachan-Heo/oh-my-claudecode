@@ -4,13 +4,13 @@
  * returns 1 for a refused round, the gate returns 3 when another process owns it.
  */
 import type { Command } from 'commander';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { getBuiltinSkill } from '../../features/builtin-skills/skills.js';
 import { canonical, checkRound, sha256Hex } from '../../features/verify-pr/check.js';
 import { prepareRound, watchStateDir, type ExecutionMode, EXECUTION_MODES, type PrepareContext } from '../../features/verify-pr/prepare.js';
-import { startContainer, execInRound, scanArtifacts, stopRound } from '../../features/verify-pr/container.js';
+import { consentOf, startContainer, execInRound, scanArtifacts, stopRound } from '../../features/verify-pr/container.js';
 import { publishRound, secretFindings } from '../../features/verify-pr/publish.js';
 import { MAX_TIMEOUT_SEC, parseVmConfig } from '../../features/verify-pr/vm/plan.js';
 import { runVmRound } from '../../features/verify-pr/vm/runner.js';
@@ -59,19 +59,22 @@ interface ExecOptions {
 /** One scenario round in a VM. The boundary written by prepare must equal the host-held approval. */
 async function execVmRound(dir: string, command: string[], options: ExecOptions): Promise<number> {
   if (command.length > 0) {
-    throw new Error('--execution vm takes no command: the --script file is run in head and in base');
+    throw new Error('--execution microvm takes no command: the --script file is run in head and in base');
   }
   if (!options.context || !options.script || !options.config) {
-    throw new Error('--execution vm needs --context, --script and --config');
+    throw new Error('--execution microvm needs --context, --script and --config');
   }
   const timeoutSec = options.timeout === undefined ? undefined : Number(options.timeout);
   if (timeoutSec !== undefined && (!Number.isSafeInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > MAX_TIMEOUT_SEC)) {
     throw new Error(`--timeout must be an integer from 1 to ${MAX_TIMEOUT_SEC} seconds`);
   }
+  // Only the consent prepare wrote is an approval: a boundary.json or context.json that a PR wrote grants none.
+  const consent = consentOf(dir);
+  if (consent?.mode !== 'microvm') throw new Error('--execution microvm needs a round prepared with --execution microvm');
   const context = readContext(options.context);
-  const boundary = JSON.parse(readFileSync(join(dir, 'boundary.json'), 'utf8')) as unknown;
-  if (canonical(boundary) !== canonical(context.executionApproval)) {
-    throw new Error('boundary.json does not match the executionApproval in the context');
+  if (realpathSync(context.roundDir) !== consent.roundDir || context.pr !== consent.pr || context.round !== consent.round
+    || context.headSha !== consent.headSha || canonical(context.executionApproval) !== canonical(consent.approval)) {
+    throw new Error('context.json does not match the consent prepare recorded for this round');
   }
   const config = parseVmConfig(readFileSync(options.config, 'utf8'));
   const result = await runVmRound({
@@ -150,17 +153,17 @@ export function verifyPrCommand(program: Command): Command {
 
   group
     .command('exec <dir> [command...]')
-    .description('Run one command of the PR in the round: in its container, or on this machine for a vm or host round; its output goes to a log in the round. With --execution vm, run the --script scenario in a VM instead (exits 0 once both logs are written)')
+    .description('Run one command of the PR in the round: in its container, or on this machine for a vm or host round; its output goes to a log in the round. With --execution microvm, run the --script scenario in a microVM instead (exits 0 once both logs are written)')
     .option('--timeout <seconds>', 'time limit: per command (default 600), per scenario run in a VM (default from vm.json)')
-    .option('--execution <mode>', 'vm to run the scenario in a VM; container (default) runs the command in the round')
+    .option('--execution <mode>', 'microvm to run the scenario in a microVM; without it the command runs in the round')
     .option('--context <file>', 'context.json of the vm round (vm only)')
     .option('--script <file>', 'scenario script run in head and base (vm only)')
     .option('--config <file>', 'VM run config JSON (vm only)')
     .action(guarded(async (dir: string, command: string[] = [], options: ExecOptions) => {
-      if (options.execution === 'vm') return execVmRound(dir, command, options);
-      if (options.execution !== undefined && options.execution !== 'container') throw new Error('--execution must be container or vm');
+      if (options.execution === 'microvm') return execVmRound(dir, command, options);
+      if (options.execution !== undefined) throw new Error('--execution must be microvm; without it exec runs the command in the round');
       if (options.context !== undefined || options.script !== undefined || options.config !== undefined) {
-        throw new Error('--context, --script and --config are for --execution vm');
+        throw new Error('--context, --script and --config are for --execution microvm');
       }
       if (command.length === 0) throw new Error('exec needs a command to run in the round');
       const result = await execInRound({ roundDir: dir, timeoutSec: Number(options.timeout ?? 600), argv: command });

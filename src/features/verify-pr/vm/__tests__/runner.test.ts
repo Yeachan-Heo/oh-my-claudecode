@@ -65,7 +65,7 @@ describe.skipIf(!HAS_PYTHON)('verify-pr VM runner (fake firecracker, real guest 
     const prepared = prepareRound({
       pr: 7,
       repo: 'octo/repo',
-      execution: 'vm',
+      execution: 'microvm',
       trustPrHead: true,
       contextOut: join(root, 'context.json'),
       cloneUrl: origin.url,
@@ -132,9 +132,9 @@ describe.skipIf(!HAS_PYTHON)('verify-pr VM runner (fake firecracker, real guest 
       .rejects.toThrow(/does not match manifestSha256/);
   });
 
-  it('refuses a round whose approval is not the vm mode', async () => {
+  it('refuses a round whose approval is not the microvm mode', async () => {
     const host = { ...context, executionApproval: { ...context.executionApproval, mode: 'host' as const } };
-    await expect(runVmRound({ roundDir, context: host, config: config(), scriptPath: scenarioPath })).rejects.toThrow(/not a vm round/);
+    await expect(runVmRound({ roundDir, context: host, config: config(), scriptPath: scenarioPath })).rejects.toThrow(/not a microvm round/);
     expect(existsSync(join(binDir, 'firecracker-env.json'))).toBe(false);
   });
 
