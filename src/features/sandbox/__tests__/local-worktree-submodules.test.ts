@@ -92,6 +92,34 @@ describe('local_worktree sandbox provider', () => {
     expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('embedded_repository');
     expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).toBe('');
   });
+  it('refuses a snapshot of an embedded repository without a commit, and names its directory', () => {
+    const embedded = join(repo, 'embedded');
+    mkdirSync(embedded);
+    git(embedded, ['init', '-q']);
+    writeFileSync(join(embedded, 'nested.txt'), 'nested\n');
+    const provider = createLocalWorktreeProvider(repo);
+
+    expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('embedded_repository');
+    expect(messageOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toContain(
+      'nested repository embedded has no commit checked out',
+    );
+    expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).toBe('');
+  });
+  it('forks a tracked .omc file with its uncommitted change, and leaves an untracked .omc file out', () => {
+    mkdirSync(join(repo, '.omc', 'skills'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'skills', 'README.md'), 'committed\n');
+    git(repo, ['add', '.omc/skills/README.md']);
+    git(repo, ['commit', '-q', '-m', 'track the omc skills']);
+    writeFileSync(join(repo, '.omc', 'skills', 'README.md'), 'uncommitted\n');
+    writeFileSync(join(repo, '.omc', 'untracked.txt'), 'untracked\n');
+    const provider = createLocalWorktreeProvider(repo);
+
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+
+    expect(readFileSync(join(branch.location, '.omc', 'skills', 'README.md'), 'utf8')).toBe('uncommitted\n');
+    expect(existsSync(join(branch.location, '.omc', 'untracked.txt'))).toBe(false);
+  });
   it('leaves an embedded repository out of an automatic checkpoint, while the sandbox still refuses it', () => {
     const embedded = join(repo, 'embedded');
     mkdirSync(embedded);

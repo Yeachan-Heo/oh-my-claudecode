@@ -320,6 +320,38 @@ describe("rollbackToCheckpoint", () => {
     expect(() => rollbackToCheckpoint(dir, "deadbeefdead")).toThrow(/unknown checkpoint/);
   });
 
+  it("refuses a full rollback that a checkpoint file would write into a nested repository created after the point", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "lib"));
+    writeFileSync(join(dir, "lib", "a.txt"), "from the point\n");
+    const id = createCheckpoint(dir, "before the repository");
+
+    rmSync(join(dir, "lib"), { recursive: true, force: true });
+    git(dir, ["init", "-q", "lib"]);
+    writeFileSync(join(dir, "lib", "own.txt"), "own\n");
+
+    expect(() => rollbackToCheckpoint(dir, id, true)).toThrow(/nested repository lib is in the way of checkpoint path lib\/a\.txt/);
+    // Nothing written: the nested repository keeps its file, and no pre-rollback point was taken.
+    expect(readFileSync(join(dir, "lib", "own.txt"), "utf8")).toBe("own\n");
+    expect(existsSync(join(dir, "lib", "a.txt"))).toBe(false);
+    expect(listCheckpoints(dir)).toHaveLength(1);
+  });
+
+  it("refuses a full rollback that a checkpoint file would replace a nested repository with", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "lib"), "a plain file\n");
+    const id = createCheckpoint(dir, "file at lib");
+
+    rmSync(join(dir, "lib"), { force: true });
+    git(dir, ["init", "-q", "lib"]);
+    writeFileSync(join(dir, "lib", "own.txt"), "own\n");
+
+    expect(() => rollbackToCheckpoint(dir, id, true)).toThrow(/nested repository lib is in the way of checkpoint path lib/);
+    expect(existsSync(join(dir, "lib", ".git"))).toBe(true);
+    expect(readFileSync(join(dir, "lib", "own.txt"), "utf8")).toBe("own\n");
+    expect(listCheckpoints(dir)).toHaveLength(1);
+  });
+
   it("rejects traversal-shaped ids", () => {
     const dir = makeRepo();
     expect(() => rollbackToCheckpoint(dir, "../../etc")).toThrow(/invalid checkpoint id/);
