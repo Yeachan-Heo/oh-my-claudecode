@@ -50,25 +50,25 @@ psm_review_previous_paths() {
 
 # Mandatory escalation rule of one changed path. Prints the rule name; returns 1 when no rule applies.
 # The path list follows the review design of qwen-code (Apache-2.0, docs/design/2026-11-24-review-tiered-sandbox.md).
-# Usage: psm_review_path_rule <path>
+# Usage: psm_review_path_rule <file_path>
 psm_review_path_rule() {
-    local path="$1"
+    local file_path="$1"
     # Case-insensitive for the agent and CI config names only: .Claude/ and CLAUDE.md name the same files on macOS, Windows and GitHub.
     # The other rules stay case-sensitive, so Assets/Scripts/ is not a tooling path.
-    if ( shopt -s nocasematch; _psm_review_is_config_path "$path" ); then
+    if ( shopt -s nocasematch; _psm_review_is_config_path "$file_path" ); then
         echo ci_or_agent_config
         return 0
     fi
-    _psm_review_other_rule "$path"
+    _psm_review_other_rule "$file_path"
 }
 
 # Agent and CI config paths. The caller matches them case-insensitively.
 # A directory named .claude, .github, .claude-plugin, .husky or .omc counts at any depth (a path segment, not a prefix).
 # commands/ counts only at the root: it is the plugin command directory. src/cli/commands/ is not.
 _psm_review_is_config_path() {
-    local path="$1"
-    local base="${path##*/}"
-    case "$path" in
+    local file_path="$1"
+    local base="${file_path##*/}"
+    case "$file_path" in
         .github/*|.claude/*|.claude-plugin/*|.omc/*|.husky/*|commands/*|hooks/*|agents/*|skills/*|templates/*|*/.github/*|*/.claude/*|*/.claude-plugin/*|*/.omc/*|*/.husky/*|.gitmodules|.gitattributes)
             return 0
             ;;
@@ -82,9 +82,9 @@ _psm_review_is_config_path() {
 }
 
 _psm_review_other_rule() {
-    local path="$1"
-    local base="${path##*/}"
-    case "$path" in
+    local file_path="$1"
+    local base="${file_path##*/}"
+    case "$file_path" in
         patches/*|.mvn/*)
             echo dependency_manifest
             return 0
@@ -115,12 +115,12 @@ psm_review_escalations() {
     local pr_info="$1"
     local precheck_rc="$2"
     local previous="${3:-}"
-    local path rule listed changed
+    local file_path rule listed changed
     if [[ "$precheck_rc" == "3" ]]; then
         echo manual_required
     fi
-    while IFS= read -r path; do
-        if rule=$(psm_review_path_rule "$path"); then
+    while IFS= read -r file_path; do
+        if rule=$(psm_review_path_rule "$file_path"); then
             echo "path:${rule}"
         fi
     done < <({ printf '%s' "$pr_info" | jq -r '.files[]?.path // empty' 2>/dev/null; printf '%s\n' "$previous"; })
