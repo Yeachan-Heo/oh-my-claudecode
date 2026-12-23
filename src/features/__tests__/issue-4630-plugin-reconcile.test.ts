@@ -231,6 +231,8 @@ describe("issue #4630 plugin payload reconciliation", () => {
       ".mcp.json",
       "README.md",
       "LICENSE",
+      "NOTICE-qwen-code.md",
+      "LICENSES",
       "package.json",
     ];
 

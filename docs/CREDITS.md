@@ -46,6 +46,16 @@ are summarized once per upstream source here rather than file-by-file.
 | `technical-writing` skill | idea | pstack technical-writing | layered prose standard for shipping surfaces |
 | `typescript-best-practices` skill | idea | pstack typescript-best-practices | TS syntax grounding for type-system discipline |
 | `compress-file` skill | text | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT; copyright Mario Zechner, Can Bölük and Stencil Labs, Inc.; notice in `skills/compress-file/reference.md`) `packages/coding-agent/src/compress/prompts/system.md` and `request.md` | compression rules carried into `reference.md` (system.md); the nonce-tagged inert-data wrap of `compress-check.mjs` (system.md and request.md); the structural checks in `compress-check.mjs` (fences, placeholders, tags, numbers, modals) are OMC's own |
+| `test-audit` skill | text | [openclaw](https://github.com/openclaw/openclaw) `.agents/skills/test-audit/CAMPAIGN.md` (MIT) | eight-step campaign procedure in `references/campaign.md`, wording adapted to OMC |
+| `adversarial-qa` skill | mechanism | [oh-my-codex](https://github.com/Yeachan-Heo/oh-my-codex) `plugins/oh-my-codex/skills/ultraqa/SKILL.md` (MIT) | cycle, status lines and report contract of `ultraqa` |
+| `adversarial-qa` skill | text | [openclaw](https://github.com/openclaw/openclaw) `.agents/skills/auto-qa/SKILL.md` (MIT) | repair campaign and ledger in `references/campaign.md`, adapted to OMC |
+| `prompt-craft` skill | text | [oh-my-pi](https://github.com/can1357/oh-my-pi) (MIT; copyright Mario Zechner, Can Bölük and Stencil Labs, Inc.; notice in `NOTICE-qwen-code.md`) `.omp/skills/system-prompts/SKILL.md` and `.omp/skills/tool-prompt-optimization/SKILL.md` | prompt-writing rules of `SKILL.md` adapted from system-prompts; `references/tool-prompts.md` adapted from both; Probe section adapted from tool-prompt-optimization; method of `scripts/tool-prompt-probe.mjs` (its implementation is OMC's own and calls the provider CLIs directly) |
+| `refactor` skill | idea | oh-my-openagent | refactor procedure, idea only; text written for OMC |
+| `tech-debt-audit` skill | idea | oh-my-openagent | |
+| `repo-hygiene` skill | text | [qwen-code](https://github.com/QwenLM/qwen-code) `.qwen/skills/repo-hygiene/` (Apache-2.0) | ported skill, see `NOTICE-qwen-code.md` |
+| `find-simplifications` skill | text | [qwen-code](https://github.com/QwenLM/qwen-code) `.qwen/skills/find-simplifications/` (Apache-2.0) | ported skill, see `NOTICE-qwen-code.md` |
+| `agent-reproduce-feature` skill | text | [qwen-code](https://github.com/QwenLM/qwen-code) `.qwen/skills/agent-reproduce-feature/` (Apache-2.0) | capture scripts ported; changes listed in `NOTICE-qwen-code.md` |
+| `agent-reproduce-align` skill | text | [qwen-code](https://github.com/QwenLM/qwen-code) `.qwen/skills/agent-reproduce-align/` (Apache-2.0) | paired runner and trace comparison ported; changes listed in `NOTICE-qwen-code.md` |
 | `teach` skill | idea | pstack teach | how+why composition with a landing check |
 | `bro` skill | idea | pstack bro | plain-language restatement keeping every fact |
 | `sharpen` skill | idea | pstack sharpen | task aiming: consumer, done-check, non-goals, expert lens |
@@ -63,6 +73,9 @@ are summarized once per upstream source here rather than file-by-file.
 | `hook-author` skill | idea | crush | hook authoring and debugging through a gate script on a sample event; own text and probe, no text or code ported |
 | `standup` skill | text | [claude-mem](https://github.com/thedotmack/claude-mem) standup (Apache-2.0) | ported `standup.mjs` shared-file room, locking, worktree and PR listing; room location, lock takeover and watch removal differ from the source |
 | `video-pipeline` skill | text | [hermes-agent](https://github.com/NousResearch/hermes-agent) `optional-skills/creative/kanban-video-orchestrator` (MIT, Copyright (c) 2025 Nous Research) | role library, intake questions and monitoring text adapted; the tracker, profiles and tool names replaced with `omc team`, its task API and Claude Code tools |
+| `api-design` skill | text | cline `sdk/examples/plugins/agents-squad/skills/api-design.md` (Apache-2.0) | seven API review sections, adapted to list violations only |
+| `string-review` skill | text | gemini-cli `.gemini/skills/string-reviewer/SKILL.md` (Apache-2.0) | string checklist and result format, adapted to OMC places and GLOSSARY.md |
+| `refine` skill and `skills/refine/references/rubrics.json` | text | [claude-octopus](https://github.com/nyldn/claude-octopus) `config/refinement-rubrics.md` (MIT, Copyright (c) 2026 nyldn; licence text in `skills/refine/references/LICENSE-claude-octopus.txt`) | rubric profiles, weights, 0-4 scale, criterion minimum 3 and target 95; PRD categories only, from `commands/prd-score.md` (MIT); its sub-checks are not used |
 | `ai-slop-cleaner` branch-delta focus | idea | pstack deslop | cleanup surface defaults to the slop the branch itself introduced |
 | `src/features/watch-pr/policy.ts` | mechanism | pstack watch-pr | gate ordering, mergeability-unknown wait, no-checks confirmation window; pure reimplementation |
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |
@@ -70,6 +83,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `scripts/provider/lib/batch-engine.cjs` | mechanism | qwen-code `docs/design/2026-09-23-batch-api-design.md` (Apache-2.0) | ledger states, submit-unknown reconciliation, no-overwrite delivery, digest-pinned submission; no text or code copied |
 | `actions-audit` skill | text | [gemini-cli](https://github.com/google-gemini/gemini-cli) `tools/gemini-cli-bot/.gemini/skills/critique/SKILL.md`, Apache-2.0 | 18-point checklist wording carried over; scope and approval contract are OMC's |
 | `repo-health` skill | text | [gemini-cli](https://github.com/google-gemini/gemini-cli) `tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md`, Apache-2.0 | report wording carried over; the collector script is OMC's own |
+| `healthcheck` skill | text | openclaw `skills/healthcheck/SKILL.md`, MIT | audit sections and hardening menu wording; OMC check commands replace the original ones |
 | `co-change` skill and `skills/co-change/scripts/check.mjs` | text | loom `.claude/skills/loom-change/SKILL.md` (Apache-2.0, Copyright 2026 ClickHouse, Inc.) | companion-file table layout and procedure wording |
 | `scripts/lib/root-search.mjs` refusal text | text | oh-my-pi `packages/coding-agent/src/prompts/tools/root-search-refused.md` (MIT) | refusal wording of the root search guard (OMC_ROOT_SEARCH_GUARD) |
 | `src/tools/debug/adapters.ts` defaults and selection | mechanism | oh-my-pi `dap/defaults.json` and `dap/config.ts` (MIT) | built-in debug adapter defaults and the file-type and attach selection rules, reimplemented in OMC's codebase |

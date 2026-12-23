@@ -219,6 +219,21 @@ describe('memory-tools payload validation', () => {
     expect(saved.userDirectives).toHaveLength(0);
   });
 
+  // Before the fix the directive was saved, then formatExpiry threw a RangeError: the reply was not 'invalid ttl'.
+  it('rejects a ttl that runs past the last representable date without writing the directive', async () => {
+    const memoryPath = writeBaseMemory();
+
+    const result = await projectMemoryAddDirectiveTool.handler({
+      directive: 'Too far away',
+      ttl: '100000000d',
+      workingDirectory: TEST_DIR,
+    });
+
+    const saved = JSON.parse(readFileSync(memoryPath, 'utf-8'));
+    expect(result.content[0].text).toContain('invalid ttl');
+    expect(saved.userDirectives).toHaveLength(0);
+  });
+
   it('reports an existing active duplicate and keeps its expiry instead of a success', async () => {
     const memoryPath = writeBaseMemory();
     const first = await projectMemoryAddDirectiveTool.handler({ directive: 'Use staging DB', ttl: '1h', workingDirectory: TEST_DIR });
