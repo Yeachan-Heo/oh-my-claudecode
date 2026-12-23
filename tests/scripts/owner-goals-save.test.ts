@@ -208,6 +208,17 @@ describe('owner-goals save-goals: store location', () => {
     expect(existsSync(join(root, 'separate.git', '.omc'))).toBe(false);
   });
 
+  it('keeps a worktree of a repository whose git directory lies apart in that git directory, apart from the main checkout', () => {
+    const separate = join(root, 'separate.git');
+    git(root, ['init', '-q', `--separate-git-dir=${separate}`, project]);
+    git(project, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    const worktree = join(root, 'worktree');
+    git(project, ['worktree', 'add', '-q', '--detach', worktree]);
+
+    expect(storeDirOf(project)).toBe(join(realpathSync(project), '.omc', 'owner-goals'));
+    expect(storeDirOf(worktree)).toBe(join(realpathSync(separate), '.omc', 'owner-goals'));
+  });
+
   it('runs the Windows executable search hardening at the entry point', () => {
     const source = readFileSync(SAVE, 'utf-8');
 

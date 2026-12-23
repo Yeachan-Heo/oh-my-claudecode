@@ -134,3 +134,7 @@ requests). Decisions are recorded once per session in `.omc/owner-goals/requests
 
 - Requests are grouped from Claude Code transcripts only; the export also reads Codex interactive sessions.
 - `origin.kind` and `entrypoint` are used when the host writes them; otherwise the other rules judge the record.
+- A repository whose git directory lies apart from its working tree (`git init --separate-git-dir`) does not share one store between its
+  main checkout and its worktrees. The main checkout keeps `.omc/owner-goals/` in its working tree; each linked worktree keeps it in
+  `<git directory>/.omc/owner-goals/`, because git names only that directory as the main worktree. Goals, requests and the story of one
+  side are not visible from the other. Requests are grouped per store, so a worktree's requests do not join the main checkout's.

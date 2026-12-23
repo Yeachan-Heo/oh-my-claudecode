@@ -1,5 +1,6 @@
 // Files of the owner-goals store under .omc/owner-goals/ of the project: the git common root of the working directory (the main checkout for
-// a worktree, so worktrees of one repo share the store), the working tree of a submodule, or the working directory itself outside git.
+// a worktree, so worktrees of one repo share the store; a repository with a separate git directory is the exception, see SKILL.md), the
+// working tree of a submodule, or the working directory itself outside git.
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
@@ -42,7 +43,8 @@ export function projectRootOf(cwd) {
   const commonDir = resolve(dir, common);
   if (basename(commonDir) === '.git') return realpathSync(dirname(commonDir));
   // Outside a submodule a bare repository is its own root, and a linked worktree shares the store of the main working tree. The main checkout
-  // falls through to its top level even when its git directory lies apart: git worktree list names that directory, not the working tree.
+  // falls through to its top level even when its git directory lies apart. Git worktree list names that directory as the main worktree, so a
+  // linked worktree of such a repository keeps its store there, apart from the main checkout (SKILL.md, Limits).
   if (gitIn(dir, ['rev-parse', '--show-superproject-working-tree']) === '') {
     if (gitIn(dir, ['rev-parse', '--is-bare-repository']) === 'true') return realpathSync(commonDir);
     // --path-format needs git 2.31: the git directory is resolved here, relative to the directory git ran in, as git printed it.
