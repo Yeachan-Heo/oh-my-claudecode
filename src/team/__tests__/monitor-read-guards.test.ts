@@ -84,6 +84,25 @@ afterEach(() => {
   rmSync(cwd, { recursive: true, force: true });
 });
 
+describe('team config reads with a custom provider', () => {
+  it('reads a config whose worker and launch descriptor name a custom provider, with an empty registry', async () => {
+    const config = {
+      ...revisionedConfig(1),
+      workers: [{
+        name: 'worker-1',
+        index: 1,
+        role: 'executor',
+        assigned_tasks: [],
+        worker_cli: 'mycli',
+        launch_descriptor: { schema_version: 1, provider: 'mycli', model: null, binary: '/usr/local/bin/mycli', args: [] },
+      }],
+    } as unknown as TeamConfig;
+    writeAt(configPath(), JSON.stringify(config));
+
+    await expect(readTeamConfig(teamName, cwd)).resolves.toMatchObject({ state_revision: 1, name: teamName });
+  });
+});
+
 describe('team config reads with corrupt or foreign manifest state', () => {
   describe('a revisioned config beside a corrupt manifest', () => {
     it('returns the revisioned config by default and ignores manifest.json', async () => {
