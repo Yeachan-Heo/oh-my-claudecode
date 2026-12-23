@@ -866,42 +866,81 @@ describe('effect acceptance guard through the production hook entry', () => {
   });
 
   it('refuses a removal of a .omc that a glob or a brace names, while effect state exists', () => {
-    for (const command of ['rm -rf ../*/.omc', 'rm -r -f ../{repo,x}/.omc']) {
+    const globbed = ['rm -rf ../*/.omc', 'rm -r -f ../{repo,x}/.omc', 'rm -rf ../*/.omc/state', 'rm -rf ../*/.omc/state/effects'];
+    for (const command of globbed) {
       expect(runHook(BASH(command)).denied, command).toBe(false);
     }
     writeRules([RELEASE_RULE]);
-    for (const command of ['rm -rf ../*/.omc', 'rm -r -f ../{repo,x}/.omc']) {
+    for (const command of globbed) {
       const run = runHook(BASH(command));
       expect(run.status, run.detail).toBe(0);
       expect(run.denied, command).toBe(true);
       expect(run.reason, command).toContain('owner-managed');
     }
-    const find = runHook(BASH('find . -delete'));
-    expect(find.denied).toBe(true);
-    expect(find.reason).toContain('journal');
   });
 
-  it('lets a find or a git clean act on a directory that holds no effect state', () => {
+  it('refuses a find or a git clean outside the ordinary shapes, while effect state exists', () => {
     writeRules([RELEASE_RULE]);
+    mkdirSync(join(ws, 'build'));
+    mkdirSync(join(ws, 'sub'));
+    const link = join(ws, '..', 'ws-link');
+    symlinkSync(ws, link);
+    for (const command of [
+      '(cd build && make clean); find . -delete',
+      'pushd dist; popd; find . -delete',
+      'cd nieistnieje; git clean -fdx',
+      "bash -c 'find . -delete'; cd /tmp",
+      '(cd build && make clean); find "$PWD" -delete',
+      'pushd dist; popd; find "$PWD" -delete',
+      "bash -c 'find \"$PWD\" -delete'; cd /tmp",
+      'find . -exec sudo rm -rf {} +',
+      'find . -mindepth 1 -maxdepth 1 -exec env rm -rf {} +',
+      `find . -exec sh -c 'rm -rf "$@"' _ {} +`,
+      'find "$DIR" -exec sudo rm -rf {} +',
+      'find . -exec nice rm {} +',
+      'find . -exec xargs rm {} +',
+      'find . -delete -name "*.pyc"',
+      'find . -exec rm -rf {} + -name x.pyc',
+      'find . -name "*.lock" -delete',
+      'find . -type f -name "*.lock" -delete',
+      'find . -type f -name "*.json.accept.lock" -delete',
+      'find . -type f -name "effect-accept.json" -delete',
+      'find . -name __pycache__ -exec rm -rf {} +',
+      'find .. -name myrepo -exec rm -rf {} +',
+      'cd build && find .. -delete',
+      `cd /tmp && git --git-dir=${ws}/.git --work-tree=${ws} clean -fdx`,
+      `cd ${link} && git clean -fdx`,
+      'git -C sub -C .. clean -fdx',
+      'git -C . clean -fdx',
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+    }
+  });
+
+  it('lets the ordinary shapes of find and git clean act beside effect state', () => {
+    writeRules([RELEASE_RULE]);
+    mkdirSync(join(ws, 'build'));
+    mkdirSync(join(ws, 'dist'));
+    mkdirSync(join(ws, 'sub'));
     const elsewhere = join(ws, '..', 'elsewhere');
+    mkdirSync(elsewhere);
     for (const command of [
       'cd build && find . -delete',
       'cd dist && find . -name "*.map" -delete',
       'find . -name "*.pyc" -delete',
-      'find . -name __pycache__ -exec rm -rf {} +',
-      'find . -exec grep -l move {} +',
+      'find build -name "*.o" -delete',
+      'find . -type f -name "*.pyc" -delete',
+      'find . -type f -name "*.tmp" -exec rm -f {} \\;',
+      'find . -type f -name "*.pyc" -exec rm {} +',
+      'cd sub && git clean -fdx',
       `git -C ${elsewhere} clean -fdx`,
       `cd ${elsewhere} && git clean -fdx`,
-      'cd sub && git clean -fdx',
     ]) {
       const run = runHook(BASH(command));
       expect(run.status, run.detail).toBe(0);
       expect(run.denied, command).toBe(false);
-    }
-    for (const command of ['git clean -fdx', 'git -C . clean -fdx']) {
-      const run = runHook(BASH(command));
-      expect(run.denied, command).toBe(true);
-      expect(run.reason, command).toContain('whole working tree');
     }
   });
 
