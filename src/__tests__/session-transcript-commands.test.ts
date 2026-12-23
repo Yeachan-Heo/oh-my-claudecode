@@ -891,7 +891,7 @@ describe('session history command surface', () => {
     vi.unstubAllEnvs();
     const session = buildProgram().commands.find((command) => command.name() === 'session');
     expect(session?.commands.map((command) => command.name()).sort()).toEqual(
-      ['archive', 'archived', 'compare', 'export', 'friction', 'grade', 'grades', 'import', 'open', 'prune', 'restore', 'search', 'timeline', 'turns', 'usage']
+      ['archive', 'archived', 'compare', 'export', 'friction', 'grade', 'grades', 'import', 'open', 'prune', 'restore', 'search', 'stuck', 'timeline', 'turns', 'usage']
     );
   });
 

@@ -11,7 +11,7 @@
 
 import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
 import { commitTurnChanges, dirtySnapshot, repoRoot, saveDirtyTracked } from './auto-commit.mjs';
 import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
@@ -22,7 +22,6 @@ const OMC_MCP_PREFIXES = [TOOLPRUNE_MCP_PREFIX, 'mcp__t__'];
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const PROMPT_CHARS = 80;
 const SNAPSHOT_TIMEOUT_MS = 8000;
-const CHECKPOINT_MODULE = new URL('../../dist/features/checkpoint/index.js', import.meta.url);
 // Parallel PreToolUse hooks of one session wait for each other for at most LOCK_WAIT_MS (the hook timeout is 60 s).
 // A lock older than LOCK_STALE_MS was left by a killed process.
 const LOCK_WAIT_MS = 20_000;
@@ -173,7 +172,7 @@ export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir })
 
     // Every agent's first write of a turn is recorded. An unchanged tree writes no point: the turn's alias names the session's
     // newest point, so --turn still finds the state the turn started from.
-    const checkpoint = await import(CHECKPOINT_MODULE.href);
+    const checkpoint = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'features', 'checkpoint', 'index.js')).href);
     // The session is part of the label: turn numbers count per session.
     const label = `auto t${state.turn} ${sessionId}/${agent}: ${state.prompt}`;
     checkpoint.recordTurnPoint(cwd, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: SNAPSHOT_TIMEOUT_MS });
