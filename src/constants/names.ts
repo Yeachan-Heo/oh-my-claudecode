@@ -50,6 +50,8 @@ export const TOOL_CATEGORIES = {
   ARTIFACT: 'artifact',
   CUSTOM: 'custom',
   DOCUMENT: 'document',
+  REVIEW: 'review',
+  SECRETS: 'secrets',
   TEST_REPORT: 'testreport',
   WEB: 'web',
 } as const;
