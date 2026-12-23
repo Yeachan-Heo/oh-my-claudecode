@@ -865,6 +865,46 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(read.denied).toBe(false);
   });
 
+  it('refuses a removal of a .omc that a glob or a brace names, while effect state exists', () => {
+    for (const command of ['rm -rf ../*/.omc', 'rm -r -f ../{repo,x}/.omc']) {
+      expect(runHook(BASH(command)).denied, command).toBe(false);
+    }
+    writeRules([RELEASE_RULE]);
+    for (const command of ['rm -rf ../*/.omc', 'rm -r -f ../{repo,x}/.omc']) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('owner-managed');
+    }
+    const find = runHook(BASH('find . -delete'));
+    expect(find.denied).toBe(true);
+    expect(find.reason).toContain('journal');
+  });
+
+  it('lets a find or a git clean act on a directory that holds no effect state', () => {
+    writeRules([RELEASE_RULE]);
+    const elsewhere = join(ws, '..', 'elsewhere');
+    for (const command of [
+      'cd build && find . -delete',
+      'cd dist && find . -name "*.map" -delete',
+      'find . -name "*.pyc" -delete',
+      'find . -name __pycache__ -exec rm -rf {} +',
+      'find . -exec grep -l move {} +',
+      `git -C ${elsewhere} clean -fdx`,
+      `cd ${elsewhere} && git clean -fdx`,
+      'cd sub && git clean -fdx',
+    ]) {
+      const run = runHook(BASH(command));
+      expect(run.status, run.detail).toBe(0);
+      expect(run.denied, command).toBe(false);
+    }
+    for (const command of ['git clean -fdx', 'git -C . clean -fdx']) {
+      const run = runHook(BASH(command));
+      expect(run.denied, command).toBe(true);
+      expect(run.reason, command).toContain('whole working tree');
+    }
+  });
+
   it('denies a model call that writes the rules file, by file tool or shell', () => {
     writeRules([RELEASE_RULE]);
 
