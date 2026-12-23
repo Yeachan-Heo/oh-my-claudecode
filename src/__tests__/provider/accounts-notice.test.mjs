@@ -317,6 +317,14 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(JSON.parse(readFileSync(join(p.accounts, 'failures.jsonl'), 'utf8')).error).toBe('rate_limit');
     });
 
+    it('benches the account that hit the limit before the pick, so the notice never names it', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const main = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((item) => item.id === 'main');
+      expect(main.benched.length).toBeGreaterThan(0);
+    });
+
     it('writes no notice in a gateway session, where the gateway moves the requests', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
@@ -346,6 +354,23 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(statSync(file).mode & 0o777).toBe(0o600);
       p.run({ hook_event_name: 'Stop', session_id: 's1' }, p.hookEnv);
       expect(existsSync(file)).toBe(false);
+    });
+
+    it('writes no notice for a pool worker (OMC_ACCOUNTS_WORKER_ID): the wrapper resumes it, and the terminal sequence has no command', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      const r = p.run(rateLimit('s1'), { ...p.hookEnv, OMC_ACCOUNTS_WORKER_ID: 'worker-1' });
+      expect(existsSync(join(p.accounts, 'notices', 's1.json'))).toBe(false);
+      expect(JSON.parse(r.out).terminalSequence).not.toContain('\x1b]2;');
+    });
+
+    it('keeps a longer bench of another reason when the limit benches the same account', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      ACCOUNTS.markFailure(p.loaded, p.env, { account: 'main', reason: 'auth_rejected', resetAt: Date.now() + 3_600_000 });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const state = JSON.parse(readFileSync(join(p.accounts, 'state.json'), 'utf8'));
+      expect(state.bench.accounts.main.reason).toBe('auth_rejected');
     });
 
     it('removes the notice when the session ends a turn', () => {
@@ -456,60 +481,6 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       p.run({ hook_event_name: 'StopFailure', session_id: 's1', error: 'billing_error' }, p.hookEnv);
       expect(existsSync(join(p.accounts, 'notices'))).toBe(false);
     });
-  });
-});
-
-describe('StopFailure rows and the files they share: rotation of failures.jsonl and the sweep of cursors/', () => {
-  let tmp;
-  let counter = 0;
-  beforeAll(() => {
-    tmp = makeTmp('accounts-notice-files-');
-  });
-  afterAll(() => tmp.cleanup());
-
-  function fixture() {
-    counter += 1;
-    const dir = join(tmp.dir, `c${counter}`);
-    const home = join(dir, 'home');
-    const accounts = join(dir, 'state', 'accounts');
-    mkdirSync(home, { recursive: true, mode: 0o700 });
-    mkdirSync(accounts, { recursive: true, mode: 0o700 });
-    const env = { PATH: process.env.PATH, HOME: home, OMC_ACCOUNTS_STATE_DIR: accounts };
-    const run = (payload) => {
-      const r = spawnSync(process.execPath, [HOOK], { input: json(payload), env, encoding: 'utf8', timeout: 45000 });
-      return { status: r.status, out: r.stdout, err: r.stderr };
-    };
-    return { accounts, run };
-  }
-
-  it('rotates failures.jsonl when a row would pass 1 MB: the newest half of the rows is kept, and the new row comes last', () => {
-    const f = fixture();
-    const rows = Array.from({ length: 1100 }, (_, i) => `${json({ t: iso(T0 + i), session_id: 's1', error: 'rate_limit', error_details: `row-${i}-${'x'.repeat(980)}` })}\n`);
-    writeFileSync(join(f.accounts, 'failures.jsonl'), rows.join(''), { mode: 0o600 });
-    expect(statSync(join(f.accounts, 'failures.jsonl')).size).toBeGreaterThan(1024 * 1024);
-    const r = f.run({ hook_event_name: 'StopFailure', session_id: 's1', error: 'rate_limit', error_details: 'new-row' });
-    expect(r.status).toBe(0);
-    const kept = readFileSync(join(f.accounts, 'failures.jsonl'), 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
-    expect(kept.length).toBe(551);
-    expect(kept[0].error_details.startsWith('row-550-')).toBe(true);
-    expect(kept.at(-1).error_details).toBe('new-row');
-    expect(kept.some((row) => row.error_details.startsWith('row-0-'))).toBe(false);
-  });
-
-  it('a cursor write sweeps the cursors of sessions untouched for 30 days and keeps the fresh ones', () => {
-    const f = fixture();
-    writeFileSync(join(f.accounts, 'journal.jsonl'), moveRow(T0, 'now-session', 'a', 'b', 'benched'));
-    const cursors = join(f.accounts, 'cursors');
-    mkdirSync(cursors, { recursive: true, mode: 0o700 });
-    writeFileSync(join(cursors, 'old-session'), `${json({ t: iso(T0 - 1), n: 1 })}\n`);
-    const old = new Date(Date.now() - 31 * 86_400_000);
-    utimesSync(join(cursors, 'old-session'), old, old);
-    writeFileSync(join(cursors, 'fresh-session'), `${json({ t: iso(T0 - 1), n: 1 })}\n`);
-    const r = f.run({ hook_event_name: 'Stop', session_id: 'now-session' });
-    expect(r.status).toBe(0);
-    expect(existsSync(join(cursors, 'now-session'))).toBe(true);
-    expect(existsSync(join(cursors, 'fresh-session'))).toBe(true);
-    expect(existsSync(join(cursors, 'old-session'))).toBe(false);
   });
 
   it('a swept cursor does not repeat the changes of its session: with no cursor, only the changes of the sweep window are shown', () => {

@@ -106,9 +106,18 @@ function failureRow(data, env, session, now) {
 
 // The command that resumes a session on an account: the launcher with the profile, the account and the session. It carries no secret.
 const quote = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;
-function resumeCommandOf(profile, account, session) {
+// The variables the start of the session set for itself (the profiles file and the state directory) travel with the command: a shell that runs it
+// later finds the same profile and the same pool state. Windows gets PowerShell syntax; the other shells get the POSIX form.
+const quotePowerShell = (text) => `'${String(text).replace(/'/g, "''")}'`;
+function resumeCommandOf(profile, account, session, env) {
   const launcher = join(HERE, 'provider', 'provider-accounts-launch.cjs');
-  return [`OMC_PROVIDER_PROFILE=${quote(profile)}`, quote(process.execPath), quote(launcher), '--resume-on', account, '--session', session].join(' ');
+  const variables = [['OMC_PROVIDER_PROFILE', profile], ['OMC_PROVIDER_PROFILES_FILE', nonEmpty(env.OMC_PROVIDER_PROFILES_FILE)], ['OMC_PROVIDER_STATE_DIR', nonEmpty(env.OMC_PROVIDER_STATE_DIR)]].filter(([, value]) => value !== null);
+  const launch = [process.execPath, launcher].map((path) => (process.platform === 'win32' ? quotePowerShell(path) : quote(path)));
+  const tail = ['--resume-on', account, '--session', session];
+  if (process.platform === 'win32') {
+    return [...variables.map(([name, value]) => `$env:${name} = ${quotePowerShell(value)}`), ['&', ...launch, ...tail].join(' ')].join('; ');
+  }
+  return [...variables.map(([name, value]) => `${name}=${quote(value)}`), ...launch, ...tail].join(' ');
 }
 
 // Removes the notice files older than NOTICE_MAX_AGE_MS, except the one of `keep` (the notice just written).
@@ -153,7 +162,7 @@ function writeNotice(accounts, accountsDir, env, session, now) {
     error: 'rate_limit',
     account,
     next,
-    command: next === null ? null : resumeCommandOf(profileName, next, session),
+    command: next === null ? null : resumeCommandOf(profileName, next, session, env),
   };
   const dir = join(accountsDir, 'notices');
   mkdirSync(dir, { recursive: true, mode: 0o700 });

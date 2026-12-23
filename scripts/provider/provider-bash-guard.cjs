@@ -1077,7 +1077,7 @@ function accountBackstop(joined) {
   const commands = decodeAnsiC(withoutQuotedHeredocs(joined)).replace(/["'\\]/g, '');
   return programWords(commands).some((w) => BUILT_COMMAND_WORD.test(w)) ? ACCOUNT_BACKSTOP_MESSAGE : null;
 }
-function credentialReason(raw, config) {
+function credentialReason(raw, config, channel = false) {
   const joined = raw.replace(/\\\n/g, '');
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, '');
   if (config.credentials.some((re) => re.test(plain))) return CREDENTIAL_MESSAGE;
@@ -1088,7 +1088,7 @@ function credentialReason(raw, config) {
   if (psEnvironmentHit(plain)) return CREDENTIAL_ENV_MESSAGE; // ps with an option that shows the environment (ps eww, ps e), as in the worker scope
   if (interpreterReadsEnv(decodeAnsiC(joined))) return CREDENTIAL_ENV_MESSAGE; // an interpreter that reads the environment (node -e, python3 -c) is env by another name
   // A glob or a brace in the program position spells a built name (programDenial); the account backstop reads the words of the whole command after the precise reader.
-  return programDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined)) || accountBackstop(joined);
+  return programDenial(plain) || procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined)) || (channel ? null : accountBackstop(joined));
 }
 
 // Returns the reason of a denial (text) or null.
@@ -1096,7 +1096,8 @@ function reason(command, config = guardConfig(), depth = 0) {
   const raw = String(command);
   if (raw.length > MAX_COMMAND_CHARS) return COMMAND_TOO_LONG_MESSAGE; // the length rule first: a long command must not outlast the 10 s limit of the hook
   if (raw.includes('\u0000')) return NUL_MESSAGE; // before the channel exemption too: a NUL byte is refused in every command
-  if (config.scope === 'credentials') return credentialReason(raw, config);
+  // The exact form of the worker channel is exempt from the word backstop only; the credential file and variable rules still apply to it.
+  if (config.scope === 'credentials') return credentialReason(raw, config, depth === 0 && TEAM_API_CHANNEL.test(raw.trim()));
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
   const channel = depth === 0 && (TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
   if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw, config); if (t) return t; }

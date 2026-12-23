@@ -616,7 +616,8 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.localService = profile.localService ? localServiceOf(profile.localService, profile.baseUrl, chosen) : null;
   checkFallback(profile, chosen, doc.profiles);
   // The process transport hands the account token to the child as CLAUDE_CODE_OAUTH_TOKEN: only a subscription (oauth-token) account has one.
-  if (profile.accountPool.enabled && profile.accountPool.transport === 'process') {
+  // Checked with the pool off too (a process resume does not need it) and after the key file override, which makes an api-key account.
+  if (profile.accountPool.transport === 'process') {
     const other = accountsOf(profile).find((entry) => entry.type !== 'oauth-token');
     if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes oauth-token accounts only; account ${other.id} is ${other.type}`);
   }

@@ -36,18 +36,21 @@ export interface AccountPoolView {
 const nonEmpty = (value: string | undefined): string | null => (value && value.trim() !== '' ? value.trim() : null);
 const NOTICE_MAX_AGE_MS = 3_600_000;
 const SESSION_NAME_RE = /^[A-Za-z0-9_.-]{1,128}$/;
-const COMMAND_MAX = 1000;
+// The longest command the hook can have written with real paths; a longer value is not a resume command.
+const COMMAND_MAX = 4096;
 
 // The notice file of a session (accounts/notices/<session>.json, written by scripts/accounts-notice.mjs), or null when there is none, it is
 // unreadable or it is older than an hour.
 function noticeOf(accountsDir: string, sessionId: string | null, now: number): AccountPoolView['notice'] {
   if (sessionId === null || !SESSION_NAME_RE.test(sessionId)) return null;
-  let raw: { t?: unknown; account?: unknown; next?: unknown; command?: unknown };
+  let raw: { t?: unknown; account?: unknown; next?: unknown; command?: unknown } | null;
   try {
     raw = JSON.parse(readFileSync(join(accountsDir, 'notices', `${sessionId}.json`), 'utf8'));
   } catch {
     return null;
   }
+  // A file that holds null or another non-object is no notice (it must not throw out of the view).
+  if (raw === null || typeof raw !== 'object') return null;
   const at = typeof raw.t === 'string' ? Date.parse(raw.t) : NaN;
   if (!Number.isFinite(at) || now - at > NOTICE_MAX_AGE_MS || typeof raw.account !== 'string') return null;
   return {
@@ -58,12 +61,12 @@ function noticeOf(accountsDir: string, sessionId: string | null, now: number): A
   };
 }
 
-// The resume command of a notice when it is a short line of printable characters (the status line shows it as it is); otherwise null.
+// The resume command of a notice when it is one line of printable characters (an escape sequence in the file must not reach a terminal); otherwise null.
 function printableCommand(value: unknown): string | null {
   if (typeof value !== 'string' || value.length === 0 || value.length > COMMAND_MAX) return null;
   for (const char of value) {
     const code = char.charCodeAt(0);
-    if (code < 32 || code === 127) return null;
+    if (code < 32 || (code >= 127 && code <= 159)) return null;
   }
   return value;
 }
@@ -161,7 +164,8 @@ export function renderAccountPool(view: AccountPoolView): string {
   const segments = [[`pool: ${view.accountId ?? 'no account yet'}`, MODE_LABEL[view.mode]].join(' · ')];
   if (view.notice) {
     segments.push(noticeLabel(view.notice));
-    if (view.notice.command !== null) segments.push(`full command: notices/${view.notice.session}.txt`);
+    // The hook writes the file for every notice that names a next account.
+    if (view.notice.next !== null) segments.push(`full command: notices/${view.notice.session}.txt`);
   }
   const rest: string[] = [];
   if (view.benched) rest.push(`benched (${causeWord(view.benched.reason)}) until ${formatTime(view.benched.reset)}`);

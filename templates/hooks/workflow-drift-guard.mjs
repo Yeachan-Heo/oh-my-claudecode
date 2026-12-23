@@ -1032,6 +1032,17 @@ function makeBlock(reason) {
   return { decision: 'block', reason };
 }
 
+// The plan turn guard is loaded only with OMC_PLAN_TURN_GUARD=1, so a lib/ copy that cannot load
+// does not stop this hook while the guard is off. A failed load fails open.
+async function loadPlanTurnGuard() {
+  if (process.env.OMC_PLAN_TURN_GUARD !== '1') return null;
+  try {
+    return await import('./lib/plan-turn-guard.mjs');
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   if (skippedByEnv()) {
     console.log(JSON.stringify({ suppressOutput: true }));
@@ -1051,16 +1062,13 @@ async function main() {
     return;
   }
 
-  // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): a plan-mode turn ends with AskUserQuestion or ExitPlanMode. The library is loaded only when the switch
-  // is on (the same test as planTurnGuardEnabled): a missing or broken library then ends this check with a pass and no other check is affected.
-  if (process.env.OMC_PLAN_TURN_GUARD === '1') {
-    const planTurn = await import(new URL('./lib/plan-turn-guard.mjs', import.meta.url)).catch(() => null);
-    if (planTurn) {
-      const planTurnState = await planTurn.readPlanTurnState(input);
-      if (planTurn.shouldBlockPlanTurn(input, planTurnState) && await planTurn.recordPlanTurnBlock(input, planTurnState)) {
-        console.log(JSON.stringify(makeBlock('[WORKFLOW DRIFT GUARD] This plan-mode turn ended without a question or a plan. Ask the open question with AskUserQuestion, or present the plan with ExitPlanMode.')));
-        return;
-      }
+  // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): a plan-mode turn ends with AskUserQuestion or ExitPlanMode.
+  const planTurn = await loadPlanTurnGuard();
+  if (planTurn) {
+    const planTurnState = await planTurn.readPlanTurnState(input);
+    if (planTurn.shouldBlockPlanTurn(input, planTurnState) && await planTurn.recordPlanTurnBlock(input, planTurnState)) {
+      console.log(JSON.stringify(makeBlock('[WORKFLOW DRIFT GUARD] This plan-mode turn ended without a question or a plan. Ask the open question with AskUserQuestion, or present the plan with ExitPlanMode.')));
+      return;
     }
   }
 

@@ -169,6 +169,41 @@ describe('accountPoolView and renderAccountPool', () => {
     expect(accountPoolView(accounts, 's2', T0 + 60_000, {}).notice).toEqual({ session: 's2', account: 'a', next: 'b', command: null });
   });
 
+  it('takes no notice command that holds control characters, so no escape sequence reaches the line', () => {
+    writeState({ sessions: { s6: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
+    writeNotice('s6', { t: new Date(T0).toISOString(), session_id: 's6', error: 'rate_limit', account: 'a', next: 'b', command: `\x1b]2;evil\x07cmd ${'x'.repeat(400)}` });
+    const view = accountPoolView(accounts, 's6', T0, {});
+    expect(view.notice?.command).toBeNull();
+    expect(renderAccountPool(view)).not.toMatch(/[\x07\x1b]|evil/);
+    expect(renderAccountPool(view)).toContain('full command: notices/s6.txt');
+  });
+
+  it('keeps a realistic long resume command whole, so the session id at its end stays', () => {
+    writeState({ sessions: { s6: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
+    const command = `OMC_PROVIDER_PROFILE='acme' OMC_PROVIDER_PROFILES_FILE='/home/user/${'p'.repeat(200)}/providers.jsonc' OMC_PROVIDER_STATE_DIR='/home/user/${'s'.repeat(200)}' '/usr/bin/node' '/home/user/.claude/plugins/cache/${'v'.repeat(120)}/scripts/provider/provider-accounts-launch.cjs' --resume-on 'b' --session '11111111-2222-4333-8444-555555555555'`;
+    expect(command.length).toBeGreaterThan(300);
+    writeNotice('s6', { t: new Date(T0).toISOString(), session_id: 's6', error: 'rate_limit', account: 'a', next: 'b', command });
+    const view = accountPoolView(accounts, 's6', T0, {});
+    expect(view.notice?.command).toBe(command);
+    expect(renderAccountPool(view)).toBe('pool: a · auto | limit on a, free account: b | full command: notices/s6.txt');
+  });
+
+  it('a command longer than 4096 characters is no command: the line still names the command file', () => {
+    writeState({ sessions: { s6: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
+    writeNotice('s6', { t: new Date(T0).toISOString(), session_id: 's6', error: 'rate_limit', account: 'a', next: 'b', command: `--resume-on 'b' --session ${'x'.repeat(4100)}` });
+    const view = accountPoolView(accounts, 's6', T0, {});
+    expect(view.notice?.command).toBeNull();
+    expect(renderAccountPool(view)).toContain('full command: notices/s6.txt');
+  });
+
+  it('a notice file that holds null is no notice and the view still renders', () => {
+    writeState({ sessions: { s7: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
+    writeNotice('s7', null);
+    const view = accountPoolView(accounts, 's7', T0, {});
+    expect(view.notice).toBeNull();
+    expect(renderAccountPool(view)).toContain('pool: a');
+  });
+
   it('says that no account is free when the notice names no next account', () => {
     writeState({ sessions: { s3: { account: 'a', lastSeen: T0 } }, bench: { accounts: {}, models: {} } });
     writeNotice('s3', { t: new Date(T0).toISOString(), session_id: 's3', error: 'rate_limit', account: 'a', next: null, command: null });
