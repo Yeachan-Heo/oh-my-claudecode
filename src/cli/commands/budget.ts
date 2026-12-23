@@ -1,6 +1,6 @@
 import type { Command } from 'commander';
 import { decideBudgetPlanOf, readBudgetPlanOf, spendCeilingStatusOf, writeBudgetPlanOf, type SpendCeilingStatus } from '../../features/usage-ledger/index.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 
 function parseGoalShare(value: string, previous: Record<string, number>): Record<string, number> {
   const separator = value.lastIndexOf('=');
@@ -31,6 +31,15 @@ function fail(error: unknown): void {
 }
 
 /**
+ * The omc root of the project of `cwd`. A subdirectory resolves to the same root as the project root:
+ * the git toplevel is the anchor, as in the budget hook (resolveOmcStateRoot in scripts/lib/state-root.mjs).
+ */
+function projectOmcRoot(cwd: string): string {
+  const worktreeRoot = (process.env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd)) ?? cwd;
+  return getOmcRoot(worktreeRoot);
+}
+
+/**
  * `omc budget`: a token plan split between ultragoal goals. The running goal
  * may use its share of the total; `should-run` says whether it still may.
  * The hooks apply the same decision under OMC_BUDGET_ENFORCE=hard.
@@ -49,7 +58,10 @@ export function budgetCommand(program: Command): void {
     .option('--paused', 'pause the plan: every goal is held until the plan is written again')
     .action(async (options: { total: string; window?: string; goal: Record<string, number>; paused?: boolean }) => {
       try {
-        const plan = await writeBudgetPlanOf(getOmcRoot(process.cwd()), {
+        if (Object.keys(options.goal).length === 0 && options.paused !== true) {
+          throw new Error('a plan needs at least one --goal <goalId>=<share>: without one it limits nothing (--paused is the only goal-less plan)');
+        }
+        const plan = await writeBudgetPlanOf(projectOmcRoot(process.cwd()), {
           total: Number(options.total),
           window: options.window ?? null,
           goals: options.goal,
@@ -67,13 +79,13 @@ export function budgetCommand(program: Command): void {
     .option('--json', 'machine-readable output (plan, decision, spend_ceiling: null without OMC_SPEND_CEILING_*)')
     .action(async (options: { json?: boolean }) => {
       try {
-        const stateRoot = getOmcRoot(process.cwd());
+        const stateRoot = projectOmcRoot(process.cwd());
         const spendCeiling = await spendCeilingStatusOf(stateRoot);
         const plan = await readBudgetPlanOf(stateRoot);
         if (!plan) {
           if (options.json) printJson({ plan: null, spend_ceiling: spendCeiling });
           else {
-            console.log('omc budget: no plan (run omc budget plan --total <tokens>)');
+            console.log('omc budget: no plan (run omc budget plan --total <tokens> --goal <goalId>=<share>)');
             printSpendCeiling(spendCeiling);
           }
           return;
@@ -98,7 +110,7 @@ export function budgetCommand(program: Command): void {
     .option('--json', 'machine-readable output (decision, reason, remaining, goal)')
     .action(async (options: { json?: boolean }) => {
       try {
-        const decision = await decideBudgetPlanOf(getOmcRoot(process.cwd()));
+        const decision = await decideBudgetPlanOf(projectOmcRoot(process.cwd()));
         if (options.json) printJson(decision);
         else console.log(`${decision.decision} (${decision.reason})`);
       } catch (error) {

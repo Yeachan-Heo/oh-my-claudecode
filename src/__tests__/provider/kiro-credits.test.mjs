@@ -21,12 +21,14 @@ const EXPIRED = 1780000000; // 2026-05-28, before NOW
 const MODEL = { id: 'acme-kiro-auto', wireApi: 'kiro' };
 
 // A GetUsageLimits answer. The plan has `plan` credits, `used` of them spent. `bonus` adds an active bonus grant. `cap` is the
-// overage cap (0 = overage off) and `overage` the overage spent. An expired add-on and an inactive bonus are always present.
-function answer({ plan = 100, used = 0, bonus = false, cap = 0, overage = 0 } = {}) {
+// overage cap (0 = overage off) and `overage` the overage spent. An expired add-on and an inactive bonus are always present; `addOn` adds an active add-on.
+function answer({ plan = 100, used = 0, bonus = false, addOn = false, cap = 0, overage = 0 } = {}) {
   const bonuses = [
     { status: 'INACTIVE', displayName: 'Old bonus', currentUsage: 0, usageLimit: 9, expiresAt: FEB_2027 },
   ];
   if (bonus) bonuses.push({ status: 'ACTIVE', displayName: 'Welcome bonus', currentUsage: 5, usageLimit: 20, expiresAt: FEB_2027 });
+  const addOns = [{ currentUsage: 1, usageLimit: 10, expiresAt: EXPIRED }];
+  if (addOn) addOns.push({ displayName: 'Trial add-on', currentUsage: 1, usageLimit: 10, expiresAt: FEB_2027 });
   return {
     subscriptionInfo: { subscriptionTitle: 'KIRO PRO' },
     usageBreakdownList: [{
@@ -36,7 +38,7 @@ function answer({ plan = 100, used = 0, bonus = false, cap = 0, overage = 0 } = 
       usageLimit: plan,
       nextDateReset: RESET_2027,
       bonuses,
-      addOnMetadata: { addOns: [{ currentUsage: 1, usageLimit: 10, expiresAt: EXPIRED }] },
+      addOnMetadata: { addOns },
       currentOverages: overage,
       overageCap: cap,
     }],
@@ -97,6 +99,13 @@ describe.skipIf(process.platform === 'win32')('Kiro credits', () => {
     expect(usage.overage).toEqual({ used: 3, cap: 50 });
   });
 
+  it('reads an active add-on and an active bonus, and reads no overage while the cap is 0', () => {
+    const usage = credits.parseUsage(answer({ plan: 100, bonus: true, addOn: true, cap: 0 }), NOW);
+    expect(usage.bonuses).toEqual([{ label: 'Welcome bonus', used: 5, limit: 20, expiresAt: FEB_2027 * 1000 }]);
+    expect(usage.addOns).toEqual([{ label: 'Trial add-on', used: 1, limit: 10, expiresAt: FEB_2027 * 1000 }]);
+    expect(usage.overage).toBeNull();
+  });
+
   it('asks GetUsageLimits on the management host of the region, with the key only in the Authorization header', async () => {
     const calls = fakeUsage({ ksk_key_test: answer({ plan: 100 }) });
     const usage = await credits.fetchUsage('us-east-1', 'ksk_key_test', { now: NOW });
@@ -144,5 +153,44 @@ describe.skipIf(process.platform === 'win32')('Kiro credits', () => {
     expect(text).toMatch(/alpha\s+plan\s+0\s+100\s+2027-01-01T00:00:00\.000Z/);
     expect(text).toMatch(/alpha\s+overage\s+2\s+50\s+/);
     expect(text).not.toContain('ksk_');
+  });
+
+  // The text status writes to stdout; the call must succeed.
+  async function captureStdout(args, env) {
+    const written = [];
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation((text) => {
+      written.push(String(text));
+      return true;
+    });
+    try {
+      expect(await status.main(args, env)).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    return written.join('');
+  }
+
+  it('status lists the bonus and add-on rows of an account with their names, and no overage row while the cap is 0', async () => {
+    const f = kiroFixture(join(tmp.dir, 'status-rows'), ['gamma']);
+    fakeUsage({ ksk_gamma_test: answer({ plan: 100, bonus: true, addOn: true }) });
+    const json = JSON.parse(await captureStdout(['status', '--json'], f.env));
+    expect(json.credits).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'gamma', bucket: 'bonus', used: 5, limit: 20, name: 'Welcome bonus' }),
+      expect.objectContaining({ id: 'gamma', bucket: 'add-on', used: 1, limit: 10, name: 'Trial add-on' }),
+    ]));
+    expect(json.credits.some((row) => row.bucket === 'overage')).toBe(false);
+  });
+
+  it('an account whose credits cannot be read is named as an error while the other keeps its rows, in text and in --json', async () => {
+    const f = kiroFixture(join(tmp.dir, 'partial'), ['delta', 'epsilon']);
+    globalThis.fetch = async (url, init) => (init.headers.authorization === 'Bearer ksk_epsilon_test' ? reply(403, {}) : reply(200, answer({ plan: 100 })));
+    const text = await captureStdout(['status'], f.env);
+    expect(text).toMatch(/delta\s+plan\s+0\s+100\s+2027-01-01T00:00:00\.000Z/);
+    expect(text).toContain('credits of epsilon unavailable: Kiro GetUsageLimits answered 403');
+    expect(text).not.toContain('ksk_');
+    const json = JSON.parse(await captureStdout(['status', '--json'], f.env));
+    expect(json.credits.map((row) => row.id)).toEqual(['delta']);
+    expect(json.creditErrors.map((entry) => entry.id)).toEqual(['epsilon']);
+    expect(json.creditErrors[0].error).toContain('403');
   });
 });

@@ -22,6 +22,8 @@ const PORT = 41777;
 const ANTHROPIC_TARGET = 'https://api.anthropic.com';
 const FOREIGN_TARGET = 'https://llm.acme.example/anthropic';
 const json = JSON.stringify;
+// The settings copy of a start made by provider-launch: the one file in the copies directory of the fixture state (named for the launcher pid).
+const copyFile = (f) => join(f.dir, 'state', 'copies', readdirSync(join(f.dir, 'state', 'copies'))[0]);
 
 describe.skipIf(process.platform === 'win32')('account session launcher', () => {
   let tmp;
@@ -602,7 +604,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     });
     expect(r.stderr).not.toMatch(/subscription account/);
     expect(r.status).toBe(3);
-    expect(existsSync(join(f.dir, 'lane-provider.json'))).toBe(false);
+    expect(existsSync(join(f.dir, 'state', 'copies')) ? readdirSync(join(f.dir, 'state', 'copies')) : []).toEqual([]);
     expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
   });
 
@@ -614,7 +616,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.status).toBe(3);
     expect(r.stderr).toMatch(/subscription account/);
     expect(r.stderr).not.toContain(KEY);
-    expect(existsSync(join(f.dir, 'lane-provider.json'))).toBe(false);
+    expect(existsSync(join(f.dir, 'state', 'copies')) ? readdirSync(join(f.dir, 'state', 'copies')) : []).toEqual([]);
     expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
   });
 
@@ -628,7 +630,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(r.stderr).not.toMatch(/subscription account/);
       expect(r.status, r.stderr).toBe(0);
       expect(existsSync(join(f.home, 'fake.json'))).toBe(true);
-      const copyText = readFileSync(join(f.dir, 'lane-provider.json'), 'utf8');
+      const copyText = readFileSync(copyFile(f), 'utf8');
       const copy = JSON.parse(copyText);
       expect(copy.env.ANTHROPIC_AUTH_TOKEN).toBe(TOKEN);
       expect(copyText).not.toContain(KEY);
@@ -647,7 +649,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.stderr).not.toMatch(/subscription account/);
     expect(r.status, r.stderr).toBe(0);
     expect(existsSync(join(f.home, 'fake.json'))).toBe(true);
-    expect(JSON.parse(readFileSync(join(f.dir, 'lane-provider.json'), 'utf8')).env.ANTHROPIC_AUTH_TOKEN).toBe(KEY);
+    expect(JSON.parse(readFileSync(copyFile(f), 'utf8')).env.ANTHROPIC_AUTH_TOKEN).toBe(KEY);
   });
 
   it('(19) the launcher ends with the exit code of claude (7 as 7, a signal as 128 + its number) and removes the session copy of a start without --bg', async () => {
@@ -870,6 +872,48 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(r.status).toBe(2);
       expect(r.called).toBe(false);
       expect(r.stderr).toMatch(/ANTHROPIC_BASE_URL/);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(14a) process transport with a foreign ANTHROPIC_BASE_URL in the env block of a --settings file: exit 2, claude not called, nothing pinned', () => {
+      const f = fixture({ transport: 'process' });
+      const file = join(f.home, 'extra-settings.json');
+      writeFileSync(file, json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', '--settings', file, 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/--settings file .* sets env\.ANTHROPIC_BASE_URL/);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(14b) process transport with a foreign ANTHROPIC_BASE_URL in the project settings of the working directory: exit 2, claude not called', () => {
+      const f = fixture({ transport: 'process' });
+      const work = join(f.home, 'work');
+      mkdirSync(join(work, '.claude'), { recursive: true });
+      writeFileSync(join(work, '.claude', 'settings.local.json'), json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, '--resume-on', 'main', '--session', 'sess-1', 'prompt'], { env: f.env, cwd: work, encoding: 'utf8', timeout: 30000 });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/settings\.local\.json/);
+      expect(existsSync(join(f.home, 'fake.json'))).toBe(false);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(14c) process transport in a linked work tree: a foreign ANTHROPIC_BASE_URL in settings.local.json of the main checkout is refused, as in the work tree itself', () => {
+      const f = fixture({ transport: 'process' });
+      const main = join(f.home, 'main');
+      const tree = join(f.home, 'tree');
+      mkdirSync(main, { recursive: true });
+      spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: main });
+      writeFileSync(join(main, 'file.txt'), 'x\n');
+      spawnSync('git', ['add', '.'], { cwd: main });
+      spawnSync('git', ['-c', 'user.email=a@example.com', '-c', 'user.name=a', 'commit', '-q', '-m', 'base'], { cwd: main });
+      const add = spawnSync('git', ['worktree', 'add', '-q', tree, 'HEAD'], { cwd: main, encoding: 'utf8' });
+      expect(add.status, add.stderr).toBe(0);
+      mkdirSync(join(main, '.claude'), { recursive: true });
+      writeFileSync(join(main, '.claude', 'settings.local.json'), json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, '--resume-on', 'main', '--session', 'sess-1', 'prompt'], { env: f.env, cwd: tree, encoding: 'utf8', timeout: 30000 });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/settings\.local\.json sets env\.ANTHROPIC_BASE_URL/);
       expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
     });
 

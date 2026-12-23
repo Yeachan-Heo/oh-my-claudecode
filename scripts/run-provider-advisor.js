@@ -79,6 +79,12 @@ function shouldPipePromptViaStdin(provider, prompt) {
     return prompt.includes('\n') || prompt.length > 500 || /^\s*-/.test(prompt);
   }
 
+  // copilot on Windows: the prompt goes on stdin, as the Copilot CLI documents (`echo "..." | copilot`). Through cmd.exe the prompt
+  // text would be split at spaces, and its & | < > " characters and newlines would be interpreted.
+  if (provider === 'copilot') {
+    return SHOULD_USE_WINDOWS_SHELL;
+  }
+
   // grok and muse (prompt file), cursor-agent (interactive stdin), and any other
   // provider never pipe the prompt.
   return false;
@@ -299,6 +305,12 @@ async function main() {
   }
   guardProviderPlatform(provider);
   ensureBinary(provider, binary);
+  const model = provider === 'copilot' ? resolveCopilotModel() : undefined;
+  // The model is an argv value, and on Windows argv goes through cmd.exe: only plain model ids pass there.
+  if (SHOULD_USE_WINDOWS_SHELL && model !== undefined && !/^[A-Za-z0-9._:/-]+$/.test(model)) {
+    console.error(`[ask-copilot] model "${model}" has characters cmd.exe would interpret; use a plain model id on Windows.`);
+    process.exit(1);
+  }
 
   const pipePromptViaStdin = shouldPipePromptViaStdin(provider, prompt);
   // Antigravity on Windows: spawn without a shell to avoid cmd.exe prompt parsing.
@@ -318,7 +330,6 @@ async function main() {
         promptFile = `"${promptFile}"`;
       }
     }
-    const model = provider === 'copilot' ? resolveCopilotModel() : undefined;
     const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly, model });
     run = spawnSync(binary, providerArgs, {
       encoding: 'utf8',

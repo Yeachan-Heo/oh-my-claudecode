@@ -299,12 +299,11 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
           requireSnapshot: false,
         })
         : null;
-      const usage = await usageSummaryOf(getOmcRoot(cwd), { pricingFile: process.env.OMC_PRICING_FILE || undefined });
       const blockerClassification = await lastBlockerClassification(cwd, planId);
-      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, usage_summary: usage, blockerClassification });
+      const usage = await usageSummaryOf(getOmcRoot(cwd), { pricingFile: process.env.OMC_PRICING_FILE || undefined });
+      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, blockerClassification, usage_summary: usage });
       else {
         printStatus(plan);
-        printUsage(usage);
         for (const reward of await readHumanRewards(cwd, planId)) {
           console.log(`human reward ${reward.goal_id}: ${reward.reward} (${reward.reason_summary})`);
         }
@@ -312,6 +311,7 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
           const state = blockerClassification.valid ? 'current' : 'stale: a later event changed the goal';
           console.log(`blocker classification: ${blockerClassification.classification} for ${blockerClassification.goalId} (${state}): ${blockerClassification.evidence}`);
         }
+        printUsage(usage);
         if (reconciliation && !reconciliation.ok) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
         else if (reconciliation?.warnings.length) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
       }
@@ -469,7 +469,7 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         else console.log(result.done ? 'ultragoal: all goals complete' : 'ultragoal: no pending goals (use --retry-failed to retry failed goals)');
         return;
       }
-      const instruction = buildClaudeGoalInstruction(result.goal, result.plan, replanHintsBlock(cwd, planId));
+      const instruction = buildClaudeGoalInstruction(result.goal, result.plan, cwd, replanHintsBlock(cwd, planId));
       if (json) printJson({ ok: true, resumed: result.resumed, goal: result.goal, instruction });
       else console.log(instruction);
       return;

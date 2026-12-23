@@ -16,10 +16,11 @@
  *   OMC_BUDGET_ENFORCE=active  — warn at 90%, block at 100%
  *
  * Token accounting reads assistant-message usage from the session's usage
- * ledger (scripts/lib/usage-ledger.mjs). The transcript is scanned
- * incrementally first, so every message counts once and the whole transcript
- * is covered. A missing/unreadable transcript degrades to a pass with a
- * `degraded` log line: this hook must never block on absent evidence.
+ * ledger (scripts/lib/usage-ledger.mjs). The main transcript and the subagent
+ * transcripts are scanned incrementally first, so every message counts once.
+ * A missing/unreadable transcript degrades to a pass with a `degraded` log
+ * line: this hook must never block on absent evidence, and a ledger that
+ * cannot be written degrades the same way.
  *
  * OMC_BUDGET_ENFORCE=hard blocks like active; its extra rules (token and USD
  * hard limits, plan shares, the tool gate) live in scripts/budget-gate.mjs.
@@ -28,17 +29,17 @@
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { logEnforcement } from './lib/enforcement-log.mjs';
-import { activeUnattendedMode } from './lib/unattended-mode.mjs';
-import { readUsageRows, scanTranscript, sessionKey, sumRows } from './lib/usage-ledger.mjs';
 import { yieldToDispatcher } from './lib/stop-primary.mjs';
+import { activeUnattendedMode } from './lib/unattended-mode.mjs';
+import { readUsageRows, scanSessionUsage, sessionKey, sumRows } from './lib/usage-ledger.mjs';
 
 /**
  * Token spend of the session: the usage ledger after an incremental scan of
- * the transcript. null when the transcript is missing or unreadable (degraded —
- * never estimate).
+ * the transcripts. null when the main transcript is missing or unreadable
+ * (degraded — never estimate).
  */
 function sessionSpend(stateRoot, key, transcriptPath) {
-  if (scanTranscript({ stateRoot, key, transcriptPath }) === null) return null;
+  if (scanSessionUsage({ stateRoot, key, transcriptPath }) === null) return null;
   return sumRows(readUsageRows(stateRoot, { key })).total;
 }
 
@@ -80,7 +81,13 @@ async function main() {
 
   // The ledger is kept for every session, budget or not.
   const key = sessionKey(sessionId, payload?.transcript_path);
-  const spend = sessionSpend(stateRoot, key, payload?.transcript_path);
+  let spend = null;
+  let unavailable = 'transcript unavailable; no estimate attempted';
+  try {
+    spend = sessionSpend(stateRoot, key, payload?.transcript_path);
+  } catch {
+    unavailable = 'usage ledger not writable; no estimate attempted';
+  }
 
   const budget = Number(process.env.OMC_RUN_BUDGET_TOKENS);
   if (!Number.isFinite(budget) || budget <= 0) process.exit(0);
@@ -100,7 +107,7 @@ async function main() {
     process.exit(0);
   }
 
-  const detail = spend === null ? 'transcript unavailable; no estimate attempted' : `~${spend}/${budget} tokens (${Math.round((spend / budget) * 100)}%)`;
+  const detail = spend === null ? unavailable : `~${spend}/${budget} tokens (${Math.round((spend / budget) * 100)}%)`;
   const latencyMs = Date.now() - started;
 
   if (spend === null) {

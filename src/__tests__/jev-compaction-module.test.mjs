@@ -3160,7 +3160,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_CHECKPOINT', 'active', (c) => c.jevCheckpoint, true, false],
   ];
   // The keys readConfig read before those options (the other keys of its environment table).
-  const READ_BEFORE = ['OMC_JEV', 'OMC_JEV_SESSION_STRICT', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_OFF_RECORD', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
+  const READ_BEFORE = ['OMC_JEV', 'OMC_JEV_SESSION_STRICT', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_OFF_RECORD', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME', 'OMC_JEV_ENDPOINT_PROFILE', 'OMC_JEV_FALLBACK_PROFILE', 'OMC_ENDPOINT_PROFILES_FILE', 'OMC_ENDPOINT_KEY_1', 'OMC_ENDPOINT_KEY_2', 'OMC_ENDPOINT_KEY_3', 'OMC_ENDPOINT_KEY_4', 'OMC_ENDPOINT_KEY_5', 'OMC_ENDPOINT_KEY_6', 'OMC_ENDPOINT_KEY_7', 'OMC_ENDPOINT_KEY_8'];
   const configFor = (env, settingsEnv) => { const fake = fakeDollar({ env, settingsEnv }); return readConfig(fake.$).then((cfg) => ({ cfg, calls: fake.calls })); };
 
   it('the shared breaker of a literal loopback endpoint with no key is the directory breakerSettings gives for that endpoint, and differs from the keyed one', async () => {
@@ -3375,7 +3375,9 @@ describe('jev-compaction module: settings fallback for the options of the stages
     expect(off.cfg.agentTrim).toBe(false);
     // Every variable readConfig reads is in the process environment (the options and the rest), so no settings read is due.
     const every = Object.fromEntries([...OPTIONS.map((o) => o[0]), ...READ_BEFORE].filter((name) => !(name in GATES)).map((name) => [name, '0']));
-    const full = await configFor({ ...GATES, ...every }, { OMC_JEV_COMPACT_AGENT_TRIM: '1' });
+    // The two profile names are blank but set: a blank name is no gap for readConfig and names no profile (a '0' would name a missing one, and the mode would go off).
+    const full = await configFor({ ...GATES, ...every, OMC_JEV_ENDPOINT_PROFILE: ' ', OMC_JEV_FALLBACK_PROFILE: ' ' }, { OMC_JEV_COMPACT_AGENT_TRIM: '1' });
+    expect(full.cfg.mode).toBe('active');
     expect(full.calls.settings).toBe(0);
     expect(full.cfg.agentTrim).toBe(false);
     const one = await configFor(GATES, {});

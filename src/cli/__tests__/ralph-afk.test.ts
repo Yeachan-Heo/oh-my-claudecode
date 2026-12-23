@@ -130,6 +130,24 @@ describe('omc ralph afk command', () => {
     }
   });
 
+  it('refuses from-map --execute --launch with OMC_BUDGET_ENFORCE=hard unless user settings are opted in', async () => {
+    const program = new Command();
+    program.exitOverride();
+    ralphCommand(program);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubEnv('OMC_BUDGET_ENFORCE', 'hard');
+    try {
+      await program.parseAsync(['ralph', 'from-map', '--map', 'owner/repo#46', '--execute', '--launch'], { from: 'user' });
+      expect(spawnMock.defaultSpawnFn).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+      expect(errorSpy.mock.calls[0][0]).toContain('OMC_AFK_INCLUDE_USER_SETTINGS=1');
+    } finally {
+      process.exitCode = undefined;
+      vi.unstubAllEnvs();
+      errorSpy.mockRestore();
+    }
+  });
+
   it('refuses to start with OMC_BUDGET_ENFORCE=hard unless user settings are opted in', async () => {
     const program = new Command();
     program.exitOverride();

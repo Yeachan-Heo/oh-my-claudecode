@@ -165,17 +165,19 @@ class EventStreamDecoder {
   }
 }
 
-// The HTTP-style failure of an exception or error frame: { status, message }. Unknown shapes are 502.
+// The HTTP-style failure of an exception or error frame: { status, message, permanent }. Unknown types and shapes are 502 and permanent.
 function exceptionOf(frame) {
   const payload = parsePayload(frame.payload);
   const code = frame.headers[':exception-type'] ?? frame.headers[':error-code'] ?? (payload && (payload.__type || payload.code)) ?? 'KIRO_EVENTSTREAM_ERROR';
   const detail = (payload && typeof payload.message === 'string' && payload.message) || frame.headers[':error-message'];
   const reason = payload && payload.reason;
-  const message = `${code}${detail ? `: ${detail}` : ''}`;
+  const message = `${code}${detail ? `: ${detail}` : ''}${typeof reason === 'string' && reason ? ` (${reason})` : ''}`;
   // The context-window rejection is final whatever the frame type: the client must shorten its request, not retry it.
   if (message.includes(INPUT_TOO_LONG)) return { status: 400, message };
-  const status = EXCEPTION_STATUS[String(code).toLowerCase()] ?? (reason === 'INSUFFICIENT_MODEL_CAPACITY' ? 429 : 502);
-  return { status, message };
+  const known = EXCEPTION_STATUS[String(code).toLowerCase()] ?? (reason === 'INSUFFICIENT_MODEL_CAPACITY' ? 429 : null);
+  // A type the proxy does not know is permanent: the same request would fail the same way, so it is answered once, not retried.
+  if (known === null) return { status: 502, message, permanent: true };
+  return { status: known, message };
 }
 
 function parsePayload(bytes) {
@@ -271,23 +273,28 @@ function textOf(content) {
   return content.filter((b) => isObject(b) && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n');
 }
 
-function imagesOf(content) {
+// The images of a content list that Kiro takes. An image of another media type is a 400 of the whole request, except inside a tool result
+// (inToolResult): there it is left out and its placeholder text stays in the result (resultTextOf).
+function imagesOf(content, inToolResult = false) {
   if (!Array.isArray(content)) return [];
   const out = [];
   for (const block of content) {
     if (!isObject(block) || block.type !== 'image' || !isObject(block.source)) continue;
     const format = IMAGE_FORMATS[String(block.source.media_type ?? '').toLowerCase()];
-    if (!format) throw new wire.WireError(`Kiro does not support image type: ${block.source.media_type}`);
+    if (!format) {
+      if (inToolResult) continue;
+      throw new wire.WireError(`Kiro does not support image type: ${block.source.media_type}`);
+    }
     out.push({ format, source: { bytes: String(block.source.data ?? '') } });
   }
   return out;
 }
 
-// The text of a tool result's content blocks: text as it is, an image as a placeholder (Kiro takes no images inside results).
+// The text of a tool result's content blocks: text as it is, an image as a placeholder; the image itself goes to the user turn (toolResultImagesOf).
 function resultTextOf(content) {
   if (!Array.isArray(content)) return '';
   return content
-    .map((b) => (isObject(b) && b.type === 'image' ? '[image omitted]' : textOf([b])))
+    .map((b) => (isObject(b) && b.type === 'image' ? '[image]' : textOf([b])))
     .filter((text) => text.length > 0)
     .join('\n');
 }
@@ -307,6 +314,15 @@ function toolResultsOf(content, ids) {
     });
 }
 
+// Images inside tool results. Kiro takes no images in a result, so they travel in the user turn that carries the result; an image of another media type
+// or source is left out, its placeholder stays in the result.
+function toolResultImagesOf(content) {
+  if (!Array.isArray(content)) return [];
+  return content
+    .filter((b) => isObject(b) && b.type === 'tool_result' && Array.isArray(b.content))
+    .flatMap((b) => imagesOf(b.content, true));
+}
+
 function toolUsesOf(content, ids) {
   if (!Array.isArray(content)) return [];
   return content
@@ -323,7 +339,7 @@ function toTurns(messages, ids) {
     const turn = {
       role,
       text: textOf(message.content),
-      images: role === 'user' ? imagesOf(message.content) : [],
+      images: role === 'user' ? [...imagesOf(message.content), ...toolResultImagesOf(message.content)] : [],
       toolResults: role === 'user' ? toolResultsOf(message.content, ids) : [],
       toolUses: role === 'assistant' ? toolUsesOf(message.content, ids) : [],
     };
@@ -417,7 +433,6 @@ function serviceHeaders(operation, token, attempt = { attempt: 1, maxAttempts: 1
     'amz-sdk-request': `attempt=${attempt.attempt}; max=${attempt.maxAttempts}`,
     'amz-sdk-invocation-id': randomUUID(),
     accept: '*/*',
-    'accept-encoding': 'gzip',
   };
 }
 
@@ -428,8 +443,8 @@ const isDone = (state) => state.done === true;
 // Translates Kiro's event stream into Anthropic events. Text and tool calls stream as they arrive; metadata gives usage.
 // Exception frames end the answer with an error event (after output) or are read by peekException (before output).
 class KiroStream extends wire.AnthropicEvents {
-  constructor(model, ids) {
-    super(model);
+  constructor(model, ids, mask) {
+    super(model, mask);
     this.ids = ids;
     this.binary = true;
     this.decoder = new EventStreamDecoder();
@@ -445,7 +460,7 @@ class KiroStream extends wire.AnthropicEvents {
     try {
       frames = this.decoder.push(chunk);
     } catch (error) {
-      this.fail(error.message);
+      this.abort(error.message);
       this.done = true;
       return this.take();
     }
@@ -460,7 +475,7 @@ class KiroStream extends wire.AnthropicEvents {
     if (isExceptionFrame(frame)) {
       const { status, message } = exceptionOf(frame);
       this.failStatus = status;
-      this.fail(message);
+      this.failUpstream({ message });
       this.done = true;
       return;
     }
@@ -482,10 +497,10 @@ class KiroStream extends wire.AnthropicEvents {
   toolEvent(payload) {
     const id = typeof payload.toolUseId === 'string' ? payload.toolUseId : '';
     if (id === '') return;
-    const clientId = this.ids.toClient(id);
-    if (!this.hasTool(id)) {
+    // One client id per tool call: it is minted on the frame that opens the call, not on every later fragment.
+    if (!this.toolBlocks.has(id)) {
       if (typeof payload.name !== 'string' || payload.name === '') return;
-      this.tool(id, clientId, payload.name);
+      this.tool(id, this.ids.toClient(id), payload.name);
       this.sawTool = true;
     }
     if (typeof payload.input === 'string') this.toolArgs(id, payload.input);
@@ -494,8 +509,8 @@ class KiroStream extends wire.AnthropicEvents {
   }
 
   stopTool(key) {
-    const index = this.toolIndex.get(key);
-    if (index !== undefined) this.stopBlock(index);
+    const block = this.toolBlocks.get(key);
+    if (block !== undefined) this.closeBlock(block);
   }
 
   end(rest) {
@@ -504,7 +519,7 @@ class KiroStream extends wire.AnthropicEvents {
     try {
       this.decoder.end();
     } catch (error) {
-      this.fail(error.message);
+      this.abort(error.message);
       return this.take();
     }
     this.finish(this.sawTool ? 'tool_use' : 'end_turn');
@@ -513,8 +528,8 @@ class KiroStream extends wire.AnthropicEvents {
 }
 
 // The Anthropic message of a complete Kiro answer, for a request that is not streamed.
-function aggregate(buffer, model, ids) {
-  const stream = new KiroStream(model, ids);
+function aggregate(buffer, model, ids, mask) {
+  const stream = new KiroStream(model, ids, mask);
   const text = stream.start() + stream.push(buffer) + stream.end('');
   const message = { id: null, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } };
   const blocks = new Map();
