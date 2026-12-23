@@ -17,8 +17,9 @@ export function displayName(author: string, contacts: Contacts): string {
   return author;
 }
 
+/** The time of a line in UTC, marked as such: the model must not read it in the local zone. */
 function timeOf(ts: number): string {
-  return new Date(ts).toISOString().slice(0, 16).replace('T', ' ');
+  return `${new Date(ts).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 }
 
 function quoteOf(text: string): string {
@@ -27,10 +28,15 @@ function quoteOf(text: string): string {
 }
 
 function bodyOf(line: WindowLine, window: ChatWindow): string {
-  if (line.kind === 'message') return line.text;
+  if (line.kind === 'message') return indented(line.text);
   const target = window.lines.find(candidate => candidate.kind === 'message' && candidate.id === line.targetId);
   const quote = target ? quoteOf(target.text) : 'a message';
   return `reacted ${line.text} to "${quote}"`;
+}
+
+/** Continuation lines of a message are indented, so a line that starts with "[" can only be written by the renderer. */
+function indented(text: string): string {
+  return text.replace(/\r\n|\r|\n/g, '\n    ');
 }
 
 /** One window as text: one line per message or tapback, each as `[time] Name: text`. */

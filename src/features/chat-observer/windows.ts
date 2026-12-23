@@ -111,6 +111,14 @@ export class WindowCollector {
     return handed;
   }
 
+  /** Hand over the open window of one chat or thread if it has gone quiet or is too old at `now`; other chats are left alone. */
+  tickKey(key: string, now: number): ChatWindow[] {
+    const state = this.states.get(key);
+    if (!state?.open || state.lastAt === null) return [];
+    if (now - state.lastAt >= this.options.quietMs || now - state.open.openedAt >= this.options.maxAgeMs) return [this.handOver(state)];
+    return [];
+  }
+
   /** Hand over every open window, for a clean shutdown. */
   drain(): ChatWindow[] {
     const handed: ChatWindow[] = [];
@@ -119,6 +127,16 @@ export class WindowCollector {
       else state.open = null;
     }
     return handed;
+  }
+
+  /** The keys of the chats and threads that have an open window. */
+  openKeys(): string[] {
+    return [...this.states].filter(([, state]) => state.open !== null).map(([key]) => key);
+  }
+
+  /** Whether the chat or thread has an open window. */
+  isOpen(key: string): boolean {
+    return Boolean(this.states.get(key)?.open);
   }
 
   private stateOf(key: string): ChatState {
@@ -187,9 +205,29 @@ export class WindowCollector {
   }
 }
 
-/** Handed-over windows waiting for the model. A full queue refuses the newest window; an old one is skipped. */
+/** How a window is handed over: a live window keeps the queue's limits, a history read (replay) keeps none. */
+export interface Delivery {
+  replay: boolean;
+  /** Called with the window once it is written. Not called when the write failed. */
+  onStored?: (window: ChatWindow) => void;
+}
+
+export const LIVE_DELIVERY: Delivery = { replay: false };
+
+export interface QueuedWindow {
+  window: ChatWindow;
+  queuedAt: number;
+  delivery: Delivery;
+  /** Writes tried before this one. */
+  attempts: number;
+}
+
+/**
+ * Handed-over windows waiting for the model. A full queue refuses the newest live window; an old live window is skipped.
+ * A live window goes ahead of the history reads still waiting (see nextIndex).
+ */
 export class WindowQueue {
-  private readonly items: Array<{ window: ChatWindow; queuedAt: number }> = [];
+  private readonly items: QueuedWindow[] = [];
 
   constructor(
     private readonly limit: number,
@@ -201,24 +239,49 @@ export class WindowQueue {
     return this.items.length;
   }
 
-  push(window: ChatWindow, now: number): boolean {
-    if (this.items.length >= this.limit) {
+  push(window: ChatWindow, now: number, delivery: Delivery = LIVE_DELIVERY): boolean {
+    // Only live windows count against the limit; a history read is never refused.
+    if (!delivery.replay && this.items.filter(item => !item.delivery.replay).length >= this.limit) {
       this.log('skipped a window: the queue is full');
       return false;
     }
-    this.items.push({ window, queuedAt: now });
+    this.items.push({ window, queuedAt: now, delivery, attempts: 0 });
     return true;
   }
 
-  take(now: number): ChatWindow | undefined {
+  /** Puts back a window whose write failed. It goes to the end and is never refused for the limit. */
+  retry(entry: QueuedWindow, now: number): void {
+    this.items.push({ ...entry, queuedAt: now, attempts: entry.attempts + 1 });
+  }
+
+  take(now: number): QueuedWindow | undefined {
     for (;;) {
-      const item = this.items.shift();
-      if (!item) return undefined;
-      if (now - item.queuedAt > this.maxWaitMs) {
+      const index = this.nextIndex();
+      if (index < 0) return undefined;
+      const [item] = this.items.splice(index, 1);
+      if (!item.delivery.replay && now - item.queuedAt > this.maxWaitMs) {
         this.log('skipped a window that waited too long for the model');
         continue;
       }
-      return item.window;
+      return item;
     }
+  }
+
+  /**
+   * The index of the window to write next. A live window goes before the history reads queued ahead of it, unless an
+   * earlier queued window of its chat is still waiting: the windows of one chat are written in the order they were
+   * queued. Otherwise the oldest window goes.
+   */
+  private nextIndex(): number {
+    if (this.items.length === 0) return -1;
+    const chats = new Set<string>();
+    for (let index = 0; index < this.items.length; index += 1) {
+      const item = this.items[index];
+      const chat = item.window.chatId;
+      if (chats.has(chat)) continue;
+      chats.add(chat);
+      if (!item.delivery.replay) return index;
+    }
+    return 0;
   }
 }
