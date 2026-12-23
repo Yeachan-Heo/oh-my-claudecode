@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtemp, mkdir, rm, writeFile, readFile } from 'fs/promises';
-import { existsSync } from 'fs';
+import { existsSync, realpathSync } from 'fs';
+import { execFileSync } from 'child_process';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -142,6 +143,46 @@ describe('team api dispatch-aware messaging', () => {
     expect(requests[0]?.status).toBe('pending');
     expect(requests[0]?.message_id).toBe(data.message?.message_id);
     expect(requests[0]?.last_reason).toBe('leader_pane_missing_deferred');
+  });
+
+  it('names the repository-root mailbox by absolute path in the trigger for a leader message sent from a subdirectory', async () => {
+    const repo = join(cwd, 'repo');
+    const sub = join(repo, 'pkg');
+    await mkdir(sub, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'pipe' });
+    const repoReal = realpathSync(repo);
+    const subReal = realpathSync(sub);
+    const root = join(repoReal, '.omc', 'state', 'team', teamName);
+    await mkdir(join(root, 'tasks'), { recursive: true });
+    await mkdir(join(root, 'mailbox'), { recursive: true });
+    await mkdir(join(root, 'events'), { recursive: true });
+    await writeFile(join(root, 'config.json'), JSON.stringify({
+      instance_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      name: teamName,
+      task: 'dispatch',
+      agent_type: 'executor',
+      worker_count: 1,
+      max_workers: 20,
+      tmux_session: 'dispatch-session',
+      leader_cwd: subReal,
+      team_state_root: root,
+      workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [] }],
+      created_at: '2026-03-06T00:00:00.000Z',
+      next_task_id: 2,
+    }, null, 2));
+
+    const result = await executeTeamApiOperation('send-message', {
+      team_name: teamName,
+      from_worker: 'worker-1',
+      to_worker: 'leader-fixed',
+      body: 'ACK from a subdirectory',
+    }, subReal);
+
+    expect(result).toMatchObject({ ok: true, operation: 'send-message' });
+    const requests = await listDispatchRequests(teamName, repoReal, { kind: 'mailbox', to_worker: 'leader-fixed' });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.trigger_message).toContain(join(root, 'mailbox', 'leader-fixed.json'));
+    expect(requests[0]?.trigger_message).not.toContain(join(subReal, '.omc'));
   });
 
   it('updates delivered and notified markers on the same canonical mailbox record', async () => {
