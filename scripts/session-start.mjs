@@ -27,7 +27,6 @@ import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } f
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
-import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import {
   markStarReminderShown,
   readStarReminderState,
@@ -37,6 +36,7 @@ import {
 } from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
+import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -1138,22 +1138,32 @@ function buildSessionStartAdditionalContext(messages) {
 
   const budget = sessionStartBudgetFor(messages);
   let used = 0;
+  let omissionNoticeSelected = false;
   const selected = [];
   for (const message of ordered) {
     const separator = selected.length > 0 ? 1 : 0;
     if (used + separator + message.length > budget) {
       const remainingBudget = budget - used - separator;
+      if (indivisibleMessages.has(message)) {
+        // An untrusted-data envelope is never cut: its start without its closing marker would leave the rest unframed.
+        // It is left out whole. The omission notice takes its place once, when it fits and is counted in the budget; the
+        // loop goes on, so the lower-priority sections that still fit are kept.
+        const notice = sessionStartOmissionNotice(budget);
+        if (!omissionNoticeSelected && remainingBudget >= notice.length) {
+          selected.push(notice);
+          used += separator + notice.length;
+          omissionNoticeSelected = true;
+        }
+        continue;
+      }
       if (remainingBudget > 0) {
         // With the text cleaning switch or the memory frame on, the section is cut by whole lines (see compactBudgetedLines);
         // otherwise by characters, as it always was.
         const omission = () => compactBudgetedText(sessionStartOmissionNotice(budget), remainingBudget);
-        if (indivisibleMessages.has(message)) {
-          // An untrusted-data envelope is never cut: its start without its closing marker would leave the rest unframed.
-          // It is left out whole, with the omission notice when the notice fits.
-          const notice = sessionStartOmissionNotice(budget);
-          if (remainingBudget >= notice.length) selected.push(notice);
-        } else if (remainingBudget <= 120) selected.push(omission());
-        else if (contextText || projectMemoryFrameEnabled()) selected.push(compactBudgetedLines(message, remainingBudget) ?? compactBudgetedText(message, remainingBudget));
+        if (remainingBudget <= 120) {
+          // The notice is given once: an earlier left-out section may have given it already.
+          if (!omissionNoticeSelected) selected.push(omission());
+        } else if (contextText || projectMemoryFrameEnabled()) selected.push(compactBudgetedLines(message, remainingBudget) ?? compactBudgetedText(message, remainingBudget));
         else selected.push(compactBudgetedText(message, remainingBudget));
       }
       break;
@@ -1903,7 +1913,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
   if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
-  return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads].filter(Boolean), tree, repoMap, refreshOffNotice };
+  return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads].filter(Boolean), tree, autoMemory, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2150,11 +2160,17 @@ async function main() {
     const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'), omcRoot);
     if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);
     // After /clear: the verdict of the last premise audit, shown once (session-audit-verdict.mjs writes the pointer).
+    // The pointer is committed only after the complete block survives the final context budget (see below).
+    let auditBlock = null;
     if (data.source === 'clear') {
       try {
-        const { takeAuditPointer } = await import(pathToFileURL(join(__dirname, 'lib', 'session-audit-pointer.mjs')).href);
-        const pointer = takeAuditPointer(omcRoot);
-        if (pointer) messages.push(`<session-restore>\n\n${cleanBlock(pointer)}\n\n</session-restore>\n\n---\n`);
+        const { prepareAuditPointer } = await import(pathToFileURL(join(__dirname, 'lib', 'session-audit-pointer.mjs')).href);
+        const prepared = prepareAuditPointer(omcRoot);
+        if (prepared) {
+          const block = `<session-restore>\n\n${cleanBlock(prepared.text)}\n\n</session-restore>\n\n---\n`;
+          auditBlock = { block, commit: prepared.commit };
+          messages.push(block);
+        }
       } catch { /* advisory: a pointer that cannot be read or consumed does not cost the other session-start context */ }
     }
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
@@ -2198,6 +2214,17 @@ async function main() {
 
     // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).
+    // A /clear or /resume hands the teams of this host to the new session: SessionEnd left a marker for the host.
+    if ((data.source === 'clear' || data.source === 'resume') && sessionId) {
+      try {
+        const { rebindSessionOwnedTeamsOnTransition } = await import(
+          pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'session-end', 'index.js')).href
+        );
+        await rebindSessionOwnedTeamsOnTransition(directory, sessionId, data.source);
+      } catch {
+        // dist/ is missing or the hand-over failed: the team keeps its previous owner.
+      }
+    }
     let handoffClaim = null;
     if (data.source === 'clear' && sessionId && process.env.OMC_HANDOFF === '1') {
       try {
@@ -2695,16 +2722,23 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const { advisories: workspaceAdvisories, tree, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree, autoMemory, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
     if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     if (advisories.length > 0) {
-      const withAdvisories = [...messages, ...advisories];
-      const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
-      const restoreAbsent = !pendingRestoreMessage || !messages.includes(pendingRestoreMessage);
-      if (restoreAbsent || withAdvisoriesContext.includes(pendingRestoreMessage)) {
-        messages = withAdvisories;
-        additionalContext = withAdvisoriesContext;
+      // The blocks fitted before the advisories (restore, handoff, plan) stay whole with them. When the advisories push one of
+      // them out, the auto memory advisory (the largest) is dropped first; all advisories are dropped only when the blocks still
+      // do not fit without it.
+      const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered].filter((block) => block && messages.includes(block));
+      const fittingWith = (texts) => {
+        const candidate = [...messages, ...texts];
+        const candidateContext = buildSessionStartAdditionalContext(candidate);
+        return fittedBlocks.every((block) => candidateContext.includes(block)) ? { messages: candidate, additionalContext: candidateContext } : null;
+      };
+      const kept = fittingWith(advisories) ?? fittingWith(advisories.filter((advisory) => advisory !== autoMemory));
+      if (kept) {
+        messages = kept.messages;
+        additionalContext = kept.additionalContext;
       }
     }
 
@@ -2753,6 +2787,10 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
+    }
+    // The audit pointer is consumed only when its complete block is still present in the final context.
+    if (auditBlock && additionalContext.includes(auditBlock.block)) {
+      try { auditBlock.commit(); } catch { /* the pointer repeats next start if it cannot be marked consumed */ }
     }
 
     if (messages.length > 0 || userMessages.length > 0) {

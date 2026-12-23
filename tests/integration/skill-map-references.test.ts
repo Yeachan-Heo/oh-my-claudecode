@@ -31,6 +31,12 @@ describe('skill map references', () => {
     expect(mapBody).toContain('run `/oh-my-claudecode:session-flow` manually');
   });
 
+  it('marks the manual-only refine, api-design and string-review routes with their slash command', () => {
+    for (const name of ['refine', 'api-design', 'string-review']) {
+      expect(mapBody).toContain(`run \`/oh-my-claudecode:${name}\` manually`);
+    }
+  });
+
   it('resolves every reference to a real surface (skill, agent, or command)', () => {
     const skills = skillDirs();
     const dangling = references.filter(

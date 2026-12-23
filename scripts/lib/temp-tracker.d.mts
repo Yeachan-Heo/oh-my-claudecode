@@ -44,7 +44,6 @@ export declare function trackToolCallTempFiles(options: {
   toolInput: unknown;
   toolResponse: unknown;
   toolUseId?: string;
-  scratchpadDir?: string;
   projectDir?: string;
   now?: Date;
 }): void;
