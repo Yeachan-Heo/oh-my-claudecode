@@ -7,7 +7,6 @@
  */
 
 import { existsSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import {
   appendJsonLine,
@@ -17,6 +16,7 @@ import {
   resumeLogPath,
 } from '../../../scripts/lib/session-recover.mjs';
 import { type ProcessLookup, type RecoverCandidate, scanRecoverableSessions } from '../../features/session-recovery/scan.js';
+import { getDefaultClaudeConfigDir } from '../../utils/config-dir.js';
 import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
 
 export const RESUME_WINDOW_MS = 5 * 60_000;
@@ -78,7 +78,7 @@ function realOrResolved(path: string): string {
 
 /** Both paths are compared as written and with their links resolved: `omc launch` links the plugins folder of its config dir into the host's. */
 export function isHostPluginDir(root: string, configDir: string | null): boolean {
-  const hostPlugins = join(configDir ?? join(homedir(), '.claude'), 'plugins');
+  const hostPlugins = join(configDir ?? getDefaultClaudeConfigDir(), 'plugins');
   const within = (target: string, dir: string): boolean => target === dir || target.startsWith(`${dir}${sep}`);
   return within(resolve(root), resolve(hostPlugins)) || within(realOrResolved(root), realOrResolved(hostPlugins));
 }
