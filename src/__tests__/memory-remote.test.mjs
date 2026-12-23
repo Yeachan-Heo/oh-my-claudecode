@@ -647,7 +647,11 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     const rows = readFileSync(dropped, 'utf-8').trim().split('\n').map(line => JSON.parse(line));
     expect(rows).toHaveLength(101);
     expect(rows.filter(row => row.envelope).map(row => row.envelope.payload.tool_use_id)).toEqual(['kept-refusal']);
-    expect(rows[rows.length - 1].reason).toBe('spool_full');
+    // The rows without a body: the 499 trimmed rows (count 1..499) and this call's row (count 1, written last). The cap keeps the
+    // newest 100 of the 500, so the first of them is count 401 and the last is this call's row.
+    expect(rows[1].count).toBe(401);
+    expect(rows[99].count).toBe(499);
+    expect(rows[100]).toMatchObject({ event: 'remote_dropped', reason: 'spool_full', count: 1 });
   });
 
   it('after the pause, an accepted envelope settles the refusals held at the head of the spool, with their body and reason', async () => {
