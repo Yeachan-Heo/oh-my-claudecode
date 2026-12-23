@@ -92,7 +92,9 @@ function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): Wik
       if (fm.from === undefined || fm.to === undefined || fm.relation_type === undefined) continue;
       // A merge can make both ends one page; a page related to itself is not an edge.
       if (fm.from === fm.to) continue;
-      if (!byFilename.has(fm.from) || !byFilename.has(fm.to)) continue;
+      // A claim about a missing, withdrawn or superseded page is not a fact the graph serves.
+      const ends = [byFilename.get(fm.from), byFilename.get(fm.to)];
+      if (!ends.every(page => page !== undefined && isActivePage(page))) continue;
       const key = `${fm.from}\n${fm.to}\n${fm.relation_type}`;
       if (seen.has(key)) continue;
       seen.add(key);
