@@ -47,7 +47,7 @@ function printProviderErrorHints(codes: Array<string | undefined>): void {
 }
 
 const TEAM_HELP = `
-Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] "<task description>"
+Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] [--dry-run] "<task description>"
        omc team [N:agent-type[:role]] --task "<task description>"
        omc team status <team-name>
        omc team shutdown <team-name> [--force]
@@ -78,6 +78,9 @@ Auto-merge (v2-only):
                         Bursts of rapid worker commits coalesce to a single merge of HEAD.
                         Requires OMC_RUNTIME_V2=1. Leader branch must not be 'main' or 'master'.
                         Equivalent to OMC_TEAMS_AUTO_MERGE=1.
+
+Startup preview:
+  --dry-run            Print the startup preview as JSON (trust, roles, task assignments, future gates); starts nothing.
 
 Runtime safety:
   Instance-bound team startup and shutdown require runtime v2. Setting

@@ -55,6 +55,7 @@ import {
 import {
   trackRecordKey,
   trustLevelFor,
+  workerRoleOf,
   type TrustLevel,
 } from "./track-record.js";
 import type {
@@ -8102,19 +8103,19 @@ export function resolveTeamStartupPlan(
 
   // Team PR flow (OMC_TEAM_PR_FLOW=1): each worker publishes its own named branch as a pull request
   // against the leader branch. Auto-merge would merge those branches itself, so the two are exclusive.
-  const prFlow = process.env.OMC_TEAM_PR_FLOW === "1";
+  const prFlow = deps.env.OMC_TEAM_PR_FLOW === "1";
   if (prFlow && config.autoMerge) {
     throw new Error(
       "PR flow excludes auto-merge: unset OMC_TEAM_PR_FLOW or drop autoMerge",
     );
   }
-  if (prFlow && process.env.OMC_TEAM_RESUME_BRANCH) {
+  if (prFlow && deps.env.OMC_TEAM_RESUME_BRANCH) {
     // The PR flow guard allows pushes only to omc-team/<team>/<worker>, so a resumed branch could never publish.
     throw new Error(
       "OMC_TEAM_RESUME_BRANCH cannot be combined with OMC_TEAM_PR_FLOW=1: the worker could not push its branch",
     );
   }
-  if (config.autoMerge && process.env.OMC_TEAM_RESUME_BRANCH) {
+  if (config.autoMerge && deps.env.OMC_TEAM_RESUME_BRANCH) {
     // The merge orchestrator watches omc-team/<team>/<worker>, so a resumed branch would never be merged.
     throw new Error(
       "OMC_TEAM_RESUME_BRANCH cannot be combined with auto-merge: the orchestrator merges omc-team/<team>/<worker>, not the resumed branch",
@@ -8168,14 +8169,14 @@ export function resolveTeamStartupPlan(
   // Resolve the exact startup allocation before any side effects so preflight
   // covers only providers that can actually be launched. Explicit owners win;
   // the remaining tasks use the same role-aware allocator as startup below.
-  const startupAllocations: StartupAllocation[] = [];
+  const explicitAllocations: StartupAllocation[] = [];
   const unownedTaskIndices: number[] = [];
   for (let i = 0; i < config.tasks.length; i++) {
     const dependencies = dependencyByIndex.get(i) ?? [];
     if (dependencies.length > 0) continue;
     const owner = config.tasks[i]?.owner;
     if (typeof owner === "string" && workerNameSet.has(owner)) {
-      startupAllocations.push({
+      explicitAllocations.push({
         workerName: owner,
         taskIndex: i,
         reason: "explicit owner",
@@ -8184,24 +8185,45 @@ export function resolveTeamStartupPlan(
       unownedTaskIndices.push(i);
     }
   }
-  // Worker identity for allocation and trust: the fallback agent type and the configured role.
-  const workerIdentity = (i: number): { agentType: string; role: string } => {
-    const agentType = (agentTypes[i % agentTypes.length] ??
-      agentTypes[0] ??
-      "claude") as string;
-    return { agentType, role: config.workerRoles?.[i] ?? agentType };
-  };
-  const workerTrust = new Map<string, TrustLevel>();
-  if (deps.routing) {
+  // A worker's trust and profile are keyed by the role it is stored with (workerRoleOf): its startup
+  // task's resolved role, else the configured role, else the agent type. Allocation picks that task, so
+  // it runs with the configured roles first and once more with the roles the first allocation stores.
+  const agentTypeOf = (i: number): string =>
+    (agentTypes[i % agentTypes.length] ?? agentTypes[0] ?? "claude") as string;
+  const configuredRoles = workerNames.map((_, i) =>
+    workerRoleOf(undefined, config.workerRoles?.[i], agentTypeOf(i)),
+  );
+  const trustOf = (roles: string[]): Map<string, TrustLevel> => {
+    const trust = new Map<string, TrustLevel>();
+    if (!deps.routing) return trust;
     for (let i = 0; i < workerNames.length; i++) {
-      const { agentType, role } = workerIdentity(i);
       const completions =
-        deps.routing.trackRecord[trackRecordKey(agentType, role)]?.completions ?? 0;
-      workerTrust.set(workerNames[i]!, trustLevelFor(completions));
+        deps.routing.trackRecord[trackRecordKey(agentTypeOf(i), roles[i]!)]?.completions ?? 0;
+      trust.set(workerNames[i]!, trustLevelFor(completions));
     }
-  }
-  if (unownedTaskIndices.length > 0) {
-    const allocationTasks: TaskAllocationInput[] = unownedTaskIndices.map(
+    return trust;
+  };
+  const storedRolesOf = (startupByWorker: ReadonlyMap<string, number>): string[] =>
+    workerNames.map((workerName, i) => {
+      const taskIndex = startupByWorker.get(workerName);
+      const assignedRole =
+        taskIndex === undefined
+          ? null
+          : resolveTaskAssignment(
+              config.tasks[taskIndex]!,
+              resolvedRouting,
+              pluginCfg.team?.roleRouting as
+                | Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>>
+                | undefined,
+              agentTypeOf(i) as CliAgentType,
+            ).role;
+      return workerRoleOf(assignedRole, config.workerRoles?.[i], agentTypeOf(i));
+    });
+  const allocate = (roles: string[]) => {
+    const startupAllocations: StartupAllocation[] = [...explicitAllocations];
+    if (unownedTaskIndices.length > 0) {
+      const trust = trustOf(roles);
+      const allocationTasks: TaskAllocationInput[] = unownedTaskIndices.map(
       (idx) => ({
         id: String(idx),
         subject: config.tasks[idx].subject,
@@ -8214,15 +8236,15 @@ export function resolveTeamStartupPlan(
     );
     const allocationWorkers: WorkerAllocationInput[] = workerNames.map(
       (name, i) => {
-        const { agentType, role } = workerIdentity(i);
-        const profile = workerProfile(deps.routing, role, agentType);
-        const trust = workerTrust.get(name);
+        const agentType = agentTypeOf(i);
+        const profile = workerProfile(deps.routing, roles[i]!, agentType);
+        const workerTrust = trust.get(name);
         return {
           name,
-          role,
+          role: roles[i]!,
           currentLoad: 0,
           ...(profile ? { profile } : {}),
-          ...(trust ? { trust } : {}),
+          ...(workerTrust ? { trust: workerTrust } : {}),
         };
       },
     );
@@ -8236,16 +8258,25 @@ export function resolveTeamStartupPlan(
         reason: r.reason,
       });
     }
-  }
-  // Keep the first allocation for each worker as the initial startup task.
-  // Explicit owners are appended before allocator results, so this preserves
-  // owner priority when a worker also receives later unowned work.
-  const startupByWorker = new Map<string, number>();
-  for (const allocation of startupAllocations) {
-    if (!startupByWorker.has(allocation.workerName)) {
-      startupByWorker.set(allocation.workerName, allocation.taskIndex);
     }
+    // Keep the first allocation for each worker as the initial startup task.
+    // Explicit owners are appended before allocator results, so this preserves
+    // owner priority when a worker also receives later unowned work.
+    const startupByWorker = new Map<string, number>();
+    for (const allocation of startupAllocations) {
+      if (!startupByWorker.has(allocation.workerName)) {
+        startupByWorker.set(allocation.workerName, allocation.taskIndex);
+      }
+    }
+    return { startupAllocations, startupByWorker };
+  };
+  let allocation = allocate(configuredRoles);
+  const storedRoles = storedRolesOf(allocation.startupByWorker);
+  if (storedRoles.some((role, i) => role !== configuredRoles[i])) {
+    allocation = allocate(storedRoles);
   }
+  const { startupAllocations, startupByWorker } = allocation;
+  const workerTrust = trustOf(storedRolesOf(startupByWorker));
 
   // Validate CLIs and pin absolute binary paths for effective startup
   // assignments only. Unsupported, relative, missing, or untrusted selected
@@ -8676,12 +8707,11 @@ export async function startTeamV2(
       return {
         name: wName,
         index: i + 1,
-        role:
-          preparedLaunches.get(wName)?.role ??
-          config.workerRoles?.[i] ??
-          ((agentTypes[i % agentTypes.length] ??
-            agentTypes[0] ??
-            "claude") as string),
+        role: workerRoleOf(
+          preparedLaunches.get(wName)?.role,
+          config.workerRoles?.[i],
+          (agentTypes[i % agentTypes.length] ?? agentTypes[0] ?? "claude") as string,
+        ),
         worker_cli: preparedLaunches.get(wName)!.descriptor.provider,
         launch_descriptor: preparedLaunches.get(wName)!.descriptor,
         ...(preparedLaunches.get(wName)?.cliHome ? { cli_home: preparedLaunches.get(wName)!.cliHome } : {}),
