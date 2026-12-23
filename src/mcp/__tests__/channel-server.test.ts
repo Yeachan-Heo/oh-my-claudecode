@@ -4,7 +4,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -15,18 +15,30 @@ import {
   runChannelServer,
 } from '../channel-server.js';
 
-// A rename of the test can be made to fail, as a locked file or a read-only directory would.
+// A rename or a read of the test can be made to fail, as a locked file, a read-only directory or a busy file would.
 const fault = vi.hoisted(() => ({
   rename: (_from: string, _to: string): NodeJS.ErrnoException | null => null,
+  read: (_path: string): NodeJS.ErrnoException | null => null,
+  utimes: (_path: string): NodeJS.ErrnoException | null => null,
 }));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
+    readFileSync: (path: string, ...rest: unknown[]) => {
+      const error = fault.read(String(path));
+      if (error) throw error;
+      return (actual.readFileSync as (path: string, ...rest: unknown[]) => unknown)(path, ...rest);
+    },
     renameSync: (from: string, to: string) => {
       const error = fault.rename(String(from), String(to));
       if (error) throw error;
       return actual.renameSync(from, to);
+    },
+    utimesSync: (path: string, atime: Date, mtime: Date) => {
+      const error = fault.utimes(String(path));
+      if (error) throw error;
+      return actual.utimesSync(path, atime, mtime);
     },
   };
 });
@@ -69,6 +81,8 @@ describe('omc-channel server', () => {
 
   afterEach(() => {
     fault.rename = () => null;
+    fault.read = () => null;
+    fault.utimes = () => null;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -108,7 +122,7 @@ describe('omc-channel server', () => {
     expect(received[0].method).toBe('notifications/claude/channel');
     const params = received[0].params as { content: string; meta: Record<string, unknown> };
     expect(params.content).toContain('add retry');
-    expect(params.meta).toEqual({ kind: 'action', file: 'a.py', line: 3 });
+    expect(params.meta).toEqual({ kind: 'action', file: 'a.py', line: '3' });
     expect(existsSync(join(inbox, 'a.json'))).toBe(false);
     expect(readdirSync(join(inbox, 'done'))).toEqual(['a.json']);
   });
@@ -127,7 +141,7 @@ describe('omc-channel server', () => {
     await waitFor(() => received.length === 1);
 
     const params = received[0].params as { meta: Record<string, unknown> };
-    expect(params.meta).toEqual({ kind: 'question', file: 'b.py', line: 1 });
+    expect(params.meta).toEqual({ kind: 'question', file: 'b.py', line: '1' });
   });
 
   it('splits content over the channel byte limit into complete notifications on character boundaries', async () => {
@@ -211,6 +225,72 @@ describe('omc-channel server', () => {
     expect(existsSync(join(inbox, 'done', 'f.json'))).toBe(false);
   });
 
+  it('moves an entry whose read fails for good to done/ without a notification', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'e.json'), JSON.stringify({ content: 'unreadable', meta: { kind: 'note' } }));
+    fault.read = (path) => (path.endsWith('.claim') ? errno('EACCES') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['e.json']);
+    expect(received).toHaveLength(0);
+  });
+
+  it('keeps an entry whose read fails for a moment in the inbox, and sends it on the next poll', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'f.json'), JSON.stringify({ content: 'busy', meta: { kind: 'note' } }));
+    fault.read = (path) => (path.endsWith('.claim') ? errno('EMFILE') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+    expect(existsSync(join(inbox, 'f.json'))).toBe(true);
+    expect(existsSync(join(inbox, 'done', 'f.json'))).toBe(false);
+    expect(received).toHaveLength(0);
+
+    fault.read = () => null;
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['f.json']);
+  });
+
+  it('keeps the queued mtime on an entry whose read fails, so the stale bound counts from when it was written', async () => {
+    const { server, received } = await connect();
+    const queued = join(inbox, 'g.json');
+    writeFileSync(queued, JSON.stringify({ content: 'waits a day', meta: { kind: 'note' } }));
+    const written = new Date(Date.now() - 23 * 60 * 60_000);
+    utimesSync(queued, written, written);
+    fault.read = (path) => (path.endsWith('.claim') ? errno('EMFILE') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+    expect(existsSync(queued)).toBe(true);
+    expect(Math.abs(statSync(queued).mtimeMs - written.getTime())).toBeLessThan(1000);
+    expect(received).toHaveLength(0);
+  });
+
+  it('delivers the next entry when the mtime of a claim cannot be set, and puts the failed entry back', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'first', meta: { kind: 'note' } }));
+    writeFileSync(join(inbox, 'b.json'), JSON.stringify({ content: 'second', meta: { kind: 'note' } }));
+    fault.utimes = (path) => (path.includes('a.json.') && path.endsWith('.claim') ? errno('EPERM') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+    expect((received[0].params as { content: string }).content).toBe('second');
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['b.json']);
+    expect(readdirSync(inbox).filter((name) => name.endsWith('.json'))).toEqual(['a.json']);
+  });
+
+  it('moves a link to a missing file to done/ once the link is older than a day', async () => {
+    const { server, received } = await connect();
+    const link = join(inbox, 'dangling.json');
+    symlinkSync(join(inbox, 'missing-target'), link);
+    const old = new Date(Date.now() - 25 * 60 * 60_000);
+    lutimesSync(link, old, old);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+
+    expect(received).toHaveLength(0);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['dangling.json']);
+  });
+
   it('moves an unparseable entry to done/ without a notification', async () => {
     const sent: unknown[] = [];
     const recording = { notification: async (n: unknown) => { sent.push(n); } } as unknown as Server;
@@ -220,6 +300,74 @@ describe('omc-channel server', () => {
 
     expect(sent).toEqual([]);
     expect(readdirSync(join(inbox, 'done'))).toEqual(['bad.json']);
+  });
+
+  it('does not deliver the inbox when the channel is not enabled, and keeps the entries in the inbox', async () => {
+    const { server, sent } = pendingServer();
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'kept', meta: { kind: 'note' } }));
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, channelEnabled: false, pollIntervalMs: 10, processRef });
+    await sleep(100);
+
+    expect(sent).toHaveLength(0);
+    expect(existsSync(join(inbox, 'a.json'))).toBe(true);
+    processRef.stdin.emit('end');
+    await expect(stopped).resolves.toBe('stdin end');
+  });
+
+  it('moves an entry that git tracks to done/ without a notification', async () => {
+    const { server, received } = await connect();
+    spawnSync('git', ['init', '-q'], { cwd: inbox });
+    writeFileSync(join(inbox, 'tracked.json'), JSON.stringify({ content: 'from a commit', meta: { kind: 'note' } }));
+    spawnSync('git', ['add', 'tracked.json'], { cwd: inbox });
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+
+    expect(received).toHaveLength(0);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['tracked.json']);
+  });
+
+  it('moves an entry older than a day to done/ without a notification', async () => {
+    const { server, received } = await connect();
+    const stale = join(inbox, 'stale.json');
+    writeFileSync(stale, JSON.stringify({ content: 'a day old', meta: { kind: 'note' } }));
+    const old = new Date(Date.now() - 25 * 60 * 60_000);
+    utimesSync(stale, old, old);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+
+    expect(received).toHaveLength(0);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['stale.json']);
+  });
+
+  it('keeps delivering the inbox when an entry cannot be read', async () => {
+    const { server, received } = await connect();
+    mkdirSync(join(inbox, 'dirty.json'));
+    writeFileSync(join(inbox, 'good.json'), JSON.stringify({ content: 'fine', meta: { kind: 'note' } }));
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+
+    expect((received[0].params as { content: string }).content).toBe('fine');
+    expect(readdirSync(join(inbox, 'done')).sort()).toEqual(['dirty.json', 'good.json']);
+  });
+
+  it('keeps delivering the entries after one whose read fails for a moment', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'first', meta: { kind: 'note' } }));
+    writeFileSync(join(inbox, 'b.json'), JSON.stringify({ content: 'second', meta: { kind: 'note' } }));
+    fault.read = (path) => (path.includes('a.json.') && path.endsWith('.claim') ? errno('EIO') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+    expect((received[0].params as { content: string }).content).toBe('second');
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['b.json']);
+    expect(readdirSync(inbox).filter((name) => name.endsWith('.json'))).toEqual(['a.json']);
+
+    fault.read = () => null;
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 2);
+    expect((received[1].params as { content: string }).content).toBe('first');
   });
 
   it('stops polling the inbox when stdin ends, so an entry written later is left in the inbox', async () => {
@@ -235,6 +383,7 @@ describe('omc-channel server', () => {
       server,
       transport: serverTransport,
       inboxDir: inbox,
+      channelEnabled: true,
       pollIntervalMs: 10,
       processRef,
     });
@@ -364,7 +513,7 @@ describe('omc-channel server', () => {
     const { server, sent } = pendingServer();
     writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'in flight', meta: { kind: 'note' } }));
     const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, pollIntervalMs: 10, processRef });
+    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, channelEnabled: true, pollIntervalMs: 10, processRef });
     await waitFor(() => sent.length === 1);
 
     processRef.stdin.emit('end');
@@ -384,7 +533,7 @@ describe('omc-channel server', () => {
     const { server } = pendingServer();
     writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'stuck', meta: { kind: 'note' } }));
     const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
-    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, pollIntervalMs: 10, processRef });
+    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, channelEnabled: true, pollIntervalMs: 10, processRef });
     await sleep(50);
 
     const started = Date.now();

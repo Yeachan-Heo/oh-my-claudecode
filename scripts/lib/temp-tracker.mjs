@@ -49,6 +49,7 @@ function categoryOf(name) {
   return null;
 }
 
+// True when path lies inside dir. Both are resolved paths.
 function isInside(dir, path) {
   const rel = relative(dir, path);
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
@@ -153,9 +154,9 @@ function refreshTempFiles(stateDir) {
  * that keep a birth time (refreshTempFiles), and an Edit, MultiEdit or Write settles the mark its PreToolUse set (settleTempRewrite). Untracked
  * paths are never added here.
  */
-export function trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse, toolUseId, scratchpadDir, projectDir, now }) {
+export function trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse, toolUseId, projectDir, now }) {
   for (const filePath of tempPathsOfToolCall(toolName, toolInput, toolResponse)) {
-    trackTempFile({ stateDir, sessionId, filePath, scratchpadDir, projectDir, now });
+    trackTempFile({ stateDir, sessionId, filePath, projectDir, now });
   }
   if (toolName === 'Bash') refreshTempFiles(stateDir);
   settleTempRewrite({ stateDir, sessionId, toolName, toolInput, toolUseId });
@@ -278,7 +279,8 @@ export function writeTempTracked(file, data) {
  */
 export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, projectDir, now = new Date() }) {
   if (typeof sessionId !== 'string' || !SESSION_ID_ALLOWLIST.test(sessionId)) return false;
-  const hit = classifyTempFile(filePath, { tmpRoot, projectDir });
+  const root = realpathOr(tmpRoot ?? tmpdir());
+  const hit = classifyTempFile(filePath, { tmpRoot: root, projectDir });
   if (!hit) return false;
   const file = sessionFile(stateDir, sessionId);
   const data = readTempTracked(file);
@@ -286,11 +288,11 @@ export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, projectD
   if (tracked) {
     if (sameFile(tracked, hit) && tracked.size === hit.size && tracked.mtimeMs === hit.mtimeMs) return false;
     // The path was created again, so the row takes the identity of the file now on disk.
-    Object.assign(tracked, hit, { trackedAt: now.toISOString() });
+    Object.assign(tracked, hit, { trackedAt: now.toISOString(), tmpRoot: root });
     writeTempTracked(file, { endedAt: null, entries: data.entries });
     return true;
   }
-  data.entries.push({ ...hit, trackedAt: now.toISOString(), sessionId });
+  data.entries.push({ ...hit, trackedAt: now.toISOString(), sessionId, tmpRoot: root });
   // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
   writeTempTracked(file, { endedAt: null, entries: data.entries });
   return true;
@@ -342,8 +344,12 @@ function appendLog(stateDir, now, action, path, reason) {
   }
 }
 
-// Returns null when the entry may be deleted, or the reason it must only be dropped from tracking.
-function dropReason(entry) {
+// The reason of a row kept for a file in another temp folder: a cleaner whose TMPDIR differs does not classify that file.
+const OTHER_TEMP_ROOT = 'other temp root';
+
+// Returns null when the entry may be deleted, or the reason it must only be dropped from tracking. The state file is read back
+// without an integrity check, so the file must still be one the tracker would track now: the scope rule runs again here.
+function dropReason(entry, tmpRoot) {
   let stat;
   try {
     stat = lstatSync(entry.path);
@@ -359,7 +365,20 @@ function dropReason(entry) {
   if (stat.size !== entry.size) return 'size changed';
   if (entry.mtimeMs !== undefined && stat.mtimeMs !== entry.mtimeMs) return 'mtime changed';
   if (realpathOr(entry.path) !== entry.path) return 'path moved';
+  const hit = classifyTempFile(entry.path, { tmpRoot });
+  if (!hit || hit.path !== entry.path || hit.category !== entry.category) {
+    if (isInside(realpathOr(tmpRoot), entry.path)) return 'out of scope';
+    return trackedInOtherRoot(entry) ? OTHER_TEMP_ROOT : 'out of scope';
+  }
   return null;
+}
+
+// True when a row was tracked under another temp folder (its tmpRoot) and its file still lies there as a tracked file would.
+// A hand-written row, or one written before tmpRoot was recorded, has no tmpRoot and is refused.
+function trackedInOtherRoot(entry) {
+  if (typeof entry.tmpRoot !== 'string' || entry.tmpRoot === '') return false;
+  const hit = classifyTempFile(entry.path, { tmpRoot: entry.tmpRoot });
+  return hit !== null && hit.path === entry.path && hit.category === entry.category;
 }
 
 /**
@@ -369,7 +388,7 @@ function dropReason(entry) {
  *
  * @returns {{ deleted: string[], candidates: string[] }}
  */
-export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), dryRun = false, max = TEMP_CLEANUP_MAX_PER_RUN }) {
+export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), dryRun = false, max = TEMP_CLEANUP_MAX_PER_RUN, tmpRoot = tmpdir() }) {
   const result = { deleted: [], candidates: [] };
   let budget = max;
   for (const file of listSessionFiles(stateDir, endingSessionId)) {
@@ -384,7 +403,7 @@ export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), 
         continue;
       }
       budget -= 1;
-      const reason = dropReason(entry);
+      const reason = dropReason(entry, tmpRoot);
       if (dryRun) {
         if (reason === null) result.candidates.push(entry.path);
         keep.push(entry);
@@ -402,6 +421,10 @@ export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), 
           keep.push(entry);
           continue;
         }
+      }
+      if (reason === OTHER_TEMP_ROOT) {
+        keep.push(entry);
+        continue;
       }
       appendLog(stateDir, now, 'DROPPED', entry.path, reason);
       changed = true;

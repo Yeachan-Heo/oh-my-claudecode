@@ -13,6 +13,8 @@ export interface TempEntry {
   category: TempCategory;
   trackedAt: string;
   sessionId: string;
+  // The temp folder the file was classified under when tracked; absent on rows written before it was recorded.
+  tmpRoot?: string;
   dev?: number;
   birthtimeMs?: number;
   mtimeMs?: number;
@@ -42,7 +44,6 @@ export declare function trackToolCallTempFiles(options: {
   toolInput: unknown;
   toolResponse: unknown;
   toolUseId?: string;
-  scratchpadDir?: string;
   projectDir?: string;
   now?: Date;
 }): void;
@@ -68,6 +69,7 @@ export declare function sweepTempCleanup(options: {
   now?: Date;
   dryRun?: boolean;
   max?: number;
+  tmpRoot?: string;
 }): { deleted: string[]; candidates: string[] };
 
 export declare function forgetTempPath(options: { stateDir: string; filePath: string }): number;

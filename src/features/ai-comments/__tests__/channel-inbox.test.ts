@@ -30,7 +30,7 @@ describe('channel inbox writer', () => {
     expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
     expect(JSON.parse(readFileSync(join(dir, name), 'utf8'))).toEqual({
       content: 'add retry',
-      meta: { kind: 'action', file: 'a.py', line: 3, origin: 'uncommitted' },
+      meta: { kind: 'action', file: 'a.py', line: '3', origin: 'uncommitted' },
     });
   });
 });

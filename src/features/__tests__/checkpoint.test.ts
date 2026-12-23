@@ -188,6 +188,15 @@ describe("createCheckpoint", () => {
     expect(() => createCheckpoint(outside, "x")).toThrow(CheckpointError);
   });
 
+  it("reports the stderr git wrote when a required clean filter fails", () => {
+    const dir = makeRepo();
+    git(dir, ["config", "filter.refuse.clean", "sh -c 'echo refused-by-filter >&2; exit 1'"]);
+    git(dir, ["config", "filter.refuse.required", "true"]);
+    writeFileSync(join(dir, ".gitattributes"), "*.txt filter=refuse\n");
+
+    expect(() => createCheckpoint(dir, "filtered")).toThrow(/git add failed: .*refused-by-filter/);
+  });
+
   it("rejects empty labels", () => {
     const dir = makeRepo();
     expect(() => createCheckpoint(dir, "   ")).toThrow(CheckpointError);
