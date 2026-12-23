@@ -91,9 +91,21 @@ export function ensureWatchState(stateDir: string, pr: number): WatchState {
   return updateWatchState(stateDir, pr, (state) => state);
 }
 
-/** Registers a round before its prepare: the sequence number grows by one. */
-export function registerRound(stateDir: string, pr: number): WatchState {
-  return updateWatchState(stateDir, pr, (state) => ({ ...state, seq: state.seq + 1 }));
+/**
+ * Registers a round before its prepare: the sequence number grows by one. With the round's head, that head alone is in
+ * flight, so the gate neither resyncs it again nor starts another round for it while the round runs. A head that was in
+ * flight before is no longer waited for: the registered round replaces it, and completing that old head then fails.
+ */
+export function registerRound(stateDir: string, pr: number, head?: string): WatchState {
+  return updateWatchState(stateDir, pr, (state) => {
+    const next = { ...state, seq: state.seq + 1 };
+    if (head === undefined) return next;
+    return {
+      ...next,
+      inFlightHeads: [head],
+      deferredHeads: state.deferredHeads.filter((item) => item !== head),
+    };
+  });
 }
 
 /** One poll: decides from the PR facts whether a head needs a round. Returns the line to print, or undefined for silence. */

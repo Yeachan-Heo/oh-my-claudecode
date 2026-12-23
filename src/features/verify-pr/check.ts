@@ -5,26 +5,28 @@
  * (its digest is passed in), and it returns the exit code the publisher acts on.
  *
  * Exit 0 is returned only when every rule below holds:
- * - the context matches its digest;
+ * - the context matches its digest and names this round directory;
+ * - the first line of report.md names the context head in `Verified head`;
  * - the first line of report.md carries the verdict word that verdict.txt names;
  * - assertions.json counts are consistent and every failure has an attribution;
  * - merge-ready needs no failure; findings and blocked need a `pr` failure; a harness or environment failure forces inconclusive;
  * - boundary.json matches the host-held approval, or, for a container round, the gate holds a nonce hash and at least one
  *   exec log starts with a nonce that hashes to it. That shows only that exec ran in the gate's container; it does not tie
  *   each A/B result to an exec log;
- * - a per-commit coverage claim lists exactly the non-merge commits of base..head.
+ * - a per-commit coverage claim lists exactly the non-merge commits of base..head, and has a row for each of them.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
 export const VERDICT_WORDS = ['merge-ready', 'findings', 'blocked', 'inconclusive'] as const;
 export type RoundVerdict = (typeof VERDICT_WORDS)[number];
 const ATTRIBUTIONS = ['pr', 'harness', 'environment'] as const;
 
-/** Limits on the nonce scan: a log set larger than this is refused rather than read. */
-export const NONCE_SCAN_MAX_BYTES = 64 * 1024 * 1024;
-export const NONCE_SCAN_MAX_LINES = 20000;
+/** The nonce scan reads the first line of each log, so its cost is the number of files; a set above this is refused. */
+export const NONCE_SCAN_MAX_FILES = 10000;
+/** Bytes read from the start of a log. A nonce line is 81 bytes; a first line longer than the window is not one. */
+const FIRST_LINE_READ_BYTES = 256;
 
 export interface CheckOptions {
   contextPath: string;
@@ -73,32 +75,36 @@ function logFiles(dir: string): string[] {
   return files;
 }
 
+/** The first line of a log, read from its start; undefined when that line is longer than the read window. */
+function readFirstLine(file: string): string | undefined {
+  const fd = openSync(file, 'r');
+  try {
+    const buffer = Buffer.alloc(FIRST_LINE_READ_BYTES);
+    const read = readSync(fd, buffer, 0, FIRST_LINE_READ_BYTES, 0);
+    const end = buffer.subarray(0, read).indexOf(0x0a);
+    if (end >= 0) return buffer.subarray(0, end).toString('utf8');
+    return read < FIRST_LINE_READ_BYTES ? buffer.subarray(0, read).toString('utf8') : undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
- * Counts the nonce lines and returns how many there are; a line whose value does not hash to the gate is an error.
- * Only the first line of each log is a nonce line: exec writes it there, and a later line of that form is PR output.
+ * Counts the logs whose first line is a nonce line and checks each one against the gate; a value that does not hash to the gate is
+ * an error. Only the first line is read: exec writes the nonce line there, and a later line of that form is PR output.
  */
 function scanNonceLines(roundDir: string, nonceSha256: string, errors: string[]): number {
-  let bytes = 0;
-  let lines = 0;
+  const files = logFiles(join(roundDir, 'logs'));
+  if (files.length > NONCE_SCAN_MAX_FILES) {
+    errors.push(`logs hold more than ${NONCE_SCAN_MAX_FILES} files; nonce scan refused`);
+    return 0;
+  }
   let found = 0;
-  for (const file of logFiles(join(roundDir, 'logs'))) {
-    const text = readFileSync(file, 'utf8');
-    bytes += Buffer.byteLength(text);
-    if (bytes > NONCE_SCAN_MAX_BYTES) {
-      errors.push(`logs exceed ${NONCE_SCAN_MAX_BYTES} bytes; nonce scan refused`);
-      return found;
-    }
-    for (const [index, line] of text.split('\n').entries()) {
-      lines += 1;
-      if (lines > NONCE_SCAN_MAX_LINES) {
-        errors.push(`logs exceed ${NONCE_SCAN_MAX_LINES} lines; nonce scan refused`);
-        return found;
-      }
-      const match = index === 0 ? /^container-nonce: (\S+)$/.exec(line) : null;
-      if (!match) continue;
-      found += 1;
-      if (sha256Hex(match[1]) !== nonceSha256) errors.push(`container-nonce in ${file} does not match boundary-gate.json`);
-    }
+  for (const file of files) {
+    const match = /^container-nonce: (\S+)$/.exec(readFirstLine(file) ?? '');
+    if (!match) continue;
+    found += 1;
+    if (sha256Hex(match[1]) !== nonceSha256) errors.push(`container-nonce in ${file} does not match boundary-gate.json`);
   }
   return found;
 }
@@ -194,8 +200,13 @@ function checkCommitCoverage(roundDir: string, context: Record<string, unknown>,
   if (!claimed || canonical(claimed) !== canonical(expected)) {
     errors.push('productionCommits does not match git log --no-merges base..head');
   }
-  for (const row of mutations.rows ?? []) {
+  const rows = mutations.rows ?? [];
+  for (const row of rows) {
     if (!row.commit || !expected.includes(row.commit)) errors.push(`mutation row names a commit outside base..head: ${row.commit}`);
+  }
+  // A per-commit claim needs at least one row for every commit it lists: an empty row list proves no coverage.
+  for (const commit of expected) {
+    if (!rows.some((row) => row.commit === commit)) errors.push(`no mutation row for production commit ${commit}`);
   }
 }
 
@@ -207,6 +218,10 @@ export function checkRound(roundDir: string, options: CheckOptions): CheckResult
     return { code: 1, lines: ['verdict: unknown', 'error: context digest does not match', 'check: refused'] };
   }
   const context = JSON.parse(contextText) as Record<string, unknown>;
+  // The context is the one prepare wrote for this round; a round directory from another round is not verified by it.
+  if (typeof context.roundDir !== 'string' || resolve(context.roundDir) !== resolve(roundDir)) {
+    errors.push('context.roundDir is not this round directory');
+  }
 
   const verdictPath = join(roundDir, 'verdict.txt');
   const verdictWord = existsSync(verdictPath) ? readFileSync(verdictPath, 'utf8').trim() : '';
@@ -218,6 +233,9 @@ export function checkRound(roundDir: string, options: CheckOptions): CheckResult
   if (verdict && !firstLine.includes(`**Verdict: ${verdict}**`)) {
     errors.push('the first line of report.md must carry the verdict from verdict.txt');
   }
+  // The verified head is the commit the round checked; a report about another commit is refused.
+  const reportHead = /Verified head: `([0-9a-f]{40})`/.exec(firstLine)?.[1];
+  if (reportHead !== context.headSha) errors.push('the first line of report.md must name the context head in Verified head');
 
   const assertions = checkAssertions(roundDir, errors);
   if (verdict && assertions) {

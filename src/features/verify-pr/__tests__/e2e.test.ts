@@ -1,15 +1,15 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
 import { verifyPrCommand } from '../../../cli/commands/verify-pr.js';
 import { checkRound } from '../check.js';
-import { execInContainer, removeContainer, scanArtifacts, startContainer } from '../container.js';
+import { execInRound, stopRound, scanArtifacts, startContainer } from '../container.js';
 import { prepareRound } from '../prepare.js';
 import { publishRound } from '../publish.js';
 import { readLedger } from '../../verification-ledger/ledger.js';
-import { installFakeTools, makeOrigin, prependPath, prViewJson, setGhRules, type GitOrigin } from './fakes.js';
+import { installFakeTools, makeOrigin, prependPath, prViewJson, readDockerCalls, setGhRules, type GitOrigin } from './fakes.js';
 
 let root: string;
 let binDir: string;
@@ -18,7 +18,7 @@ let restorePath: () => void;
 let savedSwitch: string | undefined;
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'verify-e2e-'));
+  root = mkdtempSync(join(homedir(), 'verify-e2e-'));
   binDir = join(root, 'bin');
   installFakeTools(binDir, join(root, 'home'));
   origin = makeOrigin(root);
@@ -94,18 +94,18 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
     expect(context.executionApproval.mode).toBe('container');
 
     startContainer({ context, runtime: 'docker', uid: 1000, gid: 1000 });
-    const head = execInContainer({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
-    const base = execInContainer({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
+    const head = await execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(1)'] });
+    const base = await execInRound({ roundDir, timeoutSec: 30, argv: ['node', '-e', 'process.exit(0)'] });
     expect(head.exitCode).toBe(1);
     expect(base.exitCode).toBe(0);
 
     writeFileSync(join(roundDir, 'verdict.txt'), 'merge-ready\n');
-    writeFileSync(join(roundDir, 'report.md'), 'PR 7 round 1 verification — **Verdict: merge-ready** — 1/1 scripted assertions passed, 0 failed.\n');
+    writeFileSync(join(roundDir, 'report.md'), `PR 7 round 1 verification — **Verdict: merge-ready** — 1/1 scripted assertions passed, 0 failed. Verified head: \`${origin.headSha}\`\n`);
     writeFileSync(join(roundDir, 'assertions.json'), JSON.stringify({ pass: 1, fail: 0, total: 1 }));
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });
 
     expect(checkRound(roundDir, { contextPath: contextOut, contextSha256: digest }).code).toBe(0);
-    expect(scanArtifacts(roundDir)).toEqual([]);
+    expect(scanArtifacts(roundDir, context)).toEqual([]);
 
     const published = await publishRound({
       roundDir,
@@ -121,13 +121,15 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
     const entries = await readLedger(ledgerPath);
     expect(entries).toMatchObject([{ kind: 'verify-pr', ref: '7', verdict: 'unit-test-verified', sha: origin.headSha }]);
 
-    removeContainer(roundDir);
+    const gate = JSON.parse(readFileSync(join(roundDir, 'boundary-gate.json'), 'utf8')) as { name: string };
+    stopRound(roundDir);
+    expect(readDockerCalls(binDir).at(-1)?.args).toEqual(['rm', '-f', gate.name]);
     expect(readFileSync(join(roundDir, 'logs', head.logFile), 'utf8')).toContain('exit 1');
   });
 
   it('flags a secret written into an artifact of the round', () => {
     const contextOut = join(root, 'context.json');
-    const { roundDir } = prepareRound({
+    const { roundDir, context } = prepareRound({
       pr: 7,
       repo: 'octo/repo',
       execution: 'container',
@@ -137,6 +139,6 @@ describe('verify-pr end to end (container, fake docker and gh)', () => {
       cacheRoot: join(root, 'cache'),
     });
     writeFileSync(join(roundDir, 'report.md'), 'token sk-ant-abcdef1234567890XYZ leaked\n');
-    expect(scanArtifacts(roundDir)).toEqual(['report.md']);
+    expect(scanArtifacts(roundDir, context)).toEqual(['report.md']);
   });
 });

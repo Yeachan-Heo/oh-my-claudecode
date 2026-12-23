@@ -163,7 +163,7 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 159 -> 160 canonical when the manual mcp-call skill shipped as a real
     // skill directory; an addition, not an alias retirement.
-    // Raised 115 -> 116 canonical when the manual verify-pr skill shipped as a real
+    // Raised 160 -> 161 canonical when the manual verify-pr skill shipped as a real
     // skill directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(163);

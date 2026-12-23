@@ -1,9 +1,10 @@
 /**
- * Evidence for a verify-pr comment. Terminal output goes into the comment as plain text in a <details> block
- * (ANSI sequences removed). PNG files from the round's evidence/ directory are uploaded through the Contents API
- * to the assets repository and linked; without a target only their names appear.
+ * Evidence for a verify-pr comment. `publish` calls `renderEvidence`: PNG files from the round's evidence/ directory are
+ * uploaded through the Contents API to the assets repository and linked; without a target only their names appear.
+ * A file is uploaded only when it is a regular file (not a link) that starts with the PNG signature. Otherwise the
+ * whole set is refused before the first upload. Terminal output stays out of the comment.
  */
-import { readdirSync, readFileSync, existsSync } from 'node:fs';
+import { readdirSync, readFileSync, existsSync, lstatSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { readUserVerifyPrConfig } from '../../config/loader.js';
 import { assertRepo, runGh } from './gh.js';
@@ -22,21 +23,8 @@ export function resolveAssetsTarget(env: NodeJS.ProcessEnv = process.env): Asset
   return { repo: assertRepo(repo), branch };
 }
 
-const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
-
 const SAFE_PNG_NAME = /^[A-Za-z0-9._-]+\.png$/;
-const SUMMARY_ESCAPES: Record<string, string> = { '<': '&lt;', '>': '&gt;', '&': '&amp;', '@': '&#64;' };
-
-/** Terminal output as a collapsed block of plain text. The fence is longer than any backtick run in the output. */
-export function renderTerminalDetails(name: string, output: string): string {
-  const text = output.replace(ANSI, '').replace(/\n+$/, '');
-  // A loop, not Math.max(...runs): spreading one argument per run overflows the call stack on very large output.
-  let longestRun = 0;
-  for (const run of text.match(/`+/g) ?? []) longestRun = Math.max(longestRun, run.length);
-  const fence = '`'.repeat(Math.max(3, longestRun + 1));
-  const summary = name.replace(/[<>&@]/g, (char) => SUMMARY_ESCAPES[char]);
-  return `<details>\n<summary>${summary}</summary>\n\n${fence}text\n${text}\n${fence}\n</details>\n`;
-}
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 function pngFiles(roundDir: string): string[] {
   const dir = join(roundDir, 'evidence');
@@ -44,19 +32,31 @@ function pngFiles(roundDir: string): string[] {
   return readdirSync(dir).filter((name) => name.endsWith('.png')).sort();
 }
 
+/** The bytes of one evidence PNG: a regular file, not a link, that starts with the PNG signature. */
+function readPng(roundDir: string, name: string): Buffer {
+  const path = join(roundDir, 'evidence', name);
+  if (!lstatSync(path).isFile()) throw new Error(`evidence ${name} is a link or not a regular file`);
+  const bytes = readFileSync(path);
+  if (!bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) throw new Error(`evidence ${name} does not start with the PNG signature`);
+  return bytes;
+}
+
 /** Uploads one PNG to the assets branch and returns its raw URL. */
-function uploadPng(roundDir: string, pr: number, name: string, target: AssetsTarget): string {
+function uploadPng(roundDir: string, pr: number, name: string, bytes: Buffer, target: AssetsTarget): string {
   const path = `verify-pr/pr${pr}/${basename(roundDir)}/evidence/${name}`;
   const body = JSON.stringify({
     message: `verify-pr evidence ${name}`,
-    content: readFileSync(join(roundDir, 'evidence', name)).toString('base64'),
+    content: bytes.toString('base64'),
     branch: target.branch,
   });
   try {
     runGh(['api', '-X', 'PUT', `repos/${target.repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, '--input', '-'], body);
   } catch (error) {
-    // The path carries the round's own timestamp: a 422 from the contents API means this file is already on the branch.
-    if (!(error instanceof Error && /HTTP 422/.test(error.message))) throw error;
+    // The path carries the round's own timestamp, so a re-published round meets its files again. The contents API answers
+    // 422 with "sha" wasn't supplied for a path that already exists (wording as GitHub documents it; not checked against a
+    // live response). Any other failure is raised and publish refuses.
+    const exists = error instanceof Error && /HTTP 422/.test(error.message) && /"sha" wasn't supplied/.test(error.message);
+    if (!exists) throw error;
   }
   return `https://raw.githubusercontent.com/${target.repo}/${target.branch}/${path}`;
 }
@@ -70,6 +70,8 @@ export function renderEvidence(options: { roundDir: string; pr: number; target: 
   const note = skipped > 0 ? `${skipped} evidence file(s) skipped: name outside [A-Za-z0-9._-]\n` : '';
   if (names.length === 0) return note;
   if (!options.target) return `Evidence files (not uploaded, no assets repository): ${names.join(', ')}\n${note}`;
-  const lines = names.map((name) => `![${name}](${uploadPng(options.roundDir, options.pr, name, options.target as AssetsTarget)})`);
+  // Every file is read and checked before the first upload, so a refused file leaves the assets repository untouched.
+  const files = names.map((name) => ({ name, bytes: readPng(options.roundDir, name) }));
+  const lines = files.map(({ name, bytes }) => `![${name}](${uploadPng(options.roundDir, options.pr, name, bytes, options.target as AssetsTarget)})`);
   return `${lines.join('\n')}\n${note}`;
 }

@@ -6,10 +6,11 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { assertRepo, ghApiJson, runGh } from './gh.js';
-import { ensureWatchState, loadWatchState, registerRound, type WatchState } from './watch.js';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
+import { ensureWatchState, loadWatchState, registerRound, releaseWatch, type WatchState } from './watch.js';
 
 export const EXECUTION_MODES = ['container', 'vm', 'host'] as const;
 export type ExecutionMode = (typeof EXECUTION_MODES)[number];
@@ -61,8 +62,8 @@ export interface PrepareContext {
   headSha: string;
   baseSha: string;
   registrationNonce: string;
-  /** Non-merge commits of base..head, listed before any PR code runs; null when git cannot list them. */
-  productionCommits: string[] | null;
+  /** Non-merge commits of base..head, listed before any PR code runs. */
+  productionCommits: string[];
   executionApproval: Approval;
 }
 
@@ -75,6 +76,42 @@ export function roundsRoot(omcRoot: string): string {
 
 export function watchStateDir(omcRoot: string): string {
   return join(omcRoot, 'state', 'verify-pr-watch');
+}
+
+/**
+ * Consent records of host and vm rounds. They live in the user's global OMC state directory, never in a repository, so no file
+ * a PR can write (including its own `.omc`) can place one. Lookup does not depend on the working directory.
+ */
+export function consentDir(): string {
+  return getGlobalOmcStatePath('verify-pr-consent');
+}
+
+/** The record of one round, named by the hash of the real path of its directory: a symlink or a /proc/self/cwd alias names the same record. */
+export function consentPath(roundDir: string): string {
+  return join(consentDir(), `${createHash('sha256').update(realpathSync(roundDir)).digest('hex')}.json`);
+}
+
+/** What prepare approved for a host or vm round: the round, its head, its mode and the approval it rests on. */
+export interface RoundConsent {
+  schema: 1;
+  roundDir: string;
+  pr: number;
+  round: number;
+  headSha: string;
+  mode: 'host' | 'vm';
+  approval: Approval;
+}
+
+export function writeConsent(consent: RoundConsent): void {
+  mkdirSync(consentDir(), { recursive: true });
+  writeFileSync(consentPath(consent.roundDir), `${JSON.stringify(consent, null, 2)}\n`);
+}
+
+/** The consent record of a round, or undefined when prepare wrote none (container rounds have none). */
+export function readConsent(roundDir: string): RoundConsent | undefined {
+  const path = consentPath(roundDir);
+  if (!existsSync(path)) return undefined;
+  return JSON.parse(readFileSync(path, 'utf8')) as RoundConsent;
 }
 
 function utcStamp(now: Date): string {
@@ -106,7 +143,11 @@ function checkApprovalPermalink(
   // The permalink names the PR, but the comment may sit on any issue; its own issue_url must be this PR.
   if (!comment.issue_url?.endsWith(`/issues/${pr}`)) throw new Error(`approval comment is not on ${repo} PR ${pr}`);
   const marker = MARKER.exec(comment.body ?? '');
-  if (!marker) throw new Error('approval comment has no omc-verify-approval marker');
+  if (!marker) {
+    throw new Error(
+      `approval comment has no omc-verify-approval marker; expected <!-- omc-verify-approval mode=${expected.mode} head=${expected.head} round=${expected.round} nonce=${expected.nonce} -->`,
+    );
+  }
   const [, mode, head, round, nonce] = marker;
   if (mode !== expected.mode || head !== expected.head || Number(round) !== expected.round || nonce !== expected.nonce) {
     throw new Error(
@@ -127,25 +168,28 @@ function assertCloneUrl(url: string): void {
   throw new Error(`clone URL must be https://, git@ or an existing local path: ${url}`);
 }
 
-function ensureCache(cloneUrl: string, cacheDir: string, pr: number): void {
+/** Fetches the PR head and the PR's base commit. The base moves on the repository, so every round fetches it again. */
+function ensureCache(cloneUrl: string, cacheDir: string, pr: number, baseSha: string): void {
   if (!existsSync(cacheDir)) git(['clone', '--bare', '-q', '--', cloneUrl, cacheDir]);
   git(['-C', cacheDir, 'fetch', '-q', '--', cloneUrl, `+refs/pull/${pr}/head:refs/omc/pr/${pr}`]);
+  try {
+    git(['-C', cacheDir, 'fetch', '-q', '--', cloneUrl, `+${baseSha}:refs/omc/base/${pr}`]);
+  } catch {
+    throw new Error(`base commit ${baseSha} of PR ${pr} could not be fetched from ${cloneUrl}`);
+  }
 }
 
 function cloneRound(cacheDir: string, clone: string, pr: number, head: string): void {
-  git(['clone', '-q', '--no-checkout', cacheDir, clone]);
-  git(['-C', clone, 'fetch', '-q', cacheDir, `+refs/omc/pr/${pr}:refs/omc/pr/${pr}`]);
+  // The clone is PR-writable: with hardlinks its object files would be the cache's files, and a write would reach the cache.
+  git(['clone', '-q', '--no-checkout', '--no-hardlinks', cacheDir, clone]);
+  git(['-C', clone, 'fetch', '-q', cacheDir, `+refs/omc/pr/${pr}:refs/omc/pr/${pr}`, `+refs/omc/base/${pr}:refs/omc/base/${pr}`]);
   git(['-C', clone, 'checkout', '-q', '--detach', head]);
 }
 
 /** Lists base..head of the fresh clone now, so the checker never reads the clone once the PR code can write to it. */
-function productionCommits(clone: string, baseSha: string, headSha: string): string[] | null {
-  try {
-    return git(['--no-replace-objects', '-C', clone, 'log', '--no-merges', '--format=%H', `${baseSha}..${headSha}`])
-      .split('\n').filter(Boolean).sort();
-  } catch {
-    return null;
-  }
+function productionCommits(clone: string, baseSha: string, headSha: string): string[] {
+  return git(['--no-replace-objects', '-C', clone, 'log', '--no-merges', '--format=%H', `${baseSha}..${headSha}`])
+    .split('\n').filter(Boolean).sort();
 }
 
 /** Ids of every issue comment on the PR, in API order. */
@@ -190,32 +234,41 @@ export function prepareRound(options: PrepareOptions): PrepareResult {
   if (pr.state !== 'OPEN') throw new Error(`PR ${options.pr} is ${pr.state}, not OPEN`);
   // Approval is checked before any clone or write: a refused round leaves nothing behind.
   const approval = resolveApproval(options, pr.headRefOid, round, pending, repo);
-  const registered = options.watch ? registerRound(stateDir, options.pr) : undefined;
-  if (registered && registered.seq !== round) {
-    throw new Error(`watch round moved from ${round} to ${registered.seq} during prepare; run prepare again`);
+  const registered = options.watch ? registerRound(stateDir, options.pr, pr.headRefOid) : undefined;
+  try {
+    if (registered && registered.seq !== round) {
+      throw new Error(`watch round moved from ${round} to ${registered.seq} during prepare; run prepare again`);
+    }
+    const roundDir = join(roundsRoot(options.omcRoot), `pr${options.pr}-verify-${utcStamp(now)}`);
+    const cacheDir = join(options.cacheRoot, `${repo.replace('/', '__')}.git`);
+    mkdirSync(roundDir, { recursive: true });
+    mkdirSync(options.cacheRoot, { recursive: true });
+    ensureCache(cloneUrl, cacheDir, options.pr, pr.baseRefOid);
+    const clone = join(roundDir, 'clone');
+    cloneRound(cacheDir, clone, options.pr, pr.headRefOid);
+    writeFileSync(join(roundDir, 'comments-before.json'), `${JSON.stringify({ ids: commentsBefore })}\n`);
+    const context: PrepareContext = {
+      schema: 1,
+      repo,
+      pr: options.pr,
+      round,
+      roundDir,
+      headSha: pr.headRefOid,
+      baseSha: pr.baseRefOid,
+      registrationNonce: pending?.registrationNonce ?? 'none',
+      productionCommits: productionCommits(clone, pr.baseRefOid, pr.headRefOid),
+      executionApproval: approval,
+    };
+    const contextText = `${JSON.stringify(context, null, 2)}\n`;
+    writeFileSync(options.contextOut, contextText);
+    if (options.execution !== 'container') {
+      writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify(approval));
+      writeConsent({ schema: 1, roundDir: realpathSync(roundDir), pr: options.pr, round, headSha: pr.headRefOid, mode: options.execution, approval });
+    }
+    return { roundDir, context, digest: createHash('sha256').update(contextText).digest('hex') };
+  } catch (error) {
+    // The registration put this head in flight. A round that did not prepare gives it back, so the gate resyncs it.
+    if (registered) releaseWatch(stateDir, options.pr);
+    throw error;
   }
-  const roundDir = join(roundsRoot(options.omcRoot), `pr${options.pr}-verify-${utcStamp(now)}`);
-  const cacheDir = join(options.cacheRoot, `${repo.replace('/', '__')}.git`);
-  mkdirSync(roundDir, { recursive: true });
-  mkdirSync(options.cacheRoot, { recursive: true });
-  ensureCache(cloneUrl, cacheDir, options.pr);
-  const clone = join(roundDir, 'clone');
-  cloneRound(cacheDir, clone, options.pr, pr.headRefOid);
-  writeFileSync(join(roundDir, 'comments-before.json'), `${JSON.stringify({ ids: commentsBefore })}\n`);
-  const context: PrepareContext = {
-    schema: 1,
-    repo,
-    pr: options.pr,
-    round,
-    roundDir,
-    headSha: pr.headRefOid,
-    baseSha: pr.baseRefOid,
-    registrationNonce: pending?.registrationNonce ?? 'none',
-    productionCommits: productionCommits(clone, pr.baseRefOid, pr.headRefOid),
-    executionApproval: approval,
-  };
-  const contextText = `${JSON.stringify(context, null, 2)}\n`;
-  writeFileSync(options.contextOut, contextText);
-  if (options.execution !== 'container') writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify(approval));
-  return { roundDir, context, digest: createHash('sha256').update(contextText).digest('hex') };
 }

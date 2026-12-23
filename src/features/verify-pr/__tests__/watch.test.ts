@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
 import {
@@ -12,6 +12,7 @@ import {
   pollWatchGate,
   registerRound,
   releaseWatch,
+  restartWatch,
   runWatchGate,
   WATCH_FAILED_EXIT_CODE,
   WATCH_MAX_FAILURES,
@@ -20,11 +21,12 @@ import {
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
+const C = 'c'.repeat(40);
 
 let stateDir: string;
 
 beforeEach(() => {
-  stateDir = join(mkdtempSync(join(tmpdir(), 'verify-watch-')), 'state');
+  stateDir = join(mkdtempSync(join(homedir(), 'verify-watch-test-')), 'state');
 });
 
 afterEach(() => {
@@ -70,6 +72,40 @@ describe('verify-pr watch gate', () => {
     expect(pollWatchGate(stateDir, 7, open(A))).toBeUndefined();
     releaseWatch(stateDir, 7, { resetCursor: true });
     expect(pollWatchGate(stateDir, 7, open(A))).toBe(`resync ${A}`);
+  });
+
+  it('keeps a poll of a head silent after the round for that head is registered', () => {
+    ensureWatchState(stateDir, 7);
+    expect(registerRound(stateDir, 7, A).inFlightHeads).toEqual([A]);
+    expect(pollWatchGate(stateDir, 7, open(A))).toBeUndefined();
+  });
+
+  it('defers a head that moves during a registered round, then resyncs it after complete', () => {
+    registerRound(stateDir, 7, A);
+    expect(pollWatchGate(stateDir, 7, open(B))).toBeUndefined();
+    expect(loadWatchState(stateDir, 7)?.deferredHeads).toEqual([B]);
+    completeHead(stateDir, 7, A);
+    expect(pollWatchGate(stateDir, 7, open(B))).toBe(`resync ${B}`);
+  });
+
+  it('a round registered for a new head replaces the head still in flight, so the next head is printed after complete', () => {
+    ensureWatchState(stateDir, 7);
+    expect(pollWatchGate(stateDir, 7, open(A))).toBe(`resync ${A}`);
+    expect(registerRound(stateDir, 7, B).inFlightHeads).toEqual([B]);
+    completeHead(stateDir, 7, B);
+    expect(pollWatchGate(stateDir, 7, open(C))).toBe(`resync ${C}`);
+  });
+
+  it('restartWatch clears the in-flight and deferred heads and keeps the verified ones', () => {
+    registerRound(stateDir, 7, B);
+    completeHead(stateDir, 7, B);
+    registerRound(stateDir, 7, A);
+    expect(pollWatchGate(stateDir, 7, open(C))).toBeUndefined();
+    expect(loadWatchState(stateDir, 7)?.deferredHeads).toEqual([C]);
+    const restarted = restartWatch(stateDir, 7);
+    expect(restarted).toMatchObject({ inFlightHeads: [], deferredHeads: [], verifiedHeads: [B] });
+    expect(pollWatchGate(stateDir, 7, open(C))).toBe(`resync ${C}`);
+    expect(pollWatchGate(stateDir, 7, open(B))).toBeUndefined();
   });
 
   it('refuses a second gate for the same PR with exit code 3', async () => {

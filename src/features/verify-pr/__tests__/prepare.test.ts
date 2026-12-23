@@ -1,22 +1,26 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { prepareRound } from '../prepare.js';
-import { ensureWatchState, loadWatchState } from '../watch.js';
+import { completeHead, ensureWatchState, loadWatchState, pollWatchGate, releaseWatch } from '../watch.js';
 import { installFakeTools, makeOrigin, prependPath, prViewJson, setGhRules, type GhRule, type GitOrigin } from './fakes.js';
 
 let root: string;
 let binDir: string;
 let origin: GitOrigin;
 let restorePath: () => void;
+let savedOmcHome: string | undefined;
 
 const ISSUE_URL = 'https://api.github.com/repos/octo/repo/issues/7';
 const APPROVAL = 'https://github.com/octo/repo/pull/7#issuecomment-99';
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'verify-prepare-'));
+  root = mkdtempSync(join(homedir(), 'verify-prepare-'));
+  // Consent lives in the global OMC state directory, so the test points it under its own root.
+  savedOmcHome = process.env.OMC_HOME;
+  process.env.OMC_HOME = join(root, 'omc-home');
   binDir = join(root, 'bin');
   installFakeTools(binDir, join(root, 'container-home'));
   origin = makeOrigin(root);
@@ -31,6 +35,8 @@ beforeEach(() => {
 
 afterEach(() => {
   restorePath();
+  if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedOmcHome;
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -53,6 +59,13 @@ function git(cwd: string, args: string[]): string {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
+}
+
+function objectFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    return entry.isDirectory() ? objectFiles(path) : [path];
+  });
 }
 
 /** Adds a side commit and a merge of it on top of the fixture head, and points refs/pull/7/head at the merge. */
@@ -123,15 +136,34 @@ describe('verify-pr prepare', () => {
     expect(context.productionCommits).toEqual([merged.sideSha, origin.headSha].sort());
   });
 
-  it('records null, not an error, when git cannot list base..head', () => {
+  it('refuses a round whose base commit cannot be fetched, instead of recording no commit list', () => {
     setGhRules(binDir, [
       { match: 'pr view', stdout: prViewJson(origin, { baseRefOid: 'd'.repeat(40) }) },
       { match: 'api user', stdout: 'alice\n' },
       { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
       { match: 'issues/7/comments', stdout: '11\n' },
     ]);
-    const result = prepareRound(options({ trustPrHead: true }));
-    expect(result.context.productionCommits).toBeNull();
+    expect(() => prepareRound(options({ trustPrHead: true }))).toThrow(/base commit d{40} of PR 7 could not be fetched/);
+    expect(existsSync(join(root, 'context.json'))).toBe(false);
+  });
+
+  it('fetches the base again for a second round, so a base that moved after the cache was made is in the clone', () => {
+    const first = prepareRound(options({ trustPrHead: true, now: new Date('2026-12-22T10:00:00Z') }));
+    // main moves on after the cache exists; the PR head does not contain the new commit.
+    writeFileSync(join(origin.url, 'next.txt'), 'next\n');
+    git(origin.url, ['add', 'next.txt']);
+    git(origin.url, ['commit', '-q', '-m', 'next']);
+    const newBase = git(origin.url, ['rev-parse', 'HEAD']);
+    setGhRules(binDir, [
+      { match: 'pr view', stdout: prViewJson(origin, { baseRefOid: newBase }) },
+      { match: 'api user', stdout: 'alice\n' },
+      { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
+      { match: 'issues/7/comments', stdout: '11\n12\n' },
+    ]);
+    const second = prepareRound(options({ trustPrHead: true, now: new Date('2026-12-22T10:00:01Z') }));
+    expect(second.roundDir).not.toBe(first.roundDir);
+    expect(second.context.productionCommits).toEqual([origin.headSha]);
+    execFileSync('git', ['-C', join(second.roundDir, 'clone'), 'cat-file', '-e', `${newBase}^{commit}`]);
   });
 
   it('checks out the PR head in the round clone', () => {
@@ -139,6 +171,13 @@ describe('verify-pr prepare', () => {
     const clone = join(result.roundDir, 'clone');
     const head = readFileSync(join(clone, '.git', 'HEAD'), 'utf8');
     expect(head.trim()).toBe(origin.headSha);
+  });
+
+  it('copies the cache objects into the round clone, so no object file of the clone is shared with the cache', () => {
+    const result = prepareRound(options({ trustPrHead: true }));
+    const files = objectFiles(join(result.roundDir, 'clone', '.git', 'objects'));
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) expect(statSync(file).nlink).toBe(1);
   });
 
   it('snapshots the comment ids before the round', () => {
@@ -167,6 +206,20 @@ describe('verify-pr prepare', () => {
     expect(existsSync(join(root, 'omc'))).toBe(false);
   });
 
+  it('gives the head back to the gate when a watch round fails after the head was registered', () => {
+    const stateDir = join(root, 'omc', 'state', 'verify-pr-watch');
+    // The PR's base commit is one the origin does not have, so the base fetch fails after the head was registered.
+    setGhRules(binDir, [
+      { match: 'pr view', stdout: prViewJson(origin, { baseRefOid: 'd'.repeat(40) }) },
+      { match: 'api user', stdout: 'alice\n' },
+      { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
+      { match: 'issues/7/comments', stdout: '11\n12\n' },
+    ]);
+    expect(() => prepareRound(options({ watch: true, trustPrHead: true }))).toThrow(/could not be fetched/);
+    expect(loadWatchState(stateDir, 7)?.inFlightHeads).toEqual([]);
+    expect(pollWatchGate(stateDir, 7, { state: 'OPEN', headRefOid: origin.headSha })).toBe(`resync ${origin.headSha}`);
+  });
+
   it('does not consume a watch round when the approval is refused', () => {
     expect(() => prepareRound(options({ watch: true }))).toThrow(/needs an approval/);
     expect(loadWatchState(join(root, 'omc', 'state', 'verify-pr-watch'), 7)?.seq).toBe(0);
@@ -176,6 +229,27 @@ describe('verify-pr prepare', () => {
     const result = prepareRound(options({ watch: true, trustPrHead: true }));
     expect(result.context.round).toBe(1);
     expect(loadWatchState(join(root, 'omc', 'state', 'verify-pr-watch'), 7)?.seq).toBe(1);
+  });
+
+  it('marks the prepared head in flight: the gate is silent for it, and holds a new head until the round completes', () => {
+    const stateDir = join(root, 'omc', 'state', 'verify-pr-watch');
+    const next = 'b'.repeat(40);
+    prepareRound(options({ watch: true, trustPrHead: true }));
+    expect(loadWatchState(stateDir, 7)?.inFlightHeads).toEqual([origin.headSha]);
+    expect(pollWatchGate(stateDir, 7, { state: 'OPEN', headRefOid: origin.headSha })).toBeUndefined();
+    expect(pollWatchGate(stateDir, 7, { state: 'OPEN', headRefOid: next })).toBeUndefined();
+    completeHead(stateDir, 7, origin.headSha);
+    expect(pollWatchGate(stateDir, 7, { state: 'OPEN', headRefOid: next })).toBe(`resync ${next}`);
+  });
+
+  it('lets --release give back and --complete mark the head that prepare registered', () => {
+    const stateDir = join(root, 'omc', 'state', 'verify-pr-watch');
+    prepareRound(options({ watch: true, trustPrHead: true }));
+    releaseWatch(stateDir, 7);
+    expect(loadWatchState(stateDir, 7)?.inFlightHeads).toEqual([]);
+    expect(pollWatchGate(stateDir, 7, { state: 'OPEN', headRefOid: origin.headSha })).toBe(`resync ${origin.headSha}`);
+    completeHead(stateDir, 7, origin.headSha);
+    expect(loadWatchState(stateDir, 7)).toMatchObject({ inFlightHeads: [], verifiedHeads: [origin.headSha] });
   });
 
   it('accepts an approval comment that carries the marker and a writer as its author', () => {
@@ -205,9 +279,11 @@ describe('verify-pr prepare', () => {
     );
   });
 
-  it('refuses an approval comment that carries no marker', () => {
+  it('refuses an approval comment that carries no marker, and names the exact marker line it expects', () => {
     setGhRules(binDir, approvalRules('Looks good.'));
-    expect(() => prepareRound(options({ approval: APPROVAL }))).toThrow(/has no omc-verify-approval marker/);
+    expect(() => prepareRound(options({ approval: APPROVAL }))).toThrow(
+      `approval comment has no omc-verify-approval marker; expected <!-- omc-verify-approval mode=host head=${origin.headSha} round=1 nonce=none -->`,
+    );
   });
 
   it('refuses an approval comment that sits on another issue of the repository', () => {
