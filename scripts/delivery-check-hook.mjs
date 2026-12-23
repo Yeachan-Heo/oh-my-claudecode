@@ -31,7 +31,11 @@ function headMovesBeforeDelivery(command, guard) {
 function checksFor(command, cwd, guard) {
   const checks = guard.deliveryTargets(command, cwd);
   const known = new Set([...Object.values(guard.LABELS), guard.MERGE_LABEL]);
-  if ((command.includes('push') || command.includes('merge')) && guard.commandLabels(command).some((label) => !known.has(label))) {
+  const unknown = guard.commandLabels(command).filter((label) => !known.has(label));
+  // A label the parser does not know, on a text with push or merge, may be any push: it is refused as unread. An alias label (a wrapper that reads an alias
+  // the guard cannot read) is refused as an alias, whatever the words name.
+  if (unknown.includes(guard.ALIAS_LABEL)) checks.push({ stage: 'push', dir: cwd, targetUncertain: true, unread: true, alias: true });
+  else if (unknown.length > 0 && (command.includes('push') || command.includes('merge'))) {
     checks.push({ stage: 'push', dir: cwd, targetUncertain: true, unread: true });
   }
   return checks;
@@ -51,15 +55,20 @@ async function main() {
   if (!command) process.exit(0);
 
   const guard = await import('./git-guardrails.mjs');
+  const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
+  const checks = checksFor(command, cwd, guard);
+  // A call that runs an alias the check cannot read is refused whatever else it names: the push or merge behind the alias is not known.
+  if (checks.some((check) => check.alias)) {
+    refuse('the command uses a git alias that cannot be read; write the git or gh command itself, not through an alias, in its own call');
+  }
   if (headMovesBeforeDelivery(command, guard)) {
     refuse('the call changes HEAD before its push or merge; run the push or merge in a separate call, after the change');
   }
 
-  const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
   // One budget for every check of this call: the checks run one after another, so each one gets what the earlier ones left.
   const deadlineMs = Date.now() + MAX_TIMEOUT_S * 1000;
   const checked = new Set();
-  for (const { stage, dir, targetUncertain, unread } of checksFor(command, cwd, guard)) {
+  for (const { stage, dir, targetUncertain, unread } of checks) {
     if (unread) refuse(`the ${stage} cannot be read; write it as a plain command in its own call`);
     if (targetUncertain) refuse(`the directory of the ${stage} cannot be read; run it from the repository it targets`);
     const key = `${stage}\0${dir}`;
