@@ -1762,38 +1762,6 @@ A run is `claude -p --output-format stream-json --verbose --permission-mode <mod
 
 ---
 
-## Memory Layers (`mem` group)
-
-Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters.
-
-A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
-
-#### `mem_search`
-
-Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Only `transcript` rows are searched.
-
-```
-mem_search(query="ECONNREFUSED", since="7d")
-```
-
-#### `mem_timeline`
-
-Step 2 of 3. Returns the rows around one id, in time order. `before` and `after` take 0 to 10 rows each.
-
-```
-mem_timeline(id="3f9c0a1b2d", before=1, after=1)
-```
-
-#### `mem_get`
-
-Step 3 of 3. Returns up to 10 whole rows by id, each cut at 8000 bytes.
-
-```
-mem_get(ids=["3f9c0a1b2d"])
-```
-
-The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
-
 ## Secrets (opt-in group `secrets`)
 
 Secrets kept outside the conversation. The agent asks for a secret by name; the person types the value on a terminal with `omc secret set NAME`, which does not echo it. The agent gets metadata only. The group is off by default: set `OMC_ENABLE_TOOLS=secrets` to enable the tools and the `omc secret` commands, and the hook substitution. The store is `~/.omc/secrets/store.json` (or `$OMC_HOME/secrets/store.json`), mode 0600 in a 0700 directory, written atomically.
