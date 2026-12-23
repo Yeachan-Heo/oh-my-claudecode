@@ -66,13 +66,22 @@ import {
   InboundBatcher,
   resolveRoute,
   type InboundMessage,
+  type RouteMatch,
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
-import { bindMessageToAdapter, decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
+import {
+  adapterMessageKey,
+  bindMessageToAdapter,
+  decideAdapterMessage,
+  MessageDeduper,
+  recordAdapterMessage,
+  senderAllowed,
+} from "./platforms/inbound.js";
 import {
   isAdapterActivated,
   platformAdapter,
   platformAdapters,
+  type InboundDisposition,
   type InboundHandler,
   type PromptOutcome,
 } from "./platforms/registry.js";
@@ -163,6 +172,9 @@ const DAEMON_ENV_ALLOWLIST = [
   "XDG_RUNTIME_DIR",
   "XDG_DATA_HOME",
   "XDG_CONFIG_HOME",
+  // Same notify state root as `omc notify pair approve`, which resolves it from these variables.
+  "XDG_STATE_HOME",
+  "OMC_HOME",
   "CLAUDE_CONFIG_DIR",
   "SHELL",
   "NODE_ENV",
@@ -632,8 +644,52 @@ function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig
   return true;
 }
 
+/**
+ * The disposition of a message accepted into a route. Only a session route names its session: the latest registry entry
+ * of a pane may belong to an earlier session in that pane, so a pane route leaves its waiting entry to match by pane.
+ */
+export function routeDisposition(match: RouteMatch): InboundDisposition {
+  return { accepted: true, sessionId: match.route.target.session, paneId: match.paneId };
+}
+
 /** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
 const adapterDeduper = new MessageDeduper();
+
+/**
+ * Start the inbound loop of every active chat adapter that takes input. Each message is bound to its adapter and passed
+ * to `handle` (handleAdapterMessage in the daemon); a durable adapter's message goes to `store` instead, which writes it
+ * to the ingress queue. The loops run until `signal` aborts.
+ */
+export function startAdapterInbound(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  signal: AbortSignal,
+  log: (message: string) => void,
+  handle: (
+    message: InboundMessage,
+    config: ReplyListenerDaemonConfig,
+    state: ReplyListenerState,
+    rateLimiter: RateLimiter,
+  ) => Promise<InboundDisposition> = handleAdapterMessage,
+  store: InboundHandler = durableInbound(ingress),
+): void {
+  for (const adapter of platformAdapters()) {
+    if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
+    const onMessage: InboundHandler = adapter.durableInbound
+      ? (message) => store(bindMessageToAdapter(message, adapter.id))
+      : (message) =>
+          // The adapter gets the disposition back: it keeps a waiting entry only for a message a route accepted.
+          handle(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
+            log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
+            return { accepted: false };
+          });
+    adapter
+      .startInbound(onMessage, signal, log)
+      .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
+    log(`${adapter.id} adapter listener started`);
+  }
+}
 
 /**
  * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
@@ -644,14 +700,55 @@ async function handleAdapterMessage(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
-): Promise<PromptOutcome | "failed"> {
+): Promise<InboundDisposition> {
+  return (await processAdapterMessage(message, config, state, rateLimiter)).disposition;
+}
+
+/** handleAdapterMessage with the result the durable queue acts on next to the disposition the adapter gets back. */
+async function processAdapterMessage(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<AdapterActionResult> {
   const decision = decideAdapterMessage(message, {
     routes: config.routes ?? [],
     allowed: (platform, senderId) => senderAllowed(platform, senderId),
-    firstSeen: (platform, messageId) => adapterDeduper.firstSeen(`${platform}:${messageId}`),
+    firstSeen: (platform, messageId) => !adapterDeduper.pending(adapterMessageKey(platform, messageId)),
     lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
     paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
   });
+  if (decision.action === "drop" && decision.reason === "duplicate") return { prompt: "dropped", disposition: { accepted: false } };
+  // An action holds its message in flight: a copy that arrives before the action ends is a duplicate. A drop holds nothing.
+  if (decision.action !== "drop") adapterDeduper.reserve(adapterMessageKey(message.platform, message.messageId));
+  let result: AdapterActionResult;
+  try {
+    result = await actOnAdapterDecision(message, decision, config, state, rateLimiter);
+  } catch (error) {
+    recordAdapterMessage(adapterDeduper, message, "failed");
+    throw error;
+  }
+  recordAdapterMessage(adapterDeduper, message, result.prompt === "failed" ? "failed" : "handled");
+  return result;
+}
+
+/** What the action of a decided adapter message ended with: the prompt result that settles the message, and its disposition. */
+interface AdapterActionResult {
+  /** "failed" releases the message: the durable queue retries it, and a redelivery is not a duplicate. */
+  prompt: PromptOutcome | "failed";
+  disposition: InboundDisposition;
+}
+
+/** Perform the action of a decided adapter message. A failed action reports the result that releases the message. */
+async function actOnAdapterDecision(
+  message: InboundMessage,
+  decision: ReturnType<typeof decideAdapterMessage>,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<AdapterActionResult> {
+  let prompt: PromptOutcome | "failed" = "dropped";
+  let disposition: InboundDisposition = { accepted: false };
   switch (decision.action) {
     case "drop":
       log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
@@ -663,34 +760,51 @@ async function handleAdapterMessage(
           });
         }
       }
-      return "dropped";
+      break;
     case "none":
       log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
-      return "dropped";
-    case "route": {
-      const queued = routeInbound(message, config);
-      if (!queued) log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
-      return queued ? "delivered" : "failed";
-    }
+      break;
+    case "route":
+      if (!routeInbound(message, config)) {
+        log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
+        prompt = "failed";
+        break;
+      }
+      prompt = "delivered";
+      // A message the activation keeps as context is queued but not accepted: no waiting entry is made for it.
+      if (chatRouting().activation.injects(decision.match, message)) disposition = routeDisposition(decision.match);
+      break;
     case "reply": {
       const { mapping } = decision;
       if (mapping.approvalRef) {
-        const decided = handleApprovalReply(mapping.approvalRef, message.text, message.platform) !== null;
-        if (!decided) log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
-        return decided ? "delivered" : "dropped";
+        disposition = { accepted: true, sessionId: mapping.sessionId };
+        if (handleApprovalReply(mapping.approvalRef, message.text, message.platform) === null) {
+          log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
+        } else {
+          prompt = "delivered";
+        }
+        break;
       }
       if (!rateLimiter.canProceed()) {
         log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
         state.errors++;
-        return "failed";
+        prompt = "failed";
+        break;
       }
       const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
-      if (success) state.messagesInjected++;
-      else state.errors++;
+      if (success) {
+        state.messagesInjected++;
+        prompt = "delivered";
+        disposition = { accepted: true, sessionId: mapping.sessionId };
+      } else {
+        state.errors++;
+        prompt = "failed";
+      }
       writeDaemonState(state);
-      return success ? "delivered" : "failed";
+      break;
     }
   }
+  return { prompt, disposition };
 }
 
 const ROUTE_PLATFORM_LABEL: Record<string, string> = {
@@ -1378,7 +1492,7 @@ async function drainAdapterInbound(
 ): Promise<boolean> {
   const adapter = platformAdapter(message.platform);
   if (adapter?.beforePrompt && !(await adapter.beforePrompt(message))) return true;
-  const outcome = await handleAdapterMessage(message, config, state, rateLimiter);
+  const { prompt: outcome } = await processAdapterMessage(message, config, state, rateLimiter);
   if (outcome === "failed") return false;
   if (adapter?.onPromptSettled) {
     try {
@@ -2398,25 +2512,7 @@ async function pollLoop(): Promise<void> {
 
   // Chat adapters that take input (platforms/): each runs until shutdown.
   const adapterAbort = new AbortController();
-  const storeInbound = durableInbound(ingress);
-  for (const adapter of platformAdapters()) {
-    if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
-    const onMessage: InboundHandler = adapter.durableInbound
-      ? (message) => storeInbound(bindMessageToAdapter(message, adapter.id))
-      : (message) => {
-          handleAdapterMessage(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
-            log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
-          });
-        };
-    adapter
-      .startInbound(
-        onMessage,
-        adapterAbort.signal,
-        log,
-      )
-      .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
-    log(`${adapter.id} adapter listener started`);
-  }
+  startAdapterInbound(config, state, rateLimiter, adapterAbort.signal, log);
 
   // Graceful shutdown handlers
   const shutdown = () => {

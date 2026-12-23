@@ -50,6 +50,18 @@ function eventStream(events: unknown[]): Response {
   return new Response(body, { status: 200 });
 }
 
+/** The bytes of one stream, delivered in reads that end at the given offsets. */
+function chunkedStream(bytes: Uint8Array, cuts: number[]): Response {
+  const edges = [0, ...cuts, bytes.length];
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let i = 0; i + 1 < edges.length; i++) controller.enqueue(bytes.slice(edges[i], edges[i + 1]));
+      controller.close();
+    },
+  });
+  return new Response(body, { status: 200 });
+}
+
 function directMessage(sourceNumber: string, timestamp: number, message: string, extra: Record<string, unknown> = {}) {
   return {
     envelope: { sourceNumber, timestamp, dataMessage: { timestamp, message, ...extra } },
@@ -237,6 +249,63 @@ describe("signal inbound", () => {
       },
     });
     expect(received).toEqual([{ text: "note to self", senderId: ACCOUNT }]);
+  });
+
+  it("reassembles an event cut across reads, inside a line and inside a multi-byte character", async () => {
+    const controller = new AbortController();
+    const received: string[] = [];
+    const event = JSON.stringify(directMessage(OTHER, 1820, "héllo ✓"));
+    const bytes = new TextEncoder().encode(`: keepalive\nevent: receive\ndata: ${event}\n\n`);
+    // The first byte of the check mark (E2 9C 93): the second cut leaves the character split between two reads.
+    const mark = bytes.indexOf(0xe2);
+    expect(mark).toBeGreaterThan(0);
+    const fetchImpl = vi.fn(async () => chunkedStream(bytes, [10, mark + 1, mark + 2]));
+    await runSignalInbound({
+      settings,
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      sentFile: tempSentFile(),
+      onMessage: (message) => {
+        received.push(message.text);
+        controller.abort();
+      },
+    });
+    expect(received).toEqual(["héllo ✓"]);
+  });
+
+  it("logs a message whose envelope has no sender number instead of dropping it silently", async () => {
+    const controller = new AbortController();
+    const logs: string[] = [];
+    const received: string[] = [];
+    const withoutNumber = {
+      envelope: { sourceUuid: "3f2c9a", timestamp: 1830, dataMessage: { timestamp: 1830, message: "hi" } },
+      account: ACCOUNT,
+    };
+    const fetchImpl = vi.fn(async () => eventStream([withoutNumber]));
+    await runSignalInbound({
+      settings,
+      signal: controller.signal,
+      log: (message) => {
+        logs.push(message);
+      },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => controller.abort(),
+      sentFile: tempSentFile(),
+      onMessage: (message) => {
+        received.push(message.text);
+      },
+    });
+    expect(received).toEqual([]);
+    expect(logs.filter((line) => line.includes("sender number"))).toHaveLength(1);
+  });
+
+  it("outside self-chat, a note to self is not a message, while a direct message from the owner is", () => {
+    const sentFile = tempSentFile();
+    expect(signalMessageFromEvent(JSON.stringify(noteToSelf(9001, "note")), settings, 9000, sentFile)).toBeNull();
+    expect(signalMessageFromEvent(JSON.stringify(noteToSelf(9002, "note", OTHER)), settings, 9000, sentFile)).toBeNull();
+    expect(signalMessageFromEvent(JSON.stringify(directMessage(OWNER, 9003, "dm")), settings, 9000, sentFile)?.text).toBe("dm");
   });
 
   it("an echo of a send made by another module instance is not injected back", async () => {

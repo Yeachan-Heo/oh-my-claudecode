@@ -506,9 +506,10 @@ describe("reply-listener", () => {
       const successBlocks = source.match(successPattern);
       expect(successBlocks).not.toBeNull();
       expect("if (success) { if (x) { y(); } state.messagesInjected++; } else { z(); }".match(successPattern)).toHaveLength(1);
-      // one for Discord, one for Telegram, one for Slack inline, one for processSlackSocketMessage, and one for a
-      // routed chat message, which gets no confirmation message (see deliverRoutedMessages)
-      expect(successBlocks!.length).toBe(5);
+      // Six matches: the reply case of the inbound handler (a failed injection there sends no confirmation), a routed
+      // chat message, which gets no confirmation either (see deliverRoutedMessages), Discord, Telegram, Slack inline and
+      // processSlackSocketMessage
+      expect(successBlocks!.length).toBe(6);
     });
   });
 

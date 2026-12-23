@@ -19,7 +19,10 @@ const PLATFORM = "simplex";
 const SIMPLEX_WS_URL = "ws://127.0.0.1:5225";
 /** Reconnect pauses after a failed connection, in milliseconds; the last value repeats. */
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
-const SEND_TIMEOUT_MS = 15000;
+/** One limit for a send: opening the socket and every confirmation. The dispatcher gives all platforms 15 s together. */
+const SEND_TIMEOUT_MS = 10_000;
+const NO_WEBSOCKET =
+  "WebSocket not available: SimpleX needs Node 22+, or Node 20.10+ started with --experimental-websocket";
 const NUMERIC_ID = /^\d+$/;
 
 export interface SimplexSettings {
@@ -56,15 +59,26 @@ function parseFrame(raw: string): Record<string, unknown> {
   }
 }
 
-function openSocket(): Promise<WebSocket> {
-  if (typeof WebSocket === "undefined") {
-    return Promise.reject(new Error("WebSocket not available (requires Node 20.10+)"));
-  }
+/** Opens the daemon connection; it rejects when the signal aborts first, so no open waits without a limit. */
+function openSocket(signal: AbortSignal): Promise<WebSocket> {
+  if (typeof WebSocket === "undefined") return Promise.reject(new Error(NO_WEBSOCKET));
   return new Promise((resolveOpen, reject) => {
     const socket = new WebSocket(SIMPLEX_WS_URL);
-    socket.addEventListener("open", () => resolveOpen(socket), { once: true });
-    socket.addEventListener("error", () => reject(new Error("cannot reach the SimpleX daemon")), { once: true });
-    socket.addEventListener("close", () => reject(new Error("the SimpleX daemon closed the connection")), { once: true });
+    const settle = (result: WebSocket | Error): void => {
+      signal.removeEventListener("abort", onAbort);
+      if (result instanceof Error) reject(result);
+      else resolveOpen(result);
+    };
+    const onAbort = (): void => {
+      settle(new Error("the SimpleX daemon did not open the connection in time"));
+      socket.close();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    socket.addEventListener("open", () => settle(socket), { once: true });
+    socket.addEventListener("error", () => settle(new Error("cannot reach the SimpleX daemon")), { once: true });
+    socket.addEventListener("close", () => settle(new Error("the SimpleX daemon closed the connection")), {
+      once: true,
+    });
   });
 }
 
@@ -117,6 +131,11 @@ function sourceOf(item: Record<string, unknown>, settings: SimplexSettings): Sou
     return { chat: `group:${groupId}`, senderId: memberId, sender: memberId };
   }
   return undefined;
+}
+
+/** The key of a chat item: the form an inbound message names it by, and a send reply reports it in. */
+function itemKey(chat: string, itemId: string | number): string {
+  return `${chat}:${String(itemId)}`;
 }
 
 function fileSourcePath(block: Record<string, unknown>): string | undefined {
@@ -175,12 +194,15 @@ async function handleChatItem(item: Record<string, unknown>, ctx: FrameContext, 
   const caption = typeof msgContent.text === "string" ? msgContent.text : "";
   const text = [caption, path].filter((part): part is string => part !== undefined && part !== "").join(" ");
   if (text === "") return;
+  const quoted = record(wrapper.quotedItem).itemId;
   const message: InboundMessage = {
     platform: PLATFORM,
     chat: source.chat,
     senderId: source.senderId,
     sender: source.sender,
-    messageId: `${source.chat}:${String(itemId)}`,
+    messageId: itemKey(source.chat, itemId),
+    // A reply that quotes a delivered message names the item that the send reply registered as its messageId.
+    replyTo: typeof quoted === "number" || typeof quoted === "string" ? itemKey(source.chat, quoted) : undefined,
     text,
   };
   ctx.onMessage(message);
@@ -256,6 +278,10 @@ export interface SimplexInboundOptions {
 /** Keep one connection to the daemon open until the signal aborts, reconnecting with a backoff after a failure. */
 export async function runSimplexInbound(options: SimplexInboundOptions): Promise<void> {
   const { settings, onMessage, signal, log } = options;
+  if (typeof WebSocket === "undefined") {
+    log(`ERROR: ${NO_WEBSOCKET}; SimpleX input is not started`);
+    return;
+  }
   const sleep = options.sleep ?? delay;
   // Loaded here, not at the top: inbound.ts imports the registry, which imports this module.
   const { senderAllowed } = await import("./inbound.js");
@@ -265,7 +291,7 @@ export async function runSimplexInbound(options: SimplexInboundOptions): Promise
   while (!signal.aborted) {
     let socket: WebSocket;
     try {
-      socket = await openSocket();
+      socket = await openSocket(signal);
     } catch (error) {
       if (signal.aborted) return;
       log(`WARN: SimpleX connect failed: ${String(error)}`);
@@ -288,18 +314,27 @@ function sendCommand(contactId: string, text: string): string {
   return `/_send @${contactId} json ${JSON.stringify([{ msgContent: { type: "text", text } }])}`;
 }
 
+/** The item id of the first chat item a send reply reports: newChatItems carries a list, newChatItem one item. */
+function repliedItemId(resp: Record<string, unknown>): string | undefined {
+  const first =
+    resp.type === "newChatItem" ? resp.chatItem : Array.isArray(resp.chatItems) ? resp.chatItems[0] : undefined;
+  const itemId = record(record(record(first).chatItem).meta).itemId;
+  return typeof itemId === "number" || typeof itemId === "string" ? String(itemId) : undefined;
+}
+
 /**
- * Resolves when the daemon answers the command with newChatItems; rejects when it answers with an error type (the same
- * corrId carries a refused command) and after SEND_TIMEOUT_MS.
+ * Resolves with the item id of the daemon's answer to the command (newChatItems or newChatItem); rejects when it answers
+ * with an error type (the same corrId carries a refused command) and when the signal aborts first.
  */
-function awaitReply(socket: WebSocket, corrId: string): Promise<void> {
+function awaitReply(socket: WebSocket, corrId: string, signal: AbortSignal): Promise<string | undefined> {
   return new Promise((resolveReply, reject) => {
-    const finish = (error?: Error): void => {
-      clearTimeout(timer);
+    const finish = (error?: Error, itemId?: string): void => {
       socket.removeEventListener("message", onMessage);
+      signal.removeEventListener("abort", onAbort);
       if (error) reject(error);
-      else resolveReply();
+      else resolveReply(itemId);
     };
+    const onAbort = (): void => finish(new Error("the SimpleX daemon did not reply in time"));
     const onMessage = (event: MessageEvent): void => {
       const frame = parseFrame(String(event.data));
       if (frame.corrId !== corrId) return;
@@ -309,15 +344,18 @@ function awaitReply(socket: WebSocket, corrId: string): Promise<void> {
       if (type === "chatCmdError" || type === "chatError") {
         finish(new Error(`the SimpleX daemon refused the message (${type})`));
       } else if (type === "newChatItems" || type === "newChatItem") {
-        finish();
+        finish(undefined, repliedItemId(resp));
       }
     };
-    const timer = setTimeout(() => finish(new Error("the SimpleX daemon did not reply")), SEND_TIMEOUT_MS);
+    signal.addEventListener("abort", onAbort, { once: true });
     socket.addEventListener("message", onMessage);
   });
 }
 
-/** Send the text to each numeric contactId in OMC_SIMPLEX_ALLOWED_USERS; stops at the first failed send. */
+/**
+ * Send the text to each numeric contactId in OMC_SIMPLEX_ALLOWED_USERS; stops at the first failed send. The whole send
+ * shares SEND_TIMEOUT_MS. The messageId is the first contact's item, in the form an inbound reply quotes.
+ */
 export async function sendSimplex(
   payload: NotificationPayload,
   env: NodeJS.ProcessEnv = process.env,
@@ -325,23 +363,24 @@ export async function sendSimplex(
   const fail = (error: string): NotificationResult => ({ platform: PLATFORM, success: false, error });
   const contacts = commaList(env.OMC_SIMPLEX_ALLOWED_USERS).filter((id) => NUMERIC_ID.test(id));
   if (contacts.length === 0) return fail("OMC_SIMPLEX_ALLOWED_USERS lists no numeric contactId");
-  let socket: WebSocket;
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), SEND_TIMEOUT_MS);
+  let socket: WebSocket | undefined;
   try {
-    socket = await openSocket();
-  } catch (error) {
-    return fail(`SimpleX send failed: ${String(error)}`);
-  }
-  try {
+    socket = await openSocket(deadline.signal);
+    let messageId: string | undefined;
     for (const contactId of contacts) {
       const corrId = nextCorrId();
       socket.send(JSON.stringify({ corrId, cmd: sendCommand(contactId, payload.message) }));
-      await awaitReply(socket, corrId);
+      const itemId = await awaitReply(socket, corrId, deadline.signal);
+      if (messageId === undefined && itemId !== undefined) messageId = itemKey(contactId, itemId);
     }
-    return { platform: PLATFORM, success: true };
+    return { platform: PLATFORM, success: true, messageId };
   } catch (error) {
     return fail(`SimpleX send failed: ${String(error)}`);
   } finally {
-    socket.close();
+    clearTimeout(timer);
+    socket?.close();
   }
 }
 
