@@ -538,8 +538,9 @@ describe('omc mcp servers, tools and call', () => {
       expect(printedOutput()).toContain('Warning: skipped plugin bad@market');
     });
 
-    it('lists the local servers of a linked worktree of a bare repository, which has no main checkout above it', async () => {
-      const linked = join(root, 'bare.git', 'worktrees', 'wt');
+    it('lists the local servers of a linked worktree of a bare repository under the bare repository, not under the worktree', async () => {
+      const bare = join(root, 'bare.git');
+      const linked = join(bare, 'worktrees', 'wt');
       mkdirSync(linked, { recursive: true });
       writeFileSync(join(linked, 'commondir'), '../..\n');
       const worktree = join(root, 'wt');
@@ -548,7 +549,7 @@ describe('omc mcp servers, tools and call', () => {
       process.chdir(worktree);
       writeFileSync(join(root, 'claude.json'), JSON.stringify({
         mcpServers: { stub: STUB_ENTRY },
-        projects: { [root]: { mcpServers: {} }, [worktree]: { mcpServers: { here: STUB_ENTRY } } },
+        projects: { [bare]: { mcpServers: { here: STUB_ENTRY } }, [worktree]: { mcpServers: { wrong: STUB_ENTRY } } },
       }));
 
       expect(await run(['servers', '--json'])).toBe(0);
@@ -556,6 +557,55 @@ describe('omc mcp servers, tools and call', () => {
         { name: 'stub', source: 'user', transport: 'stdio' },
         { name: 'here', source: 'local', transport: 'stdio' },
       ]);
+    });
+
+    it('turns off a server of a linked worktree of a bare repository that the bare repository lists in disabledMcpServers', async () => {
+      const bare = join(root, 'bare.git');
+      const linked = join(bare, 'worktrees', 'wt');
+      mkdirSync(linked, { recursive: true });
+      writeFileSync(join(linked, 'commondir'), '../..\n');
+      const worktree = join(root, 'wt');
+      mkdirSync(worktree);
+      writeFileSync(join(worktree, '.git'), `gitdir: ${linked}\n`);
+      process.chdir(worktree);
+      writeFileSync(join(root, 'claude.json'), JSON.stringify({
+        mcpServers: { stub: STUB_ENTRY },
+        projects: {
+          [bare]: { mcpServers: { here: STUB_ENTRY }, disabledMcpServers: ['here'] },
+          [worktree]: { disabledMcpServers: ['stub'] },
+        },
+      }));
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'here', source: 'local', transport: 'stdio', disabled: true },
+      ]);
+      expect(await run(['call', 'here', 'echo', 'text=x'])).toBe(2);
+      expect(await run(['call', 'stub', 'echo', 'text=ok', '--json'])).toBe(0);
+    });
+
+    it('turns every server off, and starts no plugin, while the repository of the directory cannot be read', async () => {
+      // The commondir of the linked worktree is a directory, so reading it fails and the repository is unknown.
+      const linked = join(root, 'shared.git', 'worktrees', 'wt');
+      mkdirSync(join(linked, 'commondir'), { recursive: true });
+      const worktree = join(root, 'wt');
+      mkdirSync(worktree);
+      writeFileSync(join(worktree, '.git'), `gitdir: ${linked}\n`);
+      process.chdir(worktree);
+      writeFileSync(join(worktree, '.mcp.json'), JSON.stringify({ mcpServers: { proj: STUB_ENTRY } }));
+      const plugin = join(root, 'plugin-unknown-repo');
+      mkdirSync(plugin);
+      writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({ mcpServers: { pluginOne: STUB_ENTRY } }));
+      writePluginRegistry({ 'pkg@market': [{ scope: 'user', installPath: plugin }] }, { 'pkg@market': true });
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio', disabled: true },
+        { name: 'proj', source: 'project', transport: 'stdio', disabled: true },
+      ]);
+      expect(printedOutput()).toContain('cannot read the repository');
+      expect(await run(['call', 'stub', 'echo', 'text=x'])).toBe(2);
     });
 
     it('refuses a project server that the user rejected, even with --allow-project-servers', async () => {
@@ -569,6 +619,48 @@ describe('omc mcp servers, tools and call', () => {
         { name: 'proj', source: 'project', transport: 'stdio', disabled: true },
       ]);
       expect(await run(['call', 'proj', 'echo', 'text=x', '--allow-project-servers'])).toBe(2);
+    });
+
+    it('refuses a project server the user rejected under a name that differs only in characters outside a-z, 0-9, underscore and hyphen', async () => {
+      writeFileSync(join(projectDir, '.mcp.json'), JSON.stringify({ mcpServers: { 'my.server': STUB_ENTRY } }));
+      writePluginRegistry({}, {});
+      writeFileSync(join(root, 'claude-config', 'settings.json'), JSON.stringify({ disabledMcpjsonServers: ['my_server'] }));
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'my.server', source: 'project', transport: 'stdio', disabled: true },
+      ]);
+      expect(await run(['call', 'my.server', 'echo', 'text=x', '--allow-project-servers'])).toBe(2);
+    });
+
+    it('reads a blank settings file as a missing one, so the plugins and project servers still load', async () => {
+      writeFileSync(join(projectDir, '.mcp.json'), JSON.stringify({ mcpServers: { proj: STUB_ENTRY } }));
+      const plugin = join(root, 'plugin-blank-settings');
+      mkdirSync(plugin);
+      writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({ mcpServers: { stubby: STUB_ENTRY } }));
+      writePluginRegistry({ 'pkg@market': [{ scope: 'user', installPath: plugin }] }, { 'pkg@market': true });
+      mkdirSync(join(projectDir, '.claude'));
+      writeFileSync(join(projectDir, '.claude', 'settings.local.json'), ' \n');
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'proj', source: 'project', transport: 'stdio' },
+        { name: 'plugin:pkg:stubby', source: 'plugin', transport: 'stdio' },
+      ]);
+      expect(printedOutput()).not.toContain('Cannot read MCP config');
+    });
+
+    it('refuses a url with a user name or password, and prints neither the token nor the address', async () => {
+      writeUserConfig({ secret: { url: 'http://user:tok-secret@127.0.0.1:1/mcp' } });
+
+      expect(await run(['tools', 'secret'])).toBe(2);
+      expect(await run(['call', 'secret', 'echo'])).toBe(2);
+      expect(await run(['tools', 'adhoc', '--url', 'http://user@127.0.0.1:1/mcp'])).toBe(2);
+      expect(printedOutput()).toContain('user name or password');
+      expect(printedOutput()).not.toContain('tok-secret');
+      expect(printedOutput()).not.toContain('127.0.0.1:1');
     });
 
     it('prints no secret value from any source, in text or JSON', async () => {

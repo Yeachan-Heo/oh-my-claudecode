@@ -58,7 +58,7 @@ interface ServerTarget {
 
 interface ConfiguredServer extends ServerTarget {
   source: 'user' | 'project' | 'local' | 'plugin';
-  /** Turned off for this project: listed in disabledMcpServers, rejected in disabledMcpjsonServers, or a project server while a settings file cannot be read. tools and call refuse it. */
+  /** Turned off for this project: listed in disabledMcpServers, rejected in disabledMcpjsonServers, a project server while a settings file cannot be read, or any server while the repository cannot be read. tools and call refuse it. */
   disabled: boolean;
 }
 
@@ -95,10 +95,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Reads a JSON file; a missing file is undefined. A UTF-8 byte order mark, which Windows editors write, is dropped. The parser's message is left out: it can quote a fragment of the file, and the file holds secrets. */
-function readJsonFile(path: string): unknown {
+/** Reads a JSON file; a missing file is undefined. A UTF-8 byte order mark, which Windows editors write, is dropped. With blankIsMissing, a file that holds only whitespace is undefined too. The parser's message is left out: it can quote a fragment of the file, and the file holds secrets. */
+function readJsonFile(path: string, options: { blankIsMissing?: boolean } = {}): unknown {
   if (!existsSync(path)) return undefined;
   const text = readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
+  if (options.blankIsMissing && text.trim() === '') return undefined;
   try {
     return JSON.parse(text);
   } catch {
@@ -140,7 +141,7 @@ function normalizeKey(path: string): string {
   return path.replace(/\\/g, '/');
 }
 
-/** The root of the repository that holds a directory: the directory whose .git is a directory, or for a linked worktree (whose .git is a file) its main checkout. Undefined outside a repository. */
+/** The root of the repository that holds a directory: the directory whose .git is a directory, or for a linked worktree (whose .git is a file) its main checkout, or for a worktree of a bare repository the bare repository's directory. Undefined outside a repository. Throws when a file that names the root cannot be read. */
 function repositoryRootOf(projectDir: string): string | undefined {
   let root = projectDir;
   while (!existsSync(join(root, '.git'))) {
@@ -149,15 +150,10 @@ function repositoryRootOf(projectDir: string): string | undefined {
     root = parent;
   }
   const marker = join(root, '.git');
-  try {
-    return statSync(marker).isDirectory() ? root : mainCheckoutOf(root, marker);
-  } catch (error) {
-    warn(`cannot read the repository of ${projectDir}: ${errorMessage(error)}`);
-    return undefined;
-  }
+  return statSync(marker).isDirectory() ? root : mainCheckoutOf(root, marker);
 }
 
-/** A linked worktree's .git file reads "gitdir: <dir>"; that dir's commondir names the shared .git directory, whose parent is the main checkout. A submodule, and a worktree of a bare repository, have no main checkout above their shared directory and stay their own root. */
+/** A linked worktree's .git file reads "gitdir: <dir>"; that dir's commondir names the shared directory. A shared directory named .git gives its parent, the main checkout. Any other shared directory (a bare repository) is the root itself, as Claude Code keys the config of its worktrees. A submodule has no commondir and stays its own root. */
 function mainCheckoutOf(worktreeRoot: string, marker: string): string {
   const gitdir = /^gitdir:[ \t]*(.+?)\s*$/m.exec(readFileSync(marker, 'utf8'))?.[1];
   if (gitdir === undefined) return worktreeRoot;
@@ -165,19 +161,30 @@ function mainCheckoutOf(worktreeRoot: string, marker: string): string {
   const commondir = join(linkedDir, 'commondir');
   if (!existsSync(commondir)) return worktreeRoot;
   const shared = resolve(linkedDir, readFileSync(commondir, 'utf8').trim());
-  return basename(shared) === '.git' ? dirname(shared) : worktreeRoot;
+  return basename(shared) === '.git' ? dirname(shared) : shared;
 }
 
-/** The keys under which Claude Code keeps the config of a directory: the root of its repository (the main checkout for a linked worktree), then the directory itself. */
-function projectKeys(projectDir: string): string[] {
-  const root = repositoryRootOf(projectDir);
-  return root === undefined || root === projectDir ? [projectDir] : [root, projectDir];
+/** Where Claude Code keeps the config of a directory: the root of its repository (undefined outside one) and the keys that config is stored under, the root first, then the directory itself. Undefined when the repository cannot be read: it warns, since what the repository holds is then unknown. */
+interface ProjectScope {
+  root: string | undefined;
+  keys: string[];
+}
+
+function projectScopeOf(projectDir: string): ProjectScope | undefined {
+  let root: string | undefined;
+  try {
+    root = repositoryRootOf(projectDir);
+  } catch (error) {
+    warn(`cannot read the repository of ${projectDir}: ${errorMessage(error)}`);
+    return undefined;
+  }
+  return { root, keys: root === undefined || root === projectDir ? [projectDir] : [root, projectDir] };
 }
 
 /** A field of this project's entry in the Claude config (projects[<key>]), from the first of the project's keys that stores it. */
-function projectSettingOf(parsed: unknown, projectDir: string, field: string): unknown {
+function projectSettingOf(parsed: unknown, keys: string[], field: string): unknown {
   const projects = isRecord(parsed) && isRecord(parsed.projects) ? parsed.projects : {};
-  for (const key of projectKeys(projectDir)) {
+  for (const key of keys) {
     const stored = Object.entries(projects).find(([path]) => normalizeKey(path) === normalizeKey(key))?.[1];
     if (isRecord(stored) && stored[field] !== undefined) return stored[field];
   }
@@ -185,14 +192,14 @@ function projectSettingOf(parsed: unknown, projectDir: string, field: string): u
 }
 
 /** Local-scope servers: the mcpServers of this project in the Claude config. */
-function localServersOf(parsed: unknown, projectDir: string): Record<string, ServerEntry> {
-  const stored = projectSettingOf(parsed, projectDir, 'mcpServers');
+function localServersOf(parsed: unknown, keys: string[]): Record<string, ServerEntry> {
+  const stored = projectSettingOf(parsed, keys, 'mcpServers');
   return isRecord(stored) ? (stored as Record<string, ServerEntry>) : {};
 }
 
 /** The servers the user turned off with /mcp for this project (disabledMcpServers). */
-function disabledServersOf(parsed: unknown, projectDir: string): Set<string> {
-  const stored = projectSettingOf(parsed, projectDir, 'disabledMcpServers');
+function disabledServersOf(parsed: unknown, keys: string[]): Set<string> {
+  const stored = projectSettingOf(parsed, keys, 'disabledMcpServers');
   return new Set(Array.isArray(stored) ? stored.filter((name): name is string => typeof name === 'string') : []);
 }
 
@@ -221,20 +228,20 @@ function rootLocalApplies(root: string): boolean {
 }
 
 /** The files that hold this project's local settings. Claude Code keeps them at the repository root when it started in a subdirectory of one. A file that an earlier version left in the working directory is read too, and the root file wins over it. */
-function localSettingsPaths(projectDir: string): string[] {
+function localSettingsPaths(projectDir: string, root: string | undefined): string[] {
   const paths = [join(projectDir, '.claude', 'settings.local.json')];
-  const root = repositoryRootOf(projectDir);
   if (root !== undefined && root !== projectDir && rootLocalApplies(root)) paths.push(join(root, '.claude', 'settings.local.json'));
   return paths;
 }
 
 /** The settings files that decide which plugins start and which project servers run, parsed, in the order they override each other: user, project shared, then local. Undefined when one of them cannot be read; its warning names it. */
-function readSettings(configDir: string, projectDir: string): Array<Record<string, unknown>> | undefined {
+function readSettings(configDir: string, projectDir: string, root: string | undefined): Array<Record<string, unknown>> | undefined {
   const settings: Array<Record<string, unknown>> = [];
-  for (const path of [join(configDir, 'settings.json'), join(projectDir, '.claude', 'settings.json'), ...localSettingsPaths(projectDir)]) {
+  for (const path of [join(configDir, 'settings.json'), join(projectDir, '.claude', 'settings.json'), ...localSettingsPaths(projectDir, root)]) {
     let parsed: unknown;
     try {
-      parsed = readJsonFile(path);
+      // A blank settings file holds nothing, the same as a missing one.
+      parsed = readJsonFile(path, { blankIsMissing: true });
     } catch (error) {
       warn(errorMessage(error));
       return undefined;
@@ -257,14 +264,25 @@ function enabledFlags(settings: Array<Record<string, unknown>>): Map<string, boo
 }
 
 /** The project .mcp.json servers the user rejected: disabledMcpjsonServers in the settings files and in this project's entry of the Claude config. */
-function rejectedProjectServers(settings: Array<Record<string, unknown>>, claudeConfig: unknown, projectDir: string): Set<string> {
-  const names = new Set<string>();
+function rejectedProjectServers(settings: Array<Record<string, unknown>>, claudeConfig: unknown, keys: string[]): string[] {
+  const names: string[] = [];
   const add = (value: unknown): void => {
-    if (Array.isArray(value)) for (const name of value) if (typeof name === 'string') names.add(name);
+    if (Array.isArray(value)) for (const name of value) if (typeof name === 'string') names.push(name);
   };
   for (const file of settings) add(file.disabledMcpjsonServers);
-  add(projectSettingOf(claudeConfig, projectDir, 'disabledMcpjsonServers'));
+  add(projectSettingOf(claudeConfig, keys, 'disabledMcpjsonServers'));
   return names;
+}
+
+/** Claude Code's name match for a rejected server: a name that starts with plugin: must equal the other one exactly; any other pair is compared once every character outside [a-zA-Z0-9_-] is read as '_'. */
+function sameServerName(a: string, b: string): boolean {
+  if (a.startsWith('plugin:') || b.startsWith('plugin:')) return a === b;
+  return serverNameKey(a) === serverNameKey(b);
+}
+
+function serverNameKey(name: string): string {
+  const key = name.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return name.startsWith('claude.ai ') ? key.replace(/_+/g, '_').replace(/^_|_$/g, '') : key;
 }
 
 /** A plugin with no enabledPlugins flag starts enabled, unless its manifest sets defaultEnabled to false. The marketplace entry's override is not read. A manifest that cannot be read leaves the plugin off: its state is unknown, so it is skipped with a warning. */
@@ -323,16 +341,16 @@ function pluginMcpServersOrWarn(id: string, installPath: string): Record<string,
 }
 
 /** The servers of the enabled plugins that apply here, named plugin:<plugin>:<server> as Claude Code names them, so they never share a name with a config entry. */
-function pluginServers(configDir: string, projectDir: string, settings: Array<Record<string, unknown>>): Array<[string, ServerEntry, PluginVariables]> {
+function pluginServers(configDir: string, projectDir: string, keys: string[], settings: Array<Record<string, unknown>>): Array<[string, ServerEntry, PluginVariables]> {
   const installed = readOptionalJson(join(configDir, 'plugins', 'installed_plugins.json'));
   const plugins = isRecord(installed) && isRecord(installed.plugins) ? installed.plugins : {};
   const flags = enabledFlags(settings);
-  const keys = projectKeys(projectDir).map(normalizeKey);
+  const normalizedKeys = keys.map(normalizeKey);
   const found: Array<[string, ServerEntry, PluginVariables]> = [];
   for (const [id, records] of Object.entries(plugins)) {
     if (!Array.isArray(records)) continue;
     const applying = records.filter((item): item is Record<string, unknown> =>
-      isRecord(item) && typeof item.installPath === 'string' && appliesHere(item, keys));
+      isRecord(item) && typeof item.installPath === 'string' && appliesHere(item, normalizedKeys));
     const record = applying.sort((a, b) => scopeRankOf(a) - scopeRankOf(b))[0];
     if (record === undefined) continue;
     const installPath = record.installPath as string;
@@ -354,13 +372,16 @@ function pluginServers(configDir: string, projectDir: string, settings: Array<Re
 function configuredServers(projectDir: string): Map<string, ConfiguredServer> {
   const configDir = getClaudeConfigDir();
   const claudeConfig = readJsonFile(getClaudeMcpConfigPath());
-  const disabled = disabledServersOf(claudeConfig, projectDir);
-  const settings = readSettings(configDir, projectDir);
+  // Without the repository, the servers the user turned off here are unknown: every server of this project is off, and no plugin starts.
+  const scope = projectScopeOf(projectDir);
+  const settings = scope === undefined ? undefined : readSettings(configDir, projectDir, scope.root);
   // Without every settings file the enabled flags and the project servers the user rejected are unknown, so nothing that depends on them starts.
-  if (settings === undefined) {
+  if (scope !== undefined && settings === undefined) {
     warn('no plugin server starts, and no project server runs, until the settings file named above can be read');
   }
-  const rejected = settings === undefined ? undefined : rejectedProjectServers(settings, claudeConfig, projectDir);
+  const keys = scope?.keys ?? [];
+  const disabled = scope === undefined ? new Set<string>() : disabledServersOf(claudeConfig, keys);
+  const rejected = settings === undefined ? undefined : rejectedProjectServers(settings, claudeConfig, keys);
   const servers = new Map<string, ConfiguredServer>();
   const add = (
     source: ConfiguredServer['source'],
@@ -371,15 +392,19 @@ function configuredServers(projectDir: string): Map<string, ConfiguredServer> {
       servers.set(name, { name, entry, source, disabled: isDisabled(name), pluginVariables });
     }
   };
-  const turnedOff = (name: string): boolean => disabled.has(name);
+  const turnedOff = (name: string): boolean => scope === undefined || disabled.has(name);
   add('user', Object.entries(mcpServersOf(claudeConfig)), turnedOff);
   add(
     'project',
     Object.entries(mcpServersOf(readOptionalJson(join(projectDir, '.mcp.json')))),
-    (name) => turnedOff(name) || rejected === undefined || rejected.has(name),
+    (name) => turnedOff(name) || rejected === undefined || rejected.some((item) => sameServerName(item, name)),
   );
-  add('local', Object.entries(localServersOf(claudeConfig, projectDir)), turnedOff);
-  add('plugin', settings === undefined ? [] : pluginServers(configDir, projectDir, settings), turnedOff);
+  add('local', Object.entries(localServersOf(claudeConfig, keys)), turnedOff);
+  add(
+    'plugin',
+    scope === undefined || settings === undefined ? [] : pluginServers(configDir, projectDir, scope.keys, settings),
+    turnedOff,
+  );
   return servers;
 }
 
@@ -452,6 +477,10 @@ function createTransport(name: string, entry: ServerEntry, pluginVariables: Plug
     url = new URL(address);
   } catch {
     throw new McpUsageError(`Server ${name} has an invalid url`);
+  }
+  // fetch refuses a URL with a user name or password, and its message quotes the whole URL: the token would reach stderr. Refused here, with no address in the message.
+  if (url.username !== '' || url.password !== '') {
+    throw new McpUsageError(`Server ${name} has a url with a user name or password in it; put the token in the headers instead. Nothing was connected.`);
   }
   const requestInit = { headers };
   return target.kind === 'sse'
