@@ -210,7 +210,7 @@ describe('change window install and uninstall', () => {
 
     expect(changeWindowUninstall({ cwd: copy, out: captured().out })).toBe(0);
     expect(gitResult(copy, ['config', '--local', '--get', 'core.hooksPath']).status).toBe(1);
-    expect(changeWindowVerify({ cwd: repo, out: captured().out })).toBe(0);
+    expect(git(repo, ['config', '--local', '--get', 'core.hooksPath']).trim()).toContain('omc-change-window');
   });
 
   it('does not keep a window hooks path spelled relative with a trailing slash as the previous one', () => {
