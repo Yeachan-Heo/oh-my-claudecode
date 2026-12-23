@@ -11,6 +11,8 @@ import { ocPathTool } from './oc-path-tools.js';
 import { ipLookupTool } from './geoip-tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { sshTools } from './ssh-tools.js';
+import { editTools } from './edit-tools.js';
+import { debugTools } from './debug/tool.js';
 import { patchTools } from './patch-tools.js';
 import { encodingTools } from './encoding-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
@@ -41,6 +43,7 @@ import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
+import { mediaToolsFor } from './media/tool.js';
 import { meetingsTools } from './meetings-tool.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
@@ -64,6 +67,12 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.EDIT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(editTools as unknown as ToolDef[], TOOL_CATEGORIES.EDIT)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.DEBUG, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(debugTools as unknown as ToolDef[], TOOL_CATEGORIES.DEBUG)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.PATCH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(patchTools as unknown as ToolDef[], TOOL_CATEGORIES.PATCH)
@@ -121,6 +130,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(imageTools, TOOL_CATEGORIES.IMAGE)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.MEDIA, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(mediaToolsFor(env), TOOL_CATEGORIES.MEDIA)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)

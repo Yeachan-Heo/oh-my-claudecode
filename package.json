@@ -37,6 +37,7 @@
     "bridge/runtime-cli.cjs",
     "commands",
     "hooks",
+    "NOTICE",
     "scripts/build-contained-fs.mjs",
     "scripts/research_runner.py",
     "scripts/postinstall-contained-fs.mjs",

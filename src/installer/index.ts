@@ -318,12 +318,15 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'conflict-scan.mjs',
   'config-dir.mjs',
   'context-text-sanitize.mjs',
+  'discipline.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',
   'finalize-verdict.mjs',
   'kernel-path.mjs',
   'effect-accept.mjs',
+  'edit-apply.mjs',
+  'edit-file-targets.mjs',
   'effect-guard.mjs',
   'model-routing-override-message.mjs',
   'patch-targets.mjs',
@@ -2349,12 +2352,19 @@ function isOmcManagedSkillDir(skillDir: string): boolean {
 // the package, but a standalone install copies a skill into `<config>/skills/<skill>/`, where the same relative path is
 // `<config>/scripts/lib/`. Provision those helpers beside the standalone skills so the copied scripts remain runnable.
 const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
+  'config-dir.mjs',
   'glob.mjs',
+  'jev-mask.mjs',
   'regular-file.mjs',
   'state-lock.mjs',
   'state-root.mjs',
+  'transcript-reader.mjs',
   'windows-search.mjs',
 ] as const;
+
+// The installed package root, read by copied skill scripts whose plan inventory lives in the package's dist/. A copied skill
+// cannot reach it from its own location, and the plugin root variables are not set in a standalone install.
+const STANDALONE_PACKAGE_ROOT_FILE = 'omc-package-root.json';
 
 function ensureStandaloneSkillScriptHelpers(): void {
   const packageLibDir = join(getPackageDir(), 'scripts', 'lib');
@@ -2368,6 +2378,11 @@ function ensureStandaloneSkillScriptHelpers(): void {
     }
     copyFileSync(sourcePath, targetPath);
   }
+  const packageRootRecord = join(targetDir, STANDALONE_PACKAGE_ROOT_FILE);
+  if (lstatSync(packageRootRecord, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    unlinkSync(packageRootRecord);
+  }
+  writeFileSync(packageRootRecord, `${JSON.stringify({ packageRoot: getPackageDir() }, null, 2)}\n`);
 }
 
 function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { safeStandaloneNames?: boolean }): string[] {

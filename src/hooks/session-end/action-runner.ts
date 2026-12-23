@@ -38,9 +38,10 @@ export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv 
   // OMC_TEMP_CLEANUP is read by the foreground cleanup only (session-end/index.ts), so no other action gets it.
   const notifies = context.actionName === 'callback' || context.actionName === 'notification';
   // Presence inputs reach a notification only when a presence switch is set (see presenceEnvironmentKeys).
+  const presenceKeys: string[] = notifies ? presenceEnvironmentKeys(process.env) : [];
   const keys = [
     ...baseKeys,
-    ...(notifies ? [...notificationKeys, ...presenceEnvironmentKeys(process.env)] : []),
+    ...(notifies ? [...notificationKeys, ...presenceKeys] : []),
     ...(context.actionName === 'foreground-cleanup' ? ['OMC_TEMP_CLEANUP'] : []),
   ];
   // ANTHROPIC_* carries model provider auth/routing (API key, base URL, token);

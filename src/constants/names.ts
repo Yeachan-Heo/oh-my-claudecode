@@ -49,6 +49,8 @@ export const TOOL_CATEGORIES = {
   BINARY: 'binary',
   SANDBOX: 'sandbox',
   EFFECT: 'effect',
+  EDIT: 'edit',
+  DEBUG: 'debug',
   ARTIFACT: 'artifact',
   X: 'x',
   MEDIA: 'media',
