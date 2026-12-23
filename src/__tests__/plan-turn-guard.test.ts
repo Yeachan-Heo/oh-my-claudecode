@@ -195,13 +195,39 @@ describe('plan-mode turn guard (OMC_PLAN_TURN_GUARD=1)', () => {
     expect(readState()).toMatchObject({ blocks: 1 });
   });
 
-  it('writes no state and gives the same Stop output while the switch is off', () => {
+  it('creates no state while the switch is off', () => {
     resetState();
-    promptHook('turn-10', 'add caching to the API', 'plan', false);
+    promptHook('turn-11', 'add caching to the API', 'plan', false);
+    expect(planTurnFiles(stateDir)).toEqual([]);
+  });
+
+  it('leaves a state from a switch-on run untouched and gives no block while the switch is off', () => {
+    resetState();
+    promptHook('turn-10', 'add caching to the API');
+    const before = readFileSync(planTurnFiles(stateDir)[0], 'utf8');
     toolHook('turn-10', 'Read', {}, false);
-    expect(planTurnFiles(stateDir)).toEqual([]);
+    expect(readFileSync(planTurnFiles(stateDir)[0], 'utf8')).toBe(before);
     expect(stopHook('turn-10', {}, 'plan', false)).toEqual({ suppressOutput: true });
-    expect(planTurnFiles(stateDir)).toEqual([]);
+    expect(readFileSync(planTurnFiles(stateDir)[0], 'utf8')).toBe(before);
+    expect(isBlock(stopHook('turn-10'))).toBe(true);
+  });
+
+  it('does not block a Stop with the switch off when a state from an earlier enabled prompt exists, and leaves that state unchanged', () => {
+    resetState();
+    promptHook('turn-11', 'add caching to the API', 'plan', true);
+    const before = readState();
+    expect(before).toMatchObject({ prompt_id: 'turn-11', blocks: 0 });
+    expect(stopHook('turn-11', {}, 'plan', false)).toEqual({ suppressOutput: true });
+    expect(readState()).toEqual(before);
+  });
+
+  it('treats OMC_PLAN_TURN_GUARD values other than 1 as off, with a state present', () => {
+    resetState();
+    promptHook('turn-12', 'add caching to the API', 'plan', true);
+    for (const value of ['true', '0']) {
+      expect(stopHook('turn-12', {}, 'plan', value), value).toEqual({ suppressOutput: true });
+    }
+    expect(readState()).toMatchObject({ blocks: 0 });
   });
 
   it('does not block a Stop with the switch off when a state from an earlier enabled prompt exists, and leaves that state unchanged', () => {

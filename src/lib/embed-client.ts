@@ -1,0 +1,138 @@
+/**
+ * Embedding client: one OpenAI-style request, POST {url}/embeddings, with the
+ * model and the input texts, answered by one vector per text.
+ *
+ * Configuration comes from OMC_EMBED_URL, OMC_EMBED_MODEL and OMC_EMBED_KEY_ENV,
+ * the last one naming the variable that holds the key. The endpoint must be
+ * https, or http on the literal loopback addresses 127.0.0.1 and [::1]. The key
+ * only goes into the Authorization header; it never appears in an error.
+ */
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]']);
+const EMBED_TIMEOUT_MS = 30_000;
+/** Characters sent per text; a longer text is cut, so one oversized page cannot fail a whole batch. */
+const EMBED_INPUT_CHARS = 6000;
+/** After a failed request the endpoint is not called again for this long; queries keep the keyword results meanwhile. */
+const RETRY_AFTER_MS = 5 * 60_000;
+/** Statuses that name the input as the problem, so the endpoint itself is still usable. */
+const REJECTED_INPUT_STATUSES = new Set([400, 413, 422]);
+/** Endpoint base URL to the epoch millisecond before which it is not called. */
+const retryAfter = new Map<string, number>();
+
+/** A non-2xx answer from the endpoint. */
+export class EmbedHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`embedding endpoint answered HTTP ${status}`);
+    this.name = 'EmbedHttpError';
+    this.status = status;
+  }
+}
+
+/** True when the endpoint refused the input itself (400, 413 or 422), not the endpoint or the key. */
+export function isRejectedInput(error: unknown): boolean {
+  return error instanceof EmbedHttpError && REJECTED_INPUT_STATUSES.has(error.status);
+}
+
+export interface EmbedConfig {
+  /** Endpoint base URL, without the trailing /embeddings. */
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly apiKey: string | undefined;
+}
+
+/**
+ * The embedding configuration, or null when OMC_EMBED_URL is not set.
+ * Throws when the URL, the model or the key variable is unusable.
+ */
+export function readEmbedConfig(env: NodeJS.ProcessEnv = process.env): EmbedConfig | null {
+  const rawUrl = env.OMC_EMBED_URL?.trim();
+  if (!rawUrl) return null;
+  const url = parseEndpoint(rawUrl);
+  const model = env.OMC_EMBED_MODEL?.trim();
+  if (!model) throw new Error('OMC_EMBED_MODEL is required when OMC_EMBED_URL is set');
+  const keyVariable = env.OMC_EMBED_KEY_ENV?.trim();
+  let apiKey: string | undefined;
+  if (keyVariable) {
+    apiKey = env[keyVariable]?.trim();
+    if (!apiKey) throw new Error('the variable named by OMC_EMBED_KEY_ENV is empty');
+    // The message names the variable but not the key: a key with a control or non-ASCII character cannot be sent in a header.
+    if (/[^\x21-\x7e]/.test(apiKey)) throw new Error('the key in the variable named by OMC_EMBED_KEY_ENV has characters outside printable ASCII');
+  }
+  return { baseUrl: url.href.replace(/\/+$/, ''), model, apiKey };
+}
+
+function parseEndpoint(raw: string): URL {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('OMC_EMBED_URL is not a URL');
+  }
+  if (url.username || url.password) {
+    throw new Error('OMC_EMBED_URL must not contain a username or password; put the key in the variable named by OMC_EMBED_KEY_ENV');
+  }
+  if (url.search || url.hash) throw new Error('OMC_EMBED_URL must not contain a query or fragment; the path /embeddings is added to it');
+  const loopback = LOOPBACK_HOSTS.has(url.hostname);
+  if (url.protocol === 'https:' || (url.protocol === 'http:' && loopback)) return url;
+  throw new Error('OMC_EMBED_URL must use https, or http with 127.0.0.1 or [::1]');
+}
+
+/**
+ * One vector per input text, in input order. Throws on a transport error, a non-2xx status or a malformed answer.
+ * A failure pauses the endpoint for RETRY_AFTER_MS: calls in that window throw at once without a request.
+ * A refused input (see isRejectedInput) does not pause it, so the other texts can still be sent.
+ */
+export async function embedTexts(config: EmbedConfig, inputs: string[]): Promise<number[][]> {
+  if (inputs.length === 0) return [];
+  if (Date.now() < (retryAfter.get(config.baseUrl) ?? 0)) {
+    throw new Error('embedding endpoint is paused after a failed request');
+  }
+  try {
+    return await requestEmbeddings(config, inputs.map(text => text.slice(0, EMBED_INPUT_CHARS)));
+  } catch (error) {
+    if (!isRejectedInput(error)) pauseEmbedEndpoint(config);
+    throw error;
+  }
+}
+
+/** Stop calling the endpoint for RETRY_AFTER_MS, as after any failed request. */
+export function pauseEmbedEndpoint(config: EmbedConfig): void {
+  retryAfter.set(config.baseUrl, Date.now() + RETRY_AFTER_MS);
+}
+
+async function requestEmbeddings(config: EmbedConfig, inputs: string[]): Promise<number[][]> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (config.apiKey) headers.authorization = `Bearer ${config.apiKey}`;
+  const response = await fetch(`${config.baseUrl}/embeddings`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ model: config.model, input: inputs }),
+    redirect: 'error',
+    signal: AbortSignal.timeout(EMBED_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new EmbedHttpError(response.status);
+  return parseEmbeddings(await response.json(), inputs.length);
+}
+
+function parseEmbeddings(body: unknown, expected: number): number[][] {
+  const data = (body as { data?: unknown } | null)?.data;
+  if (!Array.isArray(data) || data.length !== expected) {
+    throw new Error('embedding endpoint answered with the wrong number of vectors');
+  }
+  const rows = data.map((item, position) => {
+    const row = item as { index?: unknown; embedding?: unknown };
+    const embedding = row.embedding;
+    if (!Array.isArray(embedding) || !embedding.every(value => typeof value === 'number' && Number.isFinite(value))) {
+      throw new Error('embedding endpoint answered with a malformed vector');
+    }
+    return { index: typeof row.index === 'number' ? row.index : position, embedding: embedding as number[] };
+  });
+  rows.sort((a, b) => a.index - b.index);
+  const dim = rows[0]?.embedding.length ?? 0;
+  if (dim === 0 || rows.some(row => row.embedding.length !== dim)) {
+    throw new Error('embedding endpoint answered with vectors of different sizes');
+  }
+  return rows.map(row => row.embedding);
+}

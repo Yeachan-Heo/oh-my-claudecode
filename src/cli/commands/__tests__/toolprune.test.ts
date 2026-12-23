@@ -6,9 +6,10 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { toolpruneCommand } from '../toolprune.js';
-import { TOOLPRUNE_CANDIDATES } from '../../../../scripts/lib/toolprune.mjs';
+import { TOOLPRUNE_CANDIDATES, toolPruneRecordPath } from '../../../../scripts/lib/toolprune.mjs';
 
 const LSP_CODE_ACTIONS = 'mcp__plugin_oh-my-claudecode_t__lsp_code_actions';
+const LSP_RENAME = 'mcp__plugin_oh-my-claudecode_t__lsp_rename';
 const NOW = Math.floor(Date.now() / 1000);
 
 // Every candidate is used by the sessions except NotebookEdit and lsp_code_actions.
@@ -103,13 +104,13 @@ describe('omc toolprune', () => {
 
     expect(await run(['apply'], { OMC_TOOLPRUNE: 'apply' })).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', LSP_CODE_ACTIONS]);
-    const state = JSON.parse(readFileSync(join(project, '.omc', 'state', 'toolprune.json'), 'utf8'));
+    const state = JSON.parse(readFileSync(toolPruneRecordPath(project), 'utf8'));
     expect(state.tools).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
 
     // restore needs no switch: it only undoes what apply added.
     expect(await run(['restore'], {})).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch']);
-    expect(existsSync(join(project, '.omc', 'state', 'toolprune.json'))).toBe(false);
+    expect(existsSync(toolPruneRecordPath(project))).toBe(false);
   });
 
   it('restore under mode apply says the next quiet start writes the rules again', async () => {
@@ -156,6 +157,46 @@ describe('omc toolprune', () => {
     } finally {
       child.kill();
     }
+  });
+
+  it('restore without a record names the candidate rules that settings deny, and removes none', async () => {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    const settingsPath = join(project, '.claude', 'settings.local.json');
+    writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['WebFetch', LSP_CODE_ACTIONS] } }));
+
+    expect(await run(['restore'], {})).toBe(0);
+    const printed = logs.join('\n');
+    expect(printed).toContain(`denies candidate tool(s): ${LSP_CODE_ACTIONS}`);
+    expect(printed).not.toContain('Nothing to restore.');
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', LSP_CODE_ACTIONS]);
+  });
+
+  it('restore without a record names lsp_rename, the candidate of older versions', async () => {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    const settingsPath = join(project, '.claude', 'settings.local.json');
+    writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: [LSP_RENAME] } }));
+
+    expect(await run(['restore'], {})).toBe(0);
+    const printed = logs.join('\n');
+    expect(printed).toContain(`denies candidate tool(s): ${LSP_RENAME}`);
+    expect(printed).not.toContain('Nothing to restore.');
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual([LSP_RENAME]);
+  });
+
+  it('restore names the rules an older project file lists that settings still deny, and drops the names it does not know', async () => {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    mkdirSync(join(project, '.omc', 'state'), { recursive: true });
+    const settingsPath = join(project, '.claude', 'settings.local.json');
+    writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['WebFetch', LSP_CODE_ACTIONS, 'mcp__other__tool'] } }));
+    writeFileSync(join(project, '.omc', 'state', 'toolprune.json'), JSON.stringify({ schemaVersion: 1, tools: [LSP_CODE_ACTIONS, 'mcp__other__tool', 'WebFetch'] }));
+
+    expect(await run(['restore'], {})).toBe(0);
+    const printed = logs.join('\n');
+    expect(printed).toContain(`.claude/settings.local.json still denies them: ${LSP_CODE_ACTIONS}.`);
+    expect(printed).not.toContain('mcp__other__tool');
+    expect(printed).not.toContain('WebFetch');
+    expect(printed).not.toContain('Nothing to restore.');
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', LSP_CODE_ACTIONS, 'mcp__other__tool']);
   });
 
   it('prints usage and exits 1 for an unknown subcommand', async () => {

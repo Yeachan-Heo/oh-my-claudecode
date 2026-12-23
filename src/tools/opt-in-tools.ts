@@ -23,7 +23,10 @@ import { acpTools } from './acp-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
 import { sqliteTools } from './sqlite-tools.js';
+import { gitlabTools } from './gitlab-tools.js';
 import { telegramTools } from './telegram-tools.js';
+import { xReadTools } from './x-read-tools.js';
+import { mediaFrameTool } from './media-tools.js';
 import { remoteTools } from './remote-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
@@ -32,6 +35,7 @@ import { getCustomTools } from './custom/state.js';
 import { customToolsReloadTool } from './custom/reload-tool.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
+import { sshFileTools } from './ssh-file-tools.js';
 import { conflictTools } from './conflict-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
@@ -47,7 +51,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid diagrams.',
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zips.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list/_resolve.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view: issues, PRs, diffs.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view: PRs, issues.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries code.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall/_retain/_reflect.',
@@ -57,18 +61,21 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image makes/edits.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits JSON/YAML/MD.',
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local DB.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts a coding agent.',
+  [TOOL_CATEGORIES.SSH_FILES]: 'ssh-files: ssh_read/write/edit/search.',
+  [TOOL_CATEGORIES.GITLAB]: 'gitlab: gitlab_view: MRs, CI.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run runs an agent.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open runs Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish/_list/_delete.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: snapshot/fork/destroy worktrees.',
-  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit: protected effects.',
-  [TOOL_CATEGORIES.CUSTOM]: 'custom: user-defined tools.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: fork worktrees.',
+  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit.',
+  [TOOL_CATEGORIES.CUSTOM]: 'custom: user tools.',
   [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read: docx/xlsx/pptx.',
   [TOOL_CATEGORIES.REVIEW]: 'review: report_findings.',
-  [TOOL_CATEGORIES.SECRETS]: 'secrets: secret_request/list/delete; values stay hidden.',
+  [TOOL_CATEGORIES.SECRETS]: 'secrets: secret_request/list/delete.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive.',
   [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch, _undo.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read/text_edit.',
+  [TOOL_CATEGORIES.X]: 'x: x_read: X posts.',
 };
 
 /**
@@ -130,6 +137,15 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(githubTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH_FILES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sshFileTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH_FILES)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.GITLAB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(gitlabTools as unknown as ToolDef[], TOOL_CATEGORIES.GITLAB)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.X, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(xReadTools, TOOL_CATEGORIES.X)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
@@ -150,6 +166,8 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SECRETS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(secretTools as unknown as ToolDef[], TOOL_CATEGORIES.SECRETS) : []),
+    // The media group is not named in OMC_ENABLE_TOOLS: its tool follows the media switch of the prompt hook.
+    ...(env.OMC_MEDIA_UNDERSTANDING === '1' ? tagCategory([mediaFrameTool], TOOL_CATEGORIES.MEDIA) : []),
   ];
 }
 
