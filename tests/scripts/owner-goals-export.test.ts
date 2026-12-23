@@ -127,17 +127,18 @@ describe('owner-goals export: owner prompts', () => {
   });
 
   it('masks a secret before the long prompt is trimmed, so a fragment of it at the cut is not written', () => {
-    // The token starts at character 2990: a cut at 3000 would keep six of its characters, too few for the token pattern to match.
-    const TOKEN_ON_EDGE = `ghp_${'a'.repeat(36)}`;
-    const text = `${'w'.repeat(2989)} ${TOKEN_ON_EDGE} and then more words that follow the token.`;
+    // The token starts at character 2990: a cut at 3000 would keep 'ghp_' and six of its body characters, too few for the token pattern (ten) to match.
+    const BODY = 'Qz9kVm2pLr7tXb4hNc8dJs1fGy6eOa3UiTw5';
+    const text = `${'w'.repeat(2989)} ghp_${BODY} and then more words that follow the token.`;
     writeTranscript('main', [{ type: 'user', ts: at(120), text }]);
 
     runExport(['--days', '31']);
 
     const owner = readFileSync(join(out, 'owner-prompts.md'), 'utf-8');
-    expect(owner).toContain('ghp_');
-    expect(owner).not.toContain('aaaa');
-    expect(owner).not.toContain('more characters');
+    expect(owner).toContain('ghp_***');
+    expect(owner).not.toContain(BODY.slice(0, 6));
+    // Masked first: 2990 + 'ghp_***' (7) + 43 characters after it = 3040, so 40 are trimmed. Trimming first would count 73.
+    expect(owner).toContain('[... 40 more characters, mostly pasted material, trimmed]');
   });
 
   it('leaves out host, command and other-agent records, and a labelled non-human record, while a record with no origin label is kept', () => {
