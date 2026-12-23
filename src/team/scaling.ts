@@ -262,14 +262,15 @@ export interface ScaleError {
 }
 
 /**
- * The role the worker's first owned task names itself (task.role), normalized as the start path reads it. A role that the task
+ * The explicit role every owned task of the worker names (task.role), normalized as the start path reads it; undefined unless they all name the same role. A role that the task
  * text routed is never returned, so a scale-up worker gets no OMC_TEAM_ROLE from it.
  */
 export function explicitWorkerRole(tasks: readonly { role?: string }[]): CanonicalTeamRole | undefined {
-  const named = tasks[0]?.role;
-  if (!named) return undefined;
-  const normalized = normalizeDelegationRole(named);
-  return (CANONICAL_TEAM_ROLES as readonly string[]).includes(normalized) ? (normalized as CanonicalTeamRole) : undefined;
+  if (tasks.length === 0) return undefined;
+  const normalized = new Set(tasks.map((t) => (t.role ? normalizeDelegationRole(t.role) : undefined)));
+  if (normalized.size !== 1) return undefined;
+  const [only] = normalized;
+  return only !== undefined && (CANONICAL_TEAM_ROLES as readonly string[]).includes(only) ? (only as CanonicalTeamRole) : undefined;
 }
 
 function scaleUpAttempt(config: TeamConfig): TeamScaleUpAttempt | undefined {
@@ -1255,8 +1256,8 @@ export async function scaleUpOwned(
           // Only override caller's agentType when the worker's inferred role came
           // from an explicit `task.role` (user opt-in). Pre-patch semantics: callers
           // passing `--agent-type codex` stay on codex regardless of task text.
-          const hasExplicitOwnedRole = ownedRoles.length === 1;
           const permissionRole = explicitWorkerRole(workerTasks);
+          const hasExplicitOwnedRole = permissionRole !== undefined;
           const resolvedRoute =
             canonical === null
               ? undefined
@@ -1365,7 +1366,7 @@ export async function scaleUpOwned(
               cwd: workerCwd,
               resolvedBinaryPath: launchBinary,
               // Only a role that all owned tasks name explicitly selects the permission profile.
-              ...(hasExplicitOwnedRole && canonical ? { role: canonical } : {}),
+              ...(permissionRole ? { role: permissionRole } : {}),
               ...(workerCliHome ? { cliHome: workerCliHome } : {}),
               stateRoot: teamStateRoot,
               ...(workerModel ? { model: workerModel } : {}),
@@ -1420,6 +1421,7 @@ export async function scaleUpOwned(
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
             ...(workerCliHome ? { cli_home: workerCliHome } : {}),
+            ...(permissionRole ? { permission_role: permissionRole } : {}),
             operational_state: "starting",
             working_dir: workerCwd,
             team_state_root: teamStateRoot,
@@ -1619,6 +1621,7 @@ export async function scaleUpOwned(
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
             ...(workerCliHome ? { cli_home: workerCliHome } : {}),
+            ...(permissionRole ? { permission_role: permissionRole } : {}),
             operational_state: "active",
             pane_id: paneId,
             launch_attempt_id: startupContext.attempt.attempt_id,

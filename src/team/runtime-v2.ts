@@ -3537,22 +3537,6 @@ async function resumeRefusedAdoptedPaneRetirement(
   return cleaned;
 }
 
-// The role a task names itself (task.role), as a canonical role; undefined when it names none or names a role that is not canonical. taskId is
-// the 1-based id that the worker was given (String(index + 1)), so the task is config.tasks[id - 1]. A recovery takes the same role from the
-// team config that the launch took, so a recovered worker keeps the read profile of its explicit role and gets no role from the task text.
-export function explicitTaskRole(
-  config: { tasks: readonly { role?: string }[] } | null | undefined,
-  taskId: string | undefined,
-): CanonicalTeamRole | undefined {
-  const index = Number(taskId) - 1;
-  const role = Number.isInteger(index) && index >= 0 ? config?.tasks[index]?.role : undefined;
-  if (typeof role !== "string" || role.length === 0) return undefined;
-  const normalized = normalizeDelegationRole(role);
-  return (CANONICAL_TEAM_ROLES as readonly string[]).includes(normalized)
-    ? (normalized as CanonicalTeamRole)
-    : undefined;
-}
-
 export async function buildRecoveryPaneContext(
   input: RecoverDeadWorkerOwnerInput,
   sagaInput: RecoverySagaInput,
@@ -3580,7 +3564,7 @@ export async function buildRecoveryPaneContext(
       sagaInput.workerName,
       agentType,
       withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
-      explicitTaskRole(recoveryConfig, worker.assigned_tasks?.[0]),
+      worker.permission_role,
     ),
     ...cliHomeEnv(worker.cli_home),
     OMC_TEAM_STATE_ROOT: teamStateRoot(input.cwd, input.teamName),
@@ -8715,6 +8699,7 @@ export async function startTeamV2(
         worker_cli: preparedLaunches.get(wName)!.descriptor.provider,
         launch_descriptor: preparedLaunches.get(wName)!.descriptor,
         ...(preparedLaunches.get(wName)?.cliHome ? { cli_home: preparedLaunches.get(wName)!.cliHome } : {}),
+        ...(preparedLaunches.get(wName)?.permissionRole ? { permission_role: preparedLaunches.get(wName)!.permissionRole } : {}),
         assigned_tasks: [] as string[],
         working_dir: worktree?.path ?? leaderCwd,
         team_state_root: teamStateRoot(leaderCwd, sanitized),

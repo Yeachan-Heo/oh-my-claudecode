@@ -449,6 +449,11 @@ export interface WorkerInfo {
   launch_descriptor?: WorkerLaunchDescriptor;
   /** CLI home of the account this worker's role names. Kept on the worker so a recovered worker gets the same home. */
   cli_home?: CliHome;
+  /**
+   * Explicit task role (task.role) that every owned task of the worker names, set at start and scale-up. Recovery reads it to
+   * rebuild OMC_TEAM_ROLE and the read profile. Absent on older records, which get no role.
+   */
+  permission_role?: CanonicalTeamRole;
 }
 
 export interface TeamScaleDownAttempt {
