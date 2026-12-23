@@ -822,19 +822,6 @@ omc backup compare ~/omc-backup.ndjson ~/omc-restored
 - `restore` is a dry run unless `--execute` is given. It writes only into an absent or empty directory, never into the active state root, and never into the live configuration. It reads every file back before writing `verified-restore.json`. `receipt` prints `verified`, `incomplete`, or `absent` and exits 0 only for `verified`.
 - `compare` prints `added`, `removed`, and `changed` paths as JSON, comparing SHA-256 digests of two archives or restored directories.
 
-### `omc memory directives`
-
-```bash
-omc memory directives list
-omc memory directives list --json
-omc memory directives remove dir-1a2b3c4d
-```
-
-- Works on the project memory of the current directory (same file as `project_memory_read`)
-- `list` prints each directive with its id and whether it is `active` or `expired`; `--json` prints the same entries as the MCP read
-- `remove <id>` deletes one directive by id and exits with 1 when the id is not found
-- Directives added with `ttl` (for example `2h`) or `expiresAt` stop applying when they expire; expired entries are removed when a new directive is added
-
 ### `omc session timeline | turns | usage | compare | export`
 
 ```bash

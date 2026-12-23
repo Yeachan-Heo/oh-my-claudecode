@@ -280,7 +280,7 @@ export function writeTempTracked(file, data) {
 export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, projectDir, now = new Date() }) {
   if (typeof sessionId !== 'string' || !SESSION_ID_ALLOWLIST.test(sessionId)) return false;
   const root = realpathOr(tmpRoot ?? tmpdir());
-  const hit = classifyTempFile(filePath, { tmpRoot: root, scratchpadDir, projectDir });
+  const hit = classifyTempFile(filePath, { tmpRoot: root, projectDir });
   if (!hit) return false;
   const file = sessionFile(stateDir, sessionId);
   const data = readTempTracked(file);
