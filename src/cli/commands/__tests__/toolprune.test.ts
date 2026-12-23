@@ -165,7 +165,7 @@ describe('omc toolprune', () => {
     mkdirSync(sub, { recursive: true });
     expect(toolpruneCommand(['apply'], { env: { OMC_TOOLPRUNE: 'apply' }, cwd: sub, statsFile })).toBe(0);
     const settingsPath = join(project, '.claude', 'settings.local.json');
-    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_RENAME]);
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
     expect(existsSync(join(sub, '.claude'))).toBe(false);
     expect(logs.join('\n')).toContain(settingsPath);
   });
