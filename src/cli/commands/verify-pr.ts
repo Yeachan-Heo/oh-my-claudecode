@@ -76,8 +76,9 @@ async function execVmRound(dir: string, command: string[], options: ExecOptions)
     || context.headSha !== consent.headSha || canonical(context.executionApproval) !== canonical(consent.approval)) {
     throw new Error('context.json does not match the consent prepare recorded for this round');
   }
-  assertOutsideWritableTrees('config', options.config, dir);
-  const config = parseVmConfig(readFileSync(options.config, 'utf8'));
+  const configPath = realpathSync(options.config);
+  assertOutsideWritableTrees('config', configPath, dir);
+  const config = parseVmConfig(readFileSync(configPath, 'utf8'));
   const result = await runVmRound({
     roundDir: dir,
     context,
@@ -157,9 +158,9 @@ export function verifyPrCommand(program: Command): Command {
     .description('Run one command of the PR in the round: in its container, or on this machine for a vm or host round; its output goes to a log in the round. With --execution microvm, run the --script scenario in a microVM instead (exits 0 once both logs are written)')
     .option('--timeout <seconds>', 'time limit: per command (default 600), per scenario run in a VM (default from vm.json)')
     .option('--execution <mode>', 'microvm to run the scenario in a microVM; without it the command runs in the round')
-    .option('--context <file>', 'context.json of the vm round (vm only)')
-    .option('--script <file>', 'scenario script run in head and base (vm only)')
-    .option('--config <file>', 'VM run config JSON (vm only)')
+    .option('--context <file>', 'context.json of the microvm round (microvm only)')
+    .option('--script <file>', 'scenario script run in head and base (microvm only)')
+    .option('--config <file>', 'VM run config JSON (microvm only)')
     .action(guarded(async (dir: string, command: string[] = [], options: ExecOptions) => {
       if (options.execution === 'microvm') return execVmRound(dir, command, options);
       if (options.execution !== undefined) throw new Error('--execution must be microvm; without it exec runs the command in the round');

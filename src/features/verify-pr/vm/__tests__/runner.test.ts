@@ -1,13 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installFakeTools, makeOrigin, prependPath, prViewJson, setGhRules, type GitOrigin } from '../../__tests__/fakes.js';
 import { prepareRound, type PrepareContext } from '../../prepare.js';
 import { parseVmConfig, type VmConfig } from '../plan.js';
 import { runVmRound } from '../runner.js';
-import { installFakeVmm, readFakeVmmEnv, readFakeVmmRun, setFakeGuest } from './fakes-vm.js';
+import { installFakeVmm, readFakeVmmEnv, readFakeVmmRun, setFakeGuest, withWorktree } from './fakes-vm.js';
 
 const GUEST = fileURLToPath(new URL('../../../../../scripts/verify-pr-vm-guest.py', import.meta.url));
 const HAS_PYTHON = spawnSync('python3', ['--version']).status === 0;
@@ -253,5 +253,33 @@ describe.skipIf(!HAS_PYTHON)('verify-pr VM runner (fake firecracker, real guest 
     cpSync(roundDir, otherRound, { recursive: true });
     const second = await runVmRound({ roundDir: otherRound, context, config: { ...fixed, manifestSha256: first.manifestSha256 }, scriptPath: scenarioPath });
     expect(second.manifestSha256).toBe(first.manifestSha256);
+  });
+
+  it('refuses a kernel or rootfs in another working tree of the repository, also when reached through a symlink', async () => {
+    const wt = join(root, 'wt-other');
+    await withWorktree(wt, async () => {
+      writeFileSync(join(wt, 'vmlinux'), 'kernel');
+      writeFileSync(join(wt, 'rootfs.ext4'), 'rootfs');
+      await expect(runVmRound({ roundDir, context, config: config({ kernel: join(wt, 'vmlinux') }), scriptPath: scenarioPath }))
+        .rejects.toThrow(/VM kernel lies in/);
+      await expect(runVmRound({ roundDir, context, config: config({ rootfs: join(wt, 'rootfs.ext4') }), scriptPath: scenarioPath }))
+        .rejects.toThrow(/VM rootfs lies in/);
+      symlinkSync(join(wt, 'vmlinux'), join(root, 'kernel-link'));
+      await expect(runVmRound({ roundDir, context, config: config({ kernel: join(root, 'kernel-link') }), scriptPath: scenarioPath }))
+        .rejects.toThrow(/VM kernel lies in/);
+    });
+    expect(readFakeVmmEnv(binDir)).toBeUndefined();
+  });
+
+  it('refuses a kernel or rootfs in the clone of another round, which sits beside this one', async () => {
+    const otherClone = join(dirname(roundDir), 'pr7-other', 'clone');
+    mkdirSync(otherClone, { recursive: true });
+    writeFileSync(join(otherClone, 'vmlinux'), 'kernel');
+    writeFileSync(join(otherClone, 'rootfs.ext4'), 'rootfs');
+    await expect(runVmRound({ roundDir, context, config: config({ kernel: join(otherClone, 'vmlinux') }), scriptPath: scenarioPath }))
+      .rejects.toThrow(/VM kernel lies in/);
+    await expect(runVmRound({ roundDir, context, config: config({ rootfs: join(otherClone, 'rootfs.ext4') }), scriptPath: scenarioPath }))
+      .rejects.toThrow(/VM rootfs lies in/);
+    expect(readFakeVmmEnv(binDir)).toBeUndefined();
   });
 });

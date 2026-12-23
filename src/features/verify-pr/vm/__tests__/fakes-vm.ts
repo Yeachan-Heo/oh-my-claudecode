@@ -4,6 +4,7 @@
  * in its config file. No VM is started; the guest client is the only code under test on the guest side.
  * Mode `silent` exits before any guest connects; mode `hang` never starts a guest and never exits.
  */
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -48,6 +49,20 @@ export function readFakeVmmEnv(binDir: string): string[] | undefined {
     return JSON.parse(readFileSync(join(binDir, 'firecracker-env.json'), 'utf8')) as string[];
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Runs `body` with a detached working tree of the repository this test runs in, at `dir`. The tree is removed afterwards,
+ * so the repository keeps no trace of it. VM inputs placed there must be refused as writable by the PR code.
+ */
+export async function withWorktree(dir: string, body: () => Promise<void>): Promise<void> {
+  execFileSync('git', ['worktree', 'add', '--detach', '-q', dir, 'HEAD'], { stdio: 'ignore' });
+  try {
+    await body();
+  } finally {
+    spawnSync('git', ['worktree', 'remove', '--force', dir], { stdio: 'ignore' });
+    spawnSync('git', ['worktree', 'prune'], { stdio: 'ignore' });
   }
 }
 

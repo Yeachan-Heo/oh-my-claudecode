@@ -6,7 +6,7 @@
  */
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, delimiter, isAbsolute, join, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, sep } from 'node:path';
 import type { PrepareContext } from '../prepare.js';
 import { listenForOutput, serveInputs, stageBundle, type ChannelServer, type GuestLog, type GuestOutput, type OutputChannel } from './channel.js';
 import {
@@ -46,7 +46,7 @@ export interface VmRunOptions {
 
 /** Runs the scenario in both checkouts of one prepared round. Protocol and VMM failures throw; the scenario's own exit codes are returned. */
 export async function runVmRound(options: VmRunOptions): Promise<VmRunResult> {
-  const { roundDir, context, config } = options;
+  const { roundDir, context } = options;
   if (context.executionApproval.mode !== 'microvm') {
     throw new Error(`not a microvm round: the approval mode is ${context.executionApproval.mode}`);
   }
@@ -54,11 +54,13 @@ export async function runVmRound(options: VmRunOptions): Promise<VmRunResult> {
   if (scenario.length === 0 || scenario.length > MAX_SCENARIO_BYTES) {
     throw new Error(`scenario script must be 1 to ${MAX_SCENARIO_BYTES} bytes`);
   }
-  for (const asset of [config.kernel, config.rootfs]) {
+  for (const asset of [options.config.kernel, options.config.rootfs]) {
     if (!existsSync(asset)) throw new Error(`VM asset is missing: ${asset}`);
   }
   // The host reads the VMM, kernel and root image: a path the PR code can write would let it swap them before the VMM starts.
-  const binary = resolveBinary(config);
+  // The checks and the VMM config use real paths, so a symlink cannot point them elsewhere after the check.
+  const binary = resolveBinary(options.config);
+  const config: VmConfig = { ...options.config, kernel: realpathSync(options.config.kernel), rootfs: realpathSync(options.config.rootfs) };
   assertOutsideWritableTrees('VMM', binary, roundDir);
   assertOutsideWritableTrees('kernel', config.kernel, roundDir);
   assertOutsideWritableTrees('rootfs', config.rootfs, roundDir);
@@ -137,14 +139,14 @@ interface RunningVmm {
   stop(): void;
 }
 
-/** The VMM binary: the first executable of that name in an absolute host PATH entry. A relative entry is skipped, since the PR code could write under it. */
+/** The VMM binary: the first executable of that name in an absolute host PATH entry, by its real path, so the file checked is the file started. A relative entry is skipped, since the PR code could write under it. */
 function resolveBinary(config: VmConfig): string {
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
     if (!isAbsolute(dir)) continue;
     const candidate = join(dir, config.vmm);
     try {
       accessSync(candidate, constants.X_OK);
-      if (statSync(candidate).isFile()) return candidate;
+      if (statSync(candidate).isFile()) return realpathSync(candidate);
     } catch {
       // not here; keep looking
     }
@@ -152,14 +154,22 @@ function resolveBinary(config: VmConfig): string {
   throw new Error(`${config.vmm} is not an executable in an absolute PATH entry`);
 }
 
-/** The real trees the PR code can write to: the round, and the working tree this process runs in. */
+/**
+ * The real trees the PR code can write to: the rounds directory (each round and its clone sit there, so another round's
+ * clone is covered too), and every working tree of the repository this process runs in. A listed tree that no longer
+ * exists cannot be written, so it is skipped.
+ */
 function writableTrees(roundDir: string): string[] {
-  const trees = [realpathSync(roundDir)];
+  const trees = [dirname(realpathSync(roundDir))];
+  let listing = '';
   try {
-    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).trim();
-    trees.push(realpathSync(top));
+    listing = execFileSync('git', ['worktree', 'list', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
   } catch {
-    // Not inside a git working tree: there is no working tree to protect.
+    // Not inside a git repository: there is no working tree to protect.
+  }
+  for (const line of listing.split('\n')) {
+    const tree = line.startsWith('worktree ') ? line.slice('worktree '.length) : undefined;
+    if (tree !== undefined && existsSync(tree)) trees.push(realpathSync(tree));
   }
   return trees;
 }
@@ -169,7 +179,7 @@ export function assertOutsideWritableTrees(label: string, path: string, roundDir
   const real = realpathSync(path);
   for (const tree of writableTrees(roundDir)) {
     if (real === tree || real.startsWith(tree + sep)) {
-      throw new Error(`VM ${label} lies in ${tree}, which the PR code can write; put it outside the round and the working tree`);
+      throw new Error(`VM ${label} lies in ${tree}, which the PR code can write; put it outside the rounds directory and every working tree`);
     }
   }
 }

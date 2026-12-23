@@ -1,7 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { verifyPrCommand } from '../../../cli/commands/verify-pr.js';
 import { checkRound } from '../check.js';
@@ -10,12 +12,16 @@ import { prepareRound } from '../prepare.js';
 import { publishRound } from '../publish.js';
 import { readLedger } from '../../verification-ledger/ledger.js';
 import { installFakeTools, makeOrigin, prependPath, prViewJson, readDockerCalls, setGhRules, type GitOrigin } from './fakes.js';
+import { installFakeVmm, readFakeVmmEnv, setFakeGuest, withWorktree } from '../vm/__tests__/fakes-vm.js';
 
 let root: string;
 let binDir: string;
 let origin: GitOrigin;
 let restorePath: () => void;
 let savedSwitch: string | undefined;
+
+const GUEST = fileURLToPath(new URL('../../../../scripts/verify-pr-vm-guest.py', import.meta.url));
+const HAS_PYTHON = spawnSync('python3', ['--version']).status === 0;
 
 beforeEach(() => {
   root = mkdtempSync(join(homedir(), 'verify-e2e-'));
@@ -115,6 +121,60 @@ describe('verify-pr exec --execution microvm', () => {
     verifyPrCommand(program);
     await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'exec', roundDir, '--execution', 'microvm', '--context', contextOut, '--script', 'scenario.sh', '--config', 'vm.json'], { from: 'node' }))
       .rejects.toThrow('boundary.json does not match the approval prepare recorded');
+  });
+
+  it('refuses a config inside another working tree of the repository', async () => {
+    const { roundDir, contextOut } = trustedRound('microvm');
+    await withWorktree(join(root, 'wt-other'), async () => {
+      const config = join(root, 'wt-other', 'vm.json');
+      writeFileSync(config, JSON.stringify({ vmm: 'firecracker', kernel: join(root, 'vmlinux'), rootfs: join(root, 'rootfs.ext4'), timeoutSec: 120 }));
+      const program = new Command();
+      verifyPrCommand(program);
+      await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'exec', roundDir, '--execution', 'microvm', '--context', contextOut, '--script', 'scenario.sh', '--config', config], { from: 'node' }))
+        .rejects.toThrow('VM config lies in');
+    });
+  });
+
+  it('refuses a config inside the clone of another round', async () => {
+    const { roundDir, contextOut } = trustedRound('microvm');
+    const otherClone = join(dirname(roundDir), 'pr7-other', 'clone');
+    mkdirSync(otherClone, { recursive: true });
+    const config = join(otherClone, 'vm.json');
+    writeFileSync(config, '{}');
+    const program = new Command();
+    verifyPrCommand(program);
+    await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'exec', roundDir, '--execution', 'microvm', '--context', contextOut, '--script', 'scenario.sh', '--config', config], { from: 'node' }))
+      .rejects.toThrow('VM config lies in');
+  });
+
+  it.skipIf(!HAS_PYTHON)('runs a prepared microvm round through the CLI with a fake VMM and writes both logs', async () => {
+    const { roundDir, contextOut } = trustedRound('microvm');
+    writeFileSync(join(root, 'vmlinux'), 'kernel');
+    writeFileSync(join(root, 'rootfs.ext4'), 'rootfs');
+    const scenario = join(root, 'scenario.sh');
+    writeFileSync(scenario, ['echo "scenario in $(basename "$PWD")"', 'if [ -f head.txt ]; then echo has-head; exit 3; fi', 'echo base-only', 'exit 0', ''].join('\n'));
+    const config = join(root, 'vm.json');
+    writeFileSync(config, JSON.stringify({ vmm: 'firecracker', kernel: join(root, 'vmlinux'), rootfs: join(root, 'rootfs.ext4'), timeoutSec: 120 }));
+    installFakeVmm(binDir);
+    setFakeGuest(binDir, { script: GUEST, work: join(root, 'guest') });
+    const exits: number[] = [];
+    vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      exits.push(code ?? 0);
+      throw new Error(`exit ${code}`);
+    }) as never);
+    const lines: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((line?: unknown) => {
+      lines.push(String(line));
+    });
+    const program = new Command();
+    verifyPrCommand(program);
+    await expect(program.parseAsync(['node', 'omc', 'verify-pr', 'exec', roundDir, '--execution', 'microvm', '--context', contextOut, '--script', scenario, '--config', config], { from: 'node' }))
+      .rejects.toThrow('exit 0');
+    expect(exits).toEqual([0]);
+    expect(lines).toEqual(expect.arrayContaining(['log: logs/exec-1-head.log exit 3', 'log: logs/exec-1-base.log exit 0']));
+    expect(readFileSync(join(roundDir, 'logs', 'exec-1-head.log'), 'utf8')).toContain('has-head');
+    expect(readFileSync(join(roundDir, 'logs', 'exec-1-base.log'), 'utf8')).toContain('base-only');
+    expect(readFakeVmmEnv(binDir)).toEqual(['PATH']);
   });
 });
 
