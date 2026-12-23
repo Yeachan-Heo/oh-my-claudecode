@@ -30,7 +30,8 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
 });
 
 const COMPLETE_SCREEN = 'Claude Code\n❯ \n';
-const UNIT_ONLY = { commands: [{ name: 'unit', run: 'npm test' }], requirePr: false, requireReview: false };
+// The run text is the one the receipt records: runCheck runs it, and a receipt for another text is not valid for the configured command.
+const UNIT_ONLY = { commands: [{ name: 'unit', run: 'true' }], requirePr: false, requireReview: false };
 
 let repo: string;
 let omcRoot: string;
@@ -118,7 +119,7 @@ describe('finalize gate with the real verdict: outcomes', () => {
       const outsideTranscript = join(outside, 'transcript.jsonl');
       writeTranscript(outsideTranscript, [ASSISTANT_TEXT_LINE]);
       writeMarker(omcRoot, 'sess-finalize', { tmux_pane: '%7', transcript_path: outsideTranscript });
-      await runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot });
+      await runCheck(UNIT_ONLY.commands[0], { cwd: repo, omcRoot });
       const state = newState('44dd55ee', 10);
       state.transcriptPath = outsideTranscript;
       saveOperateState(omcRoot, state);
