@@ -2,9 +2,9 @@
 // launcher (scripts/provider/lib/claude-child.cjs) and its answer goes through the verdict script. The claude binary is a
 // fake node script (OMC_CLAUDE_CHILD_BIN); the real claude is never started.
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -71,6 +71,16 @@ function child(extraEnv = {}) {
   return spawnSync(process.execPath, [BUNDLE, '--session', SID, '--cwd', work, '--child'], { encoding: 'utf8', env: env(extraEnv), timeout: 120000 });
 }
 
+// Paths of the files with one of the names below stateDir, at any depth.
+function filesNamed(dir, names) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) return filesNamed(full, names);
+    return names.includes(entry.name) ? [full] : [];
+  });
+}
+
 describe('session audit variant C (--child)', () => {
   it('sends the bundle to a fresh child with no session, no tools and no settings, and writes the verdict', () => {
     const r = child({ FAKE_VERDICT: 'REJECT' });
@@ -82,26 +92,53 @@ describe('session audit variant C (--child)', () => {
     expect(argv).toContain('--no-session-persistence');
     expect(argv).toContain('--tools');
     expect(argv[argv.indexOf('--tools') + 1]).toBe('');
+    expect(argv[argv.indexOf('--setting-sources') + 1]).toBe('');
+    expect(argv).toContain('--disable-slash-commands');
+    expect(argv).toContain('--strict-mcp-config');
+    expect(argv[argv.indexOf('--permission-mode') + 1]).toBe('plan');
     const stdin = readFileSync(join(root, 'stdin.txt'), 'utf8');
     expect(stdin).toContain('<session-bundle>');
     expect(stdin).toContain('Zrob to.');
   });
 
   it('refuses a child answer without the control token: exit 3 and no verdict written', () => {
-    rmSync(join(root, 'argv.json'), { force: true });
+    rmSync(stateDir, { recursive: true, force: true });
     const r = child({ FAKE_NO_TOKEN: '1' });
     expect(r.status).toBe(3);
     expect(JSON.parse(r.stdout)).toMatchObject({ status: 'invalid' });
+    expect(filesNamed(stateDir, ['pending.json'])).toHaveLength(1);
+    expect(filesNamed(stateDir, ['verdict.md', 'latest.json'])).toEqual([]);
   });
 
-  it('the claude child for the audit has the same safe arguments as the advisor call', () => {
+  it('normalizes a case-variant Path key and leaves only one PATH entry for the child', () => {
     const r = spawnSync(process.execPath, ['-e', `
-      const { safeCallArgs } = require(${JSON.stringify(join(dirname(ADVISOR), 'lib', 'claude-child.cjs'))});
-      process.stdout.write(JSON.stringify(safeCallArgs({ model: 'm', role: 'r' })));
+      const { childEnv } = require(${JSON.stringify(join(dirname(ADVISOR), 'lib', 'claude-child.cjs'))});
+      const path = ['/custom/bin', '/usr/bin'].join(${JSON.stringify(delimiter)});
+      const lower = childEnv({ Path: path });
+      const both = childEnv({ Path: '/legacy/bin', PATH: path });
+      process.stdout.write(JSON.stringify({ lower, both, path }));
     `], { encoding: 'utf8' });
-    const args = JSON.parse(r.stdout);
-    for (const flag of ['--no-session-persistence', '--disable-slash-commands', '--strict-mcp-config', '--permission-mode']) expect(args).toContain(flag);
-    expect(args[args.indexOf('--permission-mode') + 1]).toBe('plan');
-    expect(existsSync(ADVISOR)).toBe(true);
+    expect(r.status, r.stderr).toBe(0);
+    const { lower, both, path } = JSON.parse(r.stdout);
+    expect(Object.keys(lower).filter((key) => key.toUpperCase() === 'PATH')).toEqual(['PATH']);
+    expect(lower.PATH).toBe(path);
+    expect(Object.keys(both).filter((key) => key.toUpperCase() === 'PATH')).toEqual(['PATH']);
+    expect(both.PATH).toBe(path);
   });
+
+  it('resolves relative PATH candidates before spawning from the temporary cwd', () => {
+    const fixture = join(root, 'relative-path-fixture');
+    const tools = join(fixture, 'tools');
+    mkdirSync(tools, { recursive: true });
+    const executable = join(tools, 'claude');
+    writeFileSync(executable, '#!/bin/sh\nexit 0\n');
+    chmodSync(executable, 0o755);
+    const r = spawnSync(process.execPath, ['-e', `
+      const { childBinary } = require(${JSON.stringify(join(dirname(ADVISOR), 'lib', 'claude-child.cjs'))});
+      process.stdout.write(childBinary({ PATH: 'tools:/usr/bin:/bin' }));
+    `], { cwd: fixture, encoding: 'utf8' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe(executable);
+  });
+
 });

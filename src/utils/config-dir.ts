@@ -31,7 +31,6 @@ function stripTrailingSep(p: string): string {
  * Honours CLAUDE_CONFIG_DIR (absolute path, or ~-prefixed), then
  * OMC_CLAUDE_CONFIG_DIR (set by the provider worker wrapper for a child whose
  * environment was scrubbed of CLAUDE_CONFIG_DIR), with fallback to ~/.claude.
- * The shell helpers (scripts/lib/config-dir.sh, skills/omc-doctor/config-dir.sh) read CLAUDE_CONFIG_DIR only and do not take this fallback.
  * Trailing separators are stripped; filesystem roots are preserved.
  */
 export function getClaudeConfigDir(): string {

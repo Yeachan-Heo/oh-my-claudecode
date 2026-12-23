@@ -4,7 +4,7 @@ import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
 import { probeTeamCli } from '../../team/cli-detection.js';
 import { getCliBinaryName } from '../../team/model-contract.js';
-import { TEAM_ROLE_PROVIDERS, type TeamRoleProvider } from '../../shared/types.js';
+import type { TeamRoleProvider } from '../../shared/types.js';
 
 interface ProviderProbe {
   provider: TeamRoleProvider;
@@ -28,7 +28,7 @@ function collectConfiguredProviders(): Set<TeamRoleProvider> {
   const roleRouting = cfg.team?.roleRouting ?? {};
   for (const spec of Object.values(roleRouting)) {
     const provider = spec?.provider as TeamRoleProvider | undefined;
-    if (provider && (TEAM_ROLE_PROVIDERS as readonly string[]).includes(provider)) {
+    if (provider === 'claude' || provider === 'codex' || provider === 'gemini' || provider === 'grok' || provider === 'cursor' || provider === 'antigravity') {
       providers.add(provider);
     }
   }

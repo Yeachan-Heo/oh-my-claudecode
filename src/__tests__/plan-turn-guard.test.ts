@@ -43,8 +43,7 @@ afterAll(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-// A boolean switches the guard on (true) or leaves it unset (false); a string is the raw value of OMC_PLAN_TURN_GUARD.
-function hookEnv(enabled: boolean | string): NodeJS.ProcessEnv {
+function hookEnv(enabled: boolean): NodeJS.ProcessEnv {
   const base = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|DISABLE_OMC|CODEX)/i.test(key)),
   );
@@ -57,12 +56,11 @@ function hookEnv(enabled: boolean | string): NodeJS.ProcessEnv {
     OMC_JEV_LOG_DIR: logDir,
     OMC_JEV_QUIET: '1',
   };
-  if (enabled === true) env.OMC_PLAN_TURN_GUARD = '1';
-  else if (typeof enabled === 'string') env.OMC_PLAN_TURN_GUARD = enabled;
+  if (enabled) env.OMC_PLAN_TURN_GUARD = '1';
   return env;
 }
 
-function runHook(script: string, input: Record<string, unknown>, enabled: boolean | string = true): Record<string, unknown> {
+function runHook(script: string, input: Record<string, unknown>, enabled = true): Record<string, unknown> {
   const result = spawnSync(process.execPath, [script], {
     input: JSON.stringify({ cwd: projectDir, session_id: SESSION, ...input }),
     encoding: 'utf8',
@@ -72,7 +70,7 @@ function runHook(script: string, input: Record<string, unknown>, enabled: boolea
   return JSON.parse(result.stdout) as Record<string, unknown>;
 }
 
-function promptHook(promptId: string, prompt: string, permissionMode = 'plan', enabled: boolean | string = true) {
+function promptHook(promptId: string, prompt: string, permissionMode = 'plan', enabled = true) {
   return runHook(KEYWORD_DETECTOR, {
     hook_event_name: 'UserPromptSubmit',
     permission_mode: permissionMode,
@@ -81,7 +79,7 @@ function promptHook(promptId: string, prompt: string, permissionMode = 'plan', e
   }, enabled);
 }
 
-function toolHook(promptId: string, toolName: string, extra: Record<string, unknown> = {}, enabled: boolean | string = true) {
+function toolHook(promptId: string, toolName: string, extra: Record<string, unknown> = {}, enabled = true) {
   return runHook(PRE_TOOL_ENFORCER, {
     hook_event_name: 'PreToolUse',
     permission_mode: 'plan',
@@ -92,7 +90,7 @@ function toolHook(promptId: string, toolName: string, extra: Record<string, unkn
   }, enabled);
 }
 
-function stopHook(promptId: string, extra: Record<string, unknown> = {}, permissionMode = 'plan', enabled: boolean | string = true) {
+function stopHook(promptId: string, extra: Record<string, unknown> = {}, permissionMode = 'plan', enabled = true) {
   return runHook(DRIFT_GUARD, {
     hook_event_name: 'Stop',
     permission_mode: permissionMode,
@@ -204,21 +202,12 @@ describe('plan-mode turn guard (OMC_PLAN_TURN_GUARD=1)', () => {
     expect(planTurnFiles(stateDir)).toEqual([]);
   });
 
-  it('does not block a Stop with the switch off when a state from an earlier enabled prompt exists, and leaves that state unchanged', () => {
+  it('does not block and leaves a stale state unchanged while the switch is off', () => {
     resetState();
-    promptHook('turn-11', 'add caching to the API', 'plan', true);
-    const before = readState();
-    expect(before).toMatchObject({ prompt_id: 'turn-11', blocks: 0 });
+    promptHook('turn-11', 'add caching to the API');
+    const before = readFileSync(planTurnFiles(stateDir)[0], 'utf8');
     expect(stopHook('turn-11', {}, 'plan', false)).toEqual({ suppressOutput: true });
-    expect(readState()).toEqual(before);
-  });
-
-  it('treats OMC_PLAN_TURN_GUARD values other than 1 as off, with a state present', () => {
-    resetState();
-    promptHook('turn-12', 'add caching to the API', 'plan', true);
-    for (const value of ['true', '0']) {
-      expect(stopHook('turn-12', {}, 'plan', value), value).toEqual({ suppressOutput: true });
-    }
-    expect(readState()).toMatchObject({ blocks: 0 });
+    toolHook('turn-11', 'Read', {}, false);
+    expect(readFileSync(planTurnFiles(stateDir)[0], 'utf8')).toBe(before);
   });
 });

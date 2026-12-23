@@ -88,7 +88,7 @@ function getClaudeWorktreeParent(projectRoot: string): string | null {
   return normalizedRoot.slice(0, idx) || null;
 }
 
-export function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
+function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const projectRoots = new Set<string>(transcriptProjectRoots);
   for (const root of transcriptProjectRoots) {
@@ -234,7 +234,7 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
   return targets;
 }
 
-export function buildAllProjectTargets(): SessionTarget[] {
+function buildAllProjectTargets(): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const targets: SessionTarget[] = [];
 
@@ -677,6 +677,7 @@ export async function searchSessionHistory(
 }
 
 export {
+  buildCurrentProjectTargets,
   encodeProjectPath,
   isWithinProject as __testingIsWithinProject,
   parseSinceSpec,

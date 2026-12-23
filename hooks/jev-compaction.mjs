@@ -929,145 +929,6 @@ const takesSettingsValue = (name, value) => value === undefined || (value === ''
 // Configuration from the process environment, with the settings' env as a fallback for a host that did
 // not put it into its environment. $.env.get takes literal names only. Without a state directory
 // nothing is written.
-// The endpoint profile of OMC_JEV_ENDPOINT_PROFILE, and the fallback of OMC_JEV_FALLBACK_PROFILE while the shared breaker
-// of the primary endpoint is open. Mirror of scripts/lib/jev-profile.mjs: this module imports no other file, so the selection is
-// copied here, and src/__tests__/jev-endpoint-profile.test.mjs pins both to the same answers.
-const JEV_PROFILE_PRESETS = { openrouter: 'https://openrouter.ai/api/v1', gemini: 'https://generativelanguage.googleapis.com/v1beta/openai', ollama: 'http://127.0.0.1:11434/v1', lmstudio: 'http://127.0.0.1:1234/v1', vllm: 'http://127.0.0.1:8000/v1' };
-const nonBlank = (value) => String(value ?? '').trim() !== '';
-
-// Strips the comments of a JSONC text (the rule of stripJsoncComments in scripts/provider/lib/profile.cjs).
-function stripJsoncText(content) {
-  let out = '';
-  let i = content.charCodeAt(0) === 0xfeff ? 1 : 0;
-  while (i < content.length) {
-    if (content[i] === '/' && content[i + 1] === '/') {
-      while (i < content.length && content[i] !== '\n') i++;
-    } else if (content[i] === '/' && content[i + 1] === '*') {
-      const end = content.indexOf('*/', i + 2);
-      if (end < 0) throw new SyntaxError('Unterminated JSONC block comment');
-      i = end + 2;
-      out += ' ';
-    } else if (content[i] === '"') {
-      let j = i + 1;
-      while (j < content.length && content[j] !== '"') j += content[j] === '\\' ? 2 : 1;
-      out += content.slice(i, j + 1);
-      i = j + 1;
-    } else {
-      out += content[i++];
-    }
-  }
-  return out;
-}
-
-// The keys a profile may send, by the rule of keysFor in scripts/lib/endpoint-profiles.mjs.
-function jevKeysFor(profile, env, role) {
-  const valueAt = (slot) => {
-    const value = String(env[`OMC_ENDPOINT_KEY_${slot}`] ?? '').trim();
-    return value ? { slot, value } : null;
-  };
-  if (profile.keySlots === null) {
-    if (role === 'fallback') return [];
-    const all = [];
-    for (let slot = 1; slot <= 8; slot += 1) {
-      const key = valueAt(slot);
-      if (key) all.push(key);
-    }
-    if (all.length >= 2) throw Object.assign(new Error('ambiguous keys'), { code: 'key_pool_ambiguous' });
-    return isLoopbackJevEndpoint(profile.baseUrl) ? [] : all;
-  }
-  if (isLoopbackJevEndpoint(profile.baseUrl)) return [];
-  return profile.keySlots.map(valueAt).filter(Boolean);
-}
-
-// One named profile of a registry text, reduced to the fields the selection reads (a valid file is assumed).
-function jevRegistryProfile(text, name) {
-  const doc = JSON.parse(stripJsoncText(text));
-  if (!doc || typeof doc !== 'object' || !doc.profiles || typeof doc.profiles !== 'object' || !Object.hasOwn(doc.profiles, name)) return null;
-  const raw = doc.profiles[name];
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('profile must be an object');
-  const address = raw.baseUrl ?? (raw.preset !== undefined ? JEV_PROFILE_PRESETS[raw.preset] : undefined);
-  if (typeof address !== 'string') throw new Error('profile needs baseUrl');
-  const models = Array.isArray(raw.model) ? raw.model : [raw.model];
-  if (typeof models[0] !== 'string' || models[0].trim() === '') throw new Error('profile needs model');
-  return { kind: raw.kind ?? 'openai-chat', baseUrl: address.replace(/\/+$/, ''), model: models[0], keySlots: Array.isArray(raw.keySlots) ? [...raw.keySlots] : null };
-}
-
-function pickJevProfile(env, registryText, name, role) {
-  if (registryText === undefined) return { reason: 'no_registry' };
-  let profile;
-  try {
-    profile = jevRegistryProfile(registryText, name);
-  } catch {
-    return { reason: 'registry_invalid' };
-  }
-  if (!profile) return { reason: 'profile_missing' };
-  if (profile.kind !== 'jev') return { reason: 'profile_kind' };
-  let keys;
-  try {
-    keys = jevKeysFor(profile, env, role);
-  } catch (error) {
-    return { reason: error.code ?? 'key_pool_ambiguous' };
-  }
-  return { endpoint: profile.baseUrl, model: profile.model, key: keys[0]?.value, profile: name };
-}
-
-/** The endpoint, model and key of the Jev requests. Mirror of resolveJevProfile in scripts/lib/jev-profile.mjs. */
-export function resolveJevProfile(env, registryText, breakerOpen) {
-  const base = { endpoint: env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT, model: String(env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL, key: env.TYPESAFE_API_KEY || undefined };
-  const primary = nonBlank(env.OMC_JEV_ENDPOINT_PROFILE) ? String(env.OMC_JEV_ENDPOINT_PROFILE).trim() : undefined;
-  const fallback = nonBlank(env.OMC_JEV_FALLBACK_PROFILE) ? String(env.OMC_JEV_FALLBACK_PROFILE).trim() : undefined;
-  if (!primary && !fallback) return base;
-  if (breakerOpen && fallback) {
-    const chosen = pickJevProfile(env, registryText, fallback, 'fallback');
-    if (chosen.profile) return chosen;
-  }
-  if (!primary) return base;
-  const chosen = pickJevProfile(env, registryText, primary, 'primary');
-  // A named profile that cannot be used sends no key: the default endpoint must not get the Jev key for a text meant for the profile.
-  return chosen.profile ? chosen : { ...base, key: undefined, reason: chosen.reason };
-}
-
-// The overlay of the chosen profile on the mode's variables (undefined when no profile is chosen). The shared breaker of the
-// primary is read at the scope of the primary endpoint and key, as the resolver script does.
-async function hookJevProfile($, env) {
-  const primaryName = await $.env.get('OMC_JEV_ENDPOINT_PROFILE');
-  const fallbackName = await $.env.get('OMC_JEV_FALLBACK_PROFILE');
-  if (!nonBlank(primaryName) && !nonBlank(fallbackName)) return undefined;
-  // The variables the selection reads (the keys by slot, the registry file location); read only when a profile is named.
-  const profileEnv = {
-    ...env,
-    OMC_JEV_ENDPOINT_PROFILE: primaryName,
-    OMC_JEV_FALLBACK_PROFILE: fallbackName,
-    OMC_ENDPOINT_PROFILES_FILE: await $.env.get('OMC_ENDPOINT_PROFILES_FILE'),
-    XDG_CONFIG_HOME: await $.env.get('XDG_CONFIG_HOME'),
-    OMC_ENDPOINT_KEY_1: await $.env.get('OMC_ENDPOINT_KEY_1'),
-    OMC_ENDPOINT_KEY_2: await $.env.get('OMC_ENDPOINT_KEY_2'),
-    OMC_ENDPOINT_KEY_3: await $.env.get('OMC_ENDPOINT_KEY_3'),
-    OMC_ENDPOINT_KEY_4: await $.env.get('OMC_ENDPOINT_KEY_4'),
-    OMC_ENDPOINT_KEY_5: await $.env.get('OMC_ENDPOINT_KEY_5'),
-    OMC_ENDPOINT_KEY_6: await $.env.get('OMC_ENDPOINT_KEY_6'),
-    OMC_ENDPOINT_KEY_7: await $.env.get('OMC_ENDPOINT_KEY_7'),
-    OMC_ENDPOINT_KEY_8: await $.env.get('OMC_ENDPOINT_KEY_8'),
-  };
-  const explicit = String(profileEnv.OMC_ENDPOINT_PROFILES_FILE ?? '').trim();
-  const path = explicit || `${String(profileEnv.XDG_CONFIG_HOME ?? '').trim() || `${env.HOME}/.config`}/claude-omc/endpoints.jsonc`;
-  let text;
-  try {
-    text = String(await $.fs.read(path));
-  } catch {
-    text = undefined;
-  }
-  let chosen = resolveJevProfile(profileEnv, text, false);
-  if (nonBlank(fallbackName)) {
-    const home = profileEnv.OS === 'Windows_NT' ? profileEnv.USERPROFILE || profileEnv.HOME : profileEnv.HOME;
-    const primaryEnv = { ...profileEnv, OMC_JEV_ENDPOINT: chosen.endpoint, TYPESAFE_API_KEY: chosen.key ?? '' };
-    const shared = await sharedSettings(primaryEnv, chosen.endpoint, home);
-    if (await readSharedBreaker($, shared, Date.now())) chosen = resolveJevProfile(profileEnv, text, true);
-  }
-  if (!chosen.profile && !chosen.reason) return undefined;
-  return { OMC_JEV_ENDPOINT: chosen.endpoint, OMC_JEV_MODEL: chosen.model, TYPESAFE_API_KEY: chosen.key ?? '' };
-}
-
 export async function readConfig($) {
   const env = {
     OMC_JEV: await $.env.get('OMC_JEV'),
@@ -1093,6 +954,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_NOTIFICATIONS: await $.env.get('OMC_JEV_COMPACT_NOTIFICATIONS'),
     OMC_JEV_COMPACT_HOOK_ROWS: await $.env.get('OMC_JEV_COMPACT_HOOK_ROWS'),
     OMC_JEV_COMPACT_SHORT_TAIL: await $.env.get('OMC_JEV_COMPACT_SHORT_TAIL'),
+    OMC_JEV_COMPACT_THINKING_SUMMARY: await $.env.get('OMC_JEV_COMPACT_THINKING_SUMMARY'),
     CLAUDE_CODE_AUTO_COMPACT_WINDOW: await $.env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW'),
     CLAUDE_CONFIG_DIR: await $.env.get('CLAUDE_CONFIG_DIR'),
     OMC_JEV_COMPACT_PRIVATE_PATHS: await $.env.get('OMC_JEV_COMPACT_PRIVATE_PATHS'),
@@ -1162,8 +1024,6 @@ export async function readConfig($) {
       for (const name of Object.keys(env)) if (takesSettingsValue(name, env[name]) && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
     }
   }
-  // The endpoint profile (OMC_JEV_ENDPOINT_PROFILE, OMC_JEV_FALLBACK_PROFILE) replaces the address, model and key before the mode is read.
-  Object.assign(env, await hookJevProfile($, env));
   // Short-circuit: if mode is 'off' after filling from settings, don't read the other settings.
   const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT, String(env.OMC_JEV_SESSION_STRICT ?? '').trim() === '1');
   // Every other variable that is a gap (the options of the stages, the breaker and the shared request limit) is read from the settings too, also when
@@ -1301,6 +1161,8 @@ export async function readConfig($) {
     taskState: String(env.OMC_JEV_COMPACT_TASK_STATE ?? '').trim() === '1',
     // Host attachments (off unless 1 or true): the user rows of text lose their handle, so the host's old attachments in their groups do not come back.
     hostAttachments: ['1', 'true'].includes(String(env.OMC_JEV_COMPACT_HOST_ATTACHMENTS ?? '').trim().toLowerCase()),
+    // Thinking summary (off unless 1 or active): any kept thinking runs the built-in summary, as before the kept-thinking rule (a rollback without a source edit).
+    thinkingSummary: ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_THINKING_SUMMARY ?? '').trim().toLowerCase()),
     // Owner tail (off unless active): the newest message of the user and the text of the answers after it stay word for word. The three options act only with it.
     ownerTail: String(env.OMC_JEV_COMPACT_OWNER_TAIL ?? '').trim() === 'active',
     ownerTailCrossSession: crossSessionMode(env.OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION),
@@ -8200,6 +8062,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   // keptThinking > 0 restores the earlier rule.
   const keptThinking = messages.filter((m, i) => i >= keepFrom && m.role === 'assistant' && m.handle && !m.text && !(m.toolUses || []).length).length;
   record.kept_thinking = keptThinking;
+  if (cfg.thinkingSummary && keptThinking > 0) return { fallback: 'thinking_in_tail' };
   if (tailRedacted(messages, api, keepFrom)) return { fallback: 'thinking_in_tail' };
   // The host restores a delivery after a row that keeps its handle, but a result row that is rebuilt carries it as
   // text, which would split the kept message: the summary runs instead.
@@ -8944,7 +8807,6 @@ async function checkpointRun($, e, cfg, record, decision) {
     return decision;
   };
   if (!CHECKPOINT_TRIGGERS.includes(e.trigger) || e.agentId !== undefined) return fail('trigger');
-  if (typeof $.model?.complete !== 'function') return fail('no_model_api');
   if (session.checkpointTurn !== undefined && session.turnCount - session.checkpointTurn < MIN_TURNS_BETWEEN) return fail('too_soon');
   // The protected rows of the owner tail are not part of any cut: the checkpoint leaves the tail as the summary would not.
   if (record.owner_tail_applied === true) return fail('owner_tail');

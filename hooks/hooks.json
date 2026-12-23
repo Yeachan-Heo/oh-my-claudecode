@@ -111,7 +111,7 @@
         ]
       },
       {
-        "matcher": "*",
+        "matcher": "^mcp__(?:(?!__).)*[Cc][Uu][Aa]",
         "hooks": [
           {
             "type": "command",
@@ -119,7 +119,7 @@
             "timeout": 5,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/budget-gate.mjs"
+              "${CLAUDE_PLUGIN_ROOT}/scripts/computer-guard.mjs"
             ]
           }
         ]

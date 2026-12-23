@@ -228,6 +228,8 @@ export interface PluginConfig {
     maxFiles?: number;
     /** Maximum directory depth to scan. Default: 4 */
     maxDepth?: number;
+    /** Leave symbolic links out of the map instead of following them. Default: false */
+    skipSymlinks?: boolean;
   };
 
   // Guards configuration (factcheck + sentinel) (issue #1155)
@@ -489,11 +491,8 @@ export const CANONICAL_TEAM_ROLES = [
 
 export type CanonicalTeamRole = typeof CANONICAL_TEAM_ROLES[number];
 
-/** Every provider for /team role routing. The config loader, the team-routing doctor and the providers doctor all read this list. */
-export const TEAM_ROLE_PROVIDERS = ['claude', 'codex', 'gemini', 'grok', 'cursor', 'antigravity'] as const;
-
 /** Provider for /team role routing. */
-export type TeamRoleProvider = (typeof TEAM_ROLE_PROVIDERS)[number];
+export type TeamRoleProvider = 'claude' | 'codex' | 'gemini' | 'grok' | 'cursor' | 'antigravity';
 
 /** Tier name accepted in role-assignment `model` field. */
 export type TeamRoleTier = 'HIGH' | 'MEDIUM' | 'LOW';
@@ -577,10 +576,6 @@ export interface TeamCliAccount {
 export interface TeamConfigBlock {
   ops?: TeamOpsConfig;
   accounts?: TeamCliAccount[];
-  /** Billing of each provider's CLI: `included` (covered by a plan) or `paid` (per use). Without an entry the cost is unknown. */
-  providerBilling?: Partial<Record<TeamRoleProvider, 'included' | 'paid'>>;
-  /** Minimum CLI version per provider (x.y.z). `omc doctor providers` reports a CLI below its floor. Empty by default. */
-  providerMinVersions?: Partial<Record<TeamRoleProvider, string>>;
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };

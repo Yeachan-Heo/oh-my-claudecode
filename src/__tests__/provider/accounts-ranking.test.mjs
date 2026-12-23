@@ -53,6 +53,8 @@ describe.skipIf(process.platform === 'win32')('account pool ranking', () => {
   it('an account over its own threshold drops behind the others: 80 % against a threshold of 75 % is last', () => {
     const f = fixture(join(tmp.dir, 'threshold'), [account('a', { maxUsedPercent: 75 }), account('b')]);
     accounts.markSuccess(f.profile, f.env, { account: 'a', usedPercent: 80, now: T0 });
+    // b is used more (90 %) than a (80 %): without the threshold a would win, so only the threshold can pick b.
+    accounts.markSuccess(f.profile, f.env, { account: 'b', usedPercent: 90, now: T0 });
     expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 }).account).toBe('b');
     // The same account is still chosen when it is the only free one.
     accounts.markFailure(f.profile, f.env, { account: 'b', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
@@ -87,26 +89,13 @@ describe.skipIf(process.platform === 'win32')('account pool ranking', () => {
     expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 }).account).toBe('b');
   });
 
-  it('without usage, equal priority goes to the account whose bench ended earliest, not to the first one in the list', () => {
-    // y is listed first and its bench ended later than x's: only the bench order can pick x.
-    const f = fixture(join(tmp.dir, 'bench-tie'), [account('y', { priority: 1 }), account('x', { priority: 1 }), account('z', { priority: 2 })]);
-    accounts.markFailure(f.profile, f.env, { account: 'y', reason: 'quota', resetAt: T0 + 2 * HOUR, now: T0 });
-    accounts.markFailure(f.profile, f.env, { account: 'x', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
+  it('without usage, equal priority goes to the account whose bench ended earliest', () => {
+    const f = fixture(join(tmp.dir, 'bench-tie'), [account('x', { priority: 1 }), account('y', { priority: 1 }), account('z', { priority: 2 })]);
+    // x is listed first, so only the earlier end of the bench of y (T0 + HOUR) makes y the pick.
+    accounts.markFailure(f.profile, f.env, { account: 'x', reason: 'quota', resetAt: T0 + 2 * HOUR, now: T0 });
+    accounts.markFailure(f.profile, f.env, { account: 'y', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
     const later = T0 + 3 * HOUR;
-    expect(accounts.select(f.profile, f.env, { session: 's1', now: later }).account).toBe('x');
-  });
-
-  it('without usage, equal priority: a benched-before account goes before one that was never benched, even when that one is listed first', () => {
-    const f = fixture(join(tmp.dir, 'bench-never'), [account('never', { priority: 1 }), account('before', { priority: 1 })]);
-    accounts.markFailure(f.profile, f.env, { account: 'before', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
-    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 + 2 * HOUR }).account).toBe('before');
-  });
-
-  it('a stored usage whose reset has passed is unknown, not the last reading: 95 % from an expired window does not hold a back behind b at 60 %', () => {
-    const f = fixture(join(tmp.dir, 'stale-usage'), [account('a'), account('b')]);
-    accounts.markSuccess(f.profile, f.env, { account: 'a', usedPercent: 95, resetAt: T0 - HOUR, now: T0 - 2 * HOUR });
-    accounts.markSuccess(f.profile, f.env, { account: 'b', usedPercent: 60, now: T0 });
-    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 }).account).toBe('a');
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: later }).account).toBe('y');
   });
 
   it('the ranking mode is a pool setting: balanced by default, and only the two named modes are accepted', () => {

@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -11,7 +11,16 @@ import {
   ownershipMode,
   releaseSession,
   resolveHostPid,
+  sessionOwnerProbeMs,
 } from '../../../scripts/lib/session-owner.mjs';
+
+describe('sessionOwnerProbeMs', () => {
+  it('gives the identity probe more time on Windows, where PowerShell starts slowly', () => {
+    expect(sessionOwnerProbeMs('win32')).toBe(3000);
+    expect(sessionOwnerProbeMs('linux')).toBe(500);
+    expect(sessionOwnerProbeMs('darwin')).toBe(500);
+  });
+});
 
 const OWNER_MODULE = fileURLToPath(new URL('../../../scripts/lib/session-owner.mjs', import.meta.url));
 const OCCUPANCY_MODULE = fileURLToPath(new URL('../../../scripts/lib/cache-occupancy.mjs', import.meta.url));
@@ -33,9 +42,58 @@ beforeEach(() => {
   execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
 });
 
-afterEach(() => {
+// Processes whose environment names this test's OMC_HOME (Linux only: read from /proc), each with its start identity.
+// The test process itself is excluded.
+function sandboxProcesses(): { pid: number; start: string | null }[] {
+  const needle = `OMC_HOME=${join(sandbox, 'omc-home')}\0`;
+  return readdirSync('/proc').map(Number).filter((pid) => {
+    if (!Number.isInteger(pid) || pid === process.pid) return false;
+    try {
+      return readFileSync(`/proc/${pid}/environ`, 'utf8').includes(needle);
+    } catch {
+      return false;
+    }
+  }).map((pid) => ({ pid, start: identity(pid) }));
+}
+
+// Stops the sandbox processes still alive, each by PID and start identity: a PID whose start identity changed after it was
+// listed now belongs to another process and is left alone.
+function killSandboxProcesses(): void {
+  for (const { pid, start } of sandboxProcesses()) {
+    if (start !== null && identity(pid) === start) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Exited between the identity check and the kill.
+      }
+    }
+  }
+}
+
+// One hook, so the order of hooks does not matter: the hosts go first, then the sandbox processes, then the sandbox is removed.
+// A SessionStart host leaves a rescan child running: runAbsorbedStep disconnects the rescan and wiki children instead of killing
+// them, and the rescan writes into OMC_HOME until its 1000 ms budget ends. A SessionEnd hook leaves a detached session-end worker
+// (src/hooks/session-end/worker.ts) that waits out its producer grace (30 s by default, cleanup-manifest.ts PRODUCER_GRACE_MS) and
+// then writes into OMC_HOME, so it outlives the test by design. Its own limit is longer than this hook, so it is stopped here by
+// identity instead of waited for. On Linux the sandbox processes are stopped first. Elsewhere there is no process listing, so the
+// removal retries instead.
+afterEach(async () => {
   vi.unstubAllEnvs();
-  rmSync(sandbox, { recursive: true, force: true });
+  for (const child of hosts) child.kill();
+  hosts = [];
+  const linux = process.platform === 'linux';
+  try {
+    if (linux) {
+      killSandboxProcesses();
+      // SIGKILL ends a process at once; this bounded wait only covers /proc dropping its environment. Well below the default
+      // 10000 ms hookTimeout (vitest.config.ts sets none), so a surviving process fails this expect instead of timing out the hook.
+      const deadline = Date.now() + 2_000;
+      while (sandboxProcesses().length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(sandboxProcesses()).toEqual([]);
+    }
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true, maxRetries: linux ? 0 : 10, retryDelay: 100 });
+  }
 });
 
 function writeOwner(pid: number, pidStartedAt: string | null) {
@@ -217,17 +275,13 @@ function liveHost(): number {
   return child.pid as number;
 }
 
-afterEach(() => {
-  for (const child of hosts) child.kill();
-  hosts = [];
-});
-
 function runHook(script: string, input: Record<string, unknown>, env: Record<string, string>): Record<string, unknown> {
   const stdout = execFileSync(process.execPath, [script], {
     input: JSON.stringify(input),
     encoding: 'utf-8',
     env: {
       PATH: process.env.PATH ?? '',
+      NODE_ENV: 'test',
       HOME: sandbox,
       XDG_STATE_HOME: join(sandbox, 'state'),
       CLAUDE_CONFIG_DIR: join(sandbox, '.claude'),
@@ -342,6 +396,7 @@ describe('session owner through the runner (scripts/run.cjs, no PID set by hand)
   const RUN_CJS = fileURLToPath(new URL('../../../scripts/run.cjs', import.meta.url));
   const runnerEnv = () => ({
     PATH: process.env.PATH ?? '',
+    NODE_ENV: 'test',
     HOME: sandbox,
     XDG_STATE_HOME: join(sandbox, 'state'),
     CLAUDE_CONFIG_DIR: join(sandbox, '.claude'),
@@ -349,8 +404,6 @@ describe('session owner through the runner (scripts/run.cjs, no PID set by hand)
     OMC_NOTIFY: '0',
     OMC_SESSION_OWNERSHIP: 'enforce',
     OMC_SESSION_OWNER_PID: '',
-    // Keeps the hooks from starting detached background helpers that outlive the test and write into its sandbox.
-    OMC_HOOK_BACKGROUND_CHILD: '1',
   });
 
   // An intermediate host: a node process that runs the runner as its child, so the runner's parent PID is this process.
@@ -361,7 +414,7 @@ describe('session owner through the runner (scripts/run.cjs, no PID set by hand)
         input: ${JSON.stringify(JSON.stringify(input))}, encoding: 'utf8', env: ${JSON.stringify(runnerEnv())}, cwd: ${JSON.stringify(project)},
       });
       process.stdout.write(result.stdout);
-      ${keepAlive ? "process.stdout.write('HOOK-DONE\\n'); setTimeout(() => {}, 60000);" : ''}
+      ${keepAlive ? 'setTimeout(() => {}, 60000);' : ''}
     `;
   }
 
@@ -375,12 +428,9 @@ describe('session owner through the runner (scripts/run.cjs, no PID set by hand)
     const start = { hook_event_name: 'SessionStart', session_id: SESSION, cwd: project, source: 'startup' };
     const prompt = { hook_event_name: 'UserPromptSubmit', session_id: SESSION, cwd: project, prompt: 'hello there' };
 
-    const first = spawn(process.execPath, ['-e', hostCode(SESSION_START, start, true)], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const first = spawn(process.execPath, ['-e', hostCode(SESSION_START, start, true)], { stdio: 'ignore' });
     hosts.push(first);
-    let firstOut = '';
-    first.stdout?.on('data', (chunk) => { firstOut += chunk; });
-    // The host reports done only after SessionStart has returned, so the owner claim is final when it does.
-    await waitFor(() => firstOut.includes('HOOK-DONE'));
+    await waitFor(() => existsSync(ownerFile));
     expect(readOwner().pid).toBe(first.pid);
 
     const blocked = spawnSync(process.execPath, ['-e', hostCode(KEYWORD_DETECTOR, prompt, false)], { encoding: 'utf8' });

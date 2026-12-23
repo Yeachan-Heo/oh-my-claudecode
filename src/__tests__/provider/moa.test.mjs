@@ -11,7 +11,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { makeTmp, fakeKeyFile, writeProfile } from './_helpers.mjs';
+import { makeTmp, fakeKeyFile, waitProcessGone, writeProfile } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
@@ -45,14 +45,21 @@ function serverProcesses(dir) {
   return found;
 }
 
-function killServers(dir) {
-  for (const pid of serverProcesses(dir)) {
+// SIGKILL is delivered asynchronously: the process can still be listed for a moment after kill() returns. The
+// wait is bounded. Only the wait in afterAll is checked: a server that outlives it is still listed there, so the
+// check in afterAll fails on it. The wait in afterEach is not checked.
+const KILL_WAIT_MS = 5000;
+
+async function killServers(dir) {
+  const found = serverProcesses(dir);
+  for (const pid of found) {
     for (const target of [-pid, pid]) {
       try {
         process.kill(target, 'SIGKILL');
       } catch { /* gone */ }
     }
   }
+  await Promise.all(found.map((pid) => waitProcessGone(pid, KILL_WAIT_MS)));
 }
 
 const PRESETS = {
@@ -101,11 +108,11 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     tmp = makeTmp('provider-moa-');
   });
   afterEach(async () => {
-    killServers(tmp.dir);
+    await killServers(tmp.dir);
     while (fakes.length) await fakes.pop().close();
   });
-  afterAll(() => {
-    killServers(tmp.dir);
+  afterAll(async () => {
+    await killServers(tmp.dir);
     expect(serverProcesses(tmp.dir)).toEqual([]);
     tmp.cleanup();
   });
@@ -347,33 +354,6 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     const bare = c.fake.requests.filter(isAgg).at(-1).json;
     expect(JSON.stringify(bare)).not.toContain('<moa-advice>');
     expect(await waitFor(async () => counters(c).moa_degraded === 2)).toBeTruthy();
-  });
-
-  it('a keyless endpoint with extraHeaders and extraBody: the model list, the references and the aggregator carry them and no credential', async () => {
-    counter++;
-    const dir = join(tmp.dir, `keyless-${counter}`);
-    const fake = await makeFake();
-    const { env } = writeProfile(dir, {
-      baseUrl: fake.url, apiKey: { file: undefined, none: true }, extraHeaders: { 'x-team': 'red' }, extraBody: { seed: 7 },
-      proxy: { clientToken: 'none' }, moa: { presets: PRESETS },
-    });
-    const serverEnv = { ...env, OMC_MOA: '1' };
-    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120'], { env: serverEnv });
-    expect(started.code, started.err).toBe(0);
-    const c = { dir, fake, env: serverEnv, stateDir: join(dir, 'state', 'proxy') };
-
-    const listed = await request(c, { method: 'GET', path: '/v1/models' });
-    expect(listed.json.data.map((m) => m.id)).toEqual(['claude-x', 'claude-moa-duo', 'claude-moa-trio']);
-    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
-    expect(res.status).toBe(200);
-    expect(fake.requests).toHaveLength(4);
-    for (const r of fake.requests) {
-      expect(r.headers.authorization).toBeUndefined();
-      expect(r.headers['x-team']).toBe('red');
-    }
-    const posts = fake.requests.filter((entry) => entry.method === 'POST');
-    for (const r of posts) expect(r.json.seed).toBe(7);
-    expect(posts.filter(isAgg)[0].json.messages.at(-1).content.at(-1).text).toContain('answer from ref-a');
   });
 
   it('(6) GET /v1/models adds the enabled presets to the upstream list; an upstream failure leaves only the presets', async () => {

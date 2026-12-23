@@ -19,6 +19,7 @@ import {
   ALLOWED_PATH_PATTERNS,
   WARNED_EXTENSIONS,
   WRITE_EDIT_TOOLS,
+  STRICT_ONLY_WRITE_EDIT_TOOLS,
   DIRECT_WORK_REMINDER,
   ORCHESTRATOR_DELEGATION_REQUIRED,
   BOULDER_CONTINUATION_PROMPT,
@@ -252,7 +253,7 @@ export function isSourceFile(filePath: string): boolean {
  * Check if a tool is a write/edit tool
  */
 export function isWriteEditTool(toolName: string): boolean {
-  return WRITE_EDIT_TOOLS.includes(toolName);
+  return WRITE_EDIT_TOOLS.includes(toolName) || STRICT_ONLY_WRITE_EDIT_TOOLS.includes(toolName);
 }
 
 function isDelegationToolName(toolName: string): boolean {
@@ -476,6 +477,11 @@ export function processOrchestratorPreTool(input: ToolExecuteInput): ToolExecute
     return { continue: true };
   }
 
+  // NotebookEdit and MultiEdit are checked only under strict enforcement
+  if (STRICT_ONLY_WRITE_EDIT_TOOLS.includes(toolName) && enforcementLevel !== 'strict') {
+    return { continue: true };
+  }
+
   // Extract file path from tool input.
   // Claude Code sends file_path (snake_case) for Write/Edit tools and notebook_path for NotebookEdit.
   // toolInput is the tool's own parameter object, NOT normalized by normalizeHookInput.
@@ -539,8 +545,11 @@ export function processOrchestratorPostTool(
   const { toolName, toolInput, directory } = input;
   const workDir = directory || process.cwd();
 
-  // Handle write/edit tools
-  if (isWriteEditTool(toolName)) {
+  // Handle write/edit tools; NotebookEdit and MultiEdit only under strict enforcement
+  if (
+    isWriteEditTool(toolName) &&
+    (!STRICT_ONLY_WRITE_EDIT_TOOLS.includes(toolName) || getEnforcementLevel(workDir) === 'strict')
+  ) {
     const filePath = (toolInput?.file_path ?? toolInput?.filePath ?? toolInput?.path ?? toolInput?.file ?? toolInput?.notebook_path) as string | undefined;
 
     if (filePath && !isAllowedPath(filePath, workDir)) {

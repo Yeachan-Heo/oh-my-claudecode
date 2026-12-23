@@ -8,9 +8,6 @@ export interface ProviderArgsOptions {
   pipePromptViaStdin?: boolean;
   promptFile?: string;
   readOnly?: boolean;
-  model?: string;
 }
 
 export function buildProviderArgs(provider: string, prompt: string, options?: ProviderArgsOptions): string[];
-
-export function resolveCopilotModel(env?: Readonly<Record<string, string | undefined>>): string | undefined;

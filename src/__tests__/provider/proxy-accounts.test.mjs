@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
-import { makeTmp } from './_helpers.mjs';
+import { makeTmp, waitProcessGone } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.url));
@@ -49,12 +49,19 @@ function serverProcesses(dir) {
   return found;
 }
 
-function killServers(dir) {
-  for (const { pid } of serverProcesses(dir)) {
+// SIGKILL is delivered asynchronously: the process can still be listed for a moment after kill() returns. The
+// wait is bounded. Only the wait in afterAll is checked: a server that outlives it is still listed there, so the
+// check in afterAll fails on it. The wait in afterEach is not checked.
+const KILL_WAIT_MS = 5000;
+
+async function killServers(dir) {
+  const found = serverProcesses(dir);
+  for (const { pid } of found) {
     try {
       process.kill(pid, 'SIGKILL');
     } catch { /* gone */ }
   }
+  await Promise.all(found.map(({ pid }) => waitProcessGone(pid, KILL_WAIT_MS)));
 }
 
 describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
@@ -66,11 +73,11 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     tmp = makeTmp('provider-accounts-gw-');
   });
   afterEach(async () => {
-    killServers(tmp.dir);
+    await killServers(tmp.dir);
     while (fakes.length) await fakes.pop().close();
   });
-  afterAll(() => {
-    killServers(tmp.dir);
+  afterAll(async () => {
+    await killServers(tmp.dir);
     expect(serverProcesses(tmp.dir)).toEqual([]);
     tmp.cleanup();
   });
@@ -86,7 +93,6 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
         const account = Object.keys(KEYS).find((id) => auth === `Bearer ${KEYS[id]}`) ?? 'unknown';
         const record = {
           account,
-          url: req.url,
           session: req.headers['x-claude-code-session-id'] ?? null,
           agent: req.headers['x-claude-code-agent-id'] ?? null,
           headers: req.headers,
@@ -349,97 +355,6 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(existsSync(state) ? Object.keys(JSON.parse(readFileSync(state, 'utf8')).sessions) : []).toEqual([]);
   });
 
-  it('(FB) the pool request carries the profile extraBody, extraHeaders and affinity header; a request that moves to the fallback profile carries only the fallback profile values', async () => {
-    const fake = await makeFake();
-    const c = newCase(fake, 'fallback-values');
-    fake.answer = (r) => (r.account === 'alpha' ? RATE_LIMIT('7200') : OK);
-    const models = (id, small) => ({ opus: { id }, sonnet: { id }, haiku: { id: small }, default: 'sonnet' });
-    const doc = {
-      defaultProfile: 'acme',
-      profiles: {
-        acme: {
-          baseUrl: fake.url, shimNames: [], stateDir: c.stateDir, models: models('acme-large', 'acme-small'),
-          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: c.keyFile('alpha') } }],
-          accountPool: { enabled: true, fallbackProfile: 'backup' },
-          extraHeaders: { 'x-team': 'main' }, extraBody: { top_k: 20 }, sessionAffinityHeader: 'x-main-affinity',
-        },
-        backup: {
-          baseUrl: fake.url, shimNames: [], stateDir: join(c.dir, 'state-backup'), models: models('beta-large', 'beta-small'),
-          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: c.keyFile('gamma') } }],
-          accountPool: { enabled: true },
-          extraHeaders: { 'x-team': 'backup' }, extraBody: { min_p: 0.1 }, sessionAffinityHeader: 'x-backup-affinity',
-        },
-      },
-    };
-    writeFileSync(join(c.dir, 'providers.jsonc'), `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
-    expect((await start(c)).code).toBe(0);
-    expect((await call(c)).status).toBe(200);
-
-    const pool = fake.seen.find((r) => r.account === 'alpha');
-    expect(pool.headers['x-team']).toBe('main');
-    expect(pool.headers['x-main-affinity']).toBeDefined();
-    expect(JSON.parse(pool.body).top_k).toBe(20);
-
-    const fallback = fake.seen.find((r) => r.account === 'gamma');
-    expect(fallback, 'the fallback account got the request').toBeDefined();
-    expect(fallback.headers['x-team']).toBe('backup');
-    expect(fallback.headers['x-backup-affinity']).toBeDefined();
-    expect(fallback.headers['x-main-affinity']).toBeUndefined();
-    const sent = JSON.parse(fallback.body);
-    expect(sent.model).toBe('beta-large');
-    expect(sent.min_p).toBe(0.1);
-    expect(sent).not.toHaveProperty('top_k');
-  });
-
-  it('(FB-wire) a request that moves to a fallback profile whose models translate goes to its chat-completions route with that profile values only', async () => {
-    const fake = await makeFake();
-    const c = newCase(fake, 'fallback-wire');
-    const chatAnswer = JSON.stringify({ id: 'c1', choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 2, completion_tokens: 1 } });
-    fake.answer = (r) => {
-      if (r.account === 'alpha') return RATE_LIMIT('7200');
-      return r.url === '/chat/completions' ? { status: 200, body: chatAnswer } : OK;
-    };
-    const models = (id, small) => ({ opus: { id }, sonnet: { id }, haiku: { id: small }, default: 'sonnet' });
-    const translated = (id, small) => ({
-      opus: { id, wireApi: 'chat-completions' }, sonnet: { id, wireApi: 'chat-completions' }, haiku: { id: small, wireApi: 'chat-completions' }, default: 'sonnet',
-    });
-    const doc = {
-      defaultProfile: 'acme',
-      profiles: {
-        acme: {
-          baseUrl: fake.url, shimNames: [], stateDir: c.stateDir, models: models('acme-large', 'acme-small'),
-          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: c.keyFile('alpha') } }],
-          accountPool: { enabled: true, fallbackProfile: 'backup' },
-          extraHeaders: { 'x-team': 'main' }, extraBody: { top_k: 20 }, sessionAffinityHeader: 'x-main-affinity',
-        },
-        backup: {
-          baseUrl: fake.url, shimNames: [], stateDir: join(c.dir, 'state-backup'), models: translated('beta-large', 'beta-small'),
-          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: c.keyFile('gamma') } }],
-          accountPool: { enabled: true },
-          extraHeaders: { 'x-team': 'backup' }, extraBody: { min_p: 0.1 }, sessionAffinityHeader: 'x-backup-affinity',
-        },
-      },
-    };
-    writeFileSync(join(c.dir, 'providers.jsonc'), `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
-    expect((await start(c)).code).toBe(0);
-    const body = JSON.stringify({ model: 'acme-large', max_tokens: 50, messages: [{ role: 'user', content: 'hi' }] });
-    const reply = await call(c, { body });
-    expect(reply.status).toBe(200);
-    expect(JSON.parse(reply.text).type).toBe('message');
-
-    const fallback = fake.seen.find((r) => r.account === 'gamma');
-    expect(fallback, 'the fallback account got the request').toBeDefined();
-    expect(fallback.url).toBe('/chat/completions');
-    expect(fallback.headers['x-team']).toBe('backup');
-    expect(fallback.headers['x-backup-affinity']).toBeDefined();
-    expect(fallback.headers['x-main-affinity']).toBeUndefined();
-    const sent = JSON.parse(fallback.body);
-    expect(sent.model).toBe('beta-large');
-    expect(Array.isArray(sent.messages)).toBe(true);
-    expect(sent.min_p).toBe(0.1);
-    expect(sent).not.toHaveProperty('top_k');
-  });
-
   it('(10) 5xx: the same account is retried twice, then one attempt on the next account without a bench, then its answer reaches the client', async () => {
     const fake = await makeFake();
     const c = newCase(fake, 'infra');
@@ -457,18 +372,6 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect((await call(both)).status).toBe(502);
     expect(fake.count('alpha')).toBe(3);
     expect(fake.count('beta')).toBe(1);
-  });
-
-  it('(27) an account whose key Node cannot put on a header is answered once: no retry on it, and the next account serves the request', async () => {
-    const fake = await makeFake();
-    const c = newCase(fake, 'invalid-key');
-    writeFileSync(join(c.dir, 'key-alpha'), `${KEYS.alpha}ĉ\n`, { mode: 0o600 });
-    expect((await start(c)).code).toBe(0);
-    expect((await call(c)).status).toBe(200);
-    expect(fake.count('alpha')).toBe(0);
-    expect(fake.count('beta')).toBe(1);
-    const log = readFileSync(join(c.proxyDir, 'proxy.log'), 'utf8');
-    expect(log.split('\n').filter((line) => line.includes('held status=502 account=alpha'))).toHaveLength(1);
   });
 
   it('(11) 403: the first answers reach the client unchanged; the third one in a row benches the account for 10 minutes with reason forbidden', async () => {

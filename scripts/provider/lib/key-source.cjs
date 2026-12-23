@@ -16,7 +16,6 @@ function cleanKey(text) {
 
 // First source that yields a non-empty key wins. Failure messages name the source, never the key or its path.
 function obtainKey(sources, env) {
-  if (sources.none) return { key: null };
   const failures = [];
   if (sources.command) {
     const run = spawnSync(expandHome(sources.command), [], {
@@ -54,16 +53,4 @@ function obtainKey(sources, env) {
 
 const keySourcesOf = (key) => ({ command: key.command ?? null, file: key.file ?? null, env: key.env ?? null });
 
-// Keys of the accounts, read once from each account's source: { keys: Map(id -> key), failed: [{ id }] }.
-function readAccountKeys(accounts, env) {
-  const keys = new Map();
-  const failed = [];
-  for (const account of accounts) {
-    const result = obtainKey(keySourcesOf(account.key), env);
-    if (result.key) keys.set(account.id, result.key);
-    else failed.push({ id: account.id });
-  }
-  return { keys, failed };
-}
-
-module.exports = { KEY_COMMAND_TIMEOUT_MS, cleanKey, keySourcesOf, obtainKey, readAccountKeys };
+module.exports = { KEY_COMMAND_TIMEOUT_MS, cleanKey, keySourcesOf, obtainKey };

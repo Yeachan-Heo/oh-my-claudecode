@@ -32,6 +32,42 @@ function serveQuota(reply) {
   })));
 }
 
+// A models.dev payload with one agent model of a first-party provider.
+const REGISTRY = { zai: { models: { 'glm-5': { id: 'glm-5', tool_call: true, modalities: { output: ['text'] }, limit: { context: 1000000, output: 131072 } } } } };
+
+// Model registry on loopback. `answer` gives the body of each request, or null to stay silent until the server closes
+// the connections. hits counts the requests.
+function serveRegistry(answer) {
+  const state = { hits: 0 };
+  const server = createServer((req, res) => {
+    state.hits += 1;
+    const body = answer();
+    if (body === null) return;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(json(body));
+  });
+  return new Promise((done) => server.listen(0, '127.0.0.1', () => done({
+    state,
+    url: `http://127.0.0.1:${server.address().port}/api.json`,
+    close: () => new Promise((closed) => { server.closeAllConnections(); server.close(() => closed()); }),
+  })));
+}
+
+// Command lines of the detached refresh child of one state directory (the child names the directory on its command line).
+const refreshChildLines = (stateDir) => spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' }).stdout
+  .split('\n').filter((line) => line.includes('model-catalog.cjs') && line.includes(stateDir));
+
+// Polls a condition until it holds; throws after timeoutMs.
+async function waitUntil(check, timeoutMs = 15000) {
+  const until = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > until) throw new Error('the condition did not hold in time');
+    await wait(50);
+  }
+}
+
+const waitRefreshChildGone = (stateDir) => waitUntil(() => refreshChildLines(stateDir).length === 0);
+
 describe.skipIf(process.platform === 'win32')('provider session launcher', () => {
   let tmp;
   let starter;
@@ -229,22 +265,6 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.status).toBe(0);
     expect(existsSync(old)).toBe(false);
     expect(existsSync(foreign)).toBe(true);
-  });
-
-  it('(N2) a main session refuses a profile with a model whose wireApi is not anthropic: exit 2, starter not called, the reason names wireApi', async () => {
-    const f = fixture({ models: { opus: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, haiku: { id: 'acme-small[1m]', wireApi: 'chat-completions' } } });
-    const r = await f.run(bg(f, 'prompt'));
-    expect(r.status).toBe(2);
-    expect(r.called).toBe(false);
-    expect(r.stderr).toContain('wireApi');
-    expect(r.stderr).toContain('OMC_PROVIDER_TRANSLATED_MAIN');
-  });
-
-  it('(N3) the probe switch lets a main session start with a translated wire format: the starter is called', async () => {
-    const f = fixture({ models: { opus: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, sonnet: { id: 'acme-large[1m]', wireApi: 'chat-completions' }, haiku: { id: 'acme-small[1m]', wireApi: 'chat-completions' } } });
-    const r = await f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: '1' });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.called).toBe(true);
   });
 
   it('(11) the env allow-list of the session starter: sensitive variables do not pass; TERM, COLORTERM, SSH_AUTH_SOCK, CLAUDE_CONFIG_DIR, XDG_RUNTIME_DIR and the OMC_JEV prefix do; OTHER_VARIABLE does not', async () => {
@@ -515,16 +535,46 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     }
   });
 
-  it('(N4) with both model catalog switches on, a start goes on (exit 0, claude called, the refresh does not hold the start); a refused start (no key) with them on exits 3 and does not call claude', async () => {
-    const switches = { OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1' };
-    const f = fixture();
-    const started = await f.run(bg(f, 'p'), switches);
-    expect(started.status, started.stderr).toBe(0);
-    expect(started.called).toBe(true);
-    const refused = fixture({ apiKey: { file: '/nonexistent/provider.key' } });
-    const r = await refused.run(bg(refused, 'p'), switches);
-    expect(r.status).toBe(3);
-    expect(r.called).toBe(false);
+  it('(N4) with both model catalog switches on, a refused start (no key) exits 3, does not call claude and sends the registry no request; a start goes on (exit 0, claude called) and the silent registry does not hold it', async () => {
+    const registry = await serveRegistry(() => null);
+    const switches = (url) => ({ OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1', OMC_PROVIDER_MODEL_CATALOG_URL: url });
+    try {
+      const refused = fixture({ apiKey: { file: '/nonexistent/provider.key' } });
+      const r = await refused.run(bg(refused, 'p'), switches(registry.url));
+      expect(r.status).toBe(3);
+      expect(r.called).toBe(false);
+      expect(registry.state.hits).toBe(0);
+
+      const f = fixture();
+      const began = Date.now();
+      const started = await f.run(bg(f, 'p'), switches(registry.url));
+      expect(started.status, started.stderr).toBe(0);
+      expect(started.called).toBe(true);
+      // The refresh gives up after 10 s; the launcher must not wait for it.
+      expect(Date.now() - began).toBeLessThan(5000);
+      // The refresh child reached the registry (the request is the positive control of the refused start above).
+      await waitUntil(() => registry.state.hits === 1);
+      await registry.close();
+      await waitRefreshChildGone(join(f.dir, 'state'));
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it('(N4b) a refresh against a loopback registry writes its payload to the catalog cache, and the refresh child exits before the test ends', async () => {
+    const registry = await serveRegistry(() => REGISTRY);
+    try {
+      const f = fixture();
+      const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1', OMC_PROVIDER_MODEL_CATALOG_URL: registry.url });
+      expect(r.status, r.stderr).toBe(0);
+      const cache = join(f.dir, 'state', 'catalog', 'models.json');
+      await waitUntil(() => existsSync(cache));
+      await waitRefreshChildGone(join(f.dir, 'state'));
+      expect(JSON.parse(readFileSync(cache, 'utf8')).models['glm-5']).toEqual({ context: 1000000, output: 131072 });
+      expect(registry.state.hits).toBe(1);
+    } finally {
+      await registry.close();
+    }
   });
 
   it('(N3) without a profile file the launcher exits with 2 and does not call claude', async () => {
@@ -532,24 +582,5 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_PROFILES_FILE: join(f.dir, 'missing.jsonc') });
     expect(r.status).toBe(2);
     expect(r.called).toBe(false);
-  });
-
-  it('(N4) a failing provider catalog refresh does not fail the start; its one line goes to the refresh log', async () => {
-    const f = fixture();
-    const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_CATALOG_URL: 'https://127.0.0.1:1/providers.json', OMC_PROVIDER_CATALOG_AUTO_UPDATE: '1' });
-    expect(r.status, r.stderr).toBe(0);
-    expect(r.called).toBe(true);
-    const log = join(f.dir, 'state', 'catalog', 'refresh.log');
-    for (let i = 0; i < 200 && !existsSync(log); i += 1) await wait(50);
-    expect(existsSync(log)).toBe(true);
-    expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(1);
-  });
-
-  it('(N5) without the auto switch the start starts no catalog refresh within one second', async () => {
-    const f = fixture();
-    const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_CATALOG_URL: 'https://127.0.0.1:1/providers.json' });
-    expect(r.status, r.stderr).toBe(0);
-    await wait(1000);
-    expect(existsSync(join(f.dir, 'state', 'catalog'))).toBe(false);
   });
 });
