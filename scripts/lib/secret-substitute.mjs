@@ -31,7 +31,7 @@ const STORE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit
 const SEARCH_TOOLS = new Set(['Grep', 'Glob']);
 // The MCP tools (any server prefix) that open the file at their `path`; the patch tool, whose files are named in the patch text; and the
 // tools that take a folder: artifact_publish publishes the folder at `dir`, repo_map reads the folder at `path`.
-const FILE_TOOLS = /(^|__)(text_read|text_edit|archive_read|sqlite_read|binary_open|telegram_send_file)$/;
+const FILE_TOOLS = /(^|__)(text_read|text_edit|archive_read|sqlite_read|binary_open|telegram_send_file|conflict_list|conflict_resolve)$/;
 const PATCH_TOOLS = /(^|__)apply_patch$/;
 const FOLDER_TOOLS = /(^|__)(artifact_publish|repo_map)$/;
 const STORE_DENIED = '[SECRETS] the secret store is not read or changed by the agent: it holds every stored value. Use secret_list for the names, or ask the person to set a value.';

@@ -52,7 +52,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SessionStart: 6,
   PreToolUse: 5,
   PermissionRequest: 1,
-  PostToolUse: 5, // the three Worker hooks plus media-wake.mjs, which runs as a spawned child (2 on Linux)
+  PostToolUse: 7, // the three Worker hooks plus post-tool-grep-context.mjs and media-wake.mjs, which run as spawned children (2 each on Linux)
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
@@ -68,7 +68,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SessionStart: 9,
   PreToolUse: 6,
   PermissionRequest: 1,
-  PostToolUse: 6, // the three Worker hooks plus media-wake.mjs behind the supervisor (3 on Windows)
+  PostToolUse: 9, // the three Worker hooks plus post-tool-grep-context.mjs and media-wake.mjs behind the supervisor (3 each on Windows)
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
