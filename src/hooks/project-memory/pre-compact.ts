@@ -4,6 +4,7 @@
  */
 
 import { findProjectRoot } from '../rules-injector/finder.js';
+import { isTunerOn } from '../../features/tuner/state.js';
 import { loadProjectMemory } from './storage.js';
 import { activeDirectives } from './directive-lifecycle.js';
 import {
@@ -58,9 +59,10 @@ export async function processPreCompact(input: PreCompactInput): Promise<PreComp
     // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary and the matching wording.
     // With the switch off the message is the same as before.
     const frameOn = projectMemoryFrameEnabled();
+    const context = { tunerOn: isTunerOn(projectRoot) };
     const contextSummary = frameOn
-      ? await formatContextSummaryWithFrame(memory)
-      : formatContextSummary(memory);
+      ? await formatContextSummaryWithFrame(memory, context)
+      : formatContextSummary(memory, context);
 
     // Build system message for post-compaction
     const systemMessage = [

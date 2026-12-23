@@ -25,6 +25,7 @@ import {
 
 // A registry file is small; reading stops after MAX_REGISTRY_BYTES + 1 bytes.
 export const MAX_REGISTRY_BYTES = 64 * 1024;
+const WATCH_INTERVAL_MS = 2000;
 
 const NAME_MESSAGE = 'name must be 1 to 64 characters: letters, digits, "_" or "-"';
 const ADDRESS_MESSAGE =
@@ -33,7 +34,6 @@ const USER_MESSAGE = 'user has the same form as host';
 const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
 const KEY_MESSAGE = 'key must be an absolute path to an existing file';
 const ROOT_MESSAGE = 'root must be an absolute path of at most 4096 characters, without a NUL character';
-const WATCH_INTERVAL_MS = 2000;
 
 export const sshHostScopeSchema = z.enum(['user', 'project']);
 export type SshHostScope = z.infer<typeof sshHostScopeSchema>;
