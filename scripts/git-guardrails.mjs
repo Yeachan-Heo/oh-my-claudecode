@@ -697,18 +697,26 @@ const INCLUDE_VALUE = /(?:^|')include(?:if)?\./i;
 const CONFIG_READ_OPTIONS = new Set(['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--get-color', '--get-colorbool', '--list', '-l']);
 const CONFIG_WRITE_OPTIONS = new Set(['--add', '--replace-all', '--unset', '--unset-all', '--rename-section', '--remove-section', '--edit', '-e']);
 
-// Options after which every word of git config may be a key: one that takes a word of its own (-f FILE, --blob BLOB), or that names two sections
-// (--rename-section, --remove-section). Their words are read as keys; after any other option only the first word is the key.
-const CONFIG_ALL_WORDS_KEYS = new Set(['-f', '--file', '--blob', '--type', '--comment', '--default', '--value', '--rename-section', '--remove-section']);
+// The options of git config that take no word of their own. Before the key only these may stand: after any other option every word is read as a key.
+const CONFIG_BARE_OPTIONS = new Set(['--global', '--local', '--system', '--worktree', '--add', '--replace-all', '--all']);
 
 // The arguments of git config that write a key defining an alias or an include. A read (--get, --list) writes nothing, and a key with no value is a read.
-// The key is the first word (git config KEY VALUE): a word after it is a value, so a value the guard cannot read (git config user.name "$NAME") is not a key.
 function writesSourceKey(args) {
   if (args.some((arg) => CONFIG_READ_OPTIONS.has(arg))) return false;
   const words = args.filter((arg) => !arg.startsWith('-'));
   const writes = words.length >= 2 || args.some((arg) => CONFIG_WRITE_OPTIONS.has(arg));
-  const keys = args.some((arg) => CONFIG_ALL_WORDS_KEYS.has(arg)) ? words : words.slice(0, 1);
-  return writes && keys.some((key) => SOURCE_KEY.test(key) || unreadableName(key));
+  return writes && configKeyWords(args, words).some((key) => SOURCE_KEY.test(key) || unreadableName(key));
+}
+
+// The words that may be the key. git config KEY VALUE takes the key first, so a value the guard cannot read (git config user.name "$NAME") is no key. The
+// unreadable words are skipped only when the first word after the options (and after set) is a readable key that is not a source key, and the options before
+// it take no word. Every other layout reads every word, as before.
+function configKeyWords(args, words) {
+  const firstWord = args.findIndex((arg) => !arg.startsWith('-'));
+  const options = firstWord < 0 ? args : args.slice(0, firstWord);
+  const key = words[words[0] === 'set' ? 1 : 0];
+  const plainKey = key !== undefined && !unreadableName(key) && !SOURCE_KEY.test(key);
+  return plainKey && options.every((arg) => CONFIG_BARE_OPTIONS.has(arg)) ? words.filter((word) => !unreadableName(word)) : words;
 }
 
 // Whether a simple command is a git config that writes such a key: the subcommand is the first word after the git options.
@@ -795,16 +803,21 @@ function writesConfigSource(commands) {
   }
 }
 
-// The wrappers that run their command in this shell: command, builtin and time (a { } group is skipped by commandStart). Another wrapper runs its command
-// in a child process, where an assignment does not reach the commands after it.
+// The wrappers that run their command in this shell: command, builtin and time. Another wrapper, sudo for one, runs its command in a child process, where an
+// assignment does not reach the commands after it.
 const IN_SHELL_WRAPPERS = new Set(['command', 'builtin', 'time']);
 
-// Whether a simple command runs an eval text in this shell: eval is its command word, and the words before it are only assignments, keywords, and the
-// wrappers above (command eval, builtin eval, time eval, { eval; }).
+// Whether a simple command runs an eval text in this shell: eval is its command word, and the words before it are only assignments, keywords, a { group,
+// and command, builtin or time with their options (command eval, builtin eval, time -p eval, { eval; }). Any other word before eval makes it false.
 function runsInShell(words) {
-  const command = commandStart(words);
-  if (command?.executable !== 'eval') return false;
-  return !words.slice(0, command.index).some((word) => Object.hasOwn(GIT_WRAPPERS, word) && !IN_SHELL_WRAPPERS.has(word));
+  let index = skipPrefix(words, 0);
+  while (words[index] === '{' || IN_SHELL_WRAPPERS.has(words[index])) {
+    const wrapper = words[index] !== '{';
+    index += 1;
+    while (wrapper && index < words.length && words[index].startsWith('-')) index += 1;
+    index = skipPrefix(words, index);
+  }
+  return words[index] === 'eval';
 }
 
 function writesConfigSourceAt(commands, depth, child) {
@@ -1470,7 +1483,7 @@ function destructiveCommandLabel(command, cwd) {
     if (oversized) return { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true };
     activeBudget = freshBudget();
     // The second detector starts from the variables of the whole command, here-document lines included, as the first one reads them. A nested body
-    // then inherits the same variables on every path that reaches it, so it is read once, not once per set of enclosing bodies.
+    // inherits the variables of the path that reaches it, so it is read once per set of inherited variables, and each read is charged to the budget.
     const label = parsedDestructiveLabel(command, new Set(), assigned, true);
     return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
   } finally {
@@ -1757,9 +1770,13 @@ function listBodies(source, lists, docAt) {
 
 // topLevel: the command is the command line itself (see destructiveLabel): its pushes may be exempt under the team PR flow.
 function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map(), topLevel = false) {
-  // A text is read once for each set of inherited assignments: under other assignments the same text may run another alias.
+  // A text is read once for each set of inherited assignments: under other assignments the same text may run another alias. Each such set is a new key,
+  // and its length is charged to the budget of the pass, empty texts included, so the reads of a nest stay within the budget.
+  const budget = activeBudget ?? freshBudget();
   const key = JSON.stringify([command, [...inherited]]);
   if (seen.has(key)) return null;
+  budget.remaining -= key.length;
+  if (budget.remaining < 0) return OVERSIZED_LABEL;
   seen.add(key);
   const parsed = tokenizeBash(command);
   if (parsed.errors.some((e) => e.kind === 'too-deep')) return TOO_DEEP_LABEL;
@@ -1782,10 +1799,8 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
     }
   }
   // A body that a shell runs is command text: it is read the way a command line is, so a hook-bypass commit in it keeps its label.
-  // Each body is read again as text, so its length is charged to the text budget, as a shell text is: nested here-documents read at most
-  // the budget allows.
+  // Each body is read again as text, so its length is charged to the text budget, as a shell text is.
   // The body inherits the variables of the text, as the text of bash -c does, so the same aliases are read in it.
-  const budget = activeBudget ?? freshBudget();
   for (const { text, sourced } of scriptBodies(command, parsed.tokens, heredocsByStart(parsed.heredocs))) {
     budget.remaining -= text.length;
     if (budget.remaining < 0) return OVERSIZED_LABEL;

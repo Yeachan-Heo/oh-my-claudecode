@@ -961,6 +961,10 @@ describe('git-guardrails hook', () => {
     ['sh -c \'git config "$NAME" push\'; git lfs pull', 'git alias to inspect'],
     // An option that takes a word of its own puts the key after it: every word is read, so the unreadable key after -f FILE is refused.
     ['git config --file /tmp/c.cfg "$KEY" push; git lfs pull', 'git alias to inspect'],
+    // The set subcommand puts the key after it, and -t takes a word of its own: the key is read after them, so the alias write is refused.
+    ['git config set alias.x \'reset --hard\'; git x', 'git alias to inspect'],
+    ['git config set --global alias.co \'!git push -f\'; git co', 'git alias to inspect'],
+    ['git config -t path alias.x \'reset --hard\'; git x', 'git alias to inspect'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -978,10 +982,11 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).not.toContain('destroys or publishes');
   });
 
-  // Forty substitutions nested in unquoted here-document bodies, each with an assignment of its own: the innermost git push is read, and the guard answers
-  // within the hook's time limit (hooks/hooks.json: 20 s for git-guardrails.mjs). The depth is under the tokenizer's nesting limit (MAX_NESTING, 64).
+  // Forty substitutions nested in unquoted here-document bodies, each with an assignment of its own: the innermost git commit -n is read, and the guard answers
+  // within the hook's time limit (hooks/hooks.json: 20 s for git-guardrails.mjs). A commit label does not end the first detector, so the second one reads the
+  // nest to its bottom. The depth is under the tokenizer's nesting limit (MAX_NESTING, 64).
   it('reads forty nested substitutions in unquoted here-documents within the hook time limit', async () => {
-    let text = 'git push origin main';
+    let text = 'git commit -n -m x';
     for (let level = 39; level >= 0; level -= 1) {
       text = `cat <<E${level}\n$(V${level}=${level} ${text}\n)\nE${level}`;
     }
@@ -989,7 +994,22 @@ describe('git-guardrails hook', () => {
     const result = await runHook(text, enabled);
     expect(Date.now() - started).toBeLessThan(20_000);
     expect(result.code).toBe(2);
-    expect(result.stderr).toContain('blocked "git push"');
+    expect(result.stderr).toContain('blocked "git commit --no-verify"');
+  }, 30_000);
+
+  // The shape whose reads grow with the depth: an apostrophe in an earlier quoted here-document hides the assignments of the nest from the first detector, and
+  // each level is a here-document with an assignment, whose substitution opens the next level. A body is read once per set of inherited variables, and the sets
+  // differ by the path that reaches it, so the reads grow with the depth. The budget of the pass ends the walk: the command is refused within the time limit.
+  it('refuses a nest of here-documents whose reads grow with depth within the hook time limit', async () => {
+    let text = 'echo ok';
+    for (let level = 40; level >= 1; level -= 1) {
+      text = `bash <<E${level}\na_${level}=1\n: $(${text}\n)\nE${level}`;
+    }
+    const started = Date.now();
+    const result = await runHook(`cat <<'Q'\n'\nQ\n${text}`, enabled);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "shell text too large to inspect"');
   }, 30_000);
 
   // Each level runs the alias with one more word, so the text changes at every level: only the depth limit or the scan budget ends the chain.
@@ -1026,6 +1046,8 @@ describe('git-guardrails hook', () => {
     'git -c user.name=x commit',
     // A value after the key of a config write is not a key: only the first word is read as the key.
     'sh -c \'git config user.name "$NAME"\'; git lfs pull',
+    // The same with the set subcommand: its key is user.name, and the unreadable value after it is not a key.
+    'sh -c \'git config set user.name "$NAME"\'; git lfs pull',
     // A wrapper that is not in this shell (sudo) runs eval in a child process, so its assignment does not reach git x.
     'sudo eval "export HOME=/tmp/h"; git x',
     'git reset --soft HEAD~1',
