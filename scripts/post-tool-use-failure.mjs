@@ -15,6 +15,7 @@ import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, td
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
 import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
+import { loadSecretLiterals, maskedCallData } from './lib/secret-literals.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -422,8 +423,12 @@ async function main() {
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
+    // The stored secret literals (secret-mask.mjs, the same as the PostToolUse hook). A sink that writes or sends call text gets
+    // maskedData; a sink that only matches a path, a command or the error reads data.
+    const { literals: secretLiterals } = await loadSecretLiterals();
+    const maskedData = maskedCallData(data, secretLiterals);
 
-    await runAgentPool(data);
+    await runAgentPool(maskedData);
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1): record known Bash/PowerShell error classes. Never affects the hook.
     if (process.env.OMC_SHELL_CHECKS === '1' && (data?.tool_name === 'Bash' || data?.tool_name === 'PowerShell')) {
@@ -431,7 +436,7 @@ async function main() {
         const { hasShellToolError, recordShellToolErrors } = await import('./lib/shell-checks.mjs');
         if (hasShellToolError(data)) {
           const stateRoot = await resolveOmcStateRoot(data.cwd || data.directory || process.cwd());
-          recordShellToolErrors('post-tool-use-failure', data, { logDir: join(stateRoot, 'state', 'shell-checks') });
+          recordShellToolErrors('post-tool-use-failure', maskedData, { logDir: join(stateRoot, 'state', 'shell-checks') });
         }
       } catch { /* best-effort */ }
     }
@@ -439,7 +444,7 @@ async function main() {
     // Last tool error for the work-state registry of the opt-in Jev compaction point.
     if ((process.env.OMC_JEV || '').includes('compaction') && !data?.is_interrupt) {
       try {
-        (await import('./lib/jev-compaction-state.mjs')).recordCompactionState('failure', data);
+        (await import('./lib/jev-compaction-state.mjs')).recordCompactionState('failure', maskedData);
       } catch { /* never breaks the hook */ }
     }
 
@@ -452,7 +457,7 @@ async function main() {
           const { classifyToolError, toolErrorExcerpt } = await import('./lib/tool-error-class.mjs');
           const { recordToolError } = await import('../dist/hooks/subagent-tracker/flow-tracer.js');
           const { error_class, shell_class } = classifyToolError(data.tool_name, data.error, { isInterrupt: data.is_interrupt === true });
-          recordToolError(data.cwd || data.directory || process.cwd(), sessionId, data.tool_name, error_class, toolErrorExcerpt(data.error), shell_class);
+          recordToolError(data.cwd || data.directory || process.cwd(), sessionId, data.tool_name, error_class, toolErrorExcerpt(maskedData.error), shell_class);
         }
       } catch { /* best-effort */ }
     }
@@ -543,7 +548,7 @@ async function main() {
     // the time-gap fallback of countFailureSeries (PACKAGE_GAP_MS) applies when it is null.
     let packageKey = null;
     if (failureSeriesEnabled) {
-      ({ hash: signatureHash, key: seriesKey, pathHash } = errorSeriesKey(toolName, toolInput, error));
+      ({ hash: signatureHash, key: seriesKey, pathHash } = errorSeriesKey(toolName, maskedData.tool_input, maskedData.error || ''));
       const { lastAssistantMessageId } = await import('./lib/jev-denial-counter.mjs');
       packageKey = lastAssistantMessageId(
         typeof data.transcript_path === 'string' && data.transcript_path ? data.transcript_path : undefined,
@@ -596,7 +601,7 @@ async function main() {
     }
 
     // Opt-in (OMC_PAGE_RECOVERY=1): a WebFetch error that names a block points at the recovery skill.
-    const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedErrorHint(toolName, toolInput, error) : null;
+    const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedErrorHint(toolName, maskedData.tool_input, maskedData.error || '') : null;
 
     // Inject continuation guidance so the model analyzes the error instead of stopping.
     // Without this, PostToolUseFailure returns silently and the model may end its turn.

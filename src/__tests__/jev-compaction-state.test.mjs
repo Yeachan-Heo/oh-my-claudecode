@@ -20,7 +20,7 @@ import {
   sweepPastes,
 } from '../../scripts/lib/jev-compaction-state.mjs';
 import * as writers from '../../scripts/lib/context-text-sanitize.mjs';
-import { maskedCallData } from '../../scripts/post-tool-verifier.mjs';
+import { maskedCallData } from '../../scripts/lib/secret-literals.mjs';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
