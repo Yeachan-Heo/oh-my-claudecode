@@ -55,8 +55,10 @@ branch_exists() {
 }
 
 # Builds origin with main and a PR head (refs/pull/1/head) that adds pr.txt, and a clone of it at <case>/local.
+# With the argument "hook" the PR head also holds .husky/post-checkout, which touches <case>/hook-ran, and the clone sets
+# core.hooksPath to the relative .husky, as husky does.
 make_pr_repo() {
-    local case_dir="$1"
+    local case_dir="$1" hook="${2:-}"
     local origin="${case_dir}/origin.git"
     local seed="${case_dir}/seed"
 
@@ -69,10 +71,19 @@ make_pr_repo() {
     git -C "$seed" checkout -q -b pr
     echo pr > "${seed}/pr.txt"
     git -C "$seed" add pr.txt
+    if [[ "$hook" == hook ]]; then
+        mkdir -p "${seed}/.husky"
+        printf '#!/bin/sh\ntouch "%s"\n' "${case_dir}/hook-ran" > "${seed}/.husky/post-checkout"
+        chmod +x "${seed}/.husky/post-checkout"
+        git -C "$seed" add .husky/post-checkout
+    fi
     git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m pr
     git -C "$seed" push -q "$origin" HEAD:refs/pull/1/head
 
     git clone -q "$origin" "${case_dir}/local"
+    if [[ "$hook" == hook ]]; then
+        git -C "${case_dir}/local" config core.hooksPath .husky
+    fi
 }
 
 # Writes the PR record that the gh stub prints. $2 is the isCrossRepository flag (true for a fork).
@@ -278,6 +289,36 @@ for mode in required requierd; do
     assert_equals "psm.sh review, switch ${mode}: creates no worktree" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
     assert_equals "psm.sh review, switch ${mode}: starts no claude" "no" "$(exists "${case_dir}/claude.log")"
     assert_equals "psm.sh review, switch ${mode}: starts no tmux session" "no" "$(exists "${case_dir}/tmux.log")"
+done
+
+echo ""
+echo ""
+echo "=== relative core.hooksPath: the PR's hooks run only with the switch unset, empty or off ==="
+
+for mode in unset "" off required auto; do
+    label="$mode"
+    [[ -n "$mode" ]] || label=empty
+    want=no
+    if [[ "$mode" == unset || "$mode" == "" || "$mode" == off ]]; then want=yes; fi
+
+    case_dir="$(new_case "hook-${label}")"
+    make_pr_repo "$case_dir" hook
+    rc=0
+    (
+        export HOME="${case_dir}/home"
+        if [[ "$mode" == unset ]]; then
+            unset OMC_PSM_REVIEW_SANDBOX
+        else
+            export OMC_PSM_REVIEW_SANDBOX="$mode"
+        fi
+        source "${SCRIPT_DIR}/../lib/config.sh"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_init >/dev/null
+        psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+    ) > "${case_dir}/out" 2>&1 || rc=$?
+    assert_equals "hook, switch ${label}: the worktree is created" "0" "$rc"
+    assert_equals "hook, switch ${label}: the checkout is there" "yes" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1/pr.txt")"
+    assert_equals "hook, switch ${label}: the PR's post-checkout hook runs: ${want}" "$want" "$(exists "${case_dir}/hook-ran")"
 done
 
 echo ""

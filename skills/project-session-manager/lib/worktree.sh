@@ -93,8 +93,13 @@ psm_create_pr_worktree() {
         fi
     fi
 
-    # Create worktree
-    git worktree add "$worktree_path" "psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
+    # Create worktree. With OMC_PSM_REVIEW_SANDBOX set (not off), git runs no hook from the PR tree here: a relative
+    # core.hooksPath (husky) would run the PR's own hooks on the host. The array is never empty (psm.sh runs with set -u).
+    local -a review_git=(git)
+    if [[ -n "${OMC_PSM_REVIEW_SANDBOX:-}" && "${OMC_PSM_REVIEW_SANDBOX}" != off ]]; then
+        review_git=(git -c core.hooksPath=/dev/null)
+    fi
+    "${review_git[@]}" worktree add "$worktree_path" "psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
         echo "error|Failed to create worktree"
         return 1
     }
