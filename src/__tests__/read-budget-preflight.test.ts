@@ -274,6 +274,21 @@ describe('skeletonMayShow: which Read rules stop a skeleton', () => {
     expect(mayShow(bigFile(), root)).toBe(false);
   });
 
+  it('refuses the skeleton while an organization policy source exists, whatever it holds, and gives it back when none is left', () => {
+    mkdirSync(join(configDir(), 'state'), { recursive: true });
+    writeFileSync(join(configDir(), 'remote-settings.json'), '{}');
+    expect(mayShow(bigFile(), root)).toBe(false);
+    rmSync(join(configDir(), 'remote-settings.json'));
+    writeFileSync(join(configDir(), 'state', 'hybrid-settings.json'), '{}');
+    expect(mayShow(bigFile(), root)).toBe(false);
+    rmSync(join(configDir(), 'state'), { recursive: true, force: true });
+    writeFileSync(join(root, 'managed.json'), '{}');
+    expect(mayShow(bigFile(), root)).toBe(false);
+    rmSync(join(root, 'managed.json'));
+    expect(mayShow(bigFile(), root, { CLAUDE_CODE_MANAGED_SETTINGS_PATH: join(root, 'policy') })).toBe(false);
+    expect(mayShow(bigFile(), root)).toBe(true);
+  });
+
   it('refuses the skeleton when a settings file cannot be parsed', () => {
     writeSettings(root, '{ "permissions": ');
     expect(mayShow(bigFile(), root)).toBe(false);

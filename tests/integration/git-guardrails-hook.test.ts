@@ -279,6 +279,9 @@ describe('git-guardrails hook', () => {
     ["git checkout -- '?*'", 'git checkout . (working-tree discard)'],
     ["git checkout -- '*?'", 'git checkout . (working-tree discard)'],
     ["git checkout -- '[!/]*'", 'git checkout . (working-tree discard)'],
+    // The same segment spelled with a caret (git reads ^ in a bracket as !): the whole tree too.
+    ["git checkout -- '[^/]*'", 'git checkout . (working-tree discard)'],
+    ["git restore '[^/]*'", 'git restore . (working-tree discard)'],
     ["git checkout -- './[!/]*'", 'git checkout . (working-tree discard)'],
     ["git checkout -- ':(glob)**/*'", 'git checkout . (working-tree discard)'],
     ["git restore -- ':(glob)**/*'", 'git restore . (working-tree discard)'],
@@ -877,6 +880,102 @@ describe('git-guardrails hook', () => {
     ["bash -c 'omc undo'", 'omc undo'],
     ['npx -c "omc checkpoint rollback abc123 --force"', 'omc checkpoint rollback --force'],
     ['xargs omc checkpoint rollback abc123', 'omc checkpoint rollback --force'],
+    // A git alias defined on the command line (-c alias.NAME=VALUE, --config-env, GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n) runs its value
+    // in place of the subcommand. The alias name is read without case, and an alias chain is followed.
+    ['git -c alias.r="reset --hard" r', 'git reset --hard'],
+    ['git -c alias.r=\'reset --hard\' r', 'git reset --hard'],
+    ['git -c alias.p=\'push --force\' p', 'git push'],
+    ['git -c alias.c=\'clean -fd\' c', 'git clean -f'],
+    ['git -c alias.R=\'reset --hard\' r', 'git reset --hard'],
+    ['git -c alias.a=r -c alias.r=\'reset --hard\' a', 'git reset --hard'],
+    ['git -c alias.r=\'reset --hard\' r HEAD~1', 'git reset --hard'],
+    ['git -c alias.b=\'branch -D\' b feature/x', 'git branch -D'],
+    ['git -c alias.r=\'reset --hard\' -C /tmp r', 'git reset --hard'],
+    ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' git r', 'git reset --hard'],
+    // A value longer than 512 characters is read as the NAME=value word it is: the blanks after reset --hard split no further word, so the alias is reset --hard.
+    [`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0='reset --hard${' '.repeat(600)}' git r`, 'git reset --hard'],
+    ['env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' git r', 'git reset --hard'],
+    ['ZV=\'reset --hard\' git --config-env alias.r=ZV r', 'git reset --hard'],
+    ['ZV=\'reset --hard\' git --config-env=alias.r=ZV r', 'git reset --hard'],
+    ['export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\'; git r', 'git reset --hard'],
+    ['git -c alias.x=\'!git reset --hard\' x', 'git reset --hard'],
+    ['git -c alias.co=\'!git checkout\' co .', 'git checkout . (working-tree discard)'],
+    // A '!' alias runs git, which reads the aliases of the same command: the alias r is defined for the text too.
+    ['git -c alias.r="reset --hard" -c alias.b=\'!git r\' b', 'git reset --hard'],
+    ['sh -c "git -c alias.r=\'reset --hard\' r"', 'git reset --hard'],
+    ['find . -exec git -c alias.r=\'reset --hard\' r \\;', 'git reset --hard'],
+    // An alias whose value the guard cannot read: a value with a $ (the shell that runs git may expand it, and the guard cannot tell a quoted
+    // one), or a --config-env variable the command does not set.
+    ['git -c alias.q=\'!git checkout "$@"\' q .', 'git alias to inspect'],
+    ['git --config-env=alias.r=NOPE r', 'git alias to inspect'],
+    ['git -c alias.r=\'reset $HOME\' r', 'git alias to inspect'],
+    // An alias name or setting the guard cannot read: a name a shell may expand (a $ or a backtick), a -c setting without '=', a GIT_CONFIG_KEY_n with
+    // no GIT_CONFIG_VALUE_n in the text, a GIT_CONFIG_PARAMETERS the guard cannot split. The subcommand is not a builtin, so it may be such an alias.
+    ['N=r; git -c "alias.$N=reset --hard" r', 'git alias to inspect'],
+    ['git -c "alias.$(echo r)=reset --hard" r', 'git alias to inspect'],
+    ['S=\'alias.r=reset --hard\'; git -c "$S" r', 'git alias to inspect'],
+    ['N=r GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.$N GIT_CONFIG_VALUE_0=\'reset --hard\' git r', 'git alias to inspect'],
+    ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r git r', 'git alias to inspect'],
+    ['git -c alias.r r', 'git alias to inspect'],
+    ['GIT_CONFIG_PARAMETERS=bogus git r', 'git alias to inspect'],
+    // An alias defined twice, a chain that does not end, and a value git does not split: each is refused, not read as one of its values.
+    ['git -c alias.r=\'log\' -c alias.r=\'reset --hard\' r', 'git alias to inspect'],
+    ['git -c alias.a=b -c alias.b=a a', 'git alias to inspect'],
+    ['git -c alias.r=\'reset "--hard\' r', 'git alias to inspect'],
+    ['git -c alias.r= r', 'git alias to inspect'],
+    ['git --config-env=alias.$N=ZV r', 'git alias to inspect'],
+    // A text that writes the config a git command reads: an alias or an include written by git config, an include set by -c, or a config file or
+    // home that the text sets. The alias is not in the command line, so the subcommand is refused as an unknown alias.
+    ['git config alias.nuke \'reset --hard\' && git nuke', 'git alias to inspect'],
+    ['git config --add alias.nuke \'reset --hard\'; git nuke', 'git alias to inspect'],
+    ['git -c include.path=/tmp/a.cfg nuke', 'git alias to inspect'],
+    ['GIT_CONFIG_GLOBAL=/tmp/a.cfg git nuke', 'git alias to inspect'],
+    ['HOME=/tmp/h git nuke', 'git alias to inspect'],
+    ['export XDG_CONFIG_HOME=/tmp/x; git nuke', 'git alias to inspect'],
+    // GIT_CONFIG_PARAMETERS is git's own list of the -c settings: single-quoted key=value entries.
+    ['GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'" git r', 'git reset --hard'],
+    ['export GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'"; git r', 'git reset --hard'],
+    // An alias that an earlier export or assignment defines reaches the git command that find or a shell runs.
+    ['export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\'; find . -exec git r \\;', 'git reset --hard'],
+    ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' find . -exec sh -c \'git r\' \\;', 'git reset --hard'],
+    ['export GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'"; find . -exec git r \\;', 'git reset --hard'],
+    // A text read under one set of assignments is read again under another: the second reading runs the alias.
+    ['sh -c \'git r\'; sh -c "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' sh -c \'git r\'"', 'git reset --hard'],
+    // A config source set by the git command itself (a location or an include in its prefix, or an include option) makes its non-builtin subcommand an
+    // unknown alias. A config read, or a location set for another command, does not (see the allowed list).
+    // The alias of a '!' text is read with the assignments of the command that runs the text: the assigned alias r reaches the git r in the text.
+    // The export of the text repeats GIT_CONFIG_KEY_0, so r has more than one value and is refused as unknown.
+    ['HOME=/tmp/h find . -exec git -c alias.b=\'!git nuke\' b \\;', 'git alias to inspect'],
+    ['GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' find . -exec git -c alias.b=\'!git r\' b \\;', 'git alias to inspect'],
+    // A config write in a shell text marks the git commands after it: the alias it writes is not read, so they are refused as unknown.
+    ['sh -c "git config alias.x \'reset --hard\'"; git x', 'git alias to inspect'],
+    ['bash -c "git config alias.x \'reset --hard\'"; git x', 'git alias to inspect'],
+    ['eval "git config alias.x \'reset --hard\'"; git x', 'git alias to inspect'],
+    ['GIT_CONFIG_GLOBAL=/dev/null git lfs pull', 'git alias to inspect'],
+    // An alias that expands to a commit with -n is the hook bypass, whatever the alias is called.
+    ['git -c alias.c=\'commit -n\' c -m x', 'git commit --no-verify'],
+    // GIT_CONFIG_PARAMETERS as git writes the key and the value apart.
+    ['GIT_CONFIG_PARAMETERS="\'alias.r\'=\'reset --hard\'" git r', 'git reset --hard'],
+    // An eval text runs in this shell, also behind command, builtin, time or a { } group: a config location it sets reaches the git command after it.
+    ['eval "export HOME=/tmp/h"; git x', 'git alias to inspect'],
+    ['command eval "export HOME=/tmp/h"; git x', 'git alias to inspect'],
+    ['builtin eval "export HOME=/tmp/h"; git x', 'git alias to inspect'],
+    ['time eval "export HOME=/tmp/h"; git x', 'git alias to inspect'],
+    ['{ eval "export HOME=/tmp/h"; }; git x', 'git alias to inspect'],
+    // Every word after git config is read: a key a shell may expand is refused, whatever the words after it are.
+    ['sh -c \'git config "$NAME" push\'; git lfs pull', 'git alias to inspect'],
+    // An option that takes a word of its own puts the key after it: every word is read, so the unreadable key after -f FILE is refused.
+    ['git config --file /tmp/c.cfg "$KEY" push; git lfs pull', 'git alias to inspect'],
+    // The set subcommand puts the key after it, and -t takes a word of its own: the key is read after them, so the alias write is refused.
+    ['git config set alias.x \'reset --hard\'; git x', 'git alias to inspect'],
+    ['git config set --global alias.co \'!git push -f\'; git co', 'git alias to inspect'],
+    ['git config -t path alias.x \'reset --hard\'; git x', 'git alias to inspect'],
+    // A value the guard cannot read is read as a key too: git config user.name "$NAME" in a shell text may write an alias, so the next unknown git
+    // subcommand is refused. This is the known cost of that cautious rule; the workaround is a separate command.
+    ['sh -c \'git config user.name "$NAME"\'; git lfs pull', 'git alias to inspect'],
+    ['sh -c \'git config set user.name "$NAME"\'; git lfs pull', 'git alias to inspect'],
+    ['git config set -f /tmp/c.cfg "$KEY" push; git lfs pull', 'git alias to inspect'],
+    ['git config rename-section foo "$DST"; git x', 'git alias to inspect'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -894,6 +993,58 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).not.toContain('destroys or publishes');
   });
 
+  // Forty substitutions nested in unquoted here-document bodies, each with an assignment of its own: the innermost git commit -n is read, and the guard answers
+  // within the hook's time limit (hooks/hooks.json: 20 s for git-guardrails.mjs). The commit label is decided by the second detector, which reads the whole text
+  // once: parsedSubcommands collects the substitutions of every unquoted body from that one parse, so git commit -n is found in the loop over the subcommands,
+  // before scriptBodies reads any body again. The depth is under the tokenizer's nesting limit (MAX_NESTING, 64).
+  it('reads forty nested substitutions in unquoted here-documents within the hook time limit', async () => {
+    let text = 'git commit -n -m x';
+    for (let level = 39; level >= 0; level -= 1) {
+      text = `cat <<E${level}\n$(V${level}=${level} ${text}\n)\nE${level}`;
+    }
+    const started = Date.now();
+    const result = await runHook(text, enabled);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git commit --no-verify"');
+  }, 30_000);
+
+  // The shape whose reads grow with the depth: an apostrophe in an earlier quoted here-document hides the assignments of the nest from the first detector, and
+  // each level is a here-document with an assignment, whose substitution opens the next level. A body is read once per set of inherited variables, and the sets
+  // differ by the path that reaches it, so the reads grow with the depth. The budget of the pass ends the walk: the command is refused within the time limit.
+  it('refuses a nest of here-documents whose reads grow with depth within the hook time limit', async () => {
+    let text = 'echo ok';
+    for (let level = 40; level >= 1; level -= 1) {
+      text = `bash <<E${level}\na_${level}=1\n: $(${text}\n)\nE${level}`;
+    }
+    const started = Date.now();
+    const result = await runHook(`cat <<'Q'\n'\nQ\n${text}`, enabled);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "shell text too large to inspect"');
+  }, 30_000);
+
+  // The variables a text inherits are charged to the budget with each body that reads them. The assignment of about 100 kB before the here-document nest is
+  // inherited by all thirty bodies, so the budget ends the walk after about twenty of them. The nest holds no git command and no alias, so the charge is the
+  // only reason for the refusal.
+  it('charges the variables inherited by a nest of here-documents to the budget', async () => {
+    let text = 'echo ok';
+    for (let level = 30; level >= 1; level -= 1) {
+      text = `bash <<E${level}\n: $(${text}\n)\nE${level}`;
+    }
+    const started = Date.now();
+    const result = await runHook(`V=${'a'.repeat(100_000)}\ncat <<'Q'\n'\nQ\n${text}`, enabled);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "shell text too large to inspect"');
+  }, 30_000);
+
+  // Each level runs the alias with one more word, so the text changes at every level: only the depth limit or the scan budget ends the chain.
+  it('refuses an alias chain that grows at every level', async () => {
+    const result = await runHook('git -c alias.a=\'!git a z\' a', enabled);
+    expect(result.code).toBe(2);
+  });
+
   it('refuses a commit under xargs with a message to run git commit as its own command, not through xargs', async () => {
     const result = await runHook('echo --no-verify | xargs git commit -m msg', enabled);
     expect(result.code).toBe(2);
@@ -901,8 +1052,65 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('Run git commit as its own command, not through xargs');
   });
 
+  // The body of a here-document that a shell runs is read with the variables of the text, so an alias the text exports is read in it.
+  it('refuses a commit that an exported alias runs in a here-document a shell reads', async () => {
+    const command = "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.ci GIT_CONFIG_VALUE_0='commit -n'\nbash <<EOF\ngit ci -m x\nEOF";
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git commit --no-verify"');
+  });
+
+  // The config location the shell sets for itself reaches the commands of its body, as it reaches the commands of a bash -c text.
+  it('refuses a non-builtin subcommand in a here-document of a shell that sets its own config location', async () => {
+    const result = await runHook('HOME=/tmp/h bash <<EOF\ngit ci -m x\nEOF', enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git alias to inspect"');
+  });
+
   const allowed = [
     // The contrasts of the wrappers above: the wrapper is skipped and the command behind it is not destructive, or it is not git.
+    // Git config on the command line that defines no destructive alias, or an alias the command does not run.
+    'git -c user.name=x commit',
+    // A wrapper that is not in this shell (sudo) runs eval in a child process, so its assignment does not reach git x.
+    'sudo eval "export HOME=/tmp/h"; git x',
+    'git reset --soft HEAD~1',
+    'git -c alias.l=\'log --oneline\' l',
+    'git -c alias.r=\'reset --hard\' status',
+    'git -c alias.l=\'!git log --oneline\' l',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' git status',
+    'git -c alias.r=\'reset --hard\' -c alias.s=\'status --short\' s',
+    // The contrasts of the unreadable settings: a builtin runs in place of an alias, and a setting that defines no alias is read.
+    'git -c "alias.$N=reset --hard" status',
+    'git -c color.ui status',
+    'GIT_CONFIG_PARAMETERS=bogus git status',
+    // A destructive builtin runs in place of an alias of its name, so an unreadable setting before it does not refuse it: each builtin is read.
+    'git -c "alias.$N=x" push --dry-run',
+    'git -c "alias.$N=x" reset --soft HEAD~1',
+    'git -c "alias.$N=x" clean -n',
+    'git -c "alias.$N=x" branch -d x',
+    'git -c "alias.$N=x" checkout -b x',
+    'git -c "alias.$N=x" restore ./file',
+    // A config write of an alias or an include, and a home that a builtin runs under, are not refused for a builtin subcommand.
+    'git config alias.r \'reset --hard\' && git status',
+    'git -c include.path=/tmp/a.cfg status',
+    'HOME=/tmp/h git status',
+    'GIT_CONFIG_PARAMETERS="\'user.name=x\'" git commit',
+    'GIT_CONFIG_PARAMETERS="\'alias.l=log --oneline\'" git l',
+    'GIT_CONFIG_PARAMETERS="\'alias.r=reset --hard\'" git status',
+    // A config read, a location or an include set for another command, a builtin or a dashed command that git ships (submodule) run in place of an alias.
+    'git config --get alias.co && git co main',
+    'ls src/include.ts && git lfs ls-files',
+    'docker run -e HOME=/root img true; git st',
+    'HOME=/tmp/ci git submodule update --init',
+    'git lfs pull',
+    'git -c user.name=x lfs pull',
+    'GIT_CONFIG_PARAMETERS="\'user.name\'=\'x\'" git lfs pull',
+    'git -c alias.log=\'reset --hard\' log',
+    // The contrasts of the earlier assignments: the alias they define is not destructive, or the git command does not run it.
+    'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=\'log --oneline\'; find . -exec git l \\;',
+    'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\'; find . -exec git status \\;',
+    'sh -c \'git l\'; sh -c "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=\'log --oneline\' sh -c \'git l\'"',
+    'sh -c \'export HOME=/tmp/h; npm ci\'; git lfs pull',
     'timeout 5 git status',
     'nice git log',
     'stdbuf -o0 git status',

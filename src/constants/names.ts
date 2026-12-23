@@ -31,9 +31,11 @@ export const TOOL_CATEGORIES = {
   GITHUB: 'github',
   TELEGRAM: 'telegram',
   CODEGRAPH: 'codegraph',
+  SEMANTIC: 'semantic',
   HINDSIGHT: 'hindsight',
   RESEARCH: 'research',
   SSH: 'ssh',
+  REMOTE: 'remote',
   IMAGE: 'image',
   PATH: 'path',
   GEOIP: 'geoip',
@@ -49,6 +51,8 @@ export const TOOL_CATEGORIES = {
   SANDBOX_RUN: 'sandbox-run',
   EFFECT: 'effect',
   ARTIFACT: 'artifact',
+  CUSTOM: 'custom',
+  DOCUMENT: 'document',
   MEM: 'mem',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
