@@ -13,6 +13,7 @@ import {
   nextEligibleAt,
   normalizeConfig,
   parseWindowSpec,
+  verifyChangeWindow,
 } from '../../scripts/lib/change-window.mjs';
 import {
   changeWindowInstall,
@@ -564,10 +565,11 @@ describe('change window install and uninstall', () => {
     expect(second.lines.join('\n')).toContain('not installed in this worktree; it stays installed in');
   });
 
-  it.skipIf(process.platform !== 'win32')('verify accepts a fresh install on Windows, where every file reports mode 0666', () => {
+  it('verify accepts a fresh install where every file reports mode 0666, as on Windows, on every platform', () => {
     const repo = makeRepo();
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
-    expect(changeWindowVerify({ cwd: repo, out: captured().out })).toBe(0);
+    chmodSync(join(repo, LOCATOR), 0o666);
+    expect(verifyChangeWindow(repo, 'win32')).toEqual([]);
   });
 });
 

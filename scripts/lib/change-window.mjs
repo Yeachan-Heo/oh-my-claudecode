@@ -524,12 +524,12 @@ function wrapperIsIntact(path, entry) {
 }
 
 /** The problems of an installed window, one line each. An empty list means the window is intact. */
-export function verifyChangeWindow(root) {
+export function verifyChangeWindow(root, platform = process.platform) {
   const locator = readLocator(root);
   if (locator === null) return ['not installed: the locator is missing'];
   const problems = [];
   // Node reports every file on Windows as mode 0666, so the mode is checked on POSIX only.
-  if (process.platform !== 'win32' && (statSync(locatorOf(root)).mode & 0o777) !== 0o600) {
+  if (platform !== 'win32' && (statSync(locatorOf(root)).mode & 0o777) !== 0o600) {
     problems.push('the locator is not mode 0600');
   }
   if (!locator.worktrees.includes(root)) problems.push('this worktree is not listed as installed; run install here or uninstall');
