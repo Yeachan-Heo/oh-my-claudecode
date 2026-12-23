@@ -113,7 +113,7 @@ describe.each(AUDIT_SKILLS)('%s skill', (name) => {
 
   it('names no search tool: Claude Code has Grep and Glob, not search', () => {
     for (const text of skillTexts(name)) {
-      expect(text).not.toMatch(/`search`/);
+      expect(text).not.toMatch(/`search`|name: 'search'/);
     }
   });
 });
@@ -502,6 +502,18 @@ describe('find-simplifications base branch', () => {
 
   it('opens the PR against dev', () => {
     expect(read('skills/find-simplifications/references/land.md')).toContain('against `dev`');
+  });
+
+  it('removes a land worktree only when this run created it, and forces that removal', () => {
+    const land = read('skills/find-simplifications/references/land.md');
+    expect(land).toContain('after a successful `git worktree add` in this run');
+    expect(land).toContain('git -C "$root" worktree remove --force "$root/.omc/audit/land-<id>"');
+  });
+
+  it('writes the absolute path of $root into each land command, not a shell variable', () => {
+    const land = read('skills/find-simplifications/references/land.md');
+    expect(land).toContain('Write the absolute path of `$root` into each command');
+    expect(land).not.toContain('Set `root=$(dirname');
   });
 
   it('declares itself maintainer-only, because it is wired to this repository', () => {
