@@ -54,6 +54,7 @@ import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { refineCommand } from './commands/refine.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
+import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
@@ -78,6 +79,7 @@ import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
+import { publicCheckCommand } from './commands/public-check.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
@@ -2084,6 +2086,63 @@ Examples:
   .action(async () => {
     const exitCode = await tddGuardInitCommand();
     process.exit(exitCode);
+  });
+
+program
+  .command('public-check')
+  .description('Report private text (credentials, local paths, organization markers) in tracked, staged or ranged content')
+  .addHelpText('after', `
+Exit codes: 0 clean, 1 findings, 2 error.
+
+Examples:
+  $ omc public-check
+  $ omc public-check --staged --json
+  $ omc public-check --range origin/main`)
+  .option('--tracked', 'Scan tracked files (default)')
+  .option('--staged', 'Scan the added lines of the staged diff')
+  .option('--range <rev>', 'Scan the added lines of the diff against a revision')
+  .option('--json', 'Output as JSON')
+  .action((options) => {
+    process.exit(publicCheckCommand(options));
+  });
+
+/**
+ * Consent command - standing consents, granted by the user in a terminal
+ */
+const consentCmd = program
+  .command('consent')
+  .description('Grant, list and revoke standing consents for exact Bash commands')
+  .addHelpText('after', `
+Examples:
+  $ omc consent grant --bash "git push origin dev" --max-uses 2 --ttl 2h
+  $ omc consent list
+  $ omc consent revoke <id>`);
+
+consentCmd
+  .command('grant')
+  .description('Grant a standing consent after typing yes in a terminal')
+  .option('--bash <command>', 'The exact Bash command to allow')
+  .option('--edit <path>', 'One file to allow an edit of')
+  .option('--webfetch <host>', 'One host to allow WebFetch of')
+  .option('--max-uses <n>', 'How many times the command may run (default: 1)')
+  .option('--ttl <duration>', 'How long the consent lasts, for example 2h, 30m or 1d')
+  .option('--global', 'Allow the command in every project, not only this one')
+  .action(async (options) => {
+    process.exit(await consentGrantCommand(options));
+  });
+
+consentCmd
+  .command('list')
+  .description('List the standing consents and their status')
+  .action(async () => {
+    process.exit(await consentListCommand());
+  });
+
+consentCmd
+  .command('revoke <id>')
+  .description('Revoke a standing consent by id')
+  .action(async (id: string) => {
+    process.exit(await consentRevokeCommand(id));
   });
 
 /**
