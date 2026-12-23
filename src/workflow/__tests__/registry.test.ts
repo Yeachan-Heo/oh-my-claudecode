@@ -83,11 +83,11 @@ describe('workflow registry — risk classes and gate policy', () => {
 });
 
 describe('workflow registry — aliases and classification', () => {
-  it('classifies all 156 installed skills and 22 installed commands exactly once', () => {
+  it('classifies all 160 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-    // execute/review/research and graph ship as real skill directories; 156 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + healthcheck + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + docs-audit + figma.
-    expect(skills).toHaveLength(156);
+    // execute/review/research and graph ship as real skill directories; 160 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + computer-use + repo-recap + semantic-grep-install + stuck + healthcheck + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + docs-audit + figma.
+    expect(skills).toHaveLength(160);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     expect(getEntry('test-audit', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {

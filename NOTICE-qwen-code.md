@@ -1,13 +1,13 @@
 # Notice: files adapted from qwen-code
 
 The files below are adapted from the `agent-reproduce-align`,
-`agent-reproduce-feature`, `repo-hygiene`, `find-simplifications` and `docs-audit-and-refresh` skills of
-qwen-code (https://github.com/QwenLM/qwen-code), licensed under the Apache
-License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Each script
+`agent-reproduce-feature`, `repo-hygiene`, `find-simplifications`, `docs-audit-and-refresh` and
+`semantic-grep-install` skills of qwen-code (https://github.com/QwenLM/qwen-code),
+licensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Each script
 keeps the upstream path in its header comment; the Markdown files are listed
 with their upstream path only.
 
-| Adapted file | Upstream file (`.qwen/skills/`) |
+| Adapted file | Upstream file (`.qwen/skills/` unless the path is given in full) |
 | --- | --- |
 | `skills/agent-reproduce-align/scripts/compare_traces.py` | `agent-reproduce-align/scripts/compare_traces.py` |
 | `skills/agent-reproduce-align/scripts/normalize_trace.py` | `agent-reproduce-align/scripts/normalize_trace.py` |
@@ -28,6 +28,7 @@ with their upstream path only.
 | `skills/find-simplifications/references/survey.md` | `find-simplifications/references/survey.md` |
 | `skills/find-simplifications/references/land.md` | `find-simplifications/references/land.md` |
 | `skills/docs-audit/references/checklist.md` | `docs-audit-and-refresh/references/audit-checklist.md` |
+| `skills/semantic-grep-install/SKILL.md` | `packages/core/src/skills/bundled/zvec-grep-install/SKILL.md` |
 
 ## License text
 
@@ -70,6 +71,7 @@ changes in the port follows it.
 - `skills/find-simplifications/references/survey.md`: modified
 - `skills/find-simplifications/references/land.md`: modified
 - `skills/docs-audit/references/checklist.md`: modified
+- `skills/semantic-grep-install/SKILL.md`: modified
 
 ## Changes made in the port
 
@@ -81,7 +83,9 @@ wording refers to the project under test instead of a specific product. In
 `repo-hygiene` and `find-simplifications`, the body refers to the project under
 test instead of qwen-code; the `metadata.credits` block in the frontmatter names
 qwen-code as the source. In `docs-audit`, the upstream consumers are replaced
-with OMC surfaces.
+with OMC surfaces. In `semantic-grep-install`, the wording is adapted to Claude
+Code: a consent question comes before any install, the check uses `claude mcp get`,
+and the connect step runs only when the zg help lists a Claude Code target.
 
 ## Other ported sources
 
