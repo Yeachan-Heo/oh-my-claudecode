@@ -73,7 +73,6 @@ const STANDALONE_HOOK_LIB_FILES = [
   'effect-guard.mjs',
   'model-routing-override-message.mjs',
   'patch-targets.mjs',
-  'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'regular-file.mjs',
@@ -257,7 +256,7 @@ describe('install() standalone hook reconciliation', () => {
     }
 
     expect(importedHelpers.size).toBeGreaterThan(0);
-    // A helper imports other helpers (plan-turn-guard.mjs imports regular-file.mjs): the closure is what the hook needs at run time.
+    // A helper imports other helpers (work-context.mjs imports regular-file.mjs): the closure is what the hook needs at run time.
     const pending = [...importedHelpers];
     const closure = new Set<string>();
     while (pending.length > 0) {
