@@ -27,7 +27,7 @@ import {
 } from '../../scripts/lib/toolprune.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
-const LSP_RENAME = `${TOOLPRUNE_MCP_PREFIX}lsp_rename`;
+const LSP_CODE_ACTIONS = `${TOOLPRUNE_MCP_PREFIX}lsp_code_actions`;
 const NOW = 1_800_000_000;
 
 function withTempDir(fn) {
@@ -112,11 +112,11 @@ describe('candidates', () => {
 describe('proposeTools', () => {
   it('proposes the candidates unused in the last five sessions of the project that have at least twenty calls each', () => {
     const project = '/work/p';
-    const counts = usageExcept(['NotebookEdit', LSP_RENAME]);
+    const counts = usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]);
     const stats = statsOf(
       [1, 2, 3, 4, 5, 6].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
     );
-    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_RENAME]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
   });
 
   it('proposes nothing with four qualifying sessions', () => {
@@ -162,10 +162,10 @@ describe('proposeTools', () => {
 
   it('counts a call made under the mcp__t__ name as a use of the plugin name', () => {
     const project = '/work/p';
-    const counts = { Read: 30, mcp__t__lsp_rename: 1 };
+    const counts = { Read: 30, mcp__t__lsp_code_actions: 1 };
     const stats = statsOf([1, 2, 3, 4, 5].map((n) => session(project, counts, n * 100)));
     const proposal = proposeTools(stats, project, { sessions: 5, minCalls: 20 });
-    expect(proposal).not.toContain(LSP_RENAME);
+    expect(proposal).not.toContain(LSP_CODE_ACTIONS);
     expect(proposal).toContain('NotebookEdit');
   });
 });
@@ -175,6 +175,12 @@ it('never proposes python_repl or lsp_goto_definition, which the scientist and c
   expect(TOOLPRUNE_CANDIDATES).not.toContain(python);
   expect(TOOLPRUNE_CANDIDATES).not.toContain(`${TOOLPRUNE_MCP_PREFIX}lsp_goto_definition`);
   expect(TOOLPRUNE_NEVER_PRUNED).toContain(python);
+});
+
+it('never proposes lsp_rename, which the refactor skill previews with', () => {
+  const rename = `${TOOLPRUNE_MCP_PREFIX}lsp_rename`;
+  expect(TOOLPRUNE_CANDIDATES).not.toContain(rename);
+  expect(TOOLPRUNE_NEVER_PRUNED).toContain(rename);
 });
 
 function filesUnder(dir) {
@@ -204,7 +210,7 @@ describe('applyToolPruneAtSessionStart', () => {
   const APPLY = { OMC_TOOLPRUNE: 'apply' };
   // Six sessions of the repository, all more than an hour old, that use every candidate except the two named ones.
   const quietStats = (repo) =>
-    statsOf([1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)));
+    statsOf([1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]), n * 100 + 3600)));
 
   it('writes nothing and returns nothing unless the mode is apply', () => {
     withTempDir((repo) => {
@@ -226,7 +232,7 @@ describe('applyToolPruneAtSessionStart', () => {
       expect(notice).toContain('unsetting OMC_TOOLPRUNE');
       expect(notice.length).toBeLessThan(200);
       const settings = JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8'));
-      expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_RENAME]);
+      expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
       // The same proposal again changes nothing and returns nothing.
       expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW })).toBeNull();
     });
@@ -248,7 +254,7 @@ describe('applyToolPruneAtSessionStart', () => {
       const sub = join(repo, 'src');
       const statsFile = join(repo, 'stats.json');
       // The quiet sessions were recorded under the subdirectory; the live one under the project root.
-      const stats = statsOf([1, 2, 3, 4, 5, 6].map((n) => session(sub, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)));
+      const stats = statsOf([1, 2, 3, 4, 5, 6].map((n) => session(sub, usageExcept(['NotebookEdit', LSP_CODE_ACTIONS]), n * 100 + 3600)));
       stats.sessions.live = session(repo, { Read: 1 }, 600);
       writeFileSync(statsFile, JSON.stringify(stats));
       expect(applyToolPruneAtSessionStart(sub, { env: { ...APPLY, CLAUDE_PROJECT_DIR: repo }, statsFile, nowSec: NOW })).toBeNull();
@@ -280,7 +286,28 @@ describe('toolPruneProjectKey', () => {
   });
 });
 
+import { chmodSync } from 'node:fs';
+
 describe('applyTools and restoreTools', () => {
+  it.skipIf(process.getuid?.() === 0)('puts the ownership file back when the settings cannot be written', () => {
+    withTempDir((repo) => {
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      const settingsPath = join(repo, '.claude', 'settings.local.json');
+      writeFileSync(settingsPath, '{"model":"opus"}\n');
+      chmodSync(join(repo, '.claude'), 0o555);
+      try {
+        expect(applyTools(repo, ['WebSearch']).ok).toBe(false);
+      } finally {
+        chmodSync(join(repo, '.claude'), 0o755);
+      }
+      writeFileSync(settingsPath, JSON.stringify({ model: 'opus', permissions: { deny: ['WebSearch'] } }));
+
+      restoreTools(repo);
+
+      expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebSearch']);
+    });
+  });
+
   it('adds the deny rules next to the user entries and restores only the rules it added', () => {
     withTempDir((repo) => {
       mkdirSync(join(repo, '.claude'), { recursive: true });
@@ -290,15 +317,15 @@ describe('applyTools and restoreTools', () => {
         JSON.stringify({ model: 'opus', permissions: { deny: ['Bash(rm -rf *)', 'WebFetch'] } }, null, 2),
       );
 
-      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', LSP_RENAME]);
-      expect(applied).toMatchObject({ ok: true, added: ['NotebookEdit', LSP_RENAME] });
+      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', LSP_CODE_ACTIONS]);
+      expect(applied).toMatchObject({ ok: true, added: ['NotebookEdit', LSP_CODE_ACTIONS] });
       const afterApply = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterApply.model).toBe('opus');
-      expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', LSP_RENAME]);
+      expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', LSP_CODE_ACTIONS]);
       const state = JSON.parse(readFileSync(join(repo, '.omc', 'state', 'toolprune.json'), 'utf8'));
-      expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
+      expect(state.tools).toEqual(['NotebookEdit', LSP_CODE_ACTIONS]);
 
-      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_RENAME] });
+      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_CODE_ACTIONS] });
       const afterRestore = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterRestore.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch']);
       expect(afterRestore.model).toBe('opus');

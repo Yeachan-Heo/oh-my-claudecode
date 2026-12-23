@@ -364,12 +364,38 @@ export function pruneOldEntries(
       }
       const { body } = section;
 
+      // Calculate cutoff date. Days are counted in UTC, like the entry times.
+      const cutoff = new Date();
+      cutoff.setUTCDate(cutoff.getUTCDate() - daysOld);
+
+      // A comment may hide old dated lines. It cannot run across a recent entry heading unless it
+      // opens inside a recent entry: then the hidden lines are only not-pruned text, so no recent
+      // text is removed. An unclosed `<!--` in an old note still cannot swallow the newer entries.
+      const headings = [...body.matchAll(/^### (\d{4}-\d{2}-\d{2} \d{2}:\d{2})/gm)].map((heading) => ({
+        at: heading.index,
+        recent: new Date(`${heading[1]}Z`) >= cutoff,
+      }));
+      const commentEnd = (open: number): number => {
+        const close = body.indexOf("-->", open + 4);
+        if (close < 0) return 0;
+        const crossesRecent = headings.some((h) => h.recent && h.at > open && h.at < close);
+        const opener = headings.filter((h) => h.at < open).at(-1);
+        if (crossesRecent && !opener?.recent) return 0;
+        return close + 3;
+      };
+
       // Match visible timestamps outside comments, but keep offsets into the original text.
       const entryHeading = /^### (\d{4}-\d{2}-\d{2} \d{2}:\d{2})$/;
       const entries: Array<{ timestamp: string; start: number }> = [];
       let start = 0;
-      for (const token of body.matchAll(/<!--[\s\S]*?-->|\r?\n|$/g)) {
-        if (token[0].startsWith("<!--")) continue;
+      let hiddenUntil = 0;
+      for (const token of body.matchAll(/<!--|\r?\n|$/g)) {
+        if (token.index < hiddenUntil) continue;
+        if (token[0] === "<!--") {
+          // An unclosed or blocked `<!--` is plain text and is left for the next token.
+          hiddenUntil = commentEnd(token.index);
+          continue;
+        }
         const line = body.slice(start, token.index);
         const heading = entryHeading.exec(line.replace(HTML_COMMENTS, ""));
         if (heading) {
@@ -377,10 +403,6 @@ export function pruneOldEntries(
         }
         start = token.index + token[0].length;
       }
-
-      // Calculate cutoff date. Days are counted in UTC, like the entry times.
-      const cutoff = new Date();
-      cutoff.setUTCDate(cutoff.getUTCDate() - daysOld);
 
       // Copy retained ranges verbatim so pruning cannot change Markdown indentation.
       const kept: string[] = [];

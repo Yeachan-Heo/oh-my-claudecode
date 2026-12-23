@@ -28,6 +28,8 @@ import { queryWiki } from '../hooks/wiki/query.js';
 import {
   findMemoryDoc,
   memoryIndexEnabled,
+  memoryScopes,
+  openMemoryIndex,
   searchMemoryWiki,
   type MemoryMatchMode,
 } from '../hooks/wiki/memory-index.js';
@@ -81,6 +83,17 @@ interface QueryRow {
 /** Searched-root suffix for empty/no-match results: basename + corpus size (#3858). */
 function searchedSuffix(root: string, pages: number): string {
   return ` (searched ${pages} page${pages === 1 ? '' : 's'} in ${basename(root)}/.omc/wiki)`;
+}
+
+/** Searched-scope suffix for an index search with no hits: the number of indexed documents and the scopes read. */
+async function indexedSuffix(root: string): Promise<string> {
+  const store = await openMemoryIndex(root);
+  try {
+    const count = store.db.prepare('SELECT COUNT(*) AS n FROM documents').get() as { n: number };
+    return ` (searched ${count.n} indexed document${count.n === 1 ? '' : 's'} in scopes ${memoryScopes().join(', ')})`;
+  } finally {
+    store.close();
+  }
 }
 
 // ============================================================================
@@ -281,6 +294,7 @@ export const wikiQueryTool: ToolDefinition<{
           tags: m.doc.tags,
           score: m.score,
           lines: [
+            `**Id:** ${m.doc.id}`,
             `**Preview:** ${m.preview.text}`,
             `**Truncated:** ${m.preview.truncated} | **Full length:** ${m.preview.fullLength}`,
             `**Citation:** ${JSON.stringify(m.citation)}`,
@@ -302,10 +316,11 @@ export const wikiQueryTool: ToolDefinition<{
 
       const pausedNote = search?.vectorPaused ? 'vector_paused: true\n\n' : '';
       if (matches.length === 0) {
+        const searched = search ? await indexedSuffix(root) : searchedSuffix(root, listPages(root).length);
         return {
           content: [{
             type: 'text' as const,
-            text: `${pausedNote}No wiki pages match "${args.query}".${searchedSuffix(root, listPages(root).length)}`,
+            text: `${pausedNote}No wiki pages match "${args.query}".${searched}`,
           }],
         };
       }
@@ -658,7 +673,7 @@ export const wikiReadTool: ToolDefinition<{
 const wikiReadIndexSchema = {
   page: z.string().optional().describe('Page filename or slug (e.g., "auth-architecture" or "auth-architecture.md")'),
   id: z.string().max(200).optional().describe(
-    'Id from wiki_query: wiki:<slug>, note:<timestamp>, directive:<timestamp> or notepad:main',
+    'Id from wiki_query (its **Id:** line): wiki:<slug> or global:<slug>. Or note:<timestamp>, directive:<timestamp> or notepad:main, as omc memory search lists them.',
   ),
   workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
 };
@@ -669,7 +684,7 @@ const wikiReadIndexSchema = {
  */
 export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
   ...wikiReadTool,
-  description: 'Read a wiki page by filename or slug, or any memory item by id (wiki:<slug>, note:<timestamp>, directive:<timestamp>, notepad:main).',
+  description: 'Read a wiki page by filename or slug, or any memory item by id (wiki:<slug>, global:<slug>, note:<timestamp>, directive:<timestamp>, notepad:main).',
   schema: wikiReadIndexSchema,
   handler: async (args: { page?: string; id?: string; workingDirectory?: string }) => {
     if (args.id === undefined) {

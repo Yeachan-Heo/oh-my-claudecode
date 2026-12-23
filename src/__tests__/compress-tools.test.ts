@@ -91,6 +91,13 @@ const fetchOutput = (args: Record<string, unknown>): Promise<Reply> => {
   return tool.handler(args) as Promise<Reply>;
 };
 
+// The text an output_fetch reply returns: the reply is framed as untrusted data, and the meta line is the first line inside the frame.
+const fetchedText = (reply: Reply): string => {
+  const lines = replyText(reply).split('\n');
+  const meta = lines.findIndex((line) => line.startsWith('[output_fetch '));
+  return lines.slice(meta + 1, lines.indexOf('--- END UNTRUSTED CLI RESPONSE ---')).join('\n');
+};
+
 const hashOf = (text: string): string => {
   const match = /hash=([0-9a-f]+)/.exec(text);
   if (!match) throw new Error(`no hash in: ${text.slice(0, 200)}`);
@@ -216,8 +223,7 @@ describe('ctx_compress cuts a JSON document', () => {
     const hash = hashOf(text);
 
     expect(readFileSync(originalPath(getOmcRoot(sandbox.root), SESSION, original), 'utf8')).toBe(original);
-    const head = replyText(await fetchOutput({ sha: hash }));
-    const rest = head.slice(head.indexOf('\n') + 1);
+    const rest = fetchedText(await fetchOutput({ sha: hash }));
     expect(rest.length).toBeGreaterThan(2000);
     expect(original.startsWith(rest)).toBe(true);
   });
@@ -229,8 +235,7 @@ describe('output_fetch reads the original of ctx_compress back', () => {
     const name = writeProjectFile('logs/fetch.log', original);
     const hash = hashOf(replyText(await compress({ path: name })));
 
-    const head = replyText(await fetchOutput({ sha: hash }));
-    const rest = head.slice(head.indexOf('\n') + 1);
+    const rest = fetchedText(await fetchOutput({ sha: hash }));
     expect(rest.length).toBeGreaterThan(2000);
     expect(original.startsWith(rest)).toBe(true);
 
@@ -369,6 +374,11 @@ describe('the compress group', () => {
 
   it('registers output_fetch once when OMC_OUTPUT_INDEX=1 already does', () => {
     const names = tools({ OMC_ENABLE_TOOLS: 'compress', OMC_OUTPUT_INDEX: '1' }).map((tool) => tool.name);
+    expect(names.filter((name) => name === 'output_fetch')).toHaveLength(1);
+  });
+
+  it('registers output_fetch once when the sandbox-run group already does', () => {
+    const names = tools({ OMC_ENABLE_TOOLS: 'compress,sandbox-run' }).map((tool) => tool.name);
     expect(names.filter((name) => name === 'output_fetch')).toHaveLength(1);
   });
 
