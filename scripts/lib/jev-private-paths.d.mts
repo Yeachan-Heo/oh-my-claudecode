@@ -4,10 +4,14 @@
 export const PRIVATE_PATH_MARKER: string;
 
 /**
- * A function that returns its text with the paths of OMC_JEV_COMPACT_PRIVATE_PATHS replaced by
- * PRIVATE_PATH_MARKER, or undefined when the environment lists none.
+ * A function that returns its text with the paths of OMC_JEV_COMPACT_PRIVATE_PATHS replaced by PRIVATE_PATH_MARKER, or
+ * undefined when the environment lists none. An entry shorter than three characters is skipped, unless `bareDrives` is set
+ * and the entry is a bare drive ("C:", "/c", "/mnt/c").
  */
-export function privatePathMask(env: Record<string, string | undefined>): ((text: string) => string) | undefined;
+export function privatePathMask(
+  env: Record<string, string | undefined>,
+  options?: { bareDrives?: boolean },
+): ((text: string) => string) | undefined;
 
 /** The tool call a tool result belongs to, as pruningExcerpt reads it. */
 export interface PruningCall {
@@ -17,9 +21,8 @@ export interface PruningCall {
 }
 
 /**
- * The excerpt context-pruning sends for a tool result of `call`: the text with the private paths hidden, or an empty string
- * when the result may be the contents of a private file (a shell call, a call whose input names a private path, or a relative
- * or unlocated search while cwd is private or unknown).
+ * The excerpt context-pruning sends for a tool result of `call`: the text with the private paths hidden. While an entry is set
+ * (a bare drive counts) it is empty unless the call is a Read of an explicit file path outside every listed path.
  */
 export function pruningExcerpt(text: string, call: PruningCall | undefined, env: Record<string, string | undefined>): string;
 

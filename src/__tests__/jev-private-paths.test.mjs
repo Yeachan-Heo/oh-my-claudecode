@@ -68,8 +68,8 @@ describe('pruningExcerpt: what context-pruning sends of a tool result', () => {
     expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path: 'C:\\Users\\u\\Ledger\\q3.csv' }, cwd: '/work/project' }, {})).toBe('Q3 total');
   });
 
-  it('keeps the text when the call names no file', () => {
-    expect(pruningExcerpt('plain text', { tool: 'WebFetch', input: {}, cwd: '/work/project' }, env)).toBe('plain text');
+  it('sends nothing of a call that names no file while an entry is set', () => {
+    expect(pruningExcerpt('plain text', { tool: 'WebFetch', input: {}, cwd: '/work/project' }, env)).toBe('');
   });
 });
 
@@ -97,6 +97,44 @@ describe('pruningExcerpt: the calls that send nothing', () => {
   it('keeps the text of a relative file path in a directory that is not private', () => {
     expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path: 'q3.csv' }, cwd }, env)).toBe('Q3 total');
   });
+  it.each(['TaskOutput', 'Task', 'Agent', 'Glob', 'Write', 'mcp__files__read'])('sends nothing of a %s result while an entry is set', (tool) => {
+    expect(pruningExcerpt('Q3 total', { tool, input: { task_id: 'b1', prompt: 'read the ledger', pattern: '*' }, cwd }, env)).toBe('');
+  });
+  it.each([
+    ['a relative path that climbs into the private directory', 'C:\\Users\\u\\x', '..\\Ledger\\q3.csv'],
+    ['a relative path that enters it', 'C:\\Users\\u', 'Ledger\\q3.csv'],
+    ['a path with . and .. segments into it', 'C:\\Users\\u', '.\\Ledger\\sub\\..\\q3.csv'],
+    ['an absolute path with .. segments into it', cwd, 'C:\\Users\\u\\Other\\..\\Ledger\\q3.csv'],
+  ])('sends nothing of a Read of %s', (_label, dir, file_path) => {
+    expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path }, cwd: dir }, env)).toBe('');
+  });
+  it('sends nothing of a Read whose path holds an environment variable, an encoded character or a URL scheme', () => {
+    for (const file_path of ['$HOME/Ledger/q3.csv', '%USERPROFILE%\\Ledger\\q3.csv', 'C:%5CUsers%5Cu%5CLedger%5Cq3.csv', 'file:///C:/Users/u/Ledger/q3.csv']) {
+      expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path }, cwd }, env), file_path).toBe('');
+    }
+  });
+  it('sends nothing of a relative Read when the directory of the call is not an absolute path', () => {
+    expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path: 'q3.csv' }, cwd: 'project' }, env)).toBe('');
+    expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path: 'q3.csv' } }, env)).toBe('');
+  });
+  it('sends the text of a Read that resolves outside the list, with the private paths in it hidden', () => {
+    expect(pruningExcerpt('see C:\\Users\\u\\Ledger\\q3.csv', { tool: 'Read', input: { file_path: '../readme.md' }, cwd: 'C:\\Users\\u\\x' }, env)).toBe(`see ${M}`);
+  });
+  it('hides a drive path that follows a JSON newline in the text of a Read outside the list', () => {
+    const sent = pruningExcerpt('{"content":"x\\nC:\\\\Users\\\\u\\\\Ledger\\\\q3.csv"}', { tool: 'Read', input: { file_path: '/work/readme.md' }, cwd }, env);
+    expect(sent).toContain(M);
+    expect(sent).not.toMatch(/ledger|q3/i);
+  });
+  it('a bare drive entry holds the Read of a file on that drive; any other Read is sent as it is', () => {
+    const drive = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'D:\\' };
+    expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path: 'D:\\x\\y.txt' }, cwd }, drive)).toBe('');
+    expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path: '/work/readme.md' }, cwd }, drive)).toBe('Q3 total');
+    expect(pruningExcerpt('Q3 total', { tool: 'Bash', input: { command: 'ls' }, cwd }, drive)).toBe('');
+  });
+  it('the list of only a bare drive in another spelling counts too; short entries alone do not', () => {
+    expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path: 'C:\\x' }, cwd }, { OMC_JEV_COMPACT_PRIVATE_PATHS: 'ab, /,C:\\' })).toBe('');
+    expect(pruningExcerpt('Q3 total', { tool: 'Read', input: { file_path: 'C:\\x' }, cwd }, { OMC_JEV_COMPACT_PRIVATE_PATHS: 'ab, /' })).toBe('Q3 total');
+  });
 });
 
 describe('a drive letter in the spellings of a listed path', () => {
@@ -120,24 +158,44 @@ describe('a drive letter in the spellings of a listed path', () => {
     expect(omitSecretLines('/c/src/a.c', forms)).toBe(SECRET_LINE);
     expect(omitSecretLines('/mnt/c/src/a.c', forms)).toBe(SECRET_LINE);
   });
-  it('the compaction hook holds a bare drive entry in its three spellings, and not a name that ends in the drive letter', () => {
+  it('the Git Bash form after a JSON escape letter keeps its place in the mask; a "." or "~" before it does not', () => {
+    const hideSrc = maskOf('/c/src');
+    expect(hideSrc('x\\n/c/src/a.c')).toBe(`x\\n${M}`);
+    expect(hideSrc('x\\t/c/src/a.c')).toBe(`x\\t${M}`);
+    expect(hideSrc('x\\r/c/src/a.c')).toBe(`x\\r${M}`);
+    expect(hideSrc('./c/src/a.c')).toBe('./c/src/a.c');
+    expect(hideSrc('~/c/src/a.c')).toBe('~/c/src/a.c');
+  });
+  it('the compaction hook holds a bare drive entry in its three spellings, and a drive form after a JSON escape letter', () => {
     const forms = ['d:'].flatMap(driveForms);
     expect(omitSecretLines('open D:/x', forms)).toBe(SECRET_LINE);
     expect(omitSecretLines('open /d/x', forms)).toBe(SECRET_LINE);
     expect(omitSecretLines('open /mnt/d/x', forms)).toBe(SECRET_LINE);
-    expect(omitSecretLines('id: 3', forms)).toBe('id: 3');
+    expect(omitSecretLines('x\\nD:\\x', forms)).toBe(SECRET_LINE);
+  });
+  it('the compaction hook reads the Git Bash form after a JSON escape letter, and not after "." or "~"', () => {
+    const forms = ['/c/src'].flatMap(driveForms);
+    for (const escape of ['\\n', '\\t', '\\r']) expect(omitSecretLines(`x${escape}/c/src/a.c`, forms), escape).toBe(SECRET_LINE);
+    expect(omitSecretLines('./c/src/a.c', forms)).toBe('./c/src/a.c');
+    expect(omitSecretLines('~/c/src/a.c', forms)).toBe('~/c/src/a.c');
   });
 });
 
 // A real run of the hook: a stub Jev records the request, and the excerpt of context-pruning is read from it.
 describe('post-tool-verifier: the excerpt context-pruning sends, read from the request of the real hook', () => {
   const LIST = 'C:\\Users\\u\\Ledger';
+  // The input and the list may be functions of the paths of the run (root, home, cwd, priv).
   async function sentExcerpts(input, list) {
     const root = mkdtempSync(join(tmpdir(), 'pruning-excerpt-'));
     const home = join(root, 'home');
     const cwd = join(root, 'project');
+    const priv = join(root, 'private');
     mkdirSync(home, { recursive: true });
     mkdirSync(cwd, { recursive: true });
+    mkdirSync(priv, { recursive: true });
+    const scene = { root, home, cwd, priv };
+    const body = typeof input === 'function' ? input(scene) : input;
+    const listed = typeof list === 'function' ? list(scene) : list;
     const bodies = [];
     const server = createServer((req, res) => {
       let body = '';
@@ -166,10 +224,10 @@ describe('post-tool-verifier: the excerpt context-pruning sends, read from the r
         OMC_JEV_ENDPOINT: `http://127.0.0.1:${server.address().port}`,
         OMC_JEV_TIMEOUT_MS: '10000',
       });
-      if (list !== undefined) env.OMC_JEV_COMPACT_PRIVATE_PATHS = list;
+      if (listed !== undefined) env.OMC_JEV_COMPACT_PRIVATE_PATHS = listed;
       await new Promise((resolve, reject) => {
         const child = execFile(process.execPath, [join(ROOT, 'scripts', 'post-tool-verifier.mjs')], { cwd, encoding: 'utf8', timeout: 30_000, env }, (error) => (error ? reject(error) : resolve()));
-        child.stdin.end(JSON.stringify({ cwd, session_id: 'session-1', context_window: { used_percentage: 80 }, ...input }));
+        child.stdin.end(JSON.stringify({ cwd, session_id: 'session-1', context_window: { used_percentage: 80 }, ...body }));
       });
       return bodies.flatMap((body) => (body.state?.candidates ?? []).map((candidate) => candidate.excerpt));
     } finally {
@@ -192,6 +250,34 @@ describe('post-tool-verifier: the excerpt context-pruning sends, read from the r
   }, 60_000);
   it('without a configured entry the output of a Bash command is sent as it is', async () => {
     expect(await sentExcerpts({ tool_name: 'Bash', tool_input: { command: 'cat /mnt/c/users/U/ledger/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, undefined)).toEqual(['Q3 total: 4711 EUR']);
+  }, 60_000);
+  it.each([
+    ['TaskOutput', { task_id: 'b1' }],
+    ['Task', { subagent_type: 'general', prompt: 'summarize every file in the ledger folder' }],
+    ['Agent', { subagent_type: 'general', prompt: 'summarize every file in the ledger folder' }],
+  ])('the result of a %s call: nothing of it is sent', async (tool_name, tool_input) => {
+    expect(await sentExcerpts({ tool_name, tool_input, tool_response: 'Q3 total: 4711 EUR' }, LIST)).toEqual(['']);
+  }, 60_000);
+  it('a Grep above the private directory: nothing of its output is sent', async () => {
+    expect(await sentExcerpts(({ root, priv }) => ({ tool_name: 'Grep', tool_input: { pattern: 'total', path: root, output_mode: 'content' }, tool_response: { content: `${priv}/q3.csv:1:Q3 total: 4711 EUR` } }), ({ priv }) => priv)).toEqual(['']);
+  }, 60_000);
+  it('a Read of a relative path that reaches the private directory: nothing is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '../private/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, ({ priv }) => priv)).toEqual(['']);
+  }, 60_000);
+  it('a Read of a path under ~ in the list: nothing is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '~/vault/q3.csv' }, tool_response: 'Q3 total: 4711 EUR' }, '~/vault')).toEqual(['']);
+  }, 60_000);
+  it('a Read of a file outside the list: its first line is sent with the listed path hidden', async () => {
+    expect(await sentExcerpts(({ priv }) => ({ tool_name: 'Read', tool_input: { file_path: '../readme.md' }, tool_response: `see ${priv}/q3.csv for totals` }), ({ priv }) => priv)).toEqual([`see ${M} for totals`]);
+  }, 60_000);
+  it('a bare drive entry holds the Read of a file on that drive; another Read is sent', async () => {
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: 'D:\\x\\y.txt' }, tool_response: 'Q3 total: 4711 EUR' }, 'D:\\')).toEqual(['']);
+    expect(await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '/work/readme.md' }, tool_response: 'Q3 total: 4711 EUR' }, 'D:\\')).toEqual(['Q3 total: 4711 EUR']);
+  }, 60_000);
+  it('a Read whose text holds a drive path after a JSON newline: the path is hidden', async () => {
+    const [sent] = await sentExcerpts({ tool_name: 'Read', tool_input: { file_path: '/work/readme.md' }, tool_response: { content: 'x\nC:\\Users\\u\\Ledger\\q3.csv' } }, LIST);
+    expect(sent).toContain(M);
+    expect(sent).not.toMatch(/ledger|q3/i);
   }, 60_000);
 });
 

@@ -1723,19 +1723,26 @@ const PATH_ESCAPE = /(?<!\\)\\+u([0-9a-fA-F]{4})|%(?:[0-7][0-9a-fA-F]|(?:[cC][2-
 const PATH_DECODE_MAX = 4194304;
 const pathEscape = (all, code) => (code !== undefined ? String.fromCharCode(parseInt(code, 16)) : decodeURIComponent(all));
 
-// A form with a drive letter (C:/x, c:, /c/x) names its place as a whole name: no name character before it or after it, so
-// "bindings/c/src/foo.c" and "/c/srcutil.c" do not name "/c/src". A WSL form (/mnt/c/x) has no left boundary: a UNC path has a
-// distribution name before it. Forms without a drive letter keep the plain match.
-const DRIVE_LETTER_FORM = /^(?:[a-z]:|\/[a-z](?:\/|$))/;
+// A form with a drive letter names its place as a whole name at its right end: no name character after it, so "/c/srcutil.c"
+// does not name "/c/src". "C:" (c:/x) has no left boundary. The Git Bash form (/c/x) names it only after a separator, after a JSON escape
+// letter or at the start, not after a name character, "." or "~": "bindings/c/src/foo.c", "./c/src" and "~/c/src" are not C drive.
+// The text is read with every run of slashes and backslashes as one slash, so "\nC:\x" reads "/nC:/x" and "\n/c/x" reads "/n/c/x".
+// A WSL form (/mnt/c/x) has no left boundary: a UNC path has a distribution name before it. Forms without a drive letter keep the plain match.
+const SLASH_DRIVE_FORM = /^\/[a-z](?:\/|$)/;
 const WHOLE_DRIVE_FORM = /^(?:[a-z]:|\/[a-z](?:\/|$)|\/mnt\/[a-z](?:\/|$))/;
 const NAME_CHAR = /[\p{L}\p{N}_-]/u;
+const NAME_OR_DOT = /[\p{L}\p{N}_.~-]/u;
 const isNameChar = (c) => c !== undefined && NAME_CHAR.test(c);
+const isNameOrDot = (c) => c !== undefined && NAME_OR_DOT.test(c);
+// Whether the Git Bash form at i starts a name: nothing, or a character that is not a name or "." or "~"; or a JSON escape letter
+// (n, t, r) behind a separator, whatever stands before the separator ("x\n/c/x" reads "x/n/c/x").
+const slashDriveStarts = (v, i) => !isNameOrDot(v[i - 1]) || (/[ntr]/.test(v[i - 1]) && v[i - 2] === '/');
 function namesForm(v, p) {
   if (!WHOLE_DRIVE_FORM.test(p)) return v.includes(p);
-  const leftBounded = DRIVE_LETTER_FORM.test(p);
+  const slashDrive = SLASH_DRIVE_FORM.test(p);
   for (let i = v.indexOf(p); i >= 0; i = v.indexOf(p, i + 1)) {
     const end = i + p.length;
-    const leftOk = !leftBounded || !isNameChar(v[i - 1]);
+    const leftOk = !slashDrive || slashDriveStarts(v, i);
     const rightOk = !isNameChar(v[end]) && !(v[end] === '.' && isNameChar(v[end + 1]));
     if (leftOk && rightOk) return true;
   }
