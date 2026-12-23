@@ -100,6 +100,7 @@ beforeAll(() => {
         'fake-memory': { command: node, args: [fakePath, '--memory'] },
         'fake-conditional': { command: node, args: [fakePath, '--conditional'] },
         'fake-no-functions': { command: node, args: [fakePath, '--no-function-breakpoints'] },
+        'fake-no-extras': { command: node, args: [fakePath, '--no-extras'] },
         'fake-no-configuration-done': { command: node, args: [fakePath, '--no-configuration-done'] },
         'fake-initialized-after-launch': { command: node, args: [fakePath, '--initialized-after-launch'] },
       },
@@ -583,9 +584,12 @@ describe('debug tool run control and breakpoints', () => {
     const set = await call({ action: 'set_instruction_breakpoint', memory_reference: '0x1000' });
     expect(set.isError).toBeFalsy();
     expect(sentCommands('setInstructionBreakpoints').at(-1)).toEqual({ breakpoints: [{ instructionReference: '0x1000' }] });
+    const second = await call({ action: 'set_instruction_breakpoint', memory_reference: '0x2000' });
+    expect(second.isError).toBeFalsy();
+    expect(sentCommands('setInstructionBreakpoints').at(-1)).toEqual({ breakpoints: [{ instructionReference: '0x1000' }, { instructionReference: '0x2000' }] });
     const removed = await call({ action: 'remove_instruction_breakpoint', memory_reference: '0x1000' });
     expect(removed.isError).toBeFalsy();
-    expect(sentCommands('setInstructionBreakpoints').at(-1)).toEqual({ breakpoints: [] });
+    expect(sentCommands('setInstructionBreakpoints').at(-1)).toEqual({ breakpoints: [{ instructionReference: '0x2000' }] });
     await call({ action: 'terminate' });
   }, 30_000);
 
@@ -598,9 +602,43 @@ describe('debug tool run control and breakpoints', () => {
     const set = await call({ action: 'set_data_breakpoint', data_id: 'd1' });
     expect(set.isError).toBeFalsy();
     expect(sentCommands('setDataBreakpoints').at(-1)).toEqual({ breakpoints: [{ dataId: 'd1', accessType: 'write' }] });
+    const second = await call({ action: 'set_data_breakpoint', data_id: 'd2' });
+    expect(second.isError).toBeFalsy();
+    expect(sentCommands('setDataBreakpoints').at(-1)).toEqual({ breakpoints: [{ dataId: 'd1', accessType: 'write' }, { dataId: 'd2', accessType: 'write' }] });
     const removed = await call({ action: 'remove_data_breakpoint', data_id: 'd1' });
     expect(removed.isError).toBeFalsy();
-    expect(sentCommands('setDataBreakpoints').at(-1)).toEqual({ breakpoints: [] });
+    expect(sentCommands('setDataBreakpoints').at(-1)).toEqual({ breakpoints: [{ dataId: 'd2', accessType: 'write' }] });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('reports an instruction or data breakpoint the adapter did not verify, with its message', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const instruction = await call({ action: 'set_instruction_breakpoint', memory_reference: '0xbad' });
+    expect(instruction.isError).toBeFalsy();
+    expect(text(instruction)).toContain('instruction 0xbad: not verified (no code at address)');
+    const data = await call({ action: 'set_data_breakpoint', data_id: 'd-bad' });
+    expect(data.isError).toBeFalsy();
+    expect(text(data)).toContain('data d-bad: not verified (address is not writable)');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it.each([
+    ['set_instruction_breakpoint', { memory_reference: '0x1000' }, 'supportsInstructionBreakpoints', 'setInstructionBreakpoints'],
+    ['remove_instruction_breakpoint', { memory_reference: '0x1000' }, 'supportsInstructionBreakpoints', 'setInstructionBreakpoints'],
+    ['data_breakpoint_info', { name: 'x' }, 'supportsDataBreakpoints', 'dataBreakpointInfo'],
+    ['set_data_breakpoint', { data_id: 'd1' }, 'supportsDataBreakpoints', 'setDataBreakpoints'],
+    ['remove_data_breakpoint', { data_id: 'd1' }, 'supportsDataBreakpoints', 'setDataBreakpoints'],
+    ['disassemble', { memory_reference: '0x1000', instruction_count: 2 }, 'supportsDisassembleRequest', 'disassemble'],
+    ['write_memory', { memory_reference: '0x1000', data: 'AAEC' }, 'supportsWriteMemoryRequest', 'writeMemory'],
+    ['modules', {}, 'supportsModulesRequest', 'modules'],
+    ['loaded_sources', {}, 'supportsLoadedSourcesRequest', 'loadedSources'],
+  ])('refuses %s when the adapter does not advertise %s, and sends nothing', async (action, args, capability, command) => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake-no-extras' });
+    const before = sentCommands(command).length;
+    const result = await call({ action, ...args });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain(capability);
+    expect(sentCommands(command).length).toBe(before);
     await call({ action: 'terminate' });
   }, 30_000);
 
@@ -621,7 +659,7 @@ describe('debug tool run control and breakpoints', () => {
     const result = await call({ action: 'write_memory', memory_reference: '0x1000', data: 'AAEC' });
     expect(result.isError).toBeFalsy();
     expect(sentCommands('writeMemory').at(-1)).toEqual({ memoryReference: '0x1000', data: 'AAEC' });
-    expect(text(result)).toContain('bytes written: 3');
+    expect(text(result)).toContain('bytes written: 2');
     await call({ action: 'terminate' });
   }, 30_000);
 
