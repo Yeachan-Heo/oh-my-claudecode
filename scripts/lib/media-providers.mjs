@@ -219,9 +219,12 @@ function startWindowMs(deadline) {
   return deadline === undefined ? REQUEST_TIMEOUT_MS : Math.max(REQUEST_TIMEOUT_MS, deadline - Date.now());
 }
 
-/** One request to fal answered with a 2xx response. A network failure, a timeout or a non-2xx reply throws. */
-async function falFetch(url, key, { method = 'GET', body, timeoutMs = REQUEST_TIMEOUT_MS, signal }) {
-  if (!isAllowedMediaUrl(url)) throw new Error('fal returned a URL that is not allowed');
+/**
+ * One request to fal answered with a 2xx response. The key goes only to `base`, the media.falBaseUrl the job started on: a URL on
+ * any other origin, or plain http off it, is refused before a request is made. A network failure, a timeout or a non-2xx reply throws.
+ */
+async function falFetch(url, key, { base, method = 'GET', body, timeoutMs = REQUEST_TIMEOUT_MS, signal }) {
+  if (!sameOrigin(url, base)) throw new Error('fal URL is not on media.falBaseUrl: the key is not sent');
   let response;
   try {
     response = await fetch(url, {
@@ -266,7 +269,8 @@ const falAdapter = {
     const model = config.models[kind].fal;
     if (!model) throw new Error(`fal has no model for ${kind}: set media.models.${kind}.fal`);
     // The start is paid, so it waits for the attempt's window.
-    const reply = await falJson(`${config.falBaseUrl}/${model}`, falKeyOf(env), {
+    const base = config.falBaseUrl;
+    const reply = await falJson(`${base}/${model}`, falKeyOf(env), {
       method: 'POST',
       body: JSON.stringify({ prompt }),
       timeoutMs: startWindowMs(deadline),
@@ -275,27 +279,30 @@ const falAdapter = {
     if (typeof reply?.status_url !== 'string' || typeof reply?.response_url !== 'string') {
       throw Object.assign(new Error('fal reply has no status_url or response_url'), { paid: true });
     }
-    return {
-      statusUrl: reply.status_url,
-      responseUrl: reply.response_url,
-      cancelUrl: typeof reply.cancel_url === 'string' ? reply.cancel_url : null,
-    };
+    const cancelUrl = typeof reply.cancel_url === 'string' ? reply.cancel_url : null;
+    // The job exists by now, so a refusal ends the attempt without a retry. Later requests send the key to these URLs.
+    for (const url of [reply.status_url, reply.response_url, cancelUrl]) {
+      if (url !== null && !sameOrigin(url, base)) {
+        throw Object.assign(new Error('fal reply names a URL off media.falBaseUrl: the key is not sent to it'), { paid: true });
+      }
+    }
+    return { base, statusUrl: reply.status_url, responseUrl: reply.response_url, cancelUrl };
   },
   async poll(handle, { env, signal }) {
-    const reply = await falJson(handle.statusUrl, falKeyOf(env), { signal });
+    const reply = await falJson(handle.statusUrl, falKeyOf(env), { base: handle.base, signal });
     if (reply.status === 'COMPLETED') return { state: 'done' };
     if (reply.status === 'IN_QUEUE' || reply.status === 'IN_PROGRESS') return { state: 'running' };
     return { state: 'failed', error: `fal status ${String(reply.status)}` };
   },
   async download(handle, { env, kind, config, signal }) {
-    const output = await falJson(handle.responseUrl, falKeyOf(env), { signal });
+    const output = await falJson(handle.responseUrl, falKeyOf(env), { base: handle.base, signal });
     const url = kind === 'video' ? output?.video?.url : (output?.audio?.url ?? output?.audio_file?.url);
     if (typeof url !== 'string') throw new Error('fal output has no media URL');
     return { url, trustedBase: config.falBaseUrl };
   },
   async cancel(handle, { env }) {
     if (!handle.cancelUrl) throw new Error('fal reply has no cancel_url: the request cannot be cancelled');
-    await falFetch(handle.cancelUrl, falKeyOf(env), { method: 'PUT', timeoutMs: CANCEL_TIMEOUT_MS });
+    await falFetch(handle.cancelUrl, falKeyOf(env), { base: handle.base, method: 'PUT', timeoutMs: CANCEL_TIMEOUT_MS });
   },
 };
 

@@ -332,6 +332,60 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     });
   });
 
+  it.each(['status_url', 'response_url', 'cancel_url'])(
+    'fal: a start reply whose %s is on another origin is refused, and the key is not sent there',
+    async (field) => {
+      let foreignHits = 0;
+      const foreign = await localServer((_req, res) => {
+        foreignHits += 1;
+        res.end('{}');
+      });
+      const ref = { base: '' };
+      ref.base = await localServer((req, res) => {
+        res.setHeader('content-type', 'application/json');
+        if (req.method === 'POST' && req.url === '/fal-ai/t') {
+          res.end(
+            JSON.stringify({
+              status_url: field === 'status_url' ? `${foreign}/s` : `${ref.base}/s`,
+              response_url: field === 'response_url' ? `${foreign}/r` : `${ref.base}/r`,
+              cancel_url: field === 'cancel_url' ? `${foreign}/c` : `${ref.base}/c`,
+            }),
+          );
+        } else {
+          res.writeHead(404).end();
+        }
+      });
+      const config = readMediaConfig(configDirWith({ media: { falBaseUrl: ref.base, models: { video: { fal: 'fal-ai/t' } } } }));
+
+      const started = ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env: { FAL_KEY: 'SECRETKEY123' } });
+      await expect(started).rejects.toThrow('the key is not sent');
+      await expect(started).rejects.not.toThrow(/SECRETKEY123/);
+      expect(foreignHits).toBe(0);
+    },
+  );
+
+  it('fal: a poll, a download or a cancel never sends the key to a URL on another origin', async () => {
+    let foreignHits = 0;
+    const foreign = await localServer((_req, res) => {
+      foreignHits += 1;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ status: 'COMPLETED', video: { url: 'https://v3.fal.media/x.mp4' } }));
+    });
+    const config = readMediaConfig(configDirWith({ media: { models: { video: { fal: 'fal-ai/t' } } } }));
+    const env = { FAL_KEY: 'SECRETKEY123' };
+    const handle = {
+      base: config.falBaseUrl,
+      statusUrl: `${foreign}/s`,
+      responseUrl: `${foreign}/r`,
+      cancelUrl: `${foreign}/c`,
+    };
+
+    await expect(ADAPTERS.fal.poll(handle, { env })).rejects.toThrow('the key is not sent');
+    await expect(ADAPTERS.fal.download(handle, { config, env, kind: 'video' })).rejects.toThrow('the key is not sent');
+    await expect(ADAPTERS.fal.cancel(handle, { env })).rejects.toThrow('the key is not sent');
+    expect(foreignHits).toBe(0);
+  });
+
   it('command: the request arrives on stdin as JSON, the output path on stdout, and a non-zero exit fails', async () => {
     const script = join(root, 'provider.mjs');
     writeFileSync(
