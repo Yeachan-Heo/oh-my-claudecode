@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { EventEmitter } from "node:events";
 import type { ReplyListenerDaemonConfig, ReplyListenerState } from "../reply-listener.js";
 import type { SessionMapping } from "../session-registry.js";
 
