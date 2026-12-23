@@ -59,21 +59,6 @@ const ownershipOf = (sessionId, agentId) => {
   return state.agents.find((a) => a.agent_id === agentId)?.file_ownership;
 };
 
-describe('releaseLock', () => {
-  it('refuses to release a claim within its lease, and the message says that the lease holds it', () => {
-    trackerState('s1', { a1: 'running' });
-    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      expect(releaseLock(file('src/x.ts'), { directory: project })).toBe(1);
-      expect(error).toHaveBeenCalledWith(expect.stringContaining('is still within its lease'));
-    } finally {
-      error.mockRestore();
-    }
-    expect(claimCount()).toBe(1);
-  });
-});
-
 describe('fileLocksOn', () => {
   it('is on only for OMC_FILE_LOCKS=1', () => {
     expect(fileLocksOn({ OMC_FILE_LOCKS: '1' })).toBe(true);
@@ -576,6 +561,19 @@ describe('omc locks', () => {
 
   afterEach(() => {
     process.env.HOME = savedHome;
+  });
+
+  it('refuses to release a claim within its lease, and the message says that the lease holds it', () => {
+    trackerState('s1', { a1: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(releaseLock(file('src/x.ts'), { directory: project })).toBe(1);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('is still within its lease'));
+    } finally {
+      error.mockRestore();
+    }
+    expect(claimCount()).toBe(1);
   });
 
   it('refuses to release a claim of a live owner (exit 1, record kept) and removes it with --force', () => {
