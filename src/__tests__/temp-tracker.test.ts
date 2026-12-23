@@ -831,6 +831,19 @@ describe('session end', () => {
     expect(existsSync(outside)).toBe(true);
   });
 
+  it('keeps tracked files with the track switch, which records only, and adds no tempCleanup key', async () => {
+    const project = join(root, 'project-track');
+    initProject(project);
+    const file = makeFile('test_track.py');
+    trackTempFile({ stateDir: join(project, '.omc', 'state'), sessionId: 'sTrack', filePath: file });
+
+    process.env.OMC_TEMP_CLEANUP = 'track';
+    const outcome = await runForegroundSessionEndCleanup(project, 'sTrack', false);
+
+    expect(existsSync(file)).toBe(true);
+    expect(outcome).not.toHaveProperty('tempCleanup');
+  });
+
   it('leaves tracked files alone with the switch off', async () => {
     const project = join(root, 'project-off');
     initProject(project);

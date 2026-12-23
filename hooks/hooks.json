@@ -18,7 +18,7 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 30,
+            "timeout": 120,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/skill-injector.mjs"
@@ -136,6 +136,40 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/git-guardrails.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "if": "Bash(*git *)",
+            "timeout": 600,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/delivery-check-hook.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "if": "Bash(*gh *)",
+            "timeout": 600,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/delivery-check-hook.mjs"
+            ]
+          }
+        ]
+      },
+      {
+        "matcher": "PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 600,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/delivery-check-hook.mjs"
             ]
           }
         ]
