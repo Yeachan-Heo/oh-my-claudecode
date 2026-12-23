@@ -1583,7 +1583,7 @@ The count is kept per session and per agent, and per prompt id: a new prompt sta
 
 `OMC_LOOP_GUARD=warn` or `stop` also turns on the repeat warning of `tool-loop-warning.mjs` inside `post-tool-verifier.mjs`, so the warning reaches the PostToolUse output without a registration of its own.
 
-With `OMC_REPORT_STUCK=1` (the `report_stuck` tool, see [TOOLS.md](./TOOLS.md#stuck-report)), the failure-series final state and a loop-guard refusal end with the line "If you are stuck, call report_stuck with a category.". Unset, neither output carries it.
+With `OMC_REPORT_STUCK=1` (the `report_stuck` tool, see [TOOLS.md](./TOOLS.md#stuck-report)), the failure-series final state, a loop-guard refusal and a loop-guard warn note end with the line "If you are stuck, call report_stuck with a category.". Unset, none of these outputs carries it.
 
 ## Graph Run Switches
 

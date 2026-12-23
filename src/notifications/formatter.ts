@@ -455,6 +455,7 @@ export function formatCompactStart(payload: NotificationPayload): string {
  */
 export function formatAgentStuck(payload: NotificationPayload): string {
   const lines = [`# Agent Stuck`, ""];
+  lines.push(`**Session:** \`${payload.sessionId}\``);
 
   if (payload.stuckReport) {
     lines.push(`**Category:** \`${payload.stuckReport.category}\``);

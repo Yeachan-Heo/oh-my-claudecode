@@ -8,8 +8,9 @@
 import { appendFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { z } from 'zod';
+import { offRecordSwitchOn } from '../../scripts/lib/off-record-gate.mjs';
 import { resolveSessionId } from '../lib/session-id.js';
-import { getOmcRoot, getSessionStateDir } from '../lib/worktree-paths.js';
+import { getOmcRoot, getSessionStateDir, getWorktreeRoot } from '../lib/worktree-paths.js';
 
 const STUCK_CATEGORIES = [
   'looping',
@@ -22,7 +23,7 @@ const STUCK_CATEGORIES = [
 
 const STUCK_DETAIL_MAX = 300;
 
-// Sessions that already got an owner notice in this server process, as `<session>\n<category>`.
+// Owner notices already sent (or being sent) in this server process, as `<session>\n<category>`.
 const notifiedStuck = new Set<string>();
 
 type StuckToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -75,19 +76,28 @@ export const stuckReportTool = {
     } catch (error) {
       return fail(`Not recorded: ${error instanceof Error ? error.message : String(error)}`);
     }
-    // The owner hears about the report only when the agent-stuck event is enabled explicitly in the notification config.
-    // The report is already recorded, so a notification failure never changes the answer. Without a session id the notice
-    // names the session 'unknown'. At most one notice per session and category per server process; later rows are still recorded.
-    try {
-      const { getNotificationConfig } = await import('../notifications/config.js');
-      const key = `${sessionId ?? 'unknown'}\n${category}`;
-      if (!notifiedStuck.has(key) && getNotificationConfig()?.events?.['agent-stuck']?.enabled === true) {
-        notifiedStuck.add(key);
+    // Off-record with no session id: the off-record marker cannot be checked for this report, so the owner notice is not
+    // sent (fail closed). The row above stays. The answer says so.
+    if (!sessionId && offRecordSwitchOn()) {
+      return { content: [{ type: 'text', text: 'Recorded. Not sent to the owner: off-record mode and no session id.' }] };
+    }
+    // The owner hears about the report only when the agent-stuck event is enabled explicitly in the notification profile that
+    // notify selects; notify checks that. The report is already recorded, so a notification failure never changes the answer.
+    // Without a session id the notice names the session 'unknown'. At most one notice per session and category per server
+    // process. A notice that was not sent (not enabled, failed delivery) frees its slot, so a later report can still reach the owner.
+    const key = `${sessionId ?? 'unknown'}\n${category}`;
+    if (!notifiedStuck.has(key)) {
+      notifiedStuck.add(key);
+      let sent = false;
+      try {
         const { notify } = await import('../notifications/index.js');
-        await notify('agent-stuck', { sessionId: sessionId ?? 'unknown', stuckReport: { category, detail } });
+        const projectPath = getWorktreeRoot() ?? process.cwd();
+        const result = await notify('agent-stuck', { sessionId: sessionId ?? 'unknown', projectPath, stuckReport: { category, detail } });
+        sent = result?.anySuccess === true;
+      } catch {
+        // fail-open: see above
       }
-    } catch {
-      // fail-open: see above
+      if (!sent) notifiedStuck.delete(key);
     }
     return { content: [{ type: 'text', text: 'Recorded.' }] };
   },
