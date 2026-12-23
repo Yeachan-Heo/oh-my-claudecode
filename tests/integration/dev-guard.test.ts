@@ -1056,6 +1056,17 @@ describe('/dev guard: working directory and symbolic links', () => {
 });
 
 // Round 6: wrapper directories, cd in pipelines and conditionals, abbreviated options, bsdtar members and options that do not follow a link. Text only, nothing is run.
+describe('/dev guard: a drive-letter working directory', () => {
+  const check = (command: string, cwd?: string) => shell.checkBashCommand(command, { platform: 'linux', syntax: false, env: {}, devNullProbe: probeOf('healthy'), cwd });
+
+  it('gives the guard no directory, so the verdict is the one without a directory', () => {
+    for (const command of ['mkdir -p build && cd build; rm -rf out', 'cd build; rm -rf out', 'rm -rf out', 'unzip a.zip -d out', 'echo x > out']) {
+      expect(check(command, 'C:\\proj').decision, command).toBe(check(command).decision);
+    }
+    expect(check('rm /dev/null', 'C:\\proj').decision).toBe('deny');
+  });
+});
+
 describe('/dev guard: spellings of round 6', () => {
   const check = (command: string, cwd?: string) => shell.checkBashCommand(command, { platform: 'linux', syntax: false, env: {}, devNullProbe: probeOf('healthy'), cwd });
   // env -C and --chdir (any prefix of the long option, the last one counts alone) put the wrapped command in another directory

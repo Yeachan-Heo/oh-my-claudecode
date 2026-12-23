@@ -293,6 +293,7 @@ export { isOmcStatusLine };
  */
 const OMC_HOOK_FILENAMES = new Set([
   'keyword-detector.mjs',
+  'skill-state-expansion.mjs',
   'session-start.mjs',
   'session-end.mjs',
   'pre-tool-use.mjs',
@@ -308,13 +309,15 @@ const OMC_HOOK_FILENAMES = new Set([
  * Shared helpers copied from scripts/lib/ into the standalone hooks/lib directory.
  * state-lock.mjs is not listed: the installer provisions it as a bridge.
  */
-const STANDALONE_HOOK_LIB_FILES = [
+export const STANDALONE_HOOK_LIB_FILES = [
   'atomic-write.mjs',
   'beads-detect.mjs',
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'completion-claim.mjs',
+  'conflict-scan.mjs',
   'config-dir.mjs',
+  'context-text-sanitize.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',
@@ -336,8 +339,11 @@ const STANDALONE_HOOK_LIB_FILES = [
   'shell-parse.mjs',
   'shell-wrappers.mjs',
   'skill-entitlements.mjs',
+  'skill-state-gates.mjs',
+  'skill-states.mjs',
   'state-root.mjs',
   'stdin.mjs',
+  'tool-groups.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
   'whats-new-manifest.mjs',
@@ -903,6 +909,7 @@ const STANDALONE_HOOK_TEMPLATE_FILES = [
   'post-tool-use-failure.mjs',
   'persistent-mode.mjs',
   'code-simplifier.mjs',
+  'skill-state-expansion.mjs',
 ] as const;
 
 function readStandalonePackageIdentity(packageDir: string): { root: string; name: string; version: string; helperPath: string } {

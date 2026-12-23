@@ -89,6 +89,7 @@ const BUDGET_BYTES: Record<string, number> = {
   hindsight: 1200,
   research: 3100,
   ssh: 1900,
+  'ssh-files': 3500,
   remote: 1900,
   image: 2600,
   path: 3000,
@@ -103,6 +104,8 @@ const BUDGET_BYTES: Record<string, number> = {
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
+  x: 700,
+  gitlab: 3400,
   // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
@@ -185,9 +188,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
   // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
   // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
-  const GROUPS_WITHOUT_TOOLS = [
-    'conflict',
-  ];
+  const GROUPS_WITHOUT_TOOLS: string[] = [];
   const toolsOfGroup = (group: string) =>
     buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
 

@@ -46,9 +46,10 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has twenty-eight opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact and sandbox, effect, custom, document, remote, memory-directives, patch, encoding, edit, debug, review, secrets.
-    expect(OPT_IN_GROUPS).toHaveLength(28);
+  it('has thirty-one opt-in groups, each a category of the registry', () => {
+    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact, sandbox, effect, custom, document, remote,
+    // memory-directives, patch, encoding, ssh-files, gitlab, x, edit, debug, review and secrets.
+    expect(OPT_IN_GROUPS).toHaveLength(31);
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
     expect(OPT_IN_GROUPS).toContain('sandbox');
@@ -56,6 +57,9 @@ describe('group names', () => {
     expect(OPT_IN_GROUPS).toContain('patch');
     expect(OPT_IN_GROUPS).toContain('encoding');
     expect(OPT_IN_GROUPS).toContain('memory-directives');
+    expect(OPT_IN_GROUPS).toContain('ssh-files');
+    expect(OPT_IN_GROUPS).toContain('gitlab');
+    expect(OPT_IN_GROUPS).toContain('x');
     expect(OPT_IN_GROUPS).toContain('review');
     expect(OPT_IN_GROUPS).toContain('secrets');
     expect(OPT_IN_GROUPS).toContain('acp');

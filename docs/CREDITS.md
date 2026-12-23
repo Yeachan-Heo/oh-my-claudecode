@@ -22,6 +22,8 @@ are summarized once per upstream source here rather than file-by-file.
 | OMC surface | Kind | Source | Notes |
 | ----------- | ---- | ------ | ----- |
 | `agent-quality` skill | text | [hermes-agent](https://github.com/NousResearch/hermes-agent) (Nous Research, MIT) | troubleshooting checklist from `apps/docs/content/en/guides/troubleshooting-agent-quality.md`, rewritten for Claude Code and OMC commands |
+| `code-wiki` skill | text | [hermes-agent](https://github.com/NousResearch/hermes-agent) `optional-skills/software-development/code-wiki/SKILL.md` (MIT) | page list, Mermaid pitfalls and state-file fields carried over and adapted; verifier written for OMC |
+| `code-wiki` citations (`scripts/lib/citations.mjs`) | port | [claude-mem](https://github.com/thedotmack/claude-mem) `plugin/skills/pathfinder/SKILL.md` (Apache-2.0) | citation rules ported in approach; repository checks written for OMC |
 | `pr` summary visuals | idea | [show-me](https://github.com/humanlayer/skills/blob/main/plugins/show-me/skills/show-me/SKILL.md) (Dex Horthy, Humanlayer) | smallest visual that proves the change |
 | `pr` merge-danger framing | idea | [mattpocock/skills](https://github.com/mattpocock/skills) | |
 | `arena` skill | idea | pstack arena | N-candidate bakeoff re-expressed on OMC's Task fan-out and `omc team` worktree isolation |
@@ -84,6 +86,8 @@ are summarized once per upstream source here rather than file-by-file.
 | `repo-health` skill | text | [gemini-cli](https://github.com/google-gemini/gemini-cli) `tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md`, Apache-2.0 | report wording carried over; the collector script is OMC's own |
 | `healthcheck` skill | text | openclaw `skills/healthcheck/SKILL.md`, MIT | audit sections and hardening menu wording; OMC check commands replace the original ones |
 | `co-change` skill and `skills/co-change/scripts/check.mjs` | text | loom `.claude/skills/loom-change/SKILL.md` (Apache-2.0, Copyright 2026 ClickHouse, Inc.) | companion-file table layout and procedure wording |
+| `src/lib/egress/proxy.ts` and `src/lib/egress/supervisor.ts` (`OMC_EGRESS_TUNNEL`) | port | [loopx](https://github.com/loopx-project/loopx) `examples/ssh_reverse_proxy_supervisor.py` (Apache-2.0, see NOTICE) | loopback CONNECT proxy and ssh reverse-forward supervisor, rewritten in TypeScript; the sudo branch of the cleanup is left out |
+| `omc instructions` (`src/lib/instructions/`, `templates/github/omc-instructions-closed.yml`) | mechanism | loom `integrations/instructions-ci/README.md` (Apache-2.0, Copyright 2026 ClickHouse, Inc.) | exit codes, closed-PR decline flow and the hidden-marker idea; no code was copied |
 | `repo-recap` skill | mechanism | rtk repo-recap (Apache-2.0) | recap sections, action labels and empty-state wording adapted; text rewritten |
 | `src/features/repo-recap/collect.ts` | mechanism | rtk repo-recap (Apache-2.0) | size bands, 1000-line and 10-file limits, 50% file-overlap and three-PR cluster rules; pure reimplementation |
 | `semantic-grep-install` skill | text | qwen-code `zvec-grep-install` skill (Apache-2.0) | wording adapted to Claude Code: consent question before any install, `claude mcp get` check, connect step only when the zg help lists a Claude Code target |

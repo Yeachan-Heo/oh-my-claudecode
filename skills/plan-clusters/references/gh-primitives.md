@@ -109,7 +109,7 @@ What this plan does not cover, with pointers to other masters.
 ## Final state check
 
 ```bash
-gh issue list -R OWNER/NAME --state open --json number,title --jq '.[] | "\(.number)\t\(.title)"'
+gh issue list -R OWNER/NAME --state open --json number,title --limit 1000 --jq '.[] | "\(.number)\t\(.title)"'
 ```
 
 The output should list exactly the plan masters.
