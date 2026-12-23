@@ -1064,4 +1064,67 @@ describe('config migration user scope', () => {
     expect(readJson(claudePath)).toEqual({ numStartups: 1 });
     expect(existsSync(manifestPath)).toBe(false);
   });
+
+  it('reports a Codex dotted key and a table array under a server, and plans neither server to be imported', () => {
+    writeFileSync(codexPath, [
+      '[mcp_servers.fs]',
+      'command = "npx"',
+      'env.EXTRA = "1"',
+      '',
+      '[mcp_servers.git]',
+      'command = "git-bin"',
+      '',
+      '[[mcp_servers."git".tools]]',
+      'name = "log"',
+      '',
+    ].join('\n'));
+
+    const items = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot }).items;
+    const fs = items.find(item => item.name === 'fs');
+    const git = items.find(item => item.name === 'git');
+
+    expect(fs?.action).toBe('conflict');
+    expect(fs?.reason).toContain('env.EXTRA');
+    expect(git?.action).toBe('conflict');
+    expect(git?.reason).toContain('[[mcp_servers."git".tools]]');
+  });
+
+  it('keeps the registry entries apply does not import as they are, a disabled entry and its cwd included', () => {
+    mkdirSync(dirname(registryPath), { recursive: true });
+    const kept = { command: 'keep-bin', disabled: true, cwd: '/work/keep' };
+    writeFileSync(registryPath, JSON.stringify({ keep: kept }, null, 2));
+
+    applyFromCursor();
+
+    expect(readJson(registryPath)).toEqual({ keep: kept, gamma: { command: 'gamma-bin' } });
+  });
+
+  it('names the registry file, and not its content, when the registry is not valid JSON', () => {
+    mkdirSync(dirname(registryPath), { recursive: true });
+    const broken = '{"keep": {"env": {"TOKEN": "sekret-value"}},';
+    writeFileSync(registryPath, broken);
+
+    let message = '';
+    try {
+      applyFromCursor();
+    } catch (error) {
+      message = (error as Error).message;
+    }
+
+    expect(message).toContain(`MCP registry ${registryPath} is not valid JSON`);
+    expect(message).not.toContain('sekret-value');
+    expect(readFileSync(registryPath, 'utf-8')).toBe(broken);
+  });
+
+  it('reports an imported server that Codex keeps from its own manual table, and leaves that table alone', () => {
+    writeFileSync(codexPath, '[mcp_servers.delta]\ncommand = "other-bin"\n');
+    mkdirSync(join(testRoot, '.cursor'), { recursive: true });
+    writeFileSync(join(testRoot, '.cursor', 'mcp.json'), JSON.stringify({ mcpServers: { delta: { command: 'delta-bin' } } }));
+
+    const result = applyMigrationPlan(buildMigrationPlan({ from: 'cursor', scope: 'user', projectRoot: testRoot }), { overwrite: false });
+
+    expect(result.written.map(item => item.name)).toContain('delta');
+    expect(result.codexKept).toEqual(['delta']);
+    expect(readFileSync(codexPath, 'utf-8')).toContain('command = "other-bin"');
+  });
 });
