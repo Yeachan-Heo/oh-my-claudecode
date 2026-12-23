@@ -8,7 +8,8 @@ import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
 import { haConnection, haRest, type HaConnection } from '../integrations/homeassistant.js';
 import { defaultChannelHttp } from '../notifications/channel-transports.js';
-import { redactTokens } from '../notifications/redact.js';
+import { redactReplyTokens, redactTokens } from '../notifications/redact.js';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 const RESULT_CAP_BYTES = 16384;
@@ -145,9 +146,23 @@ async function handleListServices(args: unknown): Promise<Reply> {
   });
 }
 
+/** Masks the reply tokens in every string of the service data, so text the model wrote leaves masked. Keys are kept. */
+function redactTextFields(value: unknown): unknown {
+  if (typeof value === 'string') return redactReplyTokens(value);
+  if (Array.isArray(value)) return value.map(redactTextFields);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redactTextFields(entry)]));
+  }
+  return value;
+}
+
 async function handleCallService(args: unknown): Promise<Reply> {
   const parsed = callService.safeParse(args);
   if (!parsed.success) return invalid('ha_call_service', 'domain and service are required');
+  // A service call can post a notification or a message on Home Assistant, so an off-record session sends none.
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    return reply('ha_call_service', 'Not sent: this session is off-record.', true);
+  }
   const { domain, service, entity_id, data } = parsed.data;
   if (!NAME.test(domain) || !NAME.test(service)) return invalid('ha_call_service', 'domain and service are names');
   if (BLOCKED_DOMAINS.has(domain)) return reply('ha_call_service', `Service domain ${domain} is blocked.`, true);
@@ -156,7 +171,8 @@ async function handleCallService(args: unknown): Promise<Reply> {
   }
   if (entity_id !== undefined && !ENTITY_ID.test(entity_id)) return invalid('ha_call_service', 'entity_id is malformed');
   return withConnection('ha_call_service', async (conn) => {
-    const body = { ...(data ?? {}), ...(entity_id !== undefined ? { entity_id } : {}) };
+    const serviceData = data === undefined ? {} : (redactTextFields(data) as Record<string, unknown>);
+    const body = { ...serviceData, ...(entity_id !== undefined ? { entity_id } : {}) };
     await haRest(defaultChannelHttp, conn, 'POST', `/api/services/${domain}/${service}`, body);
     return `Called ${domain}.${service}${entity_id !== undefined ? ` on ${entity_id}` : ''}.`;
   });

@@ -1597,7 +1597,7 @@ Lists Home Assistant services by domain, so a model can see which actions a devi
 
 #### `ha_call_service`
 
-Calls a service: `domain`, `service`, optional `entity_id` and a `data` object. The domains `shell_command`, `command_line`, `python_script`, `pyscript`, `hassio`, `rest_command`, `script`, `automation` and `homeassistant` are refused. The target goes in `entity_id`: `data` may not carry `entity_id`, `device_id`, `area_id`, `floor_id` or `label_id`. The result never carries the token.
+Calls a service: `domain`, `service`, optional `entity_id` and a `data` object. The domains `shell_command`, `command_line`, `python_script`, `pyscript`, `hassio`, `rest_command`, `script`, `automation` and `homeassistant` are refused. The target goes in `entity_id`: `data` may not carry `entity_id`, `device_id`, `area_id`, `floor_id` or `label_id`. The result never carries the token. In an off-record session the call is refused before anything is sent, and the text strings in `data` are masked for reply tokens before they leave.
 
 ## Disabling Tool Groups
 

@@ -1,4 +1,8 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import { startHomeassistantStub, type HomeassistantStub } from '../../mcp/sources/__tests__/fixtures/homeassistant-stub.js';
 import { homeassistantTools } from '../homeassistant-tools.js';
 import { runChannelAction } from '../../notifications/channel-actions.js';
@@ -69,6 +73,35 @@ describe('ha_call_service', () => {
       auth: `Bearer ${TOKEN}`,
       body: { entity_id: 'light.a' },
     });
+  });
+
+  it('refuses a call in an off-record session and reaches no server', async () => {
+    const logDir = mkdtempSync(join(tmpdir(), 'omc-ha-off-record-'));
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    vi.stubEnv('OMC_JEV_LOG_DIR', logDir);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'ha-session');
+    try {
+      expect(setOffRecord({ sessionId: 'ha-session', offRecord: true })).toBe(true);
+      const result = await call('ha_call_service', { domain: 'light', service: 'turn_on', entity_id: 'light.a' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('off-record');
+      expect(stub.rest).toHaveLength(0);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(logDir, { recursive: true, force: true });
+    }
+  });
+
+  it('masks reply tokens in the text fields of data before the call leaves', async () => {
+    const secret = 'abcdefghijklmnopqrstuvwxyz012345';
+    await call('ha_call_service', {
+      domain: 'persistent_notification',
+      service: 'create',
+      data: { message: `use Bearer ${secret} now`, title: 'OMC' },
+    });
+    expect(stub.rest).toHaveLength(1);
+    expect(JSON.stringify(stub.rest[0].body)).not.toContain(secret);
+    expect(stub.rest[0].body).toMatchObject({ title: 'OMC' });
   });
 
   it('merges data into the body', async () => {

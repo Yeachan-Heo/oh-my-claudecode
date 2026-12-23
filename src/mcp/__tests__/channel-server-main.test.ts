@@ -89,6 +89,14 @@ function startEntry(): () => string {
     stdio: ['pipe', 'ignore', 'pipe'],
   });
   children.push(child);
+  child.stdin?.on('error', () => {});
+  // The client's opening messages. stdin stays open, as a real client's does: the server starts its sources on notifications/initialized.
+  for (const message of [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+  ]) {
+    child.stdin?.write(`${JSON.stringify(message)}\n`);
+  }
   child.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk.toString('utf8')));
   return () => stderr.join('');
 }
@@ -96,7 +104,7 @@ function startEntry(): () => string {
 describe('channel server entry point', () => {
   it('registers the homeassistant and msgraph sources that OMC_CHANNEL_SOURCES names', async () => {
     const stderr = startEntry();
-    // A source is started once the server is connected. A registered source that cannot start logs why, so both
+    // A source starts once the client sends notifications/initialized, which startEntry sends after initialize. A registered source that cannot start logs why, so both
     // "source ... failed" lines show that both are registered. An unregistered name logs "unknown channel source" first.
     await waitFor(
       () =>

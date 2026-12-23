@@ -561,6 +561,14 @@ describe('email source in the omc-channel runtime', () => {
         env: { ...process.env, OMC_CHANNEL: '1', OMC_CHANNEL_SOURCES: 'email', OMC_EMAIL: email },
         stdio: ['pipe', 'ignore', 'pipe'],
       });
+      child.stdin?.on('error', () => {});
+      // The client's opening messages. stdin stays open: the server starts its sources on notifications/initialized.
+      for (const message of [
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+      ]) {
+        child.stdin?.write(`${JSON.stringify(message)}\n`);
+      }
       child.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk.toString('utf8')));
       return { child, stderr: () => stderr.join('') };
     };
