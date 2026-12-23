@@ -11,6 +11,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { processSubagentStop } from '../hooks/subagent-tracker/index.ts';
 import { runForegroundSessionEndCleanup } from '../hooks/session-end/index.ts';
+import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.ts';
 import { listLocks, locksCommand, releaseLock } from '../cli/commands/file-claims.ts';
 import {
   claimFile,
@@ -269,6 +270,38 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     hook(editOf('a1', 'src/x.ts'));
     expect(releaseOwnerClaims({ stateDir, agentId: 'a1', sessionId: 's1' })).toBe(1);
     expect(decisionOf(hook(editOf('a2', 'src/x.ts')))).toBeNull();
+  });
+
+  it('keeps a claim made in a submodule under OMC_STATE_DIR where the hook, SubagentStop and releaseLock all read it', () => {
+    // The hook, SubagentStop and releaseLock resolve the claim root from the git toplevel of the submodule, so one state dir serves all three.
+    const central = join(root, 'central');
+    const sub = join(project, 'mysub');
+    const subSource = join(root, 'sub-source');
+    const identity = { GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+    const git = (cwd, args) => spawnSync('git', args, { cwd, env: { ...process.env, ...identity }, encoding: 'utf8' });
+    mkdirSync(subSource, { recursive: true });
+    git(subSource, ['init', '-q']);
+    writeFileSync(join(subSource, 'README.md'), 'sub\n');
+    git(subSource, ['add', 'README.md']);
+    git(subSource, ['commit', '-q', '-m', 'init']);
+    git(project, ['init', '-q']);
+    git(project, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    git(project, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', subSource, 'mysub']);
+    const previous = process.env.OMC_STATE_DIR;
+    try {
+      process.env.OMC_STATE_DIR = central;
+      stateDir = join(getOmcRoot(getGitTopLevel(sub)), 'state');
+      trackerState('s1', { a1: 'running' });
+      const edit = { tool_name: 'Edit', agent_id: 'a1', cwd: sub, tool_input: { file_path: join(sub, 'src/x.ts'), old_string: 'a', new_string: 'b' } };
+      expect(decisionOf(hook(edit, { OMC_STATE_DIR: central }))).toBeNull();
+      expect(releaseLock(join(sub, 'src/x.ts'), { directory: sub })).toBe(1);
+      processSubagentStop({ session_id: 's1', cwd: sub, agent_id: 'a1', agent_type: 'executor' });
+      expect(releaseLock(join(sub, 'src/x.ts'), { directory: sub })).toBe(0);
+      expect(claimCount()).toBe(0);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous;
+    }
   });
 
   it('does nothing without OMC_FILE_LOCKS=1: no denial and no claims directory', () => {
