@@ -1433,10 +1433,6 @@ sessionCmd
   });
 
 /**
- * Skill curator command - status, curation, locks, archive and restore of learned skills
- */
-
-/**
  * Memory command - inspect and remove project memory directives
  */
 const memoryCmd = program
