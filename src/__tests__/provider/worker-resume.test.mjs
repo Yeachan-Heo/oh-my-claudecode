@@ -143,10 +143,11 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
   it.each([
     ['no free account (the only account is benched by the limit)', () => pool(['a']), 'aborted-no-account'],
     ['no key (the account the resume takes has no key file)', () => [...pool(['a']), account('b', { file: '/nonexistent/provider-worker-b.token' })], 'aborted-no-key'],
-  ])('a resume with %s ends the wrapper with exit 3, not with the signal of the child it ended', (_, accounts, result) => {
+  ])('a resume with %s does not stop the child: the wrapper ends with the exit code of the child, not with a signal of its own', (_, accounts, result) => {
     const f = fixture(accounts(), 'process');
     const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1' });
-    expect(r.status, r.stderr).toBe(3);
+    expect(r.status, r.stderr).toBe(1);
+    expect(existsSync(join(f.home, 'sigterm-1'))).toBe(false);
     expect(f.runs()).toHaveLength(1);
     expect(f.rowsOf('workers.jsonl').filter((row) => row.result === result)).toHaveLength(1);
     expect(r.stderr).toContain('the session is not resumed');
