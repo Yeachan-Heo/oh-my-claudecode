@@ -31,6 +31,7 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { logEnforcement } from './lib/enforcement-log.mjs';
 import { activeUnattendedMode } from './lib/unattended-mode.mjs';
 import { readUsageRows, scanSessionUsage, sessionKey, sumRows } from './lib/usage-ledger.mjs';
+import { yieldToDispatcher } from './lib/stop-primary.mjs';
 
 /**
  * Token spend of the session: the usage ledger after an incremental scan of
@@ -55,6 +56,7 @@ function blockReason({ mode, spend, budget }) {
 }
 
 async function main() {
+  if (yieldToDispatcher()) return;
   const started = Date.now();
   const enforce = process.env.OMC_BUDGET_ENFORCE || 'shadow';
   if (enforce === 'off') process.exit(0);
