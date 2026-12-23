@@ -27,3 +27,22 @@ export const EffectScopeSchema = z
 export const EffectKeySchema = z
   .string()
   .refine((key) => !hasLoneSurrogate(key), 'invalid effect key: unpaired UTF-16 surrogate');
+
+/**
+ * Check a parsed JSON value iteratively: containers must stay within `maxDepth`, and numbers must be finite so a
+ * stored receipt cannot be rewritten by JSON serialization (for example 1e400 parsed to Infinity becomes null).
+ */
+export function isBoundedJsonValue(root: unknown, maxDepth: number): boolean {
+  const stack: Array<{ value: unknown; depth: number }> = [{ value: root, depth: 0 }];
+  while (stack.length > 0) {
+    const { value, depth } = stack.pop() as { value: unknown; depth: number };
+    if (depth > maxDepth) return false;
+    if (typeof value === 'number' && !Number.isFinite(value)) return false;
+    if (Array.isArray(value)) {
+      for (const item of value) stack.push({ value: item, depth: depth + 1 });
+    } else if (value !== null && typeof value === 'object') {
+      for (const item of Object.values(value as Record<string, unknown>)) stack.push({ value: item, depth: depth + 1 });
+    }
+  }
+  return true;
+}

@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { basename, dirname, join, resolve } from 'path';
 import { formatSwallowedError } from '../../lib/swallowed-error.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { displayText } from './embedder.js';
 
 const require = createRequire(import.meta.url);
 type DatabaseConstructor = new (path: string) => Database;
@@ -99,9 +100,14 @@ function autoBuildErrorPath(dbPath: string): string {
 }
 
 /** Records a failed automatic build next to the index. The next build that succeeds clears the record. */
-export function writeAutoBuildError(dbPath: string, error: unknown): void {
+export function writeAutoBuildError(
+  dbPath: string,
+  error: unknown,
+  apiKey: string | undefined = process.env.OMC_SEMANTIC_API_KEY,
+): void {
   mkdirSync(dirname(dbPath), { recursive: true });
-  const record: AutoBuildError = { at: new Date().toISOString(), message: formatSwallowedError(error) };
+  const message = displayText(formatSwallowedError(error), apiKey);
+  const record: AutoBuildError = { at: new Date().toISOString(), message };
   writeFileSync(autoBuildErrorPath(dbPath), JSON.stringify(record));
 }
 

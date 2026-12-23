@@ -123,7 +123,7 @@ describe('shouldApplyRule glob matching', () => {
 });
 
 function contentRule(metadata: RuleMetadata, relativePath = 'rules/x.md'): ContentRule {
-  return { path: `${ROOT}/.omc/${relativePath}`, relativePath, content: 'body', contentHash: relativePath, metadata, projectRoot: ROOT };
+  return { path: `${ROOT}/.omc/${relativePath}`, relativePath, content: 'body', contentHash: relativePath, metadata, projectRoot: ROOT, userLevel: false };
 }
 
 describe('content conditions in path matching', () => {
@@ -233,5 +233,32 @@ describe('matchContentRules', () => {
     expect(result.timedOut.length).toBeLessThanOrEqual(5);
     expect(result.skipped).toContain(rules[5]);
     expect(result.timedOut.length + result.skipped.length).toBe(6);
+  });
+});
+
+describe('globs against a rule with a project root', () => {
+  const subRoot = `${ROOT}/packages/web`;
+
+  it('does not apply a rule to a file outside its project root, even when the glob would match its path', () => {
+    expect(shouldApplyRule({ globs: '**/*.ts' }, `${ROOT}/packages/api/server.ts`, subRoot).applies).toBe(false);
+    expect(shouldApplyRule({ globs: '**/*.ts' }, `${ROOT}/other.ts`, subRoot).applies).toBe(false);
+  });
+
+  it('still applies a rule to a file inside its project root, and to a name that only starts with two dots', () => {
+    expect(shouldApplyRule({ globs: '**/*.ts' }, `${subRoot}/src/a.ts`, subRoot).applies).toBe(true);
+    expect(shouldApplyRule({ globs: '**/*.ts' }, `${subRoot}/..cache/a.ts`, subRoot).applies).toBe(true);
+  });
+
+  it('does not let a content rule with globs fire on a call that names a file outside its project root', () => {
+    const rule = { ...contentRule({ condition: 'TODO', globs: '**/*.ts', on: 'tool-input', action: 'deny' }), projectRoot: subRoot };
+    const result = matchContentRules([rule], { on: 'tool-input', toolName: 'Write', filePath: `${ROOT}/packages/api/server.ts`, text: 'TODO fix' });
+    expect(result.matches).toEqual([]);
+    expect(result.skipped).toEqual([]);
+  });
+
+  it('still applies a user-level content rule with globs to a file outside the project root of the working directory', () => {
+    const rule = { ...contentRule({ condition: 'KEY=', globs: '**/.env', on: 'tool-input', action: 'deny' }), projectRoot: subRoot, userLevel: true };
+    const result = matchContentRules([rule], { on: 'tool-input', toolName: 'Write', filePath: `${ROOT}/other/.env`, text: 'KEY=1' });
+    expect(result.matches).toEqual([rule]);
   });
 });

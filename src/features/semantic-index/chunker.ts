@@ -43,10 +43,15 @@ async function declarationStarts(relPath: string, content: string): Promise<Set<
   const language = LANGUAGES[extname(relPath).toLowerCase()];
   if (!language) return starts;
   const sg = await getSgModule();
-  if (!sg) return starts;
-  const root = sg.parse(sg.Lang[language.lang], content).root();
-  for (const node of root.findAll({ rule: { any: language.kinds.map((kind) => ({ kind })) } })) {
-    starts.add(node.range().start.line);
+  // A grammar this ast-grep build does not have, or a file it cannot parse, is cut by lines like a language without a parser.
+  if (!sg || sg.Lang[language.lang] === undefined) return starts;
+  try {
+    const root = sg.parse(sg.Lang[language.lang], content).root();
+    for (const node of root.findAll({ rule: { any: language.kinds.map((kind) => ({ kind })) } })) {
+      starts.add(node.range().start.line);
+    }
+  } catch {
+    return new Set<number>();
   }
   return starts;
 }
@@ -78,8 +83,19 @@ export async function chunkSource(relPath: string, content: string): Promise<Chu
         current.text += rest;
         rest = '';
       } else {
-        current.text += rest.slice(0, room);
-        rest = rest.slice(room);
+        // A cut never splits a surrogate pair: a high surrogate at the cut goes to the next chunk.
+        const last = rest.charCodeAt(room - 1);
+        const highAtCut = last >= 0xd800 && last <= 0xdbff;
+        // One unit of room left: the pair would end this chunk with a lone high surrogate, so the chunk closes and the pair
+        // starts the next one. An empty chunk (a limit of one unit) has no such choice and takes the unit, so the loop advances.
+        if (highAtCut && room === 1 && current.text.length > 0) {
+          chunks.push(current);
+          current = null;
+          continue;
+        }
+        const take = highAtCut && room > 1 ? room - 1 : room;
+        current.text += rest.slice(0, take);
+        rest = rest.slice(take);
         chunks.push(current);
         current = null;
       }

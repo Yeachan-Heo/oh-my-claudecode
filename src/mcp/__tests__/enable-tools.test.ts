@@ -3,7 +3,7 @@
  * the server instructions and the start-up warning for unknown group names.
  */
 import { spawn, type ChildProcess } from 'child_process';
-import { mkdtempSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -16,8 +16,9 @@ const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
 // The environment of the budget tests: every opt-in group on, plus every gate switch the tree knows. A switch that a
-// registration checks (OMC_ACP for acp_run) belongs here; a tree with a new gate adds it to this object.
-const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' };
+// registration checks (OMC_ACP for acp_run) belongs here; a tree with a new gate adds it to this object. A provider key
+// (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools, so both are set here too.
+const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', FAL_KEY: 'test-key' };
 
 /** A registered tool of the given category: the index reads only the name and the category. */
 const tool = (name: string, category: string): ToolDef => ({ name, category }) as unknown as ToolDef;
@@ -83,7 +84,7 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  telegram: 626, // telegram_send_file entry is 626 bytes; was 600 before its tool was merged
+  telegram: 600,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -91,12 +92,16 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 2600,
   path: 3000,
   geoip: 600,
+  'memory-directives': 700,
+  patch: 1700,
+  encoding: 2000,
   acp: 900,
   binary: 2500,
-  'memory-directives': 700,
+  sandbox: 2000,
+  effect: 1300,
   artifact: 1800,
   tts: 1400,
-  media: 0, // media tools register only with a configured provider; no provider is set in this test, so none are listed
+  media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
 };
 
 let savedHome: string | undefined;
@@ -117,9 +122,15 @@ beforeAll(() => {
   process.env.HOME = emptyHome;
   process.env.OMC_HOME = join(emptyHome, 'omc-home');
   delete process.env.XDG_CONFIG_HOME;
-  // The media config is read from the Claude config dir: an empty one, so a developer's settings do not change the budget.
+  // The media config is read from the Claude config dir: a fresh one that holds only the media models above, so a developer's settings do not change the budget.
   savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = join(emptyHome, 'claude-config');
+  // The media tools register from the config file: a fal model for each kind (media-providers.mjs, readMediaConfig).
+  mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
+  writeFileSync(
+    join(process.env.CLAUDE_CONFIG_DIR, '.omc-config.json'),
+    JSON.stringify({ media: { models: { video: { fal: 'fal-ai/video-test' }, music: { fal: 'fal-ai/music-test' } } } }),
+  );
   process.chdir(emptyHome);
 });
 
@@ -149,7 +160,7 @@ describe('default registry', () => {
   });
 
   it('keeps the default ListTools payload free of instructions', () => {
-    expect(optInInstructions([])).toBeUndefined();
+    expect(optInInstructions(buildAllTools({}))).toBeUndefined();
   });
 
   it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
@@ -176,9 +187,15 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
+  // Every group must list at least one tool, so a row that stops registering its tools, or a tool that loses its category,
+  // fails the budget test rather than passing on zero bytes.
+  const toolsOfGroup = (group: string) =>
+    buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
+
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
-      const tools = buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
+      const tools = toolsOfGroup(group);
+      expect(tools.length, `group ${group} must register its tools`).toBeGreaterThan(0);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       expect(bytes).toBeLessThanOrEqual(BUDGET_BYTES[group]);
@@ -189,6 +206,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     const tools = buildAllTools(ALL_GATES).filter(
       (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
     );
+    expect(tools.length).toBeGreaterThan(0);
     for (const tool of tools) {
       expect(tool.annotations, tool.name).toBeDefined();
       expect((tool.describe?.() ?? tool.description).length, tool.name).toBeLessThanOrEqual(4096);

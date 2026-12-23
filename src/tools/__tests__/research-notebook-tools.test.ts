@@ -173,6 +173,92 @@ describe('research_exec', () => {
     expect(textOf(result)).toContain('hello from the project');
   });
 
+  it('imports a module that lies in the project folder', async () => {
+    writeFileSync(join(state.projectRoot, 'analysis.py'), 'VALUE = 42\n');
+    await start('run-1');
+    const result = await exec('import analysis\nprint(analysis.VALUE)');
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('42');
+  });
+
+  it('returns the output of a subprocess that writes to the file descriptors', async () => {
+    await start('run-1');
+    const result = await exec("import os\nprint('before')\nos.system('echo from-shell')\nprint('after')");
+    expect(result.isError).toBeUndefined();
+    const text = textOf(result);
+    expect(text).toContain('from-shell');
+    expect(text.indexOf('before')).toBeLessThan(text.indexOf('from-shell'));
+    expect(text.indexOf('from-shell')).toBeLessThan(text.indexOf('after'));
+  });
+
+  it('keeps the error of a run with long stdout, and shows stderr in its own section', async () => {
+    await start('run-1');
+    const result = await exec(
+      "import sys\nfor i in range(5000):\n    print(i)\nprint('warn', file=sys.stderr)\nraise ValueError('bad-boom')",
+    );
+    expect(result.isError).toBe(true);
+    const text = textOf(result);
+    expect(text).toContain('ValueError: bad-boom');
+    expect(text).toContain('--- stderr ---\nwarn');
+  });
+
+  it('makes a drafted run active again when its next research_exec times out', async () => {
+    await start('run-1');
+    await researchCompleteTool.handler({ researchSessionID: 'run-1', summary: 'Draft', final: false });
+    expect(readRun().status).toBe('incomplete');
+    expect((await exec('while True:\n    pass', 'run-1', { timeout: 1 })).isError).toBe(true);
+    expect(readRun().status).toBe('active');
+    expect(readNotebook().cells).toHaveLength(1);
+  });
+
+  it('keeps the namespace and the protocol when the code calls exit() or quit()', async () => {
+    await start('run-1');
+    await exec('value = 7');
+    expect((await exec('exit()')).isError).toBe(true);
+    expect(textOf(await exec('print(value)'))).toContain('7');
+    await exec('value = 8');
+    expect((await exec('quit()')).isError).toBe(true);
+    expect(textOf(await exec('print(value)'))).toContain('8');
+  });
+
+  it('gives input() and a subprocess that reads stdin end of file, and keeps the runner', async () => {
+    await start('run-1');
+    const asked = await exec('input()');
+    expect(asked.isError).toBe(true);
+    expect(textOf(asked)).toContain('EOFError');
+    const piped = await exec("import subprocess\nprint(subprocess.run(['cat'], capture_output=True).stdout == b'')");
+    expect(piped.isError).toBeUndefined();
+    expect(textOf(piped)).toContain('True');
+    expect(textOf(await exec('print(1 + 1)'))).toContain('2');
+  });
+
+  it('keeps the interpreter when a cell wraps sys.stdout.buffer and the wrapper is dropped', async () => {
+    await start('run-1');
+    await exec('kept = 41');
+    // The wrapper is the only reference to the buffer of the cell's stream. Dropping it at the end of the cell closes that
+    // buffer, so the flush of the cell fails. The runner must answer and keep its namespace.
+    const wrapped = await exec("import io, sys\nsys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')\nprint('x')");
+    expect(wrapped.isError).toBeUndefined();
+    expect(textOf(await exec('print(kept + 1)'))).toContain('42');
+  });
+
+  it('keeps the interpreter when one print is over the reply limit', async () => {
+    await start('run-1');
+    await exec('value = 5');
+    // Non-ASCII text takes up to 12 bytes of JSON per character: 3 MiB of it is over the 16 MiB reply limit unclipped.
+    expect((await exec("print('\u0105' * (3 * 1024 * 1024))")).isError).toBeUndefined();
+    expect(textOf(await exec('print(value)'))).toContain('5');
+  });
+
+  it('pickles a function that the code defined', async () => {
+    await start('run-1');
+    const result = await exec(
+      'import pickle\ndef double(x):\n    return x * 2\nprint(pickle.loads(pickle.dumps(double))(21))',
+    );
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('42');
+  });
+
   it('keeps a variable between two calls', async () => {
     await start('run-1');
     await exec('value = 41');
@@ -244,18 +330,22 @@ describe('research_exec', () => {
     ]);
   });
 
-  it('caps the stdout kept in a cell at 1 MiB', async () => {
+  it('caps the stdout kept in a cell at 262144 characters and counts the characters cut', async () => {
     await start('run-1');
+    // 2 MiB of 'x' and the newline of print: 2097153 characters, of which 262144 are kept.
     await exec("print('x' * (2 * 1024 * 1024))");
     const text = String(readNotebook().cells[0].outputs[0].text);
-    expect(text.length).toBeLessThan(1024 * 1024 + 200);
-    expect(text).toContain('[truncated');
+    const marker = '\n[truncated 1835009 characters]\n';
+    expect(text.length).toBe(256 * 1024 + marker.length);
+    expect(text).toContain(marker);
   });
 
   it('stops the interpreter when one reply passes 16 MiB, records an error cell and starts a new interpreter next', async () => {
     await start('run-1');
     const pid = pidOf(await exec('import os\nprint(os.getpid())'));
-    const result = await exec("print('x' * (17 * 1024 * 1024))");
+    // The runner clips stdout, stderr, the message and the traceback of a reply, so a long print never gets past the limit.
+    // The exception name is the one text of a reply that is not clipped, so it carries the 17 MiB here.
+    const result = await exec("raise type('n' * (17 * 1024 * 1024), (Exception,), {})()");
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('the interpreter was stopped');
     expect(readNotebook().cells.at(-1)?.outputs).toEqual([
@@ -266,12 +356,14 @@ describe('research_exec', () => {
     expect(pidOf(next)).not.toBe(pid);
   });
 
-  it('caps the error message of a failed cell at 1 MiB', async () => {
+  it('caps the error message of a failed cell at 262144 characters and counts the characters cut', async () => {
     await start('run-1');
+    // 2 MiB of 'm' in the message: 2097152 characters, of which 262144 are kept.
     await exec("raise ValueError('m' * (2 * 1024 * 1024))");
     const output = readNotebook().cells[0].outputs.at(-1) as { evalue: string };
-    expect(output.evalue.length).toBeLessThan(1024 * 1024 + 200);
-    expect(output.evalue).toContain('[truncated');
+    const marker = '\n[truncated 1835008 characters]\n';
+    expect(output.evalue.length).toBe(256 * 1024 + marker.length);
+    expect(output.evalue).toContain(marker);
   });
 
   it('records an interpreter that exits as an error cell, and starts a new one on the next call', async () => {

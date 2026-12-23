@@ -8,7 +8,7 @@ import { join } from "path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { getProcessStartIdentitySync } from "../../platform/process-utils.js";
-import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking } from "../index.js";
+import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking } from "../tts.js";
 
 vi.mock("child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("child_process")>();
@@ -85,7 +85,9 @@ describe("speak", () => {
       else process.env.OMC_HOME = savedHome;
       if (savedToken === undefined) delete process.env.OMC_TELEGRAM_BOT_TOKEN;
       else process.env.OMC_TELEGRAM_BOT_TOKEN = savedToken;
-      rmSync(dir, { recursive: true, force: true });
+      // A runner that was still starting when stopSpeaking() checked may create state in the directory after the
+      // first removal pass: retry ENOTEMPTY instead of failing the test on that race.
+      rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
     }
   });
 
