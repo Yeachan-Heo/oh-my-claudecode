@@ -306,6 +306,17 @@ describe('T1 render: escaped content, masked keys, strict headers', () => {
   });
 });
 
+describe('T1 render: the session id in the title and the heading is not masked', () => {
+  it('keeps a UUID session id whole, with no mask counted', () => {
+    const id = '3f2b9c1e-8a4d-4e6f-9b7a-1c2d3e4f5a6b';
+    const masked = redactSession({ id, title: `Session ${id}`, messages: [{ role: 'user', text: 'plain' }] });
+    expect(masked.masks).toBe(0);
+    const html = renderSessionPage(masked.session)['index.html'] ?? '';
+    expect(html).toContain(`<title>Session ${id}&#8203;</title>`);
+    expect(html).toContain(`<h1>Session ${id}&#8203;</h1>`);
+  });
+});
+
 describe('T2b ordinary code does not block the publish', () => {
   const texts = ['const key: string = load()', 'tokens: 1200', 'PASS: 12'];
 

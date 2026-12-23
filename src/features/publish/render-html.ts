@@ -91,7 +91,7 @@ function maskAssignedSecrets(text: string): string {
 }
 
 /**
- * Masks every text the page prints (title, roles, messages) on the raw text, with the strict key-shape rules, before
+ * Masks every text the page prints (roles and messages) on the raw text, with the strict key-shape rules, before
  * anything is escaped for HTML. Escaping first would hide quotes and separators from the scan (`API_KEY=&quot;x&quot;`).
  * The artifact core scans the finished page again and refuses a folder that still holds a credential. `masks` counts
  * the texts that changed.
@@ -107,7 +107,9 @@ export function redactSession(session: PublishSession): { session: PublishSessio
   };
   const redacted: PublishSession = {
     id: session.id,
-    title: mask(session.title),
+    // The title is `Session <id>` from session.ts, not user text. The id is a UUID, which the long-token rule of the Jev
+    // masks would turn into `***`, so the title is kept as it is.
+    title: session.title,
     messages: session.messages.map((message) => ({ role: mask(message.role), text: mask(message.text) })),
   };
   return { session: redacted, masks };
