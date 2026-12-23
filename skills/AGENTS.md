@@ -54,6 +54,9 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 |-----------|-------|---------|
 | `diagram/SKILL.md` | diagram | Model-invoked visual explanations — smallest view (pseudocode, tree, Mermaid, diff) that carries the point |
 | `visual-verdict/SKILL.md` | visual-verdict | Structured visual QA verdict for screenshot/reference comparisons |
+| `ui-design-qa/SKILL.md` | ui-design-qa | Design contract for UI work: design branch, DESIGN.md before code, fresh full-surface visual evidence |
+| `aside/SKILL.md` | aside | Run the external Aside CLI via `omc aside` (manual; OMC never installs it) |
+| `import-session/SKILL.md` | import-session | Import a Codex or Claude transcript as a redacted context document, then read it in ranges (manual) |
 
 ### Utility Skills
 
@@ -65,6 +68,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `doc-delivery/SKILL.md` | doc-delivery | Manual Markdown export to PPTX, DOCX, PDF or Markdown via omc docs export, after the user confirms the text |
 | `drydock/SKILL.md` | drydock | Shipyard harness scaffold: 4-pillar shared environment, two faces seeded on day one (CLAUDE.md + GLOSSARY.md), other surfaces on first use, with --check drift audit |
 | `harbor/SKILL.md` | harbor | Shipyard intake gate: sweeps external issues and PRs, verifies claims, hands the maintainer a signature docket |
+| `healthcheck/SKILL.md` | healthcheck | Read-only host risk audit with staged hardening that needs approval |
 | `loft/SKILL.md` | loft | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions prose cannot settle |
 | `refit/SKILL.md` | refit | Cross-session environment retrospective: OMC instruments (trace, friction, logs, notepads) in, user-approved fixes out onto checks/steering/tooling/information surfaces |
 | `semantic-grep-install/SKILL.md` | semantic-grep-install | Manual-only zvec-grep installer: states the effects, installs and connects only after an explicit `Install zg` answer |
