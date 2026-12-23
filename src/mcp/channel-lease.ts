@@ -36,6 +36,15 @@ export function processIsAlive(pid: number): boolean {
 }
 
 /**
+ * True when the lease file cannot be renamed because the OS refuses it, as Windows does for a file another process has
+ * open. The lease file is then left as it was, so the caller can try again later.
+ */
+export function isRefusedRename(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+}
+
+/**
  * Takes the lease at `path` unless a live holder has it. A stale or unreadable lease is replaced.
  * The file is created with a hard link from a staged file, so no reader sees a partly written lease.
  */
@@ -50,10 +59,16 @@ export function acquireLease(path: string, owner: LeaseOwner): boolean {
   return false;
 }
 
-/** A lease younger than this is replaced in place by refreshLease; an older one is taken aside first. */
-const REPLACE_IN_PLACE_MS = LEASE_TTL_MS - LEASE_REFRESH_MS;
+/**
+ * A lease younger than this is replaced in place by refreshLease; an older one is taken aside first. It sits just under
+ * the TTL: a lease younger than the TTL is never taken over, so only a lease that is almost expired needs the aside path.
+ */
+const REPLACE_IN_PLACE_MS = LEASE_TTL_MS - 1_000;
 
-/** Moves the refresh time forward. Returns false when the lease is no longer held by `owner`. */
+/**
+ * Moves the refresh time forward. Returns false when the lease is no longer held by `owner`. Throws when the rename of the
+ * lease file is refused (see isRefusedRename); the lease file is then unchanged.
+ */
 export function refreshLease(path: string, owner: LeaseOwner): boolean {
   const current = readLease(path);
   if (!current || current.pid !== owner.pid) return false;
@@ -91,7 +106,13 @@ export function releaseLease(path: string, owner: LeaseOwner): void {
  * session wrote after that read is put back instead of being removed.
  */
 function removeStaleLease(path: string, stale: LeaseRecord | null): void {
-  takeLeaseAside(path, stale);
+  try {
+    takeLeaseAside(path, stale);
+  } catch (error) {
+    if (!isRefusedRename(error)) throw error;
+    // The stale lease stays in place, so acquireLease reports the source as held elsewhere instead of failing to start.
+    console.error(`[omc-channel] cannot take aside the stale lease ${path}: ${(error as Error).message}`);
+  }
 }
 
 /**
