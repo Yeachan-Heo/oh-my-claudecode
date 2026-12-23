@@ -1,4 +1,5 @@
-import { mkdirSync, writeFileSync } from 'fs';
+import { mkdirSync } from 'fs';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { SessionImportError } from './types.js';
 
 /** A write failure names its path and error code; the CLI prints it as one line instead of a stack trace. */
@@ -16,10 +17,10 @@ export function makeImportsDir(dir: string): void {
   }
 }
 
-/** Write one file of an import (owner-only). */
+/** Write one file of an import (owner-only). The temp-and-rename replaces a destination symlink instead of following it. */
 export function writeImportFile(path: string, data: string): void {
   try {
-    writeFileSync(path, data, { mode: 0o600 });
+    atomicWriteFileSync(path, data);
   } catch (error) {
     throw writeFailed(path, error);
   }

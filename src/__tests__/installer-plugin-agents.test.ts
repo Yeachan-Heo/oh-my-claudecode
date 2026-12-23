@@ -49,7 +49,11 @@ vi.mock('fs', async () => {
       (
         pathLike: Parameters<typeof actual.readFileSync>[0],
         options?: Parameters<typeof actual.readFileSync>[1],
-      ) => actual.readFileSync(withRedirect(pathLike), options as never),
+      ) =>
+        // A numeric file descriptor is not a path; it passes through unchanged.
+        typeof pathLike === 'number'
+          ? actual.readFileSync(pathLike, options as never)
+          : actual.readFileSync(withRedirect(pathLike), options as never),
     ),
     readdirSync: vi.fn(
       (
@@ -64,6 +68,12 @@ async function loadInstallerWithEnv(claudeConfigDir: string, homeDir: string) {
   vi.resetModules();
   process.env.CLAUDE_CONFIG_DIR = claudeConfigDir;
   process.env.HOME = homeDir;
+  // homedir() reads USERPROFILE on Windows; the config overrides below keep the install inside homeDir.
+  vi.stubEnv('USERPROFILE', homeDir);
+  vi.stubEnv('CODEX_HOME', join(homeDir, '.codex'));
+  vi.stubEnv('OMC_HOME', join(homeDir, '.omc'));
+  vi.stubEnv('CLAUDE_MCP_CONFIG_PATH', undefined);
+  vi.stubEnv('OMC_MCP_REGISTRY_PATH', undefined);
   return import('../installer/index.js');
 }
 
@@ -161,6 +171,7 @@ describe('installer legacy agent sync gating (issue #1502)', () => {
       process.env.CLAUDE_PLUGIN_ROOT = originalClaudePluginRoot;
     }
 
+    vi.unstubAllEnvs();
     rmSync(tempRoot, { recursive: true, force: true });
     vi.resetModules();
   });
