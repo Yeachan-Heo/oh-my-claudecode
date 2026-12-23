@@ -14,6 +14,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_ACCOUNTS_GUARD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_PROFILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACCOUNTS_STATE_DIR",
       "class": "public"
     },
@@ -135,6 +143,10 @@
     },
     {
       "name": "OMC_CHANNEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
       "class": "public"
     },
     {
@@ -779,6 +791,10 @@
     },
     {
       "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROFILES_DIR",
       "class": "public"
     },
     {
