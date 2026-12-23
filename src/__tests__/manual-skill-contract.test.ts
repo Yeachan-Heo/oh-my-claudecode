@@ -41,7 +41,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'prompt-craft', maxBytes: 5120 },
   { name: 'refactor', maxBytes: 6144 },
-  { name: 'refine', maxBytes: 6700 },
+  { name: 'refine', maxBytes: 6000 },
   { name: 'repo-health', maxBytes: 6000 },
   { name: 'repo-hygiene', maxBytes: 6000 },
   { name: 'sciomc', maxBytes: 700 },

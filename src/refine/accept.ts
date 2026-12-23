@@ -70,7 +70,8 @@ export function judgeRound(input: { incumbent: Incumbent; judges: ScoredJudge[];
   const failing = Math.max(...judges.map((judge) => judge.failingCriteria.length));
   const blockers = judges.reduce((sum, judge) => sum + judge.blockers, 0);
   let verdict: RoundVerdict = 'fail';
-  if (judges.some((judge) => judge.verdict === 'unverified')) verdict = 'unverified';
+  // A null criterion makes the round unverified even when a scored criterion fails.
+  if (judges.some((judge) => judge.unverifiedCriteria.length > 0)) verdict = 'unverified';
   else if (judges.every((judge) => judge.verdict === 'pass')) verdict = 'pass';
 
   let reason: string;
@@ -260,7 +261,7 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
       kept: true,
       progress: false,
       reason: kind === 'original' ? 'baseline' : 'rebaseline',
-      verdict: scored.some((judge) => judge.verdict === 'unverified') ? 'unverified' : scored.every((judge) => judge.verdict === 'pass') ? 'pass' : 'fail',
+      verdict: scored.some((judge) => judge.unverifiedCriteria.length > 0) ? 'unverified' : scored.every((judge) => judge.verdict === 'pass') ? 'pass' : 'fail',
       conservative: baseline.conservative,
       disagreement: Math.max(...scored.map((judge) => judge.aggregate)) - baseline.conservative,
       failing: baseline.failing,

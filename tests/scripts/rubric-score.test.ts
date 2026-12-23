@@ -118,11 +118,11 @@ describe('scoreRubric', () => {
     expect(result.failingCriteria).toEqual([]);
   });
 
-  it('returns unverified, not fail, when a null criterion comes with a criterion below the minimum', () => {
-    const result = scoreRubric(profileRubric('plan'), [4, 4, 4, 2, null]);
-    expect(result.verdict).toBe('unverified');
-    expect(result.unverifiedCriteria).toEqual([PLAN_NAMES[4]]);
-    expect(result.failingCriteria).toEqual([PLAN_NAMES[3]]);
+  it('gives fail, not unverified, when a null criterion sits beside a failing one', () => {
+    const result = scoreRubric(profileRubric('plan'), [4, 4, null, 4, 2]);
+    expect(result.verdict).toBe('fail');
+    expect(result.failingCriteria).toEqual([PLAN_NAMES[4]]);
+    expect(result.unverifiedCriteria).toEqual([PLAN_NAMES[2]]);
   });
 
   it('rejects scores of the wrong length or outside 0-4', () => {
