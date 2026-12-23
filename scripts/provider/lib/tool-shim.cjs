@@ -65,15 +65,16 @@ function readCall(text, open) {
   return null;
 }
 
-// Code by CommonMark, one rule for the whole answer. The block containers are the blockquote, { quote: true }, and the
+// The code of an answer: its fences and its code spans. The block containers are the blockquote, { quote: true }, and the
 // list item, { col }, where col is the column its content starts at. A fence is a run of at least three backticks or
-// tildes indented up to three spaces; a backtick fence's info string has no backtick. A fence closes with a run of the
-// same character, at least as long, indented up to three spaces. A span is a backtick run closed by the next run of the
-// same length in its paragraph; a run with no such closer is text.
+// tildes at any indentation; a backtick fence's info string has no backtick. A fence closes with a run of the same
+// character, at least as long, at any indentation. A fence in a blockquote ends with the blockquote; a fence in a list
+// item does not end with the item, so an unclosed one runs to the end of the text. A span is a backtick run closed by the
+// next run of the same length in its paragraph; a run with no such closer is text.
 const BLOCKQUOTE = /^ {0,3}> ?/;
 const LIST_ITEM = /^( {0,3})([-+*]|\d{1,9}[.)])( *)/;
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/;
-const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+const FENCE_OPEN = /^[ \t]*(`{3,}|~{3,})([^\n]*)$/;
+const FENCE_CLOSE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
 
 // The containers that open on a line, outermost first, and the position where the rest of the line begins.
 function openContainers(line) {
@@ -97,7 +98,8 @@ function openContainers(line) {
 }
 
 // The position where the text of a line begins inside the containers of an open fence, or null when the line has left
-// one of them. A blockquote line needs its marker; a list item line needs its indentation, and a blank line stays in it.
+// a blockquote: its marker is missing. A list item line indented to its content is stepped past; a line with less
+// indentation stays in the fence, so a list item does not end its fence and only a closing run ends it.
 function enter(line, containers) {
   let pos = 0;
   for (const container of containers) {
@@ -107,8 +109,7 @@ function enter(line, containers) {
       pos += quote[0].length;
     } else if (line.slice(pos).trim() === '') {
       pos = line.length;
-    } else {
-      if (/^ */.exec(line.slice(pos))[0].length < container.col - pos) return null;
+    } else if (/^ */.exec(line.slice(pos))[0].length >= container.col - pos) {
       pos = container.col;
     }
   }
@@ -122,11 +123,18 @@ function fenceOpen(rest) {
   return { ch: fence[1][0], len: fence[1].length };
 }
 
-// The code spans of the paragraph [from, to): each backtick run that has a closer of its length opens a span.
+// The code spans of the paragraph [from, to): each backtick run that has a closer of its length opens a span. A pass
+// from the end finds, for each run, the next run of its length, so the pairing takes time linear in the number of runs.
 function spanRanges(text, from, to, out) {
   const runs = [...text.slice(from, to).matchAll(/`+/g)].map((m) => [from + m.index, m[0].length]);
+  const closer = new Array(runs.length);
+  const next = new Map();
+  for (let i = runs.length - 1; i >= 0; i--) {
+    closer[i] = next.get(runs[i][1]) ?? -1;
+    next.set(runs[i][1], i);
+  }
   for (let i = 0; i < runs.length; i++) {
-    const close = runs.findIndex((run, k) => k > i && run[1] === runs[i][1]);
+    const close = closer[i];
     if (close === -1) continue;
     out.push([runs[i][0], runs[close][0] + runs[close][1]]);
     i = close;
@@ -134,7 +142,7 @@ function spanRanges(text, from, to, out) {
 }
 
 // The code of a text as [start, end) ranges in order: the fenced blocks, from the opening line through the closing line
-// (or to the end of the container or of the text), and the code spans of each paragraph.
+// (or to the line that leaves a blockquote, or to the end of the text), and the code spans of each paragraph.
 function codeRanges(text) {
   const ranges = [];
   let fence = null;

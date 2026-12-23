@@ -68,7 +68,7 @@ function errorResult(text: string): ToolResult {
  * What ext_search shows of a registry entry, and matches: the file name of its command, or the host of its URL. The
  * arguments and the rest of a URL (userinfo, path, query) are never shown, so a query cannot find a secret in them.
  * A command with a space in it shows no file name: its text may carry arguments or secrets, so only the registry name
- * finds it. A URL that does not parse shows nothing. A URL with an '@' shows only its scheme and <masked>: the URL parser
+ * finds it. A URL that does not parse shows nothing. A URL with an '@' shows only its scheme and <masked>, and only when '://' follows the scheme: the URL parser
  * takes the host from before the '@' when a '#', '?' or '/' comes first in the userinfo, so that host can be a secret.
  */
 function describeEntry(entry: UnifiedMcpRegistryEntry): string {
@@ -76,7 +76,7 @@ function describeEntry(entry: UnifiedMcpRegistryEntry): string {
   if (entry.command) return /\s/.test(entry.command) ? '' : (entry.command.split(/[\\/]/).pop() ?? '');
   const url = entry.url ?? '';
   if (url.includes('@')) {
-    const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(url);
+    const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(url);
     return scheme ? `${scheme[1]}://<masked>` : '';
   }
   try {
