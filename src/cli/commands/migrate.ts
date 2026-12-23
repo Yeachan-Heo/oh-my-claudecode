@@ -72,6 +72,19 @@ function formatRollbackResult(result: RollbackResult): string {
   for (const refusal of result.refused) {
     lines.push(`  refused: ${refusal.name ?? refusal.target} (${refusal.reason}); left in place`);
   }
+  if (result.userBeforeFile && result.applyUnfinished) {
+    lines.push('  user scope: apply did not finish, so the manifest holds no record of what it left; nothing was written to the four MCP targets');
+    lines.push(`  the copy from before apply is ${result.userBeforeFile}: registry, registry state and config.toml are base64 there, claudeServers is the mcpServers object`);
+    lines.push(`  restore the targets that changed from that copy, then run omc migrate --rollback ${result.id} again`);
+  } else if (result.userBeforeFile) {
+    lines.push('  user scope: nothing was written to the four MCP targets (~/.claude.json, config.toml, the registry, the managed-server state)');
+    lines.push(`  files from this apply are rolled back separately; the copy from before apply is ${result.userBeforeFile}`);
+    const reasons = new Set(result.refused.map(refusal => refusal.reason));
+    // Each reason names what the user does: a changed target is undone by the user, a second hard link is removed, a read-only file made writable.
+    if (reasons.has('changed-since-apply')) lines.push(`  after you undo the change named above, run omc migrate --rollback ${result.id} again`);
+    if (reasons.has('hard-links')) lines.push(`  remove the second hard link to the file named above, then run omc migrate --rollback ${result.id} again`);
+    if (reasons.has('not-writable')) lines.push(`  make the file named above writable, then run omc migrate --rollback ${result.id} again`);
+  }
   return lines.join('\n');
 }
 

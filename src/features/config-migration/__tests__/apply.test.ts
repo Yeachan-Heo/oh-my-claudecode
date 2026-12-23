@@ -172,7 +172,7 @@ describe('config migration apply and rollback', () => {
     expect(Object.keys(readUnifiedMcpRegistry())).toEqual([]);
     const after = readJson(claudeJsonPath);
     expect(after.hostKey).toBe('set-by-host');
-    expect(after.mcpServers).toBeUndefined();
+    expect(after.mcpServers).toEqual({});
   });
 
   it('keeps no secret values in the manifest and writes backups with mode 0600', () => {
