@@ -39,15 +39,30 @@ export class RubricChangedError extends Error {
   }
 }
 
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isNonEmptyText = (value) => typeof value === 'string' && value.trim() !== '';
+const isPositiveWeight = (value) => Number.isFinite(value) && value > 0;
+
+function isWellFormedProfile(profile) {
+  return (
+    isPlainObject(profile) &&
+    Array.isArray(profile.criteria) &&
+    profile.criteria.length > 0 &&
+    profile.criteria.every(
+      (criterion) => isPlainObject(criterion) && isNonEmptyText(criterion.name) && isPositiveWeight(criterion.weight),
+    )
+  );
+}
+
 export function loadRubrics() {
   const rubrics = JSON.parse(readFileSync(RUBRICS_FILE, 'utf8'));
   const profiles = rubrics?.profiles;
   const wellFormed =
-    profiles !== null &&
-    typeof profiles === 'object' &&
+    isPlainObject(profiles) &&
+    Object.keys(profiles).length > 0 &&
     Number.isFinite(rubrics.criterionMinimum) &&
     Number.isFinite(rubrics.aggregateTarget) &&
-    Object.values(profiles).every((profile) => Array.isArray(profile?.criteria));
+    Object.values(profiles).every(isWellFormedProfile);
   if (!wellFormed) throw new Error(`malformed rubric config: ${RUBRICS_FILE}`);
   return rubrics;
 }

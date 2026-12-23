@@ -64,6 +64,20 @@ function scriptWithRubricFile(content: string): string {
   return root;
 }
 
+// Runs a copy of the script whose rubrics.json is the given value, with the plan profile and one score.
+function runWithRubrics(rubrics: unknown) {
+  const root = scriptWithRubricFile(JSON.stringify(rubrics));
+  try {
+    return spawnSync(
+      process.execPath,
+      [join(root, 'scripts', 'rubric-score.mjs'), '--run-dir', runDir, '--profile', 'plan', '--scores', '[4]'],
+      { encoding: 'utf8' },
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 function cliScore(profile: string, scores: unknown, dir = runDir) {
   const result = cli(['--run-dir', dir, '--profile', profile, '--scores', JSON.stringify(scores)]);
   return { status: result.status, stderr: result.stderr, json: result.status === 0 ? JSON.parse(result.stdout) : undefined };
@@ -236,6 +250,33 @@ describe('scripts/rubric-score.mjs CLI', () => {
     }
   });
 
+  it('exits 0 for a minimal well-formed rubrics.json, so the malformed cases below fail on their own field', () => {
+    const result = runWithRubrics({
+      criterionMinimum: 3,
+      aggregateTarget: 95,
+      profiles: { plan: { criteria: [{ name: 'Outcome', weight: 100 }] } },
+    });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).verdict).toBe('pass');
+  });
+
+  it.each<[string, unknown]>([
+    ['criteria missing', { plan: {} }],
+    ['criteria empty', { plan: { criteria: [] } }],
+    ['weight missing', { plan: { criteria: [{ name: 'Outcome' }] } }],
+    ['weight zero', { plan: { criteria: [{ name: 'Outcome', weight: 0 }] } }],
+    ['weight a string', { plan: { criteria: [{ name: 'Outcome', weight: '100' }] } }],
+    ['name missing', { plan: { criteria: [{ weight: 100 }] } }],
+    ['name blank', { plan: { criteria: [{ name: ' ', weight: 100 }] } }],
+    ['profiles an array', [{ criteria: [{ name: 'Outcome', weight: 100 }] }]],
+    ['profiles empty', {}],
+  ])('exits 1 when rubrics.json has %s', (_label, profiles) => {
+    const result = runWithRubrics({ criterionMinimum: 3, aggregateTarget: 95, profiles });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('malformed rubric config');
+  });
+
   it('exits 1 with no stdout when the run dir is an existing file', () => {
     const notADir = join(runDir, 'file');
     writeFileSync(notADir, '');
@@ -277,15 +318,18 @@ describe('scripts/rubric-score.mjs CLI', () => {
 
 describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
   const skill = readFileSync(join(REPO, 'skills', 'refine', 'SKILL.md'), 'utf8');
+  const guards = readFileSync(join(REPO, 'skills', 'refine', 'references', 'guards.md'), 'utf8');
   const stepStart = (n: number) => skill.indexOf(`**${n}.`);
   const step0 = skill.slice(stepStart(0), stepStart(1));
   const step2 = skill.slice(stepStart(2), stepStart(3));
   const step3 = skill.slice(stepStart(3), stepStart(4));
   const step4 = skill.slice(stepStart(4), skill.indexOf('## Stop rules'));
 
-  it('keeps run state under getOmcRoot()', () => {
-    expect(skill).toContain('<getOmcRoot()>/artifacts/refine/');
-    expect(skill).not.toContain('.omc/artifacts/refine/');
+  it('keeps run state under getOmcRoot() in SKILL.md and references/guards.md', () => {
+    for (const text of [skill, guards]) {
+      expect(text).toContain('<getOmcRoot()>/artifacts/refine/');
+      expect(text).not.toContain('.omc/artifacts/refine/');
+    }
   });
 
   it('documents exit 1 for an unreadable or malformed rubrics.json', () => {
@@ -394,8 +438,8 @@ describe('skills/refine guards, stop rules and LICENSE', () => {
 
   it('rule 1: git apply accepts an empty diff, and steps 3 and 4 skip the run directory', () => {
     expect(refineGuards).toMatch(/`git apply --binary --allow-empty`/);
-    expect(refineGuards).toMatch(/except paths under `\.omc\/artifacts\/refine\/`/);
-    expect(refineGuards).toMatch(/ignoring `\.omc\/artifacts\/refine\/`/);
+    expect(refineGuards).toMatch(/except paths under `<getOmcRoot\(\)>\/artifacts\/refine\/`/);
+    expect(refineGuards).toMatch(/ignoring `<getOmcRoot\(\)>\/artifacts\/refine\/`/);
   });
 
   it('rule 1: the worktrees of a run are removed except the best copy, whose path and command the report names', () => {
