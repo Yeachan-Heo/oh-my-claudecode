@@ -29,9 +29,6 @@ const HEADROOM_MODES = ['cache', 'token'] as const;
 export type HeadroomMode = (typeof HEADROOM_MODES)[number];
 /** Header of a provider launcher shim (`shimBody` in scripts/provider/lib/settings.cjs); its `claude` starts a provider session. */
 const PROVIDER_SHIM_MARKER = 'Generated provider shim';
-/** The proxy is verified by its command line, which Windows does not offer here: start and --headroom refuse. */
-const PLATFORM_LIMIT_MESSAGE = 'the proxy runs on Linux and macOS only; Windows cannot verify its process.';
-
 export interface HeadroomProxyState {
   pid: number;
   port: number;
@@ -76,8 +73,9 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-/** Command-line tokens of a process: /proc on Linux, `ps` elsewhere; null when neither can tell. */
+/** Command-line tokens of a process: /proc on Linux, `ps` on macOS and BSD, CIM on Windows; null when none can tell. */
 function processArgs(pid: number): string[] | null {
+  if (process.platform === 'win32') return windowsProcessArgs(pid);
   try {
     return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter((token) => token !== '');
   } catch {
@@ -90,6 +88,46 @@ function processArgs(pid: number): string[] | null {
   } catch {
     return null;
   }
+}
+
+/** Windows has neither procfs nor ps: the CommandLine of the process's Win32_Process entry, split into tokens. */
+function windowsProcessArgs(pid: number): string[] | null {
+  try {
+    const line = execFileSync(
+      'powershell',
+      ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" -ErrorAction Stop).CommandLine`],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000, windowsHide: true },
+    ).trim();
+    return line === '' ? null : splitWindowsCommandLine(line);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Splits a Windows command line into tokens: whitespace separates them, and a double-quoted run stays one
+ * token without its quotes. Backslashes are kept as written; the checks read flags and values only.
+ */
+export function splitWindowsCommandLine(line: string): string[] {
+  const tokens: string[] = [];
+  let token = '';
+  let inToken = false;
+  let quoted = false;
+  for (const char of line) {
+    if (char === '"') {
+      quoted = !quoted;
+      inToken = true;
+    } else if (!quoted && /\s/.test(char)) {
+      if (inToken) tokens.push(token);
+      token = '';
+      inToken = false;
+    } else {
+      token += char;
+      inToken = true;
+    }
+  }
+  if (inToken) tokens.push(token);
+  return tokens;
 }
 
 /** OMC_HEADROOM_MODE: `cache` (default) or `token`; null when the value is neither. */
@@ -166,10 +204,6 @@ export async function headroomStartCommand(
   options: { port?: string },
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<number> {
-  if (process.platform === 'win32') {
-    console.error(`[omc] headroom: ${PLATFORM_LIMIT_MESSAGE}`);
-    return 1;
-  }
   const port = parsePort(options.port ?? String(HEADROOM_DEFAULT_PORT));
   if (port === null) {
     console.error('[omc] headroom: --port must be an integer from 1 to 65535.');
@@ -360,9 +394,6 @@ export async function resolveHeadroomLaunch(
 ): Promise<HeadroomLaunchResolution> {
   if (env.OMC_HEADROOM !== '1') {
     return { ok: false, message: '--headroom needs OMC_HEADROOM=1 in the environment.' };
-  }
-  if (process.platform === 'win32') {
-    return { ok: false, message: `--headroom: ${PLATFORM_LIMIT_MESSAGE}` };
   }
   if (env.ANTHROPIC_BASE_URL) {
     return { ok: false, message: '--headroom cannot be combined with ANTHROPIC_BASE_URL; unset it first.' };

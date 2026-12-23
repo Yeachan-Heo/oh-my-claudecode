@@ -139,6 +139,7 @@ jobs:
           src/tools/lsp/__tests__/devcontainer.test.ts
           src/tools/lsp/__tests__/client-devcontainer.test.ts
           src/utils/__tests__/windows-search.test.ts
+          src/cli/commands/__tests__/headroom-windows.test.ts
           tests/statechart/native-suite.test.ts
           tests/statechart/windows-smoke.test.ts
 

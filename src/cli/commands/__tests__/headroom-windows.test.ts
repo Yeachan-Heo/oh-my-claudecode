@@ -1,0 +1,172 @@
+/**
+ * Windows-only tests for the proxy's process check in src/cli/commands/headroom.ts. The process is
+ * verified by the CommandLine that Win32_Process reports, so these tests start real node processes
+ * with the proxy's arguments; no fake `headroom` program is needed on PATH.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import {
+  headroomStartCommand,
+  headroomStatePath,
+  headroomStatusCommand,
+  headroomStopCommand,
+  isProcessAlive,
+  readHeadroomState,
+} from '../headroom.js';
+
+/** PowerShell starts take seconds on a CI runner; each check runs it once. */
+const TIMEOUT_MS = 60_000;
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address() as AddressInfo;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+function writeHeadroomPidfile(pid: number, port: number): void {
+  mkdirSync(dirname(headroomStatePath()), { recursive: true });
+  writeFileSync(headroomStatePath(), JSON.stringify({ pid, port }));
+}
+
+/** Resolves once GET /health on 127.0.0.1:<port> answers 200; rejects after about 5 s. */
+async function waitForHealth(port: number): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/health`);
+      await response.body?.cancel();
+      if (response.status === 200) return;
+    } catch {
+      // not listening yet
+    }
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+  }
+  throw new Error(`no GET /health 200 on 127.0.0.1:${port}`);
+}
+
+/**
+ * A live node process whose command line is `node -e <script> -- <argv...>`. With `listenPort` it
+ * answers GET /health on that loopback port.
+ */
+async function spawnCommandLine(argv: string[], listenPort?: number): Promise<{ pid: number; kill: () => void }> {
+  const serve = listenPort === undefined
+    ? ''
+    : `require('http').createServer((req, res) => res.end()).listen(${listenPort}, '127.0.0.1');`;
+  const child = spawn(process.execPath, ['-e', `${serve}setInterval(() => {}, 1000);`, '--', ...argv], { stdio: 'ignore' });
+  const kill = () => { child.kill(); };
+  const pid = child.pid;
+  if (pid === undefined) throw new Error('command-line process did not start');
+  if (listenPort !== undefined) {
+    try {
+      await waitForHealth(listenPort);
+    } catch (error) {
+      kill();
+      throw error;
+    }
+  }
+  return { pid, kill };
+}
+
+/** A live node process whose command line names neither `proxy` nor headroom. */
+function spawnForeignProcess(): { pid: number; kill: () => void } {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  if (child.pid === undefined) throw new Error('foreign process did not start');
+  return { pid: child.pid, kill: () => { child.kill(); } };
+}
+
+async function waitUntilDead(pid: number): Promise<boolean> {
+  for (let i = 0; i < 60; i++) {
+    if (!isProcessAlive(pid)) return true;
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+  }
+  return false;
+}
+
+describe.runIf(process.platform === 'win32')('omc headroom on Windows', () => {
+  let root: string;
+  let savedOmcHome: string | undefined;
+  let logged: string[];
+  let errors: string[];
+
+  beforeEach(() => {
+    savedOmcHome = process.env.OMC_HOME;
+    root = mkdtempSync(join(tmpdir(), 'omc-headroom-win-'));
+    process.env.OMC_HOME = join(root, 'omc-home');
+    logged = [];
+    errors = [];
+    vi.spyOn(console, 'log').mockImplementation((...parts: unknown[]) => { logged.push(parts.join(' ')); });
+    vi.spyOn(console, 'error').mockImplementation((...parts: unknown[]) => { errors.push(parts.join(' ')); });
+  });
+
+  afterEach(async () => {
+    const state = readHeadroomState();
+    if (state) {
+      headroomStopCommand();
+      await waitUntilDead(state.pid);
+    }
+    vi.restoreAllMocks();
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('status reports a recorded proxy verified by its Windows command line', async () => {
+    const port = await freePort();
+    const proxy = await spawnCommandLine(['fake-headroom', 'proxy', '--port', String(port)], port);
+    try {
+      writeHeadroomPidfile(proxy.pid, port);
+      expect(await headroomStatusCommand()).toBe(0);
+      expect(logged).toEqual([`running 127.0.0.1:${port}`]);
+    } finally {
+      proxy.kill();
+    }
+  }, TIMEOUT_MS);
+
+  it('start reuses the verified proxy on its port instead of refusing on Windows', async () => {
+    const port = await freePort();
+    const proxy = await spawnCommandLine(['fake-headroom', 'proxy', '--port', String(port)], port);
+    try {
+      writeHeadroomPidfile(proxy.pid, port);
+      expect(await headroomStartCommand({ port: String(port) })).toBe(0);
+      expect(logged).toEqual([`running 127.0.0.1:${port}`]);
+      expect(errors).toEqual([]);
+    } finally {
+      proxy.kill();
+    }
+  }, TIMEOUT_MS);
+
+  it('status removes a pidfile whose process is not the proxy', async () => {
+    const port = await freePort();
+    const foreign = spawnForeignProcess();
+    try {
+      writeHeadroomPidfile(foreign.pid, port);
+      expect(await headroomStatusCommand()).toBe(1);
+      expect(logged).toEqual(['stopped']);
+      expect(readHeadroomState()).toBeNull();
+    } finally {
+      foreign.kill();
+    }
+  }, TIMEOUT_MS);
+
+  it('stop ends the verified proxy and removes the pidfile', async () => {
+    const port = await freePort();
+    const proxy = await spawnCommandLine(['fake-headroom', 'proxy', '--port', String(port)], port);
+    try {
+      writeHeadroomPidfile(proxy.pid, port);
+      expect(headroomStopCommand()).toBe(0);
+      expect(await waitUntilDead(proxy.pid)).toBe(true);
+      expect(readHeadroomState()).toBeNull();
+    } finally {
+      proxy.kill();
+    }
+  }, TIMEOUT_MS);
+});

@@ -21,7 +21,7 @@ import {
   headroomStopCommand,
   isProcessAlive,
   readHeadroomState,
-  resolveHeadroomLaunch,
+  splitWindowsCommandLine,
 } from '../headroom.js';
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '__tests__', 'fixtures', 'fake-headroom.mjs');
@@ -55,17 +55,6 @@ async function waitUntilDead(pid: number): Promise<boolean> {
     await new Promise((resolve) => { setTimeout(resolve, 50); });
   }
   return false;
-}
-
-/** Runs `run` with process.platform reported as `platform`; the real value is restored afterwards. */
-async function onPlatform<T>(platform: NodeJS.Platform, run: () => Promise<T>): Promise<T> {
-  const saved = Object.getOwnPropertyDescriptor(process, 'platform');
-  Object.defineProperty(process, 'platform', { value: platform });
-  try {
-    return await run();
-  } finally {
-    if (saved) Object.defineProperty(process, 'platform', saved);
-  }
 }
 
 /** A live process whose command line names neither `proxy` nor headroom. */
@@ -212,15 +201,12 @@ describe('omc headroom', () => {
     }
   });
 
-  it('start and the --headroom launch refuse on Windows before spawning anything', async () => {
-    const port = await freePort();
-    expect(await onPlatform('win32', () => headroomStartCommand({ port: String(port) }))).toBe(1);
-    expect(errors.join('\n')).toContain('Linux and macOS only');
-    expect(readHeadroomState()).toBeNull();
-    expect(readFakeHeadroomCalls(process.env.FAKE_HEADROOM_LOG as string)).toEqual([]);
-
-    const launch = await onPlatform('win32', () => resolveHeadroomLaunch({ OMC_HEADROOM: '1', ANTHROPIC_API_KEY: 'k' }));
-    expect(launch).toMatchObject({ ok: false, message: expect.stringContaining('Linux and macOS only') });
+  it('splits a Windows command line and keeps a quoted path whole', () => {
+    expect(splitWindowsCommandLine('"C:\\Program Files\\headroom\\headroom.exe" proxy --host 127.0.0.1 --port 8787')).toEqual([
+      'C:\\Program Files\\headroom\\headroom.exe', 'proxy', '--host', '127.0.0.1', '--port', '8787',
+    ]);
+    expect(splitWindowsCommandLine('node.exe -e "a b" -- x  ')).toEqual(['node.exe', '-e', 'a b', '--', 'x']);
+    expect(splitWindowsCommandLine('')).toEqual([]);
   });
 
   it('start without headroom on PATH exits 1 with the install hint and writes no pidfile', async () => {
