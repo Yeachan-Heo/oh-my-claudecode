@@ -26,7 +26,7 @@ export function historyUpdates(entries: TranscriptEntry[]): Array<Record<string,
         });
         break;
       default:
-        // Thinking, images and compaction markers are not replayed.
+        // Thinking, images, compaction markers, meta and background notification entries are not replayed.
         break;
     }
   }
