@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -68,6 +68,7 @@ vi.mock('../tmux-session.js', async importOriginal => ({
 vi.mock('../model-contract.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../model-contract.js')>(),
   resolveValidatedBinaryPath: (agentType?: string) => `/usr/bin/${agentType ?? 'claude'}`,
+  resolveContainerRuntimeBinary: (runtime: string) => `/opt/omc/${runtime}`,
   buildWorkerArgv: (agentType?: string) => [`/usr/bin/${agentType ?? 'claude'}`],
   assertHeadlessSupported: () => {},
   isHeadlessSupportedOnPlatform: () => true,
@@ -444,5 +445,44 @@ describe('runtime-v2 PR flow wiring', () => {
     );
 
     expect(pending.gate.env?.OMC_TEAM_PR_FLOW).toBe(expected);
+  });
+
+  // A container worker of a team started from a subdirectory is recovered from the repository root: the container name comes from the team's leader_cwd.
+  it('recovers a container worker of a team started from a subdirectory when recovery runs from the repository root', async () => {
+    const { startTeamV2, buildRecoveryPaneContext } = await import('../runtime-v2.js');
+    const { containerNameFor } = await import('../container-launch.js');
+    const teamName = 'pr-flow-container-subdir';
+    const pkg = join(cwd, 'pkg');
+    await mkdir(pkg, { recursive: true });
+    await startTeamV2({
+      teamName,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd: pkg,
+      pluginConfig: {},
+    });
+    const config = JSON.parse(await readFile(join(cwd, '.omc', 'state', 'team', teamName, 'config.json'), 'utf8')) as { instance_id: string; leader_cwd?: string };
+    expect(config.leader_cwd).toBe(pkg);
+
+    const descriptor = {
+      schema_version: 1,
+      provider: 'claude',
+      model: null,
+      binary: '/opt/omc/docker',
+      args: ['run', '--name', containerNameFor(teamName, 'worker-1', pkg)],
+    };
+    const pending = await buildRecoveryPaneContext(
+      { teamName, cwd, workerName: 'worker-1', requestId: 'request-1', instanceId: config.instance_id } as never,
+      { workerName: 'worker-1', recoveryId: 'recovery-1', replacementGeneration: 1 } as never,
+      { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], working_dir: pkg } as never,
+      descriptor as never,
+      { provider: 'tmux', providerTarget: 'demo-session:0', paneId: '%2', splitTarget: '', leaderPaneId: '%1', reservedPaneIds: [], source: 'adopted' } as never,
+      'attempt-1',
+      config.instance_id as never,
+    );
+
+    expect(pending.gate.workerName).toBe('worker-1');
+    expect(pending.gate.providerArgv).toEqual(['/opt/omc/docker', 'run', '--name', containerNameFor(teamName, 'worker-1', pkg)]);
   });
 });
