@@ -161,14 +161,49 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
     expect(out.updatedToolOutput).toBeUndefined();
   });
 
-  it('keeps the result and the message when the original cannot be stored', () => {
+  it('keeps the masked result and the message when the original cannot be stored', () => {
     const blocker = join(stateDir, 'not-a-directory');
     writeFileSync(blocker, 'x');
     const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
       composeToolOutput({ tool_name: 'Bash', session_id: 's', tool_response: bashResult(bigLog()) }, 'message', { stateRoot: blocker }),
     );
+    // bigLog holds a key, so masking changed the result and its masked replacement stays; the cut is not made.
+    expect(out.updatedToolOutput.stdout).not.toContain(KEY);
+    expect(out.updatedToolOutput.stdout).not.toContain('[omc-compressed: ');
+    expect(out.updatedToolOutput.stdout).toContain('ERROR: connection refused on port 5432');
+    expect(out.message).toBe('message');
+  });
+
+  it('keeps the result as it was when masking changed nothing and the original cannot be stored', () => {
+    const blocker = join(stateDir, 'not-a-directory-plain');
+    writeFileSync(blocker, 'x');
+    const plain = bigLog().replace(`ANTHROPIC_API_KEY=${KEY}`, 'no credential here');
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
+      composeToolOutput({ tool_name: 'Bash', session_id: 's', tool_response: bashResult(plain) }, 'message', { stateRoot: blocker }),
+    );
     expect(out.updatedToolOutput).toBeUndefined();
     expect(out.message).toBe('message');
+  });
+
+  it('keeps a stored literal and an AWS secret key out of the compressed replacement and the stored original', () => {
+    const AWS_SECRET = 'wJalrXUtnFEMI-K7MDENG-bPxRfiCYEXAMPLEKEY';
+    const LIT = 'stored-literal-7f3a9c2e';
+    const text = bigLog()
+      .replace(`ANTHROPIC_API_KEY=${KEY}`, `AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`)
+      .replace('ERROR: connection refused on port 5432', `ERROR: ${LIT} refused on port 5432`);
+    const session = 'sess-literal-aws';
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
+      composeToolOutput({ tool_name: 'Bash', session_id: session, tool_response: bashResult(text) }, '', { stateRoot, literals: [AWS_SECRET, LIT] }),
+    );
+    const replacement = JSON.stringify(out.updatedToolOutput);
+    expect(replacement).toContain('[omc-compressed: ');
+    expect(replacement).not.toContain(AWS_SECRET);
+    expect(replacement).not.toContain(LIT);
+    const dir = join(stateRoot, 'state', 'compress', session);
+    const originals = readdirSync(dir).filter((name) => name.endsWith('.txt')).map((name) => readFileSync(join(dir, name), 'utf8'));
+    expect(originals).toHaveLength(1);
+    expect(originals[0]).not.toContain(AWS_SECRET);
+    expect(originals[0]).not.toContain(LIT);
   });
 });
 
