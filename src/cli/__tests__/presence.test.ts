@@ -23,6 +23,19 @@ describe("omc presence", () => {
     expect(lines).toEqual(['{"state":"active","idleSeconds":30,"source":"cmd"}']);
   });
 
+  it("registers presence on the root CLI and prints --json through it", async () => {
+    vi.stubEnv("OMC_PRESENCE_CMD", "echo 30");
+    vi.stubEnv("OMC_CLI_SKIP_PARSE", "1");
+    const lines = captureLog();
+    vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+    vi.resetModules();
+    const { buildProgram } = await import("../index.js");
+
+    await buildProgram().parseAsync(["node", "omc", "presence", "--json"], { from: "node" });
+
+    expect(lines).toEqual(['{"state":"active","idleSeconds":30,"source":"cmd"}']);
+  });
+
   it("prints the state and source as text", async () => {
     vi.stubEnv("OMC_PRESENCE_CMD", "echo 900");
     const lines = captureLog();

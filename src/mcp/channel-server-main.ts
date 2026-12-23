@@ -25,9 +25,15 @@ hardenWindowsExeSearch();
 if (emailSourceEnabled(process.env)) registerEmailSource();
 
 // The inbox is the file queue that `omc watch comments --sink channel` writes. It starts unless OMC_CHANNEL_SOURCES is set without it. It is delivered directly, not through emit, so the sender gate does not see its events.
-registerChannelSource('inbox', (ctx) => pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal));
+// The inbox is read only in a session started with the channel (OMC_CHANNEL=1); otherwise its entries stay there.
+registerChannelSource('inbox', (ctx) =>
+  process.env.OMC_CHANNEL === '1'
+    ? pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal)
+    : new Promise<void>((resolve) => ctx.signal.addEventListener('abort', () => resolve(), { once: true })),
+);
 
 async function main(): Promise<void> {
+  if (process.env.OMC_CHANNEL !== '1') console.error('[omc-channel] OMC_CHANNEL is not 1: the entries stay in the inbox in this session');
   const plan = planChannelSourcesFromEnv(
     { OMC_CHANNEL_SOURCES: process.env.OMC_CHANNEL_SOURCES },
     { omcRoot: getOmcRoot(getGitTopLevel() ?? process.cwd()) },

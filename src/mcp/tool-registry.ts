@@ -30,13 +30,17 @@ import { wikiGraphTools } from '../tools/wiki-graph-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
 import { agentResultTool } from '../tools/agent-result-tools.js';
+import { reportMetricTool } from '../tools/report-metric-tools.js';
+import { semanticSearchTool } from '../tools/semantic-tools.js';
+import { semanticIndexEnabled } from '../features/semantic-index/config.js';
 import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
-import { reportMetricTool } from '../tools/report-metric-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
-import { buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
+import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
+import { getCustomTools } from '../tools/custom/state.js';
+import { buildCustomTools, buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
 import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
@@ -112,13 +116,52 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_REPORT_METRIC === '1'
       ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
       : []),
+    // Opt-in: the semantic_search tool is registered only when OMC_SEMANTIC_INDEX=1 is set when the server starts.
+    ...(semanticIndexEnabled(env)
+      ? [{ ...(semanticSearchTool as unknown as ToolDef), category: TOOL_CATEGORIES.SEMANTIC }]
+      : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
+    ...buildCustomTools(env),
   ];
 }
 
 /** All tools of the standalone server, read from process.env when the module loads. */
 export const allTools: ToolDef[] = buildAllTools();
+
+/** The group selectors: the registry reads them, but they are not switches, so the probe below never sets them. */
+const GROUP_SELECTORS = new Set(['OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS']);
+
+/**
+ * Names of the built-in tools: every opt-in group, the switch-gated tools included, the loaded custom tools left out.
+ * A custom tool may not take one of these names.
+ *
+ * The switches are not listed by hand. The registry is built with every OMC_ key it reads set to 1: a pass that reads a
+ * key not set yet sets it and builds again, until a pass reads no new key. So a switch the registry reads is reserved as
+ * soon as it exists.
+ */
+export function builtinToolNames(): Set<string> {
+  const env: Record<string, string> = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(',') };
+  for (;;) {
+    const read = new Set<string>();
+    buildAllTools(
+      new Proxy(env, {
+        get: (target, key) => {
+          if (typeof key === 'string' && key.startsWith('OMC_')) read.add(key);
+          return Reflect.get(target, key);
+        },
+      }),
+    );
+    const unset = [...read].filter((key) => !(key in env) && !GROUP_SELECTORS.has(key));
+    if (unset.length === 0) break;
+    for (const key of unset) env[key] = '1';
+  }
+  const custom = new Set(getCustomTools().map((tool) => tool.name));
+  const names = new Set(buildAllTools(env).map((tool) => tool.name).filter((name) => !custom.has(name)));
+  // agents.sharedMemory.enabled=false leaves these tools out of buildAllTools, but their names stay reserved.
+  for (const tool of sharedMemoryTools) names.add(tool.name);
+  return names;
+}
 
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */
 export function getEnabledTools(envValue?: string, tools: ToolDef[] = allTools): ToolDef[] {

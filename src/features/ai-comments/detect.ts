@@ -26,6 +26,8 @@ export interface AiCommentFile {
 const LEADING_AI = /^AI([!?])?(?!\w)/;
 const TRAILING_AI = /(?<!\w)AI([!?])?$/;
 const CONTEXT_LINES = 3;
+/** A longer line is shown as its first and last characters, so a comment at the end of a minified line stays in the prompt. */
+const MAX_LINE_CHARS = 400;
 /** Prose files: their `#` lines are headings and their `//` lines are text, so they hold no code comment. */
 const PROSE_FILE = /\.(md|mdx|markdown|txt|rst|adoc)$/i;
 
@@ -34,41 +36,101 @@ function isMarkerAt(line: string, i: number): boolean {
   return ch === '#' || (ch === '/' && line[i + 1] === '/') || (ch === '-' && line[i + 1] === '-');
 }
 
+type MultilineQuote = { quote: string; triple: boolean };
+
 /**
- * The index of each comment marker on the line that is outside a quoted string, in order. A quote still open at the end of the line never
- * closes there (the apostrophe of a lifetime, `'a`, opens one), so the markers after it count too.
+ * The index of each comment marker on the line that is outside a quoted string, in order. The state of a string that
+ * spans lines (a JavaScript template literal or a Python triple-quoted string) carries into the next line. A single-
+ * or double-quoted string still open at the end of the line never closes there (the apostrophe of a lifetime, `'a`,
+ * opens one), so the markers after it count too.
+ * A comment marker ends the line's string state: the text after it is comment, so a backtick or triple quote in that
+ * comment opens nothing for the lines below.
  */
-function markerStarts(line: string): number[] {
+function markerStarts(line: string, state: MultilineQuote | null): { starts: number[]; state: MultilineQuote | null } {
   const starts: number[] = [];
-  let quote: string | null = null;
-  let openedAt = -1;
-  for (let i = 0; i < line.length; i++) {
-    if (quote !== null) {
-      if (line[i] === '\\') i++;
-      else if (line[i] === quote) quote = null;
+  let i = 0;
+  const carry = (open: MultilineQuote): MultilineQuote | null => (starts.length === 0 ? open : null);
+  // Scans a quoted string from the current index; true when it closes on this line.
+  const consumeQuoted = (quote: string, triple: boolean): boolean => {
+    const delimiter = triple ? quote.repeat(3) : quote;
+    while (i < line.length) {
+      if (line[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (triple) {
+        if (line.startsWith(delimiter, i)) {
+          i += delimiter.length;
+          return true;
+        }
+      } else if (line[i] === quote) {
+        i += 1;
+        return true;
+      }
+      i += 1;
+    }
+    return false;
+  };
+  if (state !== null) {
+    if (!consumeQuoted(state.quote, state.triple)) return { starts, state };
+    state = null;
+  }
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === '`') {
+      i += 1;
+      if (!consumeQuoted(ch, false)) return { starts, state: carry({ quote: ch, triple: false }) };
       continue;
     }
-    if (line[i] === '"' || line[i] === "'" || line[i] === '`') {
-      quote = line[i];
-      openedAt = i;
-    } else if (isMarkerAt(line, i)) {
-      starts.push(i);
+    if (ch === '"' || ch === "'") {
+      if (line.startsWith(ch.repeat(3), i)) {
+        i += 3;
+        if (!consumeQuoted(ch, true)) return { starts, state: carry({ quote: ch, triple: true }) };
+        continue;
+      }
+      const openedAt = i;
+      i += 1;
+      if (consumeQuoted(ch, false)) continue;
+      // A single quote that opens and never closes on the line is a lifetime or an apostrophe: the markers after it count.
+      i = openedAt + 1;
+      continue;
     }
+    if (isMarkerAt(line, i)) starts.push(i);
+    i += 1;
   }
-  if (quote !== null) {
-    for (let i = openedAt + 1; i < line.length; i++) if (isMarkerAt(line, i)) starts.push(i);
-  }
-  return starts;
+  return { starts, state: null };
 }
 
 export function detectAiComments(file: string, content: string): AiComment[] {
   if (PROSE_FILE.test(file)) return [];
-  const comments: AiComment[] = [];
   const lines = content.split(/\r?\n/);
-  for (let index = 0; index < lines.length; index++) {
+  let found: AiComment[] = [];
+  let start = 0;
+  for (;;) {
+    const scan = scanComments(file, lines, start);
+    const openedAt = scan.openedAt;
+    if (openedAt === null) return [...found, ...scan.comments];
+    // A quote still open at the end of the file was no string (a regex literal, or a backtick in a block comment). The lines after the
+    // line that opened it are scanned again without it; the comments before that line stay.
+    found = [...found, ...scan.comments.filter((comment) => comment.line - 1 <= openedAt)];
+    start = openedAt + 1;
+  }
+}
+
+/** The comments of the lines from `start` on, and the line where the quote still open at the end began (null when none is open). */
+function scanComments(file: string, lines: readonly string[], start: number): { comments: AiComment[]; openedAt: number | null } {
+  const comments: AiComment[] = [];
+  let state: MultilineQuote | null = null;
+  let stateStart = start;
+  for (let index = start; index < lines.length; index++) {
+    const scanned = markerStarts(lines[index], state);
+    // A quote that opens on this line, or a new one that opens after the old one closes here, starts on this line. A quote carried on
+    // from before is the same object, so its start stays.
+    if (scanned.state !== null && scanned.state !== state) stateStart = index;
+    state = scanned.state;
     // The first marker whose text is a comment decides: `--flag`, `n--`, `n // 2` or `#fff` before the real `# AI!` is not one.
-    for (const start of markerStarts(lines[index])) {
-      const text = lines[index].slice(start).replace(/^(#|\/\/|--)/, '').trim();
+    for (const markerStart of scanned.starts) {
+      const text = lines[index].slice(markerStart).replace(/^(#|\/\/|--)/, '').trim();
       const kind = classify(text);
       if (kind !== null) {
         comments.push({ file, line: index + 1, text, kind });
@@ -76,7 +138,7 @@ export function detectAiComments(file: string, content: string): AiComment[] {
       }
     }
   }
-  return comments;
+  return { comments, openedAt: state === null ? null : stateStart };
 }
 
 function classify(text: string): AiCommentKind | null {
@@ -88,6 +150,21 @@ function classify(text: string): AiCommentKind | null {
   if (mark === '!') return 'action';
   if (mark === '?') return 'question';
   return 'note';
+}
+
+/**
+ * Removes control characters (C0 except tab and line feed, DEL and C1) and bidirectional controls: a terminal or a model reads them as
+ * formatting, not text.
+ */
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+export function stripControl(text: string): string {
+  return text.replace(CONTROL_CHARACTERS, '');
+}
+
+/** A file path as the prompt shows it: no control character, and no tab or line feed, so a path cannot start a line of its own. */
+function pathText(file: string): string {
+  return stripControl(file).replace(/[\t\n]/g, '');
 }
 
 const PROMPT_HEADER = [
@@ -104,9 +181,15 @@ export function buildAiCommentPrompt(files: readonly AiCommentFile[]): string {
   const blocks: string[] = [];
   for (const { file, content, comments } of files) {
     if (comments.length === 0) continue;
-    blocks.push(`${file}:`, ...renderContext(content, comments));
+    blocks.push(`${pathText(file)}:`, ...renderContext(content, comments));
   }
   return [...PROMPT_HEADER, '', ...blocks].join('\n');
+}
+
+function clipLine(text: string): string {
+  if (text.length <= MAX_LINE_CHARS) return text;
+  const half = MAX_LINE_CHARS / 2;
+  return `${text.slice(0, half)} … ${text.slice(-half)}`;
 }
 
 function renderContext(content: string, comments: readonly AiComment[]): string[] {
@@ -129,7 +212,7 @@ function renderContext(content: string, comments: readonly AiComment[]): string[
   for (const [from, to] of ranges) {
     if (from > next) rendered.push('⋮...');
     for (let number = from; number <= to; number++) {
-      rendered.push(`${marked.has(number) ? '█' : '│'}${lines[number - 1]}`);
+      rendered.push(`${marked.has(number) ? '█' : '│'}${clipLine(stripControl(lines[number - 1]))}`);
     }
     next = to + 1;
   }
