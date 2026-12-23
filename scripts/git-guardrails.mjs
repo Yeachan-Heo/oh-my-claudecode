@@ -1189,12 +1189,14 @@ function decodedWordValue(word, source) {
 // A nested token list (a $(...) or a backtick text) is parsed once: the pipelines that hold a here-document read it again through their
 // subcommands, and it is the same tokens each time.
 const nestedSubcommands = new WeakMap();
-function parsedSubcommands(source, tokens, heredocs = []) {
+// withNested false reads only the simple commands of the tokens, not those in their substitutions.
+function parsedSubcommands(source, tokens, heredocs = [], withNested = true) {
   const subs = [];
   let current = [];
   let pending = [];
   let target = false;
   const nested = (parts) => {
+    if (!withNested) return;
     for (const part of parts) {
       if (part.tokens) {
         let nestedSubs = nestedSubcommands.get(part.tokens);
@@ -1321,7 +1323,8 @@ const heredocsByStart = (heredocs) => new Map(heredocs.map((h) => [h.redirStart,
 
 // The operators that join the commands of one pipeline: a here-document fed through them reaches the next command.
 const PIPELINE_JOINS = new Set(['|', '|&']);
-const isListOp = (token) => token.type === 'op' && !PIPELINE_JOINS.has(token.value);
+// The operators that end a pipeline outside a group (pipelinesOf). A newline ends one too, unless a join stands before it.
+const LIST_ENDS = new Set([';', '&&', '||', '&', ';;', ';&', ';;&']);
 
 // The here-documents whose body a shell runs as its script: the redirection sits in a pipeline that holds a shell command (bash <<EOF,
 // cat <<EOF | sh). The body is then command text, which the splitter reads as lines. A body fed to any other command is data (cat > file <<EOF).
@@ -1329,28 +1332,85 @@ const isListOp = (token) => token.type === 'op' && !PIPELINE_JOINS.has(token.val
 // shares the here-documents of the text that holds it). docAt maps the start of a here-document's << token to the here-document.
 function scriptBodies(source, tokens, docAt) {
   const bodies = [];
-  let start = 0;
-  for (let end = 0; end <= tokens.length; end += 1) {
-    if (end < tokens.length && !isListOp(tokens[end])) continue;
-    const pipeline = tokens.slice(start, end);
-    start = end + 1;
+  for (const pipeline of pipelinesOf(source, tokens)) {
     const docs = pipeline.flatMap((token) => (token.type === 'redir' && docAt.has(token.start) ? [docAt.get(token.start)] : []));
-    if (docs.length > 0 && pipelineHoldsShell(source, pipeline)) appendAll(bodies, docs);
+    if (docs.length > 0 && pipelineHoldsShell(source, pipeline)) appendAll(bodies, docs.map(heredocText));
   }
-  for (const part of tokenLists(tokens)) {
+  appendAll(bodies, listBodies(source, tokenLists(tokens), docAt));
+  // The substitutions of an unquoted body are read whatever reads the body: bash runs them when it expands the body, so a shell in one of them
+  // reads its own here-document. Their lists are the parts of the body, not the tokens, so they are read from the parts here.
+  for (const token of tokens) {
+    const doc = token.type === 'redir' ? docAt.get(token.start) : undefined;
+    if (doc && !doc.quoted && doc.parts) appendAll(bodies, listBodies(source, heldLists(doc.parts), docAt));
+  }
+  return bodies;
+}
+
+// The pipelines of a token list, each a run of its tokens. A pipeline ends at a list operator (LIST_ENDS) or at a newline outside a group ( ) or { }.
+// Inside a group no operator ends it, so the group stays one member of the pipeline it stands in (a conservative reading). A newline or a comment
+// after | or |& does not end the pipeline, as bash reads it.
+function pipelinesOf(source, tokens) {
+  const found = [];
+  let current = [];
+  let depth = 0; // the groups open here: ( and the word {, until ) and the word }
+  let joined = false; // the last token that is neither a comment nor a newline after a join is | or |&
+  for (const token of tokens) {
+    current.push(token);
+    if (token.type === 'comment') continue;
+    if (token.type === 'op' && token.value === '\n' && joined) continue;
+    joined = token.type === 'op' && PIPELINE_JOINS.has(token.value);
+    if (token.type === 'op') {
+      if (token.value === '(') depth += 1;
+      else if (token.value === ')') depth = Math.max(0, depth - 1);
+      else if (depth === 0 && (LIST_ENDS.has(token.value) || token.value === '\n')) {
+        found.push(current);
+        current = [];
+      }
+    } else if (token.type === 'word') {
+      const text = decodedWordValue(token, source);
+      if (text === '{') depth += 1;
+      else if (text === '}') depth = Math.max(0, depth - 1);
+    }
+  }
+  if (current.length > 0) found.push(current);
+  return found;
+}
+
+// The simple commands of a pipeline, not those in its substitutions: a substitution does not get the pipeline's input. A shell among them that reads
+// its standard input runs the text that reaches it.
+function pipelineHoldsShell(source, pipeline) {
+  return parsedSubcommands(source, pipeline, [], false).some((words) => {
+    const command = commandStart(words);
+    return Boolean(command) && SHELL_NAMES.has(command.executable) && shellReadsStdin(command, words);
+  });
+}
+
+// Whether a shell reads its standard input as its script. It does not when its words give it one (bash -c TEXT, bash FILE). It does when they give
+// none (bash, bash -s, bash -). A word that is not decoded may be the script option or -s, so it counts as standard input.
+function shellReadsStdin(command, words) {
+  const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
+  return spec.readings.some((nextValue) => {
+    const reading = readShellOptions(command, words, spec, nextValue);
+    return reading.readsStdin || reading.texts.some((text) => text.includes(UNDECODED));
+  });
+}
+
+// The text a here-document gives its reader: a <<- body without the leading tabs of its lines (bash removes them), and an unquoted body with \$ and
+// \` read as the characters they stand for. A quoted body is read as it is.
+function heredocText(doc) {
+  const body = doc.strip ? doc.body.replace(/^\t+/gm, '') : doc.body;
+  return doc.quoted ? body : body.replace(/\\([$`])/g, '$1');
+}
+
+// The texts that scriptBodies finds in the substitutions of the given token lists. A backtick text is read with its own here-documents.
+function listBodies(source, lists, docAt) {
+  const bodies = [];
+  for (const part of lists) {
     const backtick = part.kind === 'backtick';
     const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
     appendAll(bodies, scriptBodies(text, part.tokens, backtick ? heredocsByStart(part.heredocs) : docAt));
   }
   return bodies;
-}
-
-// The simple commands of a pipeline, the ones in its substitutions included: a shell among them runs the text that reaches it.
-function pipelineHoldsShell(source, pipeline) {
-  return parsedSubcommands(source, pipeline).some((words) => {
-    const command = commandStart(words);
-    return Boolean(command) && SHELL_NAMES.has(command.executable);
-  });
 }
 
 // topLevel: the command is the command line itself (see destructiveLabel): its pushes may be exempt under the team PR flow.
@@ -1375,10 +1435,10 @@ function parsedDestructiveLabel(command, seen = new Set(), topLevel = false) {
   // Each body is read again as text, so its length is charged to the text budget, as a shell text is: nested here-documents read at most
   // the budget allows.
   const budget = activeBudget ?? freshBudget();
-  for (const doc of scriptBodies(command, parsed.tokens, heredocsByStart(parsed.heredocs))) {
-    budget.remaining -= doc.body.length;
+  for (const text of scriptBodies(command, parsed.tokens, heredocsByStart(parsed.heredocs))) {
+    budget.remaining -= text.length;
     if (budget.remaining < 0) return OVERSIZED_LABEL;
-    const label = parsedDestructiveLabel(doc.body, seen);
+    const label = parsedDestructiveLabel(text, seen);
     if (label) return label;
   }
   return null;

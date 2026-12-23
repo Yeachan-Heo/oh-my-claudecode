@@ -706,6 +706,19 @@ describe('git-guardrails hook', () => {
     // A shell heredoc inside a $(...) or a backtick text is a script as well.
     ['echo $(bash <<EOF\ngit commit --no-verify -m x\nEOF\n)', 'git commit --no-verify'],
     ['echo `bash <<EOF\ngit commit -n -m x\nEOF\n`', 'git commit --no-verify'],
+    // A here-document that a shell reads as its script, read as bash reads it: a <<- body without its leading tabs (so the nested here-document closes),
+    // a newline or a comment after | (the pipeline goes on), a group ( ) or { } as one member of a pipeline, a shell that reads stdin with -s or -,
+    // a substitution in an unquoted body that holds a shell here-document, and an escaped \$ in an unquoted body (the shell runs what it makes).
+    ['bash <<-EOF\n\tcat <<END | bash\n\tgit commit -n -m x\n\tEND\nEOF', 'git commit --no-verify'],
+    ['bash <<-EOF\n\tgit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['cat <<EOF |\ngit commit -n -m x\nEOF\nbash', 'git commit --no-verify'],
+    ['(cat <<EOF) | bash\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['{ cat <<EOF; } | bash\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['{ bash; } <<EOF\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['bash -s <<EOF\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['bash - <<EOF\ngit commit -n -m x\nEOF', 'git commit --no-verify'],
+    ['cat <<A\n$(bash <<B\ngit commit -n -m x\nB\n)\nA', 'git commit --no-verify'],
+    ['bash <<EOF\necho "\\$(git commit -n -m x)"\nEOF', 'git commit --no-verify'],
     ['cat <<EOF\n$(git push origin main)\nEOF', 'git push'],
     ['echo $(( $(git push origin main) ))', 'git push'],
     ['(( $(git push origin main) ))', 'git push'],
@@ -945,6 +958,15 @@ describe('git-guardrails hook', () => {
     // Without xargs a separator with no script after the -c runs no text, so the plain shell is allowed where xargs is refused.
     'bash -c --',
     'bash -c -',
+    // A shell with its own script (-c TEXT, or a script file) reads no here-document body: the body is data for the command it names. A pipeline
+    // or a group with no shell reads its body as data too, and an indented <<- body is read without its tabs, so its nested here-document closes.
+    "bash -c 'cat > a.cpp' <<'EOF'\nstd::cout << x;\nEOF",
+    'bash build.sh <<EOF\nstd::cout << x;\nEOF',
+    "cat > \"$(sh -c 'echo f')\" <<EOF\nstd::cout << x;\nEOF",
+    "bash -c 'python3 -' <<'PY'\nprint(1 << 20)\nPY",
+    '(cat <<EOF) | wc -l\ngit commit -n -m x\nEOF',
+    'cat <<EOF |\ngit commit -n -m x\nEOF\nwc -l',
+    'bash <<-EOF\n\tcat > n.txt <<END\n\thello\n\tEND\nEOF',
     // A separator before any -c ends the options: the next word is a script file named -c, and the git text is its positional parameter.
     "bash -- -c 'git push -f'",
     "bash - -c 'git push -f'",
