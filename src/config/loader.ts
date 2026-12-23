@@ -808,7 +808,7 @@ function roleRecordOf(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * A role's `account` is the CLI home of the provider the user set it for. When a later layer (the project file, the model profile, or the environment) moves that role to another provider
+ * A role's `account` is the CLI home of the provider the user set it for. When a later layer (the project file, a model profile, or the environment) moves that role to another provider
  * and sets no account of its own, the inherited account would name a home variable the new provider does not have. It is dropped from
  * the layer it is given, so the later layer alone decides the role. A layer without such a role is returned unchanged.
  */
