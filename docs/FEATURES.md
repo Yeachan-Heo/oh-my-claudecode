@@ -727,3 +727,51 @@ if (state === 'intent' || state === 'dispatched' || state === 'outcome_unknown')
 }
 // accepted, rejected and no_change are terminal: read the stored receipt instead of moving the record again.
 ```
+
+---
+
+## Egress Tunnel over SSH
+
+An opt-in way for a remote host to reach HTTPS through this machine when its own route is unreliable. `omc egress-tunnel` runs a proxy that listens on `127.0.0.1` only, and keeps an SSH reverse forward from the remote host to that proxy. Off unless `OMC_EGRESS_TUNNEL=1` is set.
+
+```bash
+OMC_EGRESS_TUNNEL=1 omc egress-tunnel --ssh-host runtime-host --local-port 18080 --remote-port 18080
+```
+
+The command prints `export HTTPS_PROXY=http://127.0.0.1:18080` for the remote host, which then sends its HTTPS requests to its own loopback port. The ssh alias is a config alias; an alias that starts with a dash is refused before ssh runs.
+
+The proxy accepts only `CONNECT host:443`. It resolves the host and dials only globally routable addresses, IPv4 first. Plain requests are refused, except a `GET` for `reverse-proxy-health.invalid`, which gets `204` from the proxy itself with no network access.
+
+ssh is started with fixed options (`ExitOnForwardFailure=yes`, `BatchMode=yes`, server keep-alives). When it exits, the supervisor waits `--retry-delay` seconds and starts it again; the proxy keeps running. `--cleanup-stale-listener` ends, after an exit, an `sshd` or `sshd-session` process of the same user that still holds the remote port. It never ends another user's process and needs no sudo.
+
+---
+
+## Chat Observer (`omc observe`)
+
+Off unless `OMC_OBSERVER=1`. It reads chat messages and writes what they decided into the wiki of the project, one page per chat project named `<source>-<chat-slug>-<8 hex>`.
+
+- Windows: a window is handed over after `OMC_OBSERVER_QUIET_MS` of quiet (default 10 minutes), at `OMC_OBSERVER_MAX_MSGS` lines (default 50) or `OMC_OBSERVER_MAX_AGE_MS` after its first line (default 1 hour). A silence of 4 hours starts a new conversation. At most 20 windows wait for the model; an older one is skipped with a log line.
+- Names: `<omcRoot>/observer/contacts.json` maps addresses to names. A phone number without a name is written as `Phone ending 0001`.
+- Chats: one-to-one chats are skipped unless `--include-direct`; `--chat <id>` (repeatable) keeps only the named chats. A chat without a known name is not written.
+- Model: one `claude -p` child per window (`scripts/provider/lib/claude-child.cjs`). Secrets are masked before the model sees the text.
+- Replay: `omc observe --replay <file.jsonl> --dry-run` prints the windows with no model call and no wiki write.
+- iMessage (Photon): `omc observe setup imessage` checks the SDK `@photon-ai/advanced-imessage` (installed under `~/.omc/observer/imessage/`) and the credentials, then saves `~/.omc/observer/imessage/config.json` (mode 0600). Secrets come from `PHOTON_PROJECT_SECRET` or `PHOTON_IMESSAGE_TOKEN`, never from the command line; `PHOTON_PROJECT_ID` and `PHOTON_IMESSAGE_ADDRESS` may also be passed as `--project-id` and `--address`. `omc observe --source imessage` listens to the saved line.
+- Slack: `omc observe slack add --name <source> --channel <id>... --dry-run` checks the bot token (`OMC_OBSERVER_SLACK_TOKEN`, `xoxb-`, read scopes only) and the channels, then prints the notice to post in each channel. Saving needs `--members-notified`; the file keeps the SHA-256 of the notice, not its text. `--backfill-days` (0 to 365, default 30) sets how far back threads are read. Private channels, direct messages and external channels are refused. `omc observe --source slack --slack-source <name>` reads the threads; the token is checked again before it starts.
+- The project of a chat is kept in `<omcRoot>/observer/chats.json` from its first window, so renaming the group does not move its notes.
+
+---
+
+## Voice Messages in Telegram
+
+Transcribe voice replies sent in Telegram and answer them with a voice note. Both switches are off by default.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_VOICE_LANG` | `en` | Language for the speech text (`en` or `pl`). |
+| `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
+| `OMC_VOICE_TTS_WAV_CMD` | off; unset, the platform file form (`say -o` on macOS, `espeak-ng -w` on Linux) | Argv template that writes a WAV file, for Telegram voice notes only, with `{text_path}`, `{audio_path}` (the file to write) and `{voice}` (`voice.voiceId` in `.omc-config.json`); run without a shell. It must contain `{audio_path}`. |
+| `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. |
+| `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
+| `OMC_VOICE_TELEGRAM` | off | `1` transcribes Telegram voice messages that reply to a registered session message and injects the text as `[voice] <text>`. Needs reply listening (`OMC_REPLY_ENABLED`), `ffmpeg` and a speech recognizer (`OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL`). Messages over 120 seconds or 20 MB are dropped; a recognizer that takes over 60 seconds is abandoned. |
+| `OMC_VOICE_TELEGRAM_REPLY` | off | `1` sends a `session-idle` reply as a Telegram voice note (OGG/Opus, replying to the text message) when the last voice message was delivered to this session within the previous 10 minutes. The voice note goes to the chat and bot of the `session-idle` Telegram config, only when that config is enabled. Needs `ffmpeg` and a file engine (`OMC_VOICE_TTS_WAV_CMD` or the platform default); without `ffmpeg` nothing is sent by voice, and the reason is written to `reply-listener.log` in the state directory. The voice note reads the same reply text as the text message, so it also needs `OMC_NOTIFY_LAST_REPLY=1`. |
