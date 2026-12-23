@@ -1616,14 +1616,11 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 | `sandbox-run` | `sandbox_run`, `sandbox_batch`, `store_add` (and `output_search`, `output_fetch`) |
 | `effect` | `effect_commit` |
-| `remote` | `remote_task` |
 | `memory-directives` | `project_memory_remove_directive` |
 | `patch` | `apply_patch`, `apply_patch_undo` |
 | `encoding` | `text_read`, `text_edit` |
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
-| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
-| `effect` | `effect_commit` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `mem` | `mem_search`, `mem_timeline`, `mem_get` |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |

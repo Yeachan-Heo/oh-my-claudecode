@@ -161,6 +161,7 @@ describe('alias-retirement registry', () => {
     // Raised 155 -> 163 canonical when pr-reviewers, streamdeck-cmux, computer-use,
     // repo-recap, semantic-grep-install and stuck shipped as real skill directories;
     // additions, not alias retirements.
+    const all = createBuiltinSkills();
     expect(all).toHaveLength(165);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
