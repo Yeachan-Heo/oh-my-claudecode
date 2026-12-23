@@ -4,6 +4,7 @@ import {
   canonicalTeamStatePath,
   canonicalTeamStateRoot,
   teamIdentityCwd,
+  TeamPaths,
   teamOmcRoot,
   teamStateRoot,
 } from './state-paths.js';
@@ -65,7 +66,7 @@ import {
   type MailboxNotificationGuardResult,
 } from './mailbox-notification-guard.js';
 import { listDispatchRequests, markDispatchRequestDelivered, markDispatchRequestNotified } from './dispatch-queue.js';
-import { generateMailboxTriggerMessage } from './worker-bootstrap.js';
+import { generateLeaderMailboxTriggerMessage, generateMailboxTriggerMessage } from './worker-bootstrap.js';
 import { shutdownTeamV2, recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome } from './runtime-v2.js';
 import { isSafeRecoveryRequestId } from './recovery-request-store.js';
 import { inspectTeamWorktreeCleanupSafety, workerWorktreeChanged } from './git-worktree.js';
@@ -631,8 +632,10 @@ function findWorkerDispatchTarget(
 {
   return teamReadConfig(teamName, cwd).then((config) => {
     if (toWorker === 'leader-fixed') {
-      // The leader's state root is absolute: a leader started in a subdirectory must not resolve the mailbox against its own cwd.
-      return { paneId: config?.leader_pane_id ?? undefined, instructionStateRoot: teamStateRoot(cwd, teamName) };
+      // A leader started at the state root keeps the relative default. One started elsewhere names the root absolutely, so it does not resolve the mailbox against its own cwd.
+      const stateRoot = teamStateRoot(cwd, teamName);
+      const startedAtRoot = stateRoot === join(resolvePath(cwd), TeamPaths.root(teamName));
+      return { paneId: config?.leader_pane_id ?? undefined, instructionStateRoot: startedAtRoot ? undefined : stateRoot };
     }
     const recipient = config?.workers.find((worker) => worker.name === toWorker);
     return {
@@ -854,7 +857,9 @@ export async function executeTeamApiOperation(
           toWorkerIndex: target.workerIndex,
           toPaneId: target.paneId,
           body,
-          triggerMessage: generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
+          triggerMessage: toWorker === 'leader-fixed'
+            ? generateLeaderMailboxTriggerMessage(teamName, target.instructionStateRoot)
+            : generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
           cwd,
           notify: (_target, resolvedTriggerMessage, context) => notifyMailboxTarget({
             teamName,
