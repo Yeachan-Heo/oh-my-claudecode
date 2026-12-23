@@ -1,3 +1,4 @@
+/* global process, URL, require, module */
 'use strict';
 // Provider profile: loads the JSONC profile file, applies OMC_PROVIDER_* overrides,
 // validates the result and derives state paths. Nothing here reads a key file or
@@ -7,7 +8,7 @@
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { isAbsolute, join, resolve } = require('node:path');
-const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf } = require('./model-catalog.cjs');
+const { PROVIDER_CATALOG_ID, catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf, providerCatalogEntry, readPins, writePins } = require('./model-catalog.cjs');
 const { normalizeMoa } = require('./moa.cjs');
 
 class ProfileError extends Error {
@@ -21,6 +22,7 @@ class ProfileError extends Error {
 
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const CATALOG_REF = 'catalog:';
 const URL_RULE = 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])';
 // The address that receives a key: https, or plain http only for a loopback host (the key must not travel in clear text to a remote host).
 const isKeyEndpoint = (url) => url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.includes(url.hostname));
@@ -356,7 +358,7 @@ const TIER = {
   name: rule.str,
   description: rule.str,
   contextWindow: rule.int(1),
-  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
+  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses', 'kiro'),
   vision: rule.bool,
 };
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
@@ -694,6 +696,82 @@ function checkFallback(profile, name, profiles) {
   }
 }
 
+// A profile's state directory, read from the profiles file without validating the profile. The provider catalog command uses it
+// to reach the catalog even when the profile itself does not load (for example when a catalog host changed and must be accepted).
+function profileStateDir(env = process.env, { name, file } = {}) {
+  const doc = readDocument(file ?? profilesFilePath(env));
+  if (!doc) throw new ProfileError('missing_profile', 'no provider profiles file; create providers.jsonc or set OMC_PROVIDER_PROFILES_FILE');
+  const chosen = chooseProfileName(doc, env, name);
+  const own = isPlain(doc.profiles[chosen]) ? doc.profiles[chosen].stateDir : undefined;
+  return stateDirOf({ stateDir: own, name: chosen }, env);
+}
+
+function chooseProfileName(doc, env, name) {
+  const names = Object.keys(doc.profiles);
+  const chosen = nonEmpty(name) ?? nonEmpty(env.OMC_PROVIDER_PROFILE) ?? nonEmpty(doc.defaultProfile) ?? (names.length === 1 ? names[0] : null);
+  if (!chosen) throw new ProfileError('missing_profile', 'no provider profile selected; set OMC_PROVIDER_PROFILE or defaultProfile');
+  if (!names.includes(chosen)) throw new ProfileError('missing_profile', `provider profile "${chosen}" is not defined`);
+  return chosen;
+}
+
+// `extends: "catalog:<id>"`: the catalog provider fills the fields the profile leaves out (baseUrl, and for each tier its wire format,
+// name and window from the tier's model id); the profile's own fields win. A baseUrl taken from the catalog is
+// pinned to its host (returned as `pin`), so a changed host cannot receive the key unnoticed.
+function applyCatalogExtends(input, chosen, env) {
+  if (input.extends === undefined) return { input, pin: null };
+  const ref = typeof input.extends === 'string' ? input.extends : '';
+  const id = ref.startsWith(CATALOG_REF) ? ref.slice(CATALOG_REF.length) : '';
+  if (!PROVIDER_CATALOG_ID.test(id)) fail(`profiles.${chosen}.extends`, `"${CATALOG_REF}<id>"`);
+  const stateDir = stateDirOf({ stateDir: input.stateDir, name: chosen }, env);
+  const entry = providerCatalogEntry(stateDir, id);
+  if (!entry) throw new ProfileError('bad_field', `provider profile "${chosen}" extends ${ref}, which the provider catalog does not have; run provider-catalog.cjs update`);
+  const own = { ...input };
+  delete own.extends;
+  const merged = { ...own, baseUrl: own.baseUrl === undefined ? entry.baseUrl : own.baseUrl };
+  if (isPlain(own.models)) {
+    merged.models = { ...own.models };
+    for (const tier of TIERS) {
+      const tierInput = own.models[tier];
+      if (!isPlain(tierInput) || typeof tierInput.id !== 'string') continue;
+      const model = entry.models.find((candidate) => candidate.id === tierInput.id);
+      merged.models[tier] = { ...catalogTier(entry, model), ...tierInput };
+    }
+  }
+  const pin = own.baseUrl === undefined ? { id, host: new URL(entry.baseUrl).host, stateDir } : null;
+  return { input: merged, pin };
+}
+
+// The tier fields that a catalog provider and model supply.
+function catalogTier(entry, model) {
+  const fields = { wireApi: entry.wireApi };
+  if (model) {
+    if (model.name !== undefined) fields.name = model.name;
+    if (model.contextWindow !== undefined) fields.contextWindow = model.contextWindow;
+  }
+  return fields;
+}
+
+// The first use of a catalog host pins it; a later different host stops the start until `accept` pins the new one.
+// The pins are read again just before a first-use write, so a pin another process wrote meanwhile is kept; a failed write is
+// a warning, because the check itself passed.
+function enforcePin(pin, chosen, warn) {
+  let pins = readPins(pin.stateDir);
+  if (pins[pin.id] === undefined) {
+    pins = readPins(pin.stateDir);
+    if (pins[pin.id] === undefined) {
+      try {
+        writePins(pin.stateDir, { ...pins, [pin.id]: pin.host });
+      } catch (error) {
+        warn(`provider profile "${chosen}": the catalog host of "${pin.id}" was not pinned: ${error.message}`);
+      }
+      return;
+    }
+  }
+  if (pins[pin.id] !== pin.host) {
+    throw new ProfileError('bad_field', `provider profile "${chosen}" field baseUrl: the catalog host of "${pin.id}" is not the pinned one; check the catalog, then run provider-catalog.cjs accept ${pin.id}`);
+  }
+}
+
 function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const warn = onWarning ?? ((text) => process.stderr.write(`${text}\n`));
   const path = file ?? profilesFilePath(env);
@@ -703,13 +781,10 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
     // profiles file exists and no usable profile was selected.
     throw Object.assign(new ProfileError('missing_profile', 'no provider profiles file; create providers.jsonc or set OMC_PROVIDER_PROFILES_FILE'), { unconfigured: true });
   }
-  const names = Object.keys(doc.profiles);
-  const chosen = nonEmpty(name) ?? nonEmpty(env.OMC_PROVIDER_PROFILE) ?? nonEmpty(doc.defaultProfile) ?? (names.length === 1 ? names[0] : null);
-  if (!chosen) throw new ProfileError('missing_profile', 'no provider profile selected; set OMC_PROVIDER_PROFILE or defaultProfile');
-  if (!names.includes(chosen)) throw new ProfileError('missing_profile', `provider profile "${chosen}" is not defined`);
+  const chosen = chooseProfileName(doc, env, name);
   if (!isPlain(doc.profiles[chosen])) throw new ProfileError('bad_field', `provider profile "${chosen}" must be an object`);
 
-  const input = doc.profiles[chosen];
+  const { input, pin } = applyCatalogExtends(doc.profiles[chosen], chosen, env);
   if (input.apiKey !== undefined && input.accounts !== undefined) {
     throw new ProfileError('bad_field', `provider profile "${chosen}" sets both accounts and apiKey; keep the accounts list only`);
   }
@@ -720,7 +795,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.contextWindowExplicit = input.contextWindow !== undefined;
   for (const preset of Object.values(profile.moa.presets)) {
     for (const slot of preset.reference_models) {
-      if (slot.profile && !names.includes(slot.profile)) {
+      if (slot.profile && !Object.hasOwn(doc.profiles, slot.profile)) {
         throw new ProfileError('bad_field', `provider profile "${chosen}" moa reference names profile "${slot.profile}", which is not defined`);
       }
     }
@@ -736,6 +811,10 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
     const raw = nonEmpty(env[variable]);
     if (raw) setPath(profile, dotted, check(raw, variable));
   }
+  // The Kiro wire is a switch of its own: a profile with a kiro model needs OMC_KIRO=1 (docs/PROVIDER-WORKERS.md, "Kiro").
+  if (env.OMC_KIRO !== '1' && Object.values(profile.models).some((entry) => entry && entry.wireApi === 'kiro')) {
+    throw new ProfileError('bad_field', `provider profile "${chosen}" uses wireApi kiro: set OMC_KIRO=1 to allow it`);
+  }
   const keyFile = nonEmpty(env.OMC_PROVIDER_API_KEY_FILE);
   const testUrl = testBaseUrl(env);
   if (keyFile) profile.accounts = [singleAccount({ file: keyFile })];
@@ -749,11 +828,13 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   checkEndpoint(profile, chosen);
   checkKeylessPool(profile, chosen);
   // The process transport hands the account token to the child as CLAUDE_CODE_OAUTH_TOKEN: only a subscription (oauth-token) account has one.
-  if (profile.accountPool.enabled && profile.accountPool.transport === 'process') {
+  // Checked after the key-file override, so it covers the account the child would get.
+  if (profile.accountPool.transport === 'process') {
     const other = accountsOf(profile).find((entry) => entry.type !== 'oauth-token');
     if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes oauth-token accounts only; account ${other.id} is ${other.type}`);
   }
   checkRouter(profile, chosen);
+  if (pin) enforcePin(pin, chosen, warn);
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
@@ -837,6 +918,12 @@ function subscriptionNeedsGateway(profile) {
   return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
 }
 
+// True when a model of the profile is translated (wireApi other than anthropic): its requests reach the provider only through the
+// account gateway, so a start without a running gateway is refused by the caller.
+function translatesModels(profile) {
+  return TIERS.some((tier) => isPlain(profile.models[tier]) && profile.models[tier].wireApi !== undefined && profile.models[tier].wireApi !== 'anthropic');
+}
+
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
 // OMC_PROVIDER_API_KEY_FILE, so a forgotten test variable cannot send a real key to a foreign address.
 function testBaseUrl(env = process.env) {
@@ -885,10 +972,12 @@ module.exports = {
   WORKER_TOOLS,
   GUARD_BLOCKED,
   loadProfile,
+  profileStateDir,
   accountsOf,
   isKeyless,
   isPrivateNetworkHost,
   subscriptionNeedsGateway,
+  translatesModels,
   profilesFilePath,
   stateDirOf,
   statePath,

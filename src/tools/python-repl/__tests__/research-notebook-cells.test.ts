@@ -3,7 +3,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { researchRunDir } from '../../../lib/research-notebook.js';
-import { researchStartTool } from '../../research-notebook-tools.js';
+import { researchCompleteTool, researchStartTool } from '../../research-notebook-tools.js';
 import { pythonReplHandler } from '../index.js';
 import { resetExecutionCounter } from '../tool.js';
 import { SocketTimeoutError } from '../socket-client.js';
@@ -74,6 +74,17 @@ describe('python_repl executions in an active research run', () => {
     expect(cells[0].source).toBe('print("hi")');
     expect(cells[0].outputs).toEqual([expect.objectContaining({ output_type: 'stream', name: 'stdout', text: 'hi\n' })]);
     expect(cells[0].metadata).toEqual({ omc: { source: 'python_repl' } });
+  });
+
+  it('records the cells after a drafted run, and makes the run active again', async () => {
+    process.env.OMC_ENABLE_TOOLS = 'research';
+    await startRun('run-1');
+    const drafted = await researchCompleteTool.handler({ researchSessionID: 'run-1', summary: 'Draft', final: false });
+    expect(drafted.isError).toBeUndefined();
+    state.socketRequest.mockResolvedValueOnce(executeResult({ stdout: 'after draft\n' }));
+    await execute('run-1', 'print("after draft")');
+    expect(readCells('run-1')).toHaveLength(1);
+    expect(JSON.parse(readFileSync(join(researchRunDir('run-1'), 'run.json'), 'utf-8')).status).toBe('active');
   });
 
   it('adds an error cell when the code raised', async () => {

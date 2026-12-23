@@ -150,6 +150,7 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['context-guard-stop.mjs', { event: 'Stop' }],
   ['pre-compact.mjs', { event: 'PreCompact' }],
   ['permission-handler.mjs', { event: 'PermissionRequest' }],
+  ['computer-guard.mjs', { event: 'PreToolUse' }],
 ]);
 
 function resolveTrustedWorkerTimeoutMs(targetPath, manifestHook) {
@@ -183,7 +184,7 @@ function resolveHookTimeoutMsFromRoot(pluginRoot, targetPath, extraArgs) {
         const timeout = Number(hook?.timeout);
         if (!scriptPattern.test(invocation)) continue;
         if (!Number.isFinite(timeout) || timeout <= 0) continue;
-        if (!argNeedles.every(arg => invocation.includes(` ${arg}`) || invocation.endsWith(` ${arg}`))) continue;
+        if (!argNeedles.every(arg => new RegExp(`\\s${escapeRegex(arg)}(?=\\s|$)`).test(invocation))) continue;
         return { event, timeoutMs: Math.floor(timeout * 1000) };
       }
     }
@@ -998,6 +999,12 @@ function accountsNoticePreCheck(targetPath, env = process.env) {
   return String(env.OMC_ACCOUNTS_STATE_DIR ?? '').trim() === '' ? 0 : null;
 }
 
+// hooks/hooks.json registers vision-bridge.mjs for every Read. Without OMC_VISION_BRIDGE=1 the runner ends here, so no child starts.
+function visionBridgePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'vision-bridge.mjs') return null;
+  return env.OMC_VISION_BRIDGE === '1' ? null : 0;
+}
+
 function disableOmcPreCheck(targetPath, env = process.env) {
   if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
   const name = basename(targetPath);
@@ -1143,7 +1150,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || visionBridgePreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1212,6 +1219,7 @@ module.exports = {
   resolveGenericChildStdio,
   disableOmcPreCheck,
   accountsNoticePreCheck,
+  visionBridgePreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

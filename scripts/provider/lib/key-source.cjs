@@ -54,4 +54,16 @@ function obtainKey(sources, env) {
 
 const keySourcesOf = (key) => ({ command: key.command ?? null, file: key.file ?? null, env: key.env ?? null });
 
-module.exports = { KEY_COMMAND_TIMEOUT_MS, cleanKey, keySourcesOf, obtainKey };
+// Keys of the accounts, read once from each account's source: { keys: Map(id -> key), failed: [{ id }] }.
+function readAccountKeys(accounts, env) {
+  const keys = new Map();
+  const failed = [];
+  for (const account of accounts) {
+    const result = obtainKey(keySourcesOf(account.key), env);
+    if (result.key) keys.set(account.id, result.key);
+    else failed.push({ id: account.id });
+  }
+  return { keys, failed };
+}
+
+module.exports = { KEY_COMMAND_TIMEOUT_MS, cleanKey, keySourcesOf, obtainKey, readAccountKeys };

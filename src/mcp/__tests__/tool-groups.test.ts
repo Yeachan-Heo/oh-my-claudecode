@@ -46,11 +46,17 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has twenty-two opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, memory-directives, artifact, offload, media, vision, tts and music.
-    expect(OPT_IN_GROUPS).toHaveLength(22);
+  it('has twenty-nine opt-in groups, each a category of the registry', () => {
+    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact, sandbox, effect, offload, custom, document, media, vision, remote,
+    // memory-directives, patch, encoding, tts and music.
+    expect(OPT_IN_GROUPS).toHaveLength(29);
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
+    expect(OPT_IN_GROUPS).toContain('sandbox');
+    expect(OPT_IN_GROUPS).toContain('effect');
+    expect(OPT_IN_GROUPS).toContain('custom');
+    expect(OPT_IN_GROUPS).toContain('document');
+    expect(OPT_IN_GROUPS).toContain('remote');
     expect(OPT_IN_GROUPS).toContain('memory-directives');
     expect(OPT_IN_GROUPS).toContain('tts');
     expect(OPT_IN_GROUPS).toContain('acp');

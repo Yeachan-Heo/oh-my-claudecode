@@ -5,7 +5,7 @@
  */
 
 import { imageFromUrl } from '../download.js';
-import { parseJsonReply, postRequest } from '../http.js';
+import { parseJsonReply, postRequest, providerErrorMessage, providerExcerpt } from '../http.js';
 import type { ImageOptions } from '../options.js';
 import type { ImageProvider, InlineImage, ProviderCall, ProviderResult } from '../types.js';
 
@@ -31,6 +31,9 @@ function sizeClass(imageSize: ImageOptions['imageSize']): string | undefined {
 
 export const alibabaImageProvider: ImageProvider = {
   defaultBaseUrl: 'https://dashscope-intl.aliyuncs.com',
+  checkOptions(options) {
+    sizeClass(options.imageSize);
+  },
 
   async generate(call: ProviderCall, signal: AbortSignal): Promise<ProviderResult> {
     const content = [
@@ -53,7 +56,10 @@ export const alibabaImageProvider: ImageProvider = {
       call.apiKey,
     );
     const reply = parseJsonReply<AlibabaReply>(rawText, 'Alibaba');
-    if (reply.code) throw new Error(`Alibaba image request failed: ${reply.code}: ${reply.message ?? ''}`);
+    if (reply.code) {
+      const code = providerExcerpt(String(reply.code), call.apiKey);
+      throw new Error(`Alibaba image request failed: ${code}: ${providerErrorMessage(rawText, call.apiKey)}`);
+    }
 
     const parts = (reply.output?.choices ?? []).flatMap((choice) => choice.message?.content ?? []);
     const images: InlineImage[] = [];

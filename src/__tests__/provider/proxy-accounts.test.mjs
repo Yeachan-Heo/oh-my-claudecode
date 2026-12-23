@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
-import { makeTmp } from './_helpers.mjs';
+import { makeTmp, waitProcessGone } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.url));
@@ -49,12 +49,19 @@ function serverProcesses(dir) {
   return found;
 }
 
-function killServers(dir) {
-  for (const { pid } of serverProcesses(dir)) {
+// SIGKILL is delivered asynchronously: the process can still be listed for a moment after kill() returns. The
+// wait is bounded. Only the wait in afterAll is checked: a server that outlives it is still listed there, so the
+// check in afterAll fails on it. The wait in afterEach is not checked.
+const KILL_WAIT_MS = 5000;
+
+async function killServers(dir) {
+  const found = serverProcesses(dir);
+  for (const { pid } of found) {
     try {
       process.kill(pid, 'SIGKILL');
     } catch { /* gone */ }
   }
+  await Promise.all(found.map(({ pid }) => waitProcessGone(pid, KILL_WAIT_MS)));
 }
 
 describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
@@ -66,11 +73,11 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     tmp = makeTmp('provider-accounts-gw-');
   });
   afterEach(async () => {
-    killServers(tmp.dir);
+    await killServers(tmp.dir);
     while (fakes.length) await fakes.pop().close();
   });
-  afterAll(() => {
-    killServers(tmp.dir);
+  afterAll(async () => {
+    await killServers(tmp.dir);
     expect(serverProcesses(tmp.dir)).toEqual([]);
     tmp.cleanup();
   });
@@ -622,6 +629,33 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
     expect(backup.seen).toHaveLength(2);
     expect(benchRows(c, 'fallback_profile')).toHaveLength(1);
+  });
+
+  it('(22) every account refused by the bridge with 401: the image turn goes to the fallback profile, which describes it; no image reaches the main upstream', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-image', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    const file = join(c.dir, 'providers.jsonc');
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.acme.router = { visionModel: true };
+    doc.profiles.acme.extraModels = { v: { id: 'acme-vision', vision: true, agent: false } };
+    doc.profiles.backup.extraModels = { v: { id: 'beta-vision', vision: true, agent: false } };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const message = JSON.stringify({ type: 'message', role: 'assistant', model: 'beta-vision', content: [{ type: 'text', text: 'a red square' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } });
+    fake.answer = (record) => (record.body.includes('"model":"acme-vision"') ? { status: 401, body: BAD_REQUEST } : RATE_LIMIT('251000'));
+    backup.answer = () => ({ status: 200, body: message });
+    expect((await start(c)).code).toBe(0);
+
+    const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'FAKE-IMAGE-1' } };
+    const answer = await call(c, { body: JSON.stringify({ model: 'acme-large', max_tokens: 16, messages: [{ role: 'user', content: [image, { type: 'text', text: 'what is this?' }] }] }) });
+    expect(answer.status).toBe(200);
+    const bridged = fake.seen.filter((r) => r.body.includes('"model":"acme-vision"'));
+    expect(new Set(bridged.map((r) => r.account))).toEqual(new Set(['alpha', 'beta']));
+    expect(fake.seen.every((r) => r.body.includes('"model":"acme-vision"'))).toBe(true);
+    expect(backup.seen.find((r) => r.body.includes('"model":"beta-vision"'))).toBeDefined();
+    const main = backup.seen.find((r) => r.body.includes('"model":"beta-large"'));
+    expect(main.body).toContain('[image 1: a red square]');
+    expect(main.body).not.toContain('FAKE-IMAGE-1');
   });
 
   it('(19) a 400 from the fallback profile reaches the client unchanged', async () => {

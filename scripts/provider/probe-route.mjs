@@ -12,6 +12,9 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { hardenWindowsExeSearch } from '../lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const args = process.argv.slice(2);
 const flag = (name) => {

@@ -5,6 +5,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
@@ -27,7 +28,19 @@ import { checkVideoParams } from '../../../scripts/lib/media-letta.mjs';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
-const WORKER = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'scripts', 'media-worker.mjs');
+/**
+ * The worker script: <package root>/scripts/media-worker.mjs. This module is in src/tools/media (three levels below the root) or,
+ * in the bundled bridge script, in bridge/ (one level below the root). Same candidates as ghidraWorkerScriptPath.
+ */
+export function mediaWorkerScriptPath(
+  moduleDir: string = typeof __dirname !== 'undefined' ? __dirname : dirname(fileURLToPath(import.meta.url)),
+): string | undefined {
+  const candidates = [
+    join(moduleDir, '..', '..', '..', 'scripts', 'media-worker.mjs'),
+    join(moduleDir, '..', 'scripts', 'media-worker.mjs'),
+  ];
+  return candidates.find((candidate) => existsSync(candidate));
+}
 const LIST_LIMIT = 20;
 
 const ok = (value: unknown): ToolResult => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
@@ -79,14 +92,21 @@ function view(job: MediaJob) {
     outputPath: job.outputPath,
     artifact: job.artifact,
     error: job.error,
+    oversized: job.oversized ?? null,
     delivered: job.delivered,
-    attempts: job.attempts.map(({ provider, status, error }) => ({ provider, status, error })),
+    attempts: job.attempts.map(({ provider, status, error, message, cancelError }) => ({
+      provider,
+      status,
+      error,
+      message,
+      cancelError,
+    })),
   };
 }
 
 /** The worker runs detached and unreferenced: the tool answers without waiting for it. */
-function startWorker(omcRoot: string, jobId: string): void {
-  const child = spawn(process.execPath, [WORKER, omcRoot, jobId], {
+function startWorker(omcRoot: string, jobId: string, worker: string): void {
+  const child = spawn(process.execPath, [worker, omcRoot, jobId], {
     detached: process.platform !== 'win32',
     stdio: 'ignore',
     windowsHide: true,
@@ -171,6 +191,9 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
       `No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, media.models.${kind}.gateway with media.gatewayBaseUrl, or media.models.${kind}.command${letta}.`,
     );
   }
+  // Checked before a job exists: without the worker script the job would stay queued until its budget runs out.
+  const worker = mediaWorkerScriptPath();
+  if (!worker) return fail('The media worker script (scripts/media-worker.mjs) is missing from the plugin.');
 
   // The same request (idempotency key and video parameters) for the same provider chain; a queued or running job must have been updated within the
   // attempt budget plus the margin.
@@ -183,7 +206,7 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
   if (existing) return ok({ job_id: existing.id, status: existing.status });
 
   const job = createJob(omcRoot, { kind, prompt, candidates, idempotencyKey, params });
-  startWorker(omcRoot, job.id);
+  startWorker(omcRoot, job.id, worker);
   return ok({ job_id: job.id, status: job.status });
 }
 

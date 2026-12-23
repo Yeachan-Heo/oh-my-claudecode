@@ -1,7 +1,7 @@
 /* Vision tool (vision_describe, group vision): image checks, the call to the vision model of the profile through a fake provider
  * on 127.0.0.1, the untrusted frame around the answer, and the opt-in registration. The fake answers "A red square" for the image
  * requests and records every request. */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -11,6 +11,12 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { visionTools } from '../vision/index.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
+
+vi.mock('../../lib/security-config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/security-config.js')>();
+  return { ...actual, isExternalLLMDisabled: vi.fn(() => false) };
+});
 
 // pdf-lib is an optional dependency: it is loaded only by the cases that build or read a PDF.
 async function loadPdfDocument() {
@@ -25,7 +31,7 @@ const PNG = Buffer.from(PNG_BASE64, 'base64');
 const describeTool = visionTools[0];
 
 type Reply = { status: number; text: string };
-type Request = { model?: string; messages: Array<{ role: string; content: Array<Record<string, unknown>> }> };
+type Request = { model?: string; max_tokens?: number; messages: Array<{ role: string; content: Array<Record<string, unknown>> }> };
 
 function answerText(text: string): Reply {
   const body = {
@@ -43,7 +49,7 @@ let tmp = '';
 let savedEnv: Record<string, string | undefined> = {};
 
 // Profile file with the vision model in extraModels; the provider address and key come from the environment (loopback test mode).
-function writeProfileFiles(dir: string): void {
+function writeProfileFiles(dir: string, vision: { id: string; vision: boolean; agent: boolean; wireApi?: string } = { id: 'acme-vision', vision: true, agent: false }): void {
   mkdirSync(dir, { recursive: true });
   const keyFile = join(dir, 'fake.key');
   writeFileSync(keyFile, `${KEY}\n`, { mode: 0o600 });
@@ -56,7 +62,7 @@ function writeProfileFiles(dir: string): void {
         shimNames: [],
         stateDir: join(dir, 'state'),
         models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large', vision: false }, haiku: { id: 'acme-small' }, default: 'sonnet' },
-        extraModels: { v: { id: 'acme-vision', vision: true, agent: false } },
+        extraModels: { v: vision },
         modelIdPrefixes: ['acme-'],
         roles: ['executor'],
         limits: { maxSessions: 6 },
@@ -313,6 +319,35 @@ Module._resolveFilename = function (request, ...rest) {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('vision bridge failed');
     expect(requests).toHaveLength(2);
+  });
+});
+
+describe('vision_describe refusals, token budget and cut answers', () => {
+  it('is refused when disableExternalLLM is set, and sends nothing', async () => {
+    vi.mocked(isExternalLLMDisabled).mockReturnValueOnce(true);
+    const file = writeFile('refused.png', PNG);
+    const result = await describeTool.handler({ path: file });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('disableExternalLLM');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('refuses a PDF when the vision model speaks a wire protocol that takes no documents, and sends nothing', async () => {
+    writeProfileFiles(join(tmp, 'profile'), { id: 'acme-vision', vision: true, agent: false, wireApi: 'chat-completions' });
+    const file = writeFile('chat.pdf', await makePdf(2));
+    const result = await describeTool.handler({ path: file, pages: '1' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('takes no PDF documents');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('gives a PDF 1024 output tokens per page, and says when the answer was cut short', async () => {
+    answer = () => ({ status: 200, text: JSON.stringify({ ...JSON.parse(answerText('A red square').text), stop_reason: 'max_tokens' }) });
+    const file = writeFile('budget.pdf', await makePdf(3));
+    const result = await describeTool.handler({ path: file, pages: '1-2' });
+    expect(requests).toHaveLength(1);
+    expect(requests[0].max_tokens).toBe(2048);
+    expect(result.content[0].text).toContain('answer cut short');
   });
 });
 

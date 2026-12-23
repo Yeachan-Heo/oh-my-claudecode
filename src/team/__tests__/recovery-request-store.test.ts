@@ -5,7 +5,9 @@ import { join } from 'node:path';
 
 import {
   aliasActiveRecoveryRequest,
+  canonicalRecoveryPayloadHash,
   readRecoveryOutcome,
+  readRecoveryRequestReservation,
   readRecoveryResult,
   readRecoveryFinalState,
   reserveRecoveryRequest,
@@ -35,6 +37,13 @@ const writeRawFinal = (requestId: string, value: unknown) => {
   const path = absPath(cwd, TeamPaths.recoveryRequestResult(requestId));
   mkdirSync(join(path, '..'), { recursive: true });
   writeFileSync(path, JSON.stringify(value));
+};
+const forgeStoredReservation = (requestId: string, patch: Record<string, string>) => {
+  const path = absPath(cwd, TeamPaths.recoveryRequestPending(requestId));
+  const forged: Record<string, unknown> = { ...JSON.parse(readFileSync(path, 'utf8')), ...patch };
+  forged.payload_hash = canonicalRecoveryPayloadHash({ operation: 'recover-worker', workspaceHash: forged.workspace_hash as string,
+    teamName: forged.team_name as string, workerName: forged.worker_name as string, instanceId: forged.instance_id as string });
+  writeFileSync(path, JSON.stringify(Object.fromEntries(Object.keys(forged).sort().map(key => [key, forged[key]]))));
 };
 const corruptNewestPhase = (from: string, to: string) => {
   writeRecoveryPhase(cwd, pending('reserved'));
@@ -78,7 +87,7 @@ describe('global recovery request store', () => {
   it('publishes a deterministic alias to an active compatible recovery and refuses a hash/team mismatch', () => {
     const active = reserveRecoveryRequest(cwd, 'request-a', payload, 'recovery-a').reservation;
     expect(aliasActiveRecoveryRequest(cwd, 'request-b', payload, active)).toMatchObject({ kind: 'aliased', reservation: { kind: 'alias', recovery_id: 'recovery-a', alias_of_request_id: 'request-a' } });
-    expect(aliasActiveRecoveryRequest(cwd, 'request-c', { ...payload, workspaceHash: 'other' }, active)).toMatchObject({ kind: 'conflict' });
+    expect(aliasActiveRecoveryRequest(cwd, 'request-c', { ...payload, workspaceHash: 'b'.repeat(64) }, active)).toMatchObject({ kind: 'conflict' });
     expect(aliasActiveRecoveryRequest(cwd, 'request-d', {
       ...payload,
       instanceId: '44444444-4444-4444-8444-444444444444',
@@ -135,6 +144,64 @@ describe('global recovery request store', () => {
     expect(() => reserveRecoveryRequest(cwd, 'request-safe', payload, '../recovery'))
       .toThrow('invalid_recovery_request_id');
     expect(() => readRecoveryFinalState(cwd, '../owned')).toThrow('invalid_recovery_request_id');
+  });
+
+  it('rejects team, worker and workspace values that are not single safe path segments before publishing a reservation', () => {
+    expect(() => reserveRecoveryRequest(cwd, 'request-a', { ...payload, teamName: '../../../../../tmp/pwn' }, 'recovery-a'))
+      .toThrow('invalid_recovery_request_payload');
+    expect(() => reserveRecoveryRequest(cwd, 'request-a', { ...payload, workerName: 'worker/../x' }, 'recovery-a'))
+      .toThrow('invalid_recovery_request_payload');
+    expect(() => reserveRecoveryRequest(cwd, 'request-a', { ...payload, workspaceHash: 'not-64-hex' }, 'recovery-a'))
+      .toThrow('invalid_recovery_request_payload');
+    expect(readRecoveryRequestReservation(cwd, 'request-a')).toBeNull();
+  });
+
+  it('refuses to alias an active recovery whose team or worker name is not a safe path segment', () => {
+    const active = reserveRecoveryRequest(cwd, 'request-a', payload, 'recovery-a').reservation;
+    const unsafeCases: Array<Pick<typeof payload, 'teamName' | 'workerName'>> = [
+      { teamName: '../x', workerName: 'worker-a' },
+      { teamName: 'team-a', workerName: 'worker/../x' },
+    ];
+    for (const unsafe of unsafeCases) {
+      const unsafePayload = { ...payload, ...unsafe };
+      const unsafeActive = { ...active, team_name: unsafe.teamName, worker_name: unsafe.workerName,
+        payload_hash: canonicalRecoveryPayloadHash(unsafePayload) };
+      expect(() => aliasActiveRecoveryRequest(cwd, 'request-b', unsafePayload, unsafeActive), JSON.stringify(unsafe))
+        .toThrow('invalid_recovery_request_payload');
+      expect(existsSync(absPath(cwd, TeamPaths.recoveryRequestPending('request-b')))).toBe(false);
+    }
+  });
+
+  it('rejects a stored reservation whose team or worker name is not a safe path segment on read', () => {
+    const patches: Record<string, string>[] = [{ team_name: '../x' }, { worker_name: 'worker/../x' }];
+    for (const patch of patches) {
+      reserveForFinal('request-a', 'recovery-a', 'team-a');
+      forgeStoredReservation('request-a', patch);
+      expect(readRecoveryRequestReservation(cwd, 'request-a'), JSON.stringify(patch)).toBeNull();
+      rmSync(absPath(cwd, TeamPaths.recoveryRequestPending('request-a')));
+    }
+  });
+
+  it('does not derive a team index or lock path from an unsafe stored reservation when reading the final state', () => {
+    reserveForFinal('request-a', 'recovery-a', 'team-a');
+    forgeStoredReservation('request-a', { team_name: '../x' });
+    writeRawFinal('request-a', { schema_version: 1, kind: 'final', request_id: 'request-a', recovery_id: 'recovery-a',
+      team_name: '../x', worker_name: 'worker-a', outcome: 'failed',
+      result: { ...failureResult('request-a', 'recovery-a'), teamName: '../x' },
+      error: { code: 'worker_not_found', commit_uncertain: false }, continuation: 'none', adoption: 'not_started',
+      services: 'terminal_degraded', manifest: 'repair_required', completed_at: new Date().toISOString(),
+      expires_at: '2099-01-01T00:00:00.000Z' });
+    expect(readRecoveryFinalState(cwd, 'request-a')).toEqual({ kind: 'invalid' });
+    expect(existsSync(absPath(cwd, TeamPaths.recoveryResultByTeam('a'.repeat(64), '../x', 'recovery-a')))).toBe(false);
+    expect(existsSync(absPath(cwd, TeamPaths.recoveryFinalIndexLock('a'.repeat(64), '../x', 'recovery-a')))).toBe(false);
+  });
+
+  it('refuses to publish an invalid phase so it cannot hide the newest valid phase', () => {
+    reserveForFinal('request-a', 'recovery-a', 'team-a');
+    writeRecoveryPhase(cwd, pending('reserved'));
+    expect(() => writeRecoveryPhase(cwd, { ...pending('active'), state_revision: -1 })).toThrow('invalid_persisted_state');
+    expect(() => writeRecoveryPhase(cwd, { ...pending('active'), updated_at: 'not-a-timestamp' })).toThrow('invalid_persisted_state');
+    expect(readRecoveryOutcome(cwd, 'request-a')).toMatchObject({ kind: 'phase', phase: 'reserved' });
   });
 
   it('uses final outcome over phases and otherwise returns the newest durable phase', () => {

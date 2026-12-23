@@ -70,24 +70,27 @@ function answerText(text) {
   return { status: 200, text: JSON.stringify(body) };
 }
 
-// Runs the hook with the given environment and JSON input; resolves to the parsed last stdout line.
-function runHook(env, input) {
+// Runs the runner with the hook and the given environment and JSON input; resolves to the exit code and the whole stdout.
+function runHookRaw(env, input) {
   return new Promise((done, fail) => {
     const child = spawn(process.execPath, [RUN, HOOK], { env, stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '';
     child.stdout.on('data', (chunk) => { out += chunk; });
     child.on('error', fail);
-    child.on('close', () => {
-      const line = out.trim().split('\n').pop();
-      done(JSON.parse(line));
-    });
+    child.on('close', (code) => done({ code, stdout: out }));
     child.stdin.end(JSON.stringify(input));
   });
 }
 
+// Runs the hook and resolves to the parsed last stdout line. Output that is not JSON, an empty output included, rejects.
+async function runHook(env, input) {
+  const { stdout } = await runHookRaw(env, input);
+  return JSON.parse(stdout.trim().split('\n').pop());
+}
+
 // Environment of a provider session with the switch on, the vision model in extraModels and the fake provider as the upstream.
 function sessionEnv(overrides = {}, { bridge = true } = {}) {
-  const env = { ...baseEnv, ...(bridge ? { OMC_VISION_BRIDGE: '1' } : {}) };
+  const env = { ...baseEnv, ANTHROPIC_MODEL: 'acme-large[1m]', ...(bridge ? { OMC_VISION_BRIDGE: '1' } : {}) };
   return { ...env, ...overrides };
 }
 
@@ -155,21 +158,34 @@ describe('vision bridge hook (Read of an image)', () => {
   });
 
   it('changes nothing when the switch is off', async () => {
-    const out = await runHook(sessionEnv({}, { bridge: false }), READ_INPUT);
+    const { code, stdout } = await runHookRaw(sessionEnv({}, { bridge: false }), READ_INPUT);
+    expect(code).toBe(0);
+    expect(stdout).toBe('');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('changes nothing in a session that does not run on the profile default model', async () => {
+    const out = await runHook(sessionEnv({ ANTHROPIC_MODEL: 'claude-sonnet-4-5' }), READ_INPUT);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+  });
+
+  it('changes nothing when OMC_SKIP_HOOKS names post-tool-use', async () => {
+    const out = await runHook(sessionEnv({ OMC_SKIP_HOOKS: 'post-tool-use' }), READ_INPUT);
     expect(out).toEqual({ continue: true });
     expect(requests).toHaveLength(0);
   });
 
   it('changes nothing when the main model reads images (vision true)', async () => {
     const env = profileWith({ sonnet: { id: 'acme-large[1m]', vision: true } });
-    const out = await runHook({ ...env, OMC_VISION_BRIDGE: '1' }, READ_INPUT);
+    const out = await runHook({ ...env, OMC_VISION_BRIDGE: '1', ANTHROPIC_MODEL: 'acme-large[1m]' }, READ_INPUT);
     expect(out).toEqual({ continue: true });
     expect(requests).toHaveLength(0);
   });
 
   it('changes nothing when the default model leaves vision unset (the contract is vision: false)', async () => {
     const env = profileWith({ sonnet: { id: 'acme-large[1m]' } });
-    const out = await runHook({ ...env, OMC_VISION_BRIDGE: '1' }, READ_INPUT);
+    const out = await runHook({ ...env, OMC_VISION_BRIDGE: '1', ANTHROPIC_MODEL: 'acme-large[1m]' }, READ_INPUT);
     expect(out).toEqual({ continue: true });
     expect(requests).toHaveLength(0);
   });
@@ -210,20 +226,52 @@ describe('vision bridge hook (Read of a PDF)', () => {
     tool_response: { type: 'pdf', file: { filePath: '/project/doc.pdf', base64: await makePdfBase64(count) } },
   });
 
-  it('replaces the PDF with the description of the pages Read was asked for, and sends only those pages', async () => {
-    const out = await runHook(sessionEnv(), await pdfRead(4, { file_path: '/project/doc.pdf', pages: '2-3' }));
+  it('caps the token budget of a PDF description at 4096 tokens', async () => {
+    const out = await runHook(sessionEnv(), await pdfRead(5));
+    expect(out.hookSpecificOutput.updatedToolOutput.file.content).toContain('A red square');
+    expect(requests).toHaveLength(1);
+    expect(requests[0].max_tokens).toBe(4096);
+  });
+
+  it('gives a PDF description 1024 tokens per page below the cap', async () => {
+    await runHook(sessionEnv(), await pdfRead(2));
+    expect(requests).toHaveLength(1);
+    expect(requests[0].max_tokens).toBe(2048);
+  });
+
+  it('replaces a PDF read by pages (the parts shape) with the description of those pages, read from the original file', async () => {
+    const file = join(tmp.dir, 'parts.pdf');
+    writeFileSync(file, Buffer.from(await makePdfBase64(4), 'base64'));
+    const input = {
+      tool_name: 'Read',
+      tool_input: { file_path: file, pages: '2-3' },
+      tool_response: { type: 'parts', file: { filePath: file, count: 2, outputDir: join(tmp.dir, 'pages') } },
+    };
+    const out = await runHook(sessionEnv(), input);
     const updated = out.hookSpecificOutput.updatedToolOutput;
     expect(out.hookSpecificOutput.hookEventName).toBe('PostToolUse');
     expect(updated.type).toBe('text');
-    expect(updated.file.filePath).toBe('/project/doc.pdf');
+    expect(updated.file.filePath).toBe(file);
     expect(updated.file.content).toContain('A red square');
     expect(updated.file.content).toContain('--- UNTRUSTED CLI RESPONSE (Read:vision-model) ---');
-    expect(JSON.stringify(updated)).not.toContain('"type":"pdf"');
     expect(requests).toHaveLength(1);
     const block = requests[0].messages[0].content[0];
     expect(block.type).toBe('document');
     expect(block.source.media_type).toBe('application/pdf');
     expect(await pageWidths(block.source.data)).toEqual([102, 103]);
+  });
+
+  it('keeps a parts result whose file is not a PDF, and sends nothing', async () => {
+    const file = join(tmp.dir, 'not-a-pdf.txt');
+    writeFileSync(file, 'plain text');
+    const input = {
+      tool_name: 'Read',
+      tool_input: { file_path: file, pages: '1' },
+      tool_response: { type: 'parts', file: { filePath: file, count: 1, outputDir: join(tmp.dir, 'pages') } },
+    };
+    const out = await runHook(sessionEnv(), input);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
   });
 
   it('keeps the result and sends nothing when pdf-lib is not installed', async () => {

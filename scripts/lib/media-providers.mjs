@@ -1,10 +1,13 @@
 // Providers of the background media tools. An adapter has the interface { available, start, poll, download, cancel? }:
 // start sends the request and returns a handle, poll reports 'running', 'done' or 'failed', download returns where the
-// output is (a URL to fetch or a local file), and cancel stops a running request. Three adapters are built in: fal (the public
-// queue protocol: POST <base>/<model>, then status_url and response_url), gateway (a local or configured media gateway:
-// POST videos/generations, GET and DELETE videos/{id}, with the job's idempotency key on the start request) and command (a
-// configured executable that gets the request as JSON on stdin and prints {"path": "<absolute file>"} on stdout) and letta
-// (Letta Cloud video, used only with OMC_VIDEO_PROVIDER=letta; see media-letta.mjs). None of them runs through a shell.
+// output is (a URL to fetch or a local file), and cancel stops a running request (it may throw; the worker records that).
+// A fal or gateway API request has its own window (REQUEST_TIMEOUT_MS), not cut to the attempt's remaining time; the start gets
+// the attempt's window instead, as it is paid. The worker decides a timeout after each reply, so a reply that arrives late is
+// still used. Three adapters are built in: fal (the public queue protocol: POST <base>/<model>, then status_url and
+// response_url), gateway (a local or configured media gateway: POST videos/generations, GET and DELETE videos/{id}, with the
+// job's idempotency key on the start request) and command (a configured executable that gets the request as JSON on stdin and
+// prints {"path": "<absolute file>"} on stdout) and letta (Letta Cloud video, used only with OMC_VIDEO_PROVIDER=letta; see
+// media-letta.mjs). None of them runs through a shell.
 
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -22,9 +25,15 @@ const SSRF_GUARD_URL = new URL('../../dist/utils/ssrf-guard.js', import.meta.url
 
 export const DEFAULT_MAX_BYTES = 16 * MIB;
 export const DEFAULT_TIMEOUT_MS = 300_000;
-// One HTTP request (a start, a poll or a download) may take this long, so a stalled connection cannot hang the worker.
-const HTTP_REQUEST_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
 export const MUSIC_MIN_TIMEOUT_MS = 120_000;
+// A finished result is downloaded even when the attempt's deadline has passed: this is the window it gets.
+export const RESULT_GRACE_MS = 60_000;
+// A cancel is sent after the attempt's deadline, so it has its own budget.
+const CANCEL_TIMEOUT_MS = 30_000;
+// A poll and the JSON of a reply get this window; a cancel has its own, and the start gets the attempt's window (see
+// falAdapter.start). The file download of a finished result is not under this window: it gets the time left until its result
+// deadline (see saveDownload). None of these is cut to the attempt's remaining time.
+const REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_FAL_BASE_URL = 'https://queue.fal.run';
 export const PROVIDER_NAMES = ['fal', 'command', 'gateway', 'letta'];
 
@@ -47,10 +56,27 @@ const EXTENSIONS = {
   'audio/ogg': 'ogg',
 };
 
-// The abort signal of one HTTP request: the request timeout, and the caller's signal when there is one.
-function requestSignal(signal) {
-  const timeout = AbortSignal.timeout(HTTP_REQUEST_TIMEOUT_MS);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+// The abort signal of one HTTP request: the request window, and the caller's signal when there is one.
+function requestSignal(signal, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timeout;
+  // AbortSignal.any holds its sources weakly: on Node 20 a timeout source that nothing else references can be garbage
+  // collected, and the request is then never cut. A listener keeps it until it fires.
+  timeout.addEventListener('abort', () => {}, { once: true });
+  return AbortSignal.any([signal, timeout]);
+}
+
+/**
+ * fetch for a media request. A request that got no reply (a refused, reset or timed-out connection) is marked transient: a status
+ * poll or a download may send it again, and media-request.mjs says whether a start may have created the job. The message names
+ * the error kind only.
+ */
+async function sendRequest(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    throw Object.assign(transportFailure(`media request got no reply: ${error?.name ?? 'error'}`, error), { transient: true });
+  }
 }
 
 function isLoopbackHost(hostname) {
@@ -173,30 +199,60 @@ function falKeyOf(env) {
   return (env.FAL_KEY ?? '').trim();
 }
 
+/** An error a retry may recover from: a network failure, a timed-out request, HTTP 408, 429 or 5xx. */
+function transientError(message) {
+  return Object.assign(new Error(message), { transient: true });
+}
+
 /**
- * One fal queue request. A failure is classified by media-request.mjs: a non-2xx status, a refused connection or a reply that
- * is not JSON. The message never carries the key.
+ * A non-2xx reply, classified by media-request.mjs (`retryable` for a start, `paid`, retryAfterMs). `transient` marks a status
+ * that a status poll or a download may repeat: 408, 429 and every 5xx. The text is the provider's own error, whole:
+ * providerMessage removes the key before it cuts the message.
  */
-async function falRequest(url, key, body, signal) {
+function httpError(what, response, text) {
+  const failed = statusFailure(`${what} failed (${response.status})${text ? `: ${text}` : ''}`, response);
+  return Object.assign(failed, { transient: response.status === 408 || response.status === 429 || response.status >= 500 });
+}
+
+/** The window of a start request: the time left in its attempt, and never less than one request window. */
+function startWindowMs(deadline) {
+  return deadline === undefined ? REQUEST_TIMEOUT_MS : Math.max(REQUEST_TIMEOUT_MS, deadline - Date.now());
+}
+
+/** One request to fal answered with a 2xx response. A network failure, a timeout or a non-2xx reply throws. */
+async function falFetch(url, key, { method = 'GET', body, timeoutMs = REQUEST_TIMEOUT_MS, signal }) {
   if (!isAllowedMediaUrl(url)) throw new Error('fal returned a URL that is not allowed');
   let response;
   try {
     response = await fetch(url, {
-      method: body === undefined ? 'GET' : 'POST',
+      method,
       // A start (POST) does not follow a redirect: a 3xx reply ends the job (media-request.mjs).
-      redirect: body === undefined ? 'follow' : 'manual',
+      redirect: method === 'POST' ? 'manual' : 'follow',
       headers: { authorization: `Key ${key}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       body,
-      signal: requestSignal(signal),
+      signal: requestSignal(signal, timeoutMs),
     });
   } catch (error) {
-    throw transportFailure('fal request failed: no reply', error);
+    const message = `fal request failed (${error?.cause?.code ?? error?.name ?? 'network error'})`;
+    throw Object.assign(transportFailure(message, error), { transient: true });
   }
-  if (!response.ok) throw statusFailure(`fal request failed (${response.status})`, response);
+  if (!response.ok) throw httpError('fal request', response, await response.text().catch(() => ''));
+  return response;
+}
+
+/** A fal request whose reply is JSON. A body cut short by the network is transient; a body that is not JSON is not. */
+async function falJson(url, key, options) {
+  const response = await falFetch(url, key, options);
+  let text;
   try {
-    return await response.json();
+    text = await response.text();
   } catch {
-    // A 2xx reply that is not JSON: the provider answered, so the job may exist.
+    // The provider answered 2xx, so a job may exist.
+    throw Object.assign(transientError('fal reply was cut short'), { paid: true });
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
     throw Object.assign(new Error('fal returned a reply that is not JSON'), { paid: true });
   }
 }
@@ -206,28 +262,41 @@ const falAdapter = {
   available(kind, config, env) {
     return falKeyOf(env) !== '' && Boolean(config.models[kind].fal);
   },
-  async start({ kind, prompt, config, env, signal }) {
+  async start({ kind, prompt, config, env, deadline, signal }) {
     const model = config.models[kind].fal;
     if (!model) throw new Error(`fal has no model for ${kind}: set media.models.${kind}.fal`);
-    const reply = await falRequest(`${config.falBaseUrl}/${model}`, falKeyOf(env), JSON.stringify({ prompt }), signal);
+    // The start is paid, so it waits for the attempt's window.
+    const reply = await falJson(`${config.falBaseUrl}/${model}`, falKeyOf(env), {
+      method: 'POST',
+      body: JSON.stringify({ prompt }),
+      timeoutMs: startWindowMs(deadline),
+      signal,
+    });
     if (typeof reply?.status_url !== 'string' || typeof reply?.response_url !== 'string') {
       throw Object.assign(new Error('fal reply has no status_url or response_url'), { paid: true });
     }
-    return { statusUrl: reply.status_url, responseUrl: reply.response_url };
+    return {
+      statusUrl: reply.status_url,
+      responseUrl: reply.response_url,
+      cancelUrl: typeof reply.cancel_url === 'string' ? reply.cancel_url : null,
+    };
   },
   async poll(handle, { env, signal }) {
-    const reply = await falRequest(handle.statusUrl, falKeyOf(env), undefined, signal);
+    const reply = await falJson(handle.statusUrl, falKeyOf(env), { signal });
     if (reply.status === 'COMPLETED') return { state: 'done' };
     if (reply.status === 'IN_QUEUE' || reply.status === 'IN_PROGRESS') return { state: 'running' };
     return { state: 'failed', error: `fal status ${String(reply.status)}` };
   },
   async download(handle, { env, kind, config, signal }) {
-    const output = await falRequest(handle.responseUrl, falKeyOf(env), undefined, signal);
+    const output = await falJson(handle.responseUrl, falKeyOf(env), { signal });
     const url = kind === 'video' ? output?.video?.url : (output?.audio?.url ?? output?.audio_file?.url);
     if (typeof url !== 'string') throw new Error('fal output has no media URL');
     return { url, trustedBase: config.falBaseUrl };
   },
-  cancel() {},
+  async cancel(handle, { env }) {
+    if (!handle.cancelUrl) throw new Error('fal reply has no cancel_url: the request cannot be cancelled');
+    await falFetch(handle.cancelUrl, falKeyOf(env), { method: 'PUT', timeoutMs: CANCEL_TIMEOUT_MS });
+  },
 };
 
 function videoPath(id) {
@@ -240,27 +309,24 @@ function videoPath(id) {
  * claude-code-router fusion/video-generation.md (MIT). No text is copied from it. The reply field names are not verified
  * against a live gateway.
  */
-async function gatewayRequest(base, method, path, body, signal) {
-  let response;
-  try {
-    response = await fetch(`${base}/${path}`, {
-      method,
-      // A start (POST) does not follow a redirect: a 3xx reply ends the job (media-request.mjs).
-      redirect: method === 'POST' ? 'manual' : 'follow',
-      headers: body === undefined ? {} : { 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: requestSignal(signal),
-    });
-  } catch (error) {
-    throw transportFailure('gateway request failed: no reply', error);
-  }
-  if (!response.ok) throw statusFailure(`gateway request failed (${response.status})`, response);
+async function gatewayRequest(base, method, path, { body, timeoutMs = REQUEST_TIMEOUT_MS, signal } = {}) {
+  const response = await sendRequest(`${base}/${path}`, {
+    method,
+    // A start (POST) does not follow a redirect: a 3xx reply ends the job (media-request.mjs).
+    redirect: method === 'POST' ? 'manual' : 'follow',
+    headers: body === undefined ? {} : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: requestSignal(signal, timeoutMs),
+  });
+  if (!response.ok) throw httpError('gateway request', response, '');
   if (method === 'DELETE') return {};
   try {
     return await response.json();
-  } catch {
-    // A 2xx reply that is not JSON: the provider answered, so the job may exist.
-    throw Object.assign(new Error('gateway returned a reply that is not JSON'), { paid: true });
+  } catch (error) {
+    // A whole reply that is not JSON ends the attempt. A body cut off on the way (a reset connection, the request timeout) is a
+    // transient error like a dropped reply: the poll or the download repeats it.
+    if (error instanceof SyntaxError) throw Object.assign(new Error('gateway returned a reply that is not JSON'), { paid: true });
+    throw Object.assign(new Error(`media reply was cut off: ${error?.name ?? 'error'}`), { transient: true, paid: true });
   }
 }
 
@@ -269,24 +335,21 @@ const gatewayAdapter = {
   available(kind, config) {
     return config.gatewayBaseUrl !== undefined && config.models[kind].gateway !== undefined;
   },
-  async start({ kind, prompt, idempotencyKey, config, signal }) {
+  async start({ kind, prompt, idempotencyKey, config, deadline, signal }) {
     const model = config.models[kind].gateway;
     if (!model) throw new Error(`gateway has no model for ${kind}: set media.models.${kind}.gateway`);
-    // gatewayRequest classifies a failed POST: a 5xx may have created the video, a refusal did not.
-    const reply = await gatewayRequest(
-      config.gatewayBaseUrl,
-      'POST',
-      'videos/generations',
-      { model, prompt, idempotency_key: idempotencyKey },
+    const reply = await gatewayRequest(config.gatewayBaseUrl, 'POST', 'videos/generations', {
+      body: { model, prompt, idempotency_key: idempotencyKey },
+      timeoutMs: startWindowMs(deadline),
       signal,
-    );
+    });
     if (typeof reply?.id !== 'string' || reply.id === '') {
       throw Object.assign(new Error('gateway reply has no id'), { paid: true });
     }
     return { base: config.gatewayBaseUrl, id: reply.id };
   },
   async poll(handle, { signal } = {}) {
-    const reply = await gatewayRequest(handle.base, 'GET', videoPath(handle.id), undefined, signal);
+    const reply = await gatewayRequest(handle.base, 'GET', videoPath(handle.id), { signal });
     if (reply.status === 'completed') return { state: 'done' };
     if (reply.status === 'failed' || reply.status === 'cancelled') {
       return { state: 'failed', error: `gateway status ${reply.status}` };
@@ -294,17 +357,25 @@ const gatewayAdapter = {
     return { state: 'running' };
   },
   async download(handle, { signal } = {}) {
-    const reply = await gatewayRequest(handle.base, 'GET', videoPath(handle.id), undefined, signal);
+    const reply = await gatewayRequest(handle.base, 'GET', videoPath(handle.id), { signal });
     if (typeof reply.url !== 'string') throw new Error('gateway output has no media URL');
     return { url: reply.url, trustedBase: handle.base };
   },
   async cancel(handle) {
-    await gatewayRequest(handle.base, 'DELETE', videoPath(handle.id));
+    await gatewayRequest(handle.base, 'DELETE', videoPath(handle.id), { timeoutMs: CANCEL_TIMEOUT_MS });
   },
 };
 
 function excerpt(text) {
   return text.trim().slice(0, ERROR_EXCERPT_CHARS);
+}
+
+/** What an attempt records about its error: the message cut to the excerpt length, with the fal key replaced. */
+export function providerMessage(error, env) {
+  let text = String(error?.message ?? '');
+  const key = falKeyOf(env);
+  if (key !== '') text = text.split(key).join('[redacted]');
+  return excerpt(text);
 }
 
 const commandAdapter = {
@@ -322,7 +393,7 @@ const commandAdapter = {
       if (handle.stdout.length < COMMAND_OUTPUT_LIMIT) handle.stdout += chunk;
     });
     child.stderr.on('data', (chunk) => {
-      if (handle.stderr.length < ERROR_EXCERPT_CHARS) handle.stderr += chunk;
+      if (handle.stderr.length < COMMAND_OUTPUT_LIMIT) handle.stderr += chunk;
     });
     // An error before the spawn event is a start failure, and the await below reports it. Later errors (a failed kill) have
     // no caller: the listener only keeps them from ending the worker.
@@ -343,7 +414,8 @@ const commandAdapter = {
   async poll(handle) {
     if (!handle.exit) return { state: 'running' };
     if (handle.exit.code === 0) return { state: 'done' };
-    return { state: 'failed', error: `command exit ${handle.exit.code}: ${excerpt(handle.stderr)}` };
+    // Not cut here: providerMessage replaces the fal key first and cuts the message to the excerpt after.
+    return { state: 'failed', error: `command exit ${handle.exit.code}: ${handle.stderr}` };
   },
   async download(handle) {
     let parsed;
@@ -375,9 +447,11 @@ export function providerChain(kind, config, env, requested) {
   return [...new Set(chain)];
 }
 
-function tooLarge() {
+/** The error of an output over the limit. `location` is the URL or the file where the output is, so the job can name it. */
+function tooLarge(location, limitBytes) {
   const error = new Error('The media output is larger than the configured limit.');
   error.code = 'too_large';
+  error.oversized = { location, limitBytes };
   return error;
 }
 
@@ -419,14 +493,15 @@ async function loadSsrfGuard() {
  * Writes the output under `destBase` plus its extension. A URL is fetched and a local file is copied; either one is refused
  * above `maxBytes` with code too_large, and then no file is left. The write is atomic (temp, rename). Returns the path with
  * the MIME type, the size and the SHA-256 of the saved bytes. A redirect is followed by hand: every target passes the same check
- * as the first URL, up to MAX_REDIRECTS hops. An abort of `signal` stops the request.
+ * as the first URL, up to MAX_REDIRECTS hops. Each request of a URL download gets the time left until `deadline`, and an abort
+ * of `signal` stops it; a network failure is transient.
  */
-export async function saveDownload(download, destBase, maxBytes, signal) {
+export async function saveDownload(download, destBase, maxBytes, deadline = Date.now() + DEFAULT_TIMEOUT_MS, signal) {
   mkdirSync(dirname(destBase), { recursive: true });
   let bytes;
   let fileType;
   if (download.file) {
-    if (statSync(download.file).size > maxBytes) throw tooLarge();
+    if (statSync(download.file).size > maxBytes) throw tooLarge(download.file, maxBytes);
     bytes = readFileSync(download.file);
     fileType = fileTypeOf(undefined, download.file);
   } else {
@@ -439,35 +514,44 @@ export async function saveDownload(download, destBase, maxBytes, signal) {
       // The provider's headers go only to its own origin, so the key never reaches another host, also after a redirect.
       const sendHeaders =
         download.headers !== undefined && download.trustedBase !== undefined && sameOrigin(url, download.trustedBase);
-      response = await fetch(url, {
-        redirect: 'manual',
-        signal: requestSignal(signal),
-        ...(sendHeaders ? { headers: download.headers } : {}),
-      });
+      try {
+        response = await fetch(url, {
+          redirect: 'manual',
+          signal: requestSignal(signal, Math.max(1, Math.ceil(deadline - Date.now()))),
+          ...(sendHeaders ? { headers: download.headers } : {}),
+        });
+      } catch (error) {
+        throw transientError(`download failed (${error?.cause?.code ?? error?.name ?? 'network error'})`);
+      }
       const location = response.headers.get('location');
       if (response.status < 300 || response.status > 399 || location === null) break;
       await response.body?.cancel().catch(() => undefined);
       if (redirects === MAX_REDIRECTS) throw new Error('The output URL redirects too often.');
       url = new URL(location, url).href;
     }
-    if (!response.ok) throw new Error(`download failed (${response.status})`);
+    if (!response.ok) throw httpError('download', response, '');
     if (Number(response.headers.get('content-length') ?? 0) > maxBytes) {
       await response.body?.cancel().catch(() => undefined);
-      throw tooLarge();
+      throw tooLarge(download.url, maxBytes);
     }
     const chunks = [];
     let total = 0;
     if (response.body) {
       const reader = response.body.getReader();
       for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
+        let chunk;
+        try {
+          chunk = await reader.read();
+        } catch {
+          throw transientError('download was cut short');
+        }
+        if (chunk.done) break;
+        total += chunk.value.byteLength;
         if (total > maxBytes) {
           await reader.cancel().catch(() => undefined);
-          throw tooLarge();
+          throw tooLarge(download.url, maxBytes);
         }
-        chunks.push(value);
+        chunks.push(chunk.value);
       }
     }
     bytes = Buffer.concat(chunks);

@@ -179,11 +179,15 @@ describe('HUD watch mode initialization', () => {
     vi.doMock('../../hud/custom-rate-provider.js', () => ({
       executeCustomProvider: vi.fn(async () => null),
     }));
-    vi.doMock('../../hud/render.js', () => ({ render }));
+    vi.doMock('../../hud/render.js', async () => ({
+      render,
+      alignHudOutput: (await vi.importActual<typeof import('../../hud/render.js')>('../../hud/render.js')).alignHudOutput,
+    }));
     vi.doMock('../../hud/elements/api-key-source.js', () => ({
       detectApiKeySource: vi.fn(() => null),
     }));
-    vi.doMock('../../hud/mission-board.js', () => ({
+    vi.doMock('../../hud/mission-board.js', async () => ({
+      ...(await vi.importActual<typeof import('../../hud/mission-board.js')>('../../hud/mission-board.js')),
       refreshMissionBoardState,
     }));
     vi.doMock('../../hud/sanitize.js', () => ({
@@ -199,6 +203,7 @@ describe('HUD watch mode initialization', () => {
       resolveToWorktreeRoot: vi.fn((cwd?: string) => cwd ?? '/tmp/worktree'),
       resolveTranscriptPath: vi.fn((transcriptPath?: string) => transcriptPath),
       getOmcRoot: vi.fn(() => '/tmp/worktree/.omc'),
+      resolveSessionStateAnchor: (directory: string) => directory,
       resolveSessionStatePaths: vi.fn(
         (_name: string, sessionId: string | undefined, root: string, options: { fileName: string }) => ({
           effectiveWrite: `${root}/.omc/state/${sessionId ? `sessions/${sessionId}/` : ''}${options.fileName}`,
@@ -460,14 +465,21 @@ describe('HUD watch mode initialization', () => {
     },
   );
 
-  it('an account session neither calls the usage API nor uses stdin rate limits, and shows the pool view', async () => {
+  it.each([
+    ['without the gateway', undefined, false],
+    ['through the gateway', 'anthropic', true],
+  ])('an account session %s neither calls the usage API nor uses stdin rate limits, and shows the pool view', async (_, marker, gatewayDown) => {
     // The state directory sits in a fresh parent: the gateway directory is its sibling `proxy`, so no gateway of the host's tmp directory is read.
     // OMC_PROVIDER_PROXY_DIR of the host (a running provider gateway) is set aside for the case.
+    // The gateway state is reported only for a gateway session, which the launcher marks with OMC_ACCOUNT_POOL; the marker of the host is set aside.
     const parent = mkdtempSync(join(tmpdir(), 'omc-hud-account-session-'));
     const accountsDir = join(parent, 'accounts');
     mkdirSync(accountsDir);
     const savedProxyDir = process.env.OMC_PROVIDER_PROXY_DIR;
+    const savedAccountPool = process.env.OMC_ACCOUNT_POOL;
     delete process.env.OMC_PROVIDER_PROXY_DIR;
+    if (marker === undefined) delete process.env.OMC_ACCOUNT_POOL;
+    else process.env.OMC_ACCOUNT_POOL = marker;
     writeFileSync(
       join(accountsDir, 'state.json'),
       JSON.stringify({ sessions: { 'session-1': { account: 'b', lastSeen: 1 } }, bench: { accounts: {}, models: {} } }),
@@ -487,12 +499,14 @@ describe('HUD watch mode initialization', () => {
         expect.objectContaining({
           rateLimitsResult: null,
           accountSession: true,
-          accountPool: expect.objectContaining({ accountId: 'b', mode: 'auto', gatewayDown: true }),
+          accountPool: expect.objectContaining({ accountId: 'b', mode: 'auto', gatewayDown }),
         }),
         expect.anything(),
       );
     } finally {
       delete process.env.OMC_ACCOUNTS_STATE_DIR;
+      if (savedAccountPool === undefined) delete process.env.OMC_ACCOUNT_POOL;
+      else process.env.OMC_ACCOUNT_POOL = savedAccountPool;
       if (savedProxyDir === undefined) delete process.env.OMC_PROVIDER_PROXY_DIR;
       else process.env.OMC_PROVIDER_PROXY_DIR = savedProxyDir;
       rmSync(parent, { recursive: true, force: true });

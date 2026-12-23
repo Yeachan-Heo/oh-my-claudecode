@@ -8,19 +8,24 @@
 // Kinds: summarize (files and a question), digest (a file with command output and a question; names, numbers, paths and
 // error lines are kept as written), generate (a template file, a specification, and a target file that is written atomically).
 // Paths follow the advisor input checks (verifyPath): real path under the project root, no .git, .claude or .omc component,
-// no key files. A target is checked the same way, and its directory must resolve under the project root.
+// no key files. A target is checked by verifyTarget (advisor-input.cjs): the same checks on the resolved directory and name.
 // Each call is one line in <stateDir>/offload/ledger.jsonl (cost, no text). The worker has its own limit of 120 s per call.
 // Calls go through callModel (lib/model-call.cjs): the wire format of the tier, the key of the profile, no gateway.
 // The idea (a tool reads the files and the cost of the worker is explicit) follows rtk docs/guide/pipelines/tasks.md (Apache-2.0).
 const { randomBytes } = require('node:crypto');
-const { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
-const { basename, dirname, isAbsolute, relative, resolve, sep } = require('node:path');
+const { appendFileSync, chmodSync, closeSync, fstatSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { dirname } = require('node:path');
 const { loadProfile, statePath } = require('./lib/profile.cjs');
 const { callModel } = require('./lib/model-call.cjs');
-const { FORBIDDEN_COMPONENTS, KEY_NAME_PATTERN, credentialPatterns, verifyPath } = require('./lib/advisor-input.cjs');
+const { verifyPath, verifyTarget } = require('./lib/advisor-input.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const CALL_TIMEOUT_MS = 120000;
 const MAX_TOKENS = { summarize: 1024, digest: 1024, generate: 8192 };
+// A generate answer is written only when the model ended it itself: a cut or refused answer leaves the target as it was.
+const COMPLETE_STOPS = new Set(['end_turn', 'stop_sequence']);
 const SYSTEM = {
   summarize: 'Answer the question using only the files given. Be brief.',
   digest: 'Keep names, numbers, paths and error lines exactly as written. Drop repeated lines. Add no commentary.',
@@ -28,7 +33,7 @@ const SYSTEM = {
 };
 
 const refuse = (error) => ({ code: 2, answer: { ok: false, error } });
-const fail = (error) => ({ code: 1, answer: { ok: false, error } });
+const fail = (error, usage) => ({ code: 1, answer: usage ? { ok: false, error, usage } : { ok: false, error } });
 
 function readStdin() {
   return new Promise((done, reject) => {
@@ -63,33 +68,24 @@ function readHead(path, maxBytes) {
   }
 }
 
-// The target of generate: a path inside the project root, outside the forbidden components, with a directory that resolves
-// under the real project root. The file itself may not exist yet.
-function checkTarget(target, base, env) {
-  if (credentialPatterns(env).some((re) => re.test(target))) return { refusal: 'credential pattern (login of the host, session settings, provider key and profile files)' };
-  const root = resolve(base);
-  const abs = resolve(root, target);
-  const rel = relative(root, abs);
-  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return { refusal: `outside the project root (${root})` };
-  if (rel.split(sep).some((part) => FORBIDDEN_COMPONENTS.has(part))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
-  if (KEY_NAME_PATTERN.test(basename(rel))) return { refusal: 'key file name (.env*, *.pem, id_rsa*)' };
-  let realRoot;
-  let parent;
+// The mode of an existing file (its permission bits), or undefined when there is no file.
+function existingMode(path) {
   try {
-    realRoot = realpathSync(root);
-    parent = realpathSync(dirname(abs));
-  } catch {
-    return { refusal: 'the directory of the target does not exist or cannot be resolved' };
+    return statSync(path).mode & 0o7777;
+  } catch (e) {
+    if (e.code === 'ENOENT') return undefined;
+    throw e;
   }
-  if (parent !== realRoot && !parent.startsWith(`${realRoot}${sep}`)) return { refusal: 'the directory of the target leads outside the project root (symlink)' };
-  return { path: abs };
 }
 
 // The temporary name is random and the file is created exclusively, so a link planted at a guessable name is never followed.
+// The rename replaces the target, so an existing target keeps its mode (chmod: the umask applies to the mode of creation).
 function writeAtomic(path, content) {
   const tmp = `${path}.${randomBytes(8).toString('hex')}.tmp`;
   try {
+    const mode = existingMode(path);
     writeFileSync(tmp, content, { mode: 0o644, flag: 'wx' });
+    if (mode !== undefined) chmodSync(tmp, mode);
     renameSync(tmp, path);
   } catch (error) {
     try { unlinkSync(tmp); } catch { /* not created */ }
@@ -118,6 +114,8 @@ async function run(request) {
   if (!Object.hasOwn(profile.offload.tasks, name)) return refuse(`offload task "${name}" is not defined in offload.tasks of the profile`);
   const task = profile.offload.tasks[name];
   if (!profile.models[task.model]) return refuse(`offload.tasks.${name}.model names the tier "${task.model}", which the profile does not define`);
+  // callModel has no Kiro wire (lib/model-call.cjs): a Kiro tier is refused here, before any provider call.
+  if (profile.models[task.model].wireApi === 'kiro') return refuse(`offload.tasks.${name}.model names the tier "${task.model}", which uses wireApi kiro: offload does not run on a Kiro tier`);
 
   const files = Array.isArray(request.files) ? request.files : [];
   if (files.some((f) => typeof f !== 'string' || f === '')) return refuse('files must be non-empty strings');
@@ -130,9 +128,9 @@ async function run(request) {
   if (task.kind === 'generate') {
     const target = typeof request.target === 'string' ? request.target : '';
     if (!target) return refuse('generate needs a target file');
-    const checked = checkTarget(target, base, env);
+    const checked = verifyTarget(target, base, { env });
     if (checked.refusal) return refuse(`target ${target}: ${checked.refusal}`);
-    targetPath = checked.path;
+    targetPath = checked.real;
   }
 
   const blocks = [];
@@ -169,8 +167,7 @@ async function run(request) {
 
   const answer = (message.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('');
   const usage = { input: message.usage?.input_tokens ?? 0, output: message.usage?.output_tokens ?? 0 };
-  if (task.kind === 'generate' && message.stop_reason === 'max_tokens') return fail('the answer was cut at the token limit; nothing was written');
-
+  // The call is paid for once the provider has answered, so its ledger row is written before the answer is judged.
   try {
     appendLedger(profile, env, {
       task: name,
@@ -181,14 +178,17 @@ async function run(request) {
       output_tokens: usage.output,
     });
   } catch (e) {
-    return fail(`ledger write failed: ${e.message}`);
+    return fail(`ledger write failed: ${e.message}`, usage);
   }
 
   if (task.kind === 'generate') {
+    if (message.stop_reason === 'max_tokens') return fail('the answer was cut at the token limit; nothing was written', usage);
+    if (!COMPLETE_STOPS.has(message.stop_reason)) return fail(`the answer ended with stop reason ${message.stop_reason}; nothing was written`, usage);
+    if (answer.trim() === '') return fail('the answer is empty; nothing was written', usage);
     try {
       writeAtomic(targetPath, answer);
     } catch (e) {
-      return fail(`write failed: ${e.code || e.message}`);
+      return fail(`write failed: ${e.code || e.message}`, usage);
     }
     return { code: 0, answer: { ok: true, kind: task.kind, text: `wrote ${request.target} (${countLines(answer)} lines)`, usage } };
   }

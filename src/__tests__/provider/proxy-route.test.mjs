@@ -331,6 +331,46 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(direct.text).toBe('{"type":"message","model":"acme-small"}');
   });
 
+  // A routed answer is read whole before it is rewritten: its body may come after the headers, in parts, with silence between them.
+  it('(f) a routed JSON answer whose body comes in two parts with a gap is answered whole, bare and with the account pool', async () => {
+    const body = '{"type":"message","model":"acme-small"}';
+    const fake = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.flushHeaders();
+      res.write(body.slice(0, 12));
+      setTimeout(() => res.end(body.slice(12)), 60);
+    });
+    for (const pool of [false, true]) {
+      const c = newCase(`split-${pool ? 'pool' : 'bare'}`, {});
+      if (pool) {
+        const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+        doc.profiles.acme.accountPool = { enabled: true };
+        writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+      }
+      setRoute(c, { model: 'acme-small' });
+      const port = await startGateway(c, fake.url);
+      const answer = await post(port, JSON.stringify(text('split')), `sess-split-${pool}`);
+      expect(answer.status).toBe(200);
+      expect(JSON.parse(answer.text).model).toBe(VIRTUAL);
+    }
+  });
+
+  it('(f) a 4xx answer to a routed request, its body in two parts with a gap, stays 4xx with its body', async () => {
+    const body = '{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}';
+    const fake = await fakeProvider((record, res) => {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.flushHeaders();
+      res.write(body.slice(0, 20));
+      setTimeout(() => res.end(body.slice(20)), 60);
+    });
+    const c = newCase('split-4xx', {});
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, fake.url);
+    const answer = await post(port, JSON.stringify(text('bad')), 'sess-split-4xx');
+    expect(answer.status).toBe(400);
+    expect(answer.text).toBe(body);
+  });
+
   it('(a) a router profile without models.haiku routes: the haiku tier takes the sonnet id', async () => {
     const fake = await fakeProvider();
     const c = newCase('nohaiku', {}, { opus: MODELS.opus, sonnet: MODELS.sonnet, default: 'sonnet' });
@@ -506,6 +546,88 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(backup.seen).toHaveLength(1);
     expect(backup.seen[0].url).toBe('/v1/chat/completions');
     expect(JSON.parse(answer.text).model).toBe(VIRTUAL);
+  });
+
+  // fallbackRoute.models: the main profile has router.visionModel and reads images itself (its haiku tier has vision true), so the
+  // image turn runs no bridge there. The fallback profile has no router.visionModel; its vision agent (extraModels.see) reaches the
+  // fallback route only through the main switch (routeModels bridgeOn). The agent is an Anthropic model, so the request goes to the
+  // fallback on /v1/messages unchanged, while the fallback tiers are translated (chat-completions).
+  it('(f) a routed image turn that falls back to a translated profile goes to its vision agent on /v1/messages', async () => {
+    const main = await fakeProvider((record, res) => {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '251000' });
+      res.end('{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}');
+    });
+    const backup = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"type":"message","model":"fb-seer","content":[{"type":"text","text":"ok"}]}');
+    });
+    const c = newCase('fallback-agent', { visionModel: true }, { ...MODELS, haiku: { id: 'acme-small', vision: true } });
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'backup' };
+    const translated = { wireApi: 'chat-completions' };
+    doc.profiles.backup = {
+      baseUrl: `${backup.url}/v1`,
+      accounts: [{ id: 'gamma', label: 'gamma', type: 'api-key', key: { file: fakeKeyFile(join(c.dir, 'backup-key'), 'FAKE-KEY-GAMMA-0004') } }],
+      models: { opus: { id: 'gpt-5', ...translated }, sonnet: { id: 'gpt-5', ...translated }, haiku: { id: 'gpt-mini', ...translated }, default: 'sonnet' },
+      extraModels: { see: { id: 'fb-seer', wireApi: 'anthropic', vision: true, agent: true } },
+      stateDir: join(c.dir, 'state-backup'),
+      accountPool: { enabled: true },
+    };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, main.url);
+    const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } };
+    const request = { model: VIRTUAL, max_tokens: 16, tools: [{ name: 'Read', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: [{ type: 'text', text: 'what is this' }, image] }] };
+    const answer = await post(port, request, 'sess-agent');
+    expect(answer.status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+    expect(backup.seen[0].url).toBe('/v1/messages');
+    const sent = JSON.parse(backup.seen[0].body);
+    expect(sent.model).toBe('fb-seer');
+    expect(sent.messages[0].content[1]).toEqual(image);
+  });
+
+  // count_tokens guard with fallbackAgents (provider-proxy): the main profile has Anthropic tiers and the vision switch on, the
+  // fallback profile has Anthropic tiers and the given extra models. Only the fallback decides the guard.
+  async function fallbackCountCase(name, extraModels) {
+    const main = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"input_tokens":7}');
+    });
+    const backup = await fakeProvider();
+    const c = newCase(name, { visionModel: true });
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'backup' };
+    doc.profiles.backup = {
+      baseUrl: `${backup.url}/v1`,
+      accounts: [{ id: 'gamma', label: 'gamma', type: 'api-key', key: { file: fakeKeyFile(join(c.dir, 'backup-key'), 'FAKE-KEY-GAMMA-0005') } }],
+      models: MODELS,
+      extraModels,
+      stateDir: join(c.dir, 'state-backup'),
+      accountPool: { enabled: true },
+    };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, main.url);
+    return { main, backup, port };
+  }
+  const countTokens = { model: VIRTUAL, messages: [{ role: 'user', content: 'count' }] };
+
+  it('(f) count_tokens is 404 when the fallback vision agent is a translated model, with Anthropic tiers', async () => {
+    const { main, backup, port } = await fallbackCountCase('ct-agent', { see: { id: 'fb-seer', wireApi: 'chat-completions', vision: true, agent: true } });
+    const answer = await post(port, countTokens, 'sess-ct-agent', '/v1/messages/count_tokens');
+    expect(answer.status).toBe(404);
+    expect(main.seen).toHaveLength(0);
+    expect(backup.seen).toHaveLength(0);
+  });
+
+  it('(f) count_tokens reaches the main provider when the fallback has only a translated extra model without an agent', async () => {
+    const { main, backup, port } = await fallbackCountCase('ct-plain', { plain: { id: 'fb-plain', wireApi: 'chat-completions' } });
+    const answer = await post(port, countTokens, 'sess-ct-plain', '/v1/messages/count_tokens');
+    expect(answer.status).toBe(200);
+    expect(main.seen).toHaveLength(1);
+    expect(main.seen[0].url).toBe('/v1/messages/count_tokens');
+    expect(backup.seen).toHaveLength(0);
   });
 
   // The method check of the router: only a POST to the messages path is routed (the gateway case is covered by the unit below).
