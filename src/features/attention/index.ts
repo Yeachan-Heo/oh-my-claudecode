@@ -218,7 +218,7 @@ export interface SessionHostState {
 
 /**
  * Reads the host now for one session. A session that waits for anything a reply cannot answer (consent above all) is
- * refused, and so is every session while the host cannot say what it waits for.
+ * refused, a session the host does not list is refused, and every session is refused while the host does not answer.
  */
 export async function sessionHostState(sessionId: string, env: NodeJS.ProcessEnv): Promise<SessionHostState> {
   const { host, rows } = await readHost(env);
@@ -227,7 +227,9 @@ export async function sessionHostState(sessionId: string, env: NodeJS.ProcessEnv
   let refusal: string | null = null;
   if (host !== 'ok') {
     refusal = `the host did not answer (host: ${host}), so the state of session ${sessionId} is unknown`;
-  } else if (row !== undefined && !replyable(row)) {
+  } else if (row === undefined) {
+    refusal = `the host does not list session ${sessionId}`;
+  } else if (!replyable(row)) {
     refusal = `session ${sessionId} waits for ${text(row.waitingFor) ?? 'a decision'}, which a reply cannot answer`;
   }
   return { host, attachId, refusal };

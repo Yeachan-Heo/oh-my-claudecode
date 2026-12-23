@@ -274,6 +274,15 @@ describe('omc attention: OMC sources', () => {
     expect(result.items[0].summary).toContain('session liveness not checked: host unavailable');
   });
 
+  it('prints the note that a session was not checked in the text output', async () => {
+    writeFakeClaude('exit 1');
+    writeMissions('A', ['blocked']);
+
+    const result = await attentionCommand({}, { cwd: repo, env });
+
+    expect(result.stdout).toContain('session liveness not checked: host unavailable');
+  });
+
   it('answers a blocked mission of an interactive session in its terminal, never by claude attach', async () => {
     hostRows([{ sessionId: 'I', id: 'i1', kind: 'interactive', status: 'busy', cwd: repo }]);
     writeMissions('I', ['blocked']);
@@ -430,14 +439,48 @@ describe('omc attention reply: target and consent', () => {
     expect(sendToPane).toHaveBeenCalledWith('%7', 'postgres', true);
   });
 
-  it('never types an approval answer into the pane', async () => {
+  it('records an approval answer as its decision and never types it into the pane', async () => {
+    const runsRoot = join(root, 'runs');
+    mkdirSync(join(runsRoot, 'run-1'), { recursive: true });
     vi.mocked(loadAllMappings).mockReturnValue([
-      { ...mapping('A', '%7'), approvalRef: { runsRoot: join(root, 'runs'), runId: 'run-1', activationId: 'act-1' } },
+      { ...mapping('A', '%7'), approvalRef: { runsRoot, runId: 'run-1', activationId: 'act-1' } },
     ]);
+    hostRows([{ sessionId: 'A', kind: 'interactive', status: 'waiting', waitingFor: 'input needed', cwd: repo }]);
 
     const result = await attentionReply('A', 'no', { env });
 
-    expect(result.stdout).not.toContain('Reply sent');
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('Recorded denied');
+    expect(JSON.parse(readFileSync(join(runsRoot, 'run-1', 'approvals', 'decisions', 'act-1.json'), 'utf8')).decision).toBe('denied');
+    expect(sendToPane).not.toHaveBeenCalled();
+  });
+
+  it('tells a reply that is not a decision from a decision that could not be written', async () => {
+    const runsRoot = join(root, 'runs');
+    mkdirSync(join(runsRoot, 'run-1'), { recursive: true });
+    vi.mocked(loadAllMappings).mockReturnValue([
+      { ...mapping('A', '%7'), approvalRef: { runsRoot, runId: 'run-1', activationId: 'act-1' } },
+    ]);
+
+    const unclear = await attentionReply('A', 'maybe?', { env });
+    expect(unclear.code).toBe(1);
+    expect(unclear.stdout).toContain('not a decision');
+
+    expect((await attentionReply('A', 'yes', { env })).code).toBe(0);
+    const again = await attentionReply('A', 'no', { env });
+    expect(again.code).toBe(1);
+    expect(again.stdout).toContain('could not be written');
+    expect(again.stdout).not.toContain('not a decision');
+  });
+
+  it('refuses a reply when the host answers and does not list the session', async () => {
+    vi.mocked(loadAllMappings).mockReturnValue([mapping('A', '%7')]);
+    hostRows([]);
+
+    const result = await attentionReply('A', 'yes', { env });
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('does not list session A');
     expect(sendToPane).not.toHaveBeenCalled();
   });
 });

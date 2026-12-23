@@ -442,6 +442,24 @@ describe('content rules, judges (classifier) on tool output', () => {
     expect(await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint })).not.toContain('Score rule.');
   }, 60000);
 
+  it('logs judge-error and does not fire when an answer is below the minimum confidence', async () => {
+    writeRule('.omc/rules/risky.md', RISKY_RULE, 'Confirm the target before touching production.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.2 } };
+    const context = await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint });
+    expect(context).not.toContain('Confirm the target before touching production.');
+    expect(contentRows().some((row) => row.reason === 'judge-error' && row.detail === 'low-confidence')).toBe(true);
+  }, 60000);
+
+  it('logs judge-error with detail timeout when the answer comes after the judge budget', async () => {
+    writeRule('.omc/rules/risky.md', RISKY_RULE, 'Confirm the target before touching production.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    judgeDelayMs = 2600;
+    const context = await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint, OMC_JEV_TIMEOUT_MS: '10000' });
+    expect(judgeRequests).toHaveLength(1);
+    expect(context).not.toContain('Confirm the target before touching production.');
+    expect(contentRows().some((row) => row.reason === 'judge-error' && row.detail === 'timeout')).toBe(true);
+  }, 60000);
+
   it('fires on a choice answer that names the listed choice, and not on another', async () => {
     const rule = ['on: tool-output', 'classifier.c: { type: choice, question: "Which area?", choices: [prod, test] }', 'when: { "class.c": "prod" }'].join('\n');
     writeRule('.omc/rules/choice.md', rule, 'Choice rule.');
