@@ -21,8 +21,8 @@ export interface XPollOptions {
   botUserId: string;
   /** OAuth2 user access token with tweet.read, tweet.write, users.read and offline.access; used until the state holds a renewed pair */
   accessToken: string;
-  /** Renews the access token after a 401. X's user tokens live about 2 hours; without this a 401 is only logged. */
-  refresh?: XRefresh;
+  /** Renews the access token after a 401. X's user tokens live about 2 hours; undefined only logs a 401. */
+  refresh: XRefresh | undefined;
   /** Numeric author ids whose mentions are answered with full tools in the owner's working directory */
   allowFrom: string[];
   /** Maximum reads of the mentions endpoint per day */
@@ -61,6 +61,8 @@ interface XPollState {
   ownPosts: string[];
   /** The newest token pair, used while the configured refresh token is the one it came from. */
   oauth?: OAuthPair;
+  /** Hash of the refresh token X refused (HTTP 400). It is not sent again until the configured refresh token changes. */
+  rejectedRefresh?: string;
 }
 
 interface XTweet {
@@ -141,10 +143,11 @@ function readState(path: string, now: Date): XPollState {
   try {
     saved = JSON.parse(readFileSync(path, "utf-8")) as Partial<XPollState>;
   } catch {
+    oauthSeen.set(fresh, oauthKey(fresh));
     return fresh;
   }
   const sameDay = saved.day === fresh.day;
-  return {
+  const state: XPollState = {
     day: fresh.day,
     reads: sameDay ? (saved.reads ?? 0) : 0,
     baselined: saved.baselined === true,
@@ -153,13 +156,44 @@ function readState(path: string, now: Date): XPollState {
     sessions: saved.sessions ?? {},
     ownPosts: saved.ownPosts ?? [],
     oauth: isOAuth(saved.oauth) ? saved.oauth : undefined,
+    rejectedRefresh: typeof saved.rejectedRefresh === "string" ? saved.rejectedRefresh : undefined,
   };
+  oauthSeen.set(state, oauthKey(state));
+  return state;
+}
+
+/** The pair the state held when this process last read or wrote it. A pair still equal to it was not renewed here. */
+const oauthSeen = new WeakMap<XPollState, string>();
+
+function oauthKey(state: XPollState): string {
+  return JSON.stringify(state.oauth ?? null);
+}
+
+function savedPair(path: string): OAuthPair | undefined {
+  try {
+    const saved = JSON.parse(readFileSync(path, "utf-8")) as { oauth?: unknown };
+    return isOAuth(saved.oauth) ? saved.oauth : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Takes the pair another process saved in the file, unless this process has renewed its own since it last read or wrote
+ * the file. Without this, a whole-state write brings back a pair that another daemon already rotated.
+ */
+function adoptSavedPair(path: string, state: XPollState): void {
+  if (oauthSeen.get(state) !== oauthKey(state)) return;
+  const saved = savedPair(path);
+  if (saved !== undefined) state.oauth = saved;
 }
 
 function writeState(path: string, state: XPollState): void {
+  adoptSavedPair(path, state);
   const tmp = `${path}.tmp`;
   writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
   renameSync(tmp, path);
+  oauthSeen.set(state, oauthKey(state));
 }
 
 /** One request to the X API, parsed as JSON. Rejects on a non-2xx status. */
@@ -173,18 +207,28 @@ type XRequest = (path: string, init: { method: string; body?: string }) => Promi
  */
 function xClient(options: XPollOptions, state: XPollState): XRequest {
   const refresh = options.refresh;
-  const saved = refresh !== undefined && state.oauth?.configHash === hashOf(refresh.refreshToken) ? state.oauth : undefined;
-  let accessToken = saved?.accessToken ?? options.accessToken;
-  let refreshToken = saved?.refreshToken ?? refresh?.refreshToken;
+
+  /** The pair to use now: the saved one while the configured refresh token is the one it came from, else the configured one. */
+  const current = (): { accessToken: string; refreshToken: string | undefined } => {
+    const saved = refresh !== undefined && state.oauth?.configHash === hashOf(refresh.refreshToken) ? state.oauth : undefined;
+    return { accessToken: saved?.accessToken ?? options.accessToken, refreshToken: saved?.refreshToken ?? refresh?.refreshToken };
+  };
 
   async function renewNow(): Promise<boolean> {
-    if (refresh === undefined || refreshToken === undefined) return false;
+    if (refresh === undefined) return false;
+    // Renew with the pair another process may have saved since this poll read it, not with a token it already rotated.
+    adoptSavedPair(options.stateFile, state);
+    const { refreshToken } = current();
+    if (refreshToken === undefined || state.rejectedRefresh === hashOf(refreshToken)) return false;
     const issued = await requestRenewal(options, refresh, refreshToken);
     if (issued === undefined) return false;
-    accessToken = issued.accessToken;
-    refreshToken = issued.refreshToken;
+    if (issued === "refused") {
+      state.rejectedRefresh = hashOf(refreshToken);
+      writeState(options.stateFile, state);
+      return false;
+    }
     // X rotates the refresh token, so the new pair is saved before the request is repeated: a crash cannot lose it.
-    state.oauth = { accessToken, refreshToken, configHash: hashOf(refresh.refreshToken) };
+    state.oauth = { accessToken: issued.accessToken, refreshToken: issued.refreshToken, configHash: hashOf(refresh.refreshToken) };
     writeState(options.stateFile, state);
     return true;
   }
@@ -201,12 +245,12 @@ function xClient(options: XPollOptions, state: XPollState): XRequest {
     });
 
   return async (path, init) => {
-    let response = await send(path, init, accessToken);
+    let response = await send(path, init, current().accessToken);
     if (response.status === 401) {
       if (refresh === undefined) {
         options.log("[x-poll] X API answered 401: the access token has expired or was revoked, and no refreshToken is configured to renew it");
       } else if (await renewNow()) {
-        response = await send(path, init, accessToken);
+        response = await send(path, init, current().accessToken);
       }
     }
     if (!response.ok) throw new Error(`X API HTTP ${response.status} for ${init.method} ${path.split("?")[0]}`);
@@ -215,14 +259,15 @@ function xClient(options: XPollOptions, state: XPollState): XRequest {
 }
 
 /**
- * One renewal of the token pair with the refresh token. Undefined after logging why it failed. The log holds no token and
+ * One renewal of the token pair with the refresh token. Undefined after logging why it failed; "refused" when X rejects the
+ * refresh token with HTTP 400. The log holds no token and
  * no response body.
  */
 async function requestRenewal(
   options: XPollOptions,
   refresh: XRefresh,
   refreshToken: string,
-): Promise<{ accessToken: string; refreshToken: string } | undefined> {
+): Promise<{ accessToken: string; refreshToken: string } | "refused" | undefined> {
   const headers: Record<string, string> = { "Content-Type": "application/x-www-form-urlencoded" };
   if (refresh.clientSecret !== undefined) {
     headers.Authorization = `Basic ${Buffer.from(`${refresh.clientId}:${refresh.clientSecret}`).toString("base64")}`;
@@ -234,6 +279,10 @@ async function requestRenewal(
     signal: AbortSignal.timeout(10_000),
   }).catch(() => undefined);
   if (response === undefined) return renewalFailed(options.log, "no response from X");
+  if (response.status === 400) {
+    renewalFailed(options.log, "HTTP 400");
+    return "refused";
+  }
   if (!response.ok) return renewalFailed(options.log, `HTTP ${response.status}`);
   const issued = (await response.json().catch(() => null)) as { access_token?: unknown; refresh_token?: unknown } | null;
   if (issued === null || typeof issued.access_token !== "string" || issued.access_token === "") {

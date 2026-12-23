@@ -64,8 +64,10 @@ let known: Map<string, FakeTweet>;
 let posts: Array<{ text: string; reply: { in_reply_to_tweet_id: string } }>;
 let requests: number;
 let failReads: boolean;
+// Runs when the mentions endpoint is read, before it answers: a stand-in for another process writing the state file.
+let onMentions: (() => void) | undefined;
 // Every request in order: method, path without the query, the Authorization header and the body.
-let calls: Array<{ method: string; path: string; authorization?: string; body: string }>;
+let calls: Array<{ method: string; path: string; authorization?: string; contentType?: string; body: string }>;
 // When set, the API answers 401 to any other bearer token. The token endpoint issues access-N and refresh-N, N counting renewals.
 let accepted: string | undefined;
 let tokenFail: boolean;
@@ -99,6 +101,7 @@ beforeEach(async () => {
   posts = [];
   requests = 0;
   failReads = false;
+  onMentions = undefined;
   calls = [];
   accepted = undefined;
   tokenFail = false;
@@ -107,7 +110,7 @@ beforeEach(async () => {
     requests++;
     const body = await readBody(request);
     const path = request.url ?? "";
-    calls.push({ method: request.method ?? "", path, authorization: request.headers.authorization, body });
+    calls.push({ method: request.method ?? "", path, authorization: request.headers.authorization, contentType: request.headers["content-type"], body });
     if (path === "/2/oauth2/token") {
       if (tokenFail) {
         response.statusCode = 400;
@@ -131,6 +134,7 @@ beforeEach(async () => {
         response.end("{}");
         return;
       }
+      onMentions?.();
       const params = new URL(request.url, "http://x").searchParams;
       const since = params.get("since_id");
       const offset = Number(params.get("pagination_token") ?? 0);
@@ -186,6 +190,7 @@ function options(overrides: Partial<XPollOptions> = {}): XPollOptions {
     apiBase: base,
     botUserId: "777",
     accessToken: "token-that-must-not-be-logged",
+    refresh: undefined,
     allowFrom: ["111"],
     dailyReadLimit: 100,
     guests: { enabled: false, perAuthorPerDay: 5 },
@@ -599,6 +604,7 @@ describe("X mention adapter token renewal", () => {
       "POST /2/tweets Bearer access-1",
     ]);
     expect(calls[1].body).toBe("grant_type=refresh_token&refresh_token=config-refresh&client_id=client-1");
+    expect(calls[1].contentType).toBe("application/x-www-form-urlencoded");
     expect(posts).toEqual([{ text: "stub answer", reply: { in_reply_to_tweet_id: "900" } }]);
     expect(log).not.toHaveBeenCalled();
     expect(JSON.parse(readFileSync(stateFile, "utf-8")).oauth).toEqual({
@@ -642,8 +648,8 @@ describe("X mention adapter token renewal", () => {
     expect(trail()).toEqual(["GET /2/users/777/mentions Bearer saved-access", "POST /2/tweets Bearer saved-access"]);
   });
 
-  it("starts from the configured token once the configured refresh token has changed", async () => {
-    accepted = "config-access";
+  it("renews with the configured refresh token once it has changed, not with the saved one", async () => {
+    accepted = "access-1";
     mentions = [mention("900", "111", "@bot hi")];
     const stateFile = startState("changed-state.json", {
       accessToken: "saved-access",
@@ -652,7 +658,13 @@ describe("X mention adapter token renewal", () => {
     });
     await pollXMentions(options({ accessToken: "config-access", refresh: REFRESH, stateFile }));
 
-    expect(trail()).toEqual(["GET /2/users/777/mentions Bearer config-access", "POST /2/tweets Bearer config-access"]);
+    expect(trail()).toEqual([
+      "GET /2/users/777/mentions Bearer config-access",
+      "POST /2/oauth2/token -",
+      "GET /2/users/777/mentions Bearer access-1",
+      "POST /2/tweets Bearer access-1",
+    ]);
+    expect(calls[1].body).toBe("grant_type=refresh_token&refresh_token=config-refresh&client_id=client-1");
   });
 
   it("logs a failed renewal once, with no token, and sends one token request", async () => {
@@ -682,6 +694,49 @@ describe("X mention adapter token renewal", () => {
 
     await expect(pollXMentions(options({ accessToken: "old-access", refresh: REFRESH, stateFile }))).rejects.toThrow("X API HTTP 500");
     expect(JSON.parse(readFileSync(stateFile, "utf-8")).oauth).toMatchObject({ accessToken: "access-1", refreshToken: "refresh-1" });
+  });
+
+  it("keeps the pair another process saves while a poll runs", async () => {
+    const stateFile = startState("shared-state.json", {
+      accessToken: "saved-access",
+      refreshToken: "saved-refresh",
+      configHash: hashOf("config-refresh"),
+    });
+    accepted = "saved-access";
+    mentions = [];
+    onMentions = () => {
+      const saved = JSON.parse(readFileSync(stateFile, "utf-8")) as Record<string, unknown>;
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          ...saved,
+          oauth: { accessToken: "other-access", refreshToken: "other-refresh", configHash: hashOf("config-refresh") },
+        }),
+      );
+    };
+    await pollXMentions(options({ accessToken: "config-access", refresh: REFRESH, stateFile }));
+
+    expect(JSON.parse(readFileSync(stateFile, "utf-8")).oauth).toEqual({
+      accessToken: "other-access",
+      refreshToken: "other-refresh",
+      configHash: hashOf("config-refresh"),
+    });
+  });
+
+  it("does not send a refresh token X refused again until the configured refresh token changes", async () => {
+    tokenFail = true;
+    accepted = "access-1";
+    mentions = [mention("900", "111", "@bot hi")];
+    const stateFile = startState("refused-state.json");
+    const tokenRequests = () => calls.filter((call) => call.path === "/2/oauth2/token").length;
+
+    await expect(pollXMentions(options({ accessToken: "old-access", refresh: REFRESH, stateFile }))).rejects.toThrow("X API HTTP 401");
+    await expect(pollXMentions(options({ accessToken: "old-access", refresh: REFRESH, stateFile }))).rejects.toThrow("X API HTTP 401");
+    expect(tokenRequests()).toBe(1);
+
+    const changed = { ...REFRESH, refreshToken: "changed-refresh" };
+    await expect(pollXMentions(options({ accessToken: "old-access", refresh: changed, stateFile }))).rejects.toThrow("X API HTTP 401");
+    expect(tokenRequests()).toBe(2);
   });
 
   it("without a refresh token, a 401 is logged as an expired token and nothing is renewed", async () => {
