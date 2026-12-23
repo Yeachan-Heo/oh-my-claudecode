@@ -124,6 +124,19 @@ describe('verify tree check', () => {
     expect(exitCodeFor(result, false)).toBe(1);
   });
 
+  it('reports a named test that did not run as evidence_unavailable when another test in its file failed (exit 0, or 3 with strict)', () => {
+    const tree = loadUltragoalTree();
+    const refs = testRefs(tree);
+    const { file, name } = splitTestRef(refs[0]);
+    const otherTest = `${name} (renamed)`;
+    const report: VitestReport = { testResults: [{ name: join(REPO_ROOT, file), status: 'failed', assertionResults: [{ title: otherTest, fullName: otherTest, status: 'failed' }] }] };
+    const result = evaluateTree(tree, report);
+    expect(result.nodes.flatMap((node) => node.leaves).find((leaf) => leaf.label === refs[0])?.verdict).toBe('evidence_unavailable');
+    expect(result.verdict).toBe('evidence_unavailable');
+    expect(exitCodeFor(result, false)).toBe(0);
+    expect(exitCodeFor(result, true)).toBe(3);
+  });
+
   it('reports a node whose only evidence is not_applicable as not_applicable (exit 0)', () => {
     const tree = parseVerifyTree({
       version: 1,

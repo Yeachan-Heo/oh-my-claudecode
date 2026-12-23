@@ -47,14 +47,16 @@ function testVerdict(ref: string, report: VitestReport | undefined): Verdict {
   for (const suite of report.testResults ?? []) {
     const path = (suite.name ?? '').replace(/\\/g, '/');
     if (path !== file && !path.endsWith(`/${file}`)) continue;
-    if (suite.status === 'failed') suiteFailed = true;
-    for (const assertion of suite.assertionResults ?? []) {
+    const assertions = suite.assertionResults ?? [];
+    // The file's status alone does not decide: a file with a failed test is judged by the named test.
+    if (suite.status === 'failed' && !assertions.some((assertion) => assertion.status === 'failed')) suiteFailed = true;
+    for (const assertion of assertions) {
       if (assertion.fullName === name || assertion.title === name) statuses.push(assertion.status ?? '');
     }
   }
   if (statuses.includes('failed')) return 'failed';
   if (statuses.includes('passed')) return 'passed';
-  // A file that failed before its tests ran (an import error, say) reports no assertion for the named test.
+  // A file that failed before its tests ran (an import error, say) reports no failed assertion, and none for the named test.
   if (suiteFailed) return 'failed';
   return 'evidence_unavailable';
 }
