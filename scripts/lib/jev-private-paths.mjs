@@ -133,9 +133,10 @@ function dotSegments(path) {
   return `${drive}${root}${kept.join('/')}`;
 }
 
-// A path with a leading ~ read as the home it stands for (every home of this environment); undefined for "~name".
+// A path with a leading ~ read as the home it stands for (every home of this environment); undefined for "~name". A backslash after
+// the ~ is a separator as well, as the mask reads it, so it is read as a slash too ("~\\notes" is "~/notes" on every system).
 function expandHome(path, env) {
-  if (path === '~' || path.startsWith('~/') || path.startsWith('~\\')) return homeDirectories(env).map((home) => home + path.slice(1));
+  if (path === '~' || path.startsWith('~/') || path.startsWith('~\\')) return homeDirectories(env).map((home) => home + path.slice(1).replace(/\\/g, '/'));
   return path.startsWith('~') ? undefined : [path];
 }
 
@@ -190,17 +191,19 @@ function fileRealPaths(paths) {
 }
 
 // The directory and each directory above it, as dotSegments spells them ("C:/a/b", "C:/a", "C:/", "/a", "/"). A relative entry names
-// a path in any of them, so a link that a parent holds counts too.
+// a path in any of them, so a link that a parent holds counts too. A UNC directory ("\\wsl$\Ubuntu\home\u") keeps its two leading
+// slashes, which dotSegments drops: its chain down to the share ("//wsl$/Ubuntu") is spelled with them too, as Windows reads it.
 function directoryChain(dir) {
   const path = dotSegments(dir);
   const drive = /^[a-z]:/i.exec(path)?.[0] ?? '';
   const parts = path.slice(drive.length).split('/').filter(Boolean);
   const chain = [];
   for (let n = parts.length; n >= 0; n--) chain.push(`${drive}/${parts.slice(0, n).join('/')}`.replace(/\/{2,}/g, '/'));
+  if (/^[\\/]{2}[^\\/]/.test(dir)) for (let n = parts.length; n >= 2; n--) chain.push(`//${parts.slice(0, n).join('/')}`);
   return chain;
 }
 // The list holds a home entry ("~" or "~/"): the mask skips it, the excerpt lists the home directory for it.
-const homeListed = (env) => String(env.OMC_JEV_COMPACT_PRIVATE_PATHS ?? '').split(',').slice(0, MAX_ENTRIES).some((entry) => /^~\/?$/.test(entry.trim()));
+const homeListed = (env) => String(env.OMC_JEV_COMPACT_PRIVATE_PATHS ?? '').split(',').slice(0, MAX_ENTRIES).some((entry) => /^~[\\/]*$/.test(entry.trim()));
 // A relative listed path as it is spelled from the directory of the call and from each directory above it; undefined when that directory
 // is not known.
 function relativeTo(cwd, entry, env) {

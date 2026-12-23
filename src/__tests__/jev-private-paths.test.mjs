@@ -491,7 +491,16 @@ describe('pruningExcerpt: a drive entry in another spelling of the directory, re
     const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: '~', HOME: home };
     expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(home, 'notes.md') }, cwd: project }, env)).toBe('');
     expect(pruningExcerpt(text, { tool: 'Bash', input: { command: 'ls' }, cwd: project }, env)).toBe('');
-    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(root, 'readme.md') }, cwd: project }, env)).toBe(text);
+    // A file outside the home directory too: on Windows the temp dir lies in the profile that os.homedir() names.
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(parse(root).root, 'readme.md') }, cwd: project }, env)).toBe(text);
+  });
+  it.each(['~\\', '~//'])('sends nothing of any tool when the list holds only %j, which is the home entry in another spelling', (entry) => {
+    const home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, 'notes.md'), 'Q3 total: 4711 EUR\n');
+    const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: entry, HOME: home };
+    expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(home, 'notes.md') }, cwd: project }, env)).toBe('');
+    expect(pruningExcerpt(text, { tool: 'Bash', input: { command: 'ls' }, cwd: project }, env)).toBe('');
   });
   it('withholds a Read while a relative entry is listed and the directory of the call is not known', () => {
     expect(pruningExcerpt(text, { tool: 'Read', input: { file_path: join(root, 'readme.md') } }, { OMC_JEV_COMPACT_PRIVATE_PATHS: 'link' })).toBe('');
