@@ -8,6 +8,8 @@
 // an argv array for the caller to run; summarizeProfile reads parsed JSON.
 
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
+const { maskSpecific } = createRequire(import.meta.url)('../provider/lib/redact.cjs');
 
 export class PerformanceInputError extends Error {}
 
@@ -466,7 +468,11 @@ function parseHeapGraph(text) {
 }
 
 const nodeTypeName = (graph, i) => graph.nodeTypes[graph.nodes[i * graph.nf + graph.iType]];
-const nodeName = (graph, i) => String(graph.strings[graph.nodes[i * graph.nf + graph.iName]]);
+// V8 stores an empty name for anonymous closures; label them so rows and --retainers can name them.
+const nodeName = (graph, i) => {
+  const name = String(graph.strings[graph.nodes[i * graph.nf + graph.iName]]);
+  return name === '' && nodeTypeName(graph, i) === 'closure' ? '(anonymous)' : name;
+};
 const nodeSize = (graph, i) => graph.nodes[i * graph.nf + graph.iSize];
 const edgeTypeName = (graph, flat) => graph.edgeTypes[graph.edges[flat * graph.ef + graph.eType]];
 
@@ -633,6 +639,52 @@ export function retainerReport(text, className, { depth = RETAINER_DEPTH } = {})
   return { class: className, samples };
 }
 
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+const SEPARATOR_TEXT = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+const DISPLAY_TEXT_CAP = 200;
+
+/**
+ * Masks credential-shaped values in a heap snapshot string with the patterns of
+ * scripts/provider/lib/redact.cjs. Two variants are masked: first with control
+ * characters and U+2028/U+2029 turned into spaces (and invisible characters removed),
+ * so a token that ends at a separator still ends at a word boundary; then with all of
+ * them removed, so one inside a token cannot split it. When only one variant holds a
+ * credential, its masked form is used. When both do and their masked forms show different
+ * characters, the name is replaced whole, since neither form alone is known to hide the
+ * credential. Forms that differ only in whitespace (a separator became a space in one of
+ * them) show the same characters and the first is used. Text without a credential shape
+ * is returned unchanged.
+ */
+function maskHeapText(value) {
+  const raw = String(value);
+  const variants = [raw.replace(SEPARATOR_TEXT, ' ').replace(UNSAFE_TEXT, ''), raw.replace(UNSAFE_TEXT, '')];
+  const changed = variants.map((plain) => ({ plain, masked: maskSpecific(plain) })).filter((v) => v.masked !== v.plain);
+  if (changed.length === 0) return raw;
+  if (changed.length === 1) return changed[0].masked;
+  const [first, second] = changed;
+  return first.masked.replace(/\s/g, '') === second.masked.replace(/\s/g, '') ? first.masked : '[REDACTED]';
+}
+
+/**
+ * Makes a name from a heap snapshot safe for text output: credential-shaped values
+ * are masked first, then control and bidi characters are escaped, then the result is capped.
+ * Snapshot strings can come from untrusted code, so they are never printed raw.
+ */
+function printableName(value) {
+  const escaped = maskHeapText(value).replace(UNSAFE_TEXT, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return escaped.length > DISPLAY_TEXT_CAP ? `${escaped.slice(0, DISPLAY_TEXT_CAP)}...` : escaped;
+}
+
+/** The --json result with the masking of text output applied to every string in it. */
+export function maskHeapResult(value) {
+  if (typeof value === 'string') return maskHeapText(value);
+  if (Array.isArray(value)) return value.map(maskHeapResult);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, maskHeapResult(item)]));
+  }
+  return value;
+}
+
 function formatTable(header, rows) {
   const table = [header, ...rows];
   const widths = header.map((_, column) => Math.max(...table.map((row) => row[column].length)));
@@ -644,7 +696,7 @@ export function formatHeapText(result) {
   if (!Array.isArray(result)) {
     if (!result.samples.length) return `no object or closure named ${result.class}\n`;
     return `${result.samples.map(({ chain, end }) => {
-      const path = chain.map((entry) => (entry.edge === undefined ? entry.name : `${entry.name} --${entry.edge}-->`));
+      const path = chain.map((entry) => (entry.edge === undefined ? printableName(entry.name) : `${printableName(entry.name)} --${printableName(entry.edge)}-->`));
       return `${path.join(' ')}  [end: ${end}]`;
     }).join('\n')}\n`;
   }
@@ -652,11 +704,11 @@ export function formatHeapText(result) {
   if ('countDelta' in result[0]) {
     return `${formatTable(
       ['countDelta', 'sizeDelta', 'name'],
-      result.map((row) => [String(row.countDelta), String(row.sizeDelta), row.name]),
+      result.map((row) => [String(row.countDelta), String(row.sizeDelta), printableName(row.name)]),
     )}\n`;
   }
   return `${formatTable(
     ['count', 'selfSize', 'name'],
-    result.map((row) => [String(row.count), String(row.selfSize), row.name]),
+    result.map((row) => [String(row.count), String(row.selfSize), printableName(row.name)]),
   )}\n`;
 }

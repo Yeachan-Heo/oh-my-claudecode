@@ -51,6 +51,8 @@ export const TOOL_CATEGORIES = {
   SANDBOX: 'sandbox',
   SANDBOX_RUN: 'sandbox-run',
   EFFECT: 'effect',
+  EDIT: 'edit',
+  DEBUG: 'debug',
   ARTIFACT: 'artifact',
   MEM: 'mem',
   CUSTOM: 'custom',

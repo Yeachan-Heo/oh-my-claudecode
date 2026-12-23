@@ -1131,7 +1131,7 @@ Edits project files in one call. Opt-in: register it with `OMC_ENABLE_TOOLS=edit
 
 Edits one or more files. A section starts with `[PATH#TAG]` (hashline) or `@@:open PATH` (find). TAG is the 4-character tag that the Read hook shows when `OMC_HASHLINE=1`. Hashline operations: `PUT N.=M:`, `PUT <N:`, `PUT >N:`, `PUT N*:`, `CUT N.=M`, `CUT N*`, `REM`, `MV DEST`. Find operations: `@@:find` with `@@:rep`, `@@:repn`, `@@:before` or `@@:after`.
 
-The opt-in write guards judge every path that a call names in its sections (`OMC_PLANNER_WRITE_GUARD`, `OMC_PLAN_PHASE_WRITE_GUARD`, `OMC_GENERATED_FILE_GUARD` and the `/dev` check of `OMC_SHELL_CHECKS`). Every section is parsed and checked before any file is written. A call that fails validation writes nothing; an I/O error while the files are written can leave the sections written before it. `MV DEST` is refused when DEST exists, lies outside the project, or is named by another section of the call. Errors name their kind: `stale_tag`, `unseen_lines`, `overlap`, `out_of_range`, `no_match`, `ambiguous_boundary`, `no_change`, `parse`, `invalid_utf8`. `dry_run` shows the result without writing. A UTF-8 BOM at the start of a file is kept. The tag and the line numbers are taken without it, the same text the Read tag is taken over. A written file keeps its mode and owner; a file with other hard links is refused with `path`, since the write would split them. A file with mixed CRLF and LF line endings is refused. A write error names the files that were already written, and MV targets are compared case-folded. The tag check is always on: `OMC_HASHLINE=1` decides only whether a Read shows its `[PATH#TAG]` line, so a model without that line needs the tag from another source. The find format (`@@:open`) needs no tag. `edit_file` is an MCP tool: Claude Code's permission rules for Read, Edit and Write do not apply to the paths it names, and its replies show lines of those files. The OMC guards above are the only path policy it has.
+The opt-in write guards judge every path that a call names in its sections (`OMC_PLANNER_WRITE_GUARD`, `OMC_PLAN_PHASE_WRITE_GUARD`, `OMC_GENERATED_FILE_GUARD` and the `/dev` check of `OMC_SHELL_CHECKS`). Every section is parsed and checked before any file is written. A call that fails validation writes nothing; an I/O error while the files are written, or a file or MV target that changes after the check, can leave the sections written before it. `MV DEST` is refused when DEST exists, lies outside the project, or is named by another section of the call. Errors name their kind: `stale_tag`, `unseen_lines`, `overlap`, `out_of_range`, `no_match`, `ambiguous_boundary`, `no_change`, `parse`, `invalid_utf8`. `dry_run` shows the result without writing. A UTF-8 BOM at the start of a file is kept. The tag and the line numbers are taken without it, the same text the Read tag is taken over. A written file keeps its mode and owner; a file with other hard links is refused with `path`, since the write would split them. A file with mixed CRLF and LF line endings is refused. A write error names the files that were already written, and MV targets are compared case-folded. The tag check is always on: `OMC_HASHLINE=1` decides only whether a Read shows its `[PATH#TAG]` line, so a model without that line needs the tag from another source. The find format (`@@:open`) needs no tag. `edit_file` is an MCP tool: Claude Code's permission rules for Read, Edit and Write do not apply to the paths it names, and its replies show lines of those files. The OMC guards above are the only path policy it has.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -1169,6 +1169,48 @@ An attach by pid passes the pid as `processId` to `debugpy` and `dlv`, and as `p
 Adapters are defined in `dap.json` in the OMC home directory (`OMC_HOME`, or the XDG config directory). The file has the form `{ "adapters": { "<name>": { "command": "...", "args": [], "connectMode": "stdio", "fileTypes": [".py"], "rootMarkers": [], "launchDefaults": {}, "attachDefaults": {}, "acceptsDirectoryProgram": false, "skipAttachRequest": false } } }`. The fields are optional except `command` for a new adapter. `connectMode` is `stdio` (default), `tcp` (the adapter listens on a loopback port that replaces `${port}` in `args`), or `socket` (the adapter listens on a unix socket path that replaces `${socket}`).
 
 A `.omc/dap.json` file in the project is not read for adapters. A project cannot change the command, the arguments or the launch and attach defaults of an adapter, because those decide what runs on the user's machine. The tool warns on stderr that the file is ignored, and only the user file defines adapters.
+
+---
+
+## Patch
+
+`apply_patch` edits several project files in one call, and `apply_patch_undo` reverts that call. Both tools are in the opt-in `patch` group: set `OMC_ENABLE_TOOLS=patch`.
+
+### Tools
+
+#### `apply_patch`
+
+Takes `input`, the whole patch from `*** Begin Patch` to `*** End Patch`. A patch adds, deletes, updates and moves files. A hunk's context is matched against the lines of the file. A line given after `@@` picks the place when the context occurs more than once.
+
+The whole patch is planned in memory first: when a hunk or an operation fails, no file is written, and the error names the file and the hunk. The original bytes of each changed file are stored under `state/patch-undo/<project-root-hash>/<id>/` in the OMC state directory of the project, so the change can be reverted; repositories that share a workspace `.omc` directory cannot undo each other's patches. The project keeps its 50 newest undo records: saving a newer one removes the oldest, so `apply_patch_undo` reaches back 50 patches. A record also goes when it is undone or when its own patch fails. The 50 is a fixed count, not a size cap: the copies hold the whole original bytes of each changed file, so a patch on a large file costs that much for as long as its record is kept.
+
+Paths are relative to the project root. A path outside the project, a symlink that leads outside it, and a path inside `.git` are refused, whatever `OMC_RESTRICT_TOOL_PATHS` says. A patch has at most 64 operations and 1 MiB of text.
+
+#### `apply_patch_undo`
+
+Takes `id`, the id that `apply_patch` returned. Changed files get their original bytes back, and files the patch added are removed. `/rewind` tracks only the edit tools of Claude Code, so use this tool to undo `apply_patch` changes.
+
+## Encoding
+
+Set `OMC_ENABLE_TOOLS=encoding` to register the encoding tools. They read and edit text files in any encoding (Shift_JIS, Windows-1251, UTF-16 with a byte order mark, and others), and write back the encoding the file had. Use `text_edit` when Edit refuses a file that is not valid UTF-8.
+
+### Tools
+
+#### `text_read`
+
+```
+text_read(path="src/legacy.txt", offset=1, limit=200)
+```
+
+Shows the file with a header line (`encoding`, `eol`, `bom`, `confidence`, line range) and numbered lines. The encoding comes from a byte order mark, then from valid UTF-8, then from a statistical guess. A guess below 0.6 confidence is refused: pass `encoding` to name the encoding.
+
+#### `text_edit`
+
+```
+text_edit(path="src/legacy.txt", old_string="abc", new_string="xyz", encoding="Shift_JIS")
+```
+
+Replaces `old_string` once (or every match with `replace_all`) and keeps the encoding, byte order mark, line ends and file mode. The file must lie inside the project. The edit is refused when `new_string` has a character the encoding cannot hold, when the file does not decode and encode back to the same bytes, or when its encoding was only guessed; pass `encoding` to name it.
 
 ---
 
@@ -1300,48 +1342,6 @@ The first call to a host runs a short probe that records its system and shell. T
 This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
 
 ### Tool
-
-## Patch
-
-`apply_patch` edits several project files in one call, and `apply_patch_undo` reverts that call. Both tools are in the opt-in `patch` group: set `OMC_ENABLE_TOOLS=patch`.
-
-### Tools
-
-#### `apply_patch`
-
-Takes `input`, the whole patch from `*** Begin Patch` to `*** End Patch`. A patch adds, deletes, updates and moves files. A hunk's context is matched against the lines of the file. A line given after `@@` picks the place when the context occurs more than once.
-
-The whole patch is planned in memory first: when a hunk or an operation fails, no file is written, and the error names the file and the hunk. The original bytes of each changed file are stored under `state/patch-undo/<project-root-hash>/<id>/` in the OMC state directory of the project, so the change can be reverted; repositories that share a workspace `.omc` directory cannot undo each other's patches. The project keeps its 50 newest undo records: saving a newer one removes the oldest, so `apply_patch_undo` reaches back 50 patches. A record also goes when it is undone or when its own patch fails. The 50 is a fixed count, not a size cap: the copies hold the whole original bytes of each changed file, so a patch on a large file costs that much for as long as its record is kept.
-
-Paths are relative to the project root. A path outside the project, a symlink that leads outside it, and a path inside `.git` are refused, whatever `OMC_RESTRICT_TOOL_PATHS` says. A patch has at most 64 operations and 1 MiB of text.
-
-#### `apply_patch_undo`
-
-Takes `id`, the id that `apply_patch` returned. Changed files get their original bytes back, and files the patch added are removed. `/rewind` tracks only the edit tools of Claude Code, so use this tool to undo `apply_patch` changes.
-
-## Encoding
-
-Set `OMC_ENABLE_TOOLS=encoding` to register the encoding tools. They read and edit text files in any encoding (Shift_JIS, Windows-1251, UTF-16 with a byte order mark, and others), and write back the encoding the file had. Use `text_edit` when Edit refuses a file that is not valid UTF-8.
-
-### Tools
-
-#### `text_read`
-
-```
-text_read(path="src/legacy.txt", offset=1, limit=200)
-```
-
-Shows the file with a header line (`encoding`, `eol`, `bom`, `confidence`, line range) and numbered lines. The encoding comes from a byte order mark, then from valid UTF-8, then from a statistical guess. A guess below 0.6 confidence is refused: pass `encoding` to name the encoding.
-
-#### `text_edit`
-
-```
-text_edit(path="src/legacy.txt", old_string="abc", new_string="xyz", encoding="Shift_JIS")
-```
-
-Replaces `old_string` once (or every match with `replace_all`) and keeps the encoding, byte order mark, line ends and file mode. The file must lie inside the project. The edit is refused when `new_string` has a character the encoding cannot hold, when the file does not decode and encode back to the same bytes, or when its encoding was only guessed; pass `encoding` to name it.
-
----
 
 ## Research Ledger
 
@@ -1723,8 +1723,6 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `effect` | `effect_commit` |
 | `remote` | `remote_task` |
 | `memory-directives` | `project_memory_remove_directive` |
-| `patch` | `apply_patch`, `apply_patch_undo` |
-| `encoding` | `text_read`, `text_edit` |
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `info` | `omc_info` |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |

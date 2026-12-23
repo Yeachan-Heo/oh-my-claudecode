@@ -58,6 +58,7 @@ import { isGuardedWrite, isTddSkill, isTddWriteCall, readTddState, recordTddFiel
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
+import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -3380,12 +3381,17 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
 // so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
 const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 
-// Built-in writers resolve relative paths against the call's cwd. The patch and text tools resolve them against the writer's
-// project root (patchWriterRoot), the same root the TDD guard and the freeze use. The two can differ when Claude runs from a
-// subdirectory or a directory without Git.
+// Built-in writers resolve relative paths against the call's cwd. The patch, text and edit_file tools resolve them against the
+// writer's project root (patchWriterRoot), the same root the TDD guard and the freeze use. The two can differ when Claude runs
+// from a subdirectory or a directory without Git.
+// The cwd the call names, else the hook's directory. freezeVerdict takes this cwd and resolves the writer root itself.
+function callCwd(data, directory) {
+  return typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+}
+
 function writeGuardCwd(toolName, data, directory) {
-  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  return PATCH_WRITE_TOOL.test(toolName) || isEditFileTool(toolName) ? patchWriterRoot(cwd) : cwd;
+  const cwd = callCwd(data, directory);
+  return PATCH_WRITE_TOOL.test(toolName) || isEditFileTool(toolName) || isEditFileTool(toolName) ? patchWriterRoot(cwd) : cwd;
 }
 
 // The records count for the gate under each switch that reads them: the strict gate, the boundary review, or a reviewer list.
@@ -3465,6 +3471,11 @@ function writeToolTargets(toolName, data) {
   return [...planWriteTargets(data), ...patchWriteTargets(data), ...editWriteTargets(toolName, data)];
 }
 
+function editWriteTargets(toolName, data) {
+  return isEditFileTool(toolName) ? patchInputs(data).flatMap((input) => editFileTargets(input)) : [];
+}
+
+// Every file the sections of an edit_file call name in its `input` text.
 function editWriteTargets(toolName, data) {
   return isEditFileTool(toolName) ? patchInputs(data).flatMap((input) => editFileTargets(input)) : [];
 }
@@ -3943,8 +3954,7 @@ async function main() {
     // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
     const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
     if (sessionGuard) {
-      const cwd = writeGuardCwd(toolName, data, directory);
-      const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, cwd, sessionGuard);
+      const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, callCwd(data, directory), sessionGuard);
       if (frozen) {
         const reason = `[GUARD] Writes are frozen to "${frozen.frozen}", so "${frozen.path.slice(0, 300)}" is refused. Run the guard skill with unfreeze to lift the freeze.`;
         emitPreToolUseOutput({

@@ -151,6 +151,12 @@ describe('review records guard (OMC_ULTRAGOAL_STRICT_GATE=1)', () => {
     expect(decisionOf(callTool('Write', RECORDS, { strict: '', env: { OMC_ULTRAGOAL_STRICT_REVIEWERS: 'critic' } }))).toBe('deny');
   });
 
+  it('lets an edit_file section that names the records file through when the strict gate is off', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    expect(decisionOf(callTool(EDIT_FILE, '', { strict: '', input: `[${RECORDS}#ABCD]\nPUT 1.=1:\n+x` }))).toBe('allow');
+    expect(decisionOf(callTool(EDIT_FILE, '', { strict: '', input: `[notes.txt#ABCD]\nMV "${RECORDS}"` }))).toBe('allow');
+  });
+
   it('allows writes to the records file when the strict gate is off', () => {
     expect(decisionOf(callTool('Write', RECORDS, { strict: '' }))).toBe('allow');
   });

@@ -283,6 +283,54 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     expect(optInInstructions(getEnabledTools('mermaid', tools))).toBe('Opt-in tool groups on: sqlite');
   });
 
+  it('names in the index exactly the opt-in groups with a registered tool, for every OMC_DISABLE_TOOLS setting', () => {
+    const registry = buildAllTools(ALL_GATES);
+    for (const disabled of [undefined, ...OPT_IN_GROUPS]) {
+      const tools = getEnabledTools(disabled, registry);
+      const instructions = optInInstructions(tools);
+      const named = instructions === undefined ? [] : instructions.replace('Opt-in tool groups on: ', '').split(', ');
+      const registered = OPT_IN_GROUPS.filter((group) => tools.some((tool) => tool.category === group));
+      expect(named, `OMC_DISABLE_TOOLS=${disabled}`).toEqual(registered);
+    }
+  });
+
+  it('adds one group name and a ", " per listed group, measured from OPT_IN_GROUPS', () => {
+    const indexBytes = (groups: readonly string[]) =>
+      Buffer.byteLength(optInInstructions(groups.map((group) => tool(`${group}_tool`, group))) ?? '');
+    for (let i = 1; i < OPT_IN_GROUPS.length; i++) {
+      const group = OPT_IN_GROUPS[i];
+      expect(
+        indexBytes(OPT_IN_GROUPS.slice(0, i + 1)) - indexBytes(OPT_IN_GROUPS.slice(0, i)),
+        group,
+      ).toBe(Buffer.byteLength(group) + 2);
+    }
+    expect(indexBytes(OPT_IN_GROUPS.slice(0, 1))).toBe(
+      Buffer.byteLength('Opt-in tool groups on: ') + Buffer.byteLength(OPT_IN_GROUPS[0]),
+    );
+  });
+
+  it('writes every listed group as one index line, in OPT_IN_GROUPS order', () => {
+    const tools = [...OPT_IN_GROUPS].reverse().map((group) => tool(`${group}_tool`, group));
+    expect(optInInstructions(tools)).toBe(`Opt-in tool groups on: ${OPT_IN_GROUPS.join(', ')}`);
+  });
+
+  it('lists a group only when the tool list holds one of its tools', () => {
+    const tools = [tool('sqlite_read', 'sqlite'), tool('render_mermaid', 'mermaid')];
+    expect(optInInstructions(tools)).toBe('Opt-in tool groups on: sqlite, mermaid');
+  });
+
+  it('leaves out a group with no registered tool', () => {
+    const tools = OPT_IN_GROUPS.filter((group) => group !== 'ssh').map((group) => tool(`${group}_tool`, group));
+    expect(optInInstructions(tools)).toBe(
+      `Opt-in tool groups on: ${OPT_IN_GROUPS.filter((group) => group !== 'ssh').join(', ')}`,
+    );
+  });
+
+  it('leaves out a group disabled in OMC_DISABLE_TOOLS, through the standalone filter', () => {
+    const tools = [tool('sqlite_read', 'sqlite'), tool('render_mermaid', 'mermaid')];
+    expect(optInInstructions(getEnabledTools('mermaid', tools))).toBe('Opt-in tool groups on: sqlite');
+  });
+
   it('returns undefined when the tool list holds no opt-in group', () => {
     expect(optInInstructions([tool('lsp_hover', 'lsp')])).toBeUndefined();
   });

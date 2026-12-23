@@ -9,8 +9,16 @@ const FORENSICS = readFileSync(join(REPO_ROOT, 'skills', 'map', 'playbooks', 'ru
 const NODE_REFERENCE = readFileSync(join(REPO_ROOT, 'skills', 'attach-debugger', 'references', 'node-inspect.md'), 'utf8');
 
 describe('attach-debugger skill text', () => {
+  it('breaks on the emitted JavaScript under tsx instead of a line of the .ts source', () => {
+    expect(NODE_REFERENCE).not.toContain('use the matching line of the JavaScript that tsx runs');
+    expect(NODE_REFERENCE).toContain('does not stop at all');
+    expect(NODE_REFERENCE).toContain('node --inspect-brk dist/main.js');
+  });
+
   it('binds debugger ports to loopback and names the Node and tmux paths', () => {
     expect(SKILL).toContain('127.0.0.1');
+    expect(SKILL).toContain('Inspector ports must bind to `127.0.0.1` only');
+    expect(SKILL).toContain('Do not pass `--inspect=0.0.0.0');
     expect(SKILL).toContain('--inspect-brk');
     expect(SKILL).toContain('cdp-break.mjs');
     expect(SKILL).toContain('tmux');

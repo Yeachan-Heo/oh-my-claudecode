@@ -21,7 +21,7 @@ const { WebSocket } = globalThis;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const MAX_VALUE_CHARS = 2048;
 // Local variables whose names look like credentials are printed as <redacted> unless --show-secrets.
-const SECRET_NAME = /token|secret|passw|cookie|authorization|key/i;
+const SECRET_NAME = /token|secret|passw|cookie|auth|key|credential|pwd|jwt|dsn|connection_?string|database_?url/i;
 const USAGE = `usage: node cdp-break.mjs --port PORT [--host 127.0.0.1] [--timeout SEC] [--show-secrets] [--allow-side-effects]
   (--break URL_REGEX:LINE [--eval EXPR ...] | --heap-snapshot FILE | --cpu-profile MS FILE)`;
 
@@ -154,7 +154,7 @@ class Cdp {
 
 function openSocket(url) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url);
+    const ws = new globalThis.WebSocket(url);
     ws.onopen = () => resolve(ws);
     ws.onerror = () => reject(new Error(`could not open inspector WebSocket ${url}`));
   });
@@ -185,17 +185,23 @@ async function readLocals(cdp, frame) {
 async function evaluateAll(cdp, frame, expressions) {
   const values = [];
   for (const expression of expressions) {
-    const { result, exceptionDetails } = await cdp.send('Debugger.evaluateOnCallFrame', {
-      callFrameId: frame.callFrameId,
-      expression,
-      returnByValue: true,
-      silent: true,
-      throwOnSideEffect: !opts.allowSideEffects,
-    });
-    if (exceptionDetails) {
-      values.push({ error: exceptionDetails.exception?.description ?? exceptionDetails.text });
-    } else {
-      values.push(describeValue(result));
+    try {
+      const { result, exceptionDetails } = await cdp.send('Debugger.evaluateOnCallFrame', {
+        callFrameId: frame.callFrameId,
+        expression,
+        returnByValue: true,
+        silent: true,
+        throwOnSideEffect: !opts.allowSideEffects,
+      });
+      if (exceptionDetails) {
+        values.push({ error: exceptionDetails.exception?.description ?? exceptionDetails.text });
+      } else {
+        values.push(describeValue(result));
+      }
+    } catch (error) {
+      // V8 cannot return some values by value, such as a cyclic object. Report that expression alone so the
+      // frames and the other values of this probe are kept.
+      values.push({ error: error instanceof Error ? error.message : String(error) });
     }
   }
   return values;
@@ -263,6 +269,9 @@ async function runHeapSnapshot(cdp, file) {
 async function runCpuProfile(cdp, ms, file) {
   await cdp.send('Profiler.enable');
   await cdp.send('Profiler.start');
+  // A target paused by --inspect-brk runs no code until it is resumed. Resume it after the profiler starts, so the
+  // profile covers the target's code. This is a no-op for a target that is already running.
+  await cdp.send('Runtime.runIfWaitingForDebugger');
   await new Promise((resolve) => setTimeout(resolve, ms));
   const { profile } = await cdp.send('Profiler.stop');
   writeFileSync(file, JSON.stringify(profile));

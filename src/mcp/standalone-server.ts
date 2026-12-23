@@ -141,6 +141,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   const forceExitTimer = setTimeout(() => {
     killActiveCustomCommands();
     killActiveCodegraphChildren();
+    terminateActiveSshProcesses();
     terminateActiveGhProcesses();
     process.exit(1);
   }, 5_000);
@@ -149,20 +150,23 @@ async function gracefulShutdown(signal: string): Promise<void> {
   console.error(`OMC MCP Server: received ${signal}, disconnecting LSP servers...`);
 
   // Before the first await: the Python bridge cleanup can use the whole force-exit budget, and a CodeGraph query
-  // left behind then has lost its deadline with this process.
+  // left behind then has lost its deadline with this process. The ssh children are stopped here for the same reason.
   try {
     killActiveCustomCommands();
     killActiveCodegraphChildren();
   } catch {
     // Best-effort — do not block exit
   }
-  // A debug adapter started by the debug tool is a child process too; close it with the server.
-  await shutdownDebugSessions();
   try {
     terminateActiveSshProcesses();
   } catch {
     // Best-effort — do not block exit
   }
+  // A debug adapter started by the debug tool is a child process too; close it with the server. The close runs
+  // alongside the cleanup below, so its disconnect (up to 2 s) does not take the budget of that cleanup.
+  const debugClosed = shutdownDebugSessions().catch(() => {
+    // Best-effort — do not block exit
+  });
   try {
     await cleanupOwnedBridgeSessions();
   } catch {
@@ -193,6 +197,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   } catch {
     // Best-effort — MCP transport cleanup
   }
+  await debugClosed;
   terminateActiveGhProcesses();
   process.exit(0);
 }

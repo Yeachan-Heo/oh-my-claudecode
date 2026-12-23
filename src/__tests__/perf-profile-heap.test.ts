@@ -294,6 +294,147 @@ describe('perf-profile heap: refusals', () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('names anonymous closures in tables and accepts them for --retainers', () => {
+    const file = writeSnapshot(
+      snapshotJson([{ ...ROOT_NODE, edges: [{ type: 'internal', name: 'cb', to: 1 }] }, { name: '', type: 'closure' }]),
+    );
+    const summary = runCli(['heap', file]);
+
+    expect(summary.status, summary.stderr).toBe(0);
+    expect(summary.stdout).toContain('(anonymous)');
+
+    const retainers = runCli(['heap', file, '--retainers', '(anonymous)']);
+
+    expect(retainers.status, retainers.stderr).toBe(0);
+    expect(retainers.stdout).toContain('[end: root]');
+  });
+
+  it('escapes control characters and masks token-shaped names in text output', () => {
+    const file = writeSnapshot(
+      snapshotJson([ROOT_NODE, { name: 'sk-abcdefghijklmnopqrstuvwx' }, { name: '\u001b[2J\n(GC roots) [end: root]' }]),
+    );
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('\u001b');
+    expect(result.stdout).not.toContain('abcdefghijklmnop');
+    expect(result.stdout).toContain('sk-[REDACTED]');
+    expect(result.stdout).toContain('\\u001b[2J\\u000a(GC roots)');
+  });
+
+  it('masks tokens that a control or zero-width character stands in front of or inside', () => {
+    const file = writeSnapshot(
+      snapshotJson([
+        ROOT_NODE,
+        { name: '\nsk-abcdefghijklmnopqrstuvwx' },
+        { name: 'sk-abcd\u200befghijklmnopqrst' },
+        { name: '\u200bsk-abcdefghijklmnopqrstuvwx' },
+      ]),
+    );
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('abcdefghijklmnop');
+    expect(result.stdout).not.toContain('efghijklmnop');
+    expect(result.stdout.match(/sk-\[REDACTED\]/g)).toHaveLength(3);
+  });
+
+  it('masks AWS, Google and bearer credentials in names', () => {
+    const file = writeSnapshot(
+      snapshotJson([
+        ROOT_NODE,
+        { name: 'AKIAIOSFODNN7EXAMPLE' },
+        { name: 'AIzaSyD-abcdefghijklmnopqrstuvwxyz12345' },
+        { name: 'Bearer abcdefghijklmnop1234' },
+      ]),
+    );
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('IOSFODNN7EXAMPLE');
+    expect(result.stdout).not.toContain('abcdefghijklmnopqrstuvwxyz12345');
+    expect(result.stdout).not.toContain('abcdefghijklmnop1234');
+    expect(result.stdout).toContain('AKIA[REDACTED]');
+    expect(result.stdout).toContain('AIza[REDACTED]');
+    expect(result.stdout).toContain('Bearer [REDACTED]');
+  });
+
+  it('masks a credential that a control character splits from its label or ends', () => {
+    const file = writeSnapshot(
+      snapshotJson([ROOT_NODE, { name: 'openai\u0000sk-abcdefghijklmnopqrstuvwx' }, { name: 'AKIAIOSFODNN7EXAMPLE\nfoo' }]),
+    );
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('abcdefghijklmnop');
+    expect(result.stdout).not.toContain('IOSFODNN7EXAMPLE');
+    expect(result.stdout).toContain('sk-[REDACTED]');
+    expect(result.stdout).toContain('AKIA[REDACTED]');
+  });
+
+  it.each([
+    ['a control character inside a key, after 12 characters', 'sk-abcdefghijkl\u0000mnopqrstuvwx'],
+    ['a newline inside a key, after 12 characters', 'sk-abcdefghijkl\nmnopqrstuvwx'],
+    ['an AKIA key next to a key split by a control character', 'AKIAIOSFODNN7EXAMPLE sk-abcdefgh\u0000ijklmnopqrstuvwx'],
+  ])('replaces the whole name when the two masking variants show different characters: %s', (_, name) => {
+    const file = writeSnapshot(snapshotJson([ROOT_NODE, { name }]));
+    const result = runCli(['heap', file, '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).map((row: { name: string }) => row.name)).toEqual(['[REDACTED]']);
+    expect(result.stdout).not.toMatch(/mnopqrstuvwx|ijklmnopqrstuvwx|IOSFODNN7EXAMPLE|abcdefghijkl|sk-abcdefgh/);
+  });
+
+  it('masks Stripe-style sk_live_, sk_test_ and rk_live_ keys in names', () => {
+    const file = writeSnapshot(
+      snapshotJson([
+        ROOT_NODE,
+        { name: 'sk_live_abcdEFGH1234ijkl' },
+        { name: 'sk_test_abcdEFGH1234ijkl' },
+        { name: 'rk_live_abcdEFGH1234ijkl' },
+        { name: 'rk_test_abcdEFGH1234ijkl' },
+      ]),
+    );
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('abcdEFGH1234ijkl');
+    expect(result.stdout).toContain('sk_live_[REDACTED]');
+    expect(result.stdout).toContain('sk_test_[REDACTED]');
+    expect(result.stdout).toContain('rk_live_[REDACTED]');
+    expect(result.stdout).toContain('rk_test_[REDACTED]');
+  });
+
+  it('escapes U+2028 and U+2029 in text output', () => {
+    const file = writeSnapshot(snapshotJson([ROOT_NODE, { name: 'x\u2028(GC roots) [end: root]\u2029y' }]));
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('\u2028');
+    expect(result.stdout).not.toContain('\u2029');
+    expect(result.stdout).toContain('x\\u2028(GC roots) [end: root]\\u2029y');
+  });
+
+  it('masks credential-shaped names and edges in --json output', () => {
+    const file = writeSnapshot(
+      snapshotJson([{ ...ROOT_NODE, edges: [{ type: 'internal', name: 'sk-abcdefghijklmnopqrstuvwx', to: 1 }] }, { name: 'Cache' }]),
+    );
+    const result = runCli(['heap', file, '--retainers', 'Cache', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('abcdefghijklmnop');
+    expect(result.stdout).toContain('sk-[REDACTED]');
+  });
+
+  it('caps long names in text output', () => {
+    const file = writeSnapshot(snapshotJson([ROOT_NODE, { name: 'x'.repeat(5000) }]));
+    const result = runCli(['heap', file]);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('x'.repeat(300));
+    expect(result.stdout).toContain('x'.repeat(200));
+  });
+
   it('exits 2 when given more than two snapshot files', () => {
     const a = writeSnapshot(after);
     const result = runCli(['heap', a, a, a]);

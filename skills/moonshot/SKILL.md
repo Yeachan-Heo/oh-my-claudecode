@@ -1,6 +1,11 @@
 ---
 name: moonshot
 description: Manual-only plan for one large, bounded change in four modes (speed, reduction, properties, invariants). Plans before cutting and reports each claim as Proved, Falsified, or Unverified.
+metadata:
+  credits:
+    idea: gjc-superkit
+    speed-lens: loopx
+    license: Apache-2.0
 disable-model-invocation: true
 ---
 
