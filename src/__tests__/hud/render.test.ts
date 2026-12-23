@@ -634,7 +634,7 @@ describe('layout element ordering', () => {
 
     const inSession = stripAnsi(await render({
       ...createMockContext(),
-      accountPool: { accountId: 'b', mode: 'soft', benched: null, lastChange: null, gatewayDown: true },
+      accountPool: { accountId: 'b', mode: 'soft', benched: null, lastChange: null, notice: null, gatewayDown: true },
     }, createLayoutConfig()));
     expect(inSession).toContain('pool: b · pinned (soft) · account gateway down');
   });
