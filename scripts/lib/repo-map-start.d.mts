@@ -13,9 +13,6 @@ export function cutRepoMapBlock(full: string, maxChars: number): string | null;
 /** True for a folder the automatic refresh may map: inside a git repository, never the home folder or a filesystem root. */
 export function refreshableFolder(directory: string): boolean;
 
-/** The global npm root: '' when npm has none, null when npm did not answer in time. The lookup waits at most timeoutMs. */
-export function npmGlobalRoot(timeoutMs?: number): string | null;
-
 /** True when @ast-grep/napi resolves; null while the global npm root is unknown. */
 export function astGrepResolves(
   runtimeBase: string,
