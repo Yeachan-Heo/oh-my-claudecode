@@ -47,6 +47,8 @@ import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBa
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
+import { anyPathJudge, bashWriteTargets } from './lib/bash-write-targets.mjs';
+import { tokenizeBash } from './lib/shell-parse.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
@@ -3330,13 +3332,28 @@ function writeTargetPaths(toolName, data, directory) {
   return writeToolTargets(data).map((target) => resolve(cwd, target));
 }
 
+// The paths a Bash or Monitor command writes, deletes or moves (bashWriteTargets with anyPathJudge), resolved against the call's cwd.
+// A text the scanner cannot read to its end gives no path: the guard fails open there.
+function bashCommandTargets(data, directory) {
+  const input = data.toolInput || data.tool_input || {};
+  const command = typeof input.command === 'string' ? input.command : '';
+  if (command.trim() === '') return [];
+  const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  return bashWriteTargets(tokenizeBash(command), { cwd, judge: anyPathJudge })
+    .filter((target) => !target.unread)
+    .map((target) => target.path);
+}
+
 // Opt-in generated-file guard (OMC_GENERATED_FILE_GUARD=1): a write to a generated file is denied, so that the change goes
-// into the generator's source. Every target of a write tool call is checked, and Bash writes are not. Fail-open: an error
-// gives no denial.
+// into the generator's source. Every target of a write tool call is checked, and so is every path a Bash or Monitor command
+// writes. Fail-open: an error gives no denial.
 function evaluateGeneratedFileGuard(toolName, data, directory) {
   if (process.env.OMC_GENERATED_FILE_GUARD !== '1') return null;
   try {
-    for (const target of writeTargetPaths(toolName, data, directory)) {
+    const targets = toolName === 'Bash' || toolName === 'Monitor'
+      ? bashCommandTargets(data, directory)
+      : writeTargetPaths(toolName, data, directory);
+    for (const target of targets) {
       const marker = generatedFileMarker(target);
       if (marker === undefined) continue;
       return {

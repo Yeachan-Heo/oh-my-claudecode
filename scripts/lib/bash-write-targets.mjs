@@ -12,7 +12,8 @@
 // Known limits of anyPathJudge (the TDD guard, which keeps every path and then reads its extension): a copy, move, install, link or rsync into a
 // directory reports the directory, find -exec and find -delete report the start directory, a tar or unzip member reports the directory it
 // extracts into, and xargs reads only the first argument of the feeder before it. The guard refuses none of these writes to a source file.
-// A relative path needs a working directory of the hook: the scanner reads one only when it is an absolute POSIX path (a Windows cwd gives none).
+// A relative path needs a working directory of the hook: an absolute POSIX path or a drive-letter path (C:\dir, C:/dir). A drive-letter path is kept in
+// its Windows form; a Git Bash path (/c/dir) is read as a POSIX path and is not mapped to a drive.
 //
 // Not resolved (known limits, for both judges): variables and command substitutions inside the path, CDPATH, a cd later in the body
 // of a condition or loop than its first command or on the line after elif, a cd run by env, nice, timeout or command time,
@@ -23,7 +24,7 @@
 // the commands of tar --rsh-command and --rmt-command (remote archives), wildcard or listed (-T) archive members, commands that are not
 // listed (mkswap, blkdiscard, losetup, cryptsetup, mdadm, ...).
 
-import { posix } from 'node:path';
+import { posix, win32 } from 'node:path';
 import { tokenizeBash } from './shell-parse.mjs';
 import { envSplitText } from './shell-options.mjs';
 import { DEV_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
@@ -69,9 +70,9 @@ const protectedDir = (cwd) => activeJudge.protectedDir(cwd);
 // The directory that env -C TARGET starts its command in: TARGET (relative to base, or to the directory in force), null when it cannot be told.
 function wrapperDir(target, base) {
   if (target === undefined || target.includes('\u0000') || target.startsWith('~')) return null;
-  if (target.startsWith('/')) return posix.normalize(target).replace(/\/+$/, '') || '/';
+  if (isAbsolutePath(target)) return absoluteDir(target);
   const from = base === undefined ? scanCwd : base;
-  return typeof from === 'string' ? posix.normalize(`${from}/${target}`).replace(/\/+$/, '') || '/' : from;
+  return typeof from === 'string' ? joinDir(from, target) : from;
 }
 
 // cd, pushd and popd: the directory in force for the relative paths that follow, until the end of the command (a group or a subshell is read as if it did not end).
@@ -82,8 +83,8 @@ function changeDir(name, args) {
   const target = args[i];
   if (target === undefined || target === '-' || target.includes('\u0000') || /^[~+-]/.test(target)) scanCwd = null; // HOME, OLDPWD, a variable, a substitution, the stack of pushd
   else if (target === '') return;
-  else if (target.startsWith('/')) scanCwd = posix.normalize(target).replace(/\/+$/, '') || '/';
-  else if (typeof scanCwd === 'string') scanCwd = posix.normalize(`${scanCwd}/${target}`).replace(/\/+$/, '') || '/';
+  else if (isAbsolutePath(target)) scanCwd = absoluteDir(target);
+  else if (typeof scanCwd === 'string') scanCwd = joinDir(scanCwd, target);
 }
 
 // Text of a word after quote removal; every expansion becomes a NUL, so "$HOME/dev/x" is not read as /dev/x and "/dev/$x" stays under /dev.
@@ -469,7 +470,7 @@ function tarExtractDir(args, name) {
   let inArchive = null;
   for (const [, dir, member] of steps) {
     if (dir !== null) {
-      current = dir.startsWith('/') ? posix.normalize(dir) : current === null ? dir : posix.join(current, dir);
+      current = isAbsolutePath(dir) ? absoluteDir(dir) : current === null ? dir : joinDir(current, dir);
       found ??= changedIn(current);
     } else if (member && current?.startsWith('/')) inArchive ??= archiveMemberInDev([current], [member]); // a member with no component left is skipped
   }
@@ -918,9 +919,31 @@ export function changedPath(values, { cwd, judge }) {
   return null;
 }
 
+// A drive-letter path (C:\dir or C:/dir): handled with the win32 rules. A path that starts with a slash: the POSIX rules.
+const DRIVE_PATH = /^[A-Za-z]:[\\/]/;
+
+function isAbsolutePath(p) {
+  return p.startsWith('/') || DRIVE_PATH.test(p);
+}
+
+// The lexical absolute form of an absolute path, with no trailing separator except at a root.
+function absoluteDir(p) {
+  return DRIVE_PATH.test(p) ? winDir(win32.normalize(p)) : posix.normalize(p).replace(/\/+$/, '') || '/';
+}
+
+// The directory that rel names from from, an absolute path of either flavour.
+function joinDir(from, rel) {
+  return DRIVE_PATH.test(from) ? winDir(win32.join(from, rel)) : posix.normalize(`${from}/${rel}`).replace(/\/+$/, '') || '/';
+}
+
+// C:\ keeps its separator; any other trailing separator goes.
+function winDir(p) {
+  return p.length > 3 ? p.replace(/[\\/]+$/, '') : p;
+}
+
 // The working directory of a scan: an absolute path, else none (undefined).
 function normalizeCwd(cwd) {
-  return typeof cwd === 'string' && cwd.startsWith('/') && !cwd.includes('\u0000') ? posix.normalize(cwd).replace(/\/+$/, '') || '/' : undefined;
+  return typeof cwd === 'string' && !cwd.includes('\u0000') && isAbsolutePath(cwd) ? absoluteDir(cwd) : undefined;
 }
 
 // The judge that keeps every path the command names, as a lexical absolute path, read from the working directory of the call. It keeps
@@ -930,9 +953,9 @@ export const anyPathJudge = {
   begin() {},
   locate(raw, _follow, resolve, cwd) {
     if (raw === '' || raw.includes('\u0000') || raw.startsWith('~')) return null;
-    if (raw.startsWith('/')) return posix.normalize(raw).replace(/\/+$/, '') || '/';
+    if (isAbsolutePath(raw)) return absoluteDir(raw);
     if (!resolve || typeof cwd !== 'string') return null;
-    return posix.normalize(`${cwd}/${raw}`).replace(/\/+$/, '') || '/';
+    return joinDir(cwd, raw);
   },
   keep: (kind) => kind !== 'metadata', // a mode, owner, ACL or time change of a file is no write of its content
   unknown: () => null,
