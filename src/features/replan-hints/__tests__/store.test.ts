@@ -12,6 +12,7 @@ import {
   listReplanHints,
   replanThresholdsFrom,
   retireReplanHint,
+  type ReplanHintInput,
 } from '../../../../scripts/lib/replan-hints.mjs';
 
 const DAY_MS = 86_400_000;
@@ -54,11 +55,12 @@ describe('replan hints store', () => {
   }
 
   it('refuses a manual hint without source_refs', () => {
+    // source_refs is left out on purpose: the call must be refused for it. ReplanHintInput requires it, so only this literal is cast.
     expect(() => addReplanHint(omcRoot, {
       hint_kind: 'prefer',
       summary: 'Prefer validated outcome evidence.',
       strength: 'medium',
-    }, T0)).toThrow(/source_refs/);
+    } as ReplanHintInput, T0)).toThrow(/source_refs/);
   });
 
   it('lists an added hint until its expiry and drops it afterwards', () => {
