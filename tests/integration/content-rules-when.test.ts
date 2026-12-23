@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as store from '../../scripts/lib/secret-store.mjs';
 
 vi.unmock('child_process');
 vi.unmock('node:child_process');
@@ -538,5 +539,21 @@ describe('content rules, judges (classifier) on tool output', () => {
     }, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint }));
     expect(result.hookSpecificOutput?.permissionDecision).toBeUndefined();
     expect(contentRows().some((row) => row.reason === 'deny-with-judge')).toBe(true);
+  }, 60000);
+
+  it('sends no stored secret value to the judge, in the tool input or the tool response, when the value has no known pattern', async () => {
+    // A made-up value that matches no credential pattern: only the stored-literal masking can hide it from the judge request.
+    const plain = 'zapas-jev-4c81e2d0';
+    resetRules();
+    store.setSecret(join(tmp, 'omc', 'secrets'), { name: 'JUDGE_KEY', kind: 'env', value: plain, allowedHosts: [] });
+    writeRule('.omc/rules/judge-out.md', ['on: tool-output', 'classifier.risky: { type: noul, question: "Is this risky?" }', 'when: { "noul.risky": ">=0.7" }'].join('\n'), 'Judged output rule.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const env = { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint, OMC_ENABLE_TOOLS: 'secrets', OMC_HOME: join(tmp, 'omc') };
+    const context = await postAdditionalContext(`echo ${plain}`, `printed ${plain}`, env);
+    expect(context).toContain('Judged output rule.');
+    expect(judgeRequests.length).toBeGreaterThan(0);
+    expect(judgeRequests.some((body) => body.includes('Is this risky?'))).toBe(true);
+    expect(judgeRequests.some((body) => body.includes('[REDACTED]'))).toBe(true);
+    expect(judgeRequests.some((body) => body.includes(plain))).toBe(false);
   }, 60000);
 });

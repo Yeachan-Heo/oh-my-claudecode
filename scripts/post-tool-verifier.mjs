@@ -1861,7 +1861,14 @@ async function main() {
           stateDir: join(await resolveOmcStateRoot(directory), 'state'),
           transcriptPath: historyPathOf(data.transcript_path || data.transcriptPath || '', sessionId, data.agent_id || data.agentId || ''),
         });
-        if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
+        // The judge sees the call with the stored secret literals masked: judgeState masks only the patterns it knows.
+        if (contentSession) {
+          contentRules = postToolContentDecision(contentSession, {
+            toolName,
+            toolInput: maskStoredSecretsIn(toolInput, secretLiterals),
+            toolResponseTexts: toolResponseTexts(maskStoredSecretsIn(rawResponse, secretLiterals)),
+          });
+        }
       } catch { /* the content rules are skipped for this call */ }
     }
 
