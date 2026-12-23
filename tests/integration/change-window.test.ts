@@ -972,6 +972,39 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     expect(ledgerEntries(repo)[0].state).toBe('landed');
   });
 
+  it('keeps a non-fast-forward push pending when the remote-tracking ref already held the sent sha', () => {
+    const repo = makeRepo();
+    const remote = mkdtempSync(join(tmpdir(), 'omc-change-window-remote-'));
+    dirs.push(remote);
+    git(remote, ['init', '-q', '--bare']);
+    git(repo, ['remote', 'add', 'origin', remote]);
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    const sent = git(repo, ['rev-parse', 'HEAD']).trim();
+    git(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+    // Another clone pushes a commit that this repository never fetched, so the remote main holds it and the local tracking ref still holds the sent commit.
+    const other = join(mkdtempSync(join(tmpdir(), 'omc-change-window-other-')), 'clone');
+    dirs.push(dirname(other));
+    git(dirname(other), ['clone', '-q', '-b', 'main', remote, other]);
+    for (const key of ['user.email', 'user.name']) git(other, ['config', key, git(repo, ['config', '--get', key]).trim()]);
+    git(other, ['config', 'commit.gpgsign', 'false']);
+    stageFile(other, 'c.txt');
+    git(other, ['commit', '-q', '-m', 'unknown']);
+    const unknown = git(other, ['rev-parse', 'HEAD']).trim();
+    git(other, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    setNow(INSIDE);
+    expect(gitResult(repo, ['push', '-q', '-f', 'origin', `${sent}:refs/heads/main`]).status).not.toBe(0);
+    expect(pushesOf(repo)).toEqual([expect.objectContaining({ ref: 'refs/heads/main', sha: sent, remoteSha: unknown })]);
+    // The ref that holds the sent commit is not evidence that this push landed: the entry waits for resolve.
+    expect(changeWindowReconcile({ cwd: repo, out: captured().out })).toBe(0);
+    expect(ledgerEntries(repo)[0].state).toBe('pending');
+    expect(changeWindowResolve({ cwd: repo, id: ledgerEntries(repo)[0].change_id as string, as: 'landed', out: captured().out })).toBe(0);
+    expect(ledgerEntries(repo)[0].state).toBe('landed');
+  });
+
   it('keeps a push that also deletes a branch pending after its other branch lands', () => {
     const repo = makeRepo();
     const remote = mkdtempSync(join(tmpdir(), 'omc-change-window-remote-'));
