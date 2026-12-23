@@ -13,6 +13,7 @@ import type { MissionBoardConfig, MissionBoardState } from './mission-board.js';
 import { DEFAULT_MISSION_BOARD_CONFIG } from './mission-board.js';
 import type { JevLiveState } from '../hooks/jev/live-state.js';
 import type { AccountPoolView } from './accounts-pool.js';
+import type { AttentionCache } from '../features/attention/index.js';
 
 // Re-export for convenience
 import type { AgentKind, IncomingAgentMessage } from './agent-kind.js';
@@ -523,6 +524,9 @@ export interface HudRenderContext {
   accountPool?: AccountPoolView | null;
   /** True in an account session (OMC_ACCOUNTS_STATE_DIR set), whether or not the pool line is shown. */
   accountSession?: boolean;
+
+  /** Cached attention queue; null while OMC_ATTENTION is not 1 or no cache exists. */
+  attention?: AttentionCache | null;
 }
 
 // ============================================================================
@@ -710,6 +714,7 @@ export interface HudElementConfig {
   sessionSummary: boolean;    // Show AI-generated session summary (<20 chars) - generated every 10 turns via claude -p
   jev?: boolean;              // Show Jev point states and an open breaker (empty while Jev is off)
   accountPool?: boolean;      // Account of this session, its mode and last change (account sessions only)
+  attention?: boolean;        // Show sessions and OMC items that wait for you (needs OMC_ATTENTION=1; default off)
   maxOutputLines: number;     // Max total output lines to prevent input field shrinkage
   safeMode: boolean;          // Strip ANSI codes and use ASCII-only output to prevent terminal rendering corruption (Issue #346).
                               // Default true. Set to false to explicitly disable even on Windows (e.g. Windows Terminal with ANSI support).
@@ -764,7 +769,7 @@ export const DEFAULT_ELEMENT_ORDER: Required<LayoutConfig> = {
     'omcLabel', 'model', 'effort', 'claudeLabel', 'accountPool', 'enterpriseCost', 'costForecast', 'rateLimits', 'customBuckets', 'permission', 'thinking',
     'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
     'skills', 'lastSkill', 'contextBar', 'agents', 'background',
-    'callCounts', 'lastTool', 'sessionSummary', 'jev',
+    'callCounts', 'lastTool', 'sessionSummary', 'jev', 'attention',
   ],
   // metrics comes after the warnings: the output is cut from its end, and a warning must not be cut by a chart.
   detail: ['missionBoard', 'agents', 'contextWarning', 'payloadWarning', 'metrics', 'updateHint', 'todos'],
@@ -848,6 +853,7 @@ export const DEFAULT_HUD_CONFIG: HudConfig = {
     sessionSummary: false, // Disabled by default - opt-in AI-generated session summary
     jev: true,             // Renders nothing while Jev is off
     accountPool: true,     // Renders nothing outside an account session
+    attention: false,
     maxOutputLines: 4,
     safeMode: true,  // Enabled by default to prevent terminal rendering corruption (Issue #346)
   },
@@ -896,6 +902,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     permissionStatus: false,
     jev: true,
     accountPool: true,
+    attention: false,
     thinking: false,
     thinkingFormat: 'text',
     apiKeySource: false,
@@ -944,6 +951,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     permissionStatus: false,
     jev: true,
     accountPool: true,
+    attention: false,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: false,
@@ -992,6 +1000,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     permissionStatus: false,
     jev: true,
     accountPool: true,
+    attention: false,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: true,
@@ -1040,6 +1049,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     permissionStatus: false,
     jev: true,
     accountPool: true,
+    attention: false,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: false,
@@ -1088,6 +1098,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     permissionStatus: false,
     jev: true,
     accountPool: true,
+    attention: false,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: true,
