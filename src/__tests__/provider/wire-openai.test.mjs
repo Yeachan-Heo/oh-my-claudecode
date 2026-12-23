@@ -1658,15 +1658,14 @@ describe('wire translation units', () => {
     expect(() => wire.prepareRequest('responses', { ...RESP, tools: [server], tool_choice: { type: 'tool', name: 'web_search' } }, new wire.ToolIds())).toThrow(/server tools/);
   });
 
-  it('a document block in history becomes a text block that names it and says its content was not sent, the session goes on', () => {
+  it('a document block in history becomes a text block that names its type and says it was not passed on, the session goes on', () => {
     const doc = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'AAAA' } };
     const chat = wire.prepareRequest('chat-completions', { ...RESP, messages: [{ role: 'user', content: [{ type: 'text', text: 'read' }, doc] }] }, new wire.ToolIds());
-    expect(JSON.stringify(chat.body.messages)).toContain('has no equivalent in this wire format; its content was not sent');
-    expect(JSON.stringify(chat.body.messages)).toContain('document');
+    expect(JSON.stringify(chat.body.messages)).toContain('[content block of type document was not passed on because the model cannot read it]');
     expect(JSON.stringify(chat.body.messages)).not.toContain('AAAA');
     expect(JSON.stringify(chat.body.messages)).toContain('read');
     const responses = wire.prepareRequest('responses', { ...RESP, messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: [doc] }] }] }, new wire.ToolIds());
-    expect(JSON.stringify(responses.body.input)).toContain('its content was not sent');
+    expect(JSON.stringify(responses.body.input)).toContain('[content block of type document was not passed on because the model cannot read it]');
     expect(JSON.stringify(responses.body.input)).not.toContain('AAAA');
   });
 
