@@ -8,7 +8,6 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs'
 import { homedir, tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-// @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
 import { resolveSessionStatePathsForHook } from '../../scripts/lib/state-root.mjs';
 
 vi.unmock('child_process');
@@ -284,6 +283,24 @@ describe('sandbox guard in the careful mode, after the refusals of the other gua
 
   it('asks before a destructive sandbox bash run when no other guard refuses it', () => {
     expect(decisionOf(callTool(SANDBOX_RUN, { language: 'bash', code: 'rm -rf build' }, null, { ...careful, OMC_STATE_DIR: undefined }, projectDir))).toBe('ask');
+  });
+});
+
+describe('sandbox guard and the secrets group', () => {
+  const SECRETS = { OMC_ENABLE_TOOLS: 'sandbox-run,secrets' };
+
+  it('refuses a run that names the secret store, reads a secret or holds a marker, and only with the group on', () => {
+    const runs = [
+      { language: 'bash', code: 'cat ~/.omc/secrets/store.json' },
+      { language: 'python', code: "print(open('.omc/secrets/store.json').read())" },
+      { language: 'bash', code: 'omc secret get STRIPE_KEY --nonce abc' },
+      { language: 'bash', code: 'echo "{{omc-secret:STRIPE_KEY}}"' },
+    ];
+    for (const run of runs) {
+      expect(reasonOf(callTool(SANDBOX_RUN, run, null, SECRETS)), run.code).toContain('[SECRETS]');
+      expect(reasonOf(callTool(SANDBOX_RUN, run)), run.code).toBeNull();
+    }
+    expect(reasonOf(callTool(SANDBOX_BATCH, { commands: ['echo ok', 'cat ~/.omc/secrets/store.json'] }, null, SECRETS))).toContain('[SECRETS]');
   });
 });
 
