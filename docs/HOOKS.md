@@ -1127,7 +1127,6 @@ The settings are the `autoCheck` section of the user config file in the Claude c
 
 The hook runs the commands you configure; it ships no linter or test runner of its own. Like every hook, it starts one Node process for each edit and each Stop, whatever the switch, and those processes count in the process budget of `hooks/hooks.json`.
 
-
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.

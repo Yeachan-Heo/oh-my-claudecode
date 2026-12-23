@@ -131,7 +131,6 @@ describe('alias-retirement registry', () => {
     // Raised 120 -> 123 canonical when aside, ui-design-qa and import-session
     // shipped as real skill directories; additions, not alias retirements.
     // Raised 123 -> 125 canonical when debate and hook-author shipped as real skill
-    // discipline shipped as a real skill directory; an addition, not an alias retirement.
     // directories; additions, not alias retirements.
     // Raised 125 -> 126 canonical when healthcheck shipped as a real skill
     // directory; addition, not alias retirement.
@@ -164,6 +163,8 @@ describe('alias-retirement registry', () => {
     // Raised 156 -> 160 canonical when computer-use, repo-recap,
     // semantic-grep-install and stuck shipped as real skill directories; additions,
     // not alias retirements.
+    // Raised 158 -> 159 canonical when discipline shipped as a real skill directory;
+    // an addition, not an alias retirement.
     const all = createBuiltinSkills();
     // Raised 155 -> 156 canonical when discipline shipped as a real skill.
     // Raised 156 -> 158 canonical when streamdeck-cmux and tool-policy-draft shipped as real skills.
