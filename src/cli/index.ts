@@ -69,6 +69,7 @@ import {
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
+import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { verifyPrCommand } from './commands/verify-pr.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
@@ -94,6 +95,7 @@ import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
+import { reviewCommand, REVIEW_HELP } from './commands/review.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { skillCuratorCommand } from './commands/skill-curator.js';
@@ -135,6 +137,7 @@ import { addMcpCallCommands } from './commands/mcp-call.js';
 import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
+import { toolsCommand } from './commands/tools-serve.js';
 import { profileCommand } from './commands/profile.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
@@ -2297,6 +2300,21 @@ program
   });
 
 /**
+ * Review command - Show a code review saved by the report_findings tool
+ */
+program
+  .command('review')
+  .description('Show a code review saved by the report_findings tool (see omc review help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'review subcommand arguments')
+  .addHelpText('after', `\n${REVIEW_HELP}`)
+  .action(async (args: string[]) => {
+    await reviewCommand(args);
+  });
+
+/**
  * Extragoal command - External review gate: a reviewer from another model family judges the branch diff
  */
 program
@@ -2368,6 +2386,7 @@ program.addCommand(rtkCheckCommand());
 program.addCommand(fleetCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
+program.addCommand(toolsCommand());
 program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(webchatCommand());
@@ -2382,6 +2401,7 @@ program.addCommand(instructionsCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(remoteCommand());
+program.addCommand(secretCommand());
 program.addCommand(profileCommand());
 
 /**

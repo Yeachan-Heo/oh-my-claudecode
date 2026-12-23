@@ -22,13 +22,14 @@ function sha1(text: string): string {
 }
 
 /**
- * One line, without comment delimiters (they would hide or fake a marker), with secrets masked. Delimiters are removed
+ * One line, without comment delimiters (they would hide or fake a marker), with secrets masked. A Bearer or Bot word is
+ * masked only before a token-shaped value, so prose such as `The Bot account must not push` stays. Delimiters are removed
  * until none is left: one pass would join the pieces of a nested one (`<!<!---->--` becomes `<!--`).
  */
 function sanitizeRuleText(text: string): string {
   let stripped = text.replace(/<!--|-->/g, '');
   while (/<!--|-->/.test(stripped)) stripped = stripped.replace(/<!--|-->/g, '');
-  return redactTokens(stripped.replace(/\s+/g, ' ').trim());
+  return redactTokens(stripped.replace(/\s+/g, ' ').trim(), { tokenShapedAuthorization: true });
 }
 
 /**
