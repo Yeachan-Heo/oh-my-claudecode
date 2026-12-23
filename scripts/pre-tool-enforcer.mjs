@@ -3832,8 +3832,7 @@ function evaluateConsentLogGuard(toolName, data, directory) {
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     let hit = false;
     if (PLAN_WRITE_TOOLS.has(toolName)) {
-      const target = writeTargetPath(toolName, data, directory);
-      hit = target !== null && walkKernelPath(target, cwd) === logPath;
+      hit = writeTargetPaths(toolName, data, directory).some((target) => walkKernelPath(target, cwd) === logPath);
     } else if (toolName === 'Bash' || toolName === 'PowerShell' || toolName === 'Monitor') {
       const command = (data.tool_input ?? data.toolInput)?.command;
       hit = typeof command === 'string' && (command.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(command));
