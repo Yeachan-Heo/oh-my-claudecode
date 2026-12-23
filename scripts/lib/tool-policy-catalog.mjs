@@ -19,7 +19,8 @@ const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh']);
 const INTERPRETERS = new Set(['python', 'python3', 'perl', 'ruby', 'node']);
 const FETCHERS = new Set(['curl', 'wget', 'fetch']);
 // The globs that can match an env file: the name starts with .env, or a * { or , stands before it (*.env, {.env,.env.local}); .envrc is not one.
-const ENV_GLOB = /(?:^|[\/*{,])\.env(?!\.example(?:$|[,}]))(?=$|[.*,}])/;
+// After .env comes a glob character or a separator; a name that ends in .example (.env.local.example) is not an env file.
+const ENV_GLOB = /(?:^|[\/*{,])\.env(?![^,{}\/]*\.example(?:$|[,}]))(?=$|[.*,}{?[])/;
 const SHELL_COMMAND_OPTION = /^-[a-zA-Z]*c[a-zA-Z]*$/;
 const SQL_CLIENTS = new Set(['psql', 'mysql', 'mariadb', 'sqlite3']);
 const SQL_DESTRUCTIVE = /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b|\bDELETE\s+FROM\b(?![\s\S]*\bWHERE\b)/i;
@@ -65,20 +66,24 @@ function substitutionsOf(parts, found = []) {
 const flagsFetch = (command) => FETCHERS.has(commandOf(command.words).name) || [...command.words, ...command.inputs].some((word) => word.subFetch);
 
 // True when a command downloads (see flagsFetch), or the shell text it runs does (bash -c, eval, a here-document fed to a shell).
-function commandFetches(command) {
+function commandFetches(command, scope) {
   if (flagsFetch(command)) return true;
   const text = nestedText(command);
-  return text !== null && bashPipelines(text).pipelines.some((pipeline) => pipeline.some(flagsFetch));
+  // Past MAX_NESTED the text is not read here; readBash marks it unreadable where it sits.
+  if (text === null || scope.depth >= MAX_NESTED) return false;
+  const pipelines = [];
+  readBash(text, pipelines, { ...scope, depth: scope.depth + 1 });
+  return pipelines.some((pipeline) => pipeline.some(flagsFetch));
 }
 
 // True when a substitution in a word ($(...), `...` or <(...)) runs a download command, at any depth. Its tokens were read by the parser
 // already, so they are collected as they are, with the here-document bodies of the text they sit in.
-function substitutionFetches(parts, source, bodies) {
+function substitutionFetches(parts, source, bodies, scope) {
   return substitutionsOf(parts).some((part) => {
     const isBacktick = part.kind === 'backtick';
     const found = [];
-    collect(part.tokens, isBacktick ? part.text.replace(/\\([`\\$])/g, '$1') : source, isBacktick ? bodiesOf(part.heredocs) : bodies, found);
-    return found.some((pipeline) => pipeline.some(commandFetches));
+    collect(part.tokens, isBacktick ? part.text.replace(/\\([`\\$])/g, '$1') : source, isBacktick ? bodiesOf(part.heredocs) : bodies, found, scope);
+    return found.some((pipeline) => pipeline.some((command) => commandFetches(command, scope)));
   });
 }
 
@@ -87,7 +92,7 @@ function substitutionFetches(parts, source, bodies) {
 // when it holds an expansion, subFetch is true when a substitution in it runs a download. targets are the values of the files of the
 // output redirections. inputs are the words of the < and <<< redirections, each with its op. stdin is the text the command reads from its
 // standard input: its own here-document or here-string, else the text that the command before it in the pipeline reads (null when none).
-function collect(tokens, source, bodies, pipelines) {
+function collect(tokens, source, bodies, pipelines, scope) {
   let pipeline = [];
   let words = [];
   let targets = [];
@@ -125,7 +130,7 @@ function collect(tokens, source, bodies, pipelines) {
         value,
         dynamic: hasExpansion(token.parts),
         raw: source.slice(token.start, token.end),
-        subFetch: substitutionFetches(token.parts, source, bodies),
+        subFetch: substitutionFetches(token.parts, source, bodies, scope),
       };
       // The word after a redirection without a target of its own is the file that redirection names: a target, not an argument.
       if (pendingTarget === null) words.push(word);
@@ -191,11 +196,18 @@ function commandOf(words) {
 
 // The long options of a shell that take a value as the next word: that value is not the script the shell runs.
 const SHELL_OPTIONS_WITH_VALUE = new Set(['--rcfile', '--init-file']);
-// The words that name the standard input as the script: a lone -, /dev/stdin and /proc/self/fd/0.
-const STDIN_SCRIPTS = new Set(['-', '/dev/stdin', '/proc/self/fd/0']);
+// The words that name the standard input as the script: a lone -, /dev/stdin, /proc/self/fd/0 and /dev/fd/0.
+const STDIN_SCRIPTS = new Set(['-', '/dev/stdin', '/proc/self/fd/0', '/dev/fd/0']);
 // A word the reader cannot read (an expansion, a substitution, an undecodable word) may be an option, the standard input or no word at all.
 // It is taken as the standard input, so the here-document is read: the safe reading.
-const namesStdin = ({ value, dynamic }) => typeof value !== 'string' || dynamic === true || STDIN_SCRIPTS.has(value);
+// The exception is a path to a script that holds a variable ("$DIR/x.sh", "${ROOT}/run"): a word with a / or a .sh end, and no
+// substitution or expansion beyond a plain ${NAME}, names a script.
+const SCRIPT_PATH_WORD = /\/|\.sh["']?$/;
+const COMPLEX_WORD = /\$\(|`|<\(|\$\[|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})/;
+const namesStdin = ({ value, dynamic, raw = '' }) => {
+  if (dynamic === true && SCRIPT_PATH_WORD.test(raw) && !COMPLEX_WORD.test(raw)) return false;
+  return typeof value !== 'string' || dynamic === true || STDIN_SCRIPTS.has(value);
+};
 
 // True when the arguments of a shell with no -c name a script to run: a word that is not an option. A short option cluster with o or O
 // takes the next word as its value (bash -euo pipefail), a cluster with s reads the standard input, and so does a word in namesStdin.
@@ -204,6 +216,8 @@ function namesScript(words) {
     const { value } = words[index];
     if (value === '--') return index + 1 < words.length && !namesStdin(words[index + 1]);
     if (namesStdin(words[index])) return false;
+    // A word that names no standard input and is not text (a script path with a variable) is the script.
+    if (typeof value !== 'string') return true;
     if (/^-[a-zA-Z]*s/.test(value)) return false;
     if (SHELL_OPTIONS_WITH_VALUE.has(value) || (/^[-+][a-zA-Z]+$/.test(value) && /[oO]/.test(value))) index += 1;
     else if (!value.startsWith('-') && !value.startsWith('+')) return true;
@@ -233,15 +247,29 @@ function nestedText(command) {
 // Reads a Bash text into pipelines: its own commands, the commands of its substitutions, and the commands of its bash -c texts.
 // Returns false when the tokenizer reports an error (an unterminated quote), or when a bash -c text in it is unreadable: one
 // nested deeper than MAX_NESTED is not read, so it counts as unreadable too.
-function readBash(text, pipelines, depth) {
+function readBash(text, pipelines, scope) {
+  // The reading of a text at one depth is kept in scope.memo, so a text that several commands hold is read once.
+  const key = `${scope.depth}\n${text}`;
+  let reading = scope.memo.get(key);
+  if (reading === undefined) {
+    const own = [];
+    reading = { readable: readText(text, own, scope), pipelines: own };
+    scope.memo.set(key, reading);
+  }
+  pipelines.push(...reading.pipelines);
+  return reading.readable;
+}
+
+// The reading of one Bash text into pipelines (see readBash).
+function readText(text, pipelines, scope) {
   const parsed = tokenizeBash(text);
   if (parsed.errors.length > 0) return false;
   const found = [];
-  collect(parsed.tokens, text, bodiesOf(parsed.heredocs), found);
+  collect(parsed.tokens, text, bodiesOf(parsed.heredocs), found, scope);
   walkBashParts(parsed.tokens, (part) => {
     if (!part.tokens) return;
-    if (part.kind === 'backtick') collect(part.tokens, part.text.replace(/\\([`\\$])/g, '$1'), bodiesOf(part.heredocs), found);
-    else collect(part.tokens, text, bodiesOf(parsed.heredocs), found);
+    if (part.kind === 'backtick') collect(part.tokens, part.text.replace(/\\([`\\$])/g, '$1'), bodiesOf(part.heredocs), found, scope);
+    else collect(part.tokens, text, bodiesOf(parsed.heredocs), found, scope);
   });
   let readable = true;
   for (const pipeline of found) {
@@ -249,7 +277,7 @@ function readBash(text, pipelines, depth) {
     for (const command of pipeline) {
       const inner = nestedText(command);
       if (inner === null) continue;
-      if (depth >= MAX_NESTED || !readBash(inner, pipelines, depth + 1)) {
+      if (scope.depth >= MAX_NESTED || !readBash(inner, pipelines, { ...scope, depth: scope.depth + 1 })) {
         pipelines.push([{ words: [{ value: null, dynamic: true, subFetch: false }], targets: [], inputs: [], stdin: null }]);
         readable = false;
       }
@@ -261,7 +289,7 @@ function readBash(text, pipelines, depth) {
 // The pipelines of a Bash text (see readBash). unreadable is true when the tokenizer cannot read the text.
 export function bashPipelines(text) {
   const pipelines = [];
-  const readable = readBash(text, pipelines, 0);
+  const readable = readBash(text, pipelines, { depth: 0, memo: new Map() });
   return { pipelines, unreadable: !readable };
 }
 
