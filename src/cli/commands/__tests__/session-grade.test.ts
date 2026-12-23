@@ -225,11 +225,11 @@ describe('session graders', () => {
   it('open_tasks reads the task list under its plugin name, its items and the done and advance operations', async () => {
     const list = 'mcp__plugin_oh-my-claudecode_t__task_list';
     writeJsonl(transcriptPath(), [
-      assistantContent(T0, [toolUse('l1', list, { items: [{ content: 'a', status: 'pending' }, { content: 'b', status: 'pending' }] })]),
+      assistantContent(T0, [toolUse('l1', list, { items: [{ content: 'a', status: 'in_progress' }, { content: 'b', status: 'pending' }] })]),
       assistantContent(T1, [toolUse('l2', list, { advance: true })]),
     ]);
     const [open] = runGraders(parseGraders([{ type: 'open_tasks' }]), await readTranscript(transcriptPath()));
-    expect(open).toMatchObject({ passed: false, detail: '2 open items' });
+    expect(open).toMatchObject({ passed: false, detail: '1 open item' });
 
     writeJsonl(transcriptPath(), [
       assistantContent(T0, [toolUse('l1', list, { items: [{ content: 'a', status: 'in_progress' }, { content: 'b', status: 'pending' }] })]),
