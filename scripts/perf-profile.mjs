@@ -15,6 +15,7 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import {
   formatHeapText,
+  maskHeapResult,
   PerformanceInputError,
   planRecipe,
   retainerReport,
@@ -115,14 +116,14 @@ function runHeap(args) {
     checkHeapBudget(positionals, maxMb);
     const sources = positionals.map((path) => () => readFileSync(path, 'utf8'));
     const result = summarizeHeap(sources, { top: values.top === undefined ? 15 : Number(values.top) });
-    return values.json ? result : formatHeapText(result);
+    return values.json ? maskHeapResult(result) : formatHeapText(result);
   }
   // --retainers reads only the last snapshot; the others are not budgeted.
   const last = positionals.at(-1);
   checkHeapBudget([last], maxMb);
   const depth = values.depth === undefined ? undefined : Number(values.depth);
   const result = retainerReport(readFileSync(last, 'utf8'), values.retainers, { depth });
-  return values.json ? result : formatHeapText(result);
+  return values.json ? maskHeapResult(result) : formatHeapText(result);
 }
 
 const COMMANDS = new Map([
