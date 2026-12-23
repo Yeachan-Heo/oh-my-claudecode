@@ -709,12 +709,9 @@ describe.skipIf(!posix)('omc remote', () => {
   it('list shows the live runs of the grants, and revoke stops the runs of one grant', async () => {
     const run = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     try {
-      const dir = join(home, 'remote-runs', 'ops');
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(
-        join(dir, 'slot-0.json'),
-        JSON.stringify({ pid: run.pid, id: 'run-listed', started: new Date().toISOString(), workspace: ws }),
-      );
+      // acquireSlot records the start identity of the pid, as the runner does, so revoke may signal this run.
+      const slot = acquireSlot('ops', { pid: run.pid, id: 'run-listed', started: new Date().toISOString(), workspace: ws });
+      expect(slot).toBe(join(home, 'remote-runs', 'ops', 'slot-0.json'));
       const listed = await captureLog(() => remoteCommand().parseAsync(['list'], { from: 'user' }));
       expect(listed.join('\n')).toContain('run-listed');
       const exited = once(run, 'exit');
