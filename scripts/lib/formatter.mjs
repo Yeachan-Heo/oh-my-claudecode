@@ -412,7 +412,9 @@ async function planFor(entry, file, root, deadline) {
   // manifest's directory, so a nested Composer project uses its own vendor/bin/pint rather than the repository root's.
   const base = context.manifestDir ?? root;
   const relative = context.program === null && (command.startsWith('./') || command.startsWith('../'));
-  const program = relative ? relativeProgram(resolve(base, command)) : context.program ?? command;
+  // On Windows a bare command, such as one a user entry names, is looked up on PATH, so its .CMD or .EXE file is the program run.
+  const onPath = process.platform === 'win32' && !/[\\/]/.test(command) ? findExecutable(command) : null;
+  const program = relative ? relativeProgram(resolve(base, command)) : context.program ?? onPath ?? command;
   const argv = [program];
   for (const arg of args) {
     if (arg === '$RUSTFMT_EDITION_ARGS') {

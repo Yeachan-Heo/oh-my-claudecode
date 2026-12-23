@@ -1,19 +1,22 @@
 /* global process */
 // The one starter for command files on Windows. npm writes a .cmd shim beside every package bin, and gems and other installers
 // write .cmd or .bat files. spawn cannot start those without a shell, so commandInvocation picks how each one runs: a shim that
-// names a JavaScript file from a package's bin field runs through node, and any other .cmd or .bat runs through cmd.exe with
-// every argument quoted. A program of any other kind runs as it is.
-import { existsSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { readRegularFile } from './regular-file.mjs';
+// names a package bin script runs through node (a JavaScript file, or a file without an extension whose first line is a node
+// shebang, as oxfmt and biome ship), and any other .cmd or .bat runs through cmd.exe with every argument quoted. A program of
+// any other kind runs as it is.
+import { Buffer } from 'node:buffer';
+import { closeSync, existsSync, readSync } from 'node:fs';
+import { dirname, extname, join, resolve } from 'node:path';
+import { openRegularFile, readRegularFile } from './regular-file.mjs';
 
 const COMMAND_FILE = /\.(?:cmd|bat)$/i;
 const JAVASCRIPT_FILE = /\.(?:c|m)?js$/i;
+const NODE_SHEBANG = /^#!.*\bnode\b/;
 // npm's shim names its script relative to its own directory: "%~dp0\..\prettier\bin\prettier.cjs" or "%dp0%\node_modules\...".
 const SHIM_TARGET = /"%(?:~dp0|dp0%)\\([^"]+)"/gi;
 // cmd.exe reads these even inside double quotes: a percent sign expands a variable, a bang does when delayed expansion is on
 // (a registry setting), and a double quote ends the argument. A Windows file name cannot hold a double quote, so a path with one
-// is refused as well. A control character is refused because it ends the command line.
+// is refused as well. A line break or a NUL is refused too, since it ends the command line.
 const UNSAFE_FOR_CMD = /[\r\n\0"%!]/;
 
 function isPlainObject(value) {
@@ -44,8 +47,31 @@ function isPackageBin(file) {
   }
 }
 
-// The package bin script a .cmd shim starts, or null. A shim can name other files (node.exe), so every target is tried.
-function binScriptOf(shim) {
+// The first line of a file, read from its head only: a bin script may be a large native executable.
+function firstLineOf(path) {
+  const fd = openRegularFile(path);
+  try {
+    const head = Buffer.alloc(256);
+    const length = readSync(fd, head, 0, head.length, 0);
+    return head.toString('utf8', 0, length).split('\n', 1)[0];
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// A bin script runs through node when its name is JavaScript, or when it has no extension and its first line is a node shebang.
+function isNodeScript(file) {
+  if (JAVASCRIPT_FILE.test(file)) return true;
+  if (extname(file) !== '') return false;
+  try {
+    return NODE_SHEBANG.test(firstLineOf(file));
+  } catch {
+    return false;
+  }
+}
+
+/** The package bin script a .cmd shim starts, or null. A shim can name other files (node.exe), so every target is tried. */
+export function binScriptOf(shim) {
   let text;
   try {
     text = readRegularFile(shim);
@@ -54,7 +80,7 @@ function binScriptOf(shim) {
   }
   for (const match of text.matchAll(SHIM_TARGET)) {
     const file = resolve(dirname(shim), ...match[1].split('\\'));
-    if (JAVASCRIPT_FILE.test(file) && existsSync(file) && isPackageBin(file)) return file;
+    if (existsSync(file) && isPackageBin(file) && isNodeScript(file)) return file;
   }
   return null;
 }

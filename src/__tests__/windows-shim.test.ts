@@ -20,6 +20,7 @@ interface StarterModule {
     args: string[],
     options?: { platform?: NodeJS.Platform; comspec?: string },
   ): Invocation;
+  binScriptOf(shim: string): string | null;
 }
 
 let starter: StarterModule;
@@ -108,15 +109,44 @@ describe('commandInvocation for a .cmd or .bat file on Windows', () => {
   });
 });
 
+// npm's .cmd shim for a node bin, as cmd-shim writes it: the bin script is named with %dp0% relative to the shim.
+function npmShim(binPath: string): string {
+  return [
+    '@ECHO off',
+    'GOTO start',
+    ':find_dp0',
+    'SET dp0=%~dp0',
+    'EXIT /b',
+    ':start',
+    'SETLOCAL',
+    'CALL :find_dp0',
+    '',
+    'IF EXIST "%dp0%\\node.exe" (',
+    '  SET "_prog=%dp0%\\node.exe"',
+    ') ELSE (',
+    '  SET "_prog=node"',
+    '  SET PATHEXT=%PATHEXT:;.JS;=;%',
+    ')',
+    '',
+    `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\${binPath}" %*`,
+    '',
+  ].join('\r\n');
+}
+
 describe('commandInvocation for a package bin shim on Windows', () => {
-  // A package bin's .cmd shim as npm writes it: the script is named relative to the shim.
-  function installBin(dir: string, manifest: Record<string, unknown>): { shim: string; script: string } {
-    const pkg = join(dir, 'node_modules', 'prettier');
-    const script = join(pkg, 'bin', 'prettier.cjs');
-    write(join(pkg, 'package.json'), JSON.stringify(manifest));
-    write(script, "process.exitCode = 0;\n");
-    const shim = join(dir, 'node_modules', '.bin', 'prettier.cmd');
-    write(shim, '@ECHO off\r\n"%~dp0\\..\\prettier\\bin\\prettier.cjs" %*\r\n');
+  // A package bin's shim as npm writes it, beside node_modules/<name>/<file>. The package name is the manifest's name.
+  function installBin(
+    dir: string,
+    manifest: Record<string, unknown>,
+    file = 'bin/prettier.cjs',
+    text = 'process.exitCode = 0;\n',
+  ): { shim: string; script: string } {
+    const name = String(manifest.name);
+    const script = join(dir, 'node_modules', name, file);
+    write(join(dir, 'node_modules', name, 'package.json'), JSON.stringify(manifest));
+    write(script, text);
+    const shim = join(dir, 'node_modules', '.bin', `${name.split('/').at(-1)}.cmd`);
+    write(shim, npmShim(`..\\${name.replaceAll('/', '\\')}\\${file.replaceAll('/', '\\')}`));
     return { shim, script };
   }
 
@@ -147,6 +177,29 @@ describe('commandInvocation for a package bin shim on Windows', () => {
   it('starts a shim whose script is not named by a bin field through cmd.exe', () => {
     const { shim } = installBin(base, { name: 'prettier' });
     expect(starter.commandInvocation(shim, ['a.ts'], { platform: 'win32', comspec: COMSPEC }).file).toBe(COMSPEC);
+  });
+
+  // oxfmt and biome ship their bin without an extension: the first line of the file decides how it runs.
+  it.each([
+    ['oxfmt', 'oxfmt'],
+    ['@biomejs/biome', 'biome'],
+  ])('starts the extensionless bin of %s through node, when its first line is a node shebang', (pkg, bin) => {
+    const { shim, script } = installBin(base, { name: pkg, bin: { [bin]: `./bin/${bin}` } }, `bin/${bin}`, '#!/usr/bin/env node\nprocess.exitCode = 0;\n');
+    expect(starter.commandInvocation(shim, ['format', 'a.ts'], { platform: 'win32', comspec: COMSPEC })).toEqual({
+      file: process.execPath,
+      args: [script, 'format', 'a.ts'],
+      windowsVerbatimArguments: false,
+    });
+  });
+
+  it('starts an extensionless bin whose first line is not a node shebang through cmd.exe', () => {
+    const { shim } = installBin(base, { name: 'oxfmt', bin: { oxfmt: './bin/oxfmt' } }, 'bin/oxfmt', '#!/bin/sh\nexit 0\n');
+    expect(starter.commandInvocation(shim, ['a.ts'], { platform: 'win32', comspec: COMSPEC }).file).toBe(COMSPEC);
+  });
+
+  it('reads the bin script a shim names through binScriptOf', () => {
+    const { shim, script } = installBin(base, { name: 'prettier', bin: { prettier: './bin/prettier.cjs' } });
+    expect(starter.binScriptOf(shim)).toBe(script);
   });
 });
 
