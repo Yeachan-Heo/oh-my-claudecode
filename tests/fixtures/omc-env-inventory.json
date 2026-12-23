@@ -1370,12 +1370,12 @@
       "class": "public"
     },
     {
-      "name": "OMC_ULTRAGOAL_BOUNDARY_REVIEW",
-      "class": "internal"
-    },
-    {
       "name": "OMC_TRUST_PROJECT_TOOLS",
       "class": "public"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_BOUNDARY_REVIEW",
+      "class": "internal"
     },
     {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
