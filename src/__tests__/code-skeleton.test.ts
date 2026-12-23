@@ -134,10 +134,14 @@ describe('code skeleton of a large source file (OMC_READ_SKELETON)', () => {
     expect(codeSkeleton('/work/huge.ts', huge, 'huge.ts')).toBeNull();
   });
 
-  it('does not overflow the stack on a flat array of 200,000 elements', () => {
+  it('does not overflow the stack on a flat array of 200,000 elements and still returns the skeleton', () => {
+    // The body is long enough that the array does not fill the whole file: the share check passes and the tree walk runs.
     const data = `const data = [${Array.from({ length: 200_000 }, () => '0').join(',')}];\n`;
-    const source = `${data}function run(a: number) {\n  a += 1;\n  a += 2;\n  a += 3;\n  a += 4;\n  a += 5;\n  return a;\n}\n`;
-    expect(() => codeSkeleton('/work/data.js', source, 'data.js')).not.toThrow();
+    const body = Array.from({ length: 20_000 }, () => '  a += 1;').join('\n');
+    const source = `${data}function run(a) {\n${body}\n  return a;\n}\n`;
+    const skeleton = codeSkeleton('/work/data.js', source, 'data.js');
+    expect(skeleton).not.toBeNull();
+    expect(skeleton).toContain('function run(a) {');
   });
 
   it('returns null for a file without an elidable body and for an unsupported extension', () => {

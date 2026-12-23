@@ -119,6 +119,14 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
 }
 
 /**
+ * The output tools (output_search, output_fetch) are on with OMC_OUTPUT_INDEX=1, and with the sandbox-run group, whose replies name
+ * them. OMC_DISABLE_TOOLS=output still hides them, by their category. Each registry adds them once, from this function.
+ */
+export function outputToolsEnabled(env: OptInEnv = process.env): boolean {
+  return env.OMC_OUTPUT_INDEX === '1' || isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS);
+}
+
+/**
  * Tools of the custom group: custom_tools_reload and the custom tools loaded by the standalone server. The group is served by
  * the standalone registry only (tool-registry.ts buildAllTools). Only the standalone server configures the custom tool source
  * (standalone-server.ts main), so the in-process server (omc-tools-server.ts) and the SDK aggregate (tools/index.ts) leave it out.

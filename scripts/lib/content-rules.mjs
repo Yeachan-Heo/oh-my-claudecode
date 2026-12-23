@@ -272,17 +272,22 @@ function isFired(session, key) {
  * A deny rule that was not decided (its input was cut, or the call budget ran out) fails closed: the call is refused, since
  * the rule could not check it. The reason keeps the rule text and says why.
  */
-export function preToolContentDecision(session, { toolName, toolInput }) {
+export function preToolContentDecision(session, { toolName, toolInput, bashCommands = [] }) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  const { matches, skipped } = matchRules(session, {
-    on: 'tool-input',
-    toolName,
-    filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
-    text: toolInputText(toolInput),
-  });
+  // The bash programs of a sandbox call are matched as Bash calls with their text, so a rule for the Bash tool applies to them.
+  const calls = [{ toolName, filePath: typeof input.file_path === 'string' ? input.file_path : undefined, text: toolInputText(toolInput) }];
+  for (const command of bashCommands) calls.push({ toolName: 'Bash', filePath: undefined, text: toolInputText({ command }) });
+  const matched = new Set();
+  const skippedRules = new Set();
+  for (const call of calls) {
+    const result = matchRules(session, { on: 'tool-input', ...call });
+    for (const rule of result.matches) matched.add(rule);
+    for (const rule of result.skipped) skippedRules.add(rule);
+  }
+  const matches = [...matched];
   const deny = matches.find((rule) => rule.metadata.action === 'deny');
   if (deny) return { deny: ruleText(deny), remind: null };
-  const undecided = skipped.find((rule) => rule.metadata.action === 'deny');
+  const undecided = [...skippedRules].find((rule) => rule.metadata.action === 'deny');
   if (undecided) {
     return {
       deny: `${ruleText(undecided)}\n\nThe call is refused because this rule could not be checked: the input is over 65536 characters or the rules ran out of their time budget.`,

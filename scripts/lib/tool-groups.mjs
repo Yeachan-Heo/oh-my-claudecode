@@ -50,10 +50,10 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'acp': 'acp',
   'binary': 'binary',
   'sandbox': 'sandbox',
+  'sandbox-run': 'sandbox-run',
   'effect': 'effect',
   'artifact': 'artifact',
   'mem': 'mem',
-  'sandbox-run': 'sandbox-run',
   'custom': 'custom',
   'document': 'document',
 };
@@ -81,10 +81,10 @@ const OPT_IN_GROUPS = [
   'acp',
   'binary',
   'sandbox',
+  'sandbox-run',
   'effect',
   'artifact',
   'mem',
-  'sandbox-run',
   'custom',
   'document',
 ];
