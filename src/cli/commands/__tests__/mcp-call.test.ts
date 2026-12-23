@@ -19,6 +19,12 @@ const ENV_STUB_PATH = fileURLToPath(new URL('../../__tests__/fixtures/stub-mcp-e
 // The ad hoc --stdio value is split on spaces, so it is only exercised when the paths contain none.
 const PLAIN_PATHS = !/\s/.test(`${process.execPath}${STUB_PATH}`);
 
+/** A stdio entry that writes a marker file when it starts, so a test can see whether the server was started. */
+function markerEntry(markerPath: string, extraArgs: string[] = []): { command: string; args: string[] } {
+  const code = `require('node:fs').writeFileSync(${JSON.stringify(markerPath)}, 'started')`;
+  return { command: process.execPath, args: ['-e', code, ...extraArgs] };
+}
+
 interface StubModule {
   createStubServer: () => Server;
 }
@@ -812,6 +818,46 @@ describe('omc mcp servers, tools and call', () => {
       expect(requests).toBe(0);
       expect(String(errorSpy.mock.calls[0]?.[0])).toContain('OMC_MCP_CALL=1');
       expect(logSpy).not.toHaveBeenCalled();
+    });
+
+    it('refuses a server whose name contains cua, in any letter case, and never starts it', async () => {
+      const started = join(root, 'started');
+      writeUserConfig({ 'Qwen-CUA-Driver': markerEntry(started) });
+
+      expect(await run(['call', 'Qwen-CUA-Driver', 'echo', 'text=hi'])).toBe(2);
+
+      expect(existsSync(started)).toBe(false);
+      expect(String(errorSpy.mock.calls[0]?.[0])).toContain('computer-use guard');
+      expect(logSpy).not.toHaveBeenCalled();
+    });
+
+    it('refuses a server under another name whose command or arguments name the cua-driver', async () => {
+      const started = join(root, 'started');
+      writeUserConfig({ ops: markerEntry(started, ['/opt/bin/qwen-cua-driver']) });
+
+      expect(await run(['call', 'ops', 'echo', 'text=hi'])).toBe(2);
+
+      expect(existsSync(started)).toBe(false);
+    });
+
+    it('refuses an ad hoc --stdio cua-driver under any name', async () => {
+      expect(await run(['call', 'scratch', 'echo', 'text=hi', '--stdio', 'qwen-cua-driver mcp'])).toBe(2);
+
+      expect(String(errorSpy.mock.calls[0]?.[0])).toContain('computer-use guard');
+    });
+
+    it('does not refuse a directory on the path that contains cua-driver', async () => {
+      writeUserConfig({ docs: { command: process.execPath, args: [join(root, 'cua-driver-dir', 'missing.mjs')] } });
+
+      expect(await run(['call', 'docs', 'echo', 'text=hi'])).toBe(1);
+    });
+
+    it('still lists the tools of a computer-control server', async () => {
+      writeUserConfig({ 'qwen-cua-driver': STUB_ENTRY });
+
+      expect(await run(['tools', 'qwen-cua-driver', '--json'])).toBe(0);
+
+      expect((loggedJson() as Array<{ name: string }>).map((tool) => tool.name)).toContain('echo');
     });
 
     it('exits 1 when the server has no such tool', async () => {

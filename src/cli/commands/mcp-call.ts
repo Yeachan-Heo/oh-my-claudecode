@@ -24,6 +24,7 @@ import { getClaudeMcpConfigPath } from '../../installer/mcp-registry.js';
 import { isRemoteMcpDisabled } from '../../lib/security-config.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { isComputerDriverEntry, isComputerServer } from '../../../scripts/lib/computer-use.mjs';
 
 /** A usage error: printed as is, the command exits 2 and connects to nothing. */
 class McpUsageError extends Error {}
@@ -535,6 +536,14 @@ function resolveTarget(name: string, options: McpTargetOptions): ServerTarget {
   return configured;
 }
 
+/** omc mcp call never runs the computer-control server: its tools are for an MCP session where the computer-use guard runs. */
+function refuseComputerServer(name: string, entry: ServerEntry): void {
+  if (!isComputerServer(name) && !isComputerDriverEntry(entry.command, entry.args)) return;
+  throw new McpUsageError(
+    `Server ${name} controls the desktop. Use its tools only as MCP tools in a session where the computer-use guard runs; omc mcp call does not run them, and nothing was started`,
+  );
+}
+
 function requireCallSwitch(): void {
   if (process.env.OMC_MCP_CALL !== '1') {
     throw new McpUsageError('Connecting to MCP servers from the shell is off. Set OMC_MCP_CALL=1 to run omc mcp tools or omc mcp call.');
@@ -693,6 +702,7 @@ export async function runMcpCall(name: string, tool: string, pairs: readonly str
     requireCallSwitch();
     const args = buildToolArguments(pairs, options.args);
     target = resolveTarget(name, options);
+    refuseComputerServer(name, target.entry);
     const result = await withClient(target, (client) => client.callTool({ name: tool, arguments: args }));
     printResult(result, options.json);
     return (result as { isError?: boolean }).isError === true ? 1 : 0;

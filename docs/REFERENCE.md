@@ -995,7 +995,7 @@ omc mcp add @owner/server --scope project --yes             # Claude Code projec
 
 ### `omc mcp servers`, `omc mcp tools`, `omc mcp call`
 
-List MCP servers and call their tools from the shell. `tools` and `call` are off unless `OMC_MCP_CALL=1` is set.
+List MCP servers and call their tools from the shell. `tools` and `call` are off unless `OMC_MCP_CALL=1` is set. `call` refuses the computer-control server, a server whose name contains `cua` in any letter case or whose command or argument file name contains `cua-driver` (an ad hoc `--stdio` one included), and starts nothing: its tools run only as MCP tools in a session where the computer-use guard runs. `tools` and `servers` still list it.
 
 ```bash
 omc mcp servers --json
