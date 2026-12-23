@@ -335,7 +335,7 @@ describe('T1 render: a YAML block under a secret key is masked, the text around 
     ['a header whose comment holds a serialized break, and the indented line after it', 'password: |\n  abc\ntoken: | # C:\\new\n  Zmyslone88', ['Zmyslone88'], ['password:', 'token:']],
     ['a YAML block that ends in a JSON line whose header holds a serialized break', 'password: |\n  abc\n{"cfg":"token: >-\\n  Zmyslone88"}', ['abc', 'Zmyslone88'], ['password:', 'token:']],
     ['three YAML blocks in a row, with real line breaks', 'password: |\n  Zmyslone77\ntoken: >-\n  Zmyslone88\nkey: |\n  Zmyslone99', ['Zmyslone77', 'Zmyslone88', 'Zmyslone99'], ['password:', 'token:', 'key:']],
-    ['three YAML blocks in a row, with serialized line breaks', 'token: >-\\n  Zmyslone88\\nkey: |\\n  Zmyslone99\\npassword: |\\n  Zmyslone77', ['Zmyslone77', 'Zmyslone88', 'Zmyslone99'], ['password:', 'token:', 'key:']],
+    ['three YAML blocks in a row, with serialized line breaks', '  token: >-\\n    Zmyslone88\\n  key: |\\n    Zmyslone99\\n  password: |\\n    Zmyslone77', ['Zmyslone77', 'Zmyslone88', 'Zmyslone99'], ['password:', 'token:', 'key:']],
     ['a description block, which is not a secret', 'description: |\n  Plain description text.', [], ['description: |\n  Plain description text.']],
     ['a sentence with the word password and no block', 'Ask the admin for the password, then restart.', [], ['Ask the admin for the password, then restart.']],
     ['a serialized newline inside a real block does not end its line', "secret: |\n  printf 'a\\n'\n  Zmyslone88", ['Zmyslone88', 'printf'], ['secret:']],
