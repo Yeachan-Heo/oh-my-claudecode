@@ -19,7 +19,8 @@ export type ToolPruneQuiet = { ok: true } | { ok: false; message: string };
 
 export type ToolPruneResult = { ok: true; added: string[] } | { ok: false; message: string };
 
-export type ToolPruneRestore = { ok: true; removed: string[] } | { ok: false; message: string };
+/** A refusal names the directory that refused; removed holds the rules already taken out of the directories before it. */
+export type ToolPruneRestore = { ok: true; removed: string[] } | { ok: false; message: string; removed: string[] };
 
 /** Every candidate tool: NotebookEdit, then the MCP candidates with their full names. */
 export const TOOLPRUNE_CANDIDATES: readonly string[];
@@ -38,6 +39,12 @@ export function toolPruneMode(env?: Record<string, string | undefined>): ToolPru
  */
 export function toolPruneProjectKey(directory: string, env?: Record<string, string | undefined>): string;
 
+/** The directory of the session's settings file and state file: the session start directory, not its project root. */
+export function toolPruneSettingsDir(directory: string, env?: Record<string, string | undefined>): string;
+
+/** The directories restore looks in: the settings directory and its project root. */
+export function toolPruneRestoreDirs(directory: string, env?: Record<string, string | undefined>): string[];
+
 export function toolPruneThresholds(env?: Record<string, string | undefined>): ToolPruneThresholds;
 
 /** The statistics written by the PostToolUse verifier; a missing or broken file reads as no sessions. */
@@ -53,7 +60,7 @@ export function quietCheck(
 
 export function applyTools(projectDir: string, tools: readonly string[]): ToolPruneResult;
 
-export function restoreTools(projectDir: string): ToolPruneRestore;
+export function restoreTools(projectDirs: readonly string[]): ToolPruneRestore;
 
 /** SessionStart: the one-line notice when mode apply wrote the proposal, otherwise null. */
 export function applyToolPruneAtSessionStart(

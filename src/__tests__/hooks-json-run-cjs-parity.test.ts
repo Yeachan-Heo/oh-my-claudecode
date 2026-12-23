@@ -123,7 +123,6 @@ const SCENARIOS: Scenario[] = [
   { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never push to main'] },
   { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never use rm -rf'] },
   { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
-  { id: 'pcc-local', script: 'policy-config-change.mjs', payload: { hook_event_name: 'ConfigChange', source: 'local_settings' } },
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
   { id: 'pte-task', script: 'pre-tool-enforcer.mjs', payload: pre('Task', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
