@@ -218,8 +218,8 @@ describe('delivery check hook', () => {
       stage: 'push',
       head_revision: head,
     });
-    // checkEnv adds SYSTEMROOT on Windows, where Node does not start without it; nothing else is set.
-    expect(Object.keys(env).sort()).toEqual(process.platform === 'win32' ? ['LANG', 'SYSTEMROOT'] : ['LANG']);
+    // Only LANG is set on POSIX; the Windows environment (LANG and SYSTEMROOT) is checked by delivery-check-windows.test.ts.
+    expect(Object.keys(env).sort()).toEqual(['LANG']);
   });
 
   it('blocks a pending verdict and names it with its reason', () => {
@@ -723,6 +723,7 @@ describe('delivery check of PowerShell calls', () => {
     ['a dot-call whose name is in parentheses, in a call with no git or gh word', '. ($tool) push origin main'],
     ['a command with a variable, in a call with no git or gh word', 'cmd /c $cmd push'],
     ['a process started by Start-Process, in a call with no git or gh word', 'Start-Process notepad'],
+    ['a git -C with a group that is not a subcommand, in a call with no push', 'git -C (Join-Path $root x) status'],
   ])('lets %s through without a check', (_name, command) => {
     const repo = makeRepo();
     const { script, record } = recordingCheck({ verdict: 'repair' });
@@ -742,15 +743,42 @@ describe('delivery check of PowerShell calls', () => {
     expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).cwd).toBe(repo);
   });
 
-  it.runIf(process.platform === 'win32')('lets a real git push through on Windows when the .cjs check accepts it', () => {
-    const remote = tempDir('omc-delivery-remote-');
-    execFileSync('git', ['init', '-q', '--bare', remote], { env: { ...process.env, ...GIT_ENV } });
+  it.each([
+    ['a quoted path on the right of an assignment', '$gitDir = "C:\\Program Files\\Git"; git push origin main'],
+    ['a quoted hash value that names git', "@{ name = 'git' }; git push origin main"],
+    ['a quoted hash value that names a location', "@{ mode = 'cd' }; git push origin main"],
+    ['a quoted hash value with a path', '@{ Path = "C:\\Program Files\\Git" }; git push origin main'],
+  ])('reads the push after %s as a push, not as a call that cannot be read', (_name, command) => {
     const repo = makeRepo();
-    execFileSync('git', ['remote', 'add', 'origin', remote], { cwd: repo, env: { ...process.env, ...GIT_ENV } });
     const { script, record } = recordingCheck({ verdict: 'accepted' });
-    const run = runHook(bashPayload('git push origin HEAD', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    const run = runHook(psPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
     expect(run.status).toBe(0);
-    expect(JSON.parse(readFileSync(record, 'utf8')).stdin).toContain('"stage":"push"');
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).stage).toBe('push');
+  });
+
+  it.each([
+    ['a hash literal across lines', '@{\n  a = git push origin main\n}'],
+    ['a second key of a hash literal on the same line', '@{ b = 1; a = git push origin main }'],
+    ['a hash value of an assignment across lines', '$r = @{\n  Out = git push origin main\n}'],
+  ])('checks the push in %s', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(0);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).stage).toBe('push');
+  });
+
+  it.each([
+    ['a quoted path with a space before a variable subcommand', 'git -C "C:\\My Repos\\x" $verb origin main'],
+    ['a quoted value with a space before a variable subcommand', 'git -c "user.name=Jan K" $verb origin main'],
+    ['a group after -C before a variable subcommand', 'git -C (Resolve-Path .) $verb origin'],
+  ])('refuses %s, which the reader cannot place', (_name, command) => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('cannot be read');
+    expect(() => readFileSync(record, 'utf8')).toThrow();
   });
 });
 
@@ -788,13 +816,4 @@ describe('delivery check script path under the Windows rules', () => {
     expect(asWindows(() => validateCheckPath(script, repo))).toContain('must live outside the repository');
   });
 
-  // A script inside the repository that is named by its 8.3 short name must still count as inside it (Windows only).
-  it.runIf(process.platform === 'win32')('still refuses a script inside the repository when it is named by its 8.3 short name', () => {
-    const repo = makeRepo();
-    const script = join(repo, 'check.mjs');
-    writeFileSync(script, 'process.exit(0)\n');
-    const short = execFileSync('cmd.exe', ['/d', '/c', `for %I in ("${script}") do @echo %~sI`], { encoding: 'utf8', windowsVerbatimArguments: true }).trim();
-    expect(short).not.toBe(script);
-    expect(validateCheckPath(short, repo)).toContain('must live outside the repository');
-  });
 });

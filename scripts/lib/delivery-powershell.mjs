@@ -90,8 +90,25 @@ const GIT_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree']);
 // flag is then the word that may name the command.
 function skipFlags(words, at, valueFlags) {
   let i = at;
-  while (i < words.length && words[i].startsWith('-') && !EXPRESSION_CHAR.test(words[i])) i += valueFlags.has(words[i]) ? 2 : 1;
+  while (i < words.length && words[i].startsWith('-') && !EXPRESSION_CHAR.test(words[i])) {
+    i = valueFlags.has(words[i]) ? valueEnd(words, i + 1) : i + 1;
+  }
   return i;
+}
+
+// The index after the value of a flag whose value starts at from: one word, or a group such as (Resolve-Path .) that runs to its
+// closing parenthesis, which may span several words.
+function valueEnd(words, from) {
+  if (!words[from]?.startsWith('(')) return from + 1;
+  let depth = 0;
+  for (let i = from; i < words.length; i += 1) {
+    for (const ch of words[i]) {
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+    }
+    if (depth <= 0) return i + 1;
+  }
+  return words.length;
 }
 
 // Whether a git or gh call of flat has an expression where its program name or subcommand is: git's subcommand after its flags, or
@@ -112,9 +129,35 @@ function assembledName(flat) {
   return false;
 }
 
+// The text with backticks and quotes removed, and the spaces inside a quoted string held as one character, so a quoted argument such as
+// "C:\My Repos\x" is one word when the text is split on spaces. A newline ends a quoted string here, so a stray quote in a comment
+// changes the spaces of its own line only.
+function flatten(command) {
+  let flat = '';
+  let quote = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (ch === '`' && quote !== "'") {
+      // An escaped character is text: an escaped quote neither opens nor closes a quoted string. A backtick in a single-quoted string is text.
+      if (i + 1 < command.length) flat += command[i + 1];
+      i += 1;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (ch === '\n') {
+        quote = null;
+        flat += ch;
+      } else flat += ch === ' ' || ch === '\t' ? '\u0001' : ch;
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else flat += ch;
+  }
+  return flat;
+}
+
 // git or gh passes when it has no push or send-pack (git) or merge (gh) word, unless a name or subcommand is assembled from an expression.
 function mayDeliver(command) {
-  const flat = command.replace(/[`"']/g, '');
+  const flat = flatten(command);
   const git = SIEVE_GIT.test(flat);
   const gh = SIEVE_GH.test(flat);
   if (!git && !gh) return false;
@@ -190,6 +233,8 @@ function readCommands(command, depth0) {
   let word = null;
   let opener = null;
   let depth = depth0;
+  // The open ( and { and @{ (hash) blocks, innermost last: a ; or a new line inside a hash literal starts a key and its value.
+  const blocks = [];
   let redirect = false;
   let why = '';
   const fail = (reason) => {
@@ -206,10 +251,12 @@ function readCommands(command, depth0) {
     // group: a ( opens right after this command, so its last word takes a group as its argument (Invoke-Expression ("git push")).
     if (words.length > 0) commands.push({ words, opener, depth, group: next === '(' });
     words = [];
-    opener = next;
+    opener = next === ';' && blocks[blocks.length - 1] === 'hash' ? '{' : next;
   };
-  const addText = (text, literal) => {
-    if (word === null) word = { text: '', literal: true };
+  const addText = (text, literal, quoted = false) => {
+    if (word === null) word = { text: '', literal: true, quotes: [] };
+    // quotes: the index in the word text where each quoted text starts.
+    if (quoted) word.quotes.push(word.text.length);
     word.text += text;
     word.literal = word.literal && literal;
   };
@@ -221,14 +268,14 @@ function readCommands(command, depth0) {
   for (const seg of tokenizePowerShell(command)) {
     if (seg.kind === 'comment') continue;
     if (!seg.closed) fail('a string or here-string that is not closed');
-    if (seg.kind === 'single') addText(seg.text.slice(1, -1).replace(/''/g, "'"), true);
+    if (seg.kind === 'single') addText(seg.text.slice(1, -1).replace(/''/g, "'"), true, true);
     else if (seg.kind === 'double') {
       const inner = seg.text.slice(1, -1);
-      addText(inner, !/[$`]/.test(inner));
+      addText(inner, !/[$`]/.test(inner), true);
       nested(seg.text);
-    } else if (seg.kind === 'here-single') addText(seg.text, false);
+    } else if (seg.kind === 'here-single') addText(seg.text, false, true);
     else if (seg.kind === 'here-double') {
-      addText(seg.text, false);
+      addText(seg.text, false, true);
       nested(seg.text);
     }
     if (seg.kind !== 'code') continue;
@@ -269,9 +316,11 @@ function readCommands(command, depth0) {
       } else if (SEPARATORS.has(ch)) endCommand(ch);
       else if (OPENERS.has(ch)) {
         endCommand(ch);
+        blocks.push(ch === '{' && text[i - 1] === '@' ? 'hash' : ch);
         depth += 1;
       } else if (CLOSERS.has(ch)) {
         endCommand(ch);
+        blocks.pop();
         depth = Math.max(0, depth - 1);
       } else addText(ch, LITERAL_CHAR.test(ch));
     }
@@ -285,17 +334,32 @@ function readCommands(command, depth0) {
 // key is followed by = and the value is a command, as the right side of an assignment is.
 function assignedRight(words, opener) {
   const [head, ...args] = words;
-  if (head.literal) return opener === '{' && args[0]?.text === '=' ? args.slice(1) : null;
+  if (head.literal) return opener === '{' && args[0]?.text === '=' ? unlessQuoted(args[1], args.slice(1)) : null;
   const eq = head.text.indexOf('=');
   if (eq !== -1) {
     // $name=value (no space): the value follows the =.
     const rest = head.text.slice(eq + 1);
-    return [...(rest === '' ? [] : [{ text: rest, literal: isLiteral(rest) }]), ...args];
+    if (rest === '') return unlessQuoted(args[0], args);
+    if (startsQuoted(head, eq + 1)) return [];
+    return [{ text: rest, literal: isLiteral(rest) }, ...args];
   }
   const at = args.findIndex((word) => ASSIGN_OP.test(word.text));
   if (at === -1) return null;
   const rest = args[at].text.replace(ASSIGN_OP, '');
-  return [...(rest === '' ? [] : [{ text: rest, literal: isLiteral(rest) }]), ...args.slice(at + 1)];
+  if (rest === '') return unlessQuoted(args[at + 1], args.slice(at + 1));
+  if (startsQuoted(args[at], args[at].text.length - rest.length)) return [];
+  return [{ text: rest, literal: isLiteral(rest) }, ...args.slice(at + 1)];
+}
+
+// Whether the word has a quoted text that starts at index i of its text.
+function startsQuoted(word, i) {
+  return word.quotes?.includes(i) === true;
+}
+
+// A right side whose first word is a quoted text is a value, as $s = 'sh' and $p = "C:\Program Files\Git" are: nothing on it is read.
+// A quoted part inside a call name (g"it" push) is not a value: the call is read.
+function unlessQuoted(first, right) {
+  return first && startsQuoted(first, 0) ? [] : right;
 }
 
 // The directory a literal path names, from base; null when the path is not literal or base is unknown.

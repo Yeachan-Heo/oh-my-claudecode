@@ -74,6 +74,14 @@ function runHook(input: object, cwd: string, env: Record<string, string>): HookR
   return { status: result.status, stderr: result.stderr };
 }
 
+const bashPayload = (command: string, cwd: string) => ({
+  hook_event_name: 'PreToolUse',
+  tool_name: 'Bash',
+  tool_input: { command },
+  cwd,
+  session_id: 'delivery-test',
+});
+
 const psPayload = (command: string, cwd: string) => ({
   hook_event_name: 'PreToolUse',
   tool_name: 'PowerShell',
@@ -139,6 +147,33 @@ describe.skipIf(process.platform !== 'win32')('delivery check on Windows', () =>
       const run = runHook(psPayload(`git -C '${repo}' push origin main`, elsewhere), elsewhere, { OMC_DELIVERY_CHECK_COMMAND: script });
       expect(run.status).toBe(0);
       expect(sentTo(record).cwd).toBe(resolve(repo));
+    });
+  });
+
+  describe('Bash calls through the real hook', () => {
+    it('lets a real git push through when the .cjs check accepts it', () => {
+      const remote = tempDir('omc-delivery-remote-');
+      execFileSync('git', ['init', '-q', '--bare', remote], { env: { ...process.env, ...GIT_ENV } });
+      const repo = makeRepo();
+      execFileSync('git', ['remote', 'add', 'origin', remote], { cwd: repo, env: { ...process.env, ...GIT_ENV } });
+      const { script, record } = recordingCheck({ verdict: 'accepted' });
+      const run = runHook(bashPayload('git push origin HEAD', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+      expect(run.status).toBe(0);
+      expect(sentTo(record)).toMatchObject({ stage: 'push', cwd: resolve(repo) });
+    });
+
+    it('gives the check script LANG and SYSTEMROOT, and not the environment of the hook', () => {
+      const repo = makeRepo();
+      const { script, record } = recordingCheck({ verdict: 'accepted' });
+      const run = runHook(bashPayload('git push origin main', repo), repo, {
+        OMC_DELIVERY_CHECK_COMMAND: script,
+        DELIVERY_TEST_SECRET: 'not for the check',
+      });
+      expect(run.status).toBe(0);
+      const { env } = JSON.parse(readFileSync(record, 'utf8'));
+      expect(env.LANG).toBe('C');
+      expect(env.SYSTEMROOT).toBe(process.env.SYSTEMROOT);
+      expect(env).not.toHaveProperty('DELIVERY_TEST_SECRET');
     });
   });
 
