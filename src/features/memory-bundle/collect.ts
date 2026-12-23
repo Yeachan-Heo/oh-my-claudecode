@@ -6,8 +6,8 @@
  * from its masked text, so the same element has the same id on every device and in every import.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
@@ -184,6 +184,10 @@ function skillIdOf(location: string): string {
   return id === plain ? id : `${id}-${sha256(location).slice(0, 12)}`;
 }
 
+/** The note for a symbolic link that is skipped: its content is not read, and the skills an earlier bundle sent from it are kept. */
+const LINK_SKIPPED =
+  'symbolic link: its content is not read; skills an earlier bundle sent from it are kept, except one whose file is gone from an existing target';
+
 /**
  * The skill files the learner finds under the project root: `.md` files at any depth of the skill folders, read as the learner reads them.
  * A symbolic link named like a skill, or whose target is not a regular file (a folder, a broken or looping link), is not followed; it is added to
@@ -196,7 +200,7 @@ function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: 
     const root = join(projectRoot, rel);
     // A skill folder that is itself a symbolic link is left out whole: its files are not the project's, and the import refuses to write there.
     if (leftOut.includes(rel)) {
-      skipped.push(`${root}: symbolic link`);
+      skipped.push(`${root}: ${LINK_SKIPPED}`);
       continue;
     }
     const walk = (dir: string, depth: number): void => {
@@ -205,7 +209,7 @@ function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: 
       for (const entry of entries) {
         const path = join(dir, entry.name);
         if (entry.isSymbolicLink()) {
-          if (entry.name.endsWith('.md') || !isRegularFile(path)) skipped.push(`${path}: symbolic link`);
+          if (entry.name.endsWith('.md') || !isRegularFile(path)) skipped.push(`${path}: ${LINK_SKIPPED}`);
         } else if (entry.isDirectory()) {
           walk(path, depth + 1);
         } else if (entry.isFile() && entry.name.endsWith('.md')) {
@@ -305,8 +309,9 @@ export async function collectElements(projectRoot: string, options: CollectOptio
 /**
  * The skills of an earlier bundle that sit under a symbolic link now, on the way from the project root to the skill file. They stay in the
  * bundle as they were, so the write does not delete them from the folder; the import of the bundle still leaves them out with a warning.
- * While a link's target exists, a skill whose file is gone from it leaves the bundle; a broken or looping link keeps all of them. The earlier
- * bundle is read only while a skill folder holds a link, and a concept that cannot be read is skipped with a warning naming its path.
+ * While a link's target exists, a skill whose file is gone from it leaves the bundle. A link that is broken or loops keeps all of them; for a
+ * link to a skill file, broken means its target's folder is gone. The earlier bundle is read only while a skill folder holds a link, and a
+ * concept that cannot be read is skipped with a warning naming its path.
  */
 function carriedSkillsOf(projectRoot: string, previous: Map<string, string> | undefined, skipped: string[]): BundleElement[] {
   if (previous === undefined || !hasSkillLink(projectRoot)) return [];
@@ -323,25 +328,45 @@ function carriedSkillsOf(projectRoot: string, previous: Map<string, string> | un
     for (const element of elements) {
       const location = element.meta.location;
       if (element.kind !== 'skill' || typeof location !== 'string') continue;
+      const file = join(projectRoot, location);
       const links = linksOnWayOf(projectRoot, location);
-      if (links.length > 0 && (existsSync(join(projectRoot, location)) || links.some((link) => !existsSync(link)))) carried.push(element);
+      if (links.length > 0 && (existsSync(file) || links.some((link) => isBrokenLink(link, file)))) carried.push(element);
     }
   }
   return carried;
 }
 
-/** The symbolic links on the way from the project root to a skill location: the skill folder, then the folders between it and the file. */
+/**
+ * The symbolic links on the way from the project root to a skill location: the skill folder, the folders between it and the file, then the
+ * file itself when it is a link.
+ */
 function linksOnWayOf(projectRoot: string, location: string): string[] {
   const root = SKILL_ROOTS.find((candidate) => location.startsWith(`${candidate}/`));
   if (root === undefined) return [];
   const links: string[] = [];
   let current = join(projectRoot, root);
   if (lstatOrNull(current)?.isSymbolicLink()) links.push(current);
-  for (const folder of location.slice(root.length + 1).split('/').slice(0, -1)) {
-    current = join(current, folder);
+  for (const segment of location.slice(root.length + 1).split('/')) {
+    current = join(current, segment);
     if (lstatOrNull(current)?.isSymbolicLink()) links.push(current);
   }
   return links;
+}
+
+/**
+ * Whether a link on the way to a skill file is broken, so the skills behind it stay in the bundle. A folder link is broken when its target is
+ * gone. A link to the skill file itself is broken when the folder of its target is gone or when it loops; a file gone from an existing folder
+ * is not a broken link, so its skill leaves the bundle.
+ */
+function isBrokenLink(link: string, file: string): boolean {
+  if (link !== file) return !existsSync(link);
+  try {
+    realpathSync(link);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return true;
+    return !existsSync(dirname(resolve(dirname(link), readlinkSync(link))));
+  }
 }
 
 /** Whether a symbolic link stands in a skill folder now: a skill folder itself, or a link at any depth the learner searches. */

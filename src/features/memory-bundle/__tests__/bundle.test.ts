@@ -471,6 +471,55 @@ describe('omc memory export, lint and import', () => {
     expect(linked()).toEqual(['skills/agents--skills--lint.md']);
   });
 
+  it.skipIf(process.platform === 'win32')('keeps a skill an earlier export wrote from a skill file that is now a symbolic link, while its target file exists', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.agents', 'skills', 'lint.md'), '# lint\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const outside = tempDir('omc-bundle-file-link-');
+    writeText(join(outside, 'lint.md'), '# lint\n');
+    rmSync(join(src, '.agents', 'skills', 'lint.md'));
+    symlinkSync(join(outside, 'lint.md'), join(src, '.agents', 'skills', 'lint.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(errored.join('\n')).toContain('lint.md: symbolic link: its content is not read');
+    expect(readBundleDir(bundle).get('skills/agents--skills--lint.md')?.endsWith('\n---\n# lint\n')).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('drops a skill whose file is gone from the folder of a skill file link', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.agents', 'skills', 'lint.md'), '# lint\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const outside = tempDir('omc-bundle-file-link-gone-');
+    writeText(join(outside, 'lint.md'), '# lint\n');
+    rmSync(join(src, '.agents', 'skills', 'lint.md'));
+    symlinkSync(join(outside, 'lint.md'), join(src, '.agents', 'skills', 'lint.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    rmSync(join(outside, 'lint.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(readBundleDir(bundle).has('skills/agents--skills--lint.md')).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the skill of a skill file link whose target folder is gone, and the skill of a link that loops', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.agents', 'skills', 'lint.md'), '# lint\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const outside = tempDir('omc-bundle-file-link-broken-');
+    writeText(join(outside, 'lint.md'), '# lint\n');
+    rmSync(join(src, '.agents', 'skills', 'lint.md'));
+    symlinkSync(join(outside, 'lint.md'), join(src, '.agents', 'skills', 'lint.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    rmSync(outside, { recursive: true });
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(readBundleDir(bundle).get('skills/agents--skills--lint.md')?.endsWith('\n---\n# lint\n')).toBe(true);
+
+    rmSync(join(src, '.agents', 'skills', 'lint.md'));
+    symlinkSync('lint.md', join(src, '.agents', 'skills', 'lint.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(readBundleDir(bundle).get('skills/agents--skills--lint.md')?.endsWith('\n---\n# lint\n')).toBe(true);
+  });
+
   it.skipIf(process.platform === 'win32')('exports past an unreadable skill of the earlier bundle, with or without a linked skill folder, and names its path', async () => {
     await fixtureProject(src);
     const bundle = join(target, 'B');

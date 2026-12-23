@@ -557,6 +557,25 @@ describe('omc memory sync', () => {
     expect(errored.join('\n')).toContain('symbolic link');
   });
 
+  it.skipIf(process.platform === 'win32')('keeps a skill a device pushed from a skill file that is now a symbolic link, while its target file exists', async () => {
+    const a = tempDir('omc-sync-push-leaf-a-');
+    const outside = tempDir('omc-sync-push-leaf-outside-');
+    writeText(join(outside, 'lint.md'), 'lint v1\n');
+    writeText(join(a, '.agents', 'skills', 'lint.md'), 'lint v1\n');
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    const [deviceId] = readdirSync(shared).filter((name) => !name.startsWith('.'));
+    const pushed = join(shared, deviceId, 'skills', 'agents--skills--lint.md');
+    const before = readFileSync(pushed, 'utf8');
+    expect(before.endsWith('\n---\nlint v1\n')).toBe(true);
+
+    rmSync(join(a, '.agents', 'skills', 'lint.md'));
+    symlinkSync(join(outside, 'lint.md'), join(a, '.agents', 'skills', 'lint.md'));
+    errored.length = 0;
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(readFileSync(pushed, 'utf8')).toBe(before);
+    expect(errored.join('\n')).toContain('lint.md: symbolic link: its content is not read');
+  });
+
   it.skipIf(process.platform === 'win32')('pushes past an unreadable skill in the device folder, and reads that folder only while a skill folder holds a link', async () => {
     const a = tempDir('omc-sync-unreadable-a-');
     const outside = tempDir('omc-sync-unreadable-outside-');
