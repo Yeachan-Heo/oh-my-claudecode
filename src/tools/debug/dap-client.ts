@@ -433,7 +433,6 @@ export async function spawnDapClient(spec: DapSpawnSpec, options: DapClientOptio
   return new DapClient(spec.name, child.stdout, child.stdin, child, null, options);
 }
 
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
 /**
  * How to start an adapter command. Windows cannot start a `.cmd` or `.bat` file without a shell, so those go through
  * cmd.exe with every value quoted for it; other commands start directly.
@@ -461,12 +460,7 @@ function quoteAdapterValue(value: string): string {
   return quoteForCmd(value);
 }
 
-||||||| merged common ancestors
-=======
-/** Starts the adapter process. Call waitForSpawn on it in the same synchronous step, so a failed start has a listener. */
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
 function startChild(command: string, args: string[], cwd: string): ChildProcess {
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
   const invocation = adapterInvocation(command, args);
   const child = spawn(invocation.command, invocation.args, {
     cwd,
@@ -482,14 +476,6 @@ function startChild(command: string, args: string[], cwd: string): ChildProcess 
   // the original spawn error, so a one-shot listener would leave the spawn error unhandled.
   child.on('error', () => undefined);
   return child;
-||||||| merged common ancestors
-  const child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-  // A spawn that fails emits 'error' on the next tick. Until a DapClient takes the child over, nothing else listens, and an
-  // unlistened 'error' event is thrown out of the process. connectWithRetry reports the failure from the missing pid.
-  child.once('error', () => undefined);
-  return child;
-=======
-  return spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 }
 
 /**
@@ -505,11 +491,6 @@ function waitForSpawn(child: ChildProcess, name: string): Promise<void> {
     });
   });
 }
-
-/** Stops a started adapter. A child that never started has no process to signal. */
-function stopChild(child: ChildProcess): void {
-  if (child.pid !== undefined) child.kill();
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
 }
 
 async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<DapClient> {
@@ -522,15 +503,9 @@ async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<
     const socket = await connectWithRetry(() => connect({ host: '127.0.0.1', port }), child, spec.name);
     return new DapClient(spec.name, socket, socket, child, null, options, startup.stop());
   } catch (error) {
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
     startup.stop();
     destroyChildPipes(child);
     await stopChildProcess(child);
-||||||| merged common ancestors
-    child.kill();
-=======
-    stopChild(child);
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     throw error;
   }
 }
@@ -542,17 +517,12 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
   let child: ChildProcess | undefined;
   let startup: ReturnType<typeof drainStartupPipes> | undefined;
   try {
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
     child = startChild(spec.command, args, spec.cwd);
     startup = drainStartupPipes(child);
-||||||| merged common ancestors
-=======
     await waitForSpawn(child, spec.name);
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     const socket = await connectWithRetry(() => connect({ path: socketPath }), child, spec.name);
     return new DapClient(spec.name, socket, socket, child, dir, options, startup.stop());
   } catch (error) {
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
     try {
       startup?.stop();
       if (child) {
@@ -564,13 +534,6 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-||||||| merged common ancestors
-    child.kill();
-    rmSync(dir, { recursive: true, force: true });
-=======
-    stopChild(child);
-    rmSync(dir, { recursive: true, force: true });
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     throw error;
   }
 }

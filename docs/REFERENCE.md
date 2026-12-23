@@ -16,19 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-- [Skills (156 Total)](#skills-156-total)
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-- [Skills (122 Total)](#skills-122-total)
-||||||||| 60fd103643
-- [Skills (115 Total)](#skills-115-total)
-=========
-- [Skills (119 Total)](#skills-119-total)
->>>>>>>>> Temporary merge branch 2
-=======
-- [Skills (129 Total)](#skills-129-total)
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
+- [Skills (159 Total)](#skills-159-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -199,13 +187,10 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TEAM_TASK_LEASE_MS` | _(unset: 15 min)_ | Team task claim lease length in milliseconds (claim, renewal, recovery adoption). Non-positive or non-numeric values use 15 min; values above 4 h are capped at 4 h. See [Team Task Claim Lease Length](FEATURES.md#team-task-claim-lease-length). |
 | `OMC_TEAM_PHASE_STRICT_FAILURES` | _(unset)_ | Set to `1` to use the strict failure rules in `inferPhase` (`src/team/phase-controller.ts`): a `permanentlyFailed` task never has retries left, and the team is `failed` once nothing is pending or in progress and no explicitly failed task has retries left, even when some tasks completed. Unset keeps the default rules. |
 | `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` | _(unset)_ | Retired: the agent-spawn preflight context gate was removed, so the variable has no effect. Setting it prints one notice per session at SessionStart. Use `OMC_CONTEXT_GUARD_THRESHOLD` with `context-guard-stop.mjs` instead (see [HOOKS.md](HOOKS.md#pretooluse)). |
-<<<<<<< 1e132f1edb7a2fc4b63e7da80b45c06c509750e2
 | `OMC_KNOWLEDGE_GATES` | _(unset)_ | Set to `1` to add a completion criterion when a workflow starts on knowledge work (work context `knowledge` with medium or high confidence, see `omc km`). The keyword hook then adds an `[OMC CONTEXT: knowledge]` block with one criterion line for the first resolved workflow that has one (`ralplan`, `autopilot`, `ralph` or `ultragoal`; review workflows get none); `dev` work and prompts without a workflow keyword get nothing. The keyword hook in `scripts/` and the standalone hook in `templates/hooks/` (installed without the plugin) read the same switch. |
-=======
 | `OMC_KEEP_AWAKE` | _(unset)_ | Set to `1` to keep the computer awake while a session works. Each tool use and prompt extends the session lease to 900 s. The Stop hook shortens it to 300 s (`STOP_GRACE_SEC` in `scripts/lib/keep-awake.mjs`), so the computer may sleep about 300 s after a turn ends; the next tool use or prompt extends it again. When the Stop payload lists background work (`background_tasks` or `session_crons` is non-empty), the Stop hook keeps the 900 s lease instead. A host whose Stop payload carries neither field gives OMC no such signal, so background work there does not keep the computer awake after a Stop. Background work that runs longer than the lease does not keep the computer awake, unless a tool call runs in the meantime. The session end releases the lease. This works only when OMC is installed as a plugin: a standalone install (`templates/hooks`) runs none of these hooks, so the variable does nothing there and prints nothing. A detached holder runs one OS inhibitor (`caffeinate` on macOS, `systemd-inhibit` on Linux, PowerShell on Windows) while any lease is live; the holder runs in the keep-awake state directory, not in the directory the session started in. Lease files that ended more than an hour ago are removed when the holder checks them. If the inhibitor program is missing, one `systemMessage` says so. If the inhibitor exits or fails while a lease is live, the holder ends, one `systemMessage` says so, and OMC starts a new holder only after 10 minutes. Warning: with the screen locked the session keeps running, and on Linux manual suspend is blocked too. |
 | `OMC_KEEP_AWAKE_TTL_SEC` | `900` | Lease length in seconds used with `OMC_KEEP_AWAKE=1` when it is longer than 900, for tools that run more than 15 minutes without a hook. Values that are not positive numbers are ignored. |
 | `OMC_KEEP_AWAKE_POLL_MS` | `5000` | How often the holder checks the leases, in milliseconds. Positive integers only; other values use the default. |
->>>>>>> 1f7ecbfbb027f80015d2e7dacb699a3626b170bf
 | `OMC_AGENT_EXTRA_DISALLOWED_TOOLS` | _(unset)_ | Comma-separated tool names or patterns appended to every agent's `disallowedTools` list, for example `mcp__server__*`; the value `desktop` expands to the eight desktop-app patterns. Unset or empty changes nothing. Reaches the SDK agent definitions and the legacy `~/.claude/agents/` copy, not agent files that Claude Code reads from the plugin; the bundled agent files already list the desktop patterns themselves. See [Extra disallowed tools](#extra-disallowed-tools-omc_agent_extra_disallowed_tools). |
 
 #### Headless factory and AFK settings
@@ -1248,19 +1233,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-## Skills (156 Total)
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-## Skills (122 Total)
-||||||||| 60fd103643
-## Skills (115 Total)
-=========
-## Skills (119 Total)
->>>>>>>>> Temporary merge branch 2
-=======
-## Skills (129 Total)
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
+## Skills (159 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1339,22 +1312,8 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `hook-author`             | Write and debug Claude Code hooks; probe a hook on a sample event                | `/oh-my-claudecode:hook-author`             |
 | `how`                     | Two-pass subsystem walkthrough: explore, then explain with file:line citations | `/oh-my-claudecode:how`                     |
 | `hud`                     | Configure HUD/statusline                                                        | `/oh-my-claudecode:hud`                     |
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-| `integration-branch`      | Rebuild one local integration branch from ordered source branches (opt-in)      | `/oh-my-claudecode:integration-branch`      |
-||||||||| 60fd103643
-=========
-=======
-| `integration-branch`      | Rebuild one local integration branch from ordered source branches (opt-in)      | `/oh-my-claudecode:integration-branch`      |
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
 | `import-session`          | Import a Codex or Claude transcript as a redacted context document, then read it in ranges | `/oh-my-claudecode:import-session`          |
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
 | `integration-branch`      | Rebuild one local integration branch from ordered source branches (opt-in)      | `/oh-my-claudecode:integration-branch`      |
-||||||| merged common ancestors
->>>>>>>>> Temporary merge branch 2
-=======
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
 | `intent`                  | Internal requirements intake for non-engineer contributors                      | `/oh-my-claudecode:intent`                  |
 | `interrogate`             | Adversarial three-reviewer panel over a diff or design; run-proven findings, severity-merged verdict | `/oh-my-claudecode:interrogate`             |
 | `in-your-own-words`       | Play back the goal, problem, and success check before work starts              | `/oh-my-claudecode:in-your-own-words`       |
@@ -1382,13 +1341,9 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `plan-attest`             | Show, clear or attest the approved text of a plan file; the hash is a local record, not approval | `/oh-my-claudecode:plan-attest`             |
 | `plan-clusters`           | Cluster the open issue or PR backlog into plan masters; drafts locally, writes after approval | `/oh-my-claudecode:plan-clusters`           |
 | `pr`                      | PR body assembly from OMC's paper trail: smallest visual, verify evidence, ADR-test reversibility | `/oh-my-claudecode:pr` |
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
 | `omc-teams`               | Retired in 5.0.0; stub points to `team`                                        | `/oh-my-claudecode:omc-teams`               |
-||||||| merged common ancestors
-=======
 | `api-debug`               | Diagnose an HTTP or GraphQL API failure layer by layer; manual only, tokens from the environment | `/oh-my-claudecode:api-debug`               |
 | `attach-debugger`         | Attach a debugger to a Node or Python process for a live probe; manual only | `/oh-my-claudecode:attach-debugger`         |
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
 | `perf-diagnosis`          | Plan a local profiler run and read back Speedscope or V8 CPU profiles; manual only | `/oh-my-claudecode:perf-diagnosis`          |
 | `pr-program`              | Reconcile a PR program across repositories: material changes only, read-only on GitHub, monitor with `/loop` | `/oh-my-claudecode:pr-program` |
 | `personal-mode`            | Draft a cross-project user behavior profile from recent transcripts            | `/oh-my-claudecode:personal-mode`           |

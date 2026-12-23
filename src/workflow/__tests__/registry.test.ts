@@ -83,39 +83,11 @@ describe('workflow registry — risk classes and gate policy', () => {
 });
 
 describe('workflow registry — aliases and classification', () => {
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-  it('classifies all 156 installed skills and 22 installed commands exactly once', () => {
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-  it('classifies all 122 installed skills and 22 installed commands exactly once', () => {
-||||||||| 60fd103643
-  it('classifies all 115 installed skills and 22 installed commands exactly once', () => {
-=========
-  it('classifies all 119 installed skills and 22 installed commands exactly once', () => {
->>>>>>>>> Temporary merge branch 2
-=======
-  it('classifies all 129 installed skills and 22 installed commands exactly once', () => {
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
+  it('classifies all 159 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-    // execute/review/research and graph ship as real skill directories; 156 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + healthcheck + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot.
-    expect(skills).toHaveLength(156);
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-    // execute/review/research and graph ship as real skill directories; 122 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + blocked-page-recovery + browser + curate-skills + eval-integrity + integration-branch + moonshot + perf-diagnosis.
-    expect(skills).toHaveLength(122);
-||||||||| 60fd103643
-    // execute/review/research and graph ship as real skill directories; 115 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard.
-    expect(skills).toHaveLength(115);
-=========
-    // execute/review/research and graph ship as real skill directories; 119 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + aside + import-session + session-audit + ui-design-qa.
-    expect(skills).toHaveLength(119);
->>>>>>>>> Temporary merge branch 2
-=======
-    // execute/review/research and graph ship as real skill directories; 129 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + blocked-page-recovery + browser + curate-skills + eval-integrity + integration-branch + moonshot + perf-diagnosis, api-debug, attach-debugger, visual-qa, aside, import-session, session-audit, ui-design-qa.
-    expect(skills).toHaveLength(129);
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
+    // execute/review/research and graph ship as real skill directories; 159 = 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + healthcheck + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot.
+    expect(skills).toHaveLength(159);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     expect(getEntry('test-audit', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {

@@ -51,24 +51,12 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
 import { isGuardedWrite, isTddSkill, isTddWriteCall, readTddState, recordTddFields, tddProjectRoot, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
-||||||||| 60fd103643
-=========
-import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
->>>>>>>>> Temporary merge branch 2
-=======
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
-import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
-import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
-import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { isBroadDirectory } from './lib/broad-directory.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3282,25 +3270,11 @@ const wholeTexts = [];
 // (fail-open). With the guard on, each call of a guarded tool adds one row to
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
 
 /** Every write tool the guards below check: the built-in writers, and the patch and text tools of the opt-in groups. */
 function isWriteTool(toolName) {
-  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName);
-}
-||||||| merged common ancestors
-// The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text.
-const PATCH_WRITE_TOOL = /(^|__)(apply_patch|text_edit)$/;
-const PATCH_PATH_LINE = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$/gm;
-=======
-// The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text.
-const PATCH_WRITE_TOOL = /(^|__)(apply_patch|text_edit)$/;
-const PATCH_PATH_LINE = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$/gm;
-// The write tools the guards judge: the host's file tools, edit_file, whose paths are named in its input text, and the patch and text tools.
-function isWriteTool(toolName) {
   return PLAN_WRITE_TOOLS.has(toolName) || isEditFileTool(toolName) || PATCH_WRITE_TOOL.test(toolName);
 }
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
 const PLAN_WRITE_MAX_LINKS = 40;
@@ -3395,24 +3369,9 @@ function reviewRecordsGuardOn(env = process.env) {
 }
 
 function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
   if (!reviewRecordsGuardOn() || !isWriteTool(toolName)) return null;
   const cwd = writeGuardCwd(toolName, data, directory);
-  const recordsPath = writeToolTargets(data).find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
-||||||| merged common ancestors
-  if (process.env.OMC_ULTRAGOAL_STRICT_GATE !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
-  const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  const filePaths = [data.tool_input, data.toolInput]
-    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
-    .flatMap((input) => PLAN_WRITE_PATH_FIELDS.map((field) => input[field]))
-    .filter((value) => typeof value === 'string' && value.trim() !== '');
-  const recordsPath = filePaths.find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
-=======
-  if (process.env.OMC_ULTRAGOAL_STRICT_GATE !== '1' || !isWriteTool(toolName)) return null;
-  const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  const filePaths = writeTargetValues(toolName, data);
-  const recordsPath = filePaths.find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
+  const recordsPath = writeToolTargets(toolName, data).find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
   if (recordsPath === undefined) return null;
   appendGuardLogRow(data, toolName, stateDir, 'review-records-guard', { decision: 'deny', path: recordsPath.slice(0, 300) });
   return {
@@ -3425,49 +3384,11 @@ function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
   };
 }
 
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
 // The absolute targets of a write tool call (writeToolTargets), resolved against the call's cwd. Empty for any other tool.
 function writeTargetPaths(toolName, data, directory) {
   if (!isWriteTool(toolName)) return [];
   const cwd = writeGuardCwd(toolName, data, directory);
-  return writeToolTargets(data).map((target) => resolve(cwd, target));
-||||||| merged common ancestors
-// The absolute target of a write tool call: the first non-blank path field (PLAN_WRITE_PATH_FIELDS) of tool_input or
-// toolInput, resolved against the call's cwd. Null for any other tool and when no field names a path.
-function writeTargetPath(toolName, data, directory) {
-  if (!PLAN_WRITE_TOOLS.has(toolName)) return null;
-  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  for (const input of [data?.tool_input, data?.toolInput]) {
-    if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
-    for (const field of PLAN_WRITE_PATH_FIELDS) {
-      const value = input[field];
-      if (typeof value === 'string' && value.trim() !== '') return resolve(cwd, value);
-    }
-  }
-  return null;
-=======
-// The path values that a write call names: the non-blank path fields (PLAN_WRITE_PATH_FIELDS) of tool_input and toolInput, for
-// edit_file the paths of its sections, and for apply_patch the files of its patch. Empty for any other tool.
-function writeTargetValues(toolName, data) {
-  const values = [];
-  for (const input of [data?.tool_input, data?.toolInput]) {
-    if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
-    for (const field of PLAN_WRITE_PATH_FIELDS) {
-      if (typeof input[field] === 'string' && input[field].trim() !== '') values.push(input[field]);
-    }
-    if (isEditFileTool(toolName) && typeof input.input === 'string') values.push(...editFileTargets(input.input));
-    if (PATCH_WRITE_TOOL.test(toolName) && typeof input.input === 'string') {
-      values.push(...[...input.input.matchAll(PATCH_PATH_LINE)].map((match) => match[1]));
-    }
-  }
-  return isWriteTool(toolName) ? values : [];
-}
-
-// The absolute targets of a write tool call, each resolved against the call's cwd. Empty for any other tool.
-function writeTargetPaths(toolName, data, directory) {
-  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  return writeTargetValues(toolName, data).map((value) => resolve(cwd, value));
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
+  return writeToolTargets(toolName, data).map((target) => resolve(cwd, target));
 }
 
 // Opt-in generated-file guard (OMC_GENERATED_FILE_GUARD=1): a write to a generated file is denied, so that the change goes
@@ -3492,7 +3413,6 @@ function evaluateGeneratedFileGuard(toolName, data, directory) {
   } catch { return null; }
 }
 
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
 function planWriteTargets(data) {
   return [data.tool_input, data.toolInput]
     .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
@@ -3513,30 +3433,15 @@ function patchWriteTargets(data) {
 }
 
 // Every path a write tool call names: its path fields (planWriteTargets) and the files of its patch text (patchWriteTargets).
-function writeToolTargets(data) {
-  return [...planWriteTargets(data), ...patchWriteTargets(data)];
+function writeToolTargets(toolName, data) {
+  return [...planWriteTargets(data), ...patchWriteTargets(data), ...editWriteTargets(toolName, data)];
 }
 
-||||||| merged common ancestors
-function planWriteTargets(data) {
-  return [data.tool_input, data.toolInput]
-    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
-    .flatMap((input) => PLAN_WRITE_PATH_FIELDS.map((field) => input[field]))
-    .filter((value) => typeof value === 'string' && value.trim() !== '');
+// Every file the sections of an edit_file call name in its `input` text.
+function editWriteTargets(toolName, data) {
+  return isEditFileTool(toolName) ? patchInputs(data).flatMap((input) => editFileTargets(input)) : [];
 }
 
-<<<<<<<<< Temporary merge branch 1
-// Every file a patch names in its `input` text (Add, Update, Delete and Move to lines). A patch with no such line names none.
-function patchWriteTargets(data) {
-  return [data.tool_input, data.toolInput]
-    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input) && typeof input.input === 'string')
-    .flatMap((input) => [...input.input.matchAll(PATCH_PATH_LINE)].map((match) => match[1]));
-}
-
-||||||||| 60fd103643
-=========
-=======
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
 // Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
 // file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
 // Fail-open: an error gives no refusal.
@@ -3585,7 +3490,6 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       });
       return null;
     }
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
     if (PATCH_UNDO_TOOL.test(toolName)) {
       const id = [data?.tool_input, data?.toolInput]
         .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input) && typeof input.id === 'string')
@@ -3604,20 +3508,11 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
         },
       };
     }
-    const filePaths = writeToolTargets(data);
+    const filePaths = writeToolTargets(toolName, data);
     // A patch whose text names no file cannot be checked, so it is refused rather than read as a call with no target.
-    const unnamedPatch = filePaths.length === 0 && patchInputs(data).length > 0;
+    const unnamedPatch = filePaths.length === 0 && !isEditFileTool(toolName) && patchInputs(data).length > 0;
     if (filePaths.length === 0 && !unnamedPatch) return null;
     const cwd = writeGuardCwd(toolName, data, directory);
-||||||| merged common ancestors
-    const filePaths = [...planWriteTargets(data), ...patchWriteTargets(data)];
-    if (filePaths.length === 0) return null;
-    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-=======
-    const filePaths = writeTargetValues(toolName, data);
-    if (filePaths.length === 0) return null;
-    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     const deniedPath = filePaths.find((candidate) => !planWritePathAllowed(candidate, cwd));
     const allowed = deniedPath === undefined && !unnamedPatch;
     const filePath = deniedPath ?? filePaths[0] ?? '';
@@ -3763,7 +3658,6 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
     if (hasAgentType) return null;
     const mode = activePlanPhaseMode(stateDir, sessionId);
     if (mode === null || otherModeLive(stateDir, sessionId)) return null;
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
     if (PATCH_UNDO_TOOL.test(toolName)) {
       appendPlanWriteGuardRow(data, toolName, stateDir, {
         point: 'plan-phase-write-guard',
@@ -3781,12 +3675,7 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
         },
       };
     }
-    const filePaths = writeToolTargets(data);
-||||||| merged common ancestors
-    const filePaths = planWriteTargets(data);
-=======
-    const filePaths = writeTargetValues(toolName, data);
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
+    const filePaths = writeToolTargets(toolName, data);
     if (filePaths.length === 0) return null;
     const cwd = writeGuardCwd(toolName, data, directory);
     const roots = planPhaseWriteRoots(stateDir, cwd);

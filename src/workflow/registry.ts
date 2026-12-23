@@ -219,14 +219,9 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'minimal-code-discipline', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in writing-time discipline; never a default gate.' }),
   entry({ name: 'principles', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in cross-cutting principle library (idea credit: pstack); travels with lane delegation briefs; never a default gate.' }),
   entry({ name: 'benchmark-checklist', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in measurement discipline before reporting or acting on any measured number (idea credit: pstack); never a default gate.' }),
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-||||||| merged common ancestors
-  entry({ name: 'perf-diagnosis', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only local profiling diagnosis: plans a profiler run and reads back Speedscope or V8 CPU profiles (ported from loopx, Apache-2.0); never runs the target.' }),
-=======
   entry({ name: 'api-debug', kind: 'skill', decision: 'keep', riskClass: 'secrets-privacy', owner: REGISTRY_OWNER, notes: 'Manual-only layered API diagnosis (connectivity, TLS, auth, request, response, semantics); tokens only from the environment; adapted from hermes-agent (MIT).' }),
   entry({ name: 'attach-debugger', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only debugger attach procedure for Node (inspector, CDP probe script) and Python (pdb, debugpy); loopback only (adapted from hermes-agent, MIT).' }),
   entry({ name: 'perf-diagnosis', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only local profiling diagnosis: plans a profiler run and reads back Speedscope or V8 CPU profiles (ported from loopx, Apache-2.0); never runs the target.' }),
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
   entry({ name: 'curate-skills', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only review of learned skills: proposes merges and patches, applies only after the user agrees, backs up and archives instead of deleting.' }),
   entry({ name: 'perf-diagnosis', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only local profiling diagnosis: plans a profiler run and reads back Speedscope or V8 CPU profiles (ported from loopx, Apache-2.0); never runs the target.' }),
   entry({ name: 'actions-audit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only audit of staged scripts and GitHub Actions workflows; checklist ported from gemini-cli (Apache-2.0); never a default gate.' }),

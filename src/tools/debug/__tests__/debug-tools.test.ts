@@ -13,7 +13,7 @@ import { loadAdapterConfig } from '../adapters.js';
 import { debugTool } from '../tool.js';
 import { currentSession, shutdownDebugSessions } from '../session.js';
 import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
-import { FAKE_ADAPTER } from './fake-dap-adapter.js';
+import { FAKE_ADAPTER } from './fake-dap-tool-adapter.js';
 
 type Result = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -87,7 +87,7 @@ beforeAll(() => {
   writeFileSync(join(project, 'prog.fakelang'), 'x\n');
   mkdirSync(join(project, 'pkg'), { recursive: true });
   // The user file may define any adapter; the fake is started with the Node that runs the tests. Each variant is the
-  // fake with one flag: see the flags at the top of fake-dap-adapter.ts.
+  // fake with one flag: see the flags at the top of fake-dap-tool-adapter.ts.
   const node = process.execPath;
   writeFileSync(
     join(omcHome, 'dap.json'),

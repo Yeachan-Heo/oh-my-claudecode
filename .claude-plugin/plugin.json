@@ -25,12 +25,8 @@
     "./skills/agent-reproduce-feature/",
     "./skills/agent-topology/",
     "./skills/ai-slop-cleaner/",
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-    "./skills/api-design/",
-||||||| merged common ancestors
-=======
     "./skills/api-debug/",
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
+    "./skills/api-design/",
     "./skills/architect/",
     "./skills/architecture-survey/",
     "./skills/arena/",

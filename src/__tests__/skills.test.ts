@@ -69,39 +69,11 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-    it('should return correct number of skills (156 canonical + 2 aliases)', () => {
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-    it('should return correct number of skills (122 canonical + 2 aliases)', () => {
-||||||||| 60fd103643
-    it('should return correct number of skills (115 canonical + 2 aliases)', () => {
-=========
-    it('should return correct number of skills (119 canonical + 2 aliases)', () => {
->>>>>>>>> Temporary merge branch 2
-=======
-    it('should return correct number of skills (129 canonical + 2 aliases)', () => {
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
+    it('should return correct number of skills (159 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-      // 158 entries: 156 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + healthcheck + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(158);
+      // 161 entries: 159 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + healthcheck + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(161);
       expect(skills.map((skill) => skill.name)).toContain('webchat');
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-      // 124 entries: 122 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + blocked-page-recovery + browser + curate-skills + eval-integrity + integration-branch + moonshot + perf-diagnosis) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(124);
-||||||||| 60fd103643
-      // 117 entries: 115 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(117);
-=========
-      // 121 entries: 119 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + aside + import-session + session-audit + ui-design-qa) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(121);
->>>>>>>>> Temporary merge branch 2
-=======
-      // 131 entries: 129 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + api-debug + aside + attach-debugger + import-session + session-audit + ui-design-qa + visual-qa + blocked-page-recovery + browser + curate-skills + eval-integrity + integration-branch + moonshot + perf-diagnosis) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(131);
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -162,12 +134,8 @@ describe('Builtin Skills', () => {
         'agent-reproduce-feature',
         'agent-topology',
         'ai-slop-cleaner',
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-        'api-design',
-||||||| merged common ancestors
-=======
         'api-debug',
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
+        'api-design',
         'architect',
         'architecture-survey',
         'arena',
@@ -229,22 +197,8 @@ describe('Builtin Skills', () => {
         'how',
         'hud',
         'in-your-own-words',
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-        'integration-branch',
-||||||||| 60fd103643
-=========
-=======
-        'integration-branch',
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
         'import-session',
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
         'integration-branch',
-||||||| merged common ancestors
->>>>>>>>> Temporary merge branch 2
-=======
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
         'intent',
         'interrogate',
         'issues',
@@ -1111,25 +1065,9 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-      // 156 canonical skills: 88 + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + healthcheck (manual skill) + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot.
-      expect(names).toHaveLength(156);
+      // 159 canonical skills: 88 + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + extragoal + plan-attest + webchat + curate-skills + connectors + aside + ui-design-qa + import-session + debate + hook-author + healthcheck (manual skill) + session-audit + blocked-page-recovery + browser + integration-branch + perf-diagnosis + refine + api-design + string-review + adversarial-qa + agent-reproduce-align + agent-reproduce-feature + ccg + deep-dive + find-simplifications + learner + mcp-setup + merge-readiness + omc-reference + omc-teams + prompt-craft + refactor + repo-hygiene + sciomc + tech-debt-audit + test-audit + ultraqa + ultrawork + writer-memory + eval-integrity + moonshot.
+      expect(names).toHaveLength(159);
       expect(names).toContain('webchat');
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-      // 122 canonical skills: 88 + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + blocked-page-recovery + browser + curate-skills + eval-integrity + integration-branch + moonshot + perf-diagnosis.
-      expect(names).toHaveLength(122);
-||||||||| 60fd103643
-      // 115 canonical skills: 88 + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard.
-      expect(names).toHaveLength(115);
-=========
-      // 119 canonical skills: 88 + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + aside + import-session + session-audit + ui-design-qa.
-      expect(names).toHaveLength(119);
->>>>>>>>> Temporary merge branch 2
-=======
-      // 129 canonical skills: 88 + agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery and whats-new + compress-file + design-lineage + issues + guard + api-debug + aside + attach-debugger + import-session + session-audit + ui-design-qa + visual-qa + blocked-page-recovery + browser + curate-skills + eval-integrity + integration-branch + moonshot + perf-diagnosis.
-      expect(names).toHaveLength(129);
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1172,24 +1110,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; compress-file, design-lineage, issues, guard, extragoal, plan-attest, webchat, curate-skills, connectors, aside, ui-design-qa, import-session, debate, hook-author, healthcheck, session-audit, blocked-page-recovery, browser, integration-branch, perf-diagnosis, refine, api-design, string-review, adversarial-qa, agent-reproduce-align, agent-reproduce-feature, ccg, deep-dive, find-simplifications, learner, mcp-setup, merge-readiness, omc-reference, omc-teams, prompt-craft, refactor, repo-hygiene, sciomc, tech-debt-audit, test-audit, ultraqa, ultrawork, writer-memory, eval-integrity, moonshot added as real skill directories (156 canonical + 2 aliases)
-      expect(names).toHaveLength(158); // 156 canonical + 2 aliases
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; compress-file, design-lineage, issues, guard, blocked-page-recovery, browser, curate-skills, eval-integrity, integration-branch, moonshot, perf-diagnosis added as real skill directories (122 canonical + 2 aliases)
-      expect(names).toHaveLength(124); // 122 canonical + 2 aliases
-||||||||| 60fd103643
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; compress-file, design-lineage, issues and guard added as real skill directories (115 canonical + 2 aliases)
-      expect(names).toHaveLength(117); // 115 canonical + 2 aliases
-=========
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; compress-file, design-lineage, issues, guard, aside, import-session, session-audit, ui-design-qa added as real skill directories (119 canonical + 2 aliases)
-      expect(names).toHaveLength(121); // 119 canonical + 2 aliases
->>>>>>>>> Temporary merge branch 2
-=======
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; compress-file, design-lineage, issues, guard, blocked-page-recovery, browser, curate-skills, eval-integrity, integration-branch, moonshot, perf-diagnosis added as real skill directories (129 canonical + 2 aliases)
-      expect(names).toHaveLength(131); // 129 canonical + 2 aliases
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; compress-file, design-lineage, issues, guard, extragoal, plan-attest, webchat, curate-skills, connectors, aside, ui-design-qa, import-session, debate, hook-author, healthcheck, session-audit, blocked-page-recovery, browser, integration-branch, perf-diagnosis, refine, api-design, string-review, adversarial-qa, agent-reproduce-align, agent-reproduce-feature, ccg, deep-dive, find-simplifications, learner, mcp-setup, merge-readiness, omc-reference, omc-teams, prompt-craft, refactor, repo-hygiene, sciomc, tech-debt-audit, test-audit, ultraqa, ultrawork, writer-memory, eval-integrity, moonshot added as real skill directories (159 canonical + 2 aliases)
+      expect(names).toHaveLength(161); // 159 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

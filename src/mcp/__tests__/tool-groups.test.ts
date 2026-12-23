@@ -46,59 +46,25 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
-  it('has twenty-one opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact and sandbox, effect, memory-directives, patch, encoding.
-    expect(OPT_IN_GROUPS).toHaveLength(21);
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-  it('has eighteen opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact and patch, encoding.
-    expect(OPT_IN_GROUPS).toHaveLength(18);
-||||||||| 60fd103643
-  it('has sixteen opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus path, geoip, acp, binary and artifact.
-    expect(OPT_IN_GROUPS).toHaveLength(16);
-=========
-  it('has seventeen opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact and memory-directives.
-    expect(OPT_IN_GROUPS).toHaveLength(17);
->>>>>>>>> Temporary merge branch 2
-=======
-  it('has twenty-one opt-in groups, each a category of the registry', () => {
-    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, edit, debug, patch, encoding, memory-directives and artifact.
-    expect(OPT_IN_GROUPS).toHaveLength(21);
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
+  it('has twenty-three opt-in groups, each a category of the registry', () => {
+    // The eleven earlier opt-in groups, plus path, geoip, acp, binary, artifact and sandbox, effect, memory-directives, patch, encoding, edit, debug.
+    expect(OPT_IN_GROUPS).toHaveLength(23);
     expect(OPT_IN_GROUPS).toContain('path');
     expect(OPT_IN_GROUPS).toContain('geoip');
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
     expect(OPT_IN_GROUPS).toContain('sandbox');
     expect(OPT_IN_GROUPS).toContain('effect');
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
     expect(OPT_IN_GROUPS).toContain('patch');
     expect(OPT_IN_GROUPS).toContain('encoding');
-||||||||| 60fd103643
-=========
-=======
-    expect(OPT_IN_GROUPS).toContain('patch');
-    expect(OPT_IN_GROUPS).toContain('encoding');
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     expect(OPT_IN_GROUPS).toContain('memory-directives');
     expect(OPT_IN_GROUPS).toContain('acp');
     expect(OPT_IN_GROUPS).toContain('binary');
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
     expect(OPT_IN_GROUPS).toContain('sandbox');
     expect(OPT_IN_GROUPS).toContain('effect');
-||||||| merged common ancestors
-    expect(OPT_IN_GROUPS).toContain('memory-directives');
-=======
     expect(OPT_IN_GROUPS).toContain('edit');
     expect(OPT_IN_GROUPS).toContain('debug');
     expect(OPT_IN_GROUPS).toContain('patch');
     expect(OPT_IN_GROUPS).toContain('encoding');
     expect(OPT_IN_GROUPS).toContain('memory-directives');
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     for (const group of OPT_IN_GROUPS) {
       expect(Object.values(TOOL_CATEGORIES)).toContain(group);
       expect(SHARED_GROUP_MAP[group], group).toBe(group);

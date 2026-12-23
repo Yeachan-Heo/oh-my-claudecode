@@ -2,6 +2,7 @@
 // of a Bash command. The state file is written by scripts/session-guard-cli.mjs and read by the PreToolUse hook
 // (pre-tool-enforcer.mjs, OMC_SESSION_GUARD=1). It guards against mistakes; a model that runs the CLI itself can switch it off.
 
+import { editFileTargets, isEditFileTool } from './edit-file-targets.mjs';
 import process from 'node:process';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
@@ -97,6 +98,7 @@ function writeTargetsOf(toolName, toolInput) {
   if (toolInput === null || typeof toolInput !== 'object' || Array.isArray(toolInput)) return [];
   const fields = WRITE_PATH_FIELDS.map((field) => toolInput[field]).filter((value) => typeof value === 'string' && value.trim() !== '');
   if (PATCH_WRITE_TOOL.test(toolName)) return [...fields, ...patchTargetsOf(toolInput)];
+  if (isEditFileTool(toolName)) return typeof toolInput.input === 'string' ? [...fields, ...editFileTargets(toolInput.input)] : fields;
   return WRITE_TOOLS.has(toolName) ? fields : [];
 }
 

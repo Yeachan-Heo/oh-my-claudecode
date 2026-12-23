@@ -44,24 +44,13 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'desktop': 'desktop',
   'acp': 'acp',
   'binary': 'binary',
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
   'sandbox': 'sandbox',
   'effect': 'effect',
-||||||| merged common ancestors
-<<<<<<<<< Temporary merge branch 1
-  'patch': 'patch',
-  'encoding': 'encoding',
-||||||||| 60fd103643
-=========
-  'memory-directives': 'memory-directives',
->>>>>>>>> Temporary merge branch 2
-=======
   'edit': 'edit',
   'debug': 'debug',
   'patch': 'patch',
   'encoding': 'encoding',
   'memory-directives': 'memory-directives',
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
   'artifact': 'artifact',
 };
 
@@ -80,33 +69,18 @@ const OPT_IN_GROUPS = [
   'image',
   'path',
   'geoip',
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
   'memory-directives',
-||||||| merged common ancestors
-  'acp',
-  'binary',
-<<<<<<<<< Temporary merge branch 1
-=======
   'acp',
   'binary',
   'edit',
   'debug',
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
   'patch',
   'encoding',
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
   'acp',
   'binary',
   'sandbox',
   'effect',
-||||||| merged common ancestors
-||||||||| 60fd103643
-=========
   'memory-directives',
->>>>>>>>> Temporary merge branch 2
-=======
-  'memory-directives',
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
   'artifact',
 ];
 

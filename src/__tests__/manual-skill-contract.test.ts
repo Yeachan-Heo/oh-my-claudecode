@@ -16,16 +16,12 @@ const SKILLS_DIR = join(REPO_ROOT, 'skills');
  */
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'actions-audit', maxBytes: 7000 },
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
   { name: 'adversarial-qa', maxBytes: 6500 },
   { name: 'agent-reproduce-align', maxBytes: 8192 },
   { name: 'agent-reproduce-feature', maxBytes: 8192 },
-  { name: 'api-design', maxBytes: 4000 },
-||||||| merged common ancestors
-=======
   { name: 'api-debug', maxBytes: 7000 },
+  { name: 'api-design', maxBytes: 4000 },
   { name: 'attach-debugger', maxBytes: 7000 },
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'bot-webhook-ui', maxBytes: 4000 },
   { name: 'ccg', maxBytes: 700 },
@@ -54,18 +50,14 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'repo-hygiene', maxBytes: 6000 },
   { name: 'sciomc', maxBytes: 700 },
   { name: 'screenpipe', maxBytes: 4096 },
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
   { name: 'string-review', maxBytes: 4000 },
   { name: 'tech-debt-audit', maxBytes: 6000 },
   { name: 'test-audit', maxBytes: 4096 },
   { name: 'ultraqa', maxBytes: 700 },
   { name: 'ultrawork', maxBytes: 700 },
+  { name: 'visual-qa', maxBytes: 8000 },
   { name: 'webchat', maxBytes: 1400 },
   { name: 'writer-memory', maxBytes: 700 },
-||||||| merged common ancestors
-=======
-  { name: 'visual-qa', maxBytes: 8000 },
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
 ];
 
 // Repo-level scripts a skill tells the user to run from the repository root, by skill name.
@@ -92,16 +84,8 @@ function relativeLinks(text: string): string[] {
 }
 
 describe('manual skill contract', () => {
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
   it('lists manual skills sorted by name, one entry each', () => {
     const names = MANUAL_SKILLS.map((entry) => entry.name);
-||||||| merged common ancestors
-  it('lists skills sorted by name', () => {
-    const names = MANUAL_SKILLS.map((skill) => skill.name);
-=======
-  it('lists skills sorted by name with unique names', () => {
-    const names = MANUAL_SKILLS.map((skill) => skill.name);
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     expect(names).toEqual([...names].sort());
     expect(new Set(names).size).toBe(names.length);
   });

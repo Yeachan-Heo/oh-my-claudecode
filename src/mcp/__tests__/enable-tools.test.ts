@@ -91,33 +91,18 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 2600,
   path: 3000,
   geoip: 600,
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
   'memory-directives': 700,
-||||||| merged common ancestors
-  acp: 900,
-  binary: 2500,
-<<<<<<<<< Temporary merge branch 1
-=======
   acp: 900,
   binary: 2500,
   edit: 2600,
   debug: 3800,
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
   patch: 1700,
   encoding: 2000,
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
   acp: 900,
   binary: 2500,
   sandbox: 2000,
   effect: 1300,
-||||||| merged common ancestors
-||||||||| 60fd103643
-=========
   'memory-directives': 700,
->>>>>>>>> Temporary merge branch 2
-=======
-  'memory-directives': 700,
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
   artifact: 1800,
 };
 
@@ -204,18 +189,12 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
       const tools = toolsOfGroup(group);
       if (GROUPS_WITHOUT_TOOLS.includes(group)) {
         expect(tools, `group ${group} has no tools in this tree`).toHaveLength(0);
         return;
       }
       expect(tools.length, `group ${group} must register its tools`).toBeGreaterThan(0);
-||||||| merged common ancestors
-      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
-=======
-      const tools = buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       expect(bytes).toBeLessThanOrEqual(BUDGET_BYTES[group]);

@@ -60,17 +60,11 @@ export class DebugSession {
   functionBreakpoints: NamedBreakpoint[] = [];
   instructionBreakpoints: InstructionBreakpoint[] = [];
   dataBreakpoints: DataBreakpoint[] = [];
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
+  /** The access types each data id listed in data_breakpoint_info, checked by set_data_breakpoint. */
+  readonly dataAccessTypes = new Map<string, string[]>();
   private outputChunks: Buffer[] = [];
   private outputStart = 0;
   private outputHeadOffset = 0;
-||||||| merged common ancestors
-  private outputChunks: string[] = [];
-=======
-  /** The access types each data id listed in data_breakpoint_info, checked by set_data_breakpoint. */
-  readonly dataAccessTypes = new Map<string, string[]>();
-  private outputChunks: string[] = [];
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
   private outputBytes = 0;
   private readonly stoppedThreads = new Map<number, string | undefined>();
   private allThreadsStopped = false;
@@ -95,13 +89,9 @@ export class DebugSession {
       onClose: () => session?.handleClientClosed(),
     });
     session = new DebugSession(spec.name, spec.cwd, client);
-<<<<<<< 6df73afe723298c034601bd04a8a5426521bb4f4
     // The child can fail on nextTick, before this await resumes, so the onClose observer may have seen no session yet.
     if (client.isClosed) session.handleClientClosed();
-||||||| merged common ancestors
-=======
     process.once('exit', session.onExit);
->>>>>>> 82f282ac84d546816748fb918fd4024c89df9199
     return session;
   }
 
