@@ -62,7 +62,8 @@ describe('reviewer decisions', () => {
   });
 });
 
-describe('omc instructions decisions from the PR', () => {
+// The fake gh is a POSIX shell script. On Windows spawnSync('gh') does not run it, so the suite is skipped there.
+describe.skipIf(process.platform === 'win32')('omc instructions decisions from the PR', () => {
   let sandbox: Sandbox;
 
   beforeEach(() => {
@@ -205,6 +206,8 @@ describe('omc instructions decisions from the PR', () => {
 
       expect(logger.logs.filter((line) => line.startsWith('+- ')).join('\n')).toContain(RULE_PNPM);
       expect(readInstructionsDecisions(sibling).declined).toEqual([]);
+      // Both repositories must write into the same workspace .omc; a repository of its own would make the test pass vacuously.
+      expect(dirname(decisionsPath(sibling))).toBe(dirname(decisionsPath(sandbox.root)));
     } finally {
       rmSync(parent, { recursive: true, force: true });
     }

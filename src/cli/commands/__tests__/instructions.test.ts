@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
-import { instructionsPlanCommand } from '../instructions.js';
+import { dirname, join } from 'path';
+import { getRuntimePackageRoot } from '../../../installer/index.js';
+import { instructionsInstallWorkflowCommand, instructionsPlanCommand } from '../instructions.js';
 import {
   captureLogger,
   createSandbox,
@@ -14,6 +15,33 @@ import {
   writeMemory,
   type Sandbox,
 } from '../../../lib/instructions/__tests__/helpers.js';
+
+describe('omc instructions install-workflow', () => {
+  let sandbox: Sandbox;
+
+  beforeEach(() => {
+    sandbox = createSandbox();
+  });
+
+  afterEach(() => {
+    sandbox.cleanup();
+  });
+
+  it('accepts a CRLF copy of the template as up to date and leaves it as it is', () => {
+    const template = readFileSync(join(getRuntimePackageRoot(), 'templates', 'github', 'omc-instructions-closed.yml'), 'utf8');
+    const crlf = template.replace(/\r?\n/g, '\r\n');
+    const target = join(sandbox.root, '.github', 'workflows', 'omc-instructions-closed.yml');
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, crlf);
+    const logger = captureLogger();
+
+    const code = instructionsInstallWorkflowCommand({ cwd: sandbox.root }, logger);
+
+    expect(code).toBe(0);
+    expect(logger.logs.join('\n')).toMatch(/up to date/);
+    expect(readFileSync(target, 'utf8')).toBe(crlf);
+  });
+});
 
 describe('omc instructions plan', () => {
   let sandbox: Sandbox;
@@ -52,6 +80,19 @@ describe('omc instructions plan', () => {
     expect(added).toHaveLength(3);
     expect(added[0]).toContain('<!-- omc:dir-1a2b3c4d -->');
     expect(readFileSync(join(sandbox.root, 'AGENTS.md'), 'utf8')).toBe(before);
+  });
+
+  it('refuses to clear a rules block with exit 2 when memory holds no directive and no manual note', async () => {
+    const block = `# Project\n\n<!-- omc:instructions:start -->\n- ${RULE_PNPM} <!-- omc:dir-1a2b3c4d -->\n<!-- omc:instructions:end -->\n`;
+    writeFileSync(join(sandbox.root, 'AGENTS.md'), block);
+    await writeMemory(sandbox.root, []);
+    const logger = captureLogger();
+
+    const code = await instructionsPlanCommand({ cwd: sandbox.root }, logger);
+
+    expect(code).toBe(2);
+    expect(logger.errors.join('\n')).toMatch(/project memory holds no directive/);
+    expect(readFileSync(join(sandbox.root, 'AGENTS.md'), 'utf8')).toBe(block);
   });
 
   it('refuses a file with a private key block with exit 3 and writes nothing', async () => {

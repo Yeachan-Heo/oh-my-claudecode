@@ -3,6 +3,7 @@ import { existsSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { instructionsProposeCommand } from '../../../cli/commands/instructions.js';
 import { decisionsPath } from '../decisions.js';
+import { getMemoryPath } from '../../../hooks/project-memory/storage.js';
 import {
   BOT_EMAIL,
   captureLogger,
@@ -57,7 +58,8 @@ function pushMain(sandbox: Sandbox, content: string | Buffer, message: string): 
   git(sandbox.root, ['push', '--quiet', 'origin', 'main']);
 }
 
-describe('omc instructions propose', () => {
+// The fake gh is a POSIX shell script. On Windows spawnSync('gh') does not run it, so the suite is skipped there.
+describe.skipIf(process.platform === 'win32')('omc instructions propose', () => {
   let sandbox: Sandbox;
 
   beforeEach(() => {
@@ -122,6 +124,38 @@ describe('omc instructions propose', () => {
     expect(git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH])).toBe(tipAfterPerson);
     const comments = sandbox.ghCalls().filter((call) => call.startsWith('pr comment 1 '));
     expect(comments).toHaveLength(1);
+    expect(sandbox.ghCalls().join('\n')).toContain('<!-- omc-instructions:hands-off -->');
+  });
+
+  it('exits 2 and pushes nothing when the project memory is missing, so the rules block is kept', async () => {
+    pushMain(
+      sandbox,
+      `# Project\n\n<!-- omc:instructions:start -->\n- ${RULE_PNPM} <!-- omc:dir-1a2b3c4d -->\n<!-- omc:instructions:end -->\n`,
+      'Accept the pnpm rule',
+    );
+    const logger = captureLogger();
+
+    expect(await instructionsProposeCommand({ cwd: sandbox.root }, logger)).toBe(2);
+
+    expect(logger.errors.join('\n')).toMatch(/project memory is missing or unreadable/);
+    expect(git(sandbox.origin, ['branch', '--list', INSTRUCTIONS_BRANCH])).toBe('');
+    expect(sandbox.ghCalls().some((call) => call.startsWith('pr create '))).toBe(false);
+  });
+
+  it('exits 2 and pushes nothing when the project memory is unreadable', async () => {
+    pushMain(
+      sandbox,
+      `# Project\n\n<!-- omc:instructions:start -->\n- ${RULE_PNPM} <!-- omc:dir-1a2b3c4d -->\n<!-- omc:instructions:end -->\n`,
+      'Accept the pnpm rule',
+    );
+    await seedMemory(sandbox);
+    writeFileSync(getMemoryPath(sandbox.root), '{not json');
+    const logger = captureLogger();
+
+    expect(await instructionsProposeCommand({ cwd: sandbox.root }, logger)).toBe(2);
+
+    expect(logger.errors.join('\n')).toMatch(/project memory is missing or unreadable/);
+    expect(git(sandbox.origin, ['branch', '--list', INSTRUCTIONS_BRANCH])).toBe('');
   });
 
   it('exits 2 when there is no origin to push to', async () => {
@@ -274,6 +308,39 @@ describe('omc instructions propose', () => {
     expect(logger.errors.join('\n')).toMatch(/not UTF-8/);
     expect(git(sandbox.origin, ['branch', '--list', INSTRUCTIONS_BRANCH])).toBe('');
     expect(sandbox.ghCalls().some((call) => /^pr (create|edit|comment) /.test(call))).toBe(false);
+  });
+
+  it('refuses to clear a rules block on the base when memory has no directive and no manual note, and pushes nothing', async () => {
+    pushMain(
+      sandbox,
+      `# Project\n\n<!-- omc:instructions:start -->\n- ${RULE_PNPM} <!-- omc:dir-1a2b3c4d -->\n<!-- omc:instructions:end -->\n`,
+      'Accept the pnpm rule',
+    );
+    await writeMemory(sandbox.root, []);
+    const logger = captureLogger();
+
+    const code = await instructionsProposeCommand({ cwd: sandbox.root }, logger);
+
+    expect(code).toBe(2);
+    expect(logger.errors.join('\n')).toMatch(/project memory holds no directive/);
+    expect(git(sandbox.origin, ['branch', '--list', INSTRUCTIONS_BRANCH])).toBe('');
+    expect(sandbox.ghCalls().some((call) => /^pr (create|edit|comment) /.test(call))).toBe(false);
+  });
+
+  it('clears the base block once every directive in memory has expired', async () => {
+    pushMain(
+      sandbox,
+      `# Project\n\n<!-- omc:instructions:start -->\n- ${RULE_PNPM} <!-- omc:dir-1a2b3c4d -->\n<!-- omc:instructions:end -->\n`,
+      'Accept the pnpm rule',
+    );
+    await writeMemory(sandbox.root, [{ ...directiveFixture(RULE_PNPM, 'dir-1a2b3c4d'), expiresAt: 1 }]);
+    const logger = captureLogger();
+
+    const code = await instructionsProposeCommand({ cwd: sandbox.root }, logger);
+
+    expect(code).toBe(0);
+    expect(logger.logs.join('\n')).toMatch(/Opened a PR|Pushed/);
+    expect(git(sandbox.origin, ['branch', '--list', INSTRUCTIONS_BRANCH])).not.toBe('');
   });
 
   it('updates the body of the open PR instead of opening another one', async () => {

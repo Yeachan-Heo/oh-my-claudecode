@@ -88,6 +88,20 @@ export function readInstructionBlock(content: string): string[] | null {
   return lines.slice(bounds.start + 1, bounds.end);
 }
 
+/**
+ * Refuses (exit 2) to replace a block that holds text when the memory has no directive and no manual note: the rules it
+ * would write are none, so the block would be cleared. Expired directives count, since the memory still holds them.
+ */
+export function refuseClearingBlock(content: string, memoryHoldsRuleSource: boolean): void {
+  if (memoryHoldsRuleSource) return;
+  if (!(readInstructionBlock(content) ?? []).some((line) => line.trim() !== '')) return;
+  throw new InstructionsError(
+    2,
+    'the rules block has text, but project memory holds no directive and no manual note, so the rules would be cleared. ' +
+      'Add a directive or a manual note to project memory to keep them; to drop them on purpose, delete the block by hand.',
+  );
+}
+
 /** The rule id a line is marked with, or null when it carries no marker. */
 export function ruleIdOfLine(line: string): string | null {
   return RULE_MARKER.exec(line)?.[1] ?? null;
@@ -111,10 +125,14 @@ export function applyInstructionBlock(content: string, lines: string[]): string 
   const split = content.split('\n');
   const bounds = blockBounds(split);
   if (bounds) {
-    return [...split.slice(0, bounds.start + 1), ...lines, ...split.slice(bounds.end)].join('\n');
+    // The block keeps the line ends of its start marker; a CRLF line elsewhere in the file does not change them.
+    const cr = split[bounds.start].endsWith('\r') ? '\r' : '';
+    return [...split.slice(0, bounds.start + 1), ...lines.map((line) => line + cr), ...split.slice(bounds.end)].join('\n');
   }
   if (lines.length === 0) return content;
-  const base = content === '' || content.endsWith('\n') ? content : `${content}\n`;
-  const separator = base === '' ? '' : '\n';
-  return `${base}${separator}${[INSTRUCTIONS_START, ...lines, INSTRUCTIONS_END].join('\n')}\n`;
+  // A CRLF file stays CRLF: the lines written here end with '\r' like the rest of the file.
+  const cr = content.includes('\r\n') ? '\r' : '';
+  const base = content === '' || content.endsWith('\n') ? content : `${content}${cr}\n`;
+  const separator = base === '' ? '' : `${cr}\n`;
+  return `${base}${separator}${[INSTRUCTIONS_START, ...lines, INSTRUCTIONS_END].map((line) => line + cr).join('\n')}\n`;
 }

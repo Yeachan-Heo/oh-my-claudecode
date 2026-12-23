@@ -24,7 +24,9 @@ Call a tool of an MCP server from the shell. The server stays out of the session
 - Arguments as JSON: `omc mcp call <server> <tool> --args '{"limit":5}'`
 - Ad hoc server, not saved: `--stdio "<command line>"` or `--url <url>`
 
-Exit codes: 0 success; 1 tool error, server unreachable, or login required (the output names `claude mcp login <server>`); 2 usage error.
+Exit codes: 0 success; 1 tool error, server unreachable, or 401 Unauthorized; 2 usage error.
+
+On 401, `omc mcp` does not use the login of Claude Code and keeps no OAuth tokens. Put a token in the server's headers in the Claude config or `.mcp.json`, or make the call from a Claude Code session. An ad hoc `--url` sends no credentials: call the server from a Claude Code session, or add it to the Claude config with a token in its headers.
 
 `tools` and `call` connect to servers, so they need `OMC_MCP_CALL=1` in the environment. Without it they exit 2.
 

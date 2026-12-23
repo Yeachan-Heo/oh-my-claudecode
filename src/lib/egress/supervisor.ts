@@ -4,8 +4,8 @@
  * switch, a stale sshd listener that the remote side still holds on the forwarded port is ended after the tunnel
  * exits, but only when it belongs to the same user and is named sshd or sshd-session.
  *
- * Ported from examples/ssh_reverse_proxy_supervisor.py of LoopX (Apache-2.0); see the NOTICE file. The sudo branch
- * of the cleanup is left out, so the remote account needs no privilege.
+ * Ported from examples/ssh_reverse_proxy_supervisor.py of LoopX (Apache-2.0); see the NOTICE file. The cleanup looks
+ * for the listener as the remote account first, then with `sudo -n`. The remote host needs lsof, and ss or nc.
  */
 
 import { spawn, type ChildProcess } from 'child_process';
@@ -181,15 +181,49 @@ function buildRemoteCommandArgs(config: EgressTunnelConfig, command: string): st
 
 /**
  * The remote shell script. Exit codes: 0 when nothing listens or the listener was ended, 64 when another user owns it,
- * 65 when it is not sshd, 66 when it did not stop within five seconds.
+ * 65 when it is not sshd, 66 when it did not stop within five seconds, 67 when the port is busy but its holder is not
+ * visible even with sudo -n, 68 when lsof is missing, 69 when neither ss nor nc can check the port.
  */
 function staleListenerScript(remotePort: number): string {
   return `
 port=${remotePort}
+# Pathname expansion is off, so the * that ss prints in a dual-stack address is never globbed.
+set -f
+# Port state from ss or nc, not from lsof: 0 busy, 1 free, 2 cannot tell. ss counts only the listeners that block the
+# loopback bind: 127.0.0.1, 0.0.0.0, the dual-stack *, and the IPv4-mapped [::ffff:127.0.0.1]. A v6only [::]
+# listener does not block an IPv4 bind, and a service bound to another address does not block the reverse forward.
+port_state() {
+    if command -v ss >/dev/null 2>&1; then
+        out=$(ss -Htln "sport = :$port" 2>/dev/null) || return 2
+        for addr in $out; do
+            case $addr in
+                "127.0.0.1:$port"|"0.0.0.0:$port"|"*:$port"|"[::ffff:127.0.0.1]:$port") return 0 ;;
+            esac
+        done
+        return 1
+    fi
+    if command -v nc >/dev/null 2>&1; then
+        if nc -z 127.0.0.1 "$port" >/dev/null 2>&1; then return 0; fi
+        return 1
+    fi
+    return 2
+}
+port_state
+case $? in
+    1) printf 'none\n'; exit 0 ;;
+    2) printf 'port_check_unavailable:install ss or nc on the remote host\n' >&2; exit 69 ;;
+esac
+if ! command -v lsof >/dev/null 2>&1; then
+    printf 'lsof_missing:install lsof on the remote host, or end the sshd listener on port %s by hand\n' "$port" >&2
+    exit 68
+fi
 pid=$(lsof -t -nP -iTCP@127.0.0.1:$port -sTCP:LISTEN 2>/dev/null | head -n 1)
 if [ -z "$pid" ]; then
-    printf 'none\\n'
-    exit 0
+    pid=$(sudo -n lsof -t -nP -iTCP@127.0.0.1:$port -sTCP:LISTEN 2>/dev/null | head -n 1)
+fi
+if [ -z "$pid" ]; then
+    printf 'busy-pid-unknown:port=%s;hint=on the remote host run "sudo ss -tlnp" and end the sshd-session of this account that holds port %s by hand\n' "$port" "$port" >&2
+    exit 67
 fi
 owner_uid=$(ps -p "$pid" -o uid= 2>/dev/null | tr -d ' ')
 expected_uid=$(id -u)
@@ -205,10 +239,11 @@ case "$comm" in
         exit 65
         ;;
 esac
-kill -TERM "$pid"
+kill -TERM "$pid" 2>/dev/null
 for delay in 1 1 1 1 1; do
-    if ! lsof -a -p "$pid" -iTCP@127.0.0.1:$port -sTCP:LISTEN >/dev/null 2>&1; then
-        printf 'terminated:%s\\n' "$pid"
+    port_state
+    if [ $? -eq 1 ]; then
+        printf 'terminated:%s\n' "$pid"
         exit 0
     fi
     sleep "$delay"
@@ -272,7 +307,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 
 function errorCode(error: unknown): string {
   const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
-  return code ?? (error instanceof Error ? error.message : String(error));
+  return code ?? (error instanceof Error ? error.name : 'Error');
 }
 
 function logLine(line: string): void {

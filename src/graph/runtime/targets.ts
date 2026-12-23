@@ -466,17 +466,19 @@ export function graphTargetCommandLaunch(
     name,
     argv: buildContainerRunArgv({
       name,
+      runtime: spec.kind,
       image: spec.image,
       workspace: target.workspace,
-      workdir: CONTAINER_WORKDIR,
-      cwd: target.subdir === "" ? CONTAINER_WORKDIR : `${CONTAINER_WORKDIR}/${target.subdir}`,
+      mountPoint: CONTAINER_WORKDIR,
+      workdir: target.subdir === "" ? CONTAINER_WORKDIR : `${CONTAINER_WORKDIR}/${target.subdir}`,
       envNames: options.envNames,
       mounts: [],
       maskGit: false,
       uid,
       gid,
-      // Rootless podman maps the container's uid 0 to the host user; keep-id keeps the caller's uid writable.
-      ...(spec.kind === "podman" && uid !== 0 ? { userns: "keep-id" as const } : {}),
+      tty: false,
+      // Rootless podman maps the container's uid 0 to the host user, so only a non-root caller needs keep-id.
+      ...(uid === 0 ? { keepId: false as const } : {}),
       // Podman copies its own proxy variables into a container unless told not to; the client keeps them, the container does not get them.
       ...(spec.kind === "podman" ? { httpProxy: false as const } : {}),
       entrypoint: "sh",
