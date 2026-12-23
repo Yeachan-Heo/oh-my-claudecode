@@ -24,7 +24,6 @@ export async function runSessionEndHook() {
   } catch (error) {
     console.error('[session-end] Team leader transition marker not recorded:', error?.message ?? error);
   }
-
   // Session ownership (OMC_SESSION_OWNERSHIP): the owning host removes the owner file. No probe runs here: the SessionEnd
   // budget is short, so only the PID recorded in the file is compared.
   try {

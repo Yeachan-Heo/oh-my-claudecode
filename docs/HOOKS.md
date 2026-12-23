@@ -347,8 +347,8 @@ A candidate is proposed when none of the last `OMC_TOOLPRUNE_SESSIONS` sessions 
 
 - `omc toolprune status` shows the mode and whether the project is quiet (read only).
 - `omc toolprune propose` lists the proposal (needs `propose` or `apply`).
-- `omc toolprune apply` writes the proposal as `permissions.deny` into `.claude/settings.local.json` of the project (needs `apply`). It is refused while a session of the project was active within `OMC_TOOLPRUNE_QUIET_MINUTES`, and it refuses a settings file that is not valid JSON, leaving the file unchanged.
-- `omc toolprune restore` removes only the deny rules that `apply` added, recorded in `.omc/state/toolprune.json`. It is not sticky: with `OMC_TOOLPRUNE=apply` still set, the next quiet `SessionStart` writes the same rules again. Unset `OMC_TOOLPRUNE` to keep them off.
+- `omc toolprune apply` writes the proposal as `permissions.deny` into `.claude/settings.local.json` of the session's start directory, or of the project root when run outside a Claude session (no `CLAUDE_PROJECT_DIR` or `CLAUDE_PID`); it prints the full path of that file (needs `apply`). It is refused while a session of the project was active within `OMC_TOOLPRUNE_QUIET_MINUTES`, and it refuses a settings file that is not valid JSON, leaving the file unchanged.
+- `omc toolprune restore` removes only the deny rules that `apply` added, recorded in `.omc/state/toolprune.json`. Restore looks in the session's start directory and in the project root, and when it finds no rules it names the directories it checked. It is not sticky: with `OMC_TOOLPRUNE=apply` still set, the next quiet `SessionStart` writes the same rules again. Unset `OMC_TOOLPRUNE` to keep them off.
 - At `SessionStart`, mode `apply` writes the proposal once the project has been quiet for the window, and adds one line that names the number of tools and the restore command. Mode `propose` and unset write nothing.
 
 | Variable | Default | Meaning |

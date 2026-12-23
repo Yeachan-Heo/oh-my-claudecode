@@ -207,7 +207,7 @@ export function markTempRewrite({ stateDir, sessionId, toolName, toolInput, tool
       let changed = false;
       for (const entry of entries) {
         if (entry.path !== path) continue;
-        if (dropReason(entry) === null) entry.rewriteTag = tag;
+        if (dropReason(entry, tmpdir()) === null) entry.rewriteTag = tag;
         else delete entry.rewriteTag;
         changed = true;
       }
