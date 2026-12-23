@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'fs/promises';
+import { chmod, mkdir, mkdtemp, realpath, writeFile } from 'fs/promises';
 import { chmodSync, existsSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import type { CliAgentType } from '../model-contract.js';
 import type { TeamConfig, TmuxServerIdentity } from '../types.js';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
 import { absPath, teamStateRoot, TeamPaths } from '../state-paths.js';
 import {
   activateTeamInstanceUnderLock,
@@ -211,7 +212,11 @@ vi.mock('../git-worktree.js', () => ({
 }));
 
 vi.mock('../runtime-owner-client.js', () => ({ resolveRuntimeCliPath: () => '/runtime-cli.js' }));
-vi.mock('../worker-launch-ack.js', () => workerLaunchMocks);
+vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
+  ...workerLaunchMocks,
+  // The guard environment (external-push-guard.ts) builds the worker env with the real function.
+  buildProviderEnvironment: (await importOriginal<typeof import('../worker-launch-ack.js')>()).buildProviderEnvironment,
+}));
 
 import { scaleDown, scaleUp } from '../scaling.js';
 
@@ -343,12 +348,35 @@ describe('scaleUp launch config', () => {
     await activateFixtureInstance('demo-team', cwd);
   });
 
-  afterEach(async () => {
+  afterEach(() => {
     if (cwd) {
-      await rm(cwd, { recursive: true, force: true });
+      removeWithPushGuards(cwd);
     }
     if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = previousStateDir;
+  });
+
+  it('gives a codex scale-up worker git a core.hooksPath that points at its push guard', async () => {
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/codex', 'exec']);
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'codex',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 1 });
+    const calls = tmuxSessionMocks.spawnOwnedWorkerInPane.mock.calls;
+    const envVars = calls[calls.length - 1]?.[2]?.envVars as Record<string, string>;
+    // The guard entry is appended last, so git reads it last (last one wins).
+    const last = Number(envVars.GIT_CONFIG_COUNT) - 1;
+    expect(envVars[`GIT_CONFIG_KEY_${last}`]).toBe('core.hooksPath');
+    expect(envVars[`GIT_CONFIG_VALUE_${last}`]).toBe(
+      join(teamStateRoot(cwd, 'demo-team'), 'external-push-guard', 'worker-1'),
+    );
   });
 
   it.each([

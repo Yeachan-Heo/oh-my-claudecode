@@ -3,22 +3,25 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   externalWorkerPushGuardEnv,
   installExternalPushGuard,
   removeTeamStateTree,
+  unlockExternalPushGuards,
 } from "../external-push-guard.js";
 import { removeWithPushGuards } from "./push-guard-cleanup.js";
 
@@ -364,6 +367,56 @@ describe("external worker push guard", () => {
     ).not.toThrow();
   });
 
+  it("drops an inherited core.hooksPath that names a guard directory, so two shims never call each other", () => {
+    const f = fixture();
+    const stale = join(f.root, "old-team", "external-push-guard", "w0");
+    const env = externalWorkerPushGuardEnv({
+      agentType: "codex",
+      cwd: f.root,
+      teamName: "t",
+      workerName: "w1",
+      worktree: f.work,
+      prFlow: false,
+      inherited: {
+        GIT_CONFIG_COUNT: "2",
+        GIT_CONFIG_KEY_0: "core.hooksPath",
+        GIT_CONFIG_VALUE_0: stale,
+        GIT_CONFIG_KEY_1: "user.name",
+        GIT_CONFIG_VALUE_1: "x",
+      },
+    });
+    expect(env.GIT_CONFIG_COUNT).toBe("2");
+    expect(env.GIT_CONFIG_KEY_0).toBe("user.name");
+    expect(env.GIT_CONFIG_VALUE_0).toBe("x");
+    expect(env.GIT_CONFIG_KEY_1).toBe("core.hooksPath");
+    expect(env.GIT_CONFIG_VALUE_1).toContain(join("external-push-guard", "w1"));
+    expect(Object.values(env)).not.toContain(stale);
+  });
+
+  it.skipIf(process.platform === "win32")("unlocks neither a link nor its target outside the state root", () => {
+    const f = fixture();
+    const teamRoot = join(f.root, "team");
+    const guardRoot = join(teamRoot, "external-push-guard");
+    const guardDir = join(guardRoot, "w1");
+    installExternalPushGuard({ worktree: f.work, guardDir, inherited: {} });
+    const outsideDir = join(f.root, "outside-dir");
+    const outsideFile = join(f.root, "outside-file");
+    mkdirSync(outsideDir);
+    chmodSync(outsideDir, 0o700);
+    writeFileSync(outsideFile, "keep");
+    chmodSync(outsideFile, 0o600);
+    // A file link inside a guard directory and a directory link in the guard root, both pointing outside the state root.
+    chmodSync(guardDir, 0o755);
+    symlinkSync(outsideFile, join(guardDir, "pre-commit-link"));
+    chmodSync(guardDir, 0o555);
+    symlinkSync(outsideDir, join(guardRoot, "outside-link"));
+    unlockExternalPushGuards(teamRoot);
+    expect(statSync(outsideFile).mode & 0o777).toBe(0o600);
+    expect(statSync(outsideDir).mode & 0o777).toBe(0o700);
+    expect(lstatSync(join(guardDir, "pre-commit-link")).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(guardRoot, "outside-link")).isSymbolicLink()).toBe(true);
+  });
+
   it.skipIf(skipProtection)("removes a team state root that holds a read-only guard directory", async () => {
     const f = fixture();
     const teamRoot = join(f.root, "team");
@@ -437,24 +490,5 @@ describe("external worker push guard", () => {
     expect(pushed.status).not.toBe(0);
     expect(remoteRefs(other)).toBe("");
     expect(remoteRefs(f.origin)).toBe("");
-  });
-});
-
-describe("external worker push guard wiring", () => {
-  // Source check: the launch environments of a worker start, a recovery pane and a scale-up take the guard's
-  // GIT_CONFIG_* entries from externalWorkerPushGuardEnv. A launch test needs tmux; this pins the call sites.
-  const source = (file: string): string =>
-    readFileSync(fileURLToPath(new URL(`../${file}`, import.meta.url)), "utf8");
-
-  it("spreads the guard environment into the worker start and the recovery pane", () => {
-    const runtime = source("runtime-v2.ts");
-    expect(runtime).toMatch(/Object\.assign\(\s*envVars,\s*externalWorkerPushGuardEnv\(/);
-    expect(runtime).toMatch(/Object\.assign\(\s*providerEnv,\s*externalWorkerPushGuardEnv\(/);
-  });
-
-  it("hands the guard environment to the scale-up worker before it is launched", () => {
-    const scaling = source("scaling.ts");
-    expect(scaling).toMatch(/guardEnv = externalWorkerPushGuardEnv\(/);
-    expect(scaling).toMatch(/Object\.assign\(extraEnv, guardEnv\)/);
   });
 });

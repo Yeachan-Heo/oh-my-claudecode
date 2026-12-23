@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
-  existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   rmSync,
@@ -150,8 +150,10 @@ export function externalWorkerPushGuardEnv(args: {
  */
 export function unlockExternalPushGuards(teamStateRootDir: string): void {
   const root = join(teamStateRootDir, GUARD_ROOT_NAME);
-  if (!existsSync(root)) return;
-  for (const name of readdirSync(root)) unlockGuardDir(join(root, name));
+  if (!isRealDir(root)) return;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (entry.isDirectory()) unlockGuardDir(join(root, entry.name));
+  }
 }
 
 /**
@@ -170,9 +172,20 @@ export async function removeTeamStateTree(
 
 /** Makes one guard directory and its files writable, so that it can be replaced or removed. */
 function unlockGuardDir(dir: string): void {
-  if (!existsSync(dir)) return;
+  if (!isRealDir(dir)) return;
   chmodSync(dir, 0o755);
-  for (const name of readdirSync(dir)) chmodSync(join(dir, name), 0o755);
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isFile()) chmodSync(join(dir, entry.name), 0o755);
+  }
+}
+
+/** A real directory, not a symbolic link: chmod and readdir follow a link out of the state root. */
+function isRealDir(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /** The common git directory of the worktree, or null when it is not inside a repository. */
@@ -228,7 +241,17 @@ function inheritedGitConfig(
     }
     pairs.push([key, value]);
   }
-  return pairs;
+  // An inherited hooksPath that names a guard directory belongs to another worker (or a stale one). Kept, the
+  // shim would take it for the user's hooks and call that shim, which calls back: git would never finish.
+  return pairs.filter(
+    ([key, value]) => !(key.toLowerCase() === "core.hookspath" && isGuardDirPath(value)),
+  );
+}
+
+/** Whether a path names a worker's guard directory: `.../external-push-guard/<worker>`. */
+function isGuardDirPath(path: string): boolean {
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  return parts.length >= 2 && parts[parts.length - 2] === GUARD_ROOT_NAME;
 }
 
 function shellQuote(value: string): string {

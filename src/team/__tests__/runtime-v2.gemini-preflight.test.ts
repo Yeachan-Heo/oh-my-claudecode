@@ -349,6 +349,9 @@ describe('runtime-v2 Gemini preflight routing', () => {
     expect(modelContractMocks.resolveValidatedBinaryPath).toHaveBeenCalledExactlyOnceWith('codex');
     expect(modelContractMocks.resolveValidatedBinaryPath).not.toHaveBeenCalledWith('gemini');
     expect(mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2]).toMatchObject({ provider: 'codex' });
+    // The start launch of a codex worker carries its push guard as the last GIT_CONFIG entry (last one wins).
+    const startEnv = mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2]?.envVars as Record<string, string>;
+    expect(startEnv[`GIT_CONFIG_KEY_${Number(startEnv.GIT_CONFIG_COUNT) - 1}`]).toBe('core.hooksPath');
     expect(runtime.config.workers[0]).toMatchObject({
       worker_cli: 'codex',
       assigned_tasks: ['1'],
