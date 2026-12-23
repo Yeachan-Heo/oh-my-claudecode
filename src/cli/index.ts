@@ -113,7 +113,6 @@ import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
 import { interopCommand } from './interop.js';
-import { registerVoiceCommand } from './commands/voice.js';
 import { askCommand, ASK_USAGE } from './ask.js';
 import { asideCommand } from './aside.js';
 import { adaptCommand, ADAPT_OPS, ADAPT_TARGETS } from './commands/adapt.js';
@@ -269,8 +268,6 @@ Requirements:
   .action(async () => {
     await interopCommand();
   });
-
-registerVoiceCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)
