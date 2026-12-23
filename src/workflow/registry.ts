@@ -318,6 +318,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'graph', kind: 'skill', decision: 'keep', riskClass: 'security-boundary', owner: REGISTRY_OWNER, notes: 'Declarative graph runtime with command execution and bounded read-only Agent SDK execution; CLI + skill entrypoints.' }),
   entry({ name: 'debug', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER }),
   entry({ name: 'deepinit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER }),
+  entry({ name: 'design-extract', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked extraction of design tokens, components and product records from existing code; writes only to its output directory.' }),
   entry({ name: 'design-lineage', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual design revision chain; writes only under the state root.' }),
   entry({ name: 'hud', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER }),
   entry({ name: 'issues', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual open-issue register; writes only under the state root.' }),
@@ -329,6 +330,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'computer-use', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Desktop control skill over the opt-in qwen-cua-driver MCP server (OMC_COMPUTER=1); the PreToolUse guard in scripts/computer-guard.mjs is a best-effort advisory check, not a boundary.' }),
   entry({ name: 'co-change', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked companion-file check for a diff; reports missing files, never edits.' }),
   entry({ name: 'pr-program', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in PR program inventory across repositories with a stored baseline; read-only on GitHub, reports material changes, never merges (ported from loopx, Apache-2.0).' }),
+  entry({ name: 'native-first', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Routes init, code review and security review to Claude Code native commands first; OMC only when the user wants other models or adversarial review.' }),
   entry({ name: 'plan-attest', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Records a local hash of an approved plan; the hash is not a human approval.' }),
 ];
 

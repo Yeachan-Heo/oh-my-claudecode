@@ -29,6 +29,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'curate-skills', maxBytes: 3000 },
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'deep-dive', maxBytes: 700 },
+  { name: 'design-extract', maxBytes: 3500 },
   { name: 'doc-sync', maxBytes: 8192 },
   { name: 'docs-audit', maxBytes: 8192 },
   { name: 'eval-integrity', maxBytes: 5000 },
@@ -67,6 +68,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
 
 // Repo-level scripts a skill tells the user to run from the repository or plugin root, by skill name.
 const REPO_ROOT_LINKS: Partial<Record<string, string[]>> = {
+  'design-extract': ['scripts/', 'scripts/cluster-colors.mjs', 'scripts/extract-tokens.mjs'],
   figma: ['scripts/figma-skills.mjs'],
   'prompt-craft': ['scripts/tool-prompt-probe.mjs'],
   refine: ['scripts/rubric-score.mjs'],
