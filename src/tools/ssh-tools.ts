@@ -4,7 +4,6 @@
  */
 
 import { z } from 'zod';
-import { childEnv } from '../utils/windows-search.js';
 import { loadSshHosts, notifySshHostsChanged, sshTargetArgs, type SshHostEntry } from '../lib/ssh-hosts.js';
 import {
   classifyHostInfo,
@@ -118,60 +117,6 @@ function remoteCommand(info: SshHostInfo | undefined, command: string, cwd: stri
 
 function isSshConnectionFailure(stderr: string): boolean {
   return SSH_FAILURE_PATTERN.test(stderr);
-}
-
-const activeSshChildren = new Set<ChildProcess>();
-
-/** Stops every running ssh child. The standalone server calls this during shutdown. */
-export function terminateActiveSshProcesses(): void {
-  for (const child of activeSshChildren) {
-    if (child.exitCode === null && !child.killed) child.kill();
-  }
-}
-
-function runSsh(args: string[], timeoutMs: number): Promise<SshRun> {
-  return new Promise((resolve) => {
-    let timedOut = false;
-    const child = execFile(
-      resolveSshExecutable(),
-      args,
-      { maxBuffer: MAX_BUFFER_BYTES, encoding: 'utf8', windowsHide: true, env: childEnv(process.env) },
-      (error, stdout, stderr) => {
-        if (timedOut) {
-          resolve({ stdout, stderr, timedOut: true, outputCut: false });
-          return;
-        }
-        if (error === null) {
-          resolve({ exitCode: 0, stdout, stderr, timedOut: false, outputCut: false });
-          return;
-        }
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-          resolve({ stdout, stderr, timedOut: false, outputCut: true });
-        } else if (typeof code === 'number') {
-          resolve({ exitCode: code, stdout, stderr, timedOut: false, outputCut: false });
-        } else if (typeof code !== 'string' && error.killed) {
-          resolve({ stdout, stderr, timedOut: true, outputCut: false });
-        } else {
-          resolve({ stdout, stderr, timedOut: false, outputCut: false, failure: error.message });
-        }
-      },
-    );
-    activeSshChildren.add(child);
-    const timer = setTimeout(() => {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      timedOut = true;
-      child.kill();
-    }, timeoutMs);
-    const cleanup = () => {
-      clearTimeout(timer);
-      activeSshChildren.delete(child);
-    };
-    child.once('close', cleanup);
-    child.once('error', cleanup);
-    // The remote command gets end of file on stdin. An open pipe would make a command that reads stdin wait until the timeout.
-    child.stdin?.end();
-  });
 }
 
 function connectFailureMessage(name: string, stderr: string): string {
