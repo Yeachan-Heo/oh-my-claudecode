@@ -32,6 +32,10 @@ export function updateAdvisorState(
   dir: string,
   change: (current: AdvisorStateRecord) => Partial<AdvisorStateRecord>,
 ): AdvisorStateRecord;
+export function updateAdvisorStateWhenFree(
+  dir: string,
+  change: (current: AdvisorStateRecord) => Partial<AdvisorStateRecord>,
+): AdvisorStateRecord;
 export function capBytes(text: string, maxBytes: number): string;
 export function appendInboxEntry(dir: string, entry: Record<string, unknown>): void;
 export interface AdvisorInboxEntry {

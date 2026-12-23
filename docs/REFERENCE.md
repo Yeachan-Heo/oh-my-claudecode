@@ -2137,7 +2137,7 @@ MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it
 
 ## Session advisor (`omc advisor`)
 
-Off unless `OMC_ADVISOR=1`. With it on, each counted main-session tool call may start a detached `claude -p` review of the transcript increment, when `OMC_ADVISOR_EVERY_TOOLS` or `OMC_ADVISOR_EVERY_MIN` says one is due. Its notes are shown with the output of the next tool call of that session; a blocker note holds one Stop. Reviews are stored under `<omc root>/state/advisor/`, one folder per session.
+Off unless `OMC_ADVISOR=1`. With it on, each counted main-session tool call may start a detached `claude -p` review of the transcript increment, when `OMC_ADVISOR_EVERY_TOOLS` or `OMC_ADVISOR_EVERY_MIN` says one is due. Its notes are shown with the output of the next tool call of that session; a blocker note holds one Stop. Notes are kept in `<omc root>/state/advisor/inbox.jsonl`, shared by the project; each session has its own folder `sessions/<session>/` with its counters (`state.json`), its locks and its job file.
 
 `omc advisor status [--json]` prints the switch, the review counters, their cost, the last error and the last notes. `omc advisor dump` prints every note of the inbox, one JSON object per line. Both only read that folder.
 

@@ -13,7 +13,7 @@ import { dirname, join } from 'path';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { advisorConfig, advisorDir, appendInboxEntry, capBytes, NOTE_MAX_BYTES, readAdvisorState, releaseRunLock, SEVERITIES, updateAdvisorState, VERDICTS } from './lib/advisor.mjs';
+import { advisorConfig, advisorDir, appendInboxEntry, capBytes, NOTE_MAX_BYTES, readAdvisorState, releaseRunLock, SEVERITIES, updateAdvisorStateWhenFree, VERDICTS } from './lib/advisor.mjs';
 import { maskSecrets } from './lib/jev-mask.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -212,7 +212,7 @@ async function runReview(job, dir) {
   const start = state.offset <= size ? state.offset : 0;
   const now = Date.now();
   if (start === size) {
-    updateAdvisorState(dir, (current) => ({ runs: current.runs + 1, lastError: null, lastErrorAt: null }));
+    updateAdvisorStateWhenFree(dir, (current) => ({ runs: current.runs + 1, lastError: null, lastErrorAt: null }));
     return;
   }
   const rendered = renderTranscript(readIncrement(job.transcriptPath, start, size));
@@ -249,7 +249,7 @@ async function runReview(job, dir) {
       note: capBytes(maskSecrets(verdict.note), NOTE_MAX_BYTES),
     });
   }
-  updateAdvisorState(dir, (current) => ({
+  updateAdvisorStateWhenFree(dir, (current) => ({
     offset: size,
     runs: current.runs + 1,
     costUsd: current.costUsd + verdict.costUsd,
@@ -260,7 +260,7 @@ async function runReview(job, dir) {
 
 function recordFailure(dir, error) {
   const now = Date.now();
-  updateAdvisorState(dir, (current) => ({
+  updateAdvisorStateWhenFree(dir, (current) => ({
     runs: current.runs + 1,
     costUsd: current.costUsd + (error?.costUsd ?? 0),
     lastError: { at: new Date(now).toISOString(), message: capBytes(maskSecrets(String(error?.message ?? error)), 300) },

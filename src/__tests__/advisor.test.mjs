@@ -8,7 +8,8 @@ import { describe, it, expect } from 'vitest';
 import { Buffer } from 'node:buffer';
 import { setTimeout as delay } from 'node:timers/promises';
 import { execFileSync, spawnSync } from 'child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { randomUUID } from 'crypto';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -19,11 +20,14 @@ import {
   appendInboxEntry,
   capBytes,
   markAdvisorDelivered,
+  onMainToolCall,
   peekAdvisorNotes,
+  readAdvisorState,
   runInProgress,
   sessionAdvisorDir,
   updateAdvisorState,
 } from '../../scripts/lib/advisor.mjs';
+import { processStartIdentity } from '../../scripts/lib/state-lock.mjs';
 import { readAdvisorView, renderAdvisorDump, renderAdvisorStatus } from '../cli/commands/advisor.ts';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -376,21 +380,56 @@ describe('advisor run lock and status', () => {
     expect(runInProgress(sessionAdvisorDir(advisorDir(root), 'session-b'))).toBe(false);
   });
 
-  it('updateAdvisorState removes a state.lock left by a writer that died, and keeps none after its own update', () => {
+  it('updateAdvisorState takes over a state.lock left by a dead writer, and keeps none after its own update', () => {
     const root = mkdtempSync(join(tmpdir(), 'omc-advisor-state-lock-'));
     try {
       const dir = sessionAdvisorDir(advisorDir(root), 'session-a');
       mkdirSync(dir, { recursive: true });
       const lock = join(dir, 'state.lock');
-      writeFileSync(lock, '');
-      const old = new Date(Date.now() - 60 * 1000);
-      utimesSync(lock, old, old);
+      writeFileSync(lock, `${JSON.stringify({ version: 1, pid: 2147483647, processStart: 'gone', createdAt: new Date().toISOString(), nonce: randomUUID() })}\n`);
       expect(updateAdvisorState(dir, () => ({ runs: 1 })).runs).toBe(1);
       expect(existsSync(lock)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('a fresh state.lock of a live process is not removed: nothing is written and the hook passes the tool call', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-advisor-state-lock-'));
+    try {
+      const dir = sessionAdvisorDir(advisorDir(root), 'session-a');
+      mkdirSync(dir, { recursive: true });
+      const lock = join(dir, 'state.lock');
+      const holder = process.ppid;
+      const processStart = processStartIdentity(holder);
+      expect(processStart).toEqual(expect.any(String));
+      writeFileSync(lock, `${JSON.stringify({ version: 1, pid: holder, processStart, createdAt: new Date().toISOString(), nonce: randomUUID() })}\n`);
+      expect(() => updateAdvisorState(dir, () => ({ runs: 1 }))).toThrow(/state\.lock is busy/);
+      expect(existsSync(lock)).toBe(true);
+      expect(readAdvisorState(dir).runs).toBe(0);
+      expect(onMainToolCall({ stateDir: root, directory: root, transcriptPath: undefined, sessionId: 'session-a', env: { OMC_ADVISOR: '1' } })).toBe(false);
+      expect(readAdvisorState(dir).toolsSinceRun).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  it('a state.lock that can be neither taken nor removed does not hang or fail the hook', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-advisor-state-lock-'));
+    try {
+      const dir = sessionAdvisorDir(advisorDir(root), 'session-a');
+      const lock = join(dir, 'state.lock');
+      mkdirSync(lock, { recursive: true });
+      const started = Date.now();
+      expect(() => updateAdvisorState(dir, () => ({ runs: 1 }))).toThrow(/state\.lock is busy/);
+      expect(onMainToolCall({ stateDir: root, directory: root, transcriptPath: undefined, sessionId: 'session-a', env: { OMC_ADVISOR: '1' } })).toBe(false);
+      expect(statSync(lock).isDirectory()).toBe(true);
+      expect(readAdvisorState(dir).runs).toBe(0);
+      expect(Date.now() - started).toBeLessThan(15000);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20000);
 
   it('the status and the dump read the counters of every session and the shared inbox', () => {
     const project = mkdtempSync(join(tmpdir(), 'omc-advisor-cli-'));
