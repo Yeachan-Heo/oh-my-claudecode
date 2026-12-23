@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -52,6 +52,72 @@ function hasDelegationNotice(output: Record<string, unknown>): boolean {
       'additionalContext' in hookSpecificOutput,
   );
 }
+
+const RETIRED_SKILL_STUBS = [
+  'ultrawork', 'ultraqa', 'ccg', 'deep-dive', 'sciomc', 'learner', 'mcp-setup', 'merge-readiness',
+  'omc-reference', 'omc-teams', 'writer-memory',
+];
+
+// Each run gets a git repository and an isolated home under one temp root. The hook then writes its state inside that
+// root, where the assertions look; without the isolation it wrote to the real ~/.omc and the test searched an empty directory.
+function makeSkillFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'omc-retired-skill-'));
+  const project = join(root, 'project');
+  const home = join(root, 'home');
+  mkdirSync(project, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
+  return {
+    root,
+    project,
+    env: { HOME: home, USERPROFILE: home, OMC_STATE_DIR: join(root, 'omc-state') },
+  };
+}
+
+function invokeSkill(skill: string, cwd: string, env: Record<string, string>) {
+  const result = spawnSync('node', [hookScript], {
+    input: JSON.stringify({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Skill',
+      tool_input: { skill },
+      session_id: 'retired-skill-template-test',
+      cwd,
+    }),
+    encoding: 'utf-8',
+    env: { ...process.env, ...env },
+  });
+  expect(result.status).toBe(0);
+}
+
+function skillStateFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return skillStateFiles(path);
+    return entry.name === 'skill-active-state.json' ? [path] : [];
+  });
+}
+
+describe('pre-tool-use template retired skill names', () => {
+  it.each(RETIRED_SKILL_STUBS)('writes no skill state when the retired %s is invoked', (skill) => {
+    const { root, project, env } = makeSkillFixture();
+    try {
+      invokeSkill(skill, project, env);
+      expect(skillStateFiles(root)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('still writes skill state for a live medium-protection skill', () => {
+    const { root, project, env } = makeSkillFixture();
+    try {
+      invokeSkill('plan', project, env);
+      expect(skillStateFiles(root)).toHaveLength(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('pre-tool-use template source extension detection', () => {
   it('does not warn for .json with stderr redirect', () => {

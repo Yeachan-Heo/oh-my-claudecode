@@ -996,6 +996,15 @@ export function getWorktreeRoot(cwd?: string): string | null {
 }
 
 /**
+ * The directory that anchors project state for `directory`: its git worktree root, or the literal git toplevel under
+ * OMC_STATE_DIR (as resolveToWorktreeRoot picks it). A directory outside git is returned unchanged. Unlike
+ * resolveToWorktreeRoot it neither logs nor falls back to the process cwd.
+ */
+export function resolveSessionStateAnchor(directory: string, env: NodeJS.ProcessEnv = process.env): string {
+  return (env.OMC_STATE_DIR ? getGitTopLevel(directory) : getWorktreeRoot(directory)) ?? directory;
+}
+
+/**
  * Validate that a path is safe (no traversal attacks).
  *
  * @throws Error if path contains traversal sequences
@@ -1678,7 +1687,11 @@ export interface ResolveSessionStatePathsOptions {
   migrate?: boolean;
   /** Exact JSON filename for transient state files outside the `*-state.json` naming scheme. */
   fileName?: string;
-  /** Explicit OMC root for cwd-independent session state such as the session guard. */
+  /**
+   * An explicit OMC root: one the caller already resolved, or the root of cwd-independent session state such as the session
+   * guard. The path layout is unchanged; only the root lookup is skipped, so a caller that resolved the root for other state
+   * does not resolve it twice (and stays inside its own time budget).
+   */
   omcRoot?: string;
   /** Hash a session ID that fails validation instead of throwing (the session guard accepts arbitrary session IDs). */
   hashInvalidSessionId?: boolean;
@@ -1707,7 +1720,7 @@ export function resolveSessionStatePaths(
   const normalizedName = stateName.endsWith('-state') ? stateName : `${stateName}-state`;
   const fileName = opts?.fileName ?? `${normalizedName}.json`;
   if (
-    opts?.fileName !== undefined
+    (opts?.fileName !== undefined || opts?.omcRoot !== undefined)
     && (fileName.trim() !== fileName || !/^[A-Za-z0-9][A-Za-z0-9_-]*\.json$/.test(fileName))
   ) {
     throw new Error(`Invalid session state filename: ${fileName}`);
@@ -1715,8 +1728,9 @@ export function resolveSessionStatePaths(
   if (opts?.omcRoot !== undefined && opts.omcRoot.trim() === '') {
     throw new Error('Invalid omcRoot: must be a non-empty path');
   }
+  const anchor = opts?.omcRoot === undefined && worktreeRoot ? resolveSessionStateAnchor(worktreeRoot) : undefined;
   const resolveFor = (relativePath: string): string => {
-    if (opts?.omcRoot === undefined) return resolveOmcPath(relativePath, worktreeRoot);
+    if (opts?.omcRoot === undefined) return resolveOmcPath(relativePath, anchor);
     const root = resolve(opts.omcRoot);
     const fullPath = resolve(root, relativePath);
     const rel = relative(root, fullPath);
@@ -1772,7 +1786,8 @@ export function isLegacyStateMigrationEnabled(): boolean {
  */
 export function getSessionStateDir(sessionId: string, worktreeRoot?: string): string {
   validateSessionId(sessionId);
-  return join(getOmcRoot(worktreeRoot), 'state', 'sessions', sessionId);
+  const anchor = worktreeRoot ? resolveSessionStateAnchor(worktreeRoot) : undefined;
+  return join(getOmcRoot(anchor), 'state', 'sessions', sessionId);
 }
 
 /**
@@ -1782,7 +1797,8 @@ export function getSessionStateDir(sessionId: string, worktreeRoot?: string): st
  * @returns Array of session IDs
  */
 export function listSessionIds(worktreeRoot?: string): string[] {
-  const sessionsDir = join(getOmcRoot(worktreeRoot), 'state', 'sessions');
+  const anchor = worktreeRoot ? resolveSessionStateAnchor(worktreeRoot) : undefined;
+  const sessionsDir = join(getOmcRoot(anchor), 'state', 'sessions');
 
   if (!existsSync(sessionsDir)) {
     return [];
