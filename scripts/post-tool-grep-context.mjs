@@ -26,6 +26,10 @@ const MISSING_WINDOW_MS = 10 * 60 * 1000;
 const SWEEP_AGE_MS = 24 * 60 * 60 * 1000;
 const SEARCH_COMMANDS = new Set(['grep', 'rg', 'ugrep']);
 const MOVE_COMMANDS = new Set(['cd', 'pushd', 'popd']);
+// Words that may stand before the command word of a stage. `builtin` runs its command as it is; the others run it under a condition
+// or in a group, so a move behind them may not apply.
+const COMMAND_PREFIXES = new Set(['builtin', '!', '{', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time', 'command']);
+const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const HIT_LINE = /^(.+?):([1-9]\d*):/;
 const REPEAT_NOTE = 'Powtórzone to samo zapytanie w ciągu 10 minut nie dostanie tego bloku.';
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -57,6 +61,21 @@ function movedTo(directory, stage, command) {
 }
 
 /**
+ * The index of the command word of a stage, and whether only `builtin` stands before it. The index is -1 when the stage has no
+ * command word. A word that is only an argument (`echo cd`) is never the command word.
+ */
+function commandWordOf(stage, command) {
+  let plain = true;
+  for (let index = 0; index < stage.length; index += 1) {
+    const word = wordValue(stage[index], command);
+    if (word === 'builtin') continue;
+    if (!COMMAND_PREFIXES.has(word) && !ASSIGNMENT_WORD.test(word)) return { index, plain };
+    plain = false;
+  }
+  return { index: -1, plain };
+}
+
+/**
  * Whether the last command of the last pipeline of a Bash command is grep, rg or ugrep, and the directory it ran in: the
  * session directory moved by every `cd` or `pushd` that came before it as a command of its own. The directory is null when
  * it cannot be told (a `cd` with a variable, `-`, no argument, or one that only runs on a failure or in the background).
@@ -78,14 +97,15 @@ function searchOf(command, sessionDirectory) {
       continue;
     }
     if (token.type !== 'op') continue;
-    // A `cd` behind a reserved word, `!`, `builtin` or `{` has another word first, so the first three words are read.
-    const head = stage.slice(0, 3).map((word) => basename(wordValue(word, command)));
-    if (!SEARCH_COMMANDS.has(head[0]) && head.some((name) => MOVE_COMMANDS.has(name))) {
+    // Only a `cd`, `pushd` or `popd` that is the command of the stage moves the directory; one that is an argument does not.
+    const { index, plain } = commandWordOf(stage, command);
+    const name = index === -1 ? null : basename(wordValue(stage[index], command));
+    if (MOVE_COMMANDS.has(name)) {
       moved = true;
-      // The move is certain only when the shell runs this stage: it starts the command or follows `;` or a newline, and ends the same way.
-      const certain = MOVE_COMMANDS.has(head[0]) && (before === null || before === ';' || before === '\n') && ['&&', ';', '\n'].includes(token.value);
+      // The move is certain only when the shell runs this stage: it starts the command (or follows only `builtin`) and follows `;` or a newline, and ends the same way.
+      const certain = plain && (before === null || before === ';' || before === '\n') && ['&&', ';', '\n'].includes(token.value);
       // A stage inside a pipeline runs in a subshell, and a `cd` that runs only on a failure or in the background may not apply.
-      if (certain && !afterPipe) directory = head[0] === 'popd' ? null : movedTo(directory, stage, command);
+      if (certain && !afterPipe) directory = name === 'popd' ? null : movedTo(directory, stage.slice(index), command);
       else if (!['|', '|&'].includes(token.value) && !afterPipe) directory = null;
     }
     if (token.value === '(' || token.value === ')') grouped = true;
