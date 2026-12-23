@@ -50,7 +50,7 @@ export function rollbackPacketCommand(): Command {
 
   command
     .command("create")
-    .description("Write a packet under .omc/rollback-packets/ (plan only; nothing is reverted)")
+    .description("Write a packet to the rollback-packets folder of the state root (plan only; nothing is reverted)")
     .requiredOption("--goal-id <id>", "Goal the packet compensates")
     .requiredOption("--trigger <kind>", `Trigger kind: ${TRIGGER_KINDS.join(", ")}`)
     .requiredOption("--summary <text>", "One-line summary of what went wrong")
@@ -95,7 +95,7 @@ export function rollbackPacketCommand(): Command {
 
   command
     .command("link")
-    .description("Link a commit to a goal (appends to .omc/rollback-packets/linkage.jsonl)")
+    .description("Link a commit to a goal (appends to linkage.jsonl in the rollback-packets folder of the state root)")
     .requiredOption("--commit <sha>", "Commit (hex prefix, 4 to 40 characters)")
     .requiredOption("--goal-id <id>", "Goal the commit compensates, supersedes or validates")
     .option("--relation <relation>", `Relation: ${LINK_RELATIONS.join(", ")}`, "compensates")

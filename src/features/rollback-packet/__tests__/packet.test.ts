@@ -4,6 +4,7 @@ import os from "os";
 import path from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { rollbackPacketCommand } from "../../../cli/rollback-packet.js";
+import { clearWorktreeCache } from "../../../lib/worktree-paths.js";
 import { createCheckpoint } from "../../checkpoint/index.js";
 import {
   checkRollbackPacket,
@@ -65,6 +66,43 @@ describe("rollback packet create and check", () => {
     expect(packet.plan.map((step: { kind: string }) => step.kind)).toEqual(["git_revert", "validation"]);
     expect(Object.values(packet.boundary).every((value) => value === false)).toBe(true);
     expect(checkRollbackPacket(repo, file)).toEqual([]);
+  });
+
+  it("does not read a credential label word in a goal id as a credential", () => {
+    for (const goalId of ["G001-rotate-token-for-api-v2", "G002-password-reset", "G003-secret-rotation", "G004-token-budget"]) {
+      const { file } = createRollbackPacket(repo, {
+        goalId,
+        commit: short,
+        trigger: "validation_regression",
+        summary: "testy czerwone",
+      });
+      expect(readJson(file).goal_id).toBe(goalId);
+      expect(checkRollbackPacket(repo, file)).toEqual([]);
+    }
+  });
+
+  it("still refuses a provider token shape in a goal id", () => {
+    expect(() =>
+      createRollbackPacket(repo, {
+        goalId: "G001-ghp_0123456789abcdef0123-x",
+        commit: short,
+        trigger: "validation_regression",
+        summary: "testy czerwone",
+      }),
+    ).toThrow(/credential_value/);
+  });
+
+  it("reports credential_value for a credential in a field inside boundary", () => {
+    const { file } = createRollbackPacket(repo, {
+      goalId: "G002-x",
+      commit: short,
+      trigger: "validation_regression",
+      summary: "testy czerwone",
+    });
+    mutate(file, (packet) => {
+      packet.boundary.note = "api_key=abcd1234efgh5678";
+    });
+    expect(codes(checkRollbackPacket(repo, file))).toContain("credential_value");
   });
 
   it("reports history_rewrite_requires_gate for a history rewrite step without requires_gate", () => {
@@ -207,6 +245,31 @@ describe("rollback packet create and check", () => {
       }),
     ).toThrow(/credential_value/);
     expect(fs.existsSync(path.join(repo, ".omc", "rollback-packets"))).toBe(false);
+  });
+
+  it("keeps packets and linkage in the state directory when OMC_STATE_DIR is set", () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "rollback-state-"));
+    const previous = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    clearWorktreeCache();
+    try {
+      const { file } = createRollbackPacket(repo, {
+        goalId: "G002-x",
+        commit: short,
+        trigger: "validation_regression",
+        summary: "testy czerwone",
+      });
+      expect(file.includes(path.basename(stateDir))).toBe(true);
+      expect(fs.existsSync(path.join(repo, ".omc", "rollback-packets"))).toBe(false);
+      linkCommit(repo, short, "G002-x");
+      expect(showCommitLinks(repo, short)).toEqual([expect.objectContaining({ goal_id: "G002-x" })]);
+      expect(checkRollbackPacket(repo, file)).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous;
+      clearWorktreeCache();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 
   it("refuses a linkage file with a broken line, and names the line", () => {

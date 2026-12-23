@@ -1,5 +1,6 @@
 /**
- * Rollback packets on disk: create and check. Packets live in `.omc/rollback-packets/` under the repository top level.
+ * Rollback packets on disk: create and check. Packets live in `rollback-packets/` under the OMC state root (`getOmcRoot`):
+ * `.omc/` in the repository, or `$OMC_STATE_DIR/<project>/` when OMC_STATE_DIR is set.
  *
  * A packet is a plan. Nothing here reverts, rewrites or pushes anything; the git calls only read refs and objects.
  */
@@ -9,6 +10,7 @@ import { randomBytes } from "crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
 import { listCheckpoints } from "../checkpoint/index.js";
+import { getOmcRoot } from "../../lib/worktree-paths.js";
 import { checkRollbackPacketData, type PacketFinding, type PublicTextOptions, TEXT_FINDING_CODES } from "./check.js";
 import {
   CHECKPOINT_REF_PREFIX,
@@ -20,7 +22,8 @@ import {
   type TriggerKind,
 } from "./schema.js";
 
-export const PACKETS_DIR = ".omc/rollback-packets";
+/** The packets folder under the OMC state root. */
+export const PACKETS_DIR = "rollback-packets";
 export const LINKAGE_FILE = "linkage.jsonl";
 
 /** What a linked commit does for its goal: undoes it, replaces it, or validates it. */
@@ -90,7 +93,7 @@ function repoRoot(cwd: string): string {
 }
 
 function packetsDir(cwd: string): string {
-  return join(repoRoot(cwd), PACKETS_DIR);
+  return join(getOmcRoot(repoRoot(cwd)), PACKETS_DIR);
 }
 
 function resolveCommit(cwd: string, ref: string): string {
@@ -134,7 +137,7 @@ const VALIDATION_STEP: PlanStep = {
 };
 
 /**
- * Writes `.omc/rollback-packets/<packet_id>.json`. Refuses an unknown trigger, a history rewrite without a checkpoint
+ * Writes `<packet_id>.json` to the packets folder of the state root. Refuses an unknown trigger, a history rewrite without a checkpoint
  * from `omc checkpoint list`, and an unknown commit. A packet without a commit is written with a warning that names
  * the link command.
  */
@@ -271,7 +274,7 @@ export function showCommitLinks(cwd: string, commit: string): LinkRow[] {
   return readLinkage(cwd).filter((row) => row.commit === full);
 }
 
-/** A packet file path (a path, or a packet id under `.omc/rollback-packets/`). */
+/** A packet file path (a path, or a packet id in the packets folder). */
 function packetFile(cwd: string, ref: string): string {
   if (ref.endsWith(".json") || ref.includes("/")) return resolve(cwd, ref);
   if (!PACKET_ID.test(ref)) throw new RollbackPacketError(`invalid packet id "${ref}"`);

@@ -233,6 +233,8 @@ export type RewardRecord = RewardPreview & { ts: string };
  * This is the only write of the feature; goals.json and ledger.jsonl are not touched.
  */
 export async function applyHumanReward(cwd: string, input: RewardInput, previewId: string, options: RewardOptions): Promise<RewardRecord> {
+  // Checked before any directory is created: a refused apply (an unknown target, a stale preview) leaves no plan directory.
+  await checkPreview(cwd, input, previewId, options);
   const path = ultragoalDecisionsPath(cwd, options.planId);
   await mkdir(dirname(path), { recursive: true });
   // One apply at a time: the lock file is created exclusively, and the id check and the append happen inside the lock, so
@@ -247,16 +249,22 @@ export async function applyHumanReward(cwd: string, input: RewardInput, previewI
     throw error;
   }
   try {
-    const preview = await previewHumanReward(cwd, input, options);
-    if (preview.preview_id !== previewId) {
-      throw new RewardError('stale_preview', 'The preview is stale: the reward or the decisions file changed since the preview. Run preview again.');
-    }
+    const preview = await checkPreview(cwd, input, previewId, options);
     const record: RewardRecord = { ts: new Date().toISOString(), ...preview };
     await appendFile(path, `${JSON.stringify(record)}\n`);
     return record;
   } finally {
     await rm(lock, { force: true });
   }
+}
+
+/** Recomputes the preview of the input and refuses it when its id differs (a changed payload or another decisions row). */
+async function checkPreview(cwd: string, input: RewardInput, previewId: string, options: RewardOptions): Promise<RewardPreview> {
+  const preview = await previewHumanReward(cwd, input, options);
+  if (preview.preview_id !== previewId) {
+    throw new RewardError('stale_preview', 'The preview is stale: the reward or the decisions file changed since the preview. Run preview again.');
+  }
+  return preview;
 }
 
 export type HumanRewardRow = RewardRecord;

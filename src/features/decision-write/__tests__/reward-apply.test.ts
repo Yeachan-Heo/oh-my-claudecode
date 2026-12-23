@@ -101,6 +101,13 @@ describe('reward apply', () => {
     expect(decisionRows()).toHaveLength(1);
   });
 
+  it('refuses an unknown target before it creates the plan directory', async () => {
+    const { goalId } = await startedGoal();
+    const refused = await applyHumanReward(cwd, rewardInput(goalId, '1999-01-01T00:00:00.000Z'), 'unused', { settings: NO_MARKERS, planId: 'typo' }).catch((error: unknown) => error);
+    expect((refused as RewardError).code).toBe('unknown_target');
+    expect(existsSync(join(cwd, '.omc', 'ultragoal', 'plans', 'typo'))).toBe(false);
+  });
+
   it('refuses an id of a different payload, with stale_preview', async () => {
     const { goalId, ts } = await startedGoal();
     const preview = await previewHumanReward(cwd, rewardInput(goalId, ts), { settings: NO_MARKERS });

@@ -7,6 +7,7 @@
 
 import {
   CATEGORY_CREDENTIAL,
+  CATEGORY_CREDENTIAL_LABEL,
   CATEGORY_LOCAL_PATH,
   CATEGORY_ORG_MARKER,
   classifyPrivateText,
@@ -42,6 +43,7 @@ export interface CheckOptions {
 const CODE_BY_TEXT_CATEGORY: Readonly<Record<string, string>> = {
   [CATEGORY_LOCAL_PATH]: "absolute_path",
   [CATEGORY_CREDENTIAL]: "credential_value",
+  [CATEGORY_CREDENTIAL_LABEL]: "credential_value",
   [CATEGORY_ORG_MARKER]: "org_marker",
 };
 
@@ -60,16 +62,24 @@ function collectStrings(value: unknown, path: string, out: Array<[string, string
   }
 }
 
+// The identifiers the program builds from a goal title carry its words: a title such as "rotate token for api v2" is not a
+// credential. The other text rules still read them, so a token shape, a path or an organization marker is refused.
+const IDENTIFIER_KEYS: ReadonlySet<string> = new Set(["packet_id", "goal_id"]);
+const IDENTIFIER_CATEGORIES: ReadonlySet<string> = new Set(
+  [...PUBLIC_BOUNDARY_CATEGORIES].filter((category) => category !== CATEGORY_CREDENTIAL_LABEL),
+);
+
 // Scans the document as it was read, not the parsed packet: the schema drops the fields it does not name, and a credential
-// in one of them must still be found.
+// in one of them must still be found, including a field inside `boundary`.
 function checkText(raw: object, publicText: PublicTextOptions | undefined, findings: PacketFinding[]): void {
-  const strings: Array<[string, string]> = [];
   for (const [key, value] of Object.entries(raw)) {
-    if (key !== "boundary") collectStrings(value, key, strings);
-  }
-  for (const [path, value] of strings) {
-    for (const hit of classifyPrivateText(value, PUBLIC_BOUNDARY_CATEGORIES, publicText)) {
-      findings.push({ code: CODE_BY_TEXT_CATEGORY[hit.category], path, message: hit.reason });
+    const strings: Array<[string, string]> = [];
+    collectStrings(value, key, strings);
+    const categories = IDENTIFIER_KEYS.has(key) ? IDENTIFIER_CATEGORIES : PUBLIC_BOUNDARY_CATEGORIES;
+    for (const [path, text] of strings) {
+      for (const hit of classifyPrivateText(text, categories, publicText)) {
+        findings.push({ code: CODE_BY_TEXT_CATEGORY[hit.category], path, message: hit.reason });
+      }
     }
   }
 }
