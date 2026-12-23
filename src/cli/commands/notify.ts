@@ -1,7 +1,9 @@
 import { Command } from 'commander';
 import { readFileSync } from 'fs';
+import { resolve } from 'path';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { approvePairing } from '../../notifications/platforms/pairing.js';
-import { platformSwitchName } from '../../notifications/platforms/registry.js';
+import { platformAdapter, platformSwitchName } from '../../notifications/platforms/registry.js';
 import { getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
 import { dispatchNotifications } from '../../notifications/dispatcher.js';
 import { redactTokens } from '../../notifications/redact.js';
@@ -35,8 +37,10 @@ export interface NotifySendOptions {
 
 export interface NotifySendDeps {
   config: NotificationConfig | null;
+  /** The session the command runs in (CLAUDE_CODE_SESSION_ID); an off-record session sends nothing. */
+  sessionId?: string;
   /** Checks a --file path and returns the path to read; a refusal throws. Used only when OMC_NOTIFY_SEND_FILE_IN_PROJECT=1. */
-  checkFile?(path: string): string;
+  checkFile(path: string): string;
   readFile(path: string): string;
   readStdin(): Promise<string>;
   stdinIsTTY: boolean;
@@ -57,6 +61,9 @@ function refuse(message: string): NotifySendOutcome {
 export async function runNotifySend(options: NotifySendOptions, deps: NotifySendDeps): Promise<NotifySendOutcome> {
   if (process.env.OMC_NOTIFY_SEND !== '1') {
     return refuse('omc notify send is off: set OMC_NOTIFY_SEND=1 to let this command send chat messages.');
+  }
+  if (isOffRecordEgress({ sessionId: deps.sessionId })) {
+    return refuse('omc notify send is off: this session is off-record (omc: off-record), so nothing is sent.');
   }
   if (!deps.config) {
     return refuse('No notification config: set the notifications block in .omc-config.json or the OMC_* platform variables.');
@@ -137,7 +144,7 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
 
 /** The --file path to read: checked against the project only when OMC_NOTIFY_SEND_FILE_IN_PROJECT=1, else read as given. */
 function filePathToRead(path: string, deps: NotifySendDeps): string {
-  return deps.checkFile && process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT === '1' ? deps.checkFile(path) : path;
+  return process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT === '1' ? deps.checkFile(path) : path;
 }
 
 async function readAllStdin(): Promise<string> {
@@ -161,7 +168,9 @@ function sendCommand(): Command {
         { ...options, message },
         {
           config: getNotificationConfig(),
-          checkFile: (path) => projectFile(path).filePath,
+          sessionId: process.env.CLAUDE_CODE_SESSION_ID,
+          // A relative path is relative to the directory the command runs in, then checked against the project.
+          checkFile: (path) => projectFile(resolve(path)).filePath,
           readFile: (path) => readFileSync(path, 'utf8'),
           readStdin: readAllStdin,
           stdinIsTTY: process.stdin.isTTY === true,
@@ -181,6 +190,12 @@ export function notifyCommand(): Command {
     .argument('<platform>', 'Chat platform id, for example ntfy')
     .argument('<code>', 'Pairing code sent to the owner')
     .action((platform: string, code: string) => {
+      const adapter = platformAdapter(platform);
+      if (!adapter || adapter.allowsPairing === false) {
+        console.error(`platform ${platform} takes no pairing: its adapter sends no pairing code, so there is nothing to approve.`);
+        process.exitCode = 1;
+        return;
+      }
       const result = approvePairing(platform, code);
       if (!result.ok) {
         console.error(result.error);

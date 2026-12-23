@@ -24,11 +24,19 @@ export interface ChatEvent {
   targetId?: string;
   /** True for a one-to-one chat; those are skipped unless the observer is asked for them. */
   direct: boolean;
+  /**
+   * Set by a source on an event of a history read that comes after the live run started: the channel's history was not
+   * read yet when the run went live. The observer hands its window over as a history read.
+   */
+  history?: boolean;
 }
 
-/** A source of chat events. `start` resolves when the source has stopped, and `stop` ends it. */
+/**
+ * A source of chat events. `start` resolves when the source has stopped, and `stop` ends it. A source with a history to
+ * read calls `onCaughtUp` once that history is delivered; the events after it are live.
+ */
 export interface ChatSource {
   readonly id: string;
-  start(onEvent: (event: ChatEvent) => void): Promise<void>;
+  start(onEvent: (event: ChatEvent) => void, onCaughtUp?: () => void): Promise<void>;
   stop(): Promise<void>;
 }

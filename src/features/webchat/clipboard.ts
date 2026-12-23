@@ -59,8 +59,8 @@ function describeFailure(result: SpawnSyncReturns<string>): string {
 }
 
 /**
- * Puts the text on the clipboard. Returns the name of the method used; OSC 52 (the
- * terminal sets the clipboard) is the last resort when no tool is installed.
+ * Puts the text on the clipboard. Returns the name of the method used. OSC 52 (the terminal sets the
+ * clipboard) is the last resort when no tool is installed, and only on a terminal: elsewhere the sequence reaches nothing.
  */
 export function copyClipboardText(text: string, cwd: string, env: NodeJS.ProcessEnv = process.env): string {
   const custom = env.OMC_WEBCHAT_COPY_CMD;
@@ -73,6 +73,9 @@ export function copyClipboardText(text: string, cwd: string, env: NodeJS.Process
     const result = spawnSync(tool.command, tool.args, { cwd, input: text, encoding: 'utf-8', stdio: COPY_STDIO, timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
     if (isMissing(result)) continue;
     if (result.status === 0) return tool.command;
+  }
+  if (process.stdout.isTTY !== true) {
+    throw new WebchatError('no clipboard tool found (pbcopy, wl-copy, xclip, xsel, PowerShell) and stdout is not a terminal; set OMC_WEBCHAT_COPY_CMD');
   }
   process.stdout.write(`\x1b]52;c;${Buffer.from(text, 'utf-8').toString('base64')}\x07`);
   return 'OSC 52';

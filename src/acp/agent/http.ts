@@ -1,7 +1,7 @@
 /**
  * `omc serve`: the agent engine behind a local HTTP API. It listens on 127.0.0.1 only, and every
  * /v1 route needs OMC_SERVE_TOKEN as a bearer token. A run keeps its events in memory, so an SSE
- * client that connects late still receives all of them.
+ * client that connects late still receives all of them, for the retention time after the run ends.
  */
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -15,6 +15,8 @@ export interface ServeOptions {
   env?: NodeJS.ProcessEnv;
   /** Working directory of the sessions. Default: the process working directory. */
   cwd?: string;
+  /** How long a finished run stays readable and an idle named session stays open. Default: 10 minutes. */
+  retentionMs?: number;
 }
 
 export interface ServeHandle {
@@ -28,6 +30,9 @@ type Json = Record<string, unknown>;
 /** Largest request body accepted, in bytes. */
 const MAX_BODY_BYTES = 1024 * 1024;
 
+/** How long a finished run stays readable, and how long a named session stays open without a run. */
+const DEFAULT_RETENTION_MS = 10 * 60 * 1000;
+
 type RunState = 'running' | 'completed' | 'failed' | 'cancelled';
 
 interface Run {
@@ -40,6 +45,12 @@ interface Run {
   session: AgentSession;
   /** A session the run created for itself is closed when the run ends. */
   ownsSession: boolean;
+}
+
+/** A named session, and the timer that closes it after the retention time without a run. */
+interface NamedSession {
+  session: AgentSession;
+  idle?: NodeJS.Timeout;
 }
 
 class HttpError extends Error {
@@ -60,7 +71,7 @@ export async function startServe(options: ServeOptions): Promise<ServeHandle> {
   const token = serveToken(env);
   if (!token) throw new AcpError('ACP_SERVE_TOKEN_MISSING', 'OMC_SERVE_TOKEN must be set: omc serve only runs with a bearer token');
 
-  const app = new ServeApp(token, options.cwd ?? process.cwd());
+  const app = new ServeApp(token, options.cwd ?? process.cwd(), options.retentionMs ?? DEFAULT_RETENTION_MS);
   const server = createServer((req, res) => void app.handle(req, res));
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -72,11 +83,12 @@ export async function startServe(options: ServeOptions): Promise<ServeHandle> {
 
 class ServeApp {
   private readonly runs = new Map<string, Run>();
-  private readonly named = new Map<string, AgentSession>();
+  private readonly named = new Map<string, NamedSession>();
 
   constructor(
     private readonly token: string,
     private readonly cwd: string,
+    private readonly retentionMs: number,
   ) {}
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -116,7 +128,10 @@ class ServeApp {
   async close(server: Server): Promise<void> {
     // A running turn is interrupted first, so the SDK does not keep working after the server is gone.
     for (const run of this.runs.values()) if (run.state === 'running') void run.session.cancel().catch(() => undefined);
-    for (const session of this.named.values()) session.close();
+    for (const entry of this.named.values()) {
+      clearTimeout(entry.idle);
+      entry.session.close();
+    }
     for (const run of this.runs.values()) if (run.ownsSession) run.session.close();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -136,19 +151,20 @@ class ServeApp {
     const sessionName = optionalString(body, 'session');
     const session = sessionName === undefined ? new AgentSession({ cwd: this.cwd }) : this.namedSession(sessionName);
     if (session.busy) throw new HttpError(409, 'session_busy', 'the session is running a prompt');
-    const run = this.startRun(session, prompt, sessionName === undefined);
+    const run = this.startRun(session, prompt, sessionName);
     send(res, 202, { run_id: run.id, ...(sessionName !== undefined ? { session: sessionName } : {}) });
   }
 
   private namedSession(name: string): AgentSession {
     const existing = this.named.get(name);
-    if (existing && !existing.finished) return existing;
+    if (existing) clearTimeout(existing.idle);
+    if (existing && !existing.session.finished) return existing.session;
     const session = new AgentSession({ cwd: this.cwd });
-    this.named.set(name, session);
+    this.named.set(name, { session });
     return session;
   }
 
-  private startRun(session: AgentSession, prompt: string, ownsSession: boolean): Run {
+  private startRun(session: AgentSession, prompt: string, sessionName: string | undefined): Run {
     const run: Run = {
       id: randomUUID(),
       state: 'running',
@@ -156,9 +172,13 @@ class ServeApp {
       listeners: new Set(),
       approvals: new Map(),
       session,
-      ownsSession,
+      ownsSession: sessionName === undefined,
     };
     this.runs.set(run.id, run);
+    const settle = (outcome: StopReason | Error): void => {
+      finish(run, outcome);
+      this.retire(run, sessionName);
+    };
     session
       .prompt(prompt, {
         onEvent: (event) => {
@@ -168,10 +188,25 @@ class ServeApp {
         onPermission: (request) => askApproval(run, request),
       })
       .then(
-        (stopReason) => finish(run, stopReason),
-        (error: unknown) => finish(run, error instanceof Error ? error : new Error(String(error))),
+        (stopReason) => settle(stopReason),
+        (error: unknown) => settle(error instanceof Error ? error : new Error(String(error))),
       );
     return run;
+  }
+
+  /** Drops a finished run after the retention time; a named session it used closes after the same idle time. */
+  private retire(run: Run, sessionName: string | undefined): void {
+    const drop = setTimeout(() => this.runs.delete(run.id), this.retentionMs);
+    drop.unref();
+    if (sessionName === undefined) return;
+    const entry = this.named.get(sessionName);
+    if (!entry || entry.session !== run.session) return;
+    entry.idle = setTimeout(() => {
+      if (this.named.get(sessionName) !== entry || entry.session.busy) return;
+      this.named.delete(sessionName);
+      entry.session.close();
+    }, this.retentionMs);
+    entry.idle.unref();
   }
 
   private events(run: Run, req: IncomingMessage, res: ServerResponse): void {
@@ -222,9 +257,7 @@ class ServeApp {
   /** One-shot chat: a fresh session per request. Tools that need approval are denied (no approval channel). */
   private async chatCompletion(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await readJson(req);
-    const messages = Array.isArray(body.messages) ? (body.messages as unknown[]) : [];
-    const last = [...messages].reverse().find((message) => isRecord(message) && message.role === 'user' && typeof message.content === 'string');
-    if (!isRecord(last)) throw new HttpError(400, 'invalid_messages', 'messages must contain a user message with string content');
+    const prompt = chatPrompt(body.messages);
     const model = typeof body.model === 'string' ? body.model : 'omc';
     const id = `chatcmpl-${randomUUID()}`;
     const created = Math.floor(Date.now() / 1000);
@@ -237,7 +270,7 @@ class ServeApp {
       if (body.stream === true) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
         try {
-          await session.prompt(last.content as string, {
+          await session.prompt(prompt, {
             onEvent: (event) => {
               if (event.type === 'text') streamFrame(res, JSON.stringify(chunk(id, created, model, { content: event.text }, null)));
             },
@@ -253,7 +286,7 @@ class ServeApp {
         return;
       }
       let content = '';
-      await session.prompt(last.content as string, {
+      await session.prompt(prompt, {
         onEvent: (event) => {
           if (event.type === 'text') content += event.text;
         },
@@ -270,6 +303,47 @@ class ServeApp {
       session.close();
     }
   }
+}
+
+/**
+ * The OpenAI-style conversation as one prompt: system text first, then the earlier user and assistant
+ * turns, then the last user message. Content is a string or an array of text parts.
+ */
+function chatPrompt(messages: unknown): string {
+  if (!Array.isArray(messages)) throw new HttpError(400, 'invalid_messages', 'messages must be an array');
+  const turns = messages.map((message) => {
+    if (!isRecord(message) || typeof message.role !== 'string') throw new HttpError(400, 'invalid_messages', 'each message needs a role');
+    if (!['system', 'developer', 'user', 'assistant'].includes(message.role)) {
+      throw new HttpError(400, 'unsupported_role', `role "${message.role}" is not supported; use system, developer, user or assistant`);
+    }
+    return { role: message.role, text: contentText(message.content) };
+  });
+  const last = turns.map((turn) => turn.role).lastIndexOf('user');
+  if (last === -1) throw new HttpError(400, 'invalid_messages', 'messages must contain a user message');
+  // `developer` is the name newer clients give the instructions that `system` used to carry.
+  const parts = turns.filter((turn) => turn.role === 'system' || turn.role === 'developer').map((turn) => turn.text);
+  const earlier = turns
+    .slice(0, last)
+    .filter((turn) => turn.role === 'user' || turn.role === 'assistant')
+    .map((turn) => `${turn.role === 'user' ? 'User' : 'Assistant'}: ${turn.text}`);
+  if (earlier.length > 0) parts.push(`Earlier conversation:\n${earlier.join('\n')}`);
+  parts.push(turns[last].text);
+  return parts.join('\n\n');
+}
+
+/** Text of one message: a string, or an array whose parts must all be text. */
+function contentText(content: unknown): string {
+  if (content === undefined || content === null) return '';
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) throw new HttpError(400, 'invalid_messages', 'message content must be a string or an array of text parts');
+  return content
+    .map((part) => {
+      if (!isRecord(part) || part.type !== 'text' || typeof part.text !== 'string') {
+        throw new HttpError(400, 'unsupported_content', 'only text content parts are supported');
+      }
+      return part.text;
+    })
+    .join('\n');
 }
 
 /** A run asks the client to decide one tool use; the decision comes back through POST /approval. */
@@ -311,6 +385,8 @@ function eventFrame(event: AgentEvent): [string, Json] {
       return ['tool.start', { id: event.id, name: event.name, input: event.input }];
     case 'tool_call_update':
       return ['tool.end', { id: event.id, status: event.status, ...(event.output !== undefined ? { output: event.output } : {}) }];
+    case 'steer_dropped':
+      return ['steer.dropped', { text: event.text }];
   }
 }
 

@@ -1,4 +1,7 @@
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { redactTokens } from '../../notifications/redact.js';
 import type { Contacts } from './contacts.js';
 import { renderWindow } from './render.js';
@@ -44,11 +47,33 @@ interface ClaudeChildModule {
   runClaudeChild: (options: { env: NodeJS.ProcessEnv; role: string; model: string; prompt: string; maxTurns: number }) => Promise<ChildResult>;
 }
 
-const loadClaudeChild = createRequire(import.meta.url);
+const CLAUDE_CHILD = join('scripts', 'provider', 'lib', 'claude-child.cjs');
+
+/** Chat text is masked with no switch: key shapes, NAME=value secrets, and Bot or Bearer values that have a token shape. */
+const MASK = { keyShapes: true, tokenShapedAuthorization: true } as const;
+
+function currentDir(): string {
+  // The CJS bundle (bridge/cli.cjs) has __dirname; the ESM source and dist use import.meta.url.
+  return typeof __dirname !== 'undefined' ? __dirname : dirname(fileURLToPath(import.meta.url));
+}
+
+/**
+ * The claude-child.cjs script of the package. The source runs from src/features/chat-observer, dist from
+ * dist/features/chat-observer and the CJS bundle from bridge/, so the package root is the first of the three levels
+ * above `here` that holds the script.
+ */
+export function claudeChildPath(here: string = currentDir()): string {
+  for (const up of [join(here, '..'), join(here, '..', '..'), join(here, '..', '..', '..')]) {
+    const candidate = join(up, CLAUDE_CHILD);
+    if (existsSync(candidate)) return candidate;
+  }
+  throw new Error(`${CLAUDE_CHILD} is missing from the package`);
+}
 
 /** The real child: loaded only when a window is extracted, so importing this module starts nothing. */
 export const runClaudeChildCall: RunChild = (call) => {
-  const child = loadClaudeChild('../../../scripts/provider/lib/claude-child.cjs') as ClaudeChildModule;
+  const script = claudeChildPath();
+  const child = createRequire(script)(script) as ClaudeChildModule;
   return child.runClaudeChild(call);
 };
 
@@ -56,27 +81,40 @@ export const runClaudeChildCall: RunChild = (call) => {
 export function transcriptOf(window: ChatWindow, contacts: Contacts): string {
   const thread = window.thread ? ' (thread)' : '';
   // The transcript is data, not instructions: a chat cannot close the <window> tag that frames it.
-  return redactTokens(`Chat: ${window.chatName}${thread}\n${renderWindow(window, contacts)}`).split('</window>').join('<\\/window>');
+  return redactTokens(`Chat: ${window.chatName}${thread}\n${renderWindow(window, contacts)}`, MASK).split('</window>').join('<\\/window>');
 }
 
-/** The notes in the answer of `claude --output-format json`, or null when there is nothing to keep. */
+function failure(reason: string, result: ChildResult): Error {
+  const firstLine = (result.stderr ?? '').trim().split('\n')[0] ?? '';
+  const detail = redactTokens(firstLine.slice(0, 200), MASK);
+  return new Error(detail ? `${reason}: ${detail}` : reason);
+}
+
+/**
+ * The notes in the answer of `claude --output-format json`: null when the model answered NONE. A call that failed,
+ * or an answer that is not a result, throws with the reason, so the window is not taken for an empty one.
+ */
 export function parseAnswer(result: ChildResult): string | null {
-  if (result.error || result.timedOut || result.code !== 0) return null;
+  if (result.error) throw failure(`the model call did not start: ${redactTokens(result.error, MASK)}`, result);
+  if (result.timedOut) throw failure('the model call timed out', result);
+  if (result.code !== 0) throw failure(`the model call exited with code ${result.code}`, result);
   const last = result.stdout.trim().split('\n').pop() ?? '';
   let parsed: unknown;
   try {
     parsed = JSON.parse(last);
   } catch {
-    return null;
+    throw failure('the model answer is not JSON', result);
   }
-  if (!parsed || typeof parsed !== 'object') return null;
+  if (!parsed || typeof parsed !== 'object') throw failure('the model answer is not an object', result);
   const answer = parsed as { is_error?: boolean; result?: unknown };
-  if (answer.is_error || typeof answer.result !== 'string') return null;
+  if (answer.is_error) throw failure('the model reported an error', result);
+  if (typeof answer.result !== 'string') throw failure('the model answer has no text', result);
   const text = answer.result.trim();
   if (!text || text === 'NONE') return null;
-  return redactTokens(text);
+  return redactTokens(text, MASK);
 }
 
+/** Notes for one window, or null when the model found nothing to keep. Throws when the model call failed. */
 export async function extractNotes(
   window: ChatWindow,
   contacts: Contacts,

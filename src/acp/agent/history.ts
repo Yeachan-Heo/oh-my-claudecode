@@ -21,7 +21,7 @@ export function historyUpdates(entries: TranscriptEntry[]): Array<Record<string,
         updates.push({
           sessionUpdate: 'tool_call_update',
           toolCallId: entry.toolUseId ?? '',
-          status: 'completed',
+          status: entry.isError ? 'failed' : 'completed',
           ...(entry.text ? { content: [{ type: 'content', content: { type: 'text', text: entry.text } }] } : {}),
         });
         break;

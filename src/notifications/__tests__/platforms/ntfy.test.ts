@@ -112,7 +112,7 @@ describe("ntfy inbound", () => {
     });
     expect(received).toEqual([{ text: "continue", senderId: "omc-topic" }]);
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe("https://ntfy.example/omc-topic/json");
+    expect(url).toMatch(/\/omc-topic\/json\?since=\d+$/);
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer tk_x");
   });
 
@@ -240,7 +240,30 @@ describe("ntfy inbound delivery", () => {
       sleep: async () => {},
       onMessage: () => {},
     });
-    expect(urls).toEqual(["https://ntfy.example/omc-topic/json", "https://ntfy.example/omc-topic/json?since=m2"]);
+    expect(urls[0]).toMatch(/\/omc-topic\/json\?since=\d+$/);
+    expect(urls[1]).toBe("https://ntfy.example/omc-topic/json?since=m2");
+  });
+
+  it("reconnects before the first message with the start time as since, so a gap before it loses nothing", async () => {
+    const controller = new AbortController();
+    const urls: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => {
+      urls.push(url);
+      if (urls.length === 1) return streamResponse([]);
+      controller.abort();
+      return streamResponse([]);
+    });
+    await runNtfyInbound({
+      settings,
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      onMessage: () => {},
+    });
+    expect(urls).toHaveLength(2);
+    expect(urls[0]).toMatch(/\/omc-topic\/json\?since=\d+$/);
+    expect(urls[1]).toBe(urls[0]);
   });
 
   it("reconnects when the stream stays silent past the idle limit", async () => {
