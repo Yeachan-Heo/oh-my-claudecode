@@ -463,7 +463,7 @@ describe('email source in the omc-channel runtime', () => {
         [
           'From: Alice <alice@example.com>',
           `Message-ID: <t${id}@example.com>`,
-          'Authentication-Results: mx.example; dmarc=pass',
+          'Authentication-Results: mx.example; dmarc=pass header.from=example.com',
           `Date: ${new Date().toUTCString()}`,
         ],
         body,
@@ -528,7 +528,7 @@ describe('email source in the omc-channel runtime', () => {
       enableTrigger('inject');
       writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
       writeMessage(1, ['From: Alice <alice@example.com>'], 'old');
-      const { received } = await startEmail('', omcRoot, triggerReady);
+      const { runtime, received } = await startEmail('', omcRoot, triggerReady);
       freshMail(2, 'Blocked body');
       writeEnvelopes([
         { id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false },
@@ -537,6 +537,7 @@ describe('email source in the omc-channel runtime', () => {
       await waitFor(() => readCursorFile().lastUid === 2);
       await sleep(300);
       expect(received).toHaveLength(0);
+      expect(runtime.dropped()).toBe(1);
     });
   });
 

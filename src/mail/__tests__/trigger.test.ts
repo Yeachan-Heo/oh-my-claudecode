@@ -57,7 +57,7 @@ function mail(headers: string[], body: string): string {
 
 function listing(entries: Array<{ id: number }>): string {
   return JSON.stringify({
-    envelopes: entries.map((entry) => ({ id: entry.id, from: [{ name: null, email: 'x@x.pl' }], subject: '', hasAttachment: false })),
+    envelopes: entries.map((entry) => ({ id: String(entry.id), from: [{ name: null, email: 'x@x.pl' }], subject: '', hasAttachment: false })),
     nextPage: null,
   });
 }
@@ -178,6 +178,8 @@ describe('mail trigger', () => {
     await pollMailbox({
       config: normalConfig,
       omcRoot: root,
+      mailboxDir: join(root, 'mailbox'),
+      admits: () => true,
       stateDir: trigger.stateDir,
       run: runHimalaya,
       emit: async () => true,
@@ -206,15 +208,18 @@ describe('mail trigger', () => {
     await pollMailbox({
       config: normalConfig,
       omcRoot: root,
+      mailboxDir: join(root, 'mailbox'),
+      admits: () => true,
       stateDir: trigger.stateDir,
       run: runHimalaya,
       emit: async (event) => {
         sent.push(event.eventId ?? '');
         return true;
       },
-      log: () => undefined,
+      log: (line) => logged.push(line),
     });
     expect(sent).toEqual([]);
+    expect(logged.some((line) => line.includes('already handled'))).toBe(true);
     expect(readCursor(cursorFile(trigger.stateDir, ACCOUNT))).toEqual({ lastUid: 5 });
   });
 
@@ -225,8 +230,8 @@ describe('mail trigger', () => {
       join(root, 'envelopes.json'),
       JSON.stringify({
         envelopes: [
-          { id: 1, from: [{ name: null, email: 'szef@firma.pl' }], subject: 'old', hasAttachment: false, date: when(240) },
-          { id: 2, from: [{ name: null, email: 'szef@firma.pl' }], subject: 'new', hasAttachment: false, date: when(5) },
+          { id: '1', from: [{ name: null, email: 'szef@firma.pl' }], subject: 'old', hasAttachment: false, date: when(240) },
+          { id: '2', from: [{ name: null, email: 'szef@firma.pl' }], subject: 'new', hasAttachment: false, date: when(5) },
         ],
         nextPage: null,
       }),
@@ -481,6 +486,8 @@ describe('mail trigger', () => {
       pollMailbox({
         config: normalConfig,
         omcRoot: root,
+        mailboxDir: join(root, 'mailbox'),
+        admits: () => true,
         stateDir: trigger.stateDir,
         run,
         emit: async () => true,
@@ -537,6 +544,8 @@ describe('mail trigger', () => {
       await pollMailbox({
         config: normalConfig,
         omcRoot: root,
+        mailboxDir: join(root, 'mailbox'),
+        admits: () => true,
         stateDir: trigger.stateDir,
         run: async (args) => (args[0] === 'envelope' ? listing([{ id: 2 }]) : raw),
         emit: async () => {
