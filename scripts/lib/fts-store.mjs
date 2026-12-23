@@ -33,6 +33,9 @@ const KIND_PATTERN = /^(tool|run|doc):\S/;
 const SHA_PATTERN = /^[0-9a-f]{12}$/;
 const SOURCE_PREFIXES = new Set(['tool:', 'run:', 'doc:']);
 const DAMAGE_CODE = /^SQLITE_(CORRUPT|NOTADB)/;
+const BUSY_CODE = /^SQLITE_BUSY/;
+const BUSY_TIMEOUT_MS = 5000;
+const BUSY_RETRY_STEP_MS = 25;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -86,6 +89,8 @@ export function ftsStoreUnavailableReason() {
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const isDamage = (error) => DAMAGE_CODE.test(String(error?.code ?? ''));
+const isBusy = (error) => BUSY_CODE.test(String(error?.code ?? ''));
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 function closeQuietly(db) {
   try {
@@ -130,12 +135,27 @@ function readRetention(db) {
   return value === undefined || value === 'null' ? null : Number(value);
 }
 
+// Switches the file to WAL unless it is in WAL already. Switching from a rollback journal upgrades a read lock to a write lock,
+// and SQLite returns SQLITE_BUSY at once for that upgrade without calling the busy handler (sqlite3.c, btreeInvokeBusyHandler
+// runs only with no open transaction). So this one step is retried for BUSY_TIMEOUT_MS, the same budget as busy_timeout.
+function enableWal(db) {
+  for (let waited = 0; ; waited += BUSY_RETRY_STEP_MS) {
+    try {
+      if (db.pragma('journal_mode', { simple: true }) !== 'wal') db.pragma('journal_mode = WAL');
+      return;
+    } catch (error) {
+      if (!isBusy(error) || waited >= BUSY_TIMEOUT_MS) throw error;
+      sleepSync(BUSY_RETRY_STEP_MS);
+    }
+  }
+}
+
 // Opens one file with the WAL journal and a busy timeout. `retentionDays` is written only when given.
 function openDatabase(Database, file, retentionDays) {
   const db = new Database(file);
   try {
-    db.pragma('busy_timeout = 5000');
-    db.pragma('journal_mode = WAL');
+    db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    enableWal(db);
     migrate(db);
     if (retentionDays !== undefined) writeRetention(db, retentionDays);
     return db;

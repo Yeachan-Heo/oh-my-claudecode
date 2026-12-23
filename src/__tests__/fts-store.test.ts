@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -261,6 +262,34 @@ describe('fts-store: damaged index and concurrent writers', () => {
     expect(codes).toEqual([0, 0]);
     const db = new Database(indexFile(stateRoot, 'concurrent'), { readonly: true });
     expect(db.prepare('SELECT COUNT(*) AS n FROM sources').get()).toEqual({ n: 400 });
+    db.close();
+  }, 60_000);
+
+  it('a fresh index opened while another process holds its write lock waits for that lock', async () => {
+    const stateRoot = makeStateRoot();
+    mkdirSync(join(stateRoot, 'state', 'fts'), { recursive: true });
+    const sqliteUrl = pathToFileURL(createRequire(import.meta.url).resolve('better-sqlite3')).href;
+    const locker = `
+      const { default: Database } = await import(process.env.FTS_SQLITE);
+      const db = new Database(process.env.FTS_FILE);
+      db.exec('BEGIN IMMEDIATE');
+      process.stdout.write('locked\n');
+      setTimeout(() => { db.exec('COMMIT'); db.close(); }, 500);
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', locker], {
+      env: { ...process.env, FTS_SQLITE: sqliteUrl, FTS_FILE: indexFile(stateRoot, 'output') },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const exited = new Promise<number | null>((resolve) => child.on('exit', resolve));
+    await new Promise<void>((resolve, reject) => {
+      child.stdout!.once('data', () => resolve());
+      child.once('exit', (code) => reject(new Error(`lock holder exited with ${code} before it locked the file`)));
+    });
+    const store = openStore('output', { stateRoot, retentionDays: 7 });
+    expect(store).not.toBeNull();
+    expect(await exited).toBe(0);
+    const db = new Database(indexFile(stateRoot, 'output'), { readonly: true });
+    expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
     db.close();
   }, 60_000);
 });
