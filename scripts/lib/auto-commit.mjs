@@ -44,17 +44,26 @@ export function repoRoot(cwd, budget) {
 }
 
 /**
- * Dirty entries (tracked and untracked, excluding .omc state): { code, path }, paths relative to the toplevel. Renames are off, so a
- * rename is a deletion and an addition, and each rule below works on the two names alone. A directory in the status (a nested
- * repository, an untracked directory, a submodule) is no file a turn can commit.
+ * Status entries (tracked and untracked, excluding .omc state): { code, path }, paths relative to the toplevel. Renames are off, so a
+ * rename is a deletion and an addition, and each rule below works on the two names alone. A submodule added to the index is an
+ * addition in the status, so the entries are kept whole here; fileEntries drops the directories.
  */
-function dirtyEntries(root, budget) {
+function statusEntries(root, budget) {
   const raw = git(root, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--', '.', OMC_STATE_EXCLUDE], undefined, timeFor(budget));
   return raw
     .split('\0')
     .filter((field) => field)
-    .map((field) => ({ code: field.slice(0, 2), path: field.slice(3) }))
-    .filter((entry) => !entry.path.endsWith('/') && lstatSync(join(root, entry.path), { throwIfNoEntry: false })?.isDirectory() !== true);
+    .map((field) => ({ code: field.slice(0, 2), path: field.slice(3) }));
+}
+
+/** The entries that are files: a directory in the status (a nested repository, an untracked directory, a submodule) is no file a turn can commit. */
+function fileEntries(root, entries) {
+  return entries.filter((entry) => !entry.path.endsWith('/') && lstatSync(join(root, entry.path), { throwIfNoEntry: false })?.isDirectory() !== true);
+}
+
+/** The file entries of the status: see statusEntries and fileEntries. */
+function dirtyEntries(root, budget) {
+  return fileEntries(root, statusEntries(root, budget));
 }
 
 /** The entries a turn can commit: a file added to the index and deleted from the worktree (AD) has no HEAD entry, and its index entry is the user's. */
@@ -62,9 +71,12 @@ function turnEntries(entries) {
   return entries.filter((entry) => entry.code !== 'AD');
 }
 
-/** A path HEAD does not know: untracked (`??`) or added to the index (`A `, `AM`, or ` A` from `git add -N`). */
+/**
+ * A path HEAD does not know: untracked (`??`) or added to the index (`A `, `AM`, ` A` from `git add -N`, or `AD`). An unmerged path HEAD
+ * has (`AA`, `AU`) is not one: HEAD holds its "ours" side.
+ */
 function unknownToHead(entry) {
-  return entry.code === '??' || entry.code.includes('A');
+  return entry.code === '??' || (entry.code.includes('A') && entry.code !== 'AA' && entry.code !== 'AU');
 }
 
 /** True during a merge, rebase, cherry-pick or revert, or when a path is unmerged: the index is the user's then. */
@@ -128,8 +140,9 @@ function headOf(root, budget) {
 export function dirtySnapshot(cwd) {
   const root = repoRoot(cwd);
   if (!root) return {};
-  // An untracked path is only looked up by name at Stop, so it is recorded without a hash.
-  const entries = turnEntries(dirtyEntries(root));
+  // An untracked path is only looked up by name at Stop, so it is recorded without a hash. That includes AD (added to the index,
+  // deleted from disk): the user's file, which the turn commit does not take, whatever the agent later does with it.
+  const entries = dirtyEntries(root);
   const untracked = new Set(entries.filter(unknownToHead).map((entry) => entry.path));
   const states = worktreeStates(root, entries.filter((entry) => !untracked.has(entry.path)).map((entry) => entry.path));
   return Object.fromEntries(entries.map((entry) => [entry.path, untracked.has(entry.path) ? 'untracked' : states.get(entry.path)]));
@@ -198,9 +211,9 @@ function restoreIndex(root, tree, budget = { deadline: Date.now() + RESTORE_TIME
  * holds any addition, a deletion, because it may be the old name of a rename whose new name is that addition. Such a rename stays in
  * the index and on disk, and the turn commit does not touch it either.
  */
-function savedPaths(entries) {
-  const untracked = new Set(entries.filter((entry) => entry.code === '??').map((entry) => entry.path));
-  const anyAddition = entries.some((entry) => entry.code.includes('A'));
+function savedPaths(entries, status) {
+  const untracked = new Set(status.filter((entry) => entry.code === '??').map((entry) => entry.path));
+  const anyAddition = status.some((entry) => entry.code.includes('A'));
   return entries
     .filter((entry) => !untracked.has(entry.path) && !unknownToHead(entry) && !(anyAddition && entry.code.includes('D')))
     .map((entry) => entry.path);
@@ -213,9 +226,10 @@ function savedPaths(entries) {
 export function saveDirtyTracked(cwd) {
   const root = repoRoot(cwd);
   if (!root) return { saved: false, failed: false };
-  const entries = dirtyEntries(root);
+  const status = statusEntries(root);
+  const entries = fileEntries(root, status);
   if (indexIsBusy(root, entries)) return { saved: false, failed: false };
-  const paths = savedPaths(entries);
+  const paths = savedPaths(entries, status);
   if (paths.length === 0) return { saved: false, failed: false };
   let index = null;
   try {
