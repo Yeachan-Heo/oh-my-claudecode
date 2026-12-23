@@ -33,7 +33,7 @@ const SEARCH_TOOLS = new Set(['Grep', 'Glob']);
 // tools that take a folder: artifact_publish publishes the folder at `dir`, repo_map reads the folder at `path`.
 const FILE_TOOLS = /(^|__)(text_read|text_edit|archive_read|sqlite_read|binary_open|telegram_send_file)$/;
 const PATCH_TOOLS = /(^|__)apply_patch$/;
-const FOLDER_TOOLS = /(^|__)(artifact_publish|repo_map)$/;
+const FOLDER_TOOLS = /(^|__)(artifact_publish|repo_map|store_add)$/;
 const STORE_DENIED = '[SECRETS] the secret store is not read or changed by the agent: it holds every stored value. Use secret_list for the names, or ask the person to set a value.';
 const HEREDOC_START = /<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([^\s;&|<>()'"`]+))/y;
 // Why a marker in this context is not replaced, by the context of shellContexts.

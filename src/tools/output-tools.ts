@@ -73,6 +73,9 @@ function framedReply(tool: string, text: string): Reply {
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+/** The reply of a write to the index that is refused while the secret store cannot be read: the text would be kept unmasked. */
+export const UNMASKABLE_REFUSAL = 'nothing is stored and the content is not shown: the secret store cannot be read, so the stored values cannot be masked. Repair the store file (secrets/store.json) and run again.';
+
 const invalidArguments = (tool: string, error: z.ZodError) =>
   reply(`${tool}: ${error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; ')}`, true);
 
