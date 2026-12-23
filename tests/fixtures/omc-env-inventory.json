@@ -1090,6 +1090,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SPARKSHELL",
+      "class": "public"
+    },
+    {
       "name": "OMC_STANDING_CONSENTS",
       "class": "public"
     },
