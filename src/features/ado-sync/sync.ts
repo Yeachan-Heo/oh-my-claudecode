@@ -472,7 +472,7 @@ export interface SyncOptions extends PullOptions {
 
 /**
  * `omc tasks ado sync`: pull, then the reconciliation turn, then push. A pull that is refused stops the sync, so no push runs on a list
- * the pull could not save. With --pull-only or --push-only one side runs.
+ * the pull could not save. With --pull-only or --push-only one side runs, and no reconciliation turn runs.
  */
 export async function syncMain(
   connection: AdoConnection,
@@ -488,9 +488,12 @@ export async function syncMain(
     parts.push(pulled.stdout);
     if (pulled.code !== 0) return { code: pulled.code, stdout: parts.join('\n') };
   }
-  const reconciled = await reconcileLinks(connection, projects[0], sessionId, env, { dryRun: options.dryRun, force: options.reconcile });
-  if (reconciled.stdout !== '') parts.push(reconciled.stdout);
-  if (reconciled.code !== 0) return { code: reconciled.code, stdout: parts.join('\n') };
+  // A one-sided sync runs no scan: the scan reads every link, which only the two-sided sync asks for.
+  if (!options.pullOnly && !options.pushOnly) {
+    const reconciled = await reconcileLinks(connection, projects[0], sessionId, env, { dryRun: options.dryRun, force: options.reconcile });
+    if (reconciled.stdout !== '') parts.push(reconciled.stdout);
+    if (reconciled.code !== 0) return { code: reconciled.code, stdout: parts.join('\n') };
+  }
   if (!options.pullOnly) {
     const pushed = await pushList(connection, projects[0], sessionId, env, { dryRun: options.dryRun });
     parts.push(pushed.stdout);

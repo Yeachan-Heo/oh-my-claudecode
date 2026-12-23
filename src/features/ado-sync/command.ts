@@ -124,6 +124,9 @@ function pullOptions(flags: AdoFlags): { prefer: Preference; filters: PullFilter
 async function sync(input: AdoCommandInput): Promise<AdoResult> {
   const { flags } = input;
   if (flags.pullOnly && flags.pushOnly) return { code: 1, stdout: 'Not applied: --pull-only and --push-only cannot be given together' };
+  if ((flags.pullOnly || flags.pushOnly) && flags.reconcile) {
+    return { code: 1, stdout: 'Not applied: --reconcile does not apply with --pull-only or --push-only' };
+  }
   const options = pullOptions(flags);
   if ('code' in options) return options;
   const pre = syncPreconditions(input);

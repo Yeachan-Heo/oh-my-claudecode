@@ -2152,7 +2152,7 @@ program
   .option('--dry-run', 'ado push, pull and sync: print what would be sent or saved, and write nothing')
   .option('--pull-only', 'ado sync: only pull from Azure DevOps')
   .option('--push-only', 'ado sync: only push to Azure DevOps')
-  .option('--reconcile', 'ado sync: run the reconciliation scan now')
+  .option('--reconcile', 'ado sync: run the reconciliation scan now (not with --pull-only or --push-only)')
   .option('--prefer-ado', 'ado pull and sync: on a conflict the Azure DevOps version wins')
   .option('--prefer-local', 'ado pull and sync: on a conflict the local version wins')
   .option('--prefer-newer', 'ado pull and sync: on a conflict the newer version wins (default)')

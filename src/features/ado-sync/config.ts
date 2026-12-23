@@ -57,7 +57,10 @@ function readTokenFile(env: NodeJS.ProcessEnv): Resolved<Record<string, unknown>
   }
 }
 
-/** The base URL: AZURE_DEVOPS_URL, else the cloud address of AZURE_DEVOPS_ORG. Plain http is allowed for loopback addresses only. */
+/**
+ * The base URL: AZURE_DEVOPS_URL, else the cloud address of AZURE_DEVOPS_ORG. Plain http is allowed for loopback addresses only. An address
+ * with a login or a password is refused, and the refusal does not repeat it: status prints the URL, and the credential would reach the output.
+ */
 export function resolveBaseUrl(env: NodeJS.ProcessEnv): Resolved<string> {
   const url = env.AZURE_DEVOPS_URL?.trim();
   const org = env.AZURE_DEVOPS_ORG?.trim();
@@ -74,7 +77,11 @@ export function resolveBaseUrl(env: NodeJS.ProcessEnv): Resolved<string> {
   try {
     parsed = new URL(base);
   } catch {
-    return { ok: false, reason: `invalid ADO URL: ${base}` };
+    // the address is not repeated: an unparsable one may still carry a login or a password
+    return { ok: false, reason: 'invalid ADO URL: set AZURE_DEVOPS_URL to an https address' };
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    return { ok: false, reason: 'the ADO URL must not contain a login or a password: set AZURE_DEVOPS_URL to the address alone' };
   }
   if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname))) {
     return { ok: false, reason: 'HTTPS required for ADO connections' };
