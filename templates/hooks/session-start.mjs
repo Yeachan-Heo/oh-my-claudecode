@@ -1139,7 +1139,6 @@ async function main() {
     let pendingRestore = null;
     let pendingRestoreMessage = null;
 
-
     // Restore the newest PreCompact checkpoint after compaction (issue #3730).
     // Only fires when Claude Code signals the session resumed from compaction
     // (source === 'compact'); never on startup, resume, or clear.
