@@ -196,18 +196,20 @@ function hasSecretValue(value: InputValue | undefined): boolean {
 }
 
 /**
- * The files among `paths` that exist and that other local users can read. On Windows the ACL is checked by SID. A file whose
- * ACL cannot be read is returned with `unreadable` set to the reason, because whether others can read it is then unknown.
+ * The files among `paths` that other local users can read. On Windows the ACL is checked by SID. A file that does not exist
+ * yet is judged by the ACL of the nearest existing folder above it (`inheritsAclFrom`). A file whose ACL cannot be read is
+ * returned with `unreadable` set to the reason, because whether others can read it is then unknown.
  */
-function readableByOthers(paths: readonly string[]): { path: string; unreadable?: string }[] {
+function readableByOthers(paths: readonly string[]): { path: string; inheritsAclFrom?: string; unreadable?: string }[] {
   return paths.flatMap((path) => {
     if (process.platform === 'win32') {
       const checked = nearestExistingPath(path);
       if (!checked) return [];
+      const inheritsAclFrom = checked === path ? undefined : checked;
       try {
-        return windowsReadableByOthers(checked) ? [{ path }] : [];
+        return windowsReadableByOthers(checked) ? [{ path, inheritsAclFrom }] : [];
       } catch (error) {
-        return [{ path, unreadable: error instanceof Error ? error.message : String(error) }];
+        return [{ path, inheritsAclFrom, unreadable: error instanceof Error ? error.message : String(error) }];
       }
     }
     try {
@@ -216,6 +218,14 @@ function readableByOthers(paths: readonly string[]): { path: string; unreadable?
       return [];
     }
   });
+}
+
+/** How to restrict an access the warning names. A file that does not exist yet has no ACL of its own to change: its folder's ACL decides. */
+function restrictText(access: { path: string; inheritsAclFrom?: string }): string {
+  if (process.platform !== 'win32') return 'its mode is kept. Run chmod 600 on it to restrict it.';
+  return access.inheritsAclFrom
+    ? `it does not exist yet and takes the ACL of ${access.inheritsAclFrom}; remove the other accounts from that folder's ACL to restrict it.`
+    : 'its ACL is kept; remove the other accounts from it to restrict it.';
 }
 
 /** The path itself when it exists, else the nearest existing folder above it: a new file takes the ACL of its folder. Undefined when there is none. */
@@ -358,9 +368,6 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
     }
     if (sensitiveGiven.length > 0) {
       const inputs = sensitiveGiven.join(', ');
-      const restrict = process.platform === 'win32'
-        ? 'its ACL is kept; remove the other accounts from it to restrict it.'
-        : 'its mode is kept. Run chmod 600 on it to restrict it.';
       // On Windows the OMC registry gets the same value, so it is checked too; its POSIX mode is always 0600.
       const sensitivePaths = process.platform === 'win32'
         ? [getUnifiedMcpRegistryPath(), getClaudeMcpConfigPath(), getCodexConfigPath()]
@@ -368,7 +375,7 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
       for (const access of readableByOthers(sensitivePaths)) {
         console.log(chalk.yellow(access.unreadable
           ? `Warning: sensitive input ${inputs} will be written to ${access.path}, and its permissions cannot be read (${access.unreadable}), so it is not known whether other local users can read it.`
-          : `Warning: sensitive input ${inputs} will be written to ${access.path}, which other local users can read; ${restrict}`));
+          : `Warning: sensitive input ${inputs} will be written to ${access.path}, which other local users can read; ${restrictText(access)}`));
       }
     }
 

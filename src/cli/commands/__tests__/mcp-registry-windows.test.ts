@@ -93,4 +93,24 @@ describe.skipIf(process.platform !== 'win32')('omc mcp add: other accounts that 
 
     expect(printed()).not.toContain(`will be written to ${codexPath()}`);
   });
+
+  it('warns with the path of a missing Codex config when Everyone can read the folder it is created in', async () => {
+    const folder = join(root, '.codex');
+    rmSync(codexPath());
+    icacls(folder, '/grant', `*${EVERYONE_SID}:(OI)(R)`);
+
+    const code = await runMcpAdd('@acme/mailer', { input: ['apiKey=sk-live'], yes: true });
+
+    expect(code).toBe(0);
+    expect(printed()).toContain(`sensitive input apiKey will be written to ${codexPath()}, which other local users can read; it does not exist yet and takes the ACL of ${folder}; remove the other accounts from that folder's ACL to restrict it.`);
+  });
+
+  it('stays silent for a missing Codex config whose folder only the current user can access', async () => {
+    rmSync(codexPath());
+    icacls(join(root, '.codex'), '/inheritance:r', '/grant:r', `*${currentUserSid()}:(OI)(CI)F`);
+
+    await runMcpAdd('@acme/mailer', { input: ['apiKey=sk-live'], yes: true });
+
+    expect(printed()).not.toContain(`will be written to ${codexPath()}`);
+  });
 });

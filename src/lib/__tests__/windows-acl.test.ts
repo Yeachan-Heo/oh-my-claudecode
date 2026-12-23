@@ -4,10 +4,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { othersCanRead, parseAccessRules, windowsReadableByOthers } from '../windows-acl.js';
+import type { AccessRule } from '../windows-acl.js';
 
 const USER = 'S-1-5-21-1-2-3-1001';
 const EVERYONE_SID = 'S-1-1-0';
@@ -15,25 +16,55 @@ const EVERYONE_SID = 'S-1-1-0';
 const READ_MASK = 0x120089;
 /** FileSystemRights of icacls (W): WriteData, AppendData, WriteEA, WriteAttributes, ReadPermissions, Synchronize. */
 const WRITE_MASK = 0x116;
+/** InheritanceFlags and PropagationFlags as PowerShell reports them. */
+const CONTAINER_INHERIT = 0x1;
+const OBJECT_INHERIT = 0x2;
+const INHERIT_ONLY = 0x2;
+
+/** A rule on a SID; inheritance and propagation default to none, which is a rule on this object only. */
+function rule(sid: string, allow: boolean, rights: number, inheritance = 0, propagation = 0): AccessRule {
+  return { sid, allow, rights, inheritance, propagation };
+}
+
+function onFile(rules: AccessRule[]): boolean {
+  return othersCanRead({ user: USER, folder: false, rules });
+}
+
+function inFolder(rules: AccessRule[]): boolean {
+  return othersCanRead({ user: USER, folder: true, rules });
+}
 
 describe('access rules from PowerShell', () => {
-  it('reads the user SID and each rule as SID, type and unsigned mask', () => {
-    const parsed = parseAccessRules([USER, '2', `${USER} Allow -1610612736`, `${EVERYONE_SID} Deny ${READ_MASK}`, ''].join('\r\n'));
+  it('reads the user SID, the object kind and each rule as SID, type, mask and flags', () => {
+    const parsed = parseAccessRules([USER, '0', '2', `${USER} Allow -1610612736 0 0`, `${EVERYONE_SID} Deny ${READ_MASK} 3 2`, ''].join('\r\n'));
     expect(parsed).toEqual({
       user: USER,
+      folder: false,
       rules: [
-        { sid: USER, allow: true, rights: 2684354560 },
-        { sid: EVERYONE_SID, allow: false, rights: READ_MASK },
+        { sid: USER, allow: true, rights: 2684354560, inheritance: 0, propagation: 0 },
+        { sid: EVERYONE_SID, allow: false, rights: READ_MASK, inheritance: 3, propagation: 2 },
       ],
     });
   });
 
+  it('reads the object kind: 1 for a folder', () => {
+    expect(parseAccessRules(`${USER}\n1\n0\n`).folder).toBe(true);
+  });
+
+  it('throws on an object kind other than 0 or 1', () => {
+    expect(() => parseAccessRules(`${USER}\nyes\n0\n`)).toThrow(/object kind/);
+  });
+
   it('throws when the rule count does not match the lines', () => {
-    expect(() => parseAccessRules(`${USER}\n2\n${EVERYONE_SID} Allow 1\n`)).toThrow(/rule count/);
+    expect(() => parseAccessRules(`${USER}\n0\n2\n${EVERYONE_SID} Allow 1 0 0\n`)).toThrow(/rule count/);
   });
 
   it('throws on an account name instead of a SID, so a name is never compared', () => {
-    expect(() => parseAccessRules(`${USER}\n1\nJeder Allow 1\n`)).toThrow(/unexpected access rule/);
+    expect(() => parseAccessRules(`${USER}\n0\n1\nJeder Allow 1 0 0\n`)).toThrow(/unexpected access rule/);
+  });
+
+  it('throws on a rule without its inheritance and propagation flags', () => {
+    expect(() => parseAccessRules(`${USER}\n0\n1\n${EVERYONE_SID} Allow 1\n`)).toThrow(/unexpected access rule/);
   });
 
   it('throws on output without a user SID', () => {
@@ -43,30 +74,43 @@ describe('access rules from PowerShell', () => {
 
 describe('decision on the rules', () => {
   it('reads a read-data right for another account, whatever other rights it has', () => {
-    expect(othersCanRead({ user: USER, rules: [{ sid: EVERYONE_SID, allow: true, rights: 0x3 }] })).toBe(true);
-    expect(othersCanRead({ user: USER, rules: [{ sid: EVERYONE_SID, allow: true, rights: READ_MASK }] })).toBe(true);
-    expect(othersCanRead({ user: USER, rules: [{ sid: EVERYONE_SID, allow: true, rights: 0x10000000 }] })).toBe(true);
-    expect(othersCanRead({ user: USER, rules: [{ sid: EVERYONE_SID, allow: true, rights: 0x80000000 }] })).toBe(true);
+    expect(onFile([rule(EVERYONE_SID, true, 0x3)])).toBe(true);
+    expect(onFile([rule(EVERYONE_SID, true, READ_MASK)])).toBe(true);
+    expect(onFile([rule(EVERYONE_SID, true, 0x10000000)])).toBe(true);
+    expect(onFile([rule(EVERYONE_SID, true, 0x80000000)])).toBe(true);
   });
 
   it('does not read a write-only right as read', () => {
-    expect(othersCanRead({ user: USER, rules: [{ sid: EVERYONE_SID, allow: true, rights: WRITE_MASK }] })).toBe(false);
+    expect(onFile([rule(EVERYONE_SID, true, WRITE_MASK)])).toBe(false);
   });
 
   it("ignores a deny rule and the file's own accounts", () => {
     const rules = [
-      { sid: USER, allow: true, rights: 0x1f01ff },
-      { sid: EVERYONE_SID, allow: false, rights: 0x1 },
-      { sid: 'S-1-5-18', allow: true, rights: 0x1f01ff },
-      { sid: 'S-1-5-32-544', allow: true, rights: 0x1f01ff },
-      { sid: 'S-1-3-0', allow: true, rights: 0x1f01ff },
-      { sid: 'S-1-3-4', allow: true, rights: 0x1 },
+      rule(USER, true, 0x1f01ff),
+      rule(EVERYONE_SID, false, 0x1),
+      rule('S-1-5-18', true, 0x1f01ff),
+      rule('S-1-5-32-544', true, 0x1f01ff),
+      rule('S-1-3-0', true, 0x1f01ff),
+      rule('S-1-3-4', true, 0x1),
     ];
-    expect(othersCanRead({ user: USER, rules })).toBe(false);
+    expect(onFile(rules)).toBe(false);
+  });
+
+  it('ignores an inherit-only rule on a file, because it does not apply to the file itself', () => {
+    expect(onFile([rule(EVERYONE_SID, true, READ_MASK, OBJECT_INHERIT, INHERIT_ONLY)])).toBe(false);
+  });
+
+  it('for a folder, reads only the rules a new file inside it inherits', () => {
+    expect(inFolder([rule(EVERYONE_SID, true, READ_MASK)])).toBe(false);
+    expect(inFolder([rule(EVERYONE_SID, true, READ_MASK, CONTAINER_INHERIT, INHERIT_ONLY)])).toBe(false);
+    expect(inFolder([rule(EVERYONE_SID, true, READ_MASK, CONTAINER_INHERIT, 0)])).toBe(false);
+    expect(inFolder([rule(EVERYONE_SID, true, READ_MASK, OBJECT_INHERIT, INHERIT_ONLY)])).toBe(true);
+    expect(inFolder([rule(EVERYONE_SID, true, READ_MASK, OBJECT_INHERIT | CONTAINER_INHERIT, 0)])).toBe(true);
   });
 
   it('throws when there is no access rule, because the file is not known to be private', () => {
-    expect(() => othersCanRead({ user: USER, rules: [] })).toThrow(/no access rules/);
+    expect(() => onFile([])).toThrow(/no access rules/);
+    expect(() => inFolder([])).toThrow(/no access rules/);
   });
 });
 
@@ -100,6 +144,14 @@ describe.skipIf(process.platform !== 'win32')('windows file ACL readers on real 
     return file;
   }
 
+  /** A real folder whose ACL grants access to the current user only, with inherited ACEs removed. */
+  function privateFolder(name: string): string {
+    const folder = join(root, name);
+    mkdirSync(folder);
+    icacls(folder, '/inheritance:r', '/grant:r', `*${currentUserSid()}:(OI)(CI)F`);
+    return folder;
+  }
+
   it('does not report a file that only the current user can access', () => {
     expect(windowsReadableByOthers(privateFile('private.json'))).toBe(false);
   });
@@ -120,6 +172,18 @@ describe.skipIf(process.platform !== 'win32')('windows file ACL readers on real 
     const file = privateFile('denied.json');
     icacls(file, '/deny', `*${EVERYONE_SID}:(R)`);
     expect(windowsReadableByOthers(file)).toBe(false);
+  });
+
+  it('reports a folder whose new files Everyone can read', () => {
+    const folder = privateFolder('shared');
+    icacls(folder, '/grant', `*${EVERYONE_SID}:(OI)(R)`);
+    expect(windowsReadableByOthers(folder)).toBe(true);
+  });
+
+  it('does not report a folder that Everyone reads only for its subfolders', () => {
+    const folder = privateFolder('subfolders');
+    icacls(folder, '/grant', `*${EVERYONE_SID}:(CI)(R)`);
+    expect(windowsReadableByOthers(folder)).toBe(false);
   });
 
   it('throws with the path when the ACL cannot be read, and does not report the file as private', () => {
