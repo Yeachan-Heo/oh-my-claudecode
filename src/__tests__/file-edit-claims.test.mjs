@@ -1,6 +1,7 @@
 // Edit claims: one owner per file while OMC_FILE_LOCKS=1 (scripts/lib/file-edit-claims.mjs).
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Command } from 'commander';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -417,6 +418,18 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(claimCount()).toBe(0);
   });
 
+  it('claims the file a chmod -x names, since -x is the mode and not an option', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `chmod -x ${file('src/a.sh')}` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `chmod -x ${file('src/a.sh')}` } }))).toBe('deny');
+  });
+
+  it('claims the file a copy writes when its source path holds a variable', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp "$BUILD_DIR/x.ts" ${file('src')}/` } }))).toBeNull();
+    expect(decisionOf(hook(editOf('a2', 'src/x.ts')))).toBe('deny');
+  });
+
   it('claims a scratch file under /dev/shm, so a second agent is denied for it', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     const scratch = `/dev/shm/omc-w2-e14-${process.pid}.txt`;
@@ -530,6 +543,31 @@ describe('omc locks', () => {
     }
     expect(logs).toHaveLength(1);
     expect(logs[0].startsWith(`live  ${file('src/x.ts')}  agent a1  since `)).toBe(true);
+  });
+
+  it('removes a live claim through the program with --force, and keeps it without --force', () => {
+    trackerState('s1', { a1: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(project);
+    const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const parseLocks = (args) => {
+      const program = new Command();
+      program.addCommand(locksCommand());
+      program.parse(['locks', ...args], { from: 'user' });
+    };
+    try {
+      parseLocks(['release', file('src/x.ts')]);
+      expect(exit).toHaveBeenLastCalledWith(1);
+      expect(claimCount()).toBe(1);
+      parseLocks(['release', file('src/x.ts'), '--force']);
+      expect(exit).toHaveBeenLastCalledWith(0);
+      expect(claimCount()).toBe(0);
+    } finally {
+      cwd.mockRestore();
+      exit.mockRestore();
+      errors.mockRestore();
+    }
   });
 
   it('registers the list and release commands, and release takes --force', () => {

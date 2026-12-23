@@ -547,6 +547,9 @@ const shellOf = (text, depth) => {
 
 // The commands whose first operand is a mode (chmod, chattr) or an owner or group (chown, chgrp), not a file, unless --reference is given.
 const MODE_OPERAND = new Set(['chattr', 'chmod', 'chown', 'chgrp']);
+// The flags that each metadata command has. An option word such as -x or -i that holds a letter outside them is a mode or an attribute (chmod -x, chattr -i).
+const METADATA_FLAGS = { chattr: 'RVvpf', chmod: 'cfvR', chown: 'cfhHLPRv', chgrp: 'cfhHLPRv' };
+const modeGivenAsOption = (name, opts) => opts.some((o) => /^-[a-zA-Z]+$/.test(o) && [...o.slice(1)].some((c) => !METADATA_FLAGS[name].includes(c)));
 // The long options of rsync that take their value as the next word (the claim judge reads no value as a file).
 const RSYNC_VALUE_LONG = new Set(['--address', '--backup-dir', '--block-size', '--bwlimit', '--chmod', '--chown', '--compare-dest', '--contimeout', '--copy-dest', '--debug', '--early-input', '--exclude', '--exclude-from', '--files-from', '--filter', '--groupmap', '--include', '--include-from', '--info', '--iconv', '--link-dest', '--log-file', '--log-file-format', '--max-delete', '--max-size', '--min-size', '--modify-window', '--only-write-batch', '--out-format', '--outbuf', '--partial-dir', '--password-file', '--port', '--protocol', '--read-batch', '--remote-option', '--rsh', '--rsync-path', '--skip-compress', '--sockopts', '--stop-after', '--stop-at', '--suffix', '--temp-dir', '--timeout', '--usermap', '--write-batch']);
 
@@ -589,7 +592,7 @@ function writeCommand(name, args, fed, depth) {
   };
   if (Object.hasOwn(WRITE_EVERY_OPERAND, name)) {
     const { opts, operands: all } = splitArgs(args, WRITE_EVERY_OPERAND[name]);
-    const operands = activeJudge.namesEntries && MODE_OPERAND.has(name) && !opts.includes('--reference') ? all.slice(1) : all;
+    const operands = activeJudge.namesEntries && MODE_OPERAND.has(name) && !opts.includes('--reference') && !modeGivenAsOption(name, opts) ? all.slice(1) : all;
     const follow = !WRITE_ACTS_ON_LINK.has(name) && !(WRITE_NO_DEREF.has(name) && changesLinkItself(opts, name));
     const kind = WRITE_METADATA.has(name) ? 'metadata' : 'changed';
     for (const p of operands) {
