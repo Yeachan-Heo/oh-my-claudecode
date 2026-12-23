@@ -691,12 +691,15 @@ function writeCommand(name, args, fed, depth) {
     const start = starts.map((d) => changedIn(d, args.some((a) => a === '-L' || a === '-H'))).find(Boolean) ?? null;
     for (let k = i; k < args.length; k++) {
       const a = args[k];
-      if (a === '-delete' && start) { const f = take({ what: 'find -delete', path: start }); if (f) return f; }
+      // The claim judge names no start directory: -delete and -exec act on the entries the walk finds, which it cannot name.
+      if (a === '-delete' && start && !activeJudge.namesEntries) { const f = take({ what: 'find -delete', path: start }); if (f) return f; }
       if (/^-f(?:print0?|printf|ls)$/.test(a) && args[k + 1] !== undefined) { const d = written(args[k + 1]); const f = d ? take({ what: `find ${a}`, path: d }) : null; if (f) return f; }
       if (/^-(?:exec|execdir|ok|okdir)$/.test(a)) {
         let end = k + 1;
         while (end < args.length && args[end] !== ';' && args[end] !== '+') end++;
-        const inner = unwrapCommand(args.slice(k + 1, end).map((x) => (start ? x.split('{}').join(start) : x)));
+        // The claim judge leaves out the words that hold {} (each entry the walk finds, which it cannot name) and keeps the others; the other judges put the start directory in place of {}.
+        const words = args.slice(k + 1, end);
+        const inner = unwrapCommand(activeJudge.namesEntries ? words.filter((x) => !x.includes('{}')) : words.map((x) => (start ? x.split('{}').join(start) : x)));
         const found = inner && writeCommand(inner.name, inner.args, [], depth);
         if (found) return found.unread ? found : { what: `find -exec ${inner.name}`, path: found.path };
         k = end;

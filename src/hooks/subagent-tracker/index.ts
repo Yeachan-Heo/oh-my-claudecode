@@ -24,7 +24,7 @@ import {
   readdirSync,
 } from "fs";
 import { dirname, join } from "path";
-import { getGitTopLevel, getOmcRoot, getWorktreeRoot, resolveSessionStateAnchor, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStateAnchor, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { resolveSessionId } from '../../lib/session-id.js';
 import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
@@ -1079,7 +1079,7 @@ export function processSubagentStop(
   if (input.agent_id) {
     try {
       // The state root of the hook (no fallback to the process directory, which may be another repository).
-      const claimRoot = (process.env.OMC_STATE_DIR ? getGitTopLevel(input.cwd) : getWorktreeRoot(input.cwd)) ?? input.cwd;
+      const claimRoot = resolveSessionStateAnchor(input.cwd);
       releaseOwnerClaims({ stateDir: join(getOmcRoot(claimRoot), 'state'), agentId: input.agent_id, sessionId: sessionId ?? '' });
     } catch { /* the lease ends the claim */ }
   }

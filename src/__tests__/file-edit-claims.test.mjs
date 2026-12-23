@@ -565,6 +565,37 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(decisionOf(denied)).toBe('deny');
     expect(reasonOf(denied)).toContain(`omc-w2-e14-${process.pid}.txt`);
   });
+
+  it('denies an apply_patch that names a file another agent holds, and keeps no claim for the file before it', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook(editOf('a1', 'src/x.ts')))).toBeNull();
+    // Relative headers are resolved against CLAUDE_PROJECT_DIR (the writer's root), set here to the project.
+    const patch = '*** Begin Patch\n*** Update File: src/free.ts\n@@\n-a\n+b\n*** Update File: src/x.ts\n@@\n-a\n+b\n*** End Patch';
+    const denied = hook({ tool_name: 'mcp__t__apply_patch', agent_id: 'a2', tool_input: { input: patch } }, { CLAUDE_PROJECT_DIR: project });
+    expect(decisionOf(denied)).toBe('deny');
+    expect(reasonOf(denied)).toContain('[FILE LOCK]');
+    expect(reasonOf(denied)).toContain('agent a1');
+    expect(reasonOf(denied)).toContain('src/x.ts');
+    expect(existsSync(fileClaimPath(stateDir, file('src/free.ts')))).toBe(false);
+    expect(claimCount()).toBe(1);
+  });
+
+  it('claims the path of a text_edit and denies a text_edit of a file another agent holds', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook(editOf('a1', 'src/x.ts')))).toBeNull();
+    const held = hook({ tool_name: 'mcp__t__text_edit', agent_id: 'a2', tool_input: { path: file('src/x.ts'), old_string: 'a', new_string: 'b' } });
+    expect(decisionOf(held)).toBe('deny');
+    expect(reasonOf(held)).toContain('[FILE LOCK]');
+    expect(decisionOf(hook({ tool_name: 'mcp__t__text_edit', agent_id: 'a2', tool_input: { path: file('src/free.ts'), old_string: 'a', new_string: 'b' } }))).toBeNull();
+    expect(readRecord(file('src/free.ts')).owner).toMatchObject({ agent_id: 'a2', session_id: 's1' });
+  });
+
+  it('claims no start directory of a find, since -delete and -exec act on the entries the walk finds', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `find ${project} -name '*.pyc' -delete` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `find ${project} -name '*.pyc' -exec rm {} \\;` } }))).toBeNull();
+    expect(claimCount()).toBe(0);
+  });
 });
 
 describe('claim release at the end of an agent and of a session', () => {
