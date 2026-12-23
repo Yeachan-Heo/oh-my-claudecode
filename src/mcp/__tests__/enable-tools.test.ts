@@ -98,11 +98,8 @@ const BUDGET_BYTES: Record<string, number> = {
   debug: 3800,
   patch: 1700,
   encoding: 2000,
-  acp: 900,
-  binary: 2500,
   sandbox: 2000,
   effect: 1300,
-  'memory-directives': 700,
   artifact: 1800,
 };
 

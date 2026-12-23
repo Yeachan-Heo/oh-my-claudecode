@@ -471,7 +471,7 @@ function startChild(command: string, args: string[], cwd: string): ChildProcess 
     detached: process.platform !== 'win32',
   });
   // A spawn that fails emits 'error' on the next tick. Until a DapClient takes the child over, nothing else listens, and an
-  // unlistened 'error' event is thrown out of the process. waitForSpawn reports the failure from the missing pid.
+  // unlistened 'error' event is thrown out of the process. waitForSpawn rejects on that 'error' event, so the failure reaches the caller.
   // This listener stays for the child's life: killing a child that never started emits a second 'error' (EPERM) before
   // the original spawn error, so a one-shot listener would leave the spawn error unhandled.
   child.on('error', () => undefined);

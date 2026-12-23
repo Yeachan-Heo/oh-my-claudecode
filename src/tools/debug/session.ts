@@ -297,7 +297,7 @@ export function currentSession(): DebugSession | null {
 
 /** The live session, marked as used. Throws when there is none. */
 export function requireSession(): DebugSession {
-  if (!active) throw new Error('No active debug session. Launch first.');
+  if (!active) throw new Error('No active debug session. Launch or attach first.');
   active.touch();
   return active;
 }
@@ -375,7 +375,7 @@ export async function endSession(session: DebugSession): Promise<void> {
 
 /**
  * Close the current session and its adapter, and wait for every disposal that is still running.
- * Nothing on this branch calls it yet: PR 12 wires it to the MCP server's stop.
+ * standalone-server.ts calls it when the MCP server stops.
  */
 export async function shutdownDebugSessions(): Promise<void> {
   shuttingDown = true;

@@ -20,8 +20,10 @@ import {
 import {
   DebugSession,
   assertNoLiveSession,
+  beginSessionStart,
   currentSession,
   endSession,
+  releaseSessionStart,
   requireSession,
   setActiveSession,
 } from './session.js';
@@ -231,8 +233,12 @@ async function launch(args: DebugArgs): Promise<string> {
       ? resolveAdapter(args.adapter, cwd, config)
       : resolveAdapterForProgram(programPath, cwd, config);
   checkProgramKind(programPath, adapter);
-  const session = await DebugSession.open(spawnSpec(adapter, cwd));
-  setActiveSession(session);
+  const reservation = beginSessionStart();
+  const session = await DebugSession.open(spawnSpec(adapter, cwd)).catch((error: unknown) => {
+    releaseSessionStart(reservation);
+    throw error;
+  });
+  setActiveSession(reservation, session);
   try {
     await handshake(
       session,
@@ -241,7 +247,7 @@ async function launch(args: DebugArgs): Promise<string> {
       timeoutMs(args),
     );
   } catch (error) {
-    endSession(session);
+    await endSession(session).catch(() => undefined);
     throw error;
   }
   return `Debug session ${session.id} launched with adapter ${adapter.name}: ${programPath}`;
@@ -727,9 +733,13 @@ async function attach(args: DebugArgs): Promise<string> {
       ? resolveAdapter(args.adapter, cwd, config)
       : selectAttachAdapter({ pid: args.pid, port: args.port, host: LOOPBACK }, cwd, config);
   const target = adapter.attachArguments({ pid: args.pid, port: args.port, host: LOOPBACK });
-  const session = await DebugSession.open(spawnSpec(adapter, cwd));
+  const reservation = beginSessionStart();
+  const session = await DebugSession.open(spawnSpec(adapter, cwd)).catch((error: unknown) => {
+    releaseSessionStart(reservation);
+    throw error;
+  });
   session.mode = 'attached';
-  setActiveSession(session);
+  setActiveSession(reservation, session);
   try {
     await handshake(
       session,
@@ -738,7 +748,7 @@ async function attach(args: DebugArgs): Promise<string> {
       timeoutMs(args),
     );
   } catch (error) {
-    endSession(session);
+    await endSession(session).catch(() => undefined);
     throw error;
   }
   const what = args.pid !== undefined ? `pid ${args.pid}` : `port ${args.port}`;

@@ -3353,12 +3353,12 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
 // so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
 const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 
-// Built-in writers resolve relative paths against the call's cwd. The patch and text tools resolve them against the writer's
-// project root (patchWriterRoot), the same root the TDD guard and the freeze use. The two can differ when Claude runs from a
-// subdirectory or a directory without Git.
+// Built-in writers resolve relative paths against the call's cwd. The patch, text and edit_file tools resolve them against the
+// writer's project root (patchWriterRoot), the same root the TDD guard and the freeze use. The two can differ when Claude runs
+// from a subdirectory or a directory without Git.
 function writeGuardCwd(toolName, data, directory) {
   const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-  return PATCH_WRITE_TOOL.test(toolName) ? patchWriterRoot(cwd) : cwd;
+  return PATCH_WRITE_TOOL.test(toolName) || isEditFileTool(toolName) ? patchWriterRoot(cwd) : cwd;
 }
 
 // The records count for the gate under each switch that reads them: the strict gate, the boundary review, or a reviewer list.

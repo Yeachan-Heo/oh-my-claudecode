@@ -393,10 +393,10 @@ describe('debug tool scopes and variables', () => {
 });
 
 describe('debug tool breakpoint reports and the no-session message', () => {
-  it('says to launch first when no session is active', async () => {
+  it('says to launch or attach first when no session is active', async () => {
     const result = await call({ action: 'threads' });
     expect(result.isError).toBe(true);
-    expect(text(result)).toContain('Launch first.');
+    expect(text(result)).toContain('Launch or attach first.');
   });
 
   it('reports a breakpoint the adapter did not verify, with its message', async () => {
