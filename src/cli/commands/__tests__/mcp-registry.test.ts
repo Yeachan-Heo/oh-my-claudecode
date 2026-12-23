@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
-import { buildWindowsCmdLine, jsonArgument, runMcpAdd, runMcpSearch } from '../mcp-registry.js';
+import { buildWindowsCmdLine, jsonArgument, removeMcpServer, runMcpAdd, runMcpSearch } from '../mcp-registry.js';
 
 function stubSearch(status = 200): ReturnType<typeof vi.fn> {
   const fetchMock = vi.fn(async (input: string | URL) => {
@@ -312,6 +312,29 @@ describe('omc mcp add', () => {
     expect(line).not.toMatch(/[&|<>()^%!]/);
     expect(JSON.parse(args[5])).toEqual(config);
     expect(msvcrtArgv(cmdPass(line))).toEqual(['claude', ...args]);
+  });
+
+  it('on Windows removes a project entry through COMSPEC with every argument quoted for cmd.exe', async () => {
+    const shell = join(root, 'fake-cmd');
+    writeFileSync(shell, `#!/bin/sh\nfor arg in "$@"; do printf '%s\\n' "$arg"; done >> '${callLog}'\necho '---' >> '${callLog}'\n`);
+    chmodSync(shell, 0o755);
+    vi.stubEnv('COMSPEC', shell);
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const line = await removeMcpServer('project', 'acme-plain')
+      .finally(() => Object.defineProperty(process, 'platform', { value: originalPlatform }));
+
+    expect(line).toBe('Removed acme-plain from the Claude Code project scope.');
+    const [call] = claudeCalls();
+    expect(call.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(msvcrtArgv(cmdPass(call[3]))).toEqual(['claude', 'mcp', 'remove', '--scope', 'project', 'acme-plain']);
+  });
+
+  it('stops a hung claude mcp remove at the timeout and removes nothing', async () => {
+    writeFileSync(join(root, 'bin', 'claude'), '#!/bin/sh\nexec sleep 5\n');
+    chmodSync(join(root, 'bin', 'claude'), 0o755);
+
+    await expect(removeMcpServer('project', 'acme-plain', 200)).rejects.toThrow('did not finish within 0.2 s; nothing was removed.');
   });
 
   it('refuses a Windows command line that still carries a cmd.exe character, before cmd.exe starts', () => {

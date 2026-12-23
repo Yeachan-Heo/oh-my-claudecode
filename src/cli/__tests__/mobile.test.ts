@@ -173,6 +173,66 @@ describe('omc mobile', () => {
       expect(code).toBe(1);
       expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ mobile: { command: 'custom' } });
     });
+
+    it('refuses a user-scope enable when the Claude config already holds a mobile entry, and keeps both files', async () => {
+      const before = JSON.stringify({ mcpServers: { mobile: { command: 'custom' } } });
+      writeFileSync(claudeConfigPath(), before);
+
+      const code = await runMobileEnable({ scope: 'user' });
+
+      expect(code).toBe(1);
+      expect(printed()).toContain('--force');
+      expect(readFileSync(claudeConfigPath(), 'utf8')).toBe(before);
+      expect(existsSync(registryPath())).toBe(false);
+    });
+
+    it('with --scope user and --force replaces a mobile entry that only the Claude config holds', async () => {
+      writeFileSync(claudeConfigPath(), JSON.stringify({ mcpServers: { mobile: { command: 'custom' } } }));
+
+      const code = await runMobileEnable({ scope: 'user', force: true });
+
+      expect(code).toBe(0);
+      expect(printed()).toContain('Replaced mobile');
+      expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ mobile: { ...MOBILE_ENTRY, timeout: 15 } });
+    });
+
+    it('exits 1 and names the Claude config when the registry is written but the corrupt Claude config cannot be synced', async () => {
+      mkdirSync(join(root, 'omc'), { recursive: true });
+      writeFileSync(registryPath(), JSON.stringify({ other: { command: 'node', args: ['x.js'] } }));
+      const corrupt = '{ not json';
+      writeFileSync(claudeConfigPath(), corrupt);
+
+      const code = await runMobileEnable({ scope: 'user' });
+
+      expect(code).toBe(1);
+      expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toHaveProperty('mobile');
+      expect(readFileSync(claudeConfigPath(), 'utf8')).toBe(corrupt);
+      expect(printed()).toContain(`NOT synced to:\n  ${claudeConfigPath()}: not valid JSON, left unchanged`);
+      expect(printed()).not.toContain('synced Claude and Codex config');
+    });
+
+    it('refuses a user-scope enable over a corrupt Claude config with no registry, and writes nothing', async () => {
+      const corrupt = '{ not json';
+      writeFileSync(claudeConfigPath(), corrupt);
+
+      const code = await runMobileEnable({ scope: 'user' });
+
+      expect(code).toBe(1);
+      expect(existsSync(registryPath())).toBe(false);
+      expect(readFileSync(claudeConfigPath(), 'utf8')).toBe(corrupt);
+      expect(printed()).toContain('is not valid JSON, so the registry cannot be bootstrapped');
+    });
+
+    it('with --scope user and --force exits 1 and names config.toml when a manual Codex mobile table keeps the entry out of Codex', async () => {
+      mkdirSync(join(root, '.codex'), { recursive: true });
+      writeFileSync(join(root, '.codex', 'config.toml'), '[mcp_servers.mobile]\ncommand = "manual"\n');
+
+      const code = await runMobileEnable({ scope: 'user', force: true });
+
+      expect(code).toBe(1);
+      expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toHaveProperty('mobile');
+      expect(printed()).toContain('manual [mcp_servers.mobile] table kept, no entry written');
+    });
   });
 
   describe('disable', () => {
@@ -211,6 +271,28 @@ describe('omc mobile', () => {
       expect(code).toBe(0);
       expect(claudeCalls()).toEqual([]);
       expect(existsSync(registryPath())).toBe(false);
+    });
+
+    it('with --scope user refuses, instead of reporting nothing to remove, when the Claude config is corrupt and there is no registry', async () => {
+      writeFileSync(claudeConfigPath(), '{ not json');
+
+      const code = await runMobileDisable({ scope: 'user' });
+
+      expect(code).toBe(1);
+      expect(printed()).toContain('is not valid JSON, so the registry cannot be bootstrapped');
+      expect(printed()).not.toContain('nothing to remove');
+    });
+
+    it('with --scope user removes the registry entry and exits 1 when the corrupt Claude config still holds mobile', async () => {
+      mkdirSync(join(root, 'omc'), { recursive: true });
+      writeFileSync(registryPath(), JSON.stringify({ mobile: MOBILE_ENTRY }));
+      writeFileSync(claudeConfigPath(), '{ not json');
+
+      const code = await runMobileDisable({ scope: 'user' });
+
+      expect(code).toBe(1);
+      expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({});
+      expect(printed()).toContain(`NOT synced to:\n  ${claudeConfigPath()}: not valid JSON, left unchanged`);
     });
   });
 

@@ -9,7 +9,7 @@
 
 import { Command, Option } from 'commander';
 import chalk from 'chalk';
-import type { UnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
+import { findUnifiedMcpEntryLocations, type UnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
 import { defaultIntakeRunner, type IntakeRunner } from './intake.js';
 import { hasMcpServer, removeMcpServer, setMcpServer, type McpServerScope } from './mcp-registry.js';
 
@@ -97,10 +97,14 @@ function printFailure(error: unknown): number {
 export async function runMobileEnable(options: MobileEnableOptions): Promise<number> {
   const scope = options.scope ?? 'project';
   try {
-    const replaces = hasMcpServer(scope, MOBILE_SERVER_NAME);
-    if (replaces && !options.force) {
+    // A user-scope entry is looked for in every file the add would touch, as `omc mcp add` does, so an own mobile entry is not replaced silently.
+    const locations = scope === 'user' ? findUnifiedMcpEntryLocations(MOBILE_SERVER_NAME) : [];
+    const configured = scope === 'user' ? locations.length > 0 : hasMcpServer(scope, MOBILE_SERVER_NAME);
+    if (configured && !options.force) {
       throw new Error(`${MOBILE_SERVER_NAME} is already configured in the ${scope} scope; pass --force to replace it. Nothing was changed.`);
     }
+    // A manual Codex table is kept, not replaced, so only the registry and the Claude config make this a replacement.
+    const replaces = scope === 'user' ? locations.some((location) => location.target !== 'codex') : configured;
     console.log(await setMcpServer(scope, MOBILE_SERVER_NAME, mobileServerConfig(options.normalized ?? false), replaces));
     if (scope === 'project') {
       console.log('Claude Code asks you to approve project servers from .mcp.json the first time it starts them.');
