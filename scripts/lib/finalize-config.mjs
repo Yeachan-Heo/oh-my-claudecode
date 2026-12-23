@@ -3,7 +3,18 @@
 // standalone hook can import it.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { gitTop } from './finalize-receipts.mjs';
+import { commandProblems, gitTop } from './finalize-receipts.mjs';
+import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
+
+const FINALIZE_KEYS = ['commands', 'requirePr', 'requireReview'];
+// Control characters (C0, DEL and C1) are removed from the messages about the config: a key or a fragment of the file can carry
+// an escape sequence, and the message reaches the terminal and the hook output as it is.
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/** The text without control characters, for a message about the config. */
+export function stripControlChars(text) {
+  return String(text).replace(CONTROL_CHARS_RE, '');
+}
 
 // Comments are removed first, string-aware. The trailing-comma pass then runs on comment-free text, so a comma inside a
 // string literal (grep -E 'foo{1,}', echo [a,]) is never touched.
@@ -76,9 +87,9 @@ export function readProjectConfigObject(cwd) {
   if (!existsSync(path)) return {};
   let config;
   try {
-    config = JSON.parse(stripJsonc(readFileSync(path, 'utf8')));
+    config = JSON.parse(stripJsonc(stripLeadingUtf8Bom(readFileSync(path, 'utf8'))));
   } catch (error) {
-    throw new Error(`${path} cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(stripControlChars(`${path} cannot be read: ${error instanceof Error ? error.message : String(error)}`));
   }
   if (config === null || typeof config !== 'object' || Array.isArray(config)) throw new Error(`${path} cannot be read: the top level must be an object`);
   return config;
@@ -91,8 +102,26 @@ export function readProjectConfigObject(cwd) {
 export function readProjectFinalizeSection(cwd) {
   const section = readProjectConfigObject(cwd).finalize;
   if (section === undefined || section === null) return null;
-  if (typeof section !== 'object' || Array.isArray(section)) throw new Error(`${projectConfigPath(cwd)} cannot be read: the finalize section must be an object`);
+  const problems = finalizeSectionProblems(section);
+  if (problems.length > 0) throw new Error(`${projectConfigPath(cwd)} cannot be read: ${problems.join('; ')}`);
   return section;
+}
+
+/**
+ * The problems of a `finalize` section, one sentence each; empty when the section is valid. Commands are checked by the rules of
+ * the runner (commandProblems); an absent `commands` reads as no commands. An unknown key is a problem: a misspelt flag would otherwise be ignored by the gate.
+ */
+export function finalizeSectionProblems(section) {
+  if (section === null || typeof section !== 'object' || Array.isArray(section)) return ['the finalize section must be an object'];
+  const problems = Object.keys(section).filter((key) => !FINALIZE_KEYS.includes(key)).map((key) => `finalize has an unknown key ${key}`);
+  if (section.commands !== undefined) {
+    if (Array.isArray(section.commands)) problems.push(...commandProblems(section.commands).map((problem) => problem.reason));
+    else problems.push('finalize.commands must be an array');
+  }
+  for (const key of ['requirePr', 'requireReview']) {
+    if (section[key] !== undefined && typeof section[key] !== 'boolean') problems.push(`finalize.${key} must be a boolean`);
+  }
+  return problems.map(stripControlChars);
 }
 
 /**
