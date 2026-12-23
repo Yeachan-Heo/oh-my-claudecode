@@ -125,6 +125,7 @@ import {
 } from "./team-instance.js";
 import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "./providers.js";
 import { customProviderFingerprint } from "./custom-providers.js";
+import { registerTeamCustomProviders } from "../config/loader.js";
 
 // ── Environment gate ──────────────────────────────────────────────────────────
 
@@ -408,6 +409,7 @@ export async function scaleUpOwned(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ScaleUpResult | ScaleError> {
   assertScalingEnabled(env);
+  registerTeamCustomProviders(cwd);
   const cliAgentType = asCliAgentType(agentType);
 
   if (!Number.isInteger(count) || count < 1) {

@@ -924,6 +924,14 @@ function rejectProjectTeamCustomProviders(projectConfig: PluginConfig): void {
   }
 }
 
+/**
+ * Register the custom providers for a team directory. Recovery owners, service repair and scale-up
+ * run in processes that never started the team, so they call this before they resolve a provider.
+ */
+export function registerTeamCustomProviders(teamCwd: string): void {
+  registerCustomProviders(loadConfig(teamCwd).team?.customProviders);
+}
+
 export function loadConfig(workingDirectory?: string): PluginConfig {
   const paths = getConfigPaths(workingDirectory);
 
