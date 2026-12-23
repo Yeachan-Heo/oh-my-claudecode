@@ -800,7 +800,7 @@ async function handleAdapterMessage(
       log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
       return;
     case "route":
-      if (!routeInbound(message, config)) log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
+      if (!routeInbound(message, config, null)) log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
       return;
     case "reply": {
       const { mapping } = decision;
