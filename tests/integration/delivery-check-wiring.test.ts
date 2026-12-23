@@ -374,6 +374,13 @@ describe('deliveryTargets', () => {
 
   // One row per form of a call's program and subcommand, and of the words around them: [name, command, the stages of the unread targets it leaves].
   // An empty list is a command the guard reads and holds nothing for, or an ordinary command with a variable that is not held.
+  // Thirty variables, each made of the next one twice, and the last one git: each variable is read once, so the read finishes at once.
+  const doubledChain = [
+    ...Array.from({ length: 29 }, (_, i) => `v${i + 1}="$v${i + 2} $v${i + 2}"`),
+    'v30=git',
+    'sub=push',
+    '$v1 $sub origin main',
+  ].join('; ');
   const UNREAD_FORMS: Array<[string, string, string[]]> = [
     ['a literal git push is read, not held', 'git push origin main', []],
     ['a literal git with a variable subcommand', 'sub=push; git $sub origin main', ['push']],
@@ -468,6 +475,13 @@ describe('deliveryTargets', () => {
     ['python found by command -v, with a variable path', 'PY=$(command -v python3); git status; "$PY" "$ROOT/tool.py"', []],
     ['a function that runs a variable git, with its arguments in the body', 'GIT=git; run() { "$GIT" "$@"; }; run push origin main', ['push']],
     ['type -p of gh in backticks, with a variable subcommand', 'GH=`type -p gh`; sub=push; $GH $sub origin main', ['merge']],
+    ['a python path whose directory holds a variable that is git, read by its last part only', 'ROOT=$(git rev-parse --show-toplevel); PY="$ROOT/.venv/bin/python"; "$PY" "$ROOT/scripts/check.py"', []],
+    ['a python path whose directory holds a variable of a git substitution, with a variable subcommand', 'VENV=$(git rev-parse --show-toplevel)/.venv; PY="$VENV/bin/python"; sub=push; "$PY" $sub origin main', []],
+    ['a path ending in a variable that holds git, with a variable subcommand', 'p=git; G=/usr/bin/$p; sub=push; $G $sub origin main', ['push']],
+    ['a quoted path whose last part is a variable that holds git, after a directory variable', 'p=git; D=/usr/bin; G="$D/$p"; sub=push; $G $sub origin main', ['push']],
+    ['a doubled chain of thirty variables ending in git, with a variable subcommand', doubledChain, ['push']],
+    ['rule 4, default with a dash of a variable that is git, with a variable subcommand', 'P="${GIT-git}"; sub=push; $P $sub origin main', ['push']],
+    ['rule 4, alternative with a plus of a variable that is git, with a variable subcommand', 'P="${GIT+git}"; sub=push; $P $sub origin main', ['push']],
   ];
 
   it.each(UNREAD_FORMS)('%s: %s', (_name, command, stages) => {

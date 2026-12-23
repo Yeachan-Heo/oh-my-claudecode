@@ -1940,10 +1940,10 @@ function substitutedStage(words) {
 const EXEC_OPTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 // A word that is one variable, $NAME or ${NAME}, once its quotes are removed. The name is the first group.
 const SINGLE_VARIABLE = /^\$\{?([A-Za-z_]\w*)\}?$/;
-// The words a program value splits into (programReadings): white space, quotes, brackets, backticks, `;`, `|`, `=`, the `}` of ${N}, and the `:-` of ${N:-X}.
+// The words a program value splits into (programReadings): white space, quotes, brackets, backticks, `;`, `|`, `=`, the `}` of ${N}, the `:-` of ${N:-X},
+// and the `-` or `+` of ${N-X} and ${N+X} (only after `${NAME`, so `/opt/git-tools` stays one word).
 // A word that uses a variable is `$NAME` or `${NAME` (the `{` stays in the word, so `${G:-git}` splits into `${G` and `git`).
-const VALUE_SPLIT = /\s|["'()`;|=}]|:-/;
-const VALUE_VARIABLE = /^\$\{?([A-Za-z_]\w*)/;
+const VALUE_SPLIT = /\s|["'()`;|=}]|:-|(?<=\$\{\w+)[-+]/;
 
 // Null when the copies of the words after the -exec options do not fit the scan budget: what those commands run is not read, so the callers refuse the call.
 function execCommands(words) {
@@ -1967,18 +1967,21 @@ function parameterProgramHit(words) {
   return programParameterHit(words, command);
 }
 
-// The programs a variable can hold, from the words of the values the text assigns to it: a word that names git or gh is that program (VALUE_SPLIT). A word
-// that uses another variable of the text holds what that variable holds, each variable read once (`seen` stops `CXX="${CXX:-g++}"`). A value with neither
-// name holds neither program (`CXX=g++`, `PY="$VENV/bin/python"`, `SUDO=""`).
+// The programs a variable can hold, from the words of the values the text assigns to it: a word that names git or gh is that program (VALUE_SPLIT). Only the
+// last part of a word decides it: a variable there is read (`G=/usr/bin/$p` holds what p holds), one in an earlier part is not (`PY="$ROOT/.venv/bin/python"`).
+// A value with neither name holds neither program (`CXX=g++`, `SUDO=""`). One `seen` set serves the whole read, so each variable of the text is read once and
+// the cost is linear in the size of the values; `seen` also stops `CXX="${CXX:-g++}"`.
 function programReadings(name, assigned, seen = new Set([name])) {
   const readings = new Set();
   for (const value of assigned.get(name)) {
     for (const word of value.split(VALUE_SPLIT)) {
-      const used = VALUE_VARIABLE.exec(word)?.[1];
+      const last = word.split(/[\\/]/).pop();
+      const used = SINGLE_VARIABLE.exec(last)?.[1];
       if (used !== undefined && assigned.has(used) && !seen.has(used)) {
-        for (const reading of programReadings(used, assigned, new Set([...seen, used]))) readings.add(reading);
+        seen.add(used);
+        for (const reading of programReadings(used, assigned, seen)) readings.add(reading);
       }
-      const program = word.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+      const program = last.toLowerCase().replace(/\.exe$/, '');
       if (program === 'git' || program === 'gh') readings.add(program);
     }
   }
