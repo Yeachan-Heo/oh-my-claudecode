@@ -489,9 +489,29 @@ Saves agent activity, token usage, and other session data to `.omc/sessions/`. I
 
 Opt-in. Set `OMC_NOTIFY_LAST_REPLY=1` to send the first 1500 characters of the last assistant reply in the `session-idle` notification, token-redacted, and in the `{{lastAssistantMessage}}` template variable. The reply is sent only at a verbosity that shows the tmux pane tail (every level except `minimal`); it then replaces the tail. The reply is shown in a code block, so its Markdown does not break the message (a ``` inside the reply is written as `'''`). The reply leaves the machine with the message, so it stays off by default. With the variable unset, the payload and the message are the same as before the switch existed: the pane tail is sent and no reply is sent. The template variable renders empty while the switch is off.
 
+#### `omc notify send` (`OMC_NOTIFY_SEND=1`)
+
+Opt-in. `omc notify send --to <platforms> [message]` sends one message to enabled chat platforms. The text is the argument, `--file <path>` (`-` reads stdin), or stdin. A model can run the command through Bash, so it stays off unless `OMC_NOTIFY_SEND=1` is set. Every platform named in `--to` must be enabled by its switch, for example `OMC_TELEGRAM=1` or `OMC_NTFY=1`. In an off-record session (`omc: off-record`) the command refuses with exit code 2 and sends nothing, as the hooks do. Exit codes: 0 every platform sent, 1 a delivery failed, 2 usage or configuration error.
+
 #### `omc notify send --file` path check (`OMC_NOTIFY_SEND_FILE_IN_PROJECT`)
 
-Opt-in. By default `omc notify send --file <path>` reads the path as given. Set `OMC_NOTIFY_SEND_FILE_IN_PROJECT=1` to read the file only under the upload-file rules: the path must be inside the project, and key and credential files are refused. The command itself stays off unless `OMC_NOTIFY_SEND=1` is set.
+Opt-in. By default `omc notify send --file <path>` reads the path as given, relative to the directory the command runs in. Set `OMC_NOTIFY_SEND_FILE_IN_PROJECT=1` to read the file only under the upload-file rules: a relative path is resolved from the directory the command runs in, the resolved path must lie inside the project (the git top level), and key and credential files are refused.
+
+#### `message_channel` tool (`OMC_CHANNEL_MESSAGE_TOOL=1`)
+
+Opt-in. The channel server (`omc-channel`) registers the `message_channel` tool only when `OMC_CHANNEL_MESSAGE_TOOL=1` is set in its environment. Actions: `send`, `react`, `upload-file` (`media` is a project file, `message` is its caption) and `send-rich` (Telegram only). `channel` is `telegram`, `discord-bot` or `slack-bot`, a chat configured in the notification config, where `target` must equal the configured chat id; or a chat adapter such as `ntfy`, which takes `send` only when its `OMC_<ID>=1` switch is set and takes no `target`. `replyTo` replies in the chat: Telegram `reply_to_message_id` (also for `upload-file`), Discord `message_reference`, Slack `thread_ts`; a Slack `upload-file` posts its caption as `initial_comment` in that thread. Upload limits: 50 MiB for Telegram, 25 MiB for Discord and Slack. Tokens come from the notification config, never from the model. In this build `message_channel` does not check the off-record marker.
+
+#### ntfy (`OMC_NTFY=1`)
+
+Opt-in chat adapter. A `notifications` block with `"enabled": true` in `.omc-config.json` is required: the `OMC_NTFY*` variables alone do not create a notification config in this build. Set `OMC_NTFY=1` and `OMC_NTFY_TOPIC` (required). Optional: `OMC_NTFY_PUBLISH_TOPIC` (publish to another topic), `OMC_NTFY_SERVER_URL` (default `https://ntfy.sh`), `OMC_NTFY_TOKEN` (a Bearer token, or `user:password` for Basic; it authenticates this client to the server, not the sender) and `OMC_NTFY_MARKDOWN=1`. The sender of an inbound ntfy message is its topic name, so inbound messages are accepted only when `OMC_NTFY_ALLOWED_USERS` lists that topic. Reserve the topic, or restrict its write access, on the server.
+
+#### Pairing (`omc notify pair approve <platform> <code>`)
+
+The first message from a chat sender that is not allowed yet makes an adapter that allows pairing send a six-character pairing code to the owner, through the adapter's `send`. The owner approves it with `omc notify pair approve <platform> <code>`, which adds the sender to the platform allow file (mode 0600). A code is valid for one hour, and at most 100 codes are pending per platform. The built-in ntfy adapter does not allow pairing, because every subscriber of a topic reads it; `omc notify pair approve ntfy <code>` says so and changes nothing. Senders are otherwise listed in `OMC_<ID>_ALLOWED_USERS`.
+
+#### Handoff gate (`OMC_<ID>_HANDOFF_IDLE_SECONDS`, `OMC_<ID>_HANDOFF_PRESENCE_CMD`)
+
+Opt-in per chat adapter, for example `OMC_NTFY_HANDOFF_IDLE_SECONDS=60`. With whole seconds set, a send goes out only when the screen has been locked for longer than that, or when `OMC_NTFY_HANDOFF_PRESENCE_CMD` (run through the shell) exits 0. A value that is not whole digits, or a presence command without a seconds value, leaves the gate off. The lock is read on Linux with `loginctl` (it needs `XDG_SESSION_ID`) and on macOS with `ioreg`; on other platforms set the presence command, or the gate holds every send. The lock start is the first send that sees the lock.
 
 #### Key-shape redaction (`src/notifications/redact.ts`)
 
