@@ -50,6 +50,7 @@ function categoryOf(name) {
   return null;
 }
 
+// True when path lies inside dir. Both are resolved paths.
 function isInside(dir, path) {
   const rel = relative(dir, path);
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
@@ -301,9 +302,11 @@ export function writeTempTracked(file, data) {
  */
 export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchpadDir, projectDir, category, now = new Date() }) {
   if (typeof sessionId !== 'string' || !SESSION_ID_ALLOWLIST.test(sessionId)) return { ok: false, rule: 'bad-session' };
-  const check = checkTempFile(filePath, { tmpRoot, scratchpadDir, projectDir, category });
+  const root = realpathOr(tmpRoot ?? tmpdir());
+  const check = checkTempFile(filePath, { tmpRoot: root, scratchpadDir, projectDir, category });
   if (!check.ok) return check;
-  const { hit } = check;
+  // A category named by the caller replaces the file-name rule, so the row records it for the scope check of a later sweep.
+  const hit = category === undefined ? check.hit : { ...check.hit, namedCategory: true };
   const file = sessionFile(stateDir, sessionId);
   const data = readTempTracked(file);
   const tracked = data.entries.find((entry) => entry.path === hit.path);
@@ -311,11 +314,11 @@ export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratch
     const current = sameFile(tracked, hit) && tracked.size === hit.size && tracked.mtimeMs === hit.mtimeMs;
     if (current && tracked.category === hit.category) return { ok: true, added: false, refreshed: false, path: hit.path };
     // The path was created again or named with another category, so the row takes the identity and category of the file now on disk.
-    Object.assign(tracked, hit, { trackedAt: now.toISOString() });
+    Object.assign(tracked, hit, { trackedAt: now.toISOString(), tmpRoot: root });
     writeTempTracked(file, { endedAt: null, entries: data.entries });
     return { ok: true, added: false, refreshed: true, path: hit.path };
   }
-  data.entries.push({ ...hit, trackedAt: now.toISOString(), sessionId });
+  data.entries.push({ ...hit, trackedAt: now.toISOString(), sessionId, tmpRoot: root });
   // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
   writeTempTracked(file, { endedAt: null, entries: data.entries });
   return { ok: true, added: true, refreshed: false, path: hit.path };
@@ -376,8 +379,12 @@ function appendLog(stateDir, now, action, path, reason) {
   }
 }
 
-// Returns null when the entry may be deleted, or the reason it must only be dropped from tracking.
-function dropReason(entry) {
+// The reason of a row kept for a file in another temp folder: a cleaner whose TMPDIR differs does not classify that file.
+const OTHER_TEMP_ROOT = 'other temp root';
+
+// Returns null when the entry may be deleted, or the reason it must only be dropped from tracking. The state file is read back
+// without an integrity check, so the file must still be one the tracker would track now: the scope rule runs again here.
+function dropReason(entry, tmpRoot = tmpdir()) {
   let stat;
   try {
     stat = lstatSync(entry.path);
@@ -393,7 +400,25 @@ function dropReason(entry) {
   if (stat.size !== entry.size) return 'size changed';
   if (entry.mtimeMs !== undefined && stat.mtimeMs !== entry.mtimeMs) return 'mtime changed';
   if (realpathOr(entry.path) !== entry.path) return 'path moved';
+  const hit = classifyRow(entry, tmpRoot);
+  if (!hit || hit.path !== entry.path || hit.category !== entry.category) {
+    if (isInside(realpathOr(tmpRoot), entry.path)) return 'out of scope';
+    return trackedInOtherRoot(entry) ? OTHER_TEMP_ROOT : 'out of scope';
+  }
   return null;
+}
+
+// True when a row was tracked under another temp folder (its tmpRoot) and its file still lies there as a tracked file would.
+// A hand-written row, or one written before tmpRoot was recorded, has no tmpRoot and is refused.
+function trackedInOtherRoot(entry) {
+  if (typeof entry.tmpRoot !== 'string' || entry.tmpRoot === '') return false;
+  const hit = classifyRow(entry, entry.tmpRoot);
+  return hit !== null && hit.path === entry.path && hit.category === entry.category;
+}
+
+// classifyTempFile for a tracked row: a row written with a named category keeps it instead of the file-name rule.
+function classifyRow(entry, tmpRoot) {
+  return classifyTempFile(entry.path, { tmpRoot, category: entry.namedCategory ? entry.category : undefined });
 }
 
 /**
@@ -403,7 +428,7 @@ function dropReason(entry) {
  *
  * @returns {{ deleted: string[], candidates: string[] }}
  */
-export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), dryRun = false, max = TEMP_CLEANUP_MAX_PER_RUN }) {
+export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), dryRun = false, max = TEMP_CLEANUP_MAX_PER_RUN, tmpRoot = tmpdir() }) {
   const result = { deleted: [], candidates: [] };
   let budget = max;
   for (const file of listSessionFiles(stateDir, endingSessionId)) {
@@ -418,7 +443,7 @@ export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), 
         continue;
       }
       budget -= 1;
-      const reason = dropReason(entry);
+      const reason = dropReason(entry, tmpRoot);
       if (dryRun) {
         if (reason === null) result.candidates.push(entry.path);
         keep.push(entry);
@@ -436,6 +461,10 @@ export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), 
           keep.push(entry);
           continue;
         }
+      }
+      if (reason === OTHER_TEMP_ROOT) {
+        keep.push(entry);
+        continue;
       }
       appendLog(stateDir, now, 'DROPPED', entry.path, reason);
       changed = true;
@@ -581,6 +610,10 @@ export function deleteDeepCandidates({ stateDir, dirs, files, now = new Date() }
         continue;
       }
       const reason = dropReason(entry);
+      if (reason === OTHER_TEMP_ROOT) {
+        keep.push(entry);
+        continue;
+      }
       if (reason !== null) {
         appendLog(stateDir, now, 'DROPPED', entry.path, reason);
         changed = true;

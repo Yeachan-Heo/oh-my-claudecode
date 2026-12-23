@@ -1,11 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  DEV_TERMS,
+  KNOWLEDGE_TERMS,
   detectWorkContext,
+  projectScanDirectory,
   scanProjectFiles,
   workContextNoteFor,
   writeWorkContextMode,
@@ -14,6 +17,21 @@ import {
 const REPORT_PROMPT = 'Napisz raport badawczy z podsumowaniem literatury';
 
 describe('detectWorkContext', () => {
+  it('counts a term stem once, however many of its inflections the prompt uses', () => {
+    const result = detectWorkContext({ prompt: 'test testy testów raport', files: [], state: 'auto' });
+    expect(result.context).toBe('dev');
+    expect(result.confidence).toBe('low');
+    expect(result.signals.dev_terms).toEqual(['test', 'testy', 'testów']);
+  });
+
+  it('handles a prompt with many repeated term matches without spreading them into a call', () => {
+    const prompt = 'api '.repeat(100000);
+    let result: ReturnType<typeof detectWorkContext> | undefined;
+    expect(() => { result = detectWorkContext({ prompt, files: [], state: 'dev' }); }).not.toThrow();
+    expect(result?.context).toBe('dev');
+    expect(result?.signals.dev_terms).toContain('api');
+  });
+
   it('reads a Polish knowledge prompt with document files as knowledge with high confidence', () => {
     const result = detectWorkContext({ prompt: REPORT_PROMPT, files: ['docs/a.md', 'docs/b.pdf'], state: 'auto' });
 
@@ -141,6 +159,26 @@ describe('scanProjectFiles', () => {
     expect(files).toHaveLength(500);
   });
 
+  it('caps scheduled directories as well as directory reads', () => {
+    const root = tree({});
+    for (let index = 0; index < 260; index += 1) mkdirSync(join(root, `dir-${index}`));
+    const originalPush = Array.prototype.push;
+    let scheduled = 0;
+    // Count queue entries { dir, prefix, depth } pushed by the scan; the files array only receives strings.
+    Array.prototype.push = function push(this: unknown[], ...items: unknown[]): number {
+      for (const item of items) {
+        if (item && typeof item === 'object' && 'depth' in item && 'prefix' in item && 'dir' in item) scheduled += 1;
+      }
+      return originalPush.apply(this, items);
+    } as typeof Array.prototype.push;
+    try {
+      scanProjectFiles(root);
+    } finally {
+      Array.prototype.push = originalPush;
+    }
+    expect(scheduled).toBeLessThanOrEqual(199);
+  });
+
   it('skips dot directories and node_modules, and goes two directory levels down', () => {
     const files = scanProjectFiles(
       tree({
@@ -221,6 +259,92 @@ describe('workContextNoteFor', () => {
   });
 });
 
+describe('term lists', () => {
+  it('keeps every stem distinct, with no stem a prefix of another in either list', () => {
+    const stems = [...KNOWLEDGE_TERMS, ...DEV_TERMS];
+    expect(new Set(stems).size).toBe(stems.length);
+    for (const stem of stems) {
+      for (const other of stems) {
+        if (other !== stem) expect(other.startsWith(stem), `${stem} is a prefix of ${other}`).toBe(false);
+      }
+    }
+  });
+});
+
+describe('projectScanDirectory', () => {
+  const roots: string[] = [];
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  const tempRoot = (prefix: string): string => {
+    const root = mkdtempSync(join(tmpdir(), prefix));
+    roots.push(root);
+    return root;
+  };
+  // A workspace marker with a git repo (repoA) inside it, and a directory without git (notes) in the workspace.
+  const workspace = (): { ws: string; repoA: string; notes: string } => {
+    const ws = tempRoot('work-context-ws-');
+    writeFileSync(join(ws, '.omc-workspace'), '{}\n');
+    const repoA = join(ws, 'repoA');
+    mkdirSync(join(repoA, 'src', 'deep'), { recursive: true });
+    execFileSync('git', ['init', '--quiet', repoA], { stdio: 'pipe' });
+    writeFileSync(join(repoA, 'package.json'), '{}');
+    writeFileSync(join(repoA, 'README.md'), '');
+    writeFileSync(join(repoA, 'spec.pdf'), '');
+    writeFileSync(join(repoA, 'src', 'deep', 'app.ts'), '');
+    const notes = join(ws, 'notes');
+    mkdirSync(notes);
+    return { ws, repoA, notes };
+  };
+  const contextFor = (directory: string): string =>
+    detectWorkContext({ files: scanProjectFiles(projectScanDirectory(directory)), state: 'auto' }).context;
+
+  it('starts the scan at the nearest git root in a workspace, not at the workspace marker', () => {
+    const { repoA } = workspace();
+    expect(projectScanDirectory(repoA)).toBe(repoA);
+    expect(projectScanDirectory(join(repoA, 'src', 'deep'))).toBe(repoA);
+    expect(contextFor(repoA)).toBe('dev');
+    expect(contextFor(join(repoA, 'src', 'deep'))).toBe('dev');
+  });
+
+  it('scans the workspace when the session is in it and in no git repo', () => {
+    const { ws, notes } = workspace();
+    expect(projectScanDirectory(ws)).toBe(ws);
+    expect(projectScanDirectory(notes)).toBe(ws);
+    expect(scanProjectFiles(ws)).toContain('repoA/package.json');
+  });
+
+  it('ignores the workspace marker when OMC_DISABLE_MULTIREPO is 1, and keeps the git root', () => {
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const { ws, repoA, notes } = workspace();
+    expect(projectScanDirectory(notes)).toBe(notes);
+    expect(projectScanDirectory(ws)).toBe(ws);
+    expect(projectScanDirectory(join(repoA, 'src', 'deep'))).toBe(repoA);
+  });
+
+  it('uses the workspace marker when OMC_DISABLE_MULTIREPO is 0', () => {
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '0');
+    const { ws, notes } = workspace();
+    expect(projectScanDirectory(notes)).toBe(ws);
+  });
+
+  it('does not use a home directory that is a git repo as the root of a session in its subdirectory', () => {
+    const home = tempRoot('work-context-home-');
+    execFileSync('git', ['init', '--quiet', home], { stdio: 'pipe' });
+    const inne = join(home, 'inne');
+    mkdirSync(inne);
+    const proj = join(home, 'proj');
+    mkdirSync(join(proj, 'src'), { recursive: true });
+    execFileSync('git', ['init', '--quiet', proj], { stdio: 'pipe' });
+    vi.stubEnv('HOME', home);
+    expect(projectScanDirectory(inne)).toBe(inne);
+    expect(projectScanDirectory(home)).toBe(home);
+    expect(projectScanDirectory(join(proj, 'src'))).toBe(proj);
+  });
+});
+
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const KEYWORD_DETECTOR = join(ROOT, 'scripts', 'keyword-detector.mjs');
 const NOTE_START = '[OMC WORK CONTEXT: knowledge]';
@@ -240,6 +364,19 @@ function fixtureProject(): string {
 
 function runKeywordHook(cwd: string, prompt: string, sessionId: string, env: NodeJS.ProcessEnv = {}): string {
   return runDetectorHook(KEYWORD_DETECTOR, cwd, prompt, sessionId, env);
+}
+
+/** Runs the callback with a copy of the standalone keyword-detector template and its lib directory. */
+function withStandaloneTemplate(run: (detectorPath: string) => void): void {
+  const root = mkdtempSync(join(tmpdir(), 'work-context-standalone-'));
+  try {
+    mkdirSync(join(root, 'lib'), { recursive: true });
+    cpSync(join(ROOT, 'scripts', 'lib'), join(root, 'lib'), { recursive: true });
+    copyFileSync(join(ROOT, 'templates', 'hooks', 'keyword-detector.mjs'), join(root, 'keyword-detector.mjs'));
+    run(join(root, 'keyword-detector.mjs'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 function runDetectorHook(detectorPath: string, cwd: string, prompt: string, sessionId: string, env: NodeJS.ProcessEnv = {}): string {
@@ -291,6 +428,12 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
     expect(runKeywordHook(cwd, 'summarize the interviews', 'session-off')).not.toContain(NOTE_START);
   });
 
+  it('gives the note on an explicit /ralplan prompt', () => {
+    const cwd = fixtureProject();
+    writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
+    expect(runKeywordHook(cwd, '/ralplan summarize the research report', 'session-ralplan', ON)).toContain(NOTE_START);
+  });
+
   it('keeps the note for a later prompt when a cancel prompt drops it', () => {
     const cwd = fixtureProject();
     writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
@@ -319,6 +462,44 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
   it('reads a project with a package manifest as dev, even with markdown files', () => {
     const cwd = projectWith({ 'package.json': '{}', 'docs/a.md': '', 'docs/b.md': '' });
     expect(runKeywordHook(cwd, 'hello there', 'session-manifest', ON)).not.toContain(NOTE_START);
+  });
+
+  it('scans the project root when the hook runs in a subdirectory', () => {
+    const cwd = projectWith({ 'package.json': '{}', 'docs/guide.md': '', 'docs/spec.pdf': '' });
+    expect(runKeywordHook(cwd, 'hello there', 'session-root-scan', ON)).not.toContain(NOTE_START);
+    expect(runKeywordHook(join(cwd, 'docs'), 'hello there', 'session-subdir-scan', ON)).not.toContain(NOTE_START);
+  });
+
+  it('scans the project root from a subdirectory in the standalone keyword-detector template', () => {
+    const cwd = projectWith({ 'package.json': '{}', 'docs/guide.md': '', 'docs/spec.pdf': '' });
+    withStandaloneTemplate((detectorPath) => {
+      expect(runDetectorHook(detectorPath, join(cwd, 'docs'), 'hello there', 'session-standalone-subdir', ON)).not.toContain(NOTE_START);
+    });
+  });
+
+  it('leaves the session record alone for a /ask or retired prompt, so the note is neither repeated nor dropped', () => {
+    const cwd = fixtureProject();
+    const seen = join(cwd, '.omc', 'state', 'sessions', 'session-ask', 'work-context-seen.json');
+    expect(runKeywordHook(cwd, 'summarize the interviews', 'session-ask', ON)).toContain(NOTE_START);
+    const recorded = readFileSync(seen, 'utf-8');
+    for (const prompt of ['/ask claude fix the failing test in the api endpoint', '/ultrawork fix the failing test in the api endpoint']) {
+      expect(runKeywordHook(cwd, prompt, 'session-ask', ON)).not.toContain(NOTE_START);
+      expect(readFileSync(seen, 'utf-8')).toBe(recorded);
+    }
+    expect(runKeywordHook(cwd, 'summarize the interviews', 'session-ask', ON)).not.toContain(NOTE_START);
+  });
+
+  it('scans a document-only project in the standalone keyword-detector template when the prompt does not decide', () => {
+    const cwd = projectWith({ 'notes/a.md': '', 'notes/b.docx': '' });
+    const root = mkdtempSync(join(tmpdir(), 'work-context-standalone-scan-'));
+    try {
+      mkdirSync(join(root, 'lib'), { recursive: true });
+      cpSync(join(ROOT, 'scripts', 'lib'), join(root, 'lib'), { recursive: true });
+      copyFileSync(join(ROOT, 'templates', 'hooks', 'keyword-detector.mjs'), join(root, 'keyword-detector.mjs'));
+      expect(runDetectorHook(join(root, 'keyword-detector.mjs'), cwd, 'hello there', 'session-standalone-scan', ON)).toContain(NOTE_START);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('gives no note for a document project while the switch is off', () => {

@@ -56,6 +56,19 @@ describe('omc watch comments', () => {
     expect(watch.deliverToTmuxPane).not.toHaveBeenCalled();
   });
 
+  it('refuses the own pane even when --pane names it, and types nothing', async () => {
+    const watch = await import('../../features/ai-comments/watch.js');
+    vi.mocked(watch.startAiCommentWatch).mockClear();
+    process.env.OMC_WATCH = '1';
+    process.env.TMUX_PANE = '%4';
+
+    await watchCommand().parseAsync(['comments', '--pane', '%4'], { from: 'user' });
+
+    expect(process.exitCode).toBe(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("is the watcher's own pane"));
+    expect(watch.startAiCommentWatch).not.toHaveBeenCalled();
+  });
+
   it('sends to the pane named by --pane when it is not the own pane', async () => {
     const watch = await import('../../features/ai-comments/watch.js');
     vi.mocked(watch.startAiCommentWatch).mockClear();
