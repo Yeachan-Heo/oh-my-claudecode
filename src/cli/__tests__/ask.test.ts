@@ -1666,7 +1666,7 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
       expect(calls[1]).toMatchObject({
         command: 'claude',
-        args: ['-p', 'review this', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'],
+        args: ['-p', 'review this', '--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob'],
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -1694,7 +1694,7 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
       }>;
       expect(calls[1]).toMatchObject({
         command: 'claude',
-        args: ['-p', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'],
+        args: ['-p', '--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob'],
         options: { input: multilinePrompt },
       });
     } finally {
@@ -1836,7 +1836,7 @@ describe('scripts/lib/provider-args.mjs', () => {
     expect(codex).not.toContain('--dangerously-bypass-approvals-and-sandbox');
     expect(buildProviderArgs('gemini', 'p', { readOnly: true })).toEqual(['-p', 'p', '--approval-mode', 'plan']);
     expect(buildProviderArgs('claude', 'p', { readOnly: true })).toEqual([
-      '-p', 'p', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob',
+      '-p', 'p', '--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob',
     ]);
   });
 
