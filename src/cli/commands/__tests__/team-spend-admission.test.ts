@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -110,14 +110,24 @@ describe('omc team start against the spend ceiling', () => {
     expect(reservations).toMatchObject([{ state: 'alive', subagent_type: 'team', bound_tokens: 20000 }]);
   });
 
-  it('releases the reservation when the team start fails', async () => {
+  it('releases the reservation when the team start fails, and shows the start error to the user', async () => {
     const dir = enter(0, { OMC_SPEND_CEILING_TOKENS: '1000000', OMC_SPEND_LAUNCH_BOUND_TOKENS: '10000' });
-    runtimeV2Mocks.startTeamV2.mockRejectedValueOnce(new Error('provider_error=spawn_failed'));
+    const folder = join(dir, '.omc', 'state', 'jev', 'pool-agents');
+    let heldDuringStart: unknown[] = [];
+    runtimeV2Mocks.startTeamV2.mockImplementationOnce(async () => {
+      heldDuringStart = readdirSync(folder).map((name) => JSON.parse(readFileSync(join(folder, name), 'utf8')));
+      throw new Error('provider_error=spawn_failed');
+    });
     const { teamCommand } = await import('../team.js');
 
-    await expect(teamCommand(['2:claude', 'fix the login bug'])).rejects.toThrow('provider_error');
+    // teamCommand reports a start error on stderr and sets the exit code; it does not reject.
+    await teamCommand(['2:claude', 'fix the login bug']);
 
-    expect(readdirSync(join(dir, '.omc', 'state', 'jev', 'pool-agents'))).toEqual([]);
+    expect(heldDuringStart).toMatchObject([{ subagent_type: 'team', bound_tokens: 20000 }]);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('provider_error=spawn_failed'));
+    expect(process.exitCode).toBe(1);
+    expect(existsSync(folder)).toBe(true);
+    expect(readdirSync(folder)).toEqual([]);
   });
 
   it('refuses in hard mode a team with workers the ledger cannot measure', async () => {
