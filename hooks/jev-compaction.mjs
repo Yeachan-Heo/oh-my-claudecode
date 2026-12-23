@@ -972,6 +972,7 @@ export async function readConfig($) {
     OMC_CACHE_WARM_TTL_S: await $.env.get('OMC_CACHE_WARM_TTL_S'),
     OMC_CACHE_WARM_MAX: await $.env.get('OMC_CACHE_WARM_MAX'),
     OMC_REQUEST_COMPRESS: await $.env.get('OMC_REQUEST_COMPRESS'),
+    OMC_STATE_DIR: await $.env.get('OMC_STATE_DIR'),
     OMC_HEADROOM: await $.env.get('OMC_HEADROOM'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
@@ -1126,8 +1127,8 @@ export async function readConfig($) {
     cacheWarm: env.OMC_CACHE_WARM === '1',
     cacheWarmTtl: positiveInt(env.OMC_CACHE_WARM_TTL_S, CACHE_WARM_TTL_S),
     cacheWarmMax: positiveInt(env.OMC_CACHE_WARM_MAX, CACHE_WARM_MAX),
-    // OMC_REQUEST_COMPRESS=1 (off otherwise, and off while the point is off or OMC_HEADROOM=1, which compresses the requests itself): the tool results of the engine's requests are cut (requestCompress), the originals go to compressDir.
-    requestCompress: mode !== 'off' && Boolean(homeForState) && ['1'].includes(String(env.OMC_REQUEST_COMPRESS ?? '').trim()) && String(env.OMC_HEADROOM ?? '').trim() !== '1',
+    // OMC_REQUEST_COMPRESS=1 (off otherwise, and off while the point is off, while OMC_HEADROOM=1 (which compresses the requests itself) or while OMC_STATE_DIR is set: the project rules then sit under a state root this hook cannot resolve, and a cut could take a result that a passthrough rule keeps): the tool results of the engine's requests are cut (requestCompress), the originals go to compressDir.
+    requestCompress: mode !== 'off' && Boolean(homeForState) && ['1'].includes(String(env.OMC_REQUEST_COMPRESS ?? '').trim()) && String(env.OMC_HEADROOM ?? '').trim() !== '1' && !env.OMC_STATE_DIR,
     compressDir: homeForState ? `${slash(homeForState)}/.omc/state/compress` : undefined,
     // The tools whose results the request path cuts: the same set as PostToolUse (Bash, and the names of OMC_COMPRESS_TOOLS).
     compressTools: requestCompressToolsOf(env.OMC_COMPRESS_TOOLS),
@@ -9530,14 +9531,21 @@ function trustedHashesOf(text) {
 }
 
 // The nearest directory upward from `start` with an `.omc` or `.git` entry, or `start` when none has one (as in scripts/lib/compress-rules.mjs).
+// A submodule checkout is passed over: its state root is the superproject's, as getOmcRoot gives it to PostToolUse.
 async function projectRootOf($, start) {
   for (let dir = start; ;) {
-    if ((await ruleFileExists($, `${dir}/.omc`)) || (await ruleFileExists($, `${dir}/.git`))) return dir;
+    if (!(await isSubmoduleCheckout($, dir)) && ((await ruleFileExists($, `${dir}/.omc`)) || (await ruleFileExists($, `${dir}/.git`)))) return dir;
     const parent = dir.replace(/\/[^/]*$/, '') || '/';
     if (parent === dir) return start;
     dir = parent;
   }
 }
+
+// A submodule checkout: its `.git` is a file that names the `.git/modules/` directory of its superproject.
+const isSubmoduleCheckout = async ($, dir) => {
+  const text = await readText($, `${dir}/.git`);
+  return typeof text === 'string' && /^gitdir:.*[\\/]\.git[\\/]modules[\\/]/m.test(text);
+};
 
 const ruleFileExists = async ($, path) => {
   try { return await $.fs.exists(path); } catch { return false; }
