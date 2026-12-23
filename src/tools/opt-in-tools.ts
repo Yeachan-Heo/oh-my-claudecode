@@ -22,10 +22,11 @@ import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { telegramTools } from './telegram-tools.js';
+import { remoteTools } from './remote-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
-import { telegramTools } from './telegram-tools.js';
-import { sqliteTools } from './sqlite-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { reportFindingsTool } from './review-findings-tools.js';
@@ -40,15 +41,16 @@ export type OptInEnv = Record<string, string | undefined>;
 /** One short line per opt-in group, shown in the server instructions while the group is enabled. */
 const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read, read-only.',
-  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders diagrams.',
+  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid.',
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zip files.',
-  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, conflict_resolve.',
+  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, _resolve.',
   [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs, diffs.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file.',
-  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries the code index.',
+  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries code.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on an ssh host.',
+  [TOOL_CATEGORIES.REMOTE]: 'remote: remote_task runs on another OMC host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image.',
   [TOOL_CATEGORIES.PATH]: 'path: oc_path edits a JSON, YAML, Markdown value.',
   [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup, local database.',
@@ -132,6 +134,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(secretTools as unknown as ToolDef[], TOOL_CATEGORIES.SECRETS) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.REMOTE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(remoteTools as unknown as ToolDef[], TOOL_CATEGORIES.REMOTE)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TEST_REPORT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(testReportTools, TOOL_CATEGORIES.TEST_REPORT)
