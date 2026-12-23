@@ -168,6 +168,16 @@ function maskDiffLine(line, code) {
   return range + (code ? maskCodeLine(text) : maskSecrets(text)) + cr;
 }
 
+// Each file of the diff is its own grounding source, so the hunks of a documentation file get `doc: true` (see sourceFromFile).
+// A diff without a `diff --git` line is one source named `git diff`.
+export function diffSources(diff) {
+  if (!diff) return [];
+  return diff.split(/(?=^diff --git )/m).filter(Boolean).map((chunk) => {
+    const name = /^diff --git a\/.* b\/(.*?)\r?$/m.exec(chunk)?.[1] ?? 'git diff';
+    return sourceFromFile(name, chunk);
+  });
+}
+
 // Masks the secrets of a diff. A hunk takes its file from the `diff --git` line that starts it, and that file decides the rules of each
 // line (see maskDiffLine). Each line is read without its diff marker (`+`, `-` or a space). A private key block runs at most to the end
 // of its hunk: a `diff --git` or `@@` line starts the next one.
@@ -280,7 +290,7 @@ export async function runCouncil(request) {
   // not invented, but it does not ground an approval.
   const sources = [
     ...files.map((file) => sourceFromFile(file.name, file.text)),
-    ...(cleanDiff ? [{ name: 'git diff', text: cleanDiff, doc: false }] : []),
+    ...diffSources(cleanDiff),
     { name: 'task', text: task, doc: true },
   ];
   const check = (text) => verifyGrounding(text, { sources }, grounding);

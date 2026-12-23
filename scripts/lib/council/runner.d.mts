@@ -19,3 +19,4 @@ export interface DispatchResult {
 
 export function dispatch(options: DispatchOptions): Promise<DispatchResult>;
 export function maskDiff(diff: string): string;
+export function diffSources(diff: string | null): Array<{ name: string; text: string; doc: boolean }>;
