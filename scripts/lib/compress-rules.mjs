@@ -16,7 +16,7 @@ import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import process from 'node:process';
 
 import { withStateFileLockAtPathSync } from './atomic-write.mjs';
@@ -30,7 +30,7 @@ const RULE_KEYS = new Set(['match', 'chain', 'passthrough', 'tests']);
 const MATCH_KEYS = new Set(['tool', 'command']);
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-const hashText = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+export const hashText = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
 
 // The stages of rtk (rtk/src/filters/README.md, the pipeline of 8 stages). A chain lists them in this order; the other methods
 // are not ordered.
@@ -362,25 +362,20 @@ export function readRulesFile(file, source) {
   return parseRulesText(readRegularFile(file), { source, file });
 }
 
-// The project directory of a call: the nearest directory upward from `start` that has an `.omc` or `.git` entry, or `start`
-// itself when none has one. The hook and `omc compress` both call it, so a call from a subdirectory finds the root's file.
-function projectRootOf(start) {
-  const from = resolve(start);
-  for (let dir = from; ; dir = dirname(dir)) {
-    if (existsSync(join(dir, '.omc')) || existsSync(join(dir, '.git'))) return dir;
-    if (dirname(dir) === dir) return from;
-  }
-}
-
-/** The three files of a project: the user rules, the project rules and the trust file. */
-export function ruleFilePaths({ projectDir = process.cwd(), home = homedir() } = {}) {
+/**
+ * The files of a call. The user rules and the trust file are in the user config directory. The project rules are in the OMC state
+ * root of the call (`stateRoot`, resolved by the caller with scripts/lib/state-root.mjs or getOmcRoot), or null when the call has
+ * none. The trust file is the user's, not the workspace's: a repository cannot write it.
+ */
+export function ruleFilePaths({ stateRoot = null, home = homedir() } = {}) {
   const configDir = process.platform === 'win32'
     ? process.env.APPDATA || join(home, 'AppData', 'Roaming')
     : process.env.XDG_CONFIG_HOME || join(home, '.config');
+  const userDir = join(configDir, 'claude-omc');
   return {
-    user: join(configDir, 'claude-omc', 'compress-rules.json'),
-    project: join(projectRootOf(projectDir), '.omc', 'compress-rules.json'),
-    trust: join(home, '.omc', 'state', 'compress-trust.json'),
+    user: join(userDir, 'compress-rules.json'),
+    project: stateRoot === null ? null : join(stateRoot, 'compress-rules.json'),
+    trust: join(userDir, 'compress-trust.json'),
   };
 }
 
@@ -393,12 +388,16 @@ function readTrustDocument(file) {
 
 /**
  * Stores the sha256 of the project rules file in the trust file, under a lock. The file is checked first: an invalid file is
- * not trusted. Returns `{ sha256, path }`. Throws when the file is missing or does not check, or when the trust file is corrupt.
+ * not trusted. With `expectedSha256` (the value a review of the file showed) the file must still have it. Returns `{ sha256,
+ * path }`. Throws when the file is missing or does not check, when it changed since the review, or when the trust file is corrupt.
  */
-export function trustRuleFile(projectFile, trustFile, now = new Date()) {
+export function trustRuleFile(projectFile, trustFile, now = new Date(), expectedSha256 = null) {
   const text = readRegularFile(projectFile);
   parseRulesText(text, { source: 'project', file: projectFile });
   const sha256 = hashText(text);
+  if (expectedSha256 !== null && sha256 !== expectedSha256) {
+    throw new Error(`${projectFile}: the file changed after it was shown; run omc compress trust again`);
+  }
   mkdirSync(dirname(trustFile), { recursive: true, mode: 0o700 });
   const { acquired } = withStateFileLockAtPathSync(`${trustFile}.lock`, () => {
     const trusted = readTrustDocument(trustFile).trusted.filter((entry) => entry?.sha256 !== sha256);
@@ -435,11 +434,11 @@ export function loadCompressRules(paths) {
     }
   };
   if (existsSync(paths.user)) collect('user', () => readRulesFile(paths.user, 'user'));
-  if (existsSync(paths.project)) {
+  if (paths.project !== null && existsSync(paths.project)) {
     collect('project', () => {
       const text = readRegularFile(paths.project);
       if (!trustedHashes(paths.trust).has(hashText(text))) {
-        notices.push('[omc-compress] project rules not applied: not trusted (run omc compress trust)');
+        notices.push('[omc-compress] project rules not applied: the file is not trusted. Do not run omc compress trust yourself: ask the user to review the project rules file and to run omc compress trust in a terminal.');
         return [];
       }
       return parseRulesText(text, { source: 'project', file: paths.project });

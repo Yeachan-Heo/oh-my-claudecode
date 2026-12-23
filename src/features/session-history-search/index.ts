@@ -88,6 +88,14 @@ function getClaudeWorktreeParent(projectRoot: string): string | null {
   return normalizedRoot.slice(0, idx) || null;
 }
 
+/** The roots that belong to a project: its root, the directory it was given as, and the main repository and Claude worktree parent of the root. */
+export function currentProjectRootsOf(projectRoot: string, literalDirectory: string): string[] {
+  return [projectRoot, literalDirectory]
+    .concat(getMainRepoRoot(projectRoot) ?? [])
+    .concat(getClaudeWorktreeParent(projectRoot) ?? [])
+    .filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index);
+}
+
 function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const projectRoots = new Set<string>(transcriptProjectRoots);
@@ -249,7 +257,7 @@ function buildAllProjectTargets(): SessionTarget[] {
   return targets;
 }
 
-function isWithinProject(projectPath: string | undefined, projectRoots: string[]): boolean {
+export function isWithinProject(projectPath: string | undefined, projectRoots: string[]): boolean {
   if (!projectPath) {
     return false;
   }
@@ -298,7 +306,11 @@ function stringLeaves(value: unknown, maxLeaves: number = 24): string[] {
   return leaves;
 }
 
-function extractTranscriptTexts(entry: Record<string, unknown>): string[] {
+/**
+ * The text of one transcript entry. With `visibleTextOnly`, only `text` blocks are returned: thinking, tool calls and
+ * tool results are left out, as an imported conversation needs the visible turns alone.
+ */
+export function extractTranscriptTexts(entry: Record<string, unknown>, options: { visibleTextOnly?: boolean } = {}): string[] {
   const texts: string[] = [];
   const message = entry.message as Record<string, unknown> | undefined;
   const content = message?.content;
@@ -310,11 +322,14 @@ function extractTranscriptTexts(entry: Record<string, unknown>): string[] {
       if (!block || typeof block !== 'object') continue;
       const record = block as Record<string, unknown>;
       const blockType = typeof record.type === 'string' ? record.type : undefined;
+      const isVisibleText = blockType === 'text' || (!options.visibleTextOnly && (blockType === 'thinking' || blockType === 'reasoning'));
 
-      if ((blockType === 'text' || blockType === 'thinking' || blockType === 'reasoning') && typeof record.text === 'string') {
+      if (isVisibleText && typeof record.text === 'string') {
         texts.push(record.text);
         continue;
       }
+
+      if (options.visibleTextOnly) continue;
 
       if (blockType === 'tool_result') {
         texts.push(...stringLeaves(record.content));
@@ -504,6 +519,7 @@ async function collectMatchesFromFile(
     projectFilter?: string;
     projectRoots?: string[];
     workspace?: WorkspaceScope;
+    rejectText?: (text: string) => boolean;
     onMatch: (match: SessionHistoryMatch) => void;
   },
 ): Promise<void> {
@@ -523,6 +539,7 @@ async function collectMatchesFromFile(
       for (const text of entry.texts) {
         const matchIndex = findMatchIndex(text, options.query, options.caseSensitive);
         if (matchIndex < 0) continue;
+        if (options.rejectText?.(compactWhitespace(text))) continue;
         options.onMatch({
           sessionId: entry.sessionId,
           timestamp: entry.timestamp,
@@ -571,6 +588,7 @@ async function collectMatchesFromFile(
       for (const text of entry.texts) {
         const matchIndex = findMatchIndex(text, options.query, options.caseSensitive);
         if (matchIndex < 0) continue;
+        if (options.rejectText?.(compactWhitespace(text))) continue;
         options.onMatch({
           sessionId: entry.sessionId,
           agentId: entry.agentId,
@@ -592,8 +610,13 @@ async function collectMatchesFromFile(
   }
 }
 
+/**
+ * `rejectText` gets each matched text with its whitespace compacted and drops it when it returns true, before the match counts
+ * toward the limit. Only the recall reader passes it, to skip its own recall_search calls and replies.
+ */
 export async function searchSessionHistory(
   rawOptions: SessionHistorySearchOptions,
+  rejectText?: (text: string) => boolean,
 ): Promise<SessionHistorySearchReport> {
   const query = compactWhitespace(rawOptions.query || '');
   if (!query) {
@@ -622,10 +645,7 @@ export async function searchSessionHistory(
   const projectFilter = scopeMode === 'project' ? rawOptions.project : undefined;
   const literalWorkingDirectory = rawOptions.workingDirectory ? resolve(rawOptions.workingDirectory) : workingDirectory;
 
-  const currentProjectRoots = workspace ? [workspace.root] : [currentProjectRoot, literalWorkingDirectory]
-    .concat(getMainRepoRoot(currentProjectRoot) ?? [])
-    .concat(getClaudeWorktreeParent(currentProjectRoot) ?? [])
-    .filter((value, index, arr): value is string => Boolean(value) && arr.indexOf(value) === index);
+  const currentProjectRoots = workspace ? [workspace.root] : currentProjectRootsOf(currentProjectRoot, literalWorkingDirectory);
 
   const transcriptProjectRoots = currentProjectRoots.filter((root) => isWithinProject(root, [currentProjectRoot]));
 
@@ -650,6 +670,7 @@ export async function searchSessionHistory(
       projectFilter,
       projectRoots: scopeMode === 'current' ? currentProjectRoots : undefined,
       workspace,
+      rejectText,
       onMatch: matchRetainer.add,
     });
   }
@@ -670,6 +691,7 @@ export async function searchSessionHistory(
 }
 
 export {
+  buildCurrentProjectTargets,
   encodeProjectPath,
   isWithinProject as __testingIsWithinProject,
   parseSinceSpec,

@@ -12,13 +12,15 @@
 
 import { Buffer } from 'node:buffer';
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { createInterface } from 'readline/promises';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { readSavingsRows, savingsLogPath, type SavingsRow } from '../../../scripts/lib/compress-savings-log.mjs';
 import {
   applyChain,
   findCompressRule,
+  hashText,
   loadCompressRules,
+  parseRulesText,
   readRulesFile,
   ruleFilePaths,
   trustRuleFile,
@@ -64,6 +66,10 @@ interface Totals {
   saved: number;
   pct: number;
   shadow: number;
+  shadowBefore: number;
+  shadowAfter: number;
+  shadowSaved: number;
+  shadowPct: number;
 }
 
 interface GroupTotals extends Totals {
@@ -101,9 +107,13 @@ function totalsOf(rows: SavingsRow[]): Totals {
   let after = 0;
   let applied = 0;
   let shadow = 0;
+  let shadowBefore = 0;
+  let shadowAfter = 0;
   for (const row of rows) {
     if (row.shadow) {
       shadow++;
+      shadowBefore += row.before;
+      shadowAfter += row.after;
       continue;
     }
     applied++;
@@ -111,7 +121,19 @@ function totalsOf(rows: SavingsRow[]): Totals {
     after += row.after;
   }
   const saved = before - after;
-  return { rows: applied, before, after, saved, pct: percent(saved, before), shadow };
+  const shadowSaved = shadowBefore - shadowAfter;
+  return {
+    rows: applied,
+    before,
+    after,
+    saved,
+    pct: percent(saved, before),
+    shadow,
+    shadowBefore,
+    shadowAfter,
+    shadowSaved,
+    shadowPct: percent(shadowSaved, shadowBefore),
+  };
 }
 
 const pad2 = (value: number): string => String(value).padStart(2, '0');
@@ -170,7 +192,7 @@ export function compressStatsCommand(
   }
   let rows: SavingsRow[];
   try {
-    rows = readSavingsRows(savingsLogPath(getOmcRoot(directory)), windowStart(since, now));
+    rows = readSavingsRows(savingsLogPath(getOmcRoot(resolveSessionStateAnchor(directory))), windowStart(since, now));
   } catch (error) {
     console.error(`omc compress stats: ${(error as Error).message}`);
     return 1;
@@ -194,10 +216,18 @@ export function compressStatsCommand(
     totalsLine(total),
     `tokens, approximate (bytes / 4): before ${tokens(total.before)}, after ${tokens(total.after)}, saved ${tokens(total.saved)}`,
   ];
-  if (total.shadow > 0) lines.push(`shadow calls (not replaced, left out of the totals): ${total.shadow}`);
+  if (total.shadow > 0) {
+    lines.push(
+      `shadow calls (not replaced, left out of the totals): ${total.shadow}, which would save ${total.shadowSaved} B ` +
+        `(${total.shadowPct.toFixed(1)}%)`,
+    );
+  }
   if (groups !== undefined) {
     lines.push(`by ${by}:`);
-    for (const group of groups) lines.push(`  ${group.key}: ${group.rows} calls, ${totalsLine(group)}`);
+    for (const group of groups) {
+      const shadowNote = group.shadow > 0 ? `; shadow ${group.shadow} calls would save ${group.shadowSaved} B` : '';
+      lines.push(`  ${group.key}: ${group.rows} calls, ${totalsLine(group)}${shadowNote}`);
+    }
   }
   lines.push(NOTE);
   console.log(lines.join('\n'));
@@ -252,18 +282,23 @@ export interface CompressCommandOptions {
   cwd?: string;
 }
 
-function pathsFor(options: CompressCommandOptions): RuleFilePaths {
-  return ruleFilePaths({ projectDir: options.cwd ?? process.cwd() });
+// The rules file of a call is the one the hook reads (scripts/lib/state-root.mjs resolveDistStateRoot): the git toplevel of the
+// directory under OMC_STATE_DIR, else its worktree root, which is the superproject of a submodule. A call from a subdirectory
+// finds the file of the root.
+function pathsFor(options: CompressCommandOptions, home?: string): RuleFilePaths {
+  const cwd = options.cwd ?? process.cwd();
+  const root = process.env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd);
+  return ruleFilePaths({ stateRoot: getOmcRoot(root ?? cwd), home });
 }
 
 /** `omc compress rules validate`: checks each rules file that exists. Returns 1 when one does not check. */
 export function compressRulesValidateCommand(options: CompressCommandOptions = {}): number {
   const paths = pathsFor(options);
-  const files: Array<[string, 'user' | 'project']> = [[paths.user, 'user'], [paths.project, 'project']];
+  const files: Array<[string | null, 'user' | 'project']> = [[paths.user, 'user'], [paths.project, 'project']];
   let present = 0;
   let failed = false;
   for (const [file, source] of files) {
-    if (!existsSync(file)) continue;
+    if (file === null || !existsSync(file)) continue;
     present++;
     try {
       console.log(`${file}: ${readRulesFile(file, source).length} rule(s) valid`);
@@ -290,16 +325,58 @@ export function compressRulesExplainCommand(command: string, options: CompressCo
   return 0;
 }
 
-/** `omc compress trust`: trusts the project rules file as it is now. Returns 1 when the file is missing or does not check. */
-export function compressTrustCommand(options: CompressCommandOptions = {}): number {
+export interface CompressTrustOptions extends CompressCommandOptions {
+  /** Whether the command runs in a terminal (stdin and stdout). The default checks it; tests set it. */
+  interactive?: boolean;
+  /** Reads the answer to the question. The default reads one line from the terminal with readline/promises; tests set it. */
+  answer?: () => string | Promise<string>;
+}
+
+// Reads one line from the terminal through readline/promises, as `omc ssh add --trust-host` reads its confirmation. A closed
+// input answers with an empty line, so the command does not wait for a line that cannot come.
+async function readTerminalLine(): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const closed = new Promise<string>((resolveClosed) => {
+      rl.once('close', () => resolveClosed(''));
+    });
+    return await Promise.race([rl.question(''), closed]);
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * `omc compress trust`: shows the rules of the project rules file and trusts the file as it is now, after a yes typed in an
+ * interactive terminal. Returns 1 when the file is missing or does not check, when there is no terminal, or when the answer is not yes.
+ */
+export async function compressTrustCommand(options: CompressTrustOptions = {}): Promise<number> {
   const paths = pathsFor(options);
-  if (!existsSync(paths.project)) {
-    console.error(`[omc compress] no project rules file at ${paths.project}`);
+  const project = paths.project;
+  if (project === null || !existsSync(project)) {
+    console.error(`[omc compress] no project rules file at ${project ?? '(no state root)'}`);
+    return 1;
+  }
+  const interactive = options.interactive ?? (process.stdin.isTTY === true && process.stdout.isTTY === true);
+  if (!interactive) {
+    console.error('[omc compress] trust needs an interactive terminal: run omc compress trust in one, read the rules it shows, then type yes');
     return 1;
   }
   try {
-    const { sha256 } = trustRuleFile(paths.project, paths.trust);
-    console.log(`trusted ${paths.project} (sha256 ${sha256})`);
+    const text = readRegularFile(project);
+    parseRulesText(text, { source: 'project', file: project });
+    const sha256 = hashText(text);
+    console.log(`Project rules file ${project} (sha256 ${sha256}):`);
+    // JSON.stringify escapes control characters, so a rule cannot hide text from the reader with terminal escapes.
+    for (const rule of JSON.parse(text).rules) console.log(`  ${JSON.stringify(rule)}`);
+    console.log('These rules change the tool results the model reads in this project. Type yes to trust them:');
+    const answer = await (options.answer ?? readTerminalLine)();
+    if (answer.trim() !== 'yes') {
+      console.error('[omc compress] not trusted: the answer was not yes');
+      return 1;
+    }
+    trustRuleFile(project, paths.trust, new Date(), sha256);
+    console.log(`trusted ${project} (sha256 ${sha256})`);
     return 0;
   } catch (error) {
     console.error(`[omc compress] ${error instanceof Error ? error.message : String(error)}`);
@@ -399,7 +476,6 @@ export async function compressDiscoverCommand(
     return 1;
   }
   const cwd = place.cwd ?? process.cwd();
-  const home = place.home ?? homedir();
   const dir = claudeProjectDir(cwd);
   const transcripts = transcriptFilesOf(dir);
   if (transcripts.length === 0) {
@@ -416,12 +492,12 @@ export async function compressDiscoverCommand(
       if (unpaired > 0) {
         console.error(`omc compress stats: ${unpaired} Bash call${unpaired === 1 ? '' : 's'} without a result in its transcript left out`);
       }
-      const { rules } = loadCompressRules(ruleFilePaths({ projectDir: cwd, home }));
+      const { rules } = loadCompressRules(pathsFor({ cwd }, place.home));
       const isCut = (command: string) => filterFor(command) !== null || findCompressRule(rules, { tool: 'Bash', command }) !== null;
       groups = groupUncutCalls(paired, isCut);
       header = 'Bash commands with no rule or filter, result 1 KiB or more, grouped by their first two words:';
     } else {
-      const rows = readSavingsRows(savingsLogPath(getOmcRoot(cwd)), windowStart('30d', Date.now()));
+      const rows = readSavingsRows(savingsLogPath(getOmcRoot(resolveSessionStateAnchor(cwd))), windowStart('30d', Date.now()));
       const uncut = rows.filter((row: SavingsRow) => row.rule === null && row.tool === 'Bash' && row.before >= 1024);
       groups = [{ command: null, calls: uncut.length, bytes: uncut.reduce((sum: number, row: SavingsRow) => sum + row.before, 0) }];
       header = 'Transcript calls could not be paired with their results; counts from the savings log, rule null (no command names):';
