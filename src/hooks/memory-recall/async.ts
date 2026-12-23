@@ -23,6 +23,7 @@ import { recalledBlock, cpSlice, type MemoryItem } from './format.js';
 import { isPastQuestion, recallGate, recallMode, sanitizeQuery } from './gate.js';
 import { appendRecallFailed } from './log.js';
 import { attenuatedIds, dedupedRecently, MAX_ITEMS, MIN_HIT } from './recall.js';
+import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { readState, writeState } from './state.js';
 import { selectWithModel, selectorModel, type ModelRunner } from './selector.js';
 
@@ -267,7 +268,7 @@ export async function runRecallWorker(input: {
   if (pastOK) {
     const query = sanitizeQuery(input.prompt);
     const state = readState(input.root, input.sessionId);
-    const attenuated = attenuatedIds(input.root);
+    const attenuated = attenuatedIds(resolveMemoryUtilityRoot(input.root));
     const pool = (await loadApprovedCandidates(input.root, now))
       .filter(candidate => !attenuated.has(candidate.id) && !dedupedRecently(state, candidate.id));
     let chosen: Candidate[];

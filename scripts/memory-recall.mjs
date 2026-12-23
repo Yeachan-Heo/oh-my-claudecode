@@ -16,6 +16,8 @@ import { readStdin } from './lib/stdin.mjs';
 import { isOffRecordEgress } from './lib/off-record-gate.mjs';
 import { loadEnvelope } from './lib/context-text-loader.mjs';
 import { loadRecallBridge } from './lib/recall-bridge.mjs';
+import { redactToolResponse } from './lib/tool-output-redact.mjs';
+import { loadSecretLiterals } from './lib/secret-literals.mjs';
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
 const isDisabled = process.env.DISABLE_OMC === '1' ||
@@ -86,8 +88,16 @@ async function promptContext(bridge, target) {
 }
 
 async function promptTurn(bridge, data) {
-  const prompt = typeof data.prompt === 'string' ? data.prompt : '';
   const { cwd, sessionId } = targetOf(data);
+  // A stored secret store that cannot be read: the prompt goes nowhere (judge, reranker, external source) and nothing is recorded.
+  const secrets = loadSecretLiterals();
+  if (secrets.notice) {
+    console.error(secrets.notice);
+    return console.log(SILENT);
+  }
+  // The prompt is masked before it reaches the bridge: a query may leave the process (judge, reranker, external source). The stored
+  // secret values are masked as well as the credential patterns.
+  const prompt = typeof data.prompt === 'string' ? redactToolResponse('memory-recall', data.prompt, { literals: secrets.literals }).value : '';
   if (!prompt.trim()) return console.log(SILENT);
   // The worker of async delivery answers nothing: no recursion.
   if (bridge.recallWorkerGuard(process.env)) return console.log(SILENT);
@@ -109,6 +119,14 @@ async function promptTurn(bridge, data) {
 // The hook event of the payload; a compaction event never prints the silent answer, only its own output.
 let event;
 
+// The list is its instruction line and the items. The items are stored text, so they go in the same untrusted-data
+// envelope as a prompt turn; the instruction stays outside it.
+async function compactionText(list) {
+  const [instruction, ...items] = list.split('\n');
+  const envelope = await loadEnvelope();
+  return envelope ? `${instruction}\n${envelope.untrustedEnvelopeAround(items.join('\n'), 'file-content')}` : list;
+}
+
 async function main() {
   const data = await readPayload();
   event = data.hook_event_name;
@@ -121,7 +139,7 @@ async function main() {
   const target = targetOf(data);
   if (event === 'PreCompact') {
     const list = bridge.recallPreCompact(target);
-    if (list) process.stdout.write(`${list}\n`);
+    if (list) process.stdout.write(`${await compactionText(list)}\n`);
     return undefined;
   }
   if (event === 'PostCompact') {

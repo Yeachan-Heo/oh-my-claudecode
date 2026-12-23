@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir } from 'os';
 import { join } from 'path';
+import { lockPathFor } from '../../file-lock.js';
 import { rebuildProjection, loadProjection, projectionPath, utilityEffects } from '../projection.js';
 import { appendObservation, observationId } from '../observations.js';
 import { OBSERVATION_SCHEMA } from '../types.js';
@@ -11,7 +12,7 @@ describe('memory utility projection file', () => {
   let root: string;
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'utility-projection-'));
+    root = mkdtempSync(join(homedir(), 'utility-projection-'));
     // A git root keeps the state under the root itself; a non-git root would share $HOME/.omc.
     execFileSync('git', ['init', '-q'], { cwd: root });
   });
@@ -32,12 +33,12 @@ describe('memory utility projection file', () => {
     });
   }
 
-  it('gives no projection and no effects before any observation', () => {
-    expect(loadProjection(root)).toBeNull();
+  it('reduces to no subjects and no effects before any observation', () => {
+    expect(loadProjection(root).subjects).toEqual([]);
     expect(utilityEffects(root).size).toBe(0);
   });
 
-  it('writes the projection on rebuild and reads it back', () => {
+  it('writes the projection copy on rebuild, and the reduction of the rows is the same', () => {
     ownerVerdict('wiki:deploy', 'harmful');
     const written = rebuildProjection(root);
 
@@ -64,14 +65,42 @@ describe('memory utility projection file', () => {
     expect(effect?.factor).toBeGreaterThan(1);
   });
 
-  it('rejects a stored projection that another reducer wrote, and rebuilds the effects from the rows', () => {
+  it('reduces the rows, not the stored copy, when the copy is older, foreign or corrupt', () => {
     ownerVerdict('wiki:deploy', 'harmful');
     rebuildProjection(root);
     const path = projectionPath(root);
     const stored = JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>;
-    writeFileSync(path, JSON.stringify({ ...stored, reducer_identity: 'another-reducer' }));
 
-    expect(loadProjection(root)).toBeNull();
+    // Older: a row written after the last rebuild.
+    ownerVerdict('wiki:other', 'harmful');
+    expect(loadProjection(root).subjects.map(subject => subject.key)).toEqual(['item:wiki:deploy', 'item:wiki:other']);
+    expect(utilityEffects(root).get('wiki:other')?.attenuated).toBe(true);
+
+    // Foreign: written by another reducer.
+    writeFileSync(path, JSON.stringify({ ...stored, reducer_identity: 'another-reducer' }));
+    expect(loadProjection(root).subjects).toHaveLength(2);
     expect(utilityEffects(root).get('wiki:deploy')?.attenuated).toBe(true);
+
+    // Corrupt.
+    writeFileSync(path, '{ not json');
+    expect(loadProjection(root).subjects).toHaveLength(2);
+    expect(utilityEffects(root).get('wiki:other')?.attenuated).toBe(true);
+  });
+
+  it('throws and leaves the copy alone while another rebuild holds its lock, and writes again once the lock is free', () => {
+    ownerVerdict('wiki:deploy', 'harmful');
+    ownerVerdict('wiki:other', 'harmful');
+    const newer = rebuildProjection(root);
+    const path = projectionPath(root);
+    const before = readFileSync(path, 'utf-8');
+    const lock = lockPathFor(path);
+    writeFileSync(lock, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+
+    expect(() => rebuildProjection(root)).toThrow('Failed to acquire file lock');
+    expect(readFileSync(path, 'utf-8')).toBe(before);
+
+    rmSync(lock);
+    expect(rebuildProjection(root)).toEqual(newer);
+    expect(readFileSync(path, 'utf-8')).toBe(before);
   });
 });

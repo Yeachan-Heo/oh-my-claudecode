@@ -1,12 +1,12 @@
 /**
  * Trigger patterns of the memory capture: a user line that matches one of them becomes a candidate.
- * The English patterns are the directive patterns; the Polish words and memory.captureTriggers are added here.
+ * The English directive patterns come first; the word triggers (Polish, and their English equivalents) and memory.captureTriggers follow.
  */
 
 import { DIRECTIVE_PATTERNS } from '../project-memory/directive-detector.js';
 
-/** Polish words that mark a line the user wants kept. */
-const POLISH_TRIGGERS = ['zapamiętaj', 'pamiętaj', 'zawsze', 'nigdy', 'od teraz', 'preferuję', 'nie używaj'];
+/** Words that mark a line the user wants kept: the Polish ones and their English equivalents. */
+const WORD_TRIGGERS = ['zapamiętaj', 'pamiętaj', 'zawsze', 'nigdy', 'od teraz', 'preferuję', 'nie używaj', 'remember', 'always', 'never', 'from now on', 'I prefer', "don't use"];
 
 /** At most this many phrases are read from memory.captureTriggers; each is at most this many characters. */
 const MAX_CONFIG_TRIGGERS = 20;
@@ -32,7 +32,7 @@ function configuredPhrases(configured: unknown): string[] {
 export function captureTriggerPatterns(configured: unknown): RegExp[] {
   return [
     ...DIRECTIVE_PATTERNS,
-    ...POLISH_TRIGGERS.map(phrasePattern),
+    ...WORD_TRIGGERS.map(phrasePattern),
     ...configuredPhrases(configured).map(phrasePattern),
   ];
 }

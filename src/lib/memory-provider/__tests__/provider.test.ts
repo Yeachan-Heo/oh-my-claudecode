@@ -3,7 +3,8 @@
  * untrusted envelope. No real service is contacted.
  */
 
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -72,6 +73,130 @@ describe('administrator configuration', () => {
     expect(loadProviderConfig(v6)).not.toBeNull();
   });
 
+  it('names only OMC_ variables as the token, so project settings cannot send another tool token', async () => {
+    service = await startFakeService(() => ({ status: 200, body: '{"results":[]}' }));
+    for (const tokenEnv of ['GITHUB_TOKEN', 'ANTHROPIC_API_KEY', 'omc_lower']) {
+      const env = writeProviderFiles(dir, service.origin, { provider: { tokenEnv } });
+      expect(loadProviderConfig({ ...env, GITHUB_TOKEN: 'gh-secret', ANTHROPIC_API_KEY: 'api-secret' })).toBeNull();
+    }
+    expect(service.requests).toHaveLength(0);
+    const accepted = writeProviderFiles(dir, service.origin, { provider: { tokenEnv: 'OMC_MEMORY_SERVICE_TOKEN' } });
+    expect(loadProviderConfig(accepted)?.tokenEnv).toBe('OMC_MEMORY_SERVICE_TOKEN');
+  });
+
+  it('refuses a configuration that lies inside the project, also when a symlink outside names it', () => {
+    const project = join(dir, 'project');
+    const env = writeProviderFiles(project, 'https://memory.example.com');
+    expect(loadProviderConfig(env, project)).toBeNull();
+    symlinkSync(join(project, 'external-memory.json'), join(dir, 'link.json'));
+    expect(loadProviderConfig({ ...env, OMC_MEMORY_EXTERNAL_CONFIG: join(dir, 'link.json') }, project)).toBeNull();
+  });
+
+  it('takes the project from the git working tree, so GIT_WORK_TREE cannot move it under a configuration in the repository', () => {
+    const repo = join(dir, 'repo');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    // Inside the repository: the project is the repository, not the src directory that GIT_WORK_TREE names.
+    const inside = writeProviderFiles(join(repo, '.claude'), 'https://memory.example.com');
+    const outside = writeProviderFiles(join(dir, 'outside'), 'https://memory.example.com');
+    const previousCwd = process.cwd();
+    vi.stubEnv('GIT_WORK_TREE', join(repo, 'src'));
+    process.chdir(repo);
+    try {
+      expect(loadProviderConfig(inside)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+    } finally {
+      process.chdir(previousCwd);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('takes the superproject as the project of a submodule, and a linked worktree as its own project', () => {
+    const superproject = join(dir, 'super');
+    const sub = join(superproject, 'sub');
+    mkdirSync(join(superproject, '.git', 'modules', 'sub'), { recursive: true });
+    mkdirSync(sub);
+    writeFileSync(join(sub, '.git'), 'gitdir: ../.git/modules/sub\n');
+    // Named by the superproject's own settings: the file lies inside the superproject, so it is refused in the submodule.
+    const inside = writeProviderFiles(join(superproject, '.claude'), 'https://memory.example.com');
+    const outside = writeProviderFiles(join(dir, 'outside'), 'https://memory.example.com');
+    const worktree = join(dir, 'worktree');
+    mkdirSync(worktree);
+    writeFileSync(join(worktree, '.git'), 'gitdir: /elsewhere/.git/worktrees/worktree\n');
+    const inWorktree = writeProviderFiles(join(worktree, '.claude'), 'https://memory.example.com');
+    const previousCwd = process.cwd();
+    try {
+      process.chdir(sub);
+      expect(loadProviderConfig(inside)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+      process.chdir(worktree);
+      expect(loadProviderConfig(inWorktree)).toBeNull();
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('takes the linked worktree as the project of a submodule inside it', () => {
+    const superproject = join(dir, 'super');
+    const worktree = join(dir, 'worktree');
+    mkdirSync(join(superproject, '.git', 'worktrees', 'worktree', 'modules', 'sub'), { recursive: true });
+    mkdirSync(join(worktree, 'sub'), { recursive: true });
+    writeFileSync(join(worktree, '.git'), `gitdir: ${join(superproject, '.git', 'worktrees', 'worktree')}\n`);
+    // git keeps the submodules of a linked worktree under the worktree's own gitdir, linked by a relative path.
+    writeFileSync(join(worktree, 'sub', '.git'), 'gitdir: ../../super/.git/worktrees/worktree/modules/sub\n');
+    // Named by the superproject's settings inside the worktree: refused in the submodule, inside the worktree.
+    const inWorktree = writeProviderFiles(join(worktree, '.claude'), 'https://memory.example.com');
+    const outside = writeProviderFiles(join(dir, 'outside'), 'https://memory.example.com');
+    const previousCwd = process.cwd();
+    try {
+      process.chdir(join(worktree, 'sub'));
+      expect(loadProviderConfig(inWorktree)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('takes the superproject, or the linked worktree, as the project of a nested submodule', () => {
+    const superproject = join(dir, 'super');
+    const sub = join(superproject, 'sub');
+    const inner = join(sub, 'inner');
+    mkdirSync(join(superproject, '.git', 'modules', 'sub', 'modules', 'inner'), { recursive: true });
+    mkdirSync(inner, { recursive: true });
+    writeFileSync(join(sub, '.git'), 'gitdir: ../.git/modules/sub\n');
+    writeFileSync(join(inner, '.git'), 'gitdir: ../../.git/modules/sub/modules/inner\n');
+    const worktree = join(dir, 'worktree');
+    const innerGitdir = join(superproject, '.git', 'worktrees', 'worktree', 'modules', 'sub', 'modules', 'inner');
+    mkdirSync(innerGitdir, { recursive: true });
+    mkdirSync(join(worktree, 'sub', 'inner'), { recursive: true });
+    writeFileSync(join(worktree, '.git'), `gitdir: ${join(superproject, '.git', 'worktrees', 'worktree')}\n`);
+    writeFileSync(join(worktree, 'sub', '.git'), 'gitdir: ../../super/.git/worktrees/worktree/modules/sub\n');
+    writeFileSync(join(worktree, 'sub', 'inner', '.git'), 'gitdir: ../../../super/.git/worktrees/worktree/modules/sub/modules/inner\n');
+    const inSuperproject = writeProviderFiles(join(superproject, '.claude'), 'https://memory.example.com');
+    const inWorktree = writeProviderFiles(join(worktree, '.claude'), 'https://memory.example.com');
+    const outside = writeProviderFiles(join(dir, 'outside'), 'https://memory.example.com');
+    const previousCwd = process.cwd();
+    try {
+      process.chdir(inner);
+      expect(loadProviderConfig(inSuperproject)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+      process.chdir(join(worktree, 'sub', 'inner'));
+      expect(loadProviderConfig(inWorktree)).toBeNull();
+      expect(loadProviderConfig(outside)).not.toBeNull();
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('accepts a configuration outside the project, and a link inside the project that leads outside', () => {
+    const project = join(dir, 'project');
+    mkdirSync(project, { recursive: true });
+    const env = writeProviderFiles(dir, 'https://memory.example.com');
+    expect(loadProviderConfig(env, project)).not.toBeNull();
+    symlinkSync(join(dir, 'external-memory.json'), join(project, 'mem.json'));
+    expect(loadProviderConfig({ ...env, OMC_MEMORY_EXTERNAL_CONFIG: join(project, 'mem.json') }, project)).not.toBeNull();
+  });
+
   it('rejects a dialect outside its closed grammar', () => {
     const base = DIALECT as unknown as Record<string, Record<string, unknown>>;
     const withRecord = (record: Record<string, unknown>) => ({ ...DIALECT, record: { ...base.record, ...record } });
@@ -97,6 +222,16 @@ describe('repository containment', () => {
     expect(isInsideRepository(root, join(root, 'sub'))).toBe(true);
     expect(isInsideRepository(root, join(dir, 'repo-other'))).toBe(false);
     expect(isInsideRepository(root, join(dir, 'missing'))).toBe(false);
+  });
+
+  it('resolves symlinks: a link inside the repository that leads out is outside, and a link from outside into it is inside', () => {
+    const root = join(dir, 'repo');
+    mkdirSync(join(root, 'sub'), { recursive: true });
+    mkdirSync(join(dir, 'outside'), { recursive: true });
+    symlinkSync(join(dir, 'outside'), join(root, 'link'));
+    symlinkSync(join(root, 'sub'), join(dir, 'inlink'));
+    expect(isInsideRepository(root, join(root, 'link'))).toBe(false);
+    expect(isInsideRepository(root, join(dir, 'inlink'))).toBe(true);
   });
 });
 

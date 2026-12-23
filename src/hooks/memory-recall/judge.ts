@@ -59,9 +59,9 @@ function trimmed(value: string | undefined): string {
   return String(value ?? '').trim();
 }
 
-// The key of the judge is read only from an OMC_ variable: the name in OMC_MEMORY_JUDGE_KEY_ENV is not free, so a
-// project's settings cannot point it at another tool's token (GITHUB_TOKEN, ANTHROPIC_API_KEY) and send that to a URL.
-const JUDGE_KEY_NAME = /^OMC_[A-Z0-9_]+$/;
+// The key of the judge is read only from an OMC_MEMORY_ variable: the name in OMC_MEMORY_JUDGE_KEY_ENV is not free, so a
+// project's settings cannot point it at another tool's token (GITHUB_TOKEN, OMC_TELEGRAM_BOT_TOKEN) and send that to a URL.
+const JUDGE_KEY_NAME = /^OMC_MEMORY_[A-Z0-9_]+$/;
 
 /** The judge configuration from the environment, or null when there is no usable judge endpoint. */
 export function judgeConfigFrom(env: NodeJS.ProcessEnv = process.env): JudgeConfig | null {
@@ -81,7 +81,9 @@ export function judgeConfigFrom(env: NodeJS.ProcessEnv = process.env): JudgeConf
 export function rerankConfigFrom(env: NodeJS.ProcessEnv = process.env): RerankConfig | null {
   const url = trimmed(env.OMC_MEMORY_RERANK_URL);
   if (url === '' || !endpointAllowed(url)) return null;
-  const threshold = Number(env.OMC_MEMORY_RERANK_THRESHOLD ?? '');
+  // Unset, empty or out of range: 0.6. An empty string must not read as 0, which would keep every hit.
+  const raw = trimmed(env.OMC_MEMORY_RERANK_THRESHOLD);
+  const threshold = raw === '' ? Number.NaN : Number(raw);
   return { url, threshold: Number.isFinite(threshold) && threshold >= 0 && threshold <= 1 ? threshold : 0.6 };
 }
 

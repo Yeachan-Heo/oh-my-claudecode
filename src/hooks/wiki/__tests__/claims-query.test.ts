@@ -8,10 +8,11 @@ import fsp from 'fs/promises';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { runClaimWrite, type ClaimWriteInput, type ClaimWriteOutcome } from '../claims.js';
+import { readClaim, runClaimWrite, type ClaimWriteInput, type ClaimWriteOutcome } from '../claims.js';
 import { claimTimeline, searchClaims } from '../claims-query.js';
 import { attachEvidence } from '../evidence.js';
 import { runWikiGraph } from '../graph.js';
+import { runWikiLifecycle } from '../lifecycle.js';
 import { writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 
@@ -114,6 +115,44 @@ describe('wiki claim queries (OMC_WIKI_CLAIMS=1)', () => {
     expect(result.subjects).toEqual([{ subject: 'auth.md', hits: 2 }]);
   });
 
+  it('a confirmation attribution finds the claim it confirms', () => {
+    const onPerson = add({ text: 'Ana owns the cache.', attribution: 'Ana Kowal' });
+    runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: 'query-confirm-attribution',
+      id: onPerson,
+      relation: 'reaffirms',
+      assertionOrigin: 'source',
+      attribution: 'Bea Nowak',
+      evidence: readClaim(tempDir, onPerson)?.frontmatter.evidence ?? [],
+    });
+    expect(searchClaims(tempDir, 'Bea Nowak', 'find-person').claims.map(hit => hit.matchedClaimId)).toEqual([onPerson]);
+  });
+
+  it('a matching confirmation adds its evidence to the evidence of the claim it confirms', () => {
+    const onPerson = add({ text: 'Ana owns the cache.', attribution: 'Ana Kowal' });
+    const confirmEvidence = attachEvidence(tempDir, {
+      kind: 'file',
+      path: 'docs/a.md',
+      lines: { from: 1, to: 2 },
+      quote: 'one',
+      privacyTier: 'internal',
+    }).id;
+    runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: 'query-confirm-evidence',
+      id: onPerson,
+      relation: 'reaffirms',
+      assertionOrigin: 'source',
+      attribution: 'Bea Nowak',
+      evidence: [confirmEvidence],
+    });
+    const own = readClaim(tempDir, onPerson)?.frontmatter.evidence ?? [];
+    const hit = searchClaims(tempDir, 'Bea Nowak', 'find-person').claims[0];
+    expect(hit.matchedClaimId).toBe(onPerson);
+    expect(hit.evidenceSourceIds).toEqual([...own, confirmEvidence]);
+  });
+
   it('find-person filters by attribution on pages tagged person', () => {
     const onPerson = add({ text: 'Ana owns the cache.', attribution: 'Ana Kowal' });
     add({ subject: 'other.md', text: 'Ana owns the project.', attribution: 'Ana Kowal' });
@@ -155,6 +194,106 @@ describe('wiki claim queries (OMC_WIKI_CLAIMS=1)', () => {
     try {
       const text = runWikiGraph(tempDir, { op: 'neighbors', node: 'auth.md' });
       expect(text).toContain('auth.md -[CONTRIBUTED_TO]-> other.md');
+    } finally {
+      if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+      else process.env.OMC_WIKI_GRAPH = previousGraph;
+    }
+  });
+
+  it('a relation claim that a merge makes a page relate to itself is not an edge of wiki_graph', () => {
+    fs.writeFileSync(
+      path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'),
+      '# Schema\n\n## Relations\n\n| Relation | From | To | Notes |\n| --- | --- | --- | --- |\n| CONTRIBUTED_TO | person | project | |\n',
+    );
+    const id = add({
+      claimKind: 'relation',
+      text: 'Ana contributed to the project.',
+      to: 'other.md',
+      relationType: 'CONTRIBUTED_TO',
+    });
+    const previousHistory = process.env.OMC_WIKI_HISTORY;
+    const previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.OMC_WIKI_HISTORY = '1';
+    process.env.OMC_WIKI_GRAPH = '1';
+    try {
+      runWikiLifecycle(tempDir, {
+        action: 'merge',
+        page: 'other.md',
+        other: 'auth.md',
+        requestId: 'graph-self-merge',
+        reason: 'same project',
+      });
+      expect(readClaim(tempDir, id)?.frontmatter).toMatchObject({ from: 'other.md', to: 'other.md' });
+      expect(runWikiGraph(tempDir, { op: 'neighbors', node: 'other.md' })).not.toContain('other.md -[CONTRIBUTED_TO]-> other.md');
+    } finally {
+      if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
+      else process.env.OMC_WIKI_HISTORY = previousHistory;
+      if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+      else process.env.OMC_WIKI_GRAPH = previousGraph;
+    }
+  });
+
+  it('an updates annotation of a relation claim keeps the edge, with the new statement', () => {
+    fs.writeFileSync(
+      path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'),
+      '# Schema\n\n## Relations\n\n| Relation | From | To | Notes |\n| --- | --- | --- | --- |\n| CONTRIBUTED_TO | person | project | |\n',
+    );
+    const id = add({
+      claimKind: 'relation',
+      text: 'Ana contributed to the project.',
+      to: 'other.md',
+      relationType: 'CONTRIBUTED_TO',
+    });
+    runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: 'graph-updates-1',
+      id,
+      relation: 'updates',
+      text: 'Ana led the project.',
+      assertionOrigin: 'source',
+      evidence: readClaim(tempDir, id)?.frontmatter.evidence ?? [],
+    });
+    const previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.OMC_WIKI_GRAPH = '1';
+    try {
+      const lines = runWikiGraph(tempDir, { op: 'neighbors', node: 'auth.md' }).split('\n');
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('evidence: "Ana led the project."');
+    } finally {
+      if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+      else process.env.OMC_WIKI_GRAPH = previousGraph;
+    }
+  });
+
+  it('a contradicting annotation of a relation claim is not a second edge of wiki_graph', () => {
+    fs.writeFileSync(
+      path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'),
+      '# Schema\n\n## Relations\n\n| Relation | From | To | Notes |\n| --- | --- | --- | --- |\n| CONTRIBUTED_TO | person | project | |\n',
+    );
+    const id = add({
+      claimKind: 'relation',
+      text: 'Ana contributed to the project.',
+      to: 'other.md',
+      relationType: 'CONTRIBUTED_TO',
+    });
+    runClaimWrite(tempDir, {
+      action: 'annotate',
+      requestId: 'graph-contradict-1',
+      id,
+      relation: 'contradicts',
+      text: 'Ana did not contribute to the project.',
+      assertionOrigin: 'agent_inference',
+      evidence: readClaim(tempDir, id)?.frontmatter.evidence ?? [],
+    });
+    const previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.OMC_WIKI_GRAPH = '1';
+    try {
+      const lines = runWikiGraph(tempDir, { op: 'neighbors', node: 'auth.md' }).split('\n');
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('evidence: "Ana contributed to the project."');
+      // The contradiction carries no from or to, so withdrawing the edge's claim leaves no edge behind.
+      runClaimWrite(tempDir, { action: 'withdraw', requestId: 'graph-contradict-2', id, expectedRevision: 1, reason: 'wrong' });
+      expect(runWikiGraph(tempDir, { op: 'neighbors', node: 'auth.md' })).toBe('no relations');
     } finally {
       if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
       else process.env.OMC_WIKI_GRAPH = previousGraph;

@@ -67,6 +67,7 @@ import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
+import { nativeMemoryWriteDecision } from './memory-write-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3200,6 +3201,26 @@ async function declareAgentYield(data, omcRoot) {
   return { prompt: renderPrompt(parsed.prompt, parsed.declaration) };
 }
 
+// The memory guard's ask, held until the call's output is known: it reaches the output unless a later guard denies the call.
+let pendingMemoryAsk = null;
+
+/**
+ * The output with the held memory ask. A deny of a later guard stays as it is; an allow takes the ask; an ask of another guard
+ * keeps its reason next to the memory reason.
+ */
+function withPendingMemoryAsk(output) {
+  if (!pendingMemoryAsk || output?.continue === false) return output;
+  const existing = output?.hookSpecificOutput;
+  if (existing?.permissionDecision === 'deny') return output;
+  const reason = existing?.permissionDecision === 'ask' && existing.permissionDecisionReason
+    ? `${pendingMemoryAsk.reason}\n${existing.permissionDecisionReason}`
+    : pendingMemoryAsk.reason;
+  return {
+    ...output,
+    hookSpecificOutput: { ...(existing ?? {}), hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason },
+  };
+}
+
 // Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): the rules of secret-substitute.mjs, loaded in main while the group is on, else null.
 let secretCommandRules = null;
 async function loadSecretCommandRules() {
@@ -3265,6 +3286,7 @@ function secretDenyOutput(reason) {
 }
 
 function emitPreToolUseOutput(output, input, space = 0) {
+  output = withPendingMemoryAsk(output);
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
   output = withShellCheckContext(output);
@@ -3987,7 +4009,7 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 
 // The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
 // the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
-const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'artifact_publish', 'semantic_search', 'acp_run', 'effect_commit', 'generate_image']);
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'artifact_publish', 'semantic_search', 'external_memory_search', 'acp_run', 'effect_commit', 'generate_image']);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -4223,6 +4245,23 @@ async function main() {
       emitPreToolUseOutput(generatedFileDeny, data);
       return;
     }
+
+    // Opt-in memory write guard (OMC_MEMORY_GUARD=1): a Write, Edit or MultiEdit of a Claude Code memory file is judged before it runs.
+    // The memory guard has its own try: a failure asks and skips no other guard. A deny returns now; an ask is held in
+    // pendingMemoryAsk and reaches the output only when no later guard denies the call.
+    let memoryWrite = null;
+    try {
+      memoryWrite = await nativeMemoryWriteDecision(toolName, data.tool_input || data.toolInput, directory);
+    } catch (error) {
+      memoryWrite = { decision: 'ask', reason: `Memory guard failed (${String(error?.message ?? error).slice(0, 300)}). The write needs confirmation.` };
+    }
+    if (memoryWrite?.decision === 'deny') {
+      emitPreToolUseOutput({
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: memoryWrite.reason },
+      }, data);
+      return;
+    }
+    if (memoryWrite) pendingMemoryAsk = memoryWrite;
 
     // Opt-in plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1): the main session may not write outside the plan and state
     // roots while ralplan or deep-interview planning is live. See evaluatePlanPhaseWriteGuard.

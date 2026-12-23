@@ -14,7 +14,7 @@ import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registr
 import { parseFrontmatter, readPage, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter, type WikiRelation } from '../types.js';
 import { lintWiki } from '../lint.js';
-import { runWikiGraph } from '../graph.js';
+import { liveRelations, runWikiGraph } from '../graph.js';
 import { deletePage, readLog } from '../storage.js';
 import { runWikiRelationAudit } from '../audit.js';
 import { runWikiMerge } from '../merge.js';
@@ -994,6 +994,135 @@ describe('wiki_graph queries (sub-step e)', () => {
     expect(text.endsWith(marker)).toBe(true);
     expect(Buffer.byteLength(text, 'utf-8')).toBeLessThanOrEqual(4096 + marker.length);
     expect(text).not.toContain('\uFFFD');
+  });
+});
+
+describe('wiki_graph after a withdraw, a correct or a merge (OMC_WIKI_HISTORY=1)', () => {
+  const SCHEMA_TEXT = [
+    '# Wiki Schema', '', '## Relations', '', '| Relation | From (tag) | To (tag) | Notes |', '|---|---|---|---|', '| CONTRIBUTED_TO | person | service | |', '',
+  ].join('\n');
+  const EVIDENCE = 'Alice wrote the billing retry logic';
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+  let previousHistory: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-lifecycle-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    previousHistory = process.env.OMC_WIKI_HISTORY;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    process.env.OMC_WIKI_HISTORY = '1';
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), SCHEMA_TEXT);
+    writePage(tempDir, {
+      filename: 'billing.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Billing', tags: ['service'] },
+      content: '\n# Billing\n\nBilling service.\n',
+    });
+    writePage(tempDir, {
+      filename: 'alice.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        relations: [{ rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'raw/retry.md', evidence: EVIDENCE }],
+      },
+      content: `\n# Alice\n\n${EVIDENCE}.\n`,
+    });
+    expect(runWikiGraph(tempDir, { op: 'neighbors', node: 'billing.md' })).toContain('in   alice.md -[CONTRIBUTED_TO]-> billing.md');
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+    if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
+    else process.env.OMC_WIKI_HISTORY = previousHistory;
+  });
+
+  it('keeps the relations of a merge in wiki_graph, with quotes that are in the content, and lint finds none dead', () => {
+    writePage(tempDir, {
+      filename: 'billing-old.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        title: 'Billing Old',
+        tags: ['service'],
+        relations: [{ rel: 'CONTRIBUTED_TO', to: 'alice.md', source: 'raw/old.md', evidence: 'Alice runs the old stack' }],
+      },
+      content: '\n# Billing Old\n\nAlice runs the old stack.\n',
+    });
+    writePage(tempDir, {
+      filename: 'ana.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        title: 'Ana',
+        tags: ['person'],
+        relations: [{ rel: 'CONTRIBUTED_TO', to: 'billing-old.md', source: 'raw/ana.md', evidence: 'Ana runs [[Billing Old]] nightly' }],
+      },
+      content: '\n# Ana\n\nAna runs [[Billing Old]] nightly.\n',
+    });
+
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'billing.md',
+      other: 'billing-old.md',
+      requestId: 'req-merge-graph-edges',
+      reason: 'same service',
+    });
+
+    const neighbors = runWikiGraph(tempDir, { op: 'neighbors', node: 'billing.md' });
+    expect(neighbors).toContain('out  billing.md -[CONTRIBUTED_TO]-> alice.md | source: raw/old.md | evidence: "Alice runs the old stack"');
+    expect(neighbors).toContain('in   ana.md -[CONTRIBUTED_TO]-> billing.md | source: raw/ana.md | evidence: "Ana runs [[Billing]] nightly"');
+    expect(lintWiki(tempDir).issues.filter(issue => issue.type === 'relation-dead')).toEqual([]);
+  });
+
+  it('serves no relation of a withdrawn page in wiki_graph or in the audit relations', () => {
+    runWikiLifecycle(tempDir, {
+      action: 'withdraw',
+      page: 'alice.md',
+      expectedRevision: 1,
+      requestId: 'req-withdraw-graph',
+      reason: 'wrong source',
+    });
+
+    expect(runWikiGraph(tempDir, { op: 'neighbors', node: 'billing.md' })).toBe('no relations');
+    expect(liveRelations(tempDir)).toEqual([]);
+  });
+
+  it('serves no frontmatter relation that leads to a withdrawn page', () => {
+    runWikiLifecycle(tempDir, {
+      action: 'withdraw',
+      page: 'billing.md',
+      expectedRevision: 1,
+      requestId: 'req-withdraw-target',
+      reason: 'service never existed',
+    });
+
+    expect(runWikiGraph(tempDir, { op: 'neighbors', node: 'alice.md' })).toBe('no relations');
+    expect(liveRelations(tempDir)).toEqual([]);
+  });
+
+  it('serves no relation of a page that a correct replaced, and the replacement carries none', () => {
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'alice.md',
+      title: 'Alice Smith',
+      content: 'Alice Smith wrote the retry logic.',
+      expectedRevision: 1,
+      requestId: 'req-correct-graph',
+      reason: 'name fix',
+    });
+
+    expect(runWikiGraph(tempDir, { op: 'neighbors', node: 'billing.md' })).toBe('no relations');
+    expect(liveRelations(tempDir)).toEqual([]);
   });
 });
 

@@ -84,6 +84,7 @@ import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { hookIntegrityStoreCommand, hookIntegrityVerifyCommand } from './commands/hook-integrity.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
@@ -95,7 +96,8 @@ import {
   backupVerifyCommand,
 } from './commands/backup.js';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
-import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
+import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
   memoryDiagnoseCommand,
   memoryHistoryCommand,
@@ -334,6 +336,20 @@ program
   .allowUnknownOption()
   .action(async (args: string[]) => {
     process.exitCode = await asideCommand(args || []);
+  });
+/**
+ * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
+ */
+program
+  .command('sparkshell [args...]')
+  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
+  .helpOption(false)
+  .allowUnknownOption()
+  // Commander drops a `--` after the first operand unless options pass through: the wrapped command's own `--` must stay.
+  .passThroughOptions()
+  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
+  .action(async (args: string[]) => {
+    process.exitCode = await sparkshellCommand(args || []);
   });
 /**
  * Adapt command - Read adapter evidence (herdr, openclaw)
@@ -1590,7 +1606,7 @@ memoryCmd
   .command('status')
   .description('Show the memory index switch, the index file and the vector state')
   .action(async () => {
-    await memoryStatusCommand(resolveProjectMemoryRoot(process.cwd()));
+    await memoryStatusCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())));
   });
 
 memoryCmd
@@ -1598,7 +1614,7 @@ memoryCmd
   .description('Build or refresh the memory index')
   .option('--force', 'Rebuild from nothing, which also re-embeds after a model change')
   .action(async (options) => {
-    const exitCode = await memoryIndexCommand(resolveProjectMemoryRoot(process.cwd()), { force: options.force });
+    const exitCode = await memoryIndexCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), { force: options.force });
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -1606,7 +1622,7 @@ memoryCmd
   .command('reset')
   .description('Delete the memory index; wiki pages and notes are kept')
   .action(async () => {
-    await memoryResetCommand(resolveProjectMemoryRoot(process.cwd()));
+    await memoryResetCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())));
   });
 
 memoryCmd
@@ -1618,7 +1634,7 @@ memoryCmd
   .action(async (query: string, options) => {
     const kinds = typeof options.kind === 'string' ? options.kind.split(',') : undefined;
     const exitCode = await memorySearchCommand(
-      resolveProjectMemoryRoot(process.cwd()),
+      resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())),
       query,
       { kinds, limit: options.limit, json: options.json },
     );
@@ -1632,7 +1648,7 @@ memoryCmd
   .option('--dry-run', 'List the pages without deleting them')
   .action(async (options) => {
     const exitCode = await memoryForgetCommand(
-      resolveProjectMemoryRoot(process.cwd()),
+      resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())),
       { session: options.session, dryRun: options.dryRun },
     );
     if (exitCode !== 0) process.exit(exitCode);
@@ -1642,18 +1658,18 @@ memoryCmd
   .command('diagnose')
   .description('Check whether the memory index can run (better-sqlite3, FTS5, vectors)')
   .action(async () => {
-    const exitCode = await memoryDiagnoseCommand(resolveProjectMemoryRoot(process.cwd()));
+    const exitCode = await memoryDiagnoseCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())));
     if (exitCode !== 0) process.exit(exitCode);
   });
 
 memoryCmd
   .command('history <slug>')
   .description('Show the stored versions of a wiki page, or the version that answers a time (needs OMC_WIKI_HISTORY=1)')
-  .option('--as-of <time>', 'World time (ISO): the version that holds at this instant')
-  .option('--known-as-of <time>', 'Record time (ISO): the version recorded at or before this instant')
+  .option('--as-of <time>', 'World time (ISO): whether the version selected by --known-as-of (or the current one) holds then, by its valid_from and valid_until')
+  .option('--known-as-of <time>', 'Record time (ISO): the version recorded at or before this instant selects the version to read')
   .action(async (slug: string, options) => {
     const exitCode = await memoryHistoryCommand(
-      resolveProjectMemoryRoot(process.cwd()),
+      resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())),
       slug,
       { asOf: options.asOf, knownAsOf: options.knownAsOf },
     );
@@ -1664,7 +1680,7 @@ memoryCmd
   .command('report')
   .description('Write the wiki lint report, with the claim checks, to .omc/wiki/reports/lint.md (needs OMC_WIKI_CLAIMS=1)')
   .action(async () => {
-    const exitCode = await memoryReportCommand(resolveProjectMemoryRoot(process.cwd()));
+    const exitCode = await memoryReportCommand(resolveReportRoot(process.cwd()));
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -1681,7 +1697,7 @@ memoryCmd
   .description('List the memory utility conclusions: what the owner feedback and the recall outcomes count as helpful or harmful (needs OMC_MEMORY_UTILITY=1)')
   .option('--json', 'Print the projection as JSON')
   .action((options: { json?: boolean }) => {
-    process.exit(memoryUtilityCommand(resolveProjectMemoryRoot(process.cwd()), options));
+    process.exit(memoryUtilityCommand(resolveMemoryUtilityRoot(process.cwd()), options));
   });
 
 memoryDirectivesCmd
@@ -1771,11 +1787,21 @@ memorySkillsCmd
 /**
  * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
  */
+const collectOption = (value: string, previous: string[]): string[] => [...previous, value];
+
 program
   .command('capture-terminal')
   .description('Save a terminal pane or saved ANSI text as review evidence (text, ANSI, HTML, metadata)')
   .option('--pane <id>', 'Pane to capture: tmux %N, cmux surface, or herdr wN:pM')
   .option('--from-file <file>', 'Read ANSI text from this file instead of a pane')
+  .option('--run <command>', 'Run this shell command in a private tmux pane and capture it (adds terminal-raw.ansi and terminal.png)')
+  .option('--input <step>', '--run step: {Enter}, {WaitFor:text}, or literal text typed into the pane (repeatable)', collectOption, [])
+  .option('--dwell-ms <ms>', '--run pause before the capture (default 500)', integerOption(0))
+  .option('--wait-for-timeout-ms <ms>', '--run longest wait for one {WaitFor:text} step (default 10000)', integerOption(1))
+  .option('--source-label <text>', '--run label written to metadata.json as source_label')
+  .option('--no-browser', '--run: skip the terminal.png screenshot (metadata png: false)')
+  .option('--redact <text>', 'Replace this literal text with *** in every evidence file (repeatable)', collectOption, [])
+  .option('--redact-regex <pattern>', 'Replace every match of this regex with *** in every evidence file (repeatable)', collectOption, [])
   .requiredOption('--out <dir>', 'Directory to write the evidence files into')
   .option('--cols <n>', 'Width recorded for --from-file in metadata.json (default 80)', integerOption(1))
   .option('--rows <n>', 'Height recorded for --from-file in metadata.json (default 24)', integerOption(1))

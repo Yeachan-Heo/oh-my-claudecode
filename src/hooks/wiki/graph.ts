@@ -12,7 +12,7 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { claimsEnabled, listClaims } from './claims.js';
 import { readEvidence } from './evidence.js';
 import { readGraphSchema } from './relations.js';
-import { ensureWikiDir, getWikiDir, readAllPages, resolvePageReference, resolveStoredLinks } from './storage.js';
+import { ensureWikiDir, getWikiDir, isActivePage, readAllPages, resolvePageReference, resolveStoredLinks } from './storage.js';
 import type { WikiPage } from './types.js';
 
 /** Text results other than export are cut to this many bytes. */
@@ -81,6 +81,11 @@ function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): Wik
   const byFilename = new Map(pages.map(page => [page.filename, page]));
   const edges: GraphEdge[] = [];
   const links: GraphLink[] = [];
+  // A relation from or to a missing, withdrawn or superseded page is not a fact the graph serves.
+  const isLiveEnd = (filename: string): boolean => {
+    const page = byFilename.get(filename);
+    return page !== undefined && isActivePage(page);
+  };
   if (claimsEnabled()) {
     // Active relation claims are edges too; their evidence and their expires_at are checked by the claim-health lint, not here,
     // so an expired claim still gives its edge. One edge per from, to and relation: a reaffirm adds a claim with the same triple.
@@ -88,8 +93,11 @@ function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): Wik
     for (const claim of listClaims(root)) {
       const fm = claim.frontmatter;
       if (fm.lifecycle !== 'active' || fm.claim_kind !== 'relation') continue;
+      // A reaffirms or contradicts annotation carries no from or to, so it is not an edge of its own.
       if (fm.from === undefined || fm.to === undefined || fm.relation_type === undefined) continue;
-      if (!byFilename.has(fm.from) || !byFilename.has(fm.to)) continue;
+      // A merge can make both ends one page; a page related to itself is not an edge.
+      if (fm.from === fm.to) continue;
+      if (!isLiveEnd(fm.from) || !isLiveEnd(fm.to)) continue;
       const key = `${fm.from}\n${fm.to}\n${fm.relation_type}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -103,8 +111,9 @@ function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): Wik
     }
   }
   for (const page of pages) {
-    for (const relation of page.frontmatter.relations ?? []) {
-      if (!byFilename.has(relation.to)) continue;
+    const relations = isLiveEnd(page.filename) ? page.frontmatter.relations ?? [] : [];
+    for (const relation of relations) {
+      if (!isLiveEnd(relation.to)) continue;
       if (!includeStale && !page.content.includes(relation.evidence)) continue;
       edges.push({
         from: page.filename,

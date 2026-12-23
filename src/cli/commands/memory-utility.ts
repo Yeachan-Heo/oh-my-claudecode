@@ -1,21 +1,18 @@
 /**
- * `omc memory utility [--json]`: the memory utility conclusions of the projection. Prints ids, labels and numbers only.
+ * `omc memory utility [--json]`: the memory utility conclusions, reduced from the stored observation rows.
+ * Prints ids, labels and numbers only.
  */
 
 import { loadProjection } from '../../lib/memory-utility/projection.js';
 
 export function memoryUtilityCommand(root: string, options: { json?: boolean }): number {
   const projection = loadProjection(root);
-  if (projection === null) {
-    console.log('No memory utility projection yet; it is written once an observation is recorded with OMC_MEMORY_UTILITY=1.');
-    return 0;
-  }
   if (options.json) {
     console.log(JSON.stringify(projection, null, 2));
     return 0;
   }
   if (projection.subjects.length === 0) {
-    console.log('No memory utility conclusions.');
+    console.log('No memory utility conclusions. Observations are recorded only with OMC_MEMORY_UTILITY=1.');
     return 0;
   }
   for (const subject of projection.subjects) {

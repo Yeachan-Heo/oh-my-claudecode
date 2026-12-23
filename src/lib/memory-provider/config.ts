@@ -2,20 +2,24 @@
  * Administrator configuration of the external memory provider, named by OMC_MEMORY_EXTERNAL_CONFIG (an absolute path,
  * empty means off). It is read once per process. Any invalid part makes the whole configuration unavailable, so a
  * half-valid file never searches or deletes anything. The credential is never in this file: tokenEnv names the
- * environment variable that holds it.
+ * environment variable that holds it, and that name must start with OMC_. The file itself must lie outside the project:
+ * project settings can point OMC_MEMORY_EXTERNAL_CONFIG at a file inside the repository, so it is refused after its path
+ * is resolved (symlinks and /proc/self/cwd included).
  *
  * Source of the safeguards (bounded file, closed dialect, canonical repository root, endpoint rules): qwen-code
  * (Apache-2.0), docs/design/direct-external-context-auto-recall.md and external-context-mem0-auto-recall.md.
  */
 
-import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, isAbsolute, parse as parsePath, sep } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, parse as parsePath, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { endpointAllowed } from '../../hooks/memory-recall/judge.js';
 
 const MAX_FILE_BYTES = 64 * 1024;
 
-const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/);
+// Project settings can set any variable, so the credential must be an OMC_ name: never GITHUB_TOKEN or
+// ANTHROPIC_API_KEY. The same rule as the judge key (JUDGE_KEY_NAME in judge.ts).
+const tokenName = z.string().regex(/^OMC_[A-Z0-9_]+$/);
 const fieldName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/);
 // One static path: no query, no escapes, no traversal, no repeated slash.
 const staticPath = z.string().min(1).max(128)
@@ -50,7 +54,7 @@ const configSchema = z.object({
     // Informational only: no code path branches on it. The wire format comes from the dialect file.
     type: z.enum(['mem0', 'http', 'claude-mem']),
     baseUrl: z.string().min(1).max(512),
-    tokenEnv: envName,
+    tokenEnv: tokenName,
     // The dialect file of mem0 and http. claude-mem has a fixed wire format and no dialect file.
     dialectPath: z.string().min(1).max(4096).optional(),
   }).strict(),
@@ -105,22 +109,81 @@ function repositoryRootOf(raw: string): string {
   return real;
 }
 
+/**
+ * Whether a .git file links a submodule: its `gitdir:` names a `modules` directory of a repository, either directly under
+ * `.git` or under `.git/worktrees/<id>` (git keeps the submodules of a linked worktree there). A nested submodule lies
+ * under its parent's `modules` directory and matches the same way. A linked worktree of the superproject names
+ * `.git/worktrees/<id>` with no `modules` below it, so it is not a submodule link.
+ */
+function isSubmoduleLink(gitFile: string): boolean {
+  let text: string;
+  try {
+    text = readBounded(gitFile);
+  } catch {
+    return false;
+  }
+  const match = /^gitdir:\s*(\S.*?)\s*$/m.exec(text);
+  if (!match) return false;
+  const parts = resolve(dirname(gitFile), match[1]).split(sep);
+  return parts.some((part, index) => part === '.git' && (
+    parts[index + 1] === 'modules' || (parts[index + 1] === 'worktrees' && parts[index + 3] === 'modules')
+  ));
+}
+
+/**
+ * The project of a working directory: the nearest directory above it, from its real path, that holds a .git entry, or
+ * the directory itself when there is none. A submodule's .git file does not end the project: the superproject above it
+ * does, so the superproject's configuration lies inside the project. The filesystem is read, not git: GIT_* variables
+ * from project settings (GIT_WORK_TREE) would move the root to a subdirectory, so the file of a repository would pass
+ * as outside it.
+ */
+function projectRootOf(cwd: string): string {
+  const start = realpathSync(cwd);
+  let dir = start;
+  let submodule: string | null = null;
+  for (;;) {
+    const gitEntry = join(dir, '.git');
+    if (existsSync(gitEntry)) {
+      if (!isSubmoduleLink(gitEntry)) return dir;
+      if (submodule === null) submodule = dir;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return submodule ?? start;
+    dir = parent;
+  }
+}
+
+/**
+ * The real path of the configuration file. Refused when it lies inside the project, which is the directory whose
+ * settings may have named it.
+ */
+function configFileOutsideProject(file: string, projectRoot: string | undefined): string {
+  if (!isAbsolute(file)) throw new Error('path must be absolute');
+  const real = realpathSync(file);
+  const project = projectRoot === undefined ? projectRootOf(process.cwd()) : realpathSync(projectRoot);
+  if (isInsideRepository(project, real)) throw new Error('configuration must not lie inside the project');
+  return real;
+}
+
 type ConfigFile = z.infer<typeof configSchema>;
 
-/** The configuration file named by the environment, validated, or null when it is off or invalid. */
-function readConfigFile(env: NodeJS.ProcessEnv): ConfigFile | null {
-  const file = (env.OMC_MEMORY_EXTERNAL_CONFIG ?? '').trim();
-  if (file === '') return null;
+/**
+ * The configuration file named by the environment, validated, or null when it is off or invalid. projectRoot is the project
+ * whose settings may name the file; the default is the nearest directory with a .git entry above the working directory.
+ */
+function readConfigFile(env: NodeJS.ProcessEnv, projectRoot?: string): ConfigFile | null {
+  const named = (env.OMC_MEMORY_EXTERNAL_CONFIG ?? '').trim();
+  if (named === '') return null;
   try {
-    return configSchema.parse(JSON.parse(readBounded(file)));
+    return configSchema.parse(JSON.parse(readBounded(configFileOutsideProject(named, projectRoot))));
   } catch {
     return null;
   }
 }
 
 /** The configuration of mem0 or http, or null when it is off, invalid, or names claude-mem. */
-export function loadProviderConfig(env: NodeJS.ProcessEnv = process.env): ProviderConfig | null {
-  const parsed = readConfigFile(env);
+export function loadProviderConfig(env: NodeJS.ProcessEnv = process.env, projectRoot?: string): ProviderConfig | null {
+  const parsed = readConfigFile(env, projectRoot);
   if (parsed === null || parsed.provider.type === 'claude-mem' || parsed.provider.dialectPath === undefined) return null;
   try {
     const baseUrl = originOf(parsed.provider.baseUrl);

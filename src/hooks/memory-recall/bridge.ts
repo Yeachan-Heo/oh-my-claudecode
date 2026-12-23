@@ -15,7 +15,7 @@ import { recallFailedLogPath } from './log.js';
 import type { ModelRunner } from './selector.js';
 import { externalSessionStartText } from './external.js';
 import { captureRemoteEvent, remoteSpoolPath } from '../../lib/memory-provider/remote-ingest.js';
-import { resolveProjectMemoryRoot } from '../project-memory/root.js';
+import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot } from '../project-memory/root.js';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -39,7 +39,13 @@ export async function recallForPrompt(target: HookTarget & { prompt: string }): 
   const deadline = Date.now() + PROMPT_BUDGET_MS;
   const root = resolveProjectMemoryRoot(target.cwd);
   const result = await within(
-    runRecall({ root, sessionId: target.sessionId, prompt: target.prompt, deadline }),
+    runRecall({
+      root,
+      utilityRoot: resolveMemoryUtilityRoot(target.cwd),
+      sessionId: target.sessionId,
+      prompt: target.prompt,
+      deadline,
+    }),
     PROMPT_BUDGET_MS,
     null,
   );
@@ -51,7 +57,14 @@ export async function recallDeterministic(target: HookTarget & { prompt: string 
   const deadline = Date.now() + PROMPT_BUDGET_MS;
   const root = resolveProjectMemoryRoot(target.cwd);
   const result = await within(
-    runRecall({ root, sessionId: target.sessionId, prompt: target.prompt, deterministic: true, deadline }),
+    runRecall({
+      root,
+      utilityRoot: resolveMemoryUtilityRoot(target.cwd),
+      sessionId: target.sessionId,
+      prompt: target.prompt,
+      deterministic: true,
+      deadline,
+    }),
     PROMPT_BUDGET_MS,
     null,
   );

@@ -7,7 +7,9 @@ import fsp from 'fs/promises';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { execFileSync } from 'child_process';
 import { memoryReportCommand } from '../memory.js';
+import { resolveProjectMemoryRoot, resolveReportRoot } from '../../../hooks/project-memory/root.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
 
@@ -70,5 +72,19 @@ describe('omc memory report', () => {
     expect(code).toBe(1);
     expect(errors.join('\n')).toContain('OMC_WIKI_CLAIMS=1');
     expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'reports'))).toBe(false);
+  });
+
+  it('reads the repository root when run from a subdirectory of a git repository', () => {
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'memory-report-root-')));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      const sub = path.join(repo, 'src', 'deep');
+      fs.mkdirSync(sub, { recursive: true });
+
+      expect(resolveReportRoot(sub)).toBe(repo);
+      expect(resolveProjectMemoryRoot(sub)).toBe(sub);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
   });
 });
