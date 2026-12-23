@@ -23,6 +23,7 @@ export interface WriteSettingsOptions {
   noAdvisor?: boolean;
   extraEnv?: Record<string, string>;
   hooks?: Record<string, unknown>;
+  model?: string;
   permissions?: Record<string, unknown>;
 }
 
