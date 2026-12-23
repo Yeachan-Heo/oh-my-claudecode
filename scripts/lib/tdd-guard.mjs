@@ -174,12 +174,14 @@ export function absoluteWriteTargets(toolName, data, cwd) {
     if (typeof command !== 'string' || command.trim() === '') return [];
     return bashWriteTargets(tokenizeBash(command), { cwd, judge: hardeningJudge }).filter((t) => !t.unread).map((t) => ({ what: t.what, path: t.path }));
   }
+  // The patch and text tools resolve their path fields against the writer's root (patchWriterRoot), as their writer does.
+  const fieldBase = TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName)) ? patchWriterRoot(cwd) : cwd;
   const targets = [];
   for (const input of [data?.tool_input, data?.toolInput]) {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
     for (const field of WRITE_PATH_FIELDS) {
       const value = input[field];
-      if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(cwd, value) });
+      if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(fieldBase, value) });
     }
     for (const value of patchTargetsOf(input)) targets.push({ what: toolName, path: resolve(patchWriterRoot(cwd), value) });
   }
@@ -300,6 +302,8 @@ function isDefaultTestPath(rel) {
  * directories decide, a test directory itself included. */
 export function isTestPath(rel, rules = DEFAULT_TDD_RULES) {
   if (rules.testPaths.join('\n') === DEFAULT_TDD_RULES.testPaths.join('\n')) return isDefaultTestPath(rel);
+  // A list that keeps every default glob and adds its own keeps the built-in names (FooTests.java, MyApp.Tests/) as well.
+  if (DEFAULT_TDD_RULES.testPaths.every((glob) => rules.testPaths.includes(glob)) && isDefaultTestPath(rel)) return true;
   return compiledRules(rules).testRes.some((re) => re.test(rel));
 }
 
@@ -325,7 +329,9 @@ function isDirectoryPath(path) {
 export function isGuardedWrite(toolName, rel, root, rules = DEFAULT_TDD_RULES) {
   if (isGuardedSource(rel, rules)) return true;
   if (TDD_WRITE_TOOLS.has(toolName) || TDD_PATCH_WRITE_TOOLS.has(bareToolName(toolName))) return false;
-  if (rel.split('/').includes('.omc') || isTestPath(rel, rules)) return false;
+  // A directory named by a glob (gen/**, tests/**) is matched with its trailing slash, as the glob names the files under it.
+  const dir = `${rel}/`;
+  if (rel.split('/').includes('.omc') || isTestPath(rel, rules) || isTestPath(dir, rules) || compiledRules(rules).ignoreRes.some((re) => re.test(dir))) return false;
   const name = basename(rel);
   if (name.includes('*') || extname(name) === '') return true;
   return isDirectoryPath(join(root, rel));
@@ -1279,9 +1285,9 @@ export function recordTddFields(path, fields) {
   }
 }
 
-/** The three rules that the model check (tdd-model-guard.mjs) applies, the text of instructions.md by default. */
+/** The rule that the model check (tdd-model-guard.mjs) applies, the text of instructions.md by default. */
 export const DEFAULT_TDD_INSTRUCTIONS = [
-  '1. The test state says no red test run came after the last test edit: the failing test for this change has not been seen to fail.',
+  '1. A source change must follow a red run of the failing test for this change: DENY when the test state says no red test run came after the last test edit.',
 ].join('\n') + '\n';
 
 /** The rules of the model check from <rules root>/tdd-guard/instructions.md, or null when the file is absent or empty. */

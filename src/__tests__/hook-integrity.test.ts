@@ -254,6 +254,18 @@ describe('hook integrity baseline and verification', () => {
     expect(off.stdout).not.toContain('"permissionDecision":"deny"');
   });
 
+  it('pre-tool-enforcer refuses an apply_patch that adds a file in the baseline directory only with the switch on', async () => {
+    const sr = await resolveOmcStateRoot(REPO_ROOT);
+    const target = join(sr, 'hook-integrity', 'x.json');
+    const input = JSON.stringify({ tool_name: 'mcp__plugin_oh-my-claudecode_t__apply_patch', tool_input: { input: `*** Begin Patch\n*** Add File: ${target}\n+{}\n*** End Patch` }, cwd: plugin, session_id: 'sess-1' });
+    const run = (env: Record<string, string>) => spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, ...env },
+    });
+    expect(run({ OMC_HOOK_INTEGRITY: 'enforce' }).stdout).toContain('"permissionDecision":"deny"');
+    expect(run({}).stdout).not.toContain('"permissionDecision":"deny"');
+  });
+
   it('pre-tool-enforcer refuses a Bash write into the baseline directory', async () => {
     const sr = await resolveOmcStateRoot(REPO_ROOT);
     const command = `printf '{}' > ${join(sr, 'hook-integrity', 'x.json')}`;

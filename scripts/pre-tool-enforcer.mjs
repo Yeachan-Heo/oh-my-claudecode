@@ -52,7 +52,7 @@ import { hookIntegrityMode } from './lib/hook-integrity.mjs';
 import { bashWriteTargets, anyPathJudge } from './lib/bash-write-targets.mjs';
 import { tokenizeBash } from './lib/shell-parse.mjs';
 import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
-import { bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { absoluteWriteTargets, bashWriteRels, isGuardedSource, isGuardedWrite, isTddSkill, isTddWriteCall, readTddRules, readTddState, recordTddFields, tddProjectRoot, tddStateTarget, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
 import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
@@ -3401,7 +3401,7 @@ function overlapsBaseline(path, baselineDir) {
 // of the state root) or by a wildcard that matches one of them is refused. So is a Bash command with a target the scanner cannot place
 // (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc. Fail-open: an error gives no refusal.
 async function evaluateHookIntegrityGuard(toolName, data, directory) {
-  if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !PLAN_WRITE_TOOLS.has(toolName))) return null;
+  if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !isWriteTool(toolName))) return null;
   try {
     const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const baselineDir = join(await resolveOmcStateRoot(join(dirname(fileURLToPath(import.meta.url)), '..')), 'hook-integrity');

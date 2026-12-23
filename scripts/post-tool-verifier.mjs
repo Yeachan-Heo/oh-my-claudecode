@@ -1717,6 +1717,8 @@ async function main() {
         const isBashTool = /^bash$/i.test(toolName);
         const isTaskOutputTool = /^taskoutput$/i.test(toolName);
         const isReadTool = /^read$/i.test(toolName);
+        let edit = [];
+        const rules = async () => readTddRules(await resolveTddRulesRoot(directory)).rules;
         let fields = [];
         let backgroundLaunch = null;
         let backgroundResult = null;

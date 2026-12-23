@@ -648,6 +648,10 @@ describe('workflow-drift-guard Stop hook', () => {
     }).decision).toBe('block');
   });
 
+  it('does not count a negated completion word as a claim', () => {
+    expectPass(runGuard(guardInput('The parser is not done yet.')));
+  });
+
   it('keeps a dotted file name inside its clause when deciding a question', () => {
     const cwd = makeRepo();
     writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
