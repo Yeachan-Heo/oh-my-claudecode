@@ -14,8 +14,11 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
 import { commitTurnChanges, dirtySnapshot, repoRoot, saveDirtyTracked } from './auto-commit.mjs';
+import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell', 'ast_grep_replace', 'lsp_rename', 'python_repl']);
+// The OMC tool server names its tools mcp__plugin_oh-my-claudecode_t__<name> in the plugin and mcp__t__<name> in an SDK session.
+const OMC_MCP_PREFIXES = [TOOLPRUNE_MCP_PREFIX, 'mcp__t__'];
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const PROMPT_CHARS = 80;
 const SNAPSHOT_TIMEOUT_MS = 8000;
@@ -25,6 +28,12 @@ const CHECKPOINT_MODULE = new URL('../../dist/features/checkpoint/index.js', imp
 const LOCK_WAIT_MS = 20_000;
 const LOCK_STALE_MS = 60_000;
 const LOCK_POLL = new Int32Array(new SharedArrayBuffer(4));
+
+/** The tool name without the OMC server prefix; other MCP servers keep their full name. */
+function bareToolName(toolName) {
+  const prefix = OMC_MCP_PREFIXES.find((candidate) => toolName.startsWith(candidate));
+  return prefix ? toolName.slice(prefix.length) : toolName;
+}
 
 function statePath(stateDir, sessionId) {
   return join(stateDir, 'sessions', sessionId, 'auto-checkpoint.json');
@@ -129,7 +138,7 @@ export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
  * that starts while the save or the checkpoint runs waits for it and writes after it.
  */
 export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir }) {
-  if (!SESSION_ID.test(sessionId) || !WRITE_TOOLS.has(toolName)) return;
+  if (!SESSION_ID.test(sessionId) || typeof toolName !== 'string' || !WRITE_TOOLS.has(bareToolName(toolName))) return;
   const path = statePath(stateDir, sessionId);
   await withStateLock(path, async () => {
     const state = readState(path);

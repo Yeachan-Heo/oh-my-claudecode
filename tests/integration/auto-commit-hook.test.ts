@@ -119,6 +119,20 @@ describe('auto commits of a turn', () => {
     expect(git(dir, ['show', 'HEAD~1:a.txt'])).toBe('user edit');
   });
 
+  it.each(['mcp__t__python_repl', 'mcp__plugin_oh-my-claudecode_t__python_repl'])('commits a turn whose only write is the OMC tool %s', async (toolName) => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const env = { OMC_AUTO_COMMIT: '1' };
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'run the script', cwd: dir }, dir, hookEnv(home, env));
+    const tool = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: toolName, tool_input: { code: "open('a.txt','w').write('x')" } }, dir, hookEnv(home, env));
+    expect(tool.code).toBe(0);
+    writeFileSync(join(dir, 'a.txt'), 'agent edit\n');
+    await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env));
+
+    expect(git(dir, ['log', '--format=%s', '-1'])).toBe('chore(omc): run the script');
+    expect(git(dir, ['show', 'HEAD:a.txt'])).toBe('agent edit');
+  });
+
   it('leaves the user edit uncommitted and out of the turn commit when OMC_AUTO_COMMIT_DIRTY=off', async () => {
     const dir = gitRepo();
     const home = tempDir('omc-auto-home-');
