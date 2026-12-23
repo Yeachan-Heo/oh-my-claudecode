@@ -83,7 +83,9 @@ describe('joinAsGuest (Teams)', () => {
       [TEAMS.camera.selector]: { pressed: true },
       [TEAMS.mic.selector]: { pressed: false },
     });
-    page.later(10, (p) => {
+    // The flow reads the page 13 times before its join check (name 1, blocking state 2-5, name 6, camera 7-9, microphone
+    // 10-12, join 13). A button drawn at read 13 or later is only found by waiting, so the button comes at read 20.
+    page.later(20, (p) => {
       p.elements[TEAMS.join] = { onClick: leaveOnJoin };
     });
     expect(await runFlow(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' }))).toEqual({ status: 'joined' });

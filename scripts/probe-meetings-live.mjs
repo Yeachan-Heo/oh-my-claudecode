@@ -23,10 +23,10 @@ if (process.env.OMC_MEETINGS !== '1') {
 } else if (!url || !/^https:\/\//.test(url)) {
   usage('the meeting url must start with https://');
 } else {
-  const { openProfilePage } = await import('../dist/meetings/browser.js');
-  const { joinAsGuest } = await import('../dist/meetings/guest-join.js');
-  const { joinSlackHuddle } = await import('../dist/meetings/slack-huddle.js');
-  const { meetingsDir } = await import('../dist/meetings/transcript.js');
+  const { openProfilePage } = await import(new URL('../dist/meetings/browser.js', import.meta.url).href);
+  const { joinAsGuest } = await import(new URL('../dist/meetings/guest-join.js', import.meta.url).href);
+  const { joinSlackHuddle } = await import(new URL('../dist/meetings/slack-huddle.js', import.meta.url).href);
+  const { meetingsDir } = await import(new URL('../dist/meetings/transcript.js', import.meta.url).href);
   const page = await openProfilePage(join(meetingsDir(), 'browser-profile', provider));
   const result =
     provider === 'slack'

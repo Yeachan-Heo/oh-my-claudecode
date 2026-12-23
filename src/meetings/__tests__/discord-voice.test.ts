@@ -21,7 +21,7 @@ import {
   type VoiceConn,
   type VoiceLib,
 } from '../discord-voice.js';
-import { readUtterances } from '../transcript.js';
+import { isEnded, readUtterances } from '../transcript.js';
 
 /** Receive streams made by the mocked voice library below, so a test can emit on them. */
 const receiveStreams = vi.hoisted(() => [] as EventEmitter[]);
@@ -376,6 +376,15 @@ describe('Discord voice channel join', () => {
     const session = await startWith(CONFIG, h, false);
     expect(await session?.joinChannel(GUILD, CHANNEL)).toEqual({ status: 'refused', reason: 'gateway-not-ready' });
     expect(h.voice.joins).toHaveLength(0);
+  });
+
+  it('leave marks the meeting ended, after the lines queued before it are written', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    await session?.joinChannel(GUILD, CHANNEL);
+    const id = session?.meetingId(GUILD) ?? '';
+    session?.leaveChannel(GUILD);
+    await vi.waitFor(() => expect(isEnded(id)).toBe(true));
   });
 
   it('leave destroys the connection and status drops it', async () => {
@@ -785,7 +794,7 @@ describe('Discord voice channel REST client', () => {
     });
     try {
       await expect(loadDiscordLibs()).rejects.toThrow(
-        /needs @discordjs\/voice 0\.19 on Node 22\.12 or newer.*npm install @discordjs\/voice@0\.19\.2/,
+        /needs @discordjs\/voice 0\.19 on Node 22\.12 or newer.*npm install @discordjs\/voice@0\.19\.2 @discordjs\/ws@2\.0\.4 @discordjs\/rest@2\.6\.3 opusscript@0\.1\.1/,
       );
     } finally {
       vi.doMock('@discordjs/voice', async () => voiceLib());

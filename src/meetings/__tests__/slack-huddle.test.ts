@@ -162,4 +162,45 @@ describe('joinSlackHuddle', () => {
     await expect(runFlow(joinSlackHuddle(page, HUDDLE))).rejects.toThrow(/microphone/);
     expect(page.clicks).not.toContain(SLACK.join);
   });
+
+  it('joins when the join button leaves after the deadline, for a settle window that began before it', async () => {
+    const page = new FakePage({ [SLACK.mic.selector]: { pressed: true }, [SLACK.join]: {} });
+    // The button leaves at poll 34 (about 17 s). The 12-poll settle window then ends after the 20 s deadline.
+    page.later(144, (p) => {
+      delete p.elements[SLACK.join];
+    });
+    expect(await runFlow(joinSlackHuddle(page, HUDDLE))).toEqual({ status: 'joined', muted: true });
+  });
+
+  it('does not report joined while the microphone state stays unreadable after the join', async () => {
+    const page = new FakePage({
+      [SLACK.mic.selector]: { pressed: true },
+      [SLACK.join]: {
+        onClick: (p) => {
+          leaveOnJoin(p);
+          p.elements[SLACK.mic.selector].pressed = undefined;
+        },
+      },
+    });
+    await expect(runFlow(joinSlackHuddle(page, HUDDLE))).rejects.toThrow(/not confirmed/);
+  });
+
+  it('does not read a microphone control that is not on the page after the join', async () => {
+    const page = new FakePage({
+      [SLACK.mic.selector]: { pressed: true },
+      [SLACK.join]: {
+        onClick: (p) => {
+          leaveOnJoin(p);
+          delete p.elements[SLACK.mic.selector];
+        },
+      },
+    });
+    // The browser driver waits for an element that is not drawn, so a read of a missing control is an error here.
+    const readPressed = page.pressed.bind(page);
+    page.pressed = async (selector) => {
+      if (!page.elements[selector]) throw new Error(`read of a missing control: ${selector}`);
+      return readPressed(selector);
+    };
+    await expect(runFlow(joinSlackHuddle(page, HUDDLE))).rejects.toThrow(/not confirmed/);
+  });
 });

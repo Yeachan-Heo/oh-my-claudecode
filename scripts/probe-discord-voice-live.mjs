@@ -29,8 +29,8 @@ if (process.env.OMC_MEETINGS !== '1' || process.env.OMC_DISCORD_VOICE !== '1') {
 } else if (!guildId || !channelId || !followedUserId) {
   usage('the guild, channel and followed user ids are required');
 } else {
-  const { startDiscordVoice, productionDeps } = await import('../dist/meetings/discord-voice.js');
-  const { readUtterances, meetingsDir } = await import('../dist/meetings/transcript.js');
+  const { startDiscordVoice, productionDeps } = await import(new URL('../dist/meetings/discord-voice.js', import.meta.url).href);
+  const { readUtterances, meetingsDir } = await import(new URL('../dist/meetings/transcript.js', import.meta.url).href);
   const session = await startDiscordVoice(
     {
       token: process.env.DISCORD_BOT_TOKEN,
