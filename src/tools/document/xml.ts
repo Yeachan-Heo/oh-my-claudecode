@@ -139,7 +139,7 @@ export function chosenBranch(alternate: XmlElement): XmlElement | undefined {
 }
 
 /** Every element named `name` under `el`, in document order. */
-function descendants(el: XmlElement, name: string): XmlElement[] {
+export function descendants(el: XmlElement, name: string): XmlElement[] {
   const found: XmlElement[] = [];
   const visit = (node: XmlElement): void => {
     for (const child of elements(node)) {

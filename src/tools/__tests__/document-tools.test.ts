@@ -5,6 +5,7 @@ import { join } from 'path';
 import { deflateRawSync } from 'zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { documentTools } from '../document-tools.js';
+import { addTable, addText, MAX_DOCUMENT_TEXT_BYTES, newDocument } from '../document/units.js';
 import { buildOptInTools } from '../opt-in-tools.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../..');
@@ -1657,5 +1658,23 @@ describe('document_read on malformed parts and the output cap', () => {
     expect(result.text).toContain('next_offset: ');
     expect(result.text).toContain('## Data');
     expect(Buffer.byteLength(result.text)).toBeLessThan(PAGE_RESPONSE_BYTES);
+  });
+});
+
+describe('the text limit of a document', () => {
+  // The counter is set close to the limit, so that no test holds 64 MB of text.
+  it('takes text up to MAX_DOCUMENT_TEXT_BYTES and refuses the byte after it', () => {
+    const doc = newDocument();
+    doc.bytes = MAX_DOCUMENT_TEXT_BYTES - 2;
+    addText(doc, 'ab');
+    expect(doc.units).toHaveLength(1);
+    expect(() => addText(doc, 'c')).toThrow('Document too large');
+  });
+
+  it('counts the cells of a table row against the same limit, in UTF-8 bytes', () => {
+    const doc = newDocument();
+    doc.bytes = MAX_DOCUMENT_TEXT_BYTES - 1;
+    expect(() => addTable(doc, [['ż']])).toThrow('Document too large');
+    expect(doc.units).toHaveLength(0);
   });
 });
