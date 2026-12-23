@@ -5,22 +5,23 @@
 # Returns 0 if valid, 1 if invalid
 # Usage: validate_worktree_path <path>
 validate_worktree_path() {
-    local path="$1"
+    # Not named `path`: zsh binds that name to PATH, and this library is sourced by bash only.
+    local wt_path="$1"
     local worktree_root
     worktree_root=$(psm_get_worktree_root 2>/dev/null) || return 1
 
     # Path must exist and be a directory
-    if [[ ! -d "$path" ]]; then
+    if [[ ! -d "$wt_path" ]]; then
         return 1
     fi
 
     # Resolve to absolute paths for comparison
     local abs_path abs_root
-    abs_path=$(cd "$path" 2>/dev/null && pwd) || return 1
+    abs_path=$(cd "$wt_path" 2>/dev/null && pwd) || return 1
     abs_root=$(cd "$worktree_root" 2>/dev/null && pwd) || return 1
 
     # Check path is under root and doesn't contain ..
-    if [[ "$abs_path" != "$abs_root"/* ]] || [[ "$path" == *".."* ]]; then
+    if [[ "$abs_path" != "$abs_root"/* ]] || [[ "$wt_path" == *".."* ]]; then
         echo "error|Invalid worktree path: not under PSM root" >&2
         return 1
     fi
@@ -189,6 +190,54 @@ psm_create_feature_worktree() {
     return 0
 }
 
+# Write the output of a command to a file inside a worktree. The worktree comes
+# from a pull request, so its .psm directory or the target file may be a symlink
+# pointing outside the repo, or a directory may sit where the file goes.
+#
+# Usage: psm_write_worktree_file <worktree_path> <relative_path> <command> [args...]
+#
+# Returns 3 (after printing error|...) when a symlink or file sits where the
+# directory must be, or a directory sits where the file must be; nothing is
+# written then. Returns 1 when the command or the write fails. Otherwise the
+# output goes to a temp file in the target directory and is moved over the
+# target. A symlink at the target is replaced, never written through.
+psm_write_worktree_file() {
+    local worktree_path="$1"
+    local rel_path="$2"
+    shift 2
+
+    local dir="$worktree_path"
+    if [[ "$rel_path" == */* ]]; then
+        dir="${worktree_path}/${rel_path%/*}"
+        if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+            echo "error|Refusing to write ${rel_path}: ${rel_path%/*} is a symlink or file in the worktree" >&2
+            return 3
+        fi
+        mkdir -p -- "$dir" || return 1
+    fi
+
+    local target="${worktree_path}/${rel_path}"
+    if [[ -d "$target" && ! -L "$target" ]]; then
+        echo "error|Refusing to write ${rel_path}: a directory is in its place" >&2
+        return 3
+    fi
+
+    local tmp rc=0
+    tmp=$(mktemp "${dir}/.${rel_path##*/}.XXXXXX") || return 1
+    "$@" > "$tmp" || rc=$?
+    if [[ $rc -eq 0 && -L "$target" ]]; then
+        rm -f -- "$target" || rc=$?
+    fi
+    if [[ $rc -eq 0 ]]; then
+        mv -f -- "$tmp" "$target" || rc=$?
+    fi
+    if [[ $rc -ne 0 ]]; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    return 0
+}
+
 # Remove a worktree
 # Usage: psm_remove_worktree <local_repo> <worktree_path>
 psm_remove_worktree() {
@@ -220,6 +269,51 @@ psm_remove_worktree() {
     else
         echo "error|Refusing to delete path outside worktree root: $worktree_path" >&2
         return 1
+    fi
+
+    echo "removed|$worktree_path"
+    return 0
+}
+
+# Prints a directory's path with symlinks resolved (pwd -P); the path as given when it is missing.
+# Usage: psm_resolve_dir <dir>
+psm_resolve_dir() {
+    (cd -- "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+}
+
+# Remove a worktree that the current call created and then refused to use. Call it
+# only for a worktree this call created: the refusal happens before any write, so the
+# checkout and the node_modules link from psm_bootstrap_review_dependencies are all
+# that is in it. Untracked files are removed with it; a link is removed as a link and
+# its target (the source repo's node_modules) is never followed.
+# Usage: psm_discard_new_worktree <local_repo> <worktree_path>
+psm_discard_new_worktree() {
+    local local_repo="$1"
+    local worktree_path="$2"
+
+    validate_worktree_path "$worktree_path" || return 1
+
+    cd "$local_repo" || return 1
+    if ! git worktree remove --force "$worktree_path" >/dev/null 2>&1; then
+        # Match the administrative entries while the worktree directory still exists, so both
+        # sides of the comparison are resolved with pwd -P. Entries of other worktrees stay.
+        # `git worktree prune` is not used: it would also drop the entries of worktrees whose
+        # directories are temporarily missing.
+        local wanted_gitdir admin_dir recorded dir
+        local -a stale_admin=()
+        wanted_gitdir="$(psm_resolve_dir "$worktree_path")/.git"
+        for admin_dir in "$(git rev-parse --git-common-dir)"/worktrees/*; do
+            [[ -f "$admin_dir/gitdir" ]] || continue
+            recorded="$(<"$admin_dir/gitdir")"
+            dir="$(psm_resolve_dir "$(dirname -- "$recorded")")"
+            if [[ "$dir/.git" == "$wanted_gitdir" ]]; then
+                stale_admin+=("$admin_dir")
+            fi
+        done
+        rm -rf -- "$worktree_path" || return 1
+        if (( ${#stale_admin[@]} )); then
+            rm -rf -- "${stale_admin[@]}"
+        fi
     fi
 
     echo "removed|$worktree_path"
