@@ -20,7 +20,8 @@ interface TranscriptEntry {
   isSidechain: boolean;
   sessionId: string | null;
   cwd: string | null;
-  input: string | null;
+  input: Record<string, unknown> | null;
+  inputJson: string | null;
 }
 
 interface TranscriptReader {
@@ -101,7 +102,7 @@ describe('transcript reader: user entries and tool inputs', () => {
       cwd: '/work/app',
     });
     const call = entries.find((entry) => entry.kind === 'tool_use');
-    expect(call?.input).toBe('{"command":"git status"}');
+    expect(call?.inputJson).toBe('{"command":"git status"}');
   });
 
   it('leaves the serialized input of a tool call out unless the read asks for it', async () => {
@@ -115,9 +116,9 @@ describe('transcript reader: user entries and tool inputs', () => {
     ]);
 
     const plain = await reader.readTranscript(file);
-    expect(plain.entries.find((entry) => entry.kind === 'tool_use')).toMatchObject({ input: null, target: 'git status' });
+    expect(plain.entries.find((entry) => entry.kind === 'tool_use')).toMatchObject({ input: { command: 'git status' }, inputJson: null, target: 'git status' });
     const withInput = await reader.readTranscript(file, { withInput: true });
-    expect(withInput.entries.find((entry) => entry.kind === 'tool_use')?.input).toBe('{"command":"git status"}');
+    expect(withInput.entries.find((entry) => entry.kind === 'tool_use')?.inputJson).toBe('{"command":"git status"}');
   });
 
   it('skips a corrupt line without throwing and keeps the other records', async () => {

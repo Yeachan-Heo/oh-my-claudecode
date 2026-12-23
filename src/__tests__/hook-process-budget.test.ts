@@ -47,7 +47,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
-  SessionStart: 8,
+  SessionStart: 10,
   PreToolUse: 6,
   PermissionRequest: 3,
   Notification: 2,
@@ -57,7 +57,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 12, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; auto-check.mjs stop child
+  Stop: 14, // workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child
   StopFailure: 1,
   SessionEnd: 1,
 };
@@ -65,7 +65,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   UserPromptExpansion: 1,
-  SessionStart: 12,
+  SessionStart: 15,
   PreToolUse: 6,
   PermissionRequest: 4,
   Notification: 3,
@@ -75,7 +75,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 17, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; auto-check.mjs stop child
+  Stop: 20, // workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout; auto-check.mjs stop child
   StopFailure: 1,
   SessionEnd: 1,
 };
