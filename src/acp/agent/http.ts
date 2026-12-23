@@ -149,17 +149,23 @@ class ServeApp {
     const body = await readJson(req);
     const prompt = requireString(body, 'prompt');
     const sessionName = optionalString(body, 'session');
-    const session = sessionName === undefined ? new AgentSession({ cwd: this.cwd }) : this.namedSession(sessionName);
+    const session = sessionName === undefined ? await AgentSession.start({ cwd: this.cwd }) : await this.namedSession(sessionName);
     if (session.busy) throw new HttpError(409, 'session_busy', 'the session is running a prompt');
     const run = this.startRun(session, prompt, sessionName);
     send(res, 202, { run_id: run.id, ...(sessionName !== undefined ? { session: sessionName } : {}) });
   }
 
-  private namedSession(name: string): AgentSession {
+  private async namedSession(name: string): Promise<AgentSession> {
     const existing = this.named.get(name);
     if (existing) clearTimeout(existing.idle);
     if (existing && !existing.session.finished) return existing.session;
-    const session = new AgentSession({ cwd: this.cwd });
+    const session = await AgentSession.start({ cwd: this.cwd });
+    // Two requests may start the same name while the session loads: the first one registered wins.
+    const raced = this.named.get(name);
+    if (raced && !raced.session.finished) {
+      session.close();
+      return raced.session;
+    }
     this.named.set(name, { session });
     return session;
   }
@@ -261,7 +267,7 @@ class ServeApp {
     const model = typeof body.model === 'string' ? body.model : 'omc';
     const id = `chatcmpl-${randomUUID()}`;
     const created = Math.floor(Date.now() / 1000);
-    const session = new AgentSession({ cwd: this.cwd });
+    const session = await AgentSession.start({ cwd: this.cwd });
     // A client that goes away stops its turn: nobody reads the rest of it.
     res.on('close', () => {
       if (!res.writableFinished) void session.cancel().catch(() => undefined);

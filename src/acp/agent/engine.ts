@@ -4,18 +4,31 @@
  * SDK messages become AgentEvents for the turn that is running; the protocol layers (ACP, HTTP)
  * only translate those events.
  */
-import {
-  type McpServerConfig,
-  type Options,
-  type PermissionMode,
-  type PermissionResult,
-  type Query,
-  query,
-  type SDKUserMessage,
+import type {
+  McpServerConfig,
+  Options,
+  PermissionMode,
+  PermissionResult,
+  Query,
+  SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import { createOmcSession } from '../../index.js';
-import { createOmcToolsServer } from '../../mcp/omc-tools-server.js';
 import { AcpError } from '../jsonrpc.js';
+
+/**
+ * The SDK and the OMC session factory load when a session starts, not when this module does. bridge/cli.cjs reaches this
+ * module through `omc acp agent` and `omc serve`; a static import here would put the SDK's require() into the bundle.
+ */
+interface SessionDeps {
+  query: typeof import('@anthropic-ai/claude-agent-sdk').query;
+  createOmcSession: typeof import('../../index.js').createOmcSession;
+  createOmcToolsServer: typeof import('../../index.js').createOmcToolsServer;
+}
+
+async function loadSessionDeps(): Promise<SessionDeps> {
+  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  const { createOmcSession, createOmcToolsServer } = await import('../../index.js');
+  return { query, createOmcSession, createOmcToolsServer };
+}
 
 export type StopReason = 'end_turn' | 'cancelled' | 'max_turn_requests';
 
@@ -79,12 +92,17 @@ export class AgentSession {
   private ended: Error | undefined;
   private sdkSessionId: string | undefined;
 
-  constructor(options: AgentSessionOptions) {
+  /** Loads the SDK and the session factory, then starts the conversation. */
+  static async start(options: AgentSessionOptions): Promise<AgentSession> {
+    return new AgentSession(options, await loadSessionDeps());
+  }
+
+  private constructor(options: AgentSessionOptions, deps: SessionDeps) {
     this.onSessionId = options.onSessionId;
-    const base = createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
+    const base = deps.createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
     // The SDK connects a server to the query that uses it, and a connect() replaces the previous transport. The server
     // cached per directory would send one session's tool results over another session's channel, so each session owns one.
-    const tools = { t: createOmcToolsServer({ workingDirectory: options.cwd }) };
+    const tools = { t: deps.createOmcToolsServer({ workingDirectory: options.cwd }) };
     const sdkOptions = {
       ...base,
       allowedTools: preApprovedTools(base.allowedTools),
@@ -95,7 +113,7 @@ export class AgentSession {
       mcpServers: { ...base.mcpServers, ...tools, ...options.mcpServers },
       ...(options.resume !== undefined ? { resume: options.resume } : {}),
     } as Options;
-    this.query = query({ prompt: this.queue, options: sdkOptions });
+    this.query = deps.query({ prompt: this.queue, options: sdkOptions });
     void this.pump();
   }
 

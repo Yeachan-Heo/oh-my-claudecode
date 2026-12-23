@@ -115,12 +115,12 @@ class AcpAgentServer {
     };
   }
 
-  private newSession(params: unknown): unknown {
+  private async newSession(params: unknown): Promise<unknown> {
     const cwd = absoluteCwd(params);
     const mcpServers = toSdkMcpServers(recordOf(params).mcpServers);
     const now = new Date().toISOString();
     const record: AgentSessionRecord = { id: randomUUID(), cwd, createdAt: now, updatedAt: now };
-    this.start(record, mcpServers);
+    await this.start(record, mcpServers);
     return { sessionId: record.id, modes: modeState() };
   }
 
@@ -136,7 +136,7 @@ class AcpAgentServer {
     if (record?.sdkSessionId === undefined) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
     if (record.cwd !== cwd) throw new JsonRpcError(-32602, 'the session was saved for another working directory');
     this.sessions.get(sessionId)?.session.close();
-    this.start(record, mcpServers, record.sdkSessionId);
+    await this.start(record, mcpServers, record.sdkSessionId);
     // Claude Code writes each transcript to projects/<encoded working directory>/<session id>.jsonl.
     const transcript = join(getClaudeConfigDir(), 'projects', encodeProjectPath(cwd), `${record.sdkSessionId}.jsonl`);
     if (existsSync(transcript)) {
@@ -147,8 +147,8 @@ class AcpAgentServer {
   }
 
   /** Starts the conversation of a session and keeps its record current with the Claude session id. */
-  private start(record: AgentSessionRecord, mcpServers: Record<string, McpServerConfig>, resume?: string): void {
-    const session = new AgentSession({
+  private async start(record: AgentSessionRecord, mcpServers: Record<string, McpServerConfig>, resume?: string): Promise<void> {
+    const session = await AgentSession.start({
       cwd: record.cwd,
       mcpServers,
       ...(resume !== undefined ? { resume } : {}),

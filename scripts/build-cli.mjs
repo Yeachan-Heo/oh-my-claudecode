@@ -3,6 +3,7 @@ import * as esbuild from 'esbuild';
 import { mkdir } from 'fs/promises';
 import console from 'node:console';
 import process from 'node:process';
+import { resolve } from 'node:path';
 
 const watchMode = process.argv.includes('--watch');
 const outfile = 'bridge/cli.cjs';
@@ -30,11 +31,12 @@ const cliConfig = {
   outfile,
   // Keep the session factory in the published ESM library. Bundling it here
   // would turn its static SDK import into require(esm) on older Node versions.
+  // Every dynamic import of src/index.ts is external, whichever module makes it (the CLI and the agent sessions).
   plugins: [{
     name: 'external-session-entry',
     setup(build) {
-      build.onResolve({ filter: /^\.\.\/index\.js$/ }, ({ importer, kind }) => {
-        if (kind === 'dynamic-import' && /[/\\]src[/\\]cli[/\\]index\.ts$/.test(importer)) {
+      build.onResolve({ filter: /index\.js$/ }, ({ path, resolveDir, kind }) => {
+        if (kind === 'dynamic-import' && resolve(resolveDir, path) === resolve('src/index.js')) {
           return { path: '../dist/index.js', external: true };
         }
       });
