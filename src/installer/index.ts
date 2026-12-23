@@ -2336,10 +2336,13 @@ function isOmcManagedSkillDir(skillDir: string): boolean {
 // the package, but a standalone install copies a skill into `<config>/skills/<skill>/`, where the same relative path is
 // `<config>/scripts/lib/`. Provision those helpers beside the standalone skills so the copied scripts remain runnable.
 const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
+  'config-dir.mjs',
   'glob.mjs',
+  'jev-mask.mjs',
   'regular-file.mjs',
   'state-lock.mjs',
   'state-root.mjs',
+  'transcript-reader.mjs',
   'windows-search.mjs',
 ] as const;
 

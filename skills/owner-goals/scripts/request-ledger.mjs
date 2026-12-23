@@ -8,18 +8,17 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { DAY_MS, agentWrittenPrompts, provenanceStartOf, readOwnerTranscripts } from './lib/owner-prompts.mjs';
 import { projectRootOf, readJsonIfExists, storeDir, writeAtomic } from './lib/store.mjs';
 import { listTranscripts } from '../../../scripts/lib/transcript-reader.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { projectIdentifierOf, resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 hardenWindowsExeSearch();
 
 const DEFAULT_DAYS = 14;
-// The built worktree helpers that name the OMC state directories of a working tree (src/lib/worktree-paths.ts).
-const DIST_WORKTREE_PATHS = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'dist', 'lib', 'worktree-paths.js')).href;
 const BATCH_SIZE = 20;
 const STATES = ['shipped', 'in-progress', 'stalled', 'abandoned', 'unknown'];
 const DECISIONS = ['continue', 'new', 'ignore'];
@@ -167,13 +166,12 @@ function pullRequestsOf(root) {
 }
 
 // The state directories of one working tree: the project-scoped OMC state that holds the ledger and the decision trails, and the legacy
-// state directory of the tree. The helpers come from the built module, so the script names the producers' paths without copying the
-// project identifier.
+// state directory of the tree. The state-root helpers name the producers' paths: the built module when the plugin provides one, the mirror
+// in state-root.mjs otherwise, so a standalone install (no dist) resolves the same directories.
 async function stateDirsOf(tree) {
-  const paths = await import(DIST_WORKTREE_PATHS);
-  const omcRoot = paths.getOmcRoot(tree);
-  const ledgerScope = paths.getProjectIdentifier(tree);
-  const trailScope = paths.getProjectIdentifier(tree, { ...process.env, OMC_DISABLE_MULTIREPO: '1' });
+  const omcRoot = await resolveOmcStateRoot(tree);
+  const ledgerScope = await projectIdentifierOf(tree);
+  const trailScope = await projectIdentifierOf(tree, { ...process.env, OMC_DISABLE_MULTIREPO: '1' });
   return [join(omcRoot, ledgerScope, 'state'), join(omcRoot, trailScope, 'state'), join(omcRoot, 'state')].filter((dir) => existsSync(dir));
 }
 

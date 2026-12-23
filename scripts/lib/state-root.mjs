@@ -25,8 +25,8 @@ import { execFileSync } from 'child_process';
 import { homedir, tmpdir } from 'os';
 import { pathToFileURL } from 'url';
 
-function findWorkspaceRoot(directory) {
-  if (process.env.OMC_DISABLE_MULTIREPO === '1') return null;
+function findWorkspaceRoot(directory, env = process.env) {
+  if (env.OMC_DISABLE_MULTIREPO === '1') return null;
   const home = resolve(homedir());
   let cursor = resolve(directory);
   while (true) {
@@ -221,6 +221,33 @@ export async function resolveOmcStateRoot(directory) {
   }
   const home = resolve(homedir());
   return join(home, '.omc');
+}
+
+/**
+ * Project identifier of a working tree: the name of its centralized OMC state directory (getProjectIdentifier in
+ * src/lib/worktree-paths.ts). Delegates to the built module when CLAUDE_PLUGIN_ROOT provides one; otherwise mirrors it, so a
+ * standalone install (no dist) names the same directories.
+ *
+ * @param {string} directory - Worktree root directory
+ * @param {NodeJS.ProcessEnv} [env] - Environment OMC_DISABLE_MULTIREPO is read from
+ * @returns {Promise<string>} Project identifier, `<name>-<16 hex characters>`
+ */
+export async function projectIdentifierOf(directory, env = process.env) {
+  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+  const distPath = pluginRoot ? join(pluginRoot, 'dist', 'lib', 'worktree-paths.js') : '';
+  if (distPath && existsSync(distPath)) {
+    const mod = await import(pathToFileURL(distPath).href);
+    return mod.getProjectIdentifier(directory, env);
+  }
+  const workspaceRoot = findWorkspaceRoot(directory, env);
+  if (workspaceRoot) return workspaceIdentifier(workspaceRoot);
+  const primaryRoot = primaryGitRoot(resolve(directory));
+  let source = primaryRoot;
+  try {
+    source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot;
+  } catch {}
+  const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
+  return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
 }
 
 /**
