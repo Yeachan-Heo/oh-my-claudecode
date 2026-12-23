@@ -11,7 +11,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { checkInstructionBytes, InstructionsError, instructionBlockIds } from './file.js';
+import { checkInstructionBytes, InstructionsError, instructionBlockIds, refuseClearingBlock } from './file.js';
 import { commentOnPr, createPr, editPrBody, listPrComments, listPrs } from './github.js';
 import {
   BOT_ENV,
@@ -93,8 +93,14 @@ function commitAndPush(root: string, startRef: string, target: string, content: 
  * Write `rules` into `target` on the instruction branch and open or refresh its PR. While a PR is open the bot commits
  * on top of the branch. Without one, the branch starts again from the base. A branch that already holds exactly these
  * rules gets its PR opened only when no earlier run opened it and no closed PR went with that head.
+ * Throws exit 2 before any push when the base block holds rules and the memory has no rule source (see refuseClearingBlock).
  */
-export function proposeInstructions(root: string, target: string, rules: InstructionRule[]): ProposeResult {
+export function proposeInstructions(
+  root: string,
+  target: string,
+  rules: InstructionRule[],
+  memoryHoldsRuleSource: boolean,
+): ProposeResult {
   if (!hasOrigin(root)) throw new InstructionsError(2, 'no origin remote: the instruction branch is pushed there');
 
   const base = defaultBranch(root);
@@ -102,6 +108,7 @@ export function proposeInstructions(root: string, target: string, rules: Instruc
   fetchBranch(root, base);
   const baseSha = runGit(root, ['rev-parse', baseRef]).stdout.trim();
   const baseContent = checkInstructionBytes(showFile(root, baseRef, target) ?? Buffer.alloc(0));
+  refuseClearingBlock(baseContent, memoryHoldsRuleSource);
 
   const branchExists = fetchInstructionBranch(root);
   const branchRef = `origin/${INSTRUCTIONS_BRANCH}`;
