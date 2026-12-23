@@ -2470,14 +2470,21 @@ async function main() {
           return `${reason}\n${finalizeGate.reason}`;
         };
         // A hard release ends the Stop. A finalize block takes its place: no release row is written and no release text is sent.
-        // Returns false when the block does not go out (its discipline counter or its finalize counter is not written): the caller
-        // releases instead, with the release text that carries the discipline note.
+        // Returns false when the block does not go out: its discipline counter is not written (the note is in spendDiscipline), or
+        // its finalize counter is not written. The caller then releases with the finalize text; the discipline note is attached
+        // only when the discipline counter is the one that failed. A finalize counter failure goes to stderr once per Stop, because
+        // the release path calls finalizeBlock again.
+        let finalizeUnwrittenReported = false;
         const finalizeBlock = () => {
           if (!spendDiscipline()) return false;
           if (!finalizeGate.discipline) {
             try {
               finalizeGate.count();
-            } catch {
+            } catch (error) {
+              if (!finalizeUnwrittenReported) {
+                finalizeUnwrittenReported = true;
+                process.stderr.write(`[persistent-mode] finalize-gate.json cannot be written; the finalize block does not go out: ${error?.message || error}\n`);
+              }
               return false;
             }
           }

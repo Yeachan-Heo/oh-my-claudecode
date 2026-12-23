@@ -361,7 +361,7 @@ describe('Stop hook discipline counter (persistent-mode.mjs and its standalone t
   const LOCK_UNVERIFIABLE_LINE = /^\[omc-lock\] state_mutation_lock_unverifiable: .+discipline\.json\.mutation\.lock$/;
 
   /** One Stop of the hook in the project `ws` with a completion claim: its last JSON line and its stderr lines. */
-  function stopRun(which: 'scripts' | 'template', payload: Record<string, unknown>, env: Record<string, string> = {}): { out: Record<string, unknown>; stderr: string[] } {
+  function stopRun(which: 'scripts' | 'template', payload: Record<string, unknown>, env: Record<string, string> = {}): { out: Record<string, unknown>; stderr: string[]; stdout: string[] } {
     const argv = which === 'scripts' ? [RUN_CJS, join('scripts', 'persistent-mode.mjs')] : [installTemplate()];
     const run = spawnSync(process.execPath, argv, {
       cwd: REPO,
@@ -372,7 +372,7 @@ describe('Stop hook discipline counter (persistent-mode.mjs and its standalone t
     });
     expect(run.error?.message ?? '', 'the hook ends cleanly').toBe('');
     const lines = run.stdout.trim().split('\n').filter(Boolean);
-    return { out: JSON.parse(lines[lines.length - 1]) as Record<string, unknown>, stderr: run.stderr.split('\n').filter(Boolean) };
+    return { out: JSON.parse(lines[lines.length - 1]) as Record<string, unknown>, stderr: run.stderr.split('\n').filter(Boolean), stdout: lines };
   }
 
   /** stderr is the state lock's unverifiable line and nothing else. */
@@ -507,6 +507,25 @@ describe('Stop hook (persistent-mode.mjs) with an active ultragoal and disciplin
     expect(String(out.reason)).not.toContain('Files were edited');
     expect(out.systemMessage).toBe(DISCIPLINE_UNWRITTEN_MESSAGE);
     expect(JSON.parse(readFileSync(join(sessionDir, 'finalize-gate.json'), 'utf8')).blocks).toBe(1);
+  });
+
+  it('at the ultragoal limit with no discipline and an unwritable finalize counter, one continue goes out with the finalize text and one stderr line', () => {
+    // The sandbox state root without a discipline counter: the Stop has no discipline block to spend.
+    const sessionDir = join(dir, '.omc', 'state', 'sessions', SID);
+    mkdirSync(sessionDir, { recursive: true });
+    mkdirSync(join(ws, '.claude'), { recursive: true });
+    writeFileSync(join(ws, '.claude', 'omc.jsonc'), `${JSON.stringify({ finalize: { commands: [{ name: 'unit', run: 'npm run test' }] } })}\n`);
+    // A directory where the finalize counter file goes: its write fails on both finalize calls of the one Stop.
+    mkdirSync(join(sessionDir, 'finalize-gate.json'));
+    // The reinforcement ceiling is reached, so the release path runs and calls finalizeBlock before and inside the release.
+    writeFileSync(join(sessionDir, 'ultragoal-state.json'), `${JSON.stringify({
+      active: true, session_id: SID, project_path: ws, started_at: new Date().toISOString(), reinforcement_count: 1, max_reinforcements: 1,
+    })}\n`);
+    const { out, stderr, stdout } = stopRun('scripts', {}, { OMC_DISCIPLINE: '0', OMC_FINALIZE: '1', OMC_JEV_STOP_PROGRESS: '1' });
+    expect(stdout, 'one output line: the continue').toHaveLength(1);
+    expect(out).toMatchObject({ continue: true, systemMessage: expect.stringContaining('[OMC FINALIZE]') });
+    expect(out.decision).toBeUndefined();
+    expect(stderr, 'one stderr line: the unwritten finalize counter').toEqual([expect.stringMatching(/^\[persistent-mode\] finalize-gate\.json cannot be written; the finalize block does not go out: .+/)]);
   });
 });
 
