@@ -135,6 +135,32 @@ describe('omc undo', () => {
     expect(readFileSync(join(repo, 'notes.txt'), 'utf8')).toBe('mine\n');
   });
 
+  it('keeps a change inside a submodule when the undo resets the superproject, with submodule.recurse=true and ignore=dirty', () => {
+    const sub = join(root, 'sub-src');
+    mkdirSync(sub);
+    const subGit = (args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=OMC Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], {
+        cwd: sub,
+        encoding: 'utf8',
+      }).trim();
+    subGit(['init', '-q']);
+    writeFileSync(join(sub, 'f.txt'), 'f0\n');
+    subGit(['add', '-A']);
+    subGit(['commit', '-q', '-m', 'sub base']);
+    git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'lib']);
+    commitAll('chore(omc): add lib', ['OMC-Session: s1', 'OMC-Turn: 2']);
+    // A dirty submodule is invisible to the undo's status check; recursing resets it with the superproject.
+    git(['config', 'submodule.lib.ignore', 'dirty']);
+    git(['config', 'submodule.recurse', 'true']);
+    writeFileSync(join(repo, 'lib', 'f.txt'), 'f user\n');
+
+    const result = undoLastAutoCommit(repo, { yes: true });
+
+    expect(result.code).toBe(0);
+    expect(headSubject()).toBe(TURN_SUBJECT);
+    expect(readFileSync(join(repo, 'lib', 'f.txt'), 'utf-8')).toBe('f user\n');
+  });
+
   it('refuses when an untracked file would be overwritten by the reset to HEAD~1', () => {
     // The turn commit deleted b.ts; a new untracked b.ts must not be replaced by the old version the reset writes back.
     git(['rm', '-q', 'b.ts']);
