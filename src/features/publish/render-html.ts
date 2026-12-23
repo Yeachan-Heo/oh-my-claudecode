@@ -177,17 +177,26 @@ function maskQuotedSecrets(text: string): string {
 const JSON_STRING_OPEN = /[:,[]\s*"/g;
 
 /**
- * The header of a block in a line, after its prefix: at the start of the line, or after the last JSON string that opens in the line, as in
- * `{"text": "token: >-`. `start` is where the header begins in `rest`; `groups` are its named groups.
+ * The most JSON string openers of a line that are tried for a header, counted from the right. Each try runs BLOCK_HEADER on the rest of the
+ * line, so this caps the work per line at a constant number of passes over it.
+ */
+const JSON_OPEN_TRIES = 32;
+
+/**
+ * The header of a block in a line, after its prefix: at the start of the line, or after a JSON string that opens in the line, as in
+ * `{"text": "token: >-`. The openers are tried from the right and the first one that reads as a header wins, so a comment after the header
+ * that has quotes of its own does not hide it. `start` is where the header begins in `rest`; `groups` are its named groups.
  */
 function findBlockHeader(rest: string): { start: number; groups: Record<string, string | undefined> } | undefined {
   const match = BLOCK_HEADER.exec(rest);
   if (match?.groups) return { start: 0, groups: match.groups };
-  let start = -1;
-  for (const open of rest.matchAll(JSON_STRING_OPEN)) start = (open.index ?? 0) + open[0].length;
-  if (start < 0) return undefined;
-  const inner = BLOCK_HEADER.exec(rest.slice(start));
-  return inner?.groups ? { start, groups: inner.groups } : undefined;
+  const starts: number[] = [];
+  for (const open of rest.matchAll(JSON_STRING_OPEN)) starts.push((open.index ?? 0) + open[0].length);
+  for (const start of starts.slice(-JSON_OPEN_TRIES).reverse()) {
+    const inner = BLOCK_HEADER.exec(rest.slice(start));
+    if (inner?.groups) return { start, groups: inner.groups };
+  }
+  return undefined;
 }
 
 /**
