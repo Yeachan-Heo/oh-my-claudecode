@@ -82,6 +82,7 @@ import { AFK_INCLUDE_USER_SETTINGS_ENV, executeSpawnNext } from '../spawn-next.j
 import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
 import { readSessionEndPresence } from '../../../lib/presence.js';
 import { getNotificationConfig } from '../../../notifications/config.js';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 
 const directories: string[] = [];
 let previousHome: string | undefined;
@@ -643,6 +644,27 @@ describe('SessionEnd durable worker', () => {
     expect(readSessionEndPresence).toHaveBeenCalledTimes(1);
     expect(readSessionEndJob(directory, sessionId)?.presence).toMatchObject({ state: 'active', source: 'cmd' });
     expect(getNotificationConfig).toHaveBeenCalledWith('at-desk');
+  });
+
+  it('reads no presence for an off-record session, so the notification actions have no reading to take', async () => {
+    vi.stubEnv('OMC_PRESENCE_GATE', '1');
+    vi.stubEnv('OMC_PRESENCE_SKIP_EVENTS', 'session-end');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_ACTIVE', 'at-desk');
+    vi.stubEnv('OMC_PRESENCE_PROFILE_AWAY', 'away-profile');
+    vi.stubEnv('OMC_NOTIFY_PROFILE', '');
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    const directory = project();
+    vi.stubEnv('OMC_JEV_LOG_DIR', join(directory, 'jev-logs'));
+    const sessionId = 'presence-off-record';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    expect(setOffRecord({ sessionId, offRecord: true })).toBe(true);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndPresence).not.toHaveBeenCalled();
+    expect(readSessionEndJob(directory, sessionId)?.presence).toBeUndefined();
   });
 
   it('reads no presence and chooses no profile while the presence switches are off', async () => {

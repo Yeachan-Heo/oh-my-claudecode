@@ -290,11 +290,17 @@ describe('public boundary lock: external rules file', () => {
   });
 
   it('denies a gh body that names a private path of the external rules file as local_path', () => {
-    writeRules({ orgMarkers: [], privatePaths: ['/srv/private-tree'] });
+    writeRules({ orgMarkers: [], privatePaths: ['acme-internal/private-tree'] });
     startSession();
-    const reason = reasonOf(bash('gh pr comment 5 --body "see /srv/private-tree/notes"'));
+    const reason = reasonOf(bash('gh pr comment 5 --body "see acme-internal/private-tree/notes"'));
     expect(reason).toContain('local_path');
-    expect(reason).not.toContain('/srv/private-tree');
+    expect(reason).not.toContain('acme-internal/private-tree');
+  });
+
+  it('allows the same gh body when the external rules file names no private path', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(bash('gh pr comment 5 --body "see acme-internal/private-tree/notes"'))).toBeNull();
   });
 
   it('denies a Bash interpreter one-liner that names the external rules file', () => {
