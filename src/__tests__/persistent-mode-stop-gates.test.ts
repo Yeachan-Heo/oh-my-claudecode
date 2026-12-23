@@ -399,30 +399,39 @@ describe.each(HOOKS)("Finalize and research gates together in the %s", (_label, 
     git(["init", "-q", "-b", "main"]);
     git(["add", "."]);
     git(["commit", "-q", "-m", "start"]);
-    const runDir = path.join(REPO, ".omc", "research", "runs", RUN_ID);
-    fs.mkdirSync(runDir, { recursive: true });
-    const now = new Date().toISOString();
-    fs.writeFileSync(path.join(runDir, "run.json"), JSON.stringify({ researchSessionID: RUN_ID, title: "Gate", goal: "Gate", dataPath: null, status: "active", createdAt: now, updatedAt: now }));
-    fs.writeFileSync(path.join(runDir, "notebook.ipynb"), JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [] }));
     process.env.OMC_STATE_DIR = STATE_DIR;
     try {
       REPO_ROOT = await resolveOmcStateRoot(REPO);
     } finally {
       delete process.env.OMC_STATE_DIR;
     }
+    // The hook looks for the run under the same state root it computes for REPO (its cwd), which is REPO_ROOT.
+    const runDir = path.join(REPO_ROOT, "research", "runs", RUN_ID);
+    fs.mkdirSync(runDir, { recursive: true });
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(runDir, "run.json"), JSON.stringify({ researchSessionID: RUN_ID, title: "Gate", goal: "Gate", dataPath: null, status: "active", createdAt: now, updatedAt: now }));
+    fs.writeFileSync(path.join(runDir, "notebook.ipynb"), JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [] }));
   });
 
-  // The research gate reads its marker from the session directory of the repository, as the research gate test does.
+  // The hook reads the marker from REPO_ROOT, the state root it computes for REPO under OMC_STATE_DIR.
   function openResearchRun(sid: string): void {
-    const dir = path.join(REPO, ".omc", "state", "sessions", sid);
+    const dir = path.join(REPO_ROOT, "state", "sessions", sid);
     fs.mkdirSync(dir, { recursive: true });
     const now = new Date().toISOString();
     fs.writeFileSync(path.join(dir, "research-gate-state.json"), JSON.stringify({ _meta: { sessionId: sid }, runs: [{ researchSessionID: RUN_ID, updatedAt: now, blocks: 0, progressAtLastBlock: 0 }] }));
   }
 
-  const claimStop = (sid: string) => runStop(hookOf(), sid, { cwd: REPO, last_assistant_message: CLAIM }, { OMC_FINALIZE: "1", OMC_RESEARCH_GATE: "1" });
+  const claimStop = (sid: string, env: Record<string, string> = { OMC_FINALIZE: "1", OMC_RESEARCH_GATE: "1" }) =>
+    runStop(hookOf(), sid, { cwd: REPO, last_assistant_message: CLAIM }, env);
 
   it("blocks on the missing finalize receipts first, while an open research run waits behind it", () => {
+    // Sanity: with the finalize gate unarmed, the same open run is named in the reason, so the run id absent from the reason below means the finalize block came first.
+    const watcher = newSession("both-research-sees-run");
+    openResearchRun(watcher);
+    const seen = claimStop(watcher, { OMC_RESEARCH_GATE: "1" });
+    expect(seen.decision).toBe("block");
+    expect(String(seen.reason)).toContain(RUN_ID);
+
     const sid = newSession("both-finalize-first");
     requireFinalize(REPO_ROOT, sid);
     openResearchRun(sid);
