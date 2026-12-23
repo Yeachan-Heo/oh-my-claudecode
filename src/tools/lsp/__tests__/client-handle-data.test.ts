@@ -4,6 +4,7 @@ import { spawn } from 'child_process';
 // Mock servers module
 vi.mock('../servers.js', () => ({
   commandExists: vi.fn(() => true),
+  commandExistsAsync: vi.fn(async () => true),
 }));
 
 vi.mock('child_process', () => ({

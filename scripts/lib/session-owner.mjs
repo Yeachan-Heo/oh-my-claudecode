@@ -14,8 +14,15 @@ import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { identity } from './cache-occupancy.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 
-/** Limit of one identity probe of a foreign owner. A hook must not wait longer for it. */
-export const SESSION_OWNER_PROBE_MS = 500;
+/**
+ * Limit of one identity probe of a foreign owner, in milliseconds. A hook must not wait longer for it. On Windows the identity
+ * is read through PowerShell, whose cold start often takes longer than 500 ms, so the limit is larger there.
+ */
+export function sessionOwnerProbeMs(platform = process.platform) {
+  return platform === 'win32' ? 3000 : 500;
+}
+
+export const SESSION_OWNER_PROBE_MS = sessionOwnerProbeMs();
 
 const SAFE_SESSION_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const MODES = new Set(['observe', 'enforce']);

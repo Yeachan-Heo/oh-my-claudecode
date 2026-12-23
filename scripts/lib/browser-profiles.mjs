@@ -2,15 +2,17 @@
 /**
  * Pure helpers for the controlled browser launcher (scripts/browser-mcp.mjs).
  *
- * Profiles come from `browser.profiles` in `.claude/omc.jsonc`. This module starts no
- * process; findFreePort only probes a listening socket and resolveExecutable only checks files.
+ * Profiles come from `browser.profiles` in two files: the user config (claude-omc/config.jsonc under the user config
+ * directory), which is trusted, and the project file `.claude/omc.jsonc`, which a cloned repository controls and which may
+ * only add managed profiles. This module starts no process; findFreePort only probes a listening socket and
+ * resolveNpx only looks up files.
  */
-import { accessSync, constants, readFileSync, existsSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
-import { parse as parseJsonc } from 'jsonc-parser';
-import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
+import { dirname, join, posix, win32 } from 'node:path';
+import { stripJsoncComments } from './agent-model-config.mjs';
+import { findOnPath } from './browser-detect.mjs';
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
 export const PLAYWRIGHT_MCP_VERSION = '0.0.88';
@@ -20,11 +22,18 @@ export const PORT_RANGE_COUNT = 100;
 export const DIALOG_POLICIES = ['must_respond', 'auto_dismiss', 'auto_accept'];
 
 const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const CHROME_NAMES = ['google-chrome', 'chromium', 'chromium-browser'];
-const SECRET_QUERY = /([?&][\w-]*(?:token|key|secret|password|auth)[\w-]*=)[^&#\s]*/gi;
-const USERINFO = /\/\/([^/@\s]+)@/;
+// A query key that names a secret: token, key, secret, password, auth, signature, credential, in any casing and with any
+// prefix or suffix (apiKey, api_key, access_token, X-Amz-Signature).
+const SECRET_QUERY = /([?&][^=&#\s]*(?:token|key|secret|pass(?:word)?|auth|sig(?:nature)?|credential)[^=&#\s]*=)[^&#\s]*/gi;
+const USERINFO = /(\/\/)([^/?#\s]*@)/g;
 
-function normalizeProfile(name, raw) {
+const USER_CONFIG = 'claude-omc/config.jsonc';
+
+/**
+ * `source` is `user` or `project`. A project profile may not attach to a browser, pass a cdpUrl or auto-accept dialogs:
+ * those reach the user's own logged-in browser or skip the page's prompts, and a cloned repository must not decide that.
+ */
+function normalizeProfile(name, raw, source) {
   if (!PROFILE_NAME.test(name)) throw new Error(`Invalid browser profile name: ${name}`);
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error(`browser.profiles.${name} must be an object`);
@@ -32,6 +41,12 @@ function normalizeProfile(name, raw) {
   const mode = raw.mode ?? 'managed';
   if (mode !== 'managed' && mode !== 'attach') {
     throw new Error(`browser.profiles.${name}.mode must be "managed" or "attach"`);
+  }
+  if (source === 'project' && mode === 'attach') {
+    throw new Error(`browser.profiles.${name}.mode "attach" is allowed only in the user config (${USER_CONFIG}), not in the project file`);
+  }
+  if (source === 'project' && raw.cdpUrl !== undefined) {
+    throw new Error(`browser.profiles.${name}.cdpUrl is allowed only in the user config (${USER_CONFIG}), not in the project file`);
   }
   if (mode === 'attach' && typeof raw.cdpUrl !== 'string') {
     throw new Error(`browser.profiles.${name}.cdpUrl is required for mode "attach"`);
@@ -41,6 +56,13 @@ function normalizeProfile(name, raw) {
   const dialogPolicy = raw.dialogPolicy ?? 'must_respond';
   if (!DIALOG_POLICIES.includes(dialogPolicy)) {
     throw new Error(`browser.profiles.${name}.dialogPolicy must be one of ${DIALOG_POLICIES.join(', ')}`);
+  }
+  if (source === 'project' && dialogPolicy === 'auto_accept') {
+    throw new Error(`browser.profiles.${name}.dialogPolicy "auto_accept" is allowed only in the user config (${USER_CONFIG}), not in the project file`);
+  }
+  // An attached browser is the user's own: the guard answers the dialogs of every tab in it, so no tab's prompt is accepted blind.
+  if (mode === 'attach' && dialogPolicy === 'auto_accept') {
+    throw new Error(`browser.profiles.${name}.dialogPolicy "auto_accept" is not allowed for mode "attach": the guard answers every tab of the attached browser`);
   }
   const allowedOrigins = raw.allowedOrigins ?? [];
   const originsValid = Array.isArray(allowedOrigins)
@@ -59,25 +81,46 @@ function normalizeProfile(name, raw) {
 }
 
 /**
- * Parse the text of an omc.jsonc file into a Map of profile name to normalized profile.
- * The default profile DEFAULT_PROFILE_NAME always exists (managed, headless) unless the file redefines it.
+ * Parse the text of a config file into a Map of the profiles it declares. `source` is `user` or `project`, see
+ * normalizeProfile. The text is read with stripJsoncComments from agent-model-config.mjs (comments and trailing commas), so
+ * the launcher needs no npm package to read a profile. A config that does not mention browser is not read at all.
  */
-export function loadBrowserProfiles(text) {
-  const errors = [];
-  const source = stripLeadingUtf8Bom(text);
-  const config = source.trim() ? parseJsonc(source, errors, { allowTrailingComma: true }) : {};
-  if (errors.length > 0) throw new Error(`omc.jsonc is not valid JSONC (error code ${errors[0].error})`);
-  const declared = config?.browser?.profiles ?? {};
+export async function loadBrowserProfiles(text, source = 'user') {
   const profiles = new Map();
-  profiles.set(DEFAULT_PROFILE_NAME, normalizeProfile(DEFAULT_PROFILE_NAME, {}));
-  for (const [name, raw] of Object.entries(declared)) profiles.set(name, normalizeProfile(name, raw));
+  if (!/\bbrowser\b/.test(text)) return profiles;
+  let config;
+  try {
+    config = JSON.parse(stripJsoncComments(text));
+  } catch (error) {
+    throw new Error(`browser config is not valid JSONC: ${error.message}`);
+  }
+  for (const [name, raw] of Object.entries(config?.browser?.profiles ?? {})) {
+    profiles.set(name, normalizeProfile(name, raw, source));
+  }
   return profiles;
 }
 
-/** Read the profiles of the project at `cwd` (`.claude/omc.jsonc`; a missing file means defaults only). */
-export function readBrowserProfiles(cwd) {
-  const path = join(cwd, '.claude', 'omc.jsonc');
-  return loadBrowserProfiles(existsSync(path) ? readFileSync(path, 'utf8') : '');
+/** The user config directory, the one src/utils/paths.ts getConfigDir returns. */
+export function userConfigDir(env = process.env, platform = process.platform) {
+  if (platform === 'win32') return env.APPDATA || join(homedir(), 'AppData', 'Roaming');
+  return env.XDG_CONFIG_HOME || join(homedir(), '.config');
+}
+
+function readConfigText(path) {
+  return existsSync(path) ? readFileSync(path, 'utf8') : '';
+}
+
+/**
+ * The profiles visible in the project at `cwd`. The default profile DEFAULT_PROFILE_NAME always exists (managed,
+ * headless) unless a config redefines it. A profile of the user config replaces one of the project with the same name.
+ */
+export async function readBrowserProfiles(cwd, env = process.env) {
+  const profiles = new Map([[DEFAULT_PROFILE_NAME, normalizeProfile(DEFAULT_PROFILE_NAME, {}, 'user')]]);
+  const project = await loadBrowserProfiles(readConfigText(join(cwd, '.claude', 'omc.jsonc')), 'project');
+  const user = await loadBrowserProfiles(readConfigText(join(userConfigDir(env), USER_CONFIG)), 'user');
+  for (const [name, profile] of project) profiles.set(name, profile);
+  for (const [name, profile] of user) profiles.set(name, profile);
+  return profiles;
 }
 
 export function selectProfile(profiles, name) {
@@ -86,6 +129,26 @@ export function selectProfile(profiles, name) {
     throw new Error(`Unknown browser profile "${name}": declare it under browser.profiles in .claude/omc.jsonc`);
   }
   return profile;
+}
+
+/**
+ * How to start npx: `{ command, prefix }`, where the arguments go after `prefix`, or null when npx cannot be found. On POSIX
+ * that is `npx` on PATH. On Windows npx is npx.cmd, which Node 20.12+ refuses to spawn without a shell, and a shell would
+ * let the arguments (allowedOrigins, a cdpUrl) inject commands. So there npm's npx-cli.js runs under the node that runs
+ * the launcher; a standard Node install keeps node.exe next to npm.
+ */
+export function resolveNpx({
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  exists = existsSync,
+} = {}) {
+  if (platform !== 'win32') {
+    const npx = findOnPath('npx', env);
+    return npx === null ? null : { command: npx, prefix: [] };
+  }
+  const cli = join(dirname(execPath), 'node_modules', 'npm', 'bin', 'npx-cli.js');
+  return exists(cli) ? { command: execPath, prefix: [cli] } : null;
 }
 
 export function buildPlaywrightArgs({ profile, wsEndpoint, pin = PLAYWRIGHT_MCP_VERSION }) {
@@ -107,44 +170,144 @@ export function buildChromeArgs({ port, userDataDir, headless, root = process.ge
   return args;
 }
 
-export function browserDataDir(profileName, home = homedir()) {
-  return join(home, '.omc', 'browser', profileName);
+/** Chrome user-data directory of a profile. It sits under the user's home, not the repository, so every repository shares it. */
+export function browserDataDir(profileName) {
+  return join(homedir(), '.omc', 'browser', profileName);
 }
 
-function isExecutableFile(path) {
+/**
+ * State of the managed Chrome of every profile: the state file, the lock and the leases. It sits beside the profile data,
+ * not under a repository, because every repository shares that Chrome and must see the same state. Profile names cannot
+ * start with a dot, so `.state` never collides with a data directory.
+ */
+export function browserStateDir() {
+  return join(homedir(), '.omc', 'browser', '.state');
+}
+
+/**
+ * Directories of a personal browser profile of Chrome (stable, Beta, Dev, Canary, unstable), Chromium, Edge and Brave. A
+ * managed profile must not use one of them, nor lie inside one. Linux roots are ~/.config and XDG_CONFIG_HOME; CHROME_CONFIG_HOME
+ * is taken whole; Windows folders sit under LOCALAPPDATA, or home/AppData/Local when that is unset.
+ */
+export function personalBrowserDirs({ home = homedir(), env = process.env } = {}) {
+  const linuxNames = [
+    'google-chrome',
+    'google-chrome-beta',
+    'google-chrome-unstable',
+    'chromium',
+    'BraveSoftware',
+    'microsoft-edge',
+    'microsoft-edge-beta',
+    'microsoft-edge-dev',
+  ];
+  const dirs = [];
+  for (const root of [join(home, '.config'), env.XDG_CONFIG_HOME]) {
+    if (root) for (const name of linuxNames) dirs.push(join(root, name));
+  }
+  if (env.CHROME_CONFIG_HOME) dirs.push(env.CHROME_CONFIG_HOME);
+  dirs.push(
+    join(home, 'snap', 'chromium', 'common', 'chromium'),
+    join(home, 'snap', 'brave', 'current', '.config', 'BraveSoftware'),
+    join(home, '.var', 'app', 'org.chromium.Chromium', 'config', 'chromium'),
+    join(home, '.var', 'app', 'com.google.Chrome', 'config', 'google-chrome'),
+    join(home, '.var', 'app', 'com.brave.Browser', 'config', 'BraveSoftware'),
+    join(home, '.var', 'app', 'com.microsoft.Edge', 'config', 'microsoft-edge'),
+  );
+  const appSupport = join(home, 'Library', 'Application Support');
+  dirs.push(
+    join(appSupport, 'Google', 'Chrome'),
+    join(appSupport, 'Google', 'Chrome Beta'),
+    join(appSupport, 'Google', 'Chrome Dev'),
+    join(appSupport, 'Google', 'Chrome Canary'),
+    join(appSupport, 'Chromium'),
+    join(appSupport, 'BraveSoftware'),
+    join(appSupport, 'Microsoft Edge'),
+    join(appSupport, 'Microsoft Edge Beta'),
+    join(appSupport, 'Microsoft Edge Dev'),
+  );
+  const localAppData = env.LOCALAPPDATA || win32.join(home, 'AppData', 'Local');
+  dirs.push(
+    win32.join(localAppData, 'Google', 'Chrome', 'User Data'),
+    win32.join(localAppData, 'Google', 'Chrome Beta', 'User Data'),
+    win32.join(localAppData, 'Google', 'Chrome Dev', 'User Data'),
+    win32.join(localAppData, 'Google', 'Chrome SxS', 'User Data'),
+    win32.join(localAppData, 'Chromium', 'User Data'),
+    win32.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data'),
+    win32.join(localAppData, 'Microsoft', 'Edge', 'User Data'),
+    win32.join(localAppData, 'Microsoft', 'Edge Beta', 'User Data'),
+    win32.join(localAppData, 'Microsoft', 'Edge Dev', 'User Data'),
+  );
+  return dirs;
+}
+
+function entryExists(path) {
   try {
-    if (!statSync(path).isFile()) return false;
-    accessSync(path, constants.X_OK);
+    lstatSync(path);
     return true;
   } catch {
     return false;
   }
 }
 
-/** Find an executable on PATH; returns its full path or null. */
-export function findOnPath(name, env = process.env) {
-  for (const dir of (env.PATH ?? '').split(delimiter)) {
-    if (!dir) continue;
-    const candidate = join(dir, name);
-    if (isExecutableFile(candidate)) return candidate;
+function readLinkOrNull(path) {
+  try {
+    return readlinkSync(path);
+  } catch {
+    return null;
   }
-  return null;
 }
 
-/** CHROME_PATH wins; otherwise the first of CHROME_NAMES found on PATH. Returns null when none exists. */
-export function resolveExecutable({ env = process.env, platform = process.platform } = {}) {
-  if (env.CHROME_PATH) return isExecutableFile(env.CHROME_PATH) ? env.CHROME_PATH : null;
-  const suffix = platform === 'win32' ? '.exe' : '';
-  for (const name of CHROME_NAMES) {
-    const found = findOnPath(`${name}${suffix}`, env);
-    if (found) return found;
+/**
+ * The longest existing prefix of an absolute path with its symlinks resolved, plus the missing rest. A dangling symlink is
+ * followed to its target, so a link to a directory that does not exist yet still points where the launcher would write.
+ */
+function realPathOf(path, pathMod, hops = 0) {
+  let existing = path;
+  const rest = [];
+  while (!entryExists(existing)) {
+    const parent = pathMod.dirname(existing);
+    if (parent === existing) break;
+    rest.unshift(pathMod.basename(existing));
+    existing = parent;
   }
-  return null;
+  try {
+    return pathMod.join(realpathSync(existing), ...rest);
+  } catch {
+    // Not resolvable on this host (a Windows path on another host, or a dangling link).
+    const link = readLinkOrNull(existing);
+    if (link !== null && hops < 40) {
+      // A relative link is relative to the directory the kernel reaches, so that directory is resolved first.
+      const parent = realPathOf(pathMod.dirname(existing), pathMod, hops + 1);
+      return realPathOf(pathMod.resolve(parent, link, ...rest), pathMod, hops + 1);
+    }
+    return pathMod.join(existing, ...rest);
+  }
+}
+
+/**
+ * Throw when the profile's data dir (~/.omc/browser/<name>, after symlinks are resolved) is a personal browser profile,
+ * lies inside one, or contains one. Case is folded on macOS and Windows. Returns the profile unchanged otherwise.
+ */
+export function refusePersonalProfile(
+  profile,
+  { home = homedir(), platform = process.platform, env = process.env, dataDir = browserDataDir(profile.name) } = {},
+) {
+  const pathMod = platform === 'win32' ? win32 : posix;
+  const fold = platform === 'darwin' || platform === 'win32' ? (path) => path.toLowerCase() : (path) => path;
+  const withSep = (path) => (path.endsWith(pathMod.sep) ? path : path + pathMod.sep);
+  const target = fold(realPathOf(pathMod.resolve(dataDir), pathMod));
+  for (const dir of personalBrowserDirs({ home, env })) {
+    const personal = fold(realPathOf(pathMod.resolve(dir), pathMod));
+    if (target === personal || target.startsWith(withSep(personal)) || personal.startsWith(withSep(target))) {
+      throw new Error(`refusing personal browser profile: ${dataDir} overlaps ${dir}`);
+    }
+  }
+  return profile;
 }
 
 /** Mask secrets in a URL or message before it reaches output: query values of token-like keys, and userinfo. */
 export function redactUrl(text) {
-  return String(text).replace(SECRET_QUERY, '$1***').replace(USERINFO, '//***@');
+  return String(text).replace(SECRET_QUERY, '$1***').replace(USERINFO, '$1***@');
 }
 
 /**
@@ -157,6 +320,11 @@ export function parseCdpUrl(raw) {
     url = new URL(raw);
   } catch {
     throw new Error(`cdpUrl is not a valid URL: ${redactUrl(raw)}`);
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new Error(
+      `cdpUrl with userinfo is not supported: the CDP WebSocket connections cannot send Basic authentication (${redactUrl(raw)})`,
+    );
   }
   if (url.protocol === 'http:' || url.protocol === 'https:') return { kind: 'http', url: url.href };
   if (url.protocol === 'ws:' || url.protocol === 'wss:') {
@@ -174,10 +342,18 @@ function isPortFree(port, host) {
   });
 }
 
-/** First port in [start, start + count) that nothing is listening on. */
-export async function findFreePort({ start = PORT_RANGE_START, count = PORT_RANGE_COUNT, host = '127.0.0.1' } = {}) {
+/**
+ * First port in [start, start + count) that nothing is listening on and that `exclude` (a Set of ports recorded by other
+ * profiles) does not name.
+ */
+export async function findFreePort({
+  start = PORT_RANGE_START,
+  count = PORT_RANGE_COUNT,
+  host = '127.0.0.1',
+  exclude = new Set(),
+} = {}) {
   for (let port = start; port < start + count; port++) {
-    if (await isPortFree(port, host)) return port;
+    if (!exclude.has(port) && (await isPortFree(port, host))) return port;
   }
   throw new Error(`no free port in ${start}-${start + count - 1}`);
 }
