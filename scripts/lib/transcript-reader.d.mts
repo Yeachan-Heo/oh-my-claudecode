@@ -8,6 +8,9 @@ export interface TranscriptEntry {
   tool: string | null;
   toolUseId: string | null;
   target: string | null;
+  targetKey: string | null;
+  // Set on tool_result entries only.
+  isError?: boolean;
   text: string | null;
   chars: number;
   usage: Record<string, unknown> | null;

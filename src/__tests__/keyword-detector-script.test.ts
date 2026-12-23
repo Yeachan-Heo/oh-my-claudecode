@@ -512,6 +512,55 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
     expect(context).not.toContain('[MAGIC KEYWORD: RALPLAN]');
   });
 
+  /** An approved ralplan follow-up project: a completed ralplan state, the PRD and test spec, and a launch hint. Plus two document files, so the knowledge note can decide. */
+  function approvedFollowupProject(prefix: string, sessionId: string, launchHint: string): string {
+    const cwd = mkdtempSync(join(tmpdir(), prefix));
+    mkdirSync(join(cwd, '.omc', 'state', 'sessions', sessionId), { recursive: true });
+    mkdirSync(join(cwd, '.omx', 'plans'), { recursive: true });
+    mkdirSync(join(cwd, 'notes'));
+    writeFileSync(join(cwd, 'notes', 'a.md'), '');
+    writeFileSync(join(cwd, 'notes', 'b.docx'), '');
+    writeFileSync(
+      join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralplan-state.json'),
+      JSON.stringify({ active: false, session_id: sessionId, current_phase: 'complete', completed_at: new Date().toISOString() }, null, 2),
+    );
+    writeFileSync(
+      join(cwd, '.omx', 'plans', 'prd-capture-page-ui-draft.md'),
+      ['# PRD', '', '## Acceptance criteria', '- done', '', '## Requirement coverage map', '- req -> impl', '', launchHint, ''].join('\n'),
+    );
+    writeFileSync(
+      join(cwd, '.omx', 'plans', 'test-spec-capture-page-ui-draft.md'),
+      ['# Test Spec', '', '## Unit coverage', '- unit', '', '## Verification mapping', '- verify', ''].join('\n'),
+    );
+    return cwd;
+  }
+
+  it('gives the knowledge note on the approved Team follow-up only with OMC_KNOWLEDGE_MODE=1', () => {
+    const hint = 'omx team ".omx/plans/ralplan-capture-page-ui-draft-v7.md"';
+    const on = runKeywordDetector('team', approvedFollowupProject('keyword-detector-team-note-on-', 'session-km-team-on', hint), 'session-km-team-on', { OMC_KNOWLEDGE_MODE: '1' });
+    const onContext = on.hookSpecificOutput?.additionalContext ?? '';
+    expect(onContext).toContain('[OMC WORK CONTEXT: knowledge]');
+    expect(onContext).toContain('TEAM');
+
+    const off = runKeywordDetector('team', approvedFollowupProject('keyword-detector-team-note-off-', 'session-km-team-off', hint), 'session-km-team-off', { OMC_KNOWLEDGE_MODE: '' });
+    const offContext = off.hookSpecificOutput?.additionalContext ?? '';
+    expect(offContext).not.toContain('[OMC WORK CONTEXT');
+    expect(offContext).toContain('TEAM');
+  });
+
+  it('gives the knowledge note on the approved Ralph follow-up only with OMC_KNOWLEDGE_MODE=1', () => {
+    const hint = 'omx ralph ".omx/plans/ralplan-capture-page-ui-draft-v7.md"';
+    const on = runKeywordDetector('ralph', approvedFollowupProject('keyword-detector-ralph-note-on-', 'session-km-ralph-on', hint), 'session-km-ralph-on', { OMC_KNOWLEDGE_MODE: '1' });
+    const onContext = on.hookSpecificOutput?.additionalContext ?? '';
+    expect(onContext).toContain('[OMC WORK CONTEXT: knowledge]');
+    expect(onContext).not.toContain('[MAGIC KEYWORD: RALPLAN]');
+
+    const off = runKeywordDetector('ralph', approvedFollowupProject('keyword-detector-ralph-note-off-', 'session-km-ralph-off', hint), 'session-km-ralph-off', { OMC_KNOWLEDGE_MODE: '' });
+    const offContext = off.hookSpecificOutput?.additionalContext ?? '';
+    expect(offContext).not.toContain('[OMC WORK CONTEXT');
+    expect(offContext).not.toContain('[MAGIC KEYWORD: RALPLAN]');
+  });
+
   it('does not launch execution follow-up while ralplan is still active after compact continuation', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-ralplan-compact-readonly-'));
     const sessionId = 'session-3122-compact-active';
