@@ -9,7 +9,7 @@ import { publishArtifact } from '../tools/artifact/core.js';
 import { telegramTools } from '../tools/telegram-tools.js';
 
 const SESSION = 'session-off-record-tools';
-const hindsight = { baseUrl: 'https://hindsight.example', bank: 'bank', timeoutMs: 1_000 };
+const hindsight = { baseUrl: 'https://hindsight.example', apiKey: undefined, bank: 'bank', timeoutMs: 1_000 };
 
 describe('sends of model tools in an off-record session', () => {
   let dir: string;
