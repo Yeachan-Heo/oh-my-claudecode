@@ -22,7 +22,8 @@ vi.mock('../worker.js', async () => {
   const actual = await vi.importActual<typeof import('../worker.js')>('../worker.js');
   return { ...actual, spawnSessionEndWorker: observed.spawnSessionEndWorker };
 });
-vi.mock('../../../platform/process-utils.js', () => ({
+vi.mock('../../../platform/process-utils.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../platform/process-utils.js')>()),
   getProcessStartIdentity: vi.fn(async () => 'test-process-start'),
   isProcessIdentityLive: vi.fn(async () => 'dead' as const),
 }));
