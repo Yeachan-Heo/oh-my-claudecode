@@ -15,8 +15,8 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { createRequire } from 'module';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
-import { privatePathMask } from './lib/jev-private-paths.mjs';
-import { downscaledReadInput } from './lib/png-resize.mjs';
+import { privatePathEntries, privatePathMask } from './lib/jev-private-paths.mjs';
+import { downscaledReadInput, isDownscaleCandidate } from './lib/png-resize.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
 import { PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf, patchWriterRoot } from './lib/patch-targets.mjs';
 import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
@@ -2866,14 +2866,15 @@ ${hookOutput.additionalContext}`
   return merged;
 }
 
-// The real path of `path`; for a path that does not exist yet, the real path of its nearest existing ancestor with the rest appended.
+// The real path of `path` as realpathSync.native spells it: the plain realpathSync keeps an 8.3 short name on Windows (RUNNER~1), where git and os.tmpdir() may give the long one, so the paths compared must come from the native call. For a path that does not exist yet (ENOENT, or ENOTDIR when a parent is a file), the real path of its nearest existing ancestor with the rest appended. Any other error gives null, and the caller makes no copy.
 function realpathOfNearest(path) {
   const rest = [];
   let current = resolve(path);
   for (;;) {
     try {
-      return join(realpathSync(current), ...rest);
-    } catch {
+      return join(realpathSync.native(current), ...rest);
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') return null;
       const parent = dirname(current);
       if (parent === current) return resolve(path);
       rest.unshift(basename(current));
@@ -2890,8 +2891,8 @@ function isWithin(path, root) {
 
 // Image downscale (OMC_IMAGE_DOWNSCALE=1, lib/png-resize.mjs): a full Read of a PNG above OMC_IMAGE_MAX_PX reads a copy of it. No copy is made when the
 // file, its real path or the copies directory lies outside the project (CLAUDE_PROJECT_DIR, else the working directory), in auto mode (an input changed
-// without a decision may be rejected there, as the Bash rewrite is also skipped), when a Read rule (deny or ask) sits in a settings file of this project or of the user (any such rule switches the function off for every read), when an organization policy source of the host exists (its policy is not read, so the presence alone counts: the managed settings files, the server-managed cache and the hybrid settings state of the config directory, the macOS managed preferences plists; on Windows and in WSL the function is always off), when the file or its real path is a private
-// path of OMC_JEV_COMPACT_PRIVATE_PATHS, or when a settings file cannot be read. The note names the original and both sizes.
+// without a decision may be rejected there, as the Bash rewrite is also skipped), when a Read rule (deny or ask) sits in a settings file of this project or of the user (any such rule switches the function off for every read), when an organization policy source of the host exists (its policy is not read, so the presence alone counts: the managed settings files, the server-managed cache and the hybrid settings state of the config directory, the macOS managed preferences plists; on Windows the `Settings` value under `HKLM` or `HKCU` `SOFTWARE\Policies\ClaudeCode` counts as well, and a Windows managed settings file counts like the file of the system; in WSL the function is always off), when the file or its real path is a private
+// path of OMC_JEV_COMPACT_PRIVATE_PATHS, when a settings file cannot be read, or when a path cannot be resolved (other than a missing one). The note names the original and both sizes.
 function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMode) {
   if (process.env.OMC_IMAGE_DOWNSCALE !== '1' || toolName !== 'Read' || typeof toolInput.file_path !== 'string' || !stateDir) return null;
   if (permissionMode === 'auto') return null;
@@ -2900,9 +2901,20 @@ function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMo
   const original = resolve(cwd, toolInput.file_path);
   const realOriginal = realpathOfNearest(original);
   const realProject = realpathOfNearest(projectDir);
-  if (!isWithin(realOriginal, realProject) || !isWithin(realpathOfNearest(join(stateDir, 'images')), realProject)) return null;
+  const realImages = realpathOfNearest(join(stateDir, 'images'));
+  if (!realOriginal || !realProject || !realImages || !isWithin(realOriginal, realProject) || !isWithin(realImages, realProject)) return null;
+  // A private path is matched as the user wrote it (a short 8.3 name stays short); its real path is matched after the candidate check, below.
   const hidePaths = privatePathMask(process.env);
   if (hidePaths && (hidePaths(original) !== original || hidePaths(realOriginal) !== realOriginal)) return null;
+  // The policy check (a registry read on Windows) runs only for a PNG whose header is above the bound (isDownscaleCandidate): every other Read stops here.
+  // That test reads no pixels, so an interlaced, 16-bit or tRNS PNG above the bound still gets the check, and then no copy.
+  if (!isDownscaleCandidate({ toolName, toolInput: { ...toolInput, file_path: original }, cwd })) return null;
+  // An absolute private entry also counts as its real path, the spelling realpathOfNearest gives (a link, or a short 8.3 name on Windows). Only a candidate
+  // pays for these realpaths, and only the entries privatePathMask reads (the first 200) are resolved.
+  const realEntries = privatePathEntries(process.env).filter((entry) => isAbsolute(entry)).map((entry) => realpathOfNearest(entry));
+  if (realEntries.includes(null)) return null;
+  const hideRealPaths = privatePathMask({ OMC_JEV_COMPACT_PRIVATE_PATHS: realEntries.join(',') });
+  if (hideRealPaths && (hideRealPaths(original) !== original || hideRealPaths(realOriginal) !== realOriginal)) return null;
   try {
     const settings = createRequire(import.meta.url)('./provider/lib/settings.cjs');
     if (settings.orgPolicyPresent(getClaudeConfigDir())) return null;
