@@ -7,6 +7,12 @@
 
 set -uo pipefail
 
+# The result must not depend on this machine: no global or system git config, no OMC_PSM_* switch and no
+# PSM_SKIP_PERMISSIONS from the environment; the commit identity is given here.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+while IFS= read -r var; do unset "$var"; done < <(compgen -e | grep -E '^(OMC_PSM_|PSM_SKIP_PERMISSIONS$)' || true)
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PSM_SH="${SCRIPT_DIR}/../psm.sh"
 
@@ -55,8 +61,8 @@ branch_exists() {
 }
 
 # Builds origin with main and a PR head (refs/pull/1/head) that adds pr.txt, and a clone of it at <case>/local.
-# With the argument "hook" the PR head also holds .husky/post-checkout, which touches <case>/hook-ran, and the clone sets
-# core.hooksPath to the relative .husky, as husky does.
+# With the argument "hook" the PR head also holds .husky/post-index-change and .husky/pre-commit, which touch
+# <case>/hook-ran-<name>, and the clone sets core.hooksPath to the relative .husky, as husky does.
 make_pr_repo() {
     local case_dir="$1" hook="${2:-}"
     local origin="${case_dir}/origin.git"
@@ -73,9 +79,11 @@ make_pr_repo() {
     git -C "$seed" add pr.txt
     if [[ "$hook" == hook ]]; then
         mkdir -p "${seed}/.husky"
-        printf '#!/bin/sh\ntouch "%s"\n' "${case_dir}/hook-ran" > "${seed}/.husky/post-checkout"
-        chmod +x "${seed}/.husky/post-checkout"
-        git -C "$seed" add .husky/post-checkout
+        for name in post-index-change pre-commit; do
+            printf '#!/bin/sh\ntouch "%s"\n' "${case_dir}/hook-ran-${name}" > "${seed}/.husky/${name}"
+            chmod +x "${seed}/.husky/${name}"
+        done
+        git -C "$seed" add .husky
     fi
     git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m pr
     git -C "$seed" push -q "$origin" HEAD:refs/pull/1/head
@@ -123,13 +131,15 @@ EOF
     chmod +x "$1/bin/gh"
 }
 
-# Writes the tmux stub into <case>/bin: the pane shows Claude's prompt at once; new-session and send-keys are logged to <case>/tmux.log.
+# Writes the tmux stub into <case>/bin: the pane shows Claude's prompt at once; new-session and send-keys are logged to
+# <case>/tmux.log, and has-session answers yes once new-session has run (<case>/tmux.session).
 make_tmux_stub() {
     cat > "$1/bin/tmux" << 'EOF'
 #!/usr/bin/env bash
 case "$1" in
     capture-pane) echo ">" ;;
-    new-session) echo "new-session $*" >> "${PSM_TEST_CASE}/tmux.log" ;;
+    has-session) [[ -e "${PSM_TEST_CASE}/tmux.session" ]]; exit ;;
+    new-session) echo "new-session $*" >> "${PSM_TEST_CASE}/tmux.log"; touch "${PSM_TEST_CASE}/tmux.session" ;;
     send-keys) echo "send-keys $*" >> "${PSM_TEST_CASE}/tmux.log" ;;
 esac
 exit 0
@@ -196,6 +206,8 @@ run_block() {
 # Creates the worktree that step 4 would have made, with its session metadata, for the steps that run after it.
 make_worktree_with_metadata() {
     mkdir -p "$1/home/.psm/worktrees/demo/pr-1"
+    # Step 7 has started the tmux session before step 8 runs, so the session exists for step 8.
+    touch "$1/tmux.session"
     echo '{}' > "$1/home/.psm/worktrees/demo/pr-1/.psm-session.json"
 }
 
@@ -213,7 +225,8 @@ for marker in psm-review-context psm-review-tmux psm-review-send; do
     assert_contains "${marker} block calls psm_review_skill_guard" "psm_review_skill_guard" "$(extract_skill_block "$marker")"
 done
 skill_text="$(cat "${SCRIPT_DIR}/../SKILL.md")"
-assert_contains "step 2 tells the reader to run psm.sh review under the switch" 'bash psm.sh review <ref>' "$skill_text"
+assert_contains "step 2 gives the psm.sh review call with the no_claude and no_tmux flags" 'bash "<skill directory>/psm.sh" review "<ref>" <no_claude> <no_tmux>' "$skill_text"
+assert_contains "step 2 names the extensions.worktreeConfig change for the review worktree hooks" 'extensions.worktreeConfig' "$skill_text"
 
 echo ""
 echo "=== SKILL.md review steps 4, 7 and 8 refuse with the switch set ==="
@@ -293,13 +306,13 @@ done
 
 echo ""
 echo ""
-echo "=== relative core.hooksPath: the PR's hooks run only with the switch unset, empty or off ==="
+echo "=== review worktree hooks: none run with the switch set; the PR's hooks run as before otherwise ==="
 
-for mode in unset "" off required auto; do
+for mode in unset "" off required auto requierd; do
     label="$mode"
     [[ -n "$mode" ]] || label=empty
-    want=no
-    if [[ "$mode" == unset || "$mode" == "" || "$mode" == off ]]; then want=yes; fi
+    want=yes
+    if [[ "$mode" != unset && -n "$mode" && "$mode" != off ]]; then want=no; fi
 
     case_dir="$(new_case "hook-${label}")"
     make_pr_repo "$case_dir" hook
@@ -316,9 +329,88 @@ for mode in unset "" off required auto; do
         psm_init >/dev/null
         psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
     ) > "${case_dir}/out" 2>&1 || rc=$?
+
+    wt="${case_dir}/home/.psm/worktrees/demo/pr-1"
+    hook_index="${case_dir}/hook-ran-post-index-change"
+    hook_commit="${case_dir}/hook-ran-pre-commit"
     assert_equals "hook, switch ${label}: the worktree is created" "0" "$rc"
-    assert_equals "hook, switch ${label}: the checkout is there" "yes" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1/pr.txt")"
-    assert_equals "hook, switch ${label}: the PR's post-checkout hook runs: ${want}" "$want" "$(exists "${case_dir}/hook-ran")"
+    assert_equals "hook, switch ${label}: the checkout is there" "yes" "$(exists "${wt}/pr.txt")"
+    if [[ "$want" == no ]]; then
+        assert_equals "hook, switch ${label}: no hook runs when the worktree is created" "no" "$(exists "$hook_index")"
+    fi
+    rm -f "$hook_index" "$hook_commit"
+
+    touch "${wt}/touched.txt"
+    git -C "$wt" status >/dev/null 2>&1
+    assert_equals "hook, switch ${label}: post-index-change runs on git status: ${want}" "$want" "$(exists "$hook_index")"
+
+    commit_rc=0
+    git -C "$wt" commit -q --allow-empty -m "review probe" >/dev/null 2>&1 || commit_rc=$?
+    assert_equals "hook, switch ${label}: the commit succeeds" "0" "$commit_rc"
+    assert_equals "hook, switch ${label}: pre-commit runs on git commit: ${want}" "$want" "$(exists "$hook_commit")"
+    assert_equals "hook, switch ${label}: the clone keeps its core.hooksPath" ".husky" "$(git -C "${case_dir}/local" config core.hooksPath)"
+    if [[ "$want" == no ]]; then
+        assert_equals "hook, switch ${label}: the clone turns on extensions.worktreeConfig" "yes" "$(git -C "${case_dir}/local" config --get extensions.worktreeConfig >/dev/null 2>&1 && echo yes || echo no)"
+        assert_equals "hook, switch ${label}: the worktree has core.hooksPath=/dev/null" "/dev/null" "$(git -C "$wt" config --worktree --get core.hooksPath)"
+    else
+        assert_equals "hook, switch ${label}: extensions.worktreeConfig stays unset" "no" "$(git -C "${case_dir}/local" config --get extensions.worktreeConfig >/dev/null 2>&1 && echo yes || echo no)"
+    fi
+done
+
+echo ""
+echo "=== review refused for a clone whose config would change under extensions.worktreeConfig ==="
+
+for key in core.bare core.worktree; do
+    case_dir="$(new_case "refuse-${key//./-}")"
+    make_pr_repo "$case_dir"
+    if [[ "$key" == core.bare ]]; then value=true; else value="${case_dir}/elsewhere"; fi
+    git -C "${case_dir}/local" config "$key" "$value"
+    rc=0
+    out="$(
+        export HOME="${case_dir}/home" OMC_PSM_REVIEW_SANDBOX=required
+        source "${SCRIPT_DIR}/../lib/config.sh"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_init >/dev/null
+        psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1 2>/dev/null
+    )" || rc=$?
+    assert_equals "refuse ${key}: the worktree function fails" "1" "$rc"
+    assert_contains "refuse ${key}: the result is an error record" "error|review refused" "$out"
+    assert_equals "refuse ${key}: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+    assert_equals "refuse ${key}: no PR branch is left in the clone" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
+done
+
+echo ""
+echo "=== psm.sh review: #1 from the clone reads example/demo; no_claude decides whether claude is sent ==="
+
+case_dir="$(new_case "ref-from-clone")"
+setup_case "$case_dir" true
+write_projects "$case_dir"
+git -C "${case_dir}/local" remote set-url origin https://github.com/example/demo.git
+rc=0
+(
+    cd "${case_dir}/local" || exit 1
+    HOME="${case_dir}/home" OMC_PSM_REVIEW_SANDBOX=required PATH="${case_dir}/bin:${PATH}" PSM_TEST_CASE="$case_dir" \
+        bash "$PSM_SH" review '#1' > "${case_dir}/out" 2>&1
+) || rc=$?
+assert_equals "#1 from the clone: refused with exit 4 (external PR, required)" "4" "$rc"
+assert_contains "#1 from the clone: gh is asked for example/demo" "--repo example/demo" "$(cat "${case_dir}/gh.log" 2>/dev/null || true)"
+
+for no_claude in true false; do
+    case_dir="$(new_case "no-claude-${no_claude}")"
+    setup_case "$case_dir" false
+    write_projects "$case_dir"
+    rc=0
+    HOME="${case_dir}/home" OMC_PSM_REVIEW_SANDBOX=off PATH="${case_dir}/bin:${PATH}" PSM_TEST_CASE="$case_dir" \
+        bash "$PSM_SH" review demo#1 "$no_claude" false > "${case_dir}/out" 2>&1 || rc=$?
+    tmux_log="$(cat "${case_dir}/tmux.log" 2>/dev/null || true)"
+    assert_contains "no_claude ${no_claude}: the tmux session is created" "new-session" "$tmux_log"
+    if [[ "$no_claude" == true ]]; then
+        assert_equals "no_claude true: psm.sh exits 0" "0" "$rc"
+        assert_equals "no_claude true: no command is sent to the pane" "no" "$(printf '%s' "$tmux_log" | grep -qF send-keys && echo yes || echo no)"
+        assert_equals "no_claude true: claude is not started" "no" "$(exists "${case_dir}/claude.log")"
+    else
+        assert_contains "no_claude false: the claude command is sent to the pane" "send-keys" "$tmux_log"
+    fi
 done
 
 echo ""
