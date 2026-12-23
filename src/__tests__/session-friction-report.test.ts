@@ -722,6 +722,14 @@ describe('session friction report', () => {
       expect(on.sessions[0].hygiene).toBeDefined();
     });
 
+    it('declares in the privacy block that the report quotes commands when hygiene is on', async () => {
+      writeTranscript([lineOf(userEntry, 100)]);
+
+      const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, sessionId, hygiene: true });
+      expect(report.privacy.rawContentIncluded).toBe(true);
+      expect(report.privacy.summary).toContain('repeated-action labels quote the start of tool commands');
+    });
+
     it('prints a Hygiene line for each session in the text report', async () => {
       writeTranscript([lineOf(hook, 100), lineOf(userEntry, 100)]);
 

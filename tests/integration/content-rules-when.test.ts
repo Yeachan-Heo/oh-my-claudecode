@@ -33,6 +33,7 @@ let endpoint = '';
 let judgeStatus = 200;
 let judgeAnswers: Record<string, unknown> = {};
 let judgeRequests: string[] = [];
+let judgeDelayMs = 0;
 
 beforeAll(async () => {
   tmp = mkdtempSync(join(tmpdir(), 'content-rules-when-'));
@@ -46,7 +47,7 @@ beforeAll(async () => {
   server = createServer((req, res) => {
     void collectBody(req).then((body) => {
       judgeRequests.push(body);
-      answerJudge(res);
+      setTimeout(() => answerJudge(res), judgeDelayMs);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -93,6 +94,7 @@ function resetRules(): void {
   judgeStatus = 200;
   judgeAnswers = {};
   judgeRequests = [];
+  judgeDelayMs = 0;
 }
 
 function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
@@ -237,6 +239,77 @@ describe('content rules, call conditions (when) on tool output', () => {
     expect(await postAdditionalContext('ls', CLEAN_OUTPUT)).not.toContain('Only with a readable transcript.');
   });
 
+  it('a subagent without its own transcript does not read the main transcript for intent', async () => {
+    writeRule('.omc/rules/subagent-missing.md', ['on: tool-output', 'when: { intent: "login" }'].join('\n'), 'Subagent login rule.');
+    const main = writeTranscript('subagent-missing-main.jsonl', [userText('Please fix the login bug'), assistantBash('a', 'ls')]);
+    expect(await postAdditionalContext('ls', CLEAN_OUTPUT, {}, { transcript_path: main, agent_id: 'no-file-agent' })).not.toContain('Subagent login rule.');
+  });
+
+  it('a subagent reads the intent from its own transcript', async () => {
+    writeRule('.omc/rules/subagent-own.md', ['on: tool-output', 'when: { intent: "login" }'].join('\n'), 'Subagent own rule.');
+    const main = writeTranscript('subagent-own-main.jsonl', [userText('Refactor the parser'), assistantBash('a', 'ls')]);
+    const own = join(tmp, SESSION, 'subagents', 'agent-own-agent.jsonl');
+    mkdirSync(dirname(own), { recursive: true });
+    writeFileSync(own, [userText('Please fix the login bug'), assistantBash('b', 'ls')].map((line) => JSON.stringify(line)).join('\n') + '\n');
+    expect(await postAdditionalContext('ls', CLEAN_OUTPUT, {}, { transcript_path: main, agent_id: 'own-agent' })).toContain('Subagent own rule.');
+  });
+
+  it('a transcript tail cut before any user message or tool call leaves recent_calls unsatisfied', async () => {
+    writeRule('.omc/rules/cut-tail.md', ['on: tool-output', 'when: { recent_calls: { count: "0", match: "npm test" } }'].join('\n'), 'Cut tail rule.');
+    const path = join(tmp, 'cut-tail.jsonl');
+    const line = JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:00.000Z', message: { role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(1000) }] } });
+    writeFileSync(path, `${line}\n`.repeat(4000));
+    expect(await postAdditionalContext('ls', CLEAN_OUTPUT, {}, { transcript_path: path })).not.toContain('Cut tail rule.');
+  });
+
+  it('a cut tail with only tool calls still decides recent_calls, so a deny rule on them denies', async () => {
+    resetRules();
+    writeRule('.omc/rules/cut-calls.md', ['action: deny', 'on: tool-input', 'tools: Bash', 'when: { recent_calls: { count: ">=1", match: "npm test" } }'].join('\n'), 'Denied after npm test.');
+    const path = join(tmp, 'cut-calls.jsonl');
+    writeFileSync(path, `${JSON.stringify(assistantBash('a', 'npm test'))}\n`.repeat(13000));
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, transcript_path: path }));
+    expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it('a cut tail with only a user message still decides intent, so a deny rule on it denies', async () => {
+    resetRules();
+    writeRule('.omc/rules/cut-user.md', ['action: deny', 'on: tool-input', 'tools: Bash', 'when: { intent: "login" }'].join('\n'), 'Denied by intent of a cut tail.');
+    const path = join(tmp, 'cut-user.jsonl');
+    const filler = `${JSON.stringify(userText('x'.repeat(1000)))}\n`;
+    writeFileSync(path, filler.repeat(2200) + `${JSON.stringify(userText('Please fix the login bug'))}\n`);
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, transcript_path: path }));
+    expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it('a PreToolUse subagent without its own transcript reads no intent from the main transcript', async () => {
+    resetRules();
+    writeRule('.omc/rules/pre-subagent-intent.md', ['action: deny', 'on: tool-input', 'tools: Bash', 'when: { intent: "login" }'].join('\n'), 'Denied by subagent intent.');
+    const main = writeTranscript('pre-subagent-main.jsonl', [userText('Please fix the login bug'), assistantBash('a', 'ls')]);
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, transcript_path: main, agent_id: 'pre-no-file-agent' }));
+    expect(out.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('a PreToolUse deny whose when does not hold does not refuse a call whose text was cut', async () => {
+    resetRules();
+    writeRule('.omc/rules/deny-migrations.md', ['action: deny', 'on: tool-input', 'tools: Write', 'condition: "DROP TABLE"', 'when: { path: "migrations/**" }'].join('\n'), 'Denied for migrations.');
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(projectDir, 'docs', 'x.md'), content: 'x'.repeat(70 * 1024) } }));
+    expect(out.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('a PreToolUse deny whose when holds refuses a call whose text was cut', async () => {
+    resetRules();
+    writeRule('.omc/rules/deny-migrations-cut.md', ['action: deny', 'on: tool-input', 'tools: Write', 'condition: "DROP TABLE"', 'when: { path: "migrations/**" }'].join('\n'), 'Denied for migrations.');
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(projectDir, 'migrations', 'x.sql'), content: 'x'.repeat(70 * 1024) } }));
+    expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it('reads intent for a PreToolUse deny from the transcript of the main session', async () => {
+    writeRule('.omc/rules/pre-intent.md', ['action: deny', 'on: tool-input', 'tools: Bash', 'when: { intent: "login" }'].join('\n'), 'Denied by intent.');
+    const transcript = writeTranscript('pre-intent.jsonl', [userText('Please fix the login bug'), assistantBash('a', 'ls')]);
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, transcript_path: transcript }));
+    expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
   it('checks the tool, command and bytes keys of a Bash call', async () => {
     writeRule('.omc/rules/by-command.md', ['on: tool-output', 'when: { tool: "Bash", command: "^npm (test|run)", bytes: ">20" }'].join('\n'), 'Command matched.');
     expect(await postAdditionalContext('npm run build', CLEAN_OUTPUT)).toContain('Command matched.');
@@ -293,6 +366,19 @@ describe('content rules, call conditions (when) on tool output', () => {
     rmSync(join(goalsDir, 'goals.json'));
     expect(await postAdditionalContext('ls', CLEAN_OUTPUT, { OMC_STATE_DIR: undefined })).not.toContain('The active goal is the parser.');
   });
+
+  it('sends the intent of the last user message to a judge rule whose when has no intent key', async () => {
+    writeRule('.omc/rules/intent-judge.md', [
+      'on: tool-output',
+      'classifier.risky: { type: noul, question: "Is this risky?" }',
+      'when: { "noul.risky": ">=0.7" }',
+    ].join('\n'), 'Judge rule with intent.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const transcript = writeTranscript('judge-intent.jsonl', [userText('Please fix the login bug'), assistantBash('a', 'ls')]);
+    const context = await postAdditionalContext('ls', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint }, { transcript_path: transcript });
+    expect(context).toContain('Judge rule with intent.');
+    expect(judgeRequests.join('\n')).toContain('Please fix the login bug');
+  }, 60000);
 
   it('logs an invalid when value as invalid-when and never fires the rule', async () => {
     writeRule('.omc/rules/bad-when.md', ['on: tool-output', 'when: { lines: "many" }'].join('\n'), 'Never shown.');
@@ -363,6 +449,24 @@ describe('content rules, judges (classifier) on tool output', () => {
     expect(await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint })).not.toContain('Score rule.');
   }, 60000);
 
+  it('logs judge-error and does not fire when an answer is below the minimum confidence', async () => {
+    writeRule('.omc/rules/risky.md', RISKY_RULE, 'Confirm the target before touching production.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.2 } };
+    const context = await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint });
+    expect(context).not.toContain('Confirm the target before touching production.');
+    expect(contentRows().some((row) => row.reason === 'judge-error' && row.detail === 'low-confidence')).toBe(true);
+  }, 60000);
+
+  it('logs judge-error with detail timeout when the answer comes after the judge budget', async () => {
+    writeRule('.omc/rules/risky.md', RISKY_RULE, 'Confirm the target before touching production.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    judgeDelayMs = 2600;
+    const context = await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint, OMC_JEV_TIMEOUT_MS: '10000' });
+    expect(judgeRequests).toHaveLength(1);
+    expect(context).not.toContain('Confirm the target before touching production.');
+    expect(contentRows().some((row) => row.reason === 'judge-error' && row.detail === 'timeout')).toBe(true);
+  }, 60000);
+
   it('fires on a choice answer that names the listed choice, and not on another', async () => {
     const rule = ['on: tool-output', 'classifier.c: { type: choice, question: "Which area?", choices: [prod, test] }', 'when: { "class.c": "prod" }'].join('\n');
     writeRule('.omc/rules/choice.md', rule, 'Choice rule.');
@@ -382,6 +486,34 @@ describe('content rules, judges (classifier) on tool output', () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     expect(judgeRequests.some((body) => body.includes(QUESTION))).toBe(true);
+  }, 60000);
+
+  it('asks one judge per hook call: a second judge rule waits for no answer once the first one has waited', async () => {
+    writeRule('.omc/rules/a-risky.md', RISKY_RULE, 'Risky rule text.');
+    writeRule('.omc/rules/b-other.md', [
+      'on: tool-output',
+      'classifier.other: { type: noul, question: "Is this a second check?" }',
+      'when: { "noul.other": ">=0.7" }',
+    ].join('\n'), 'Other rule text.');
+    judgeAnswers = {
+      risky: { type: 'noul', noul: 0.9, confidence: 0.9 },
+      other: { type: 'noul', noul: 0.9, confidence: 0.9 },
+    };
+    judgeDelayMs = 300;
+    const context = await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint });
+    expect(judgeRequests).toHaveLength(1);
+    expect(context.includes('Risky rule text.') !== context.includes('Other rule text.')).toBe(true);
+    expect(contentRows().some((row) => row.reason === 'judge-error' && row.detail === 'budget')).toBe(true);
+  }, 60000);
+
+  it('asks the judge no more once a once-rule has fired', async () => {
+    writeRule('.omc/rules/risky.md', RISKY_RULE, 'Confirm the target before touching production.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const env = { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint };
+    expect(await postAdditionalContext('echo hello', CLEAN_OUTPUT, env)).toContain('Confirm the target before touching production.');
+    expect(judgeRequests).toHaveLength(1);
+    expect(await postAdditionalContext('echo hello', CLEAN_OUTPUT, env)).not.toContain('Confirm the target before touching production.');
+    expect(judgeRequests).toHaveLength(1);
   }, 60000);
 
   it('does not fire and logs judge-error when the judge answers with HTTP 500', async () => {

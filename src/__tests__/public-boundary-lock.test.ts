@@ -6,7 +6,7 @@
 
 import { createHash } from 'crypto';
 import { execFileSync, spawnSync } from 'child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -15,7 +15,11 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { acceptPublicBoundaryRulesCommand, publicCheckCommand } from '../cli/commands/public-check.js';
-import { publicBoundaryLockDenial, publicBoundarySnapshotPath } from '../../scripts/lib/public-boundary.mjs';
+import {
+  publicBoundaryLockDenial,
+  publicBoundarySnapshotPath,
+  snapshotPublicBoundaryRules,
+} from '../../scripts/lib/public-boundary.mjs';
 
 const PRE_TOOL_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const SESSION_START_SCRIPT = join(process.cwd(), 'scripts', 'session-start.mjs');
@@ -286,11 +290,17 @@ describe('public boundary lock: external rules file', () => {
   });
 
   it('denies a gh body that names a private path of the external rules file as local_path', () => {
-    writeRules({ orgMarkers: [], privatePaths: ['/srv/private-tree'] });
+    writeRules({ orgMarkers: [], privatePaths: ['acme-internal/private-tree'] });
     startSession();
-    const reason = reasonOf(bash('gh pr comment 5 --body "see /srv/private-tree/notes"'));
+    const reason = reasonOf(bash('gh pr comment 5 --body "see acme-internal/private-tree/notes"'));
     expect(reason).toContain('local_path');
-    expect(reason).not.toContain('/srv/private-tree');
+    expect(reason).not.toContain('acme-internal/private-tree');
+  });
+
+  it('allows the same gh body when the external rules file names no private path', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(bash('gh pr comment 5 --body "see acme-internal/private-tree/notes"'))).toBeNull();
   });
 
   it('denies a Bash interpreter one-liner that names the external rules file', () => {
@@ -381,6 +391,35 @@ describe('public boundary lock: omc public-check and the rules acceptance', () =
     expect(sha256(file)).toBe(before);
   });
 
+  it.each([
+    ['little-endian', false],
+    ['big-endian', true],
+  ])('public-check --file reports a credential in a UTF-16 %s file with a byte order mark', (_order, bigEndian) => {
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    const file = join(tmp, 'draft-utf16.md');
+    const body = Buffer.from('key AKIAIOSFODNN7EXAMPLE\n', 'utf16le');
+    if (bigEndian) body.swap16();
+    writeFileSync(file, Buffer.concat([Buffer.from(bigEndian ? [0xfe, 0xff] : [0xff, 0xfe]), body]));
+    const logged: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(' '));
+    });
+    expect(publicCheckCommand({ file })).toBe(1);
+    expect(logged.join('\n')).toContain('draft-utf16.md:1 credential');
+  });
+
+  it('public-check --file refuses a binary file instead of reporting it clean', () => {
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    const file = join(tmp, 'blob.bin');
+    writeFileSync(file, Buffer.from([0x50, 0x00, 0x01, 0x02, 0x03]));
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+    expect(publicCheckCommand({ file })).toBe(2);
+    expect(errors.join('\n')).toContain('is a binary file');
+  });
+
   it('--accept-rules takes the changed rules into the session, so the gh write goes on', async () => {
     vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
     vi.stubEnv('OMC_STATE_DIR', stateDir);
@@ -448,5 +487,67 @@ describe('public boundary lock: omc public-check and the rules acceptance', () =
     }
     expect(sha256(snapshot as string)).toBe(before);
     expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toContain('rules-changed');
+  });
+
+  it('--accept-rules refuses a session whose external rules file the environment does not name, and writes nothing', async () => {
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    vi.stubEnv('OMC_STATE_DIR', stateDir);
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_LOCK', '1');
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_CONFIG', rulesPath);
+    writeRules({ orgMarkers: ['Projekt-Tajny'] });
+    startSession();
+    writeRules({ orgMarkers: [] });
+    const snapshot = await publicBoundarySnapshotPath(repo, SESSION_ID);
+    expect(snapshot).not.toBeNull();
+    const before = sha256(snapshot as string);
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_CONFIG', '');
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+    const restore = stubTty(true);
+    try {
+      expect(await acceptPublicBoundaryRulesCommand({ cwd: repo })).toBe(2);
+    } finally {
+      restore();
+    }
+    expect(errors.join('\n')).toContain('OMC_PUBLIC_BOUNDARY_CONFIG');
+    expect(sha256(snapshot as string)).toBe(before);
+  });
+});
+
+describe('public boundary lock: a linked worktree of the repository', () => {
+  it('finds from the worktree the snapshot that SessionStart wrote in the primary checkout', async () => {
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_LOCK', '1');
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_CONFIG', rulesPath);
+    writeRules({ orgMarkers: ['Projekt-Tajny'] });
+    const primary = join(tmp, 'repo-primary');
+    mkdirSync(primary, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: primary });
+    writeFileSync(join(primary, 'notes.md'), 'clean\n');
+    execFileSync('git', ['add', 'notes.md'], { cwd: primary });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'base'], { cwd: primary });
+    const linked = join(tmp, 'repo-linked');
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'linked-session', linked], { cwd: primary });
+
+    await snapshotPublicBoundaryRules({ directory: primary, sessionId: SESSION_ID, configPath: join(configDir, '.omc-config.json') });
+    const fromPrimary = await publicBoundarySnapshotPath(primary, SESSION_ID);
+    const fromLinked = await publicBoundarySnapshotPath(linked, SESSION_ID);
+    expect(fromLinked).toBe(fromPrimary);
+    expect(existsSync(fromLinked as string)).toBe(true);
+    expect(
+      publicBoundaryLockDenial({
+        toolName: 'Bash',
+        toolInput: { command: 'gh pr comment 5 --body hello' },
+        data: {},
+        cwd: linked,
+        configPath: join(configDir, '.omc-config.json'),
+        env: { OMC_PUBLIC_BOUNDARY_LOCK: '1', OMC_PUBLIC_BOUNDARY_CONFIG: rulesPath },
+        snapshotPath: fromLinked,
+      }),
+    ).toBeNull();
   });
 });

@@ -6,14 +6,21 @@ import { doctorGrepContextCommand } from '../doctor-grep-context.js';
 
 let tmp: string;
 let savedTmp: string | undefined;
+let savedTEMP: string | undefined;
+let savedTMP: string | undefined;
 let savedSwitch: string | undefined;
 let log: MockInstance<typeof console.log>;
 
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), 'omc-doctor-grep-'));
   savedTmp = process.env.TMPDIR;
+  savedTEMP = process.env.TEMP;
+  savedTMP = process.env.TMP;
   savedSwitch = process.env.OMC_GREP_CONTEXT;
+  // os.tmpdir() reads TMPDIR on POSIX and TEMP or TMP on Windows: all three point at the test folder.
   process.env.TMPDIR = tmp;
+  process.env.TEMP = tmp;
+  process.env.TMP = tmp;
   delete process.env.OMC_GREP_CONTEXT;
   log = vi.spyOn(console, 'log').mockImplementation(() => {});
 });
@@ -22,6 +29,10 @@ afterEach(() => {
   log.mockRestore();
   if (savedTmp === undefined) delete process.env.TMPDIR;
   else process.env.TMPDIR = savedTmp;
+  if (savedTEMP === undefined) delete process.env.TEMP;
+  else process.env.TEMP = savedTEMP;
+  if (savedTMP === undefined) delete process.env.TMP;
+  else process.env.TMP = savedTMP;
   if (savedSwitch === undefined) delete process.env.OMC_GREP_CONTEXT;
   else process.env.OMC_GREP_CONTEXT = savedSwitch;
   rmSync(tmp, { recursive: true, force: true });

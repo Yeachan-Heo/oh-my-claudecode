@@ -6,7 +6,9 @@ import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { claudeInvocation, type ClaudeInvocation } from '../../platform/claude-invocation.js';
 import {
+  DEFAULT_MISSION_BOARD_CONFIG,
   listMissionBoardSessionIds,
   mergeMissionBoardStates,
   readMissionBoardState,
@@ -121,16 +123,28 @@ function rowsOf(data: unknown): HostRow[] | null {
   return list.filter((row): row is HostRow => row !== null && typeof row === 'object');
 }
 
+/** The host command, launched the way the repo launches claude on this platform (through cmd.exe on Windows). */
+export function hostInvocation(platform: NodeJS.Platform = process.platform): ClaudeInvocation {
+  return claudeInvocation(['agents', '--json', '--all'], platform);
+}
+
 /**
- * Runs `claude agents --json --all` once, without a shell. A command that runs past the limit is killed and reported as
- * `timeout`; a missing command, a non-zero exit or an unknown output is `unavailable`.
+ * Runs `claude agents --json --all` once. A command that runs past the limit is killed and reported as `timeout`; a
+ * missing command, a non-zero exit or an unknown output is `unavailable`.
  */
 function readHost(env: NodeJS.ProcessEnv): Promise<HostRead> {
+  const invocation = hostInvocation();
   return new Promise((resolveRead) => {
     execFile(
-      'claude',
-      ['agents', '--json', '--all'],
-      { env, timeout: HOST_READ_TIMEOUT_MS, maxBuffer: HOST_MAX_BUFFER, windowsHide: true },
+      invocation.command,
+      invocation.args,
+      {
+        env,
+        timeout: HOST_READ_TIMEOUT_MS,
+        maxBuffer: HOST_MAX_BUFFER,
+        windowsHide: true,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+      },
       (error, stdout) => {
         if (error) {
           const overflow = error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
@@ -170,17 +184,62 @@ export function locationOf(directory: string): string {
   }
 }
 
-function hostAction(sessionId: string | null, kind: unknown, hasPanel: (sessionId: string) => boolean): string {
-  if (sessionId === null) return 'answer in the session terminal';
-  if (hasPanel(sessionId)) return `omc attention reply ${sessionId} <text>`;
-  return kind === 'background' ? `claude attach ${sessionId}` : 'answer in the session terminal';
+const ANSWER_IN_TERMINAL = 'answer in the session terminal';
+/** The host's `waitingFor` values a text reply can answer. Consent, dialogs and unknown waits are answered in the terminal. */
+const REPLYABLE_WAITS = new Set(['input needed', 'worker request']);
+
+/** The session id of a host row: the full id, else the short one. */
+function rowSessionId(row: HostRow): string | null {
+  return text(row.sessionId) ?? text(row.id);
+}
+
+/** Whether a text reply may go to this row: a row that waits must wait for one of REPLYABLE_WAITS. */
+function replyable(row: HostRow): boolean {
+  if (row.status !== 'waiting' && row.state !== 'blocked') return true;
+  const waitingFor = text(row.waitingFor);
+  return waitingFor !== null && REPLYABLE_WAITS.has(waitingFor);
+}
+
+/** A reply when a panel takes it; else `claude attach` with the short id of a background session. */
+function actionFor(sessionId: string | null, row: HostRow, hasPanel: (sessionId: string) => boolean): string {
+  if (sessionId === null) return ANSWER_IN_TERMINAL;
+  if (replyable(row) && hasPanel(sessionId)) return `omc attention reply ${sessionId} <text>`;
+  const shortId = text(row.id);
+  return row.kind === 'background' && shortId !== null ? `claude attach ${shortId}` : ANSWER_IN_TERMINAL;
+}
+
+export interface SessionHostState {
+  host: AttentionHostStatus;
+  /** The short id `claude attach` takes, when the host lists the session as a background session. */
+  attachId: string | null;
+  /** Why a text reply must not go to the session now; null when it may. */
+  refusal: string | null;
+}
+
+/**
+ * Reads the host now for one session. A session that waits for anything a reply cannot answer (consent above all) is
+ * refused, a session the host does not list is refused, and every session is refused while the host does not answer.
+ */
+export async function sessionHostState(sessionId: string, env: NodeJS.ProcessEnv): Promise<SessionHostState> {
+  const { host, rows } = await readHost(env);
+  const row = rows.find((candidate) => rowSessionId(candidate) === sessionId);
+  const attachId = row !== undefined && row.kind === 'background' ? text(row.id) : null;
+  let refusal: string | null = null;
+  if (host !== 'ok') {
+    refusal = `the host did not answer (host: ${host}), so the state of session ${sessionId} is unknown`;
+  } else if (row === undefined) {
+    refusal = `the host does not list session ${sessionId}`;
+  } else if (!replyable(row)) {
+    refusal = `session ${sessionId} waits for ${text(row.waitingFor) ?? 'a decision'}, which a reply cannot answer`;
+  }
+  return { host, attachId, refusal };
 }
 
 function hostItem(row: HostRow, location: string | null, hasPanel: (sessionId: string) => boolean): AttentionItem | null {
   if (row.status !== 'waiting' && row.state !== 'blocked') return null;
   const waitingFor = text(row.waitingFor);
   const { kind, severity } = (waitingFor === null ? undefined : WAITING_FOR.get(waitingFor)) ?? BLOCKED;
-  const sessionId = text(row.sessionId) ?? text(row.id);
+  const sessionId = rowSessionId(row);
   return {
     source: 'host',
     kind,
@@ -190,7 +249,7 @@ function hostItem(row: HostRow, location: string | null, hasPanel: (sessionId: s
     location,
     started_at: isoOf(row.startedAt),
     summary: text(row.name) ?? '',
-    recommended_action: hostAction(sessionId, row.kind, hasPanel),
+    recommended_action: actionFor(sessionId, row, hasPanel),
     operator_question: null,
   };
 }
@@ -227,8 +286,12 @@ async function ultragoalItems(cwd: string, location: string): Promise<AttentionI
   return items;
 }
 
-/** Missions whose state is blocked, each mapped to the session it belongs to. */
-function missionItems(cwd: string, location: string, hasPanel: (sessionId: string) => boolean): AttentionItem[] {
+/**
+ * Missions whose state is blocked, each mapped to the session it belongs to. While the host answers, a mission is listed
+ * only if the host lists its session: a session that has ended drops out of the queue. While the host does not answer,
+ * the blocked missions stay listed, with a note that the liveness of their session was not checked.
+ */
+function missionItems(cwd: string, location: string, host: HostRead, hasPanel: (sessionId: string) => boolean): AttentionItem[] {
   const owners = new Map<string, string>();
   const states: MissionBoardState[] = [];
   for (const sessionId of listMissionBoardSessionIds(cwd)) {
@@ -238,13 +301,22 @@ function missionItems(cwd: string, location: string, hasPanel: (sessionId: strin
     for (const mission of state.missions) owners.set(mission.id, sessionId);
   }
 
-  return mergeMissionBoardStates(states)
-    .missions.filter((mission) => mission.status === 'blocked')
-    .map((mission): AttentionItem => {
-      const sessionId = owners.get(mission.id) ?? null;
-      let recommended = 'answer in the session terminal';
-      if (sessionId !== null) recommended = hasPanel(sessionId) ? `omc attention reply ${sessionId} <text>` : `claude attach ${sessionId}`;
-      return {
+  const rows = new Map<string, HostRow>();
+  for (const row of host.rows) {
+    const sessionId = rowSessionId(row);
+    if (sessionId !== null) rows.set(sessionId, row);
+  }
+
+  // The merge keeps only maxMissions missions, so it must not cut before the blocked ones are picked out.
+  const merged = mergeMissionBoardStates(states, { ...DEFAULT_MISSION_BOARD_CONFIG, maxMissions: Number.MAX_SAFE_INTEGER });
+  return merged.missions.flatMap((mission): AttentionItem[] => {
+    const sessionId = owners.get(mission.id) ?? null;
+    if (mission.status !== 'blocked' || sessionId === null) return [];
+    const row = rows.get(sessionId);
+    const unchecked = host.host !== 'ok';
+    if (!unchecked && row === undefined) return [];
+    return [
+      {
         source: 'mission',
         kind: 'worker-blocked',
         severity: 'medium',
@@ -252,11 +324,12 @@ function missionItems(cwd: string, location: string, hasPanel: (sessionId: strin
         session_id: sessionId,
         location,
         started_at: isoOf(mission.updatedAt),
-        summary: mission.name,
-        recommended_action: recommended,
+        summary: unchecked ? `${mission.name} (session liveness not checked: host ${host.host})` : mission.name,
+        recommended_action: unchecked || row === undefined ? ANSWER_IN_TERMINAL : actionFor(sessionId, row, hasPanel),
         operator_question: null,
-      };
-    });
+      },
+    ];
+  });
 }
 
 function compareTimes(a: string | null, b: string | null): number {
@@ -297,7 +370,7 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
     if (entry) hostItems.push(entry);
   }
 
-  const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, hasPanel)]
+  const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, host, hasPanel)]
     .filter((entry) => options.all === true || entry.location === here)
     .sort(compareItems);
   return { host: host.host, items };

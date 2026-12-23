@@ -13,8 +13,11 @@ import { offRecordMarkedSync } from './off-record-gate.mjs';
 
 /** The judgment point the judges ask (scripts/lib/jev-points.mjs). */
 export const JUDGE_POINT = 'content-rule-judge';
-/** Time a judge may take; a judge that takes longer gives no answer. */
-export const JUDGE_TIMEOUT_MS = 3000;
+/**
+ * Time the judge questions of one hook call may take together. A question waits for its answer and cannot be cut short, so it
+ * starts only while the whole budget is left: one awaited question per hook call, and the hook stays under its own limit.
+ */
+export const JUDGE_BUDGET_MS = 2500;
 /** The lowest confidence of an answer that counts. */
 export const JUDGE_MIN_CONFIDENCE = 0.5;
 /** The scale of a score question. */
@@ -95,14 +98,17 @@ function factsOf(classifier, answers) {
 
 /**
  * Asks the judge about one rule's classifier blocks. Returns { facts } with the answers, or { error } with a short reason when
- * an answer is not there in time (the caller writes a judge-error row), or null when no answer is awaited: the point is off,
- * the session is off-record (nothing is sent), or the point is in shadow mode (sent and recorded, the rule gets no fact).
+ * an answer is not there in time or the budget is spent (the caller writes a judge-error row), or null when no answer is
+ * awaited: the point is off, the session is off-record (nothing is sent), or the point is in shadow mode (sent and recorded,
+ * the rule gets no fact). `budget` is the mutable { left } of one hook call, starting at JUDGE_BUDGET_MS.
  */
-export function judgeRule({ classifier, state, sessionId }) {
+export function judgeRule({ classifier, state, sessionId, budget }) {
   const mode = jevModeFor(JUDGE_POINT, process.env);
   if (mode === 'off' || offRecordMarkedSync(sessionId)) return null;
+  if (mode === 'active' && budget.left < JUDGE_BUDGET_MS) return { error: 'budget' };
   const started = Date.now();
   let result;
+  let failed = false;
   try {
     result = recordJevShadow({
       point: JUDGE_POINT,
@@ -111,10 +117,13 @@ export function judgeRule({ classifier, state, sessionId }) {
       waitForAnswer: true,
     });
   } catch {
-    return mode === 'active' ? { error: 'error' } : null;
+    failed = true;
   }
   if (mode !== 'active') return null;
-  if (Date.now() - started > JUDGE_TIMEOUT_MS) return { error: 'timeout' };
+  const elapsed = Date.now() - started;
+  budget.left -= elapsed;
+  if (failed) return { error: 'error' };
+  if (elapsed >= JUDGE_BUDGET_MS) return { error: 'timeout' };
   if (result?.mode !== 'active' || !result.answers || typeof result.answers !== 'object') return { error: 'no-answer' };
   return factsOf(classifier, result.answers);
 }

@@ -601,12 +601,13 @@ export async function generateSessionFrictionReportWithMatchCount(
   const targets = buildTargets(currentProjectRoot, projectRoots, scopeMode);
   const sessions = new Map<string, MutableSessionStats>();
 
+  const hygieneOn = rawOptions.hygiene === true || process.env.OMC_FRICTION_HYGIENE === '1';
   const filters = {
     sessionId: rawOptions.sessionId,
     sinceEpoch,
     projectFilter: scopeMode === 'project' ? rawOptions.project : undefined,
     projectRoots: scopeMode === 'current' ? projectRoots : undefined,
-    hygiene: rawOptions.hygiene === true || process.env.OMC_FRICTION_HYGIENE === '1',
+    hygiene: hygieneOn,
   };
 
   // A lone JSON file needs no sorting. Only read metadata after parsing succeeds.
@@ -655,8 +656,11 @@ export async function generateSessionFrictionReportWithMatchCount(
     },
     privacy: {
       localOnly: true,
-      rawContentIncluded: false,
-      summary: 'Report uses local transcript/session metadata only and does not include raw prompt, response, or tool-result content.',
+      // Hygiene labels quote the start of a tool command, path or pattern after redaction, which does not remove every secret.
+      rawContentIncluded: hygieneOn,
+      summary: hygieneOn
+        ? 'Report uses local transcript/session metadata. With hygiene on, repeated-action labels quote the start of tool commands, paths or patterns after redaction, which does not guarantee that secrets are removed.'
+        : 'Report uses local transcript/session metadata only and does not include raw prompt, response, or tool-result content.',
     },
     totals: {
       sessions: sessionReports.length,

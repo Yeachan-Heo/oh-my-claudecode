@@ -355,6 +355,11 @@ export function pruneOldStateFiles(directory: string, maxAgeDays: number = DEFAU
 
         // Check file age
         if (stats.mtimeMs < cutoffTime) {
+          // Persistent user preferences are not runtime state; age-based pruning must not reset them.
+          if (file === 'work-context.json') {
+            continue;
+          }
+
           // Only JSON state files are pruned. SQLite databases and lock files
           // (e.g. .state-mutation-locks.db) may be in use and are never deleted here.
           if (!file.endsWith('.json')) {
