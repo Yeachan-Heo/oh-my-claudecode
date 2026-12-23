@@ -101,6 +101,26 @@ describe('team config reads with a custom provider', () => {
 
     await expect(readTeamConfig(teamName, cwd)).resolves.toMatchObject({ state_revision: 1, name: teamName });
   });
+
+  it('reads a scale-down attempt whose worker names a custom provider, with an empty registry', async () => {
+    const now = new Date().toISOString();
+    const config = {
+      ...revisionedConfig(1),
+      active_scale_down: {
+        operation_id: 'scale-down-custom',
+        phase: 'draining',
+        pid: 4242,
+        process_started_at: now,
+        workers: [{ name: 'worker-1', provider: 'mycli' }],
+        state_revision: 1,
+        created_at: now,
+        updated_at: now,
+      },
+    } as unknown as TeamConfig;
+    writeAt(configPath(), JSON.stringify(config));
+
+    await expect(readTeamConfig(teamName, cwd)).resolves.toMatchObject({ state_revision: 1, name: teamName });
+  });
 });
 
 describe('team config reads with corrupt or foreign manifest state', () => {
