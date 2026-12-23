@@ -21,8 +21,9 @@ export const PRIMARY_ORDER = Object.freeze([
 
 /**
  * Sources that write a one-time marker before their block can lose (code-simplifier). The dispatcher starts them only when no
- * other source blocks or stops. So a marker is written only for a block that reaches the host, and a block held back is asked
- * again at the next Stop.
+ * other source blocks or stops, so a marker is written only for a block that reaches the host. A one-time source held back does
+ * not run, writes no marker, and is asked again at the next Stop. The other sources have already written their state when they
+ * block, so combineStopOutputs passes the reason of each deferred block on in full.
  */
 export const ONE_TIME_SOURCES = Object.freeze(['code-simplifier']);
 
@@ -54,8 +55,8 @@ export function deferredLine(sources) {
  * where `output` is the parsed JSON of the hook or null. A source that stops the agent (`continue: false`, with or without
  * a stopReason, such as a workflow that failed its integrity check) wins over the blocks and is passed through as it is,
  * so the agent does not go on; the first such source in PRIMARY_ORDER is the one. One block is passed through with the
- * joined system messages of all sources. Several blocks give the block of the highest-priority source with the deferred
- * line. System messages of all sources are joined.
+ * joined system messages of all sources. Several blocks give the block of the highest-priority source, the reason of each
+ * other block in full, and the deferred line. System messages of all sources are joined.
  */
 export function combineStopOutputs(results) {
   const stop = results.find((result) => result.output?.continue === false);
@@ -78,7 +79,11 @@ export function combineStopOutputs(results) {
   }
   const [winner, ...deferred] = blocks;
   const winnerReason = typeof winner.output.reason === 'string' ? winner.output.reason : '';
-  const reason = [winnerReason, deferredLine([...deferred.map((block) => block.source), ...held])].join('\n');
+  // A deferred block has already written its state, so its reason reaches the host with the winner's.
+  const deferredReasons = deferred
+    .map((block) => block.output.reason)
+    .filter((text) => typeof text === 'string' && text.length > 0);
+  const reason = [winnerReason, ...deferredReasons, deferredLine([...deferred.map((block) => block.source), ...held])].join('\n');
   // The winner's own fields stay, such as hookSpecificOutput, which can carry an instruction without a reason.
   return systemMessages.length > 0
     ? { ...winner.output, reason, systemMessage: systemMessages.join('\n') }

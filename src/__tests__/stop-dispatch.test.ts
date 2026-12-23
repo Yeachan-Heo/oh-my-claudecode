@@ -131,6 +131,20 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     });
   }, 30_000);
 
+  it('carries the reason of a block that loses to a higher source, since that source already wrote its state', () => {
+    emitStub('context-guard-stop', { decision: 'block', reason: 'A' });
+    emitStub('workflow-drift-guard', { decision: 'block', reason: 'W' });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ decision: 'block', reason: 'A\nW\nDeferred: workflow-drift-guard' });
+    expect(decisionRows().at(-1)).toMatchObject({
+      outcome: 'block',
+      winner: 'context-guard-stop',
+      deferred: ['workflow-drift-guard'],
+    });
+  }, 30_000);
+
   it('passes a single block through and names the held one-time source as deferred', () => {
     emitStub('persistent-mode', { decision: 'block', reason: 'P' });
 
