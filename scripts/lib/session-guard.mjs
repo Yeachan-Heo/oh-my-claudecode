@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { WRITE_PATH_FIELDS, WRITE_TOOLS, walkKernelPath } from './kernel-path.mjs';
-import { patchTargetsOf, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL } from './patch-targets.mjs';
+import { CONFLICT_WRITE_TOOL, patchTargetsOf, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL } from './patch-targets.mjs';
 import { ansiValue, MAX_NESTING, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 import {
   envSplitWords,
@@ -91,23 +91,24 @@ function insideDirectory(path, directory) {
   return rel === '' || (rel.split(sep)[0] !== '..' && !isAbsolute(rel));
 }
 
-// The paths a write call names: the path fields of a built-in writer; the path fields and the patch headers of a patch or text call.
-// Other tools name none.
+// The paths a write call names: the path fields of a built-in writer or of conflict_resolve; the path fields and the patch headers of
+// a patch or text call. Other tools name none.
 function writeTargetsOf(toolName, toolInput) {
   if (toolInput === null || typeof toolInput !== 'object' || Array.isArray(toolInput)) return [];
   const fields = WRITE_PATH_FIELDS.map((field) => toolInput[field]).filter((value) => typeof value === 'string' && value.trim() !== '');
   if (PATCH_WRITE_TOOL.test(toolName)) return [...fields, ...patchTargetsOf(toolInput)];
-  return WRITE_TOOLS.has(toolName) ? fields : [];
+  return WRITE_TOOLS.has(toolName) || CONFLICT_WRITE_TOOL.test(toolName) ? fields : [];
 }
 
 // For a write call with a frozen directory: the first path of the call that the kernel does not reach inside that directory
 // ({ path, frozen }), or null. A path that cannot be resolved is outside. apply_patch_undo names no path, so it is refused. Other
-// tools, and calls without a path, are not judged. The paths resolve against cwd (the writer's root for the patch and text tools).
+// tools, and calls without a path, are not judged. The paths resolve against cwd (the writer's root for the patch and text tools, see
+// writeGuardCwd in pre-tool-enforcer.mjs).
 export function freezeVerdict(toolName, toolInput, cwd, guard) {
   if (!guard?.freeze) return null;
   if (PATCH_UNDO_TOOL.test(toolName)) return { path: 'apply_patch_undo', frozen: guard.freeze };
-  // The patch and text tools write to resolve(cwd, value), the path the writer takes: `..` is taken before a link is followed.
-  const lexical = PATCH_WRITE_TOOL.test(toolName);
+  // The patch, text and conflict tools write to resolve(cwd, value), the path the writer takes: `..` is taken before a link is followed.
+  const lexical = PATCH_WRITE_TOOL.test(toolName) || CONFLICT_WRITE_TOOL.test(toolName);
   for (const value of writeTargetsOf(toolName, toolInput)) {
     const real = walkKernelPath(lexical ? resolve(cwd, value) : value, cwd);
     if (real === null || !insideDirectory(real, guard.freeze)) return { path: value, frozen: guard.freeze };

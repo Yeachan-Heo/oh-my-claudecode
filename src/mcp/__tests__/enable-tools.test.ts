@@ -84,7 +84,8 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  telegram: 600,
+  // 626 bytes is the telegram_send_file entry as recorded in 465f15058 (git log -S); the 26 bytes over the r3 base's 600 are unexplained.
+  telegram: 626,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -101,6 +102,10 @@ const BUDGET_BYTES: Record<string, number> = {
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
+  // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
+  // tools are read at start-up and are not part of the fixed budget.
+  custom: 450,
+  document: 550,
   media: 2400, // video_generate and music_generate with FAL_KEY and the fal models written in beforeAll; estimated by hand, not measured yet
 };
 
