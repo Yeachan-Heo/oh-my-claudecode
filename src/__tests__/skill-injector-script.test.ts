@@ -161,7 +161,7 @@ Write concise release notes.`);
     mkdirSync(libDir, { recursive: true });
     mkdirSync(join(pluginRoot, 'dist', 'hooks'), { recursive: true });
     writeFileSync(join(scriptsDir, 'skill-injector.mjs'), readFileSync(SCRIPT_PATH));
-    for (const file of ['stdin.mjs', 'context-text-loader.mjs']) {
+    for (const file of ['stdin.mjs', 'context-text-loader.mjs', 'hook-context-dedup.mjs']) {
       writeFileSync(join(libDir, file), readFileSync(join(PACKAGE_ROOT, 'scripts', 'lib', file)));
     }
     const longTrigger = `budget-trigger-${'x'.repeat(850)}`;
