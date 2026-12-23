@@ -12,6 +12,7 @@ import { getInteropTools } from "../interop/mcp-bridge.js";
 import { TOOL_CATEGORIES, type ToolCategory } from "../constants/index.js";
 import { bindCodegraphTool, codegraphTool } from "../tools/codegraph-tools.js";
 import { createSshTools } from "../tools/ssh-tools.js";
+import { createSshFileTools } from "../tools/ssh-file-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
@@ -48,13 +49,15 @@ export const allTools: ToolDef[] = [
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
 // A session-scoped tool reads its project from the session directory, so bind that directory into the tool itself:
-// CodeGraph resolves its project from it, and ssh_exec reads that project's ssh host registry.
+// CodeGraph resolves its project from it, and the ssh tools read that project's ssh host registry.
 function bindToSession(t: ToolDef, context?: OmcToolContext): ToolDef {
   const workingDirectory = context?.workingDirectory;
   if (workingDirectory === undefined) return t;
   if (t.name === codegraphTool.name) return bindCodegraphTool(workingDirectory) as ToolDef;
-  if (t.name === 'ssh_exec') return { ...t, ...(createSshTools(workingDirectory)[0] as unknown as ToolDef) };
-  return t;
+  const sshTool = [...createSshTools(workingDirectory), ...createSshFileTools(workingDirectory)].find(
+    (tool) => tool.name === t.name,
+  );
+  return sshTool ? { ...t, ...(sshTool as unknown as ToolDef) } : t;
 }
 
 /** Build an in-process MCP server whose tool handlers receive the given session context. */
@@ -193,6 +196,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
   if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
   if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
+  if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
   return excludedCategories;
 }
 

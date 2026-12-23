@@ -293,6 +293,7 @@ export { isOmcStatusLine };
  */
 const OMC_HOOK_FILENAMES = new Set([
   'keyword-detector.mjs',
+  'skill-state-expansion.mjs',
   'session-start.mjs',
   'session-end.mjs',
   'pre-tool-use.mjs',
@@ -308,23 +309,27 @@ const OMC_HOOK_FILENAMES = new Set([
  * Shared helpers copied from scripts/lib/ into the standalone hooks/lib directory.
  * state-lock.mjs is not listed: the installer provisions it as a bridge.
  */
-const STANDALONE_HOOK_LIB_FILES = [
+export const STANDALONE_HOOK_LIB_FILES = [
   'atomic-write.mjs',
   'beads-detect.mjs',
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'completion-claim.mjs',
+  'conflict-scan.mjs',
   'config-dir.mjs',
+  'context-text-sanitize.mjs',
+  'discipline.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',
   'finalize-verdict.mjs',
   'kernel-path.mjs',
   'effect-accept.mjs',
+  'edit-apply.mjs',
+  'edit-file-targets.mjs',
   'effect-guard.mjs',
   'model-routing-override-message.mjs',
   'patch-targets.mjs',
-  'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'regular-file.mjs',
@@ -334,8 +339,11 @@ const STANDALONE_HOOK_LIB_FILES = [
   'shell-parse.mjs',
   'shell-wrappers.mjs',
   'skill-entitlements.mjs',
+  'skill-state-gates.mjs',
+  'skill-states.mjs',
   'state-root.mjs',
   'stdin.mjs',
+  'tool-groups.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
   'whats-new-manifest.mjs',
@@ -345,8 +353,14 @@ const STANDALONE_HOOK_LIB_FILES = [
   'workflow-stage-prompts.mjs',
 ] as const;
 
+/**
+ * Helpers that an earlier standalone install copied and this one no longer ships. The legacy prune removes a copy that
+ * still matches the shipped file. plan-turn-guard.mjs is plugin-only: no standalone hook records its state.
+ */
+const RETIRED_STANDALONE_HOOK_LIB_FILES = ['plan-turn-guard.mjs'] as const;
+
 function listStandaloneHookLibPayloadFilenames(): Set<string> {
-  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'state-lock.mjs']);
+  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, ...RETIRED_STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'state-lock.mjs']);
 }
 
 const OMC_HOOK_EXTRA_FILENAMES = new Set([
@@ -363,11 +377,12 @@ function hashFileContents(path: string): string | null {
 function getShippedStandaloneHookPayloadPath(filename: string, location: 'hooks' | 'hooks/lib'): string | null {
   const packageDir = getPackageDir();
   if (location === 'hooks') {
+    // These two ship from scripts/: templates/hooks does not carry them.
+    if (filename === 'find-node.sh' || filename === 'workflow-drift-guard.mjs') {
+      return join(packageDir, 'scripts', filename);
+    }
     if (OMC_HOOK_FILENAMES.has(filename)) {
       return join(packageDir, 'templates', 'hooks', filename);
-    }
-    if (filename === 'find-node.sh') {
-      return join(packageDir, 'scripts', 'find-node.sh');
     }
     return null;
   }
@@ -901,6 +916,7 @@ const STANDALONE_HOOK_TEMPLATE_FILES = [
   'post-tool-use-failure.mjs',
   'persistent-mode.mjs',
   'code-simplifier.mjs',
+  'skill-state-expansion.mjs',
 ] as const;
 
 function readStandalonePackageIdentity(packageDir: string): { root: string; name: string; version: string; helperPath: string } {
@@ -2336,12 +2352,19 @@ function isOmcManagedSkillDir(skillDir: string): boolean {
 // the package, but a standalone install copies a skill into `<config>/skills/<skill>/`, where the same relative path is
 // `<config>/scripts/lib/`. Provision those helpers beside the standalone skills so the copied scripts remain runnable.
 const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
+  'config-dir.mjs',
   'glob.mjs',
+  'jev-mask.mjs',
   'regular-file.mjs',
   'state-lock.mjs',
   'state-root.mjs',
+  'transcript-reader.mjs',
   'windows-search.mjs',
 ] as const;
+
+// The installed package root, read by copied skill scripts whose plan inventory lives in the package's dist/. A copied skill
+// cannot reach it from its own location, and the plugin root variables are not set in a standalone install.
+const STANDALONE_PACKAGE_ROOT_FILE = 'omc-package-root.json';
 
 function ensureStandaloneSkillScriptHelpers(): void {
   const packageLibDir = join(getPackageDir(), 'scripts', 'lib');
@@ -2355,6 +2378,11 @@ function ensureStandaloneSkillScriptHelpers(): void {
     }
     copyFileSync(sourcePath, targetPath);
   }
+  const packageRootRecord = join(targetDir, STANDALONE_PACKAGE_ROOT_FILE);
+  if (lstatSync(packageRootRecord, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    unlinkSync(packageRootRecord);
+  }
+  writeFileSync(packageRootRecord, `${JSON.stringify({ packageRoot: getPackageDir() }, null, 2)}\n`);
 }
 
 function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { safeStandaloneNames?: boolean }): string[] {

@@ -249,7 +249,7 @@ export function buildAllProjectTargets(): SessionTarget[] {
   return targets;
 }
 
-function isWithinProject(projectPath: string | undefined, projectRoots: string[]): boolean {
+export function isWithinProject(projectPath: string | undefined, projectRoots: string[]): boolean {
   if (!projectPath) {
     return false;
   }

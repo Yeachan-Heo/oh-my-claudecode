@@ -2,6 +2,8 @@
  * Shared types for Oh-My-ClaudeCode
  */
 
+import type { BuiltinAgentType, CustomProviderName } from "../team/providers.js";
+
 export type ModelType = "sonnet" | "opus" | "haiku" | "fable" | "inherit";
 
 export interface AgentConfig {
@@ -18,13 +20,7 @@ export interface AgentConfig {
 
 export type AutopilotExecutionBackend = "team" | "solo";
 export type AutopilotPlanningMode = "ralplan" | "direct" | false;
-export type AutopilotTeamAgentType =
-  | "claude"
-  | "codex"
-  | "gemini"
-  | "grok"
-  | "cursor"
-  | "antigravity";
+export type AutopilotTeamAgentType = TeamRoleProvider;
 
 /** Built-in stages admitted by version 1 named autopilot workflows. */
 export type AutopilotWorkflowStage = "ralplan" | "execution" | "ralph" | "qa";
@@ -194,6 +190,10 @@ export interface PluginConfig {
 
   // /team role routing configuration (scoped to /team only; distinct from delegationRouting)
   team?: TeamConfigBlock;
+
+  // Named model profiles; activeModelProfile picks one (OMC_MODEL_PROFILE overrides it)
+  modelProfiles?: Record<string, ModelProfileConfig>;
+  activeModelProfile?: string;
 
   // /autopilot pipeline and team execution configuration
   autopilot?: AutopilotConfigBlock;
@@ -488,7 +488,7 @@ export const CANONICAL_TEAM_ROLES = [
 export type CanonicalTeamRole = typeof CANONICAL_TEAM_ROLES[number];
 
 /** Provider for /team role routing. */
-export type TeamRoleProvider = 'claude' | 'codex' | 'gemini' | 'grok' | 'cursor' | 'antigravity';
+export type TeamRoleProvider = BuiltinAgentType | CustomProviderName;
 
 /** Tier name accepted in role-assignment `model` field. */
 export type TeamRoleTier = 'HIGH' | 'MEDIUM' | 'LOW';
@@ -554,7 +554,7 @@ export interface TeamOpsConfig {
 }
 
 /** Environment variable that points a CLI provider at its home directory, per provider. Only these providers accept a role `account`. */
-export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<TeamRoleProvider, string>> = {
+export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<BuiltinAgentType, string>> = {
   codex: 'CODEX_HOME',
 };
 
@@ -568,13 +568,39 @@ export interface TeamCliAccount {
   key: { dir: string };
 }
 
+/** One user-defined CLI provider in `team.customProviders`, keyed by provider name. */
+export interface TeamCustomProviderConfig {
+  /** Bare executable name resolved on PATH. */
+  binary: string;
+  installInstructions?: string;
+  /** Arguments placed before the model, effort and prompt flags. */
+  launchArgs?: string[];
+  modelFlag?: string;
+  effortFlag?: string;
+  promptModeFlag?: string;
+  supportsPromptMode?: boolean;
+}
+
 /** `team` config block in PluginConfig. */
 export interface TeamConfigBlock {
   ops?: TeamOpsConfig;
   accounts?: TeamCliAccount[];
+  customProviders?: Record<string, TeamCustomProviderConfig>;
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };
+}
+
+/**
+ * Named model profile (`modelProfiles.<name>`). Its agent, tier and team
+ * routing values are layered over the base config when the profile is active.
+ */
+export interface ModelProfileConfig {
+  /** Main-loop model. Read only by `omc launch --model-profile`. */
+  main?: string;
+  routing?: { tierModels?: NonNullable<PluginConfig['routing']>['tierModels'] };
+  agents?: PluginConfig['agents'];
+  team?: { roleRouting?: TeamConfigBlock['roleRouting'] };
 }
 
 /** CLI home of a role's worker: the variable and the directory of the account that the role uses. */

@@ -88,8 +88,9 @@ import { parseReadyTimeoutMs } from "./ready-timeout.js";
 import {
   TeamPaths,
   absPath,
-  canonicalTeamCwd,
   canonicalTeamStatePath,
+  teamIdentityCwd,
+  teamOmcRoot,
   teamStateRoot as resolveTeamStateRoot,
 } from "./state-paths.js";
 import { writeWorkerOverlay } from "./worker-bootstrap.js";
@@ -105,7 +106,6 @@ import {
   restoreWorktreeRootAgents,
   type TeamWorktreeMode,
 } from "./git-worktree.js";
-import { getOmcRoot } from "../lib/worktree-paths.js";
 import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
@@ -123,18 +123,13 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
+import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "./providers.js";
+import { customProviderFingerprint } from "./custom-providers.js";
+import { registerTeamCustomProviders } from "../config/loader.js";
 
 // ── Environment gate ──────────────────────────────────────────────────────────
 
 const OMC_TEAM_SCALING_ENABLED_ENV = "OMC_TEAM_SCALING_ENABLED";
-const CLI_AGENT_TYPES = new Set<CliAgentType>([
-  "claude",
-  "codex",
-  "gemini",
-  "grok",
-  "cursor",
-  "antigravity",
-]);
 
 /** The read of the pane process tree for a cleanup that signals it (see capturePaneProcessTreeOfWorkerPane for what it requires of the pane). */
 const paneTreeReadOps = {
@@ -178,12 +173,12 @@ function assertScalingEnabled(env: NodeJS.ProcessEnv = process.env): void {
 }
 
 function asCliAgentType(agentType: string): CliAgentType {
-  if (CLI_AGENT_TYPES.has(agentType as CliAgentType)) {
-    return agentType as CliAgentType;
+  if (isKnownProvider(agentType)) {
+    return agentType;
   }
 
   throw new Error(
-    `Unknown agent type: ${agentType}. Supported: ${Array.from(CLI_AGENT_TYPES).join(", ")}`,
+    `Unknown agent type: ${agentType}. Supported: ${listKnownProviders().join(", ")}`,
   );
 }
 
@@ -289,7 +284,7 @@ async function assertScalingInstanceUnderLock(
   if (
     config.name !== teamName ||
     (config.leader_cwd !== undefined &&
-      canonicalTeamCwd(config.leader_cwd) !== canonicalTeamCwd(cwd))
+      teamIdentityCwd(config.leader_cwd) !== teamIdentityCwd(cwd))
   ) {
     throw new Error("team_instance_mismatch");
   }
@@ -414,6 +409,7 @@ export async function scaleUpOwned(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ScaleUpResult | ScaleError> {
   assertScalingEnabled(env);
+  registerTeamCustomProviders(cwd);
   const cliAgentType = asCliAgentType(agentType);
 
   if (!Number.isInteger(count) || count < 1) {
@@ -436,6 +432,8 @@ export async function scaleUpOwned(
       }
       let config = revisioned.config;
       let configRevision = revisioned.stateRevision;
+      // New workers start in the directory the team was started from (leader_cwd), not in the caller's cwd.
+      const workCwd = revisioned.config.leader_cwd ?? leaderCwd;
       if (!config.instance_id)
         return { ok: false, error: "team_instance_authority_missing" };
       let originalInstanceId = config.instance_id;
@@ -1258,13 +1256,17 @@ export async function scaleUpOwned(
           let workerCliHome: CliHome | undefined;
           if (routedPair) {
             const { primary } = routedPair;
-            const primaryProvider = primary.provider as CliAgentType;
-            if (CLI_AGENT_TYPES.has(primaryProvider)) {
-              workerAgentType = primaryProvider;
-              workerModel = primary.model;
-              workerReasoningEffort = primary.reasoningEffort;
-              workerCliHome = primary.cliHome;
+            const primaryProvider = primary.provider;
+            if (!isKnownProvider(primaryProvider)) {
+              // A stored route names the provider the team runs on; starting another CLI would silently change it.
+              return await rollbackScaleUp(
+                `Routed provider ${primaryProvider} for ${workerName} is not a registered team provider`,
+              );
             }
+            workerAgentType = primaryProvider;
+            workerModel = primary.model;
+            workerReasoningEffort = primary.reasoningEffort;
+            workerCliHome = primary.cliHome;
             if (!workerModel) {
               const modelEnv =
                 workerAgentType === "claude" ||
@@ -1313,7 +1315,7 @@ export async function scaleUpOwned(
           let worktree: ReturnType<typeof ensureWorkerWorktree> = null;
           if (worktreeMode !== "disabled") {
             const worktreePath = join(
-              getOmcRoot(leaderCwd),
+              teamOmcRoot(leaderCwd),
               "team",
               sanitized,
               "worktrees",
@@ -1327,7 +1329,7 @@ export async function scaleUpOwned(
               path: worktreePath,
             };
             pendingWorktrees.push(pending);
-            worktree = ensureWorkerWorktree(sanitized, workerName, leaderCwd, {
+            worktree = ensureWorkerWorktree(sanitized, workerName, workCwd, {
               mode: worktreeMode,
               requireCleanLeader: true,
             });
@@ -1336,7 +1338,7 @@ export async function scaleUpOwned(
               pending.path = worktree.path;
             }
           }
-          const workerCwd = worktree?.path ?? leaderCwd;
+          const workerCwd = worktree?.path ?? workCwd;
           let launchArgs: string[];
           try {
             const [, ...args] = buildWorkerArgv(workerAgentType, {
@@ -1363,6 +1365,9 @@ export async function scaleUpOwned(
               model: workerModel ?? null,
               binary: launchBinary,
               args: [...launchArgs],
+              ...(isBuiltinAgentType(workerAgentType)
+                ? {}
+                : { provider_config_sha256: customProviderFingerprint(workerAgentType) }),
               ...(launchAttestation ? { binary_attestation: launchAttestation } : {}),
             });
           } catch (error) {
@@ -1401,7 +1406,7 @@ export async function scaleUpOwned(
             team_state_root: teamStateRoot,
             ...(worktree
               ? {
-                  worktree_repo_root: leaderCwd,
+                  worktree_repo_root: workCwd,
                   worktree_path: worktree.path,
                   worktree_branch: worktree.branch,
                   worktree_detached: worktree.detached,
@@ -1439,7 +1444,7 @@ export async function scaleUpOwned(
             ),
             ...cliHomeEnv(workerCliHome),
             OMC_TEAM_STATE_ROOT: teamStateRoot,
-            OMC_TEAM_LEADER_CWD: leaderCwd,
+            OMC_TEAM_LEADER_CWD: workCwd,
             ...(worktree
               ? {
                   OMC_TEAM_WORKTREE_PATH: worktree.path,
@@ -1459,7 +1464,7 @@ export async function scaleUpOwned(
                   subject: t.subject,
                   description: t.description,
                 })),
-                cwd: leaderCwd,
+                cwd: workCwd,
                 instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
                 // A reviewer role gets no publication step, as at team start (runtime-v2 startTeamV2 and spawnV2Worker).
                 ...(prFlowPublishBase(canonical, config.pr_flow_base_branch) !== undefined
@@ -1474,7 +1479,7 @@ export async function scaleUpOwned(
               installWorktreeRootAgents(
                 sanitized,
                 workerName,
-                leaderCwd,
+                workCwd,
                 worktree.path,
                 overlayContent,
               );
@@ -1602,7 +1607,7 @@ export async function scaleUpOwned(
             team_state_root: teamStateRoot,
             ...(worktree
               ? {
-                  worktree_repo_root: leaderCwd,
+                  worktree_repo_root: workCwd,
                   worktree_path: worktree.path,
                   worktree_branch: worktree.branch,
                   worktree_detached: worktree.detached,

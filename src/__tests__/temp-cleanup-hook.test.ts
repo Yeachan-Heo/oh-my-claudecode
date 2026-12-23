@@ -39,6 +39,12 @@ function postTool(session: string, payload: Record<string, unknown>, mode?: stri
     TMPDIR: tmpRoot,
     CLAUDE_CONFIG_DIR: join(home, '.claude'),
     OMC_QUIET: '1',
+    // The state root and the hook switches of the developer's shell must not move the state the assertions read.
+    OMC_STATE_DIR: '',
+    OMC_HOME: join(root, 'omc-home'),
+    CLAUDE_PLUGIN_ROOT: '',
+    DISABLE_OMC: '',
+    OMC_SKIP_HOOKS: '',
   };
   delete env.OMC_TEMP_CLEANUP;
   if (mode !== undefined) env.OMC_TEMP_CLEANUP = mode;
@@ -136,6 +142,11 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
     expect(trackedEntries('hook-link')).toEqual([]);
     expect(trackedEntries('hook-scratch')).toEqual([]);
     expect(trackedEntries('hook-outside')).toEqual([]);
+
+    // A test file outside the temp root (not under TMPDIR, not in the project): only the temp-root rule refuses it.
+    const outsideRoot = file(join(root, 'elsewhere'), 'test_outside.py');
+    created('hook-outside-root', outsideRoot);
+    expect(trackedEntries('hook-outside-root')).toEqual([]);
 
     const control = file(work, 'test_control.py');
     created('hook-control', control);

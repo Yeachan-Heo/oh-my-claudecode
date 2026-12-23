@@ -11,6 +11,7 @@ import { randomBytes } from 'crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from 'fs';
 import { join, posix, resolve } from 'path';
 import { z } from 'zod';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { atomicWriteJsonSync, ensureDirSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { redactTokens } from '../../notifications/redact.js';
@@ -369,6 +370,9 @@ function splitFiles(
 
 /** Publishes one folder through `args.provider`. Every refusal happens before the provider is called. */
 export async function publishArtifact(args: ArtifactPublishArgs, deps: ArtifactDeps): Promise<string> {
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    throw new Error('This session is off-record: nothing is published.');
+  }
   if (args.confirm_public !== true) {
     throw new Error(
       'artifact_publish makes the files public: anyone with the link can open them. Set confirm_public to true to confirm.',
