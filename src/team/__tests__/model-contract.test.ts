@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { spawnSync } from 'child_process';
 import { realpathSync } from 'fs';
+import { homedir } from 'os';
+import { join, sep } from 'path';
 import {
   getContract,
   buildLaunchArgs,
@@ -23,6 +25,7 @@ import {
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
 } from '../model-contract.js';
+import { cliHomeEnv } from '../stage-router.js';
 import type { CliAgentType } from '../model-contract.js';
 
 vi.mock('child_process', async (importOriginal) => {
@@ -119,6 +122,16 @@ describe('model-contract', () => {
       expect(() => resolveCliBinaryPath('claude')).toThrow('untrusted location');
       clearResolvedPathCache();
       mockSpawnSync.mockRestore();
+    });
+
+    it('resolveCliBinaryPath takes a name pattern from the caller, and the default still refuses g++', () => {
+      const mockSpawnSync = vi.mocked(spawnSync);
+      mockSpawnSync.mockReturnValue({ status: 0, stdout: '/usr/local/bin/g++\n', stderr: '', pid: 0, output: [], signal: null });
+
+      clearResolvedPathCache();
+      expect(() => resolveCliBinaryPath('g++')).toThrow('Invalid CLI binary name');
+      expect(resolveCliBinaryPath('g++', { namePattern: /^[A-Za-z0-9._+-]+$/ })).toBe('/usr/local/bin/g++');
+      clearResolvedPathCache();
     });
 
     it('resolveCliBinaryPath rejects a PATH entry that symlinks into /tmp', () => {
@@ -648,6 +661,23 @@ describe('model-contract', () => {
       expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
     });
 
+    it('passes the account session of the lead (the seven gateway keys) to a Claude worker and to no other worker', () => {
+      const session = {
+        OMC_ACCOUNT_POOL: 'anthropic',
+        OMC_ALLOW_LOOPBACK_PROXY_PORT: '41007',
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:41007',
+        ANTHROPIC_CUSTOM_HEADERS: 'x-omc-accounts-token: client-token-0123',
+        OMC_ACCOUNTS_STATE_DIR: '/state/accounts',
+        OMC_ACCOUNTS_PROFILE: 'acme',
+        OMC_ACCOUNTS_GUARD: '{}',
+      };
+      const claude = getWorkerEnv('my-team', 'worker-1', 'claude', session);
+      expect(claude).toMatchObject(session);
+      const codex = getWorkerEnv('my-team', 'worker-1', 'codex', session);
+      expect(codex.OMC_ACCOUNT_POOL).toBeUndefined();
+      expect(codex.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+    });
+
     it('does not propagate Claude-only profile env vars to non-Claude workers', () => {
       const env = getWorkerEnv('my-team', 'worker-1', 'codex', {
         CLAUDE_CONFIG_DIR: '/home/tester/.claude-third-party',
@@ -656,6 +686,48 @@ describe('model-contract', () => {
 
       expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
       expect(env.CLAUDE_CODE_EFFORT_LEVEL).toBeUndefined();
+    });
+
+    it('gives a Claude worker the config directory of a lead that has only OMC_CLAUDE_CONFIG_DIR (scrubbed CLAUDE_CONFIG_DIR)', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'claude', {
+        OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work',
+      });
+
+      expect(env.CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+    });
+
+    it('gives a Claude worker no config directory when OMC_CLAUDE_CONFIG_DIR is the default ~/.claude', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_CLAUDE_CONFIG_DIR: join(homedir(), '.claude') });
+      expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
+    });
+
+    it('gives a Claude worker no config directory when OMC_CLAUDE_CONFIG_DIR is the default ~/.claude with a trailing separator', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_CLAUDE_CONFIG_DIR: `${join(homedir(), '.claude')}${sep}` });
+      expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
+    });
+
+    it('gives a Claude worker the config directory when OMC_CLAUDE_CONFIG_DIR is another directory', () => {
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work' }).CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', { OMC_CLAUDE_CONFIG_DIR: `/home/tester/.claude-work${sep}` }).CLAUDE_CONFIG_DIR).toBe(`/home/tester/.claude-work${sep}`);
+    });
+
+    it('takes OMC_CLAUDE_CONFIG_DIR for a Claude worker when CLAUDE_CONFIG_DIR is empty, and keeps CLAUDE_CONFIG_DIR when set', () => {
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', {
+        CLAUDE_CONFIG_DIR: '',
+        OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work',
+      }).CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', {
+        CLAUDE_CONFIG_DIR: '/home/tester/.claude-own',
+        OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work',
+      }).CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-own');
+    });
+
+    it('does not turn OMC_CLAUDE_CONFIG_DIR into CLAUDE_CONFIG_DIR for a non-Claude worker', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'codex', {
+        OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work',
+      });
+
+      expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
     });
 
     it('rejects invalid team names', () => {
@@ -1192,6 +1264,23 @@ describe('model-contract', () => {
           chain: [{ path: '/usr/local/bin', dev: '66305' }],
         },
       })).toThrow('Invalid worker launch descriptor');
+    });
+  });
+
+  describe('cliHomeEnv (cli account of a role)', () => {
+    const home = { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' };
+
+    it('gives the worker of a role with an account its CLI home variable', () => {
+      expect(cliHomeEnv(home)).toEqual({ CODEX_HOME: '/home/tester/.codex-2' });
+    });
+
+    it('adds nothing for a role without an account', () => {
+      expect(cliHomeEnv(undefined)).toEqual({});
+    });
+
+    it('does not carry an inherited CODEX_HOME into a role without an account', () => {
+      const env = getWorkerEnv('my-team', 'worker-1', 'codex', { CODEX_HOME: '/home/tester/.codex' }, 'executor');
+      expect(env.CODEX_HOME).toBeUndefined();
     });
   });
 

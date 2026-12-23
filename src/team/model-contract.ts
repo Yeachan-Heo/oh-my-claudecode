@@ -6,6 +6,7 @@ import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { isWorkerBinaryAttestation } from './binary-attestation.js';
+import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
 
@@ -132,8 +133,8 @@ function isTrustedPrefix(resolvedPath: string): boolean {
   });
 }
 
-function assertBinaryName(binary: string): void {
-  if (!/^[A-Za-z0-9._-]+$/.test(binary)) {
+function assertBinaryName(binary: string, namePattern: RegExp): void {
+  if (!namePattern.test(binary)) {
     throw new Error(`Invalid CLI binary name: ${binary}`);
   }
 }
@@ -143,9 +144,19 @@ export function shouldLoadShellRc(): boolean {
   return false;
 }
 
+/** Options of resolveCliBinaryPath; the defaults are the checks every other caller relies on. */
+export interface CliBinaryOptions {
+  /** The characters a name may have. The name goes to `where` or `which` as one argument, never to a shell. */
+  namePattern?: RegExp;
+  /** Warn when the resolved path is outside the trusted locations. Defaults to true. */
+  warnNonStandard?: boolean;
+}
+
+const DEFAULT_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
+
 /** Resolve a CLI binary on PATH, reject untrusted locations, and cache the result. */
-export function resolveCliBinaryPath(binary: string): string {
-  assertBinaryName(binary);
+export function resolveCliBinaryPath(binary: string, options: CliBinaryOptions = {}): string {
+  assertBinaryName(binary, options.namePattern ?? DEFAULT_BINARY_NAME);
   const cached = resolvedPathCache.get(binary);
   if (cached) return cached;
 
@@ -182,7 +193,7 @@ export function resolveCliBinaryPath(binary: string): string {
     throw new Error(`Resolved CLI binary '${binary}' to untrusted location: ${resolvedPath}`);
   }
 
-  if (!isTrustedPrefix(resolvedPath)) {
+  if ((options.warnNonStandard ?? true) && !isTrustedPrefix(resolvedPath)) {
     console.warn(`[omc:cli-security] CLI binary '${binary}' resolved to non-standard path: ${resolvedPath}`);
   }
 
@@ -570,10 +581,18 @@ const WORKER_MODEL_ENV_ALLOWLIST = [
   'HERDR_BIN_PATH',
 ] as const;
 
+// The account session of the lead (the seven keys that provider-accounts-launch adds to its settings file, ANTHROPIC_BASE_URL is
+// in the shared list): a Claude worker of the account pool joins the same gateway session. The client token is a gateway token, not an account key.
 const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'OMC_ACCOUNT_POOL',
+  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
+  'OMC_ACCOUNTS_STATE_DIR',
+  'OMC_ACCOUNTS_PROFILE',
+  'OMC_ACCOUNTS_GUARD',
 ] as const;
 
 // The env a worker is started with, its PR flow taken from the team's stored decision (pr_flow_base_branch), not from the caller's
@@ -616,6 +635,13 @@ export function getWorkerEnv(
       if (typeof value === 'string' && value.length > 0) {
         workerEnv[key] = value;
       }
+    }
+    // A lead started by the provider launcher has its config directory in OMC_CLAUDE_CONFIG_DIR: CLAUDE_CONFIG_DIR is scrubbed from its
+    // subprocesses. The worker takes it from there, as src/utils/config-dir.ts does, but only when it is not the default ~/.claude: with the
+    // variable set to the default, the worker would read <dir>/.claude.json instead of ~/.claude.json (see mcp-registry.ts).
+    const leadConfigDir = env.OMC_CLAUDE_CONFIG_DIR;
+    if (workerEnv.CLAUDE_CONFIG_DIR === undefined && typeof leadConfigDir === 'string' && leadConfigDir.length > 0 && !isDefaultClaudeConfigDirPath(leadConfigDir)) {
+      workerEnv.CLAUDE_CONFIG_DIR = leadConfigDir;
     }
   }
 
