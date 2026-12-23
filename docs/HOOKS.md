@@ -983,7 +983,7 @@ Limits of the guard: a `Bash` write (`cat > src/a.ts`, `sed -i`, a redirection i
 
 #### Public Boundary (`OMC_PUBLIC_BOUNDARY`)
 
-An opt-in guard against private text leaving the machine. It is off unless `OMC_PUBLIC_BOUNDARY=1`. The same check runs as the command `omc public-check` (see below).
+An opt-in guard against private text leaving the machine. It is off unless `OMC_PUBLIC_BOUNDARY=1`. A bash program of `sandbox_run` or `sandbox_batch` is checked as a `Bash` command: the commands of a batch, in order, one per line. The same check runs as the command `omc public-check` (see below).
 
 What it checks before a write that sends text out:
 
