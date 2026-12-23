@@ -72,6 +72,7 @@ import {
 import { secretCommand } from './commands/secret.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
+import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
@@ -1724,6 +1725,25 @@ tmpCmd
   .option('--yes', 'delete the listed items')
   .action((options: { yes?: boolean }) => {
     printTmpResult(runTmpCommand('deep', { cwd: process.cwd(), yes: options.yes }));
+  });
+
+/**
+ * TDD guard command: writes the defaults of its rules and instructions files under the state root of the project (tdd-guard/)
+ */
+const tddGuardCmd = program
+  .command('tdd-guard')
+  .description('Manage the TDD guard rules of the project');
+
+tddGuardCmd
+  .command('init')
+  .description('Write the default rules.json and instructions.md under the state root tdd-guard/ (existing files are kept)')
+  .addHelpText('after', `
+Examples:
+  $ omc tdd-guard init
+`)
+  .action(async () => {
+    const exitCode = await tddGuardInitCommand();
+    process.exit(exitCode);
   });
 
 /**
