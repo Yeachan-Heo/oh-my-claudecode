@@ -21,9 +21,6 @@ const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 hardenWindowsExeSearch();
 
 const { mask } = require('./lib/redact.cjs');
-const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
-
-hardenWindowsExeSearch();
 
 const PROBE_TIMEOUT_MS = 3000;
 const KIRO_TIMEOUT_MS = 10000;

@@ -21,7 +21,7 @@ describe('buildClaudeGoalInstruction with replan hints', () => {
       const block = '[REPLAN HINTS] Advisory only.\n- prefer (medium): Prefer validated outcome evidence. [decision:abc123]';
 
       const plain = buildClaudeGoalInstruction(started.goal!, started.plan);
-      const withHints = buildClaudeGoalInstruction(started.goal!, started.plan, block);
+      const withHints = buildClaudeGoalInstruction(started.goal!, started.plan, undefined, block);
 
       expect(withHints).toBe(`${plain}\n\n${block}`);
       expect(plain).not.toContain('[REPLAN HINTS]');
