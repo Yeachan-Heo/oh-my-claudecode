@@ -91,6 +91,7 @@
     "./skills/hud/",
     "./skills/import-session/",
     "./skills/in-your-own-words/",
+    "./skills/instructions-promote/",
     "./skills/integration-branch/",
     "./skills/intent/",
     "./skills/interrogate/",
