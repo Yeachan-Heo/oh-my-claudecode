@@ -106,7 +106,7 @@ describe('omc channel', () => {
     it('never runs claude directly on Windows, even when a claude on PATH would be found', async () => {
       process.env.OMC_CHANNEL = '1';
       // A claude on PATH records a direct start in its own file; the cmd.exe fake writes its arguments to ARGV_OUT.
-      writeFileSync(join(dir, 'bin', 'claude'), '#!/bin/sh\ntouch "$ARGV_OUT.direct"\n', { mode: 0o755 });
+      writeFileSync(join(dir, 'bin', 'claude'), '#!/bin/sh\n: > "$ARGV_OUT.direct"\n', { mode: 0o755 });
       await launchOnWindows(['--model', 'sonnet', 'run the tests']);
 
       expect(existsSync(`${argvFile}.direct`)).toBe(false);
