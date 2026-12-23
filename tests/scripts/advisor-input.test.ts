@@ -13,6 +13,20 @@ const { shownFromPrompt } = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 
   shownFromPrompt: (prompt: string, files?: string[]) => Record<string, number[]>;
 };
 
+const { maskSecrets } = requireCjs(join(REPO, 'scripts', 'provider', 'lib', 'advisor-input.cjs')) as {
+  maskSecrets: (text: string) => string;
+};
+
+describe('advisor input: a credential value ends in a sentence dot', () => {
+  it('masks the value and keeps the sentence dot after it', () => {
+    expect(maskSecrets('api_key: abcdefghijk1.')).toBe('api_key: [REDACTED].');
+  });
+
+  it('leaves a value with no digit and a sentence dot as it is', () => {
+    expect(maskSecrets('api_key: abcdefghijkl.')).toBe('api_key: abcdefghijkl.');
+  });
+});
+
 describe('advisor input: shown lines are keyed by file name', () => {
   it('a file named constructor or __proto__ gets its own list of shown lines', () => {
     const prompt = [
