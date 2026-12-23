@@ -85,6 +85,15 @@ import {
   backupRestoreCommand,
   backupVerifyCommand,
 } from './commands/backup.js';
+import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import {
+  memoryDiagnoseCommand,
+  memoryForgetCommand,
+  memoryIndexCommand,
+  memoryResetCommand,
+  memorySearchCommand,
+  memoryStatusCommand,
+} from './commands/memory.js';
 import { sessionStuckCommand } from './commands/session-stuck.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
@@ -126,12 +135,14 @@ import { rtkCheckCommand } from './commands/rtk-check.js';
 import { fleetCommand } from './commands/fleet.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
+import { teamReportCommand } from './commands/team-report.js';
 import { repoRecapCommand } from './commands/repo-recap.js';
 import { factoryCommand } from './commands/factory.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { sshCommand } from './commands/ssh.js';
 import { mcpCommand } from './commands/mcp-registry.js';
+import { mobileCommand } from './commands/mobile.js';
 import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
@@ -1454,6 +1465,70 @@ memoryDirectivesCmd
     await memoryDirectivesListCommand({ json: options.json, workingDirectory: process.cwd() });
   });
 
+/**
+ * Memory index commands. The index is read only when OMC_MEMORY_INDEX=1;
+ * the commands themselves work without it.
+ */
+memoryCmd
+  .command('status')
+  .description('Show the memory index switch, the index file and the vector state')
+  .action(async () => {
+    await memoryStatusCommand(resolveProjectMemoryRoot(process.cwd()));
+  });
+
+memoryCmd
+  .command('index')
+  .description('Build or refresh the memory index')
+  .option('--force', 'Rebuild from nothing, which also re-embeds after a model change')
+  .action(async (options) => {
+    const exitCode = await memoryIndexCommand(resolveProjectMemoryRoot(process.cwd()), { force: options.force });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('reset')
+  .description('Delete the memory index; wiki pages and notes are kept')
+  .action(async () => {
+    await memoryResetCommand(resolveProjectMemoryRoot(process.cwd()));
+  });
+
+memoryCmd
+  .command('search <query>')
+  .description('Search wiki pages, notes, directives and the notepad')
+  .option('--kind <kinds>', 'Comma-separated kinds: wiki, note, directive, notepad')
+  .option('--limit <n>', 'Maximum number of hits', integerOption(1), 10)
+  .option('--json', 'Output as JSON')
+  .action(async (query: string, options) => {
+    const kinds = typeof options.kind === 'string' ? options.kind.split(',') : undefined;
+    const exitCode = await memorySearchCommand(
+      resolveProjectMemoryRoot(process.cwd()),
+      query,
+      { kinds, limit: options.limit, json: options.json },
+    );
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('forget')
+  .description('Delete the wiki pages whose sources are only this session')
+  .requiredOption('--session <id>', 'Session id to forget')
+  .option('--dry-run', 'List the pages without deleting them')
+  .action(async (options) => {
+    const exitCode = await memoryForgetCommand(
+      resolveProjectMemoryRoot(process.cwd()),
+      { session: options.session, dryRun: options.dryRun },
+    );
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('diagnose')
+  .description('Check whether the memory index can run (better-sqlite3, FTS5, vectors)')
+  .action(async () => {
+    const exitCode = await memoryDiagnoseCommand(resolveProjectMemoryRoot(process.cwd()));
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
 memoryDirectivesCmd
   .command('remove <id>')
   .description('Remove a directive by the id shown in `omc memory directives list`')
@@ -2440,6 +2515,7 @@ program.addCommand(rtkCheckCommand());
 program.addCommand(fleetCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
+if (process.env.OMC_TEAM_REPORT === '1') program.addCommand(teamReportCommand());
 program.addCommand(toolsCommand());
 program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
@@ -2450,6 +2526,7 @@ program.addCommand(mcpCommand());
 program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
 program.addCommand(remoteCommand());
 program.addCommand(secretCommand());
 program.addCommand(profileCommand());

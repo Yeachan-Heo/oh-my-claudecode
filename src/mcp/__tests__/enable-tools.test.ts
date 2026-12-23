@@ -82,6 +82,7 @@ const BUDGET_BYTES: Record<string, number> = {
   hindsight: 1200,
   research: 3100,
   ssh: 1900,
+  'ssh-files': 3500,
   remote: 1900,
   image: 2600,
   path: 3000,
@@ -100,6 +101,7 @@ const BUDGET_BYTES: Record<string, number> = {
   document: 550,
   review: 3000,
   secrets: 1100,
+  tts: 1400,
 };
 
 let savedHome: string | undefined;

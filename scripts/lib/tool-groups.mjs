@@ -37,6 +37,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'hindsight': 'hindsight',
   'research': 'research',
   'ssh': 'ssh',
+  'ssh-files': 'ssh-files',
   'remote': 'remote',
   'image': 'image',
   'path': 'path',
@@ -53,6 +54,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'custom': 'custom',
   'document': 'document',
   'secrets': 'secrets',
+  'tts': 'tts',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -67,6 +69,7 @@ const OPT_IN_GROUPS = [
   'hindsight',
   'research',
   'ssh',
+  'ssh-files',
   'remote',
   'image',
   'path',
@@ -83,6 +86,7 @@ const OPT_IN_GROUPS = [
   'document',
   'review',
   'secrets',
+  'tts',
 ];
 
 function parseGroupList(value) {
