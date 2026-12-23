@@ -307,6 +307,8 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     const stale = () => optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite' } as unknown as ToolDef[]);
     expect(stale).toThrow(TypeError);
     expect(stale).toThrow('optInInstructions(tools)');
+  });
+
   it('registers the research tools in the research group', () => {
     const names = buildOptInTools({ OMC_ENABLE_TOOLS: 'research' }).map((tool) => tool.name);
     for (const name of ['research_start', 'research_exec', 'research_complete', 'research_ledger']) {
