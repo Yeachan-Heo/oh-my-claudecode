@@ -1154,6 +1154,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SPARKSHELL",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
       "class": "public"
     },
