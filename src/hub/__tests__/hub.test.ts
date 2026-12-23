@@ -1,10 +1,13 @@
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
 import { createConnection, Server as NetServer, type AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hubCommand } from '../../cli/commands/hub.js';
 import { failResult, okResult, type CoordinatorResult } from '../../coordinator/envelope.js';
-import { createHubServer, type HubCall } from '../server.js';
+import { coordinatorEnvOf, createHubServer, type HubCall } from '../server.js';
 
 // The coordinator core is replaced by this fake: it answers like the change and read tools and records every call.
 const SECRET = 'hub-test-secret-0123456789abcdef';
@@ -16,6 +19,7 @@ const QUESTION = {
   created_at: '2026-12-18T00:00:00.000Z',
 };
 const EVENT = { seq: 1, event_id: 'e1', created_at: '2026-12-18T00:00:00.000Z', type: 'turn_completed', last_assistant_message: 'done here' };
+const PERMISSION = { request_id: 'p1', tool_name: 'Bash', tool_input: { command: 'ls' } };
 
 interface FakeCall {
   name: string;
@@ -38,7 +42,7 @@ function fakeBackend(sessions: unknown[] = [SESSION_ROW]): FakeBackend {
       case 'list_questions':
         return okResult(name, { questions: [QUESTION], gates: true });
       case 'list_permission_requests':
-        return okResult(name, { requests: [], gates: true });
+        return okResult(name, { requests: [PERMISSION], gates: true });
       case 'send_prompt':
         return okResult(name, { key: 's1', turn_id: 2, id: 's1', forked: false });
       case 'start_session':
@@ -177,6 +181,12 @@ describe('omc hub serve startup', () => {
     expect(await isListening(port)).toBe(false);
   });
 
+  it('exits 1 when the secret has a character a URL would change, before listening', async () => {
+    const port = await freePort();
+    expect(await hubCommand('serve', ['--port', String(port)], { OMC_HUB: '1', OMC_HUB_SECRET: `${SECRET}+x` })).toBe(1);
+    expect(await isListening(port)).toBe(false);
+  });
+
   it('listens on the port with the switch on and valid options, and returns 0', async () => {
     const port = await freePort();
     const listened: NetServer[] = [];
@@ -254,6 +264,13 @@ describe('hub read API', () => {
     expect((await send(port, 'GET', `/?secret=${SECRET.slice(0, -1)}`)).status).toBe(401);
   });
 
+  it('marks the cookie Secure when the public address is https', async () => {
+    const { port } = await start({}, { secret: SECRET, publicUrl: 'https://t.example' });
+    const redirect = await send(port, 'GET', `/?secret=${encodeURIComponent(SECRET)}`, { host: 't.example' });
+    expect(redirect.status).toBe(302);
+    expect(String(redirect.headers['set-cookie']?.[0] ?? '')).toContain('; Secure');
+  });
+
   it('streams watch_events as server-sent events', async () => {
     const { port, backend } = await start({}, { secret: SECRET });
     const { contentType, body } = await new Promise<{ contentType: string; body: string }>((resolve, reject) => {
@@ -278,11 +295,12 @@ describe('hub read API', () => {
   });
 
   it('lists the open questions and permission requests of the registered sessions', async () => {
-    const { port } = await start({}, { secret: SECRET });
+    const { port, backend } = await start({}, { secret: SECRET });
     const questions = await send(port, 'GET', '/api/questions', auth);
     expect(JSON.parse(questions.body).questions).toEqual([{ ...QUESTION, session: 's1' }]);
     const permissions = await send(port, 'GET', '/api/permissions', auth);
-    expect(JSON.parse(permissions.body).requests).toEqual([]);
+    expect(JSON.parse(permissions.body)).toEqual({ requests: [{ ...PERMISSION, session: 's1' }], errors: [] });
+    expect(backend.count('list_permission_requests')).toBe(1);
   });
 
   it('asks the coordinator only about registered sessions, and lists no error for a session it does not manage', async () => {
@@ -330,6 +348,32 @@ describe('hub read API', () => {
       request.end();
     });
     expect(text.startsWith(': ok\n\n')).toBe(true);
+  });
+
+  it('stops reading the log once the client goes away, and asks with Last-Event-ID and the poll timeout', async () => {
+    const { port, backend } = await start({}, { secret: SECRET });
+    await new Promise<void>((resolve, reject) => {
+      const request = httpRequest({ host: '127.0.0.1', port, method: 'GET', path: '/api/sessions/s1/events', headers: { ...auth, 'last-event-id': '3' } }, (response) => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => {
+          body += chunk;
+          if (body.includes(': keep-alive')) {
+            request.destroy();
+            resolve();
+          }
+        });
+      });
+      request.on('error', reject);
+      request.end();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const polled = backend.count('watch_events');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(backend.count('watch_events')).toBe(polled);
+    const watches = backend.calls.filter((call) => call.name === 'watch_events').map((call) => call.args);
+    expect(watches[0]).toEqual({ session: 's1', after_seq: 3, timeout_ms: 0 });
+    expect(watches[1]).toEqual({ session: 's1', after_seq: 3, timeout_ms: 25000 });
   });
 
   it('answers an unknown session with its status before any stream starts', async () => {
@@ -383,6 +427,59 @@ describe('hub mutations', () => {
       expect(JSON.parse(reply.body).error.code).toBe('prompt_not_allowed');
     }
     expect(backend.count('send_prompt')).toBe(0);
+  });
+
+  it('refuses a change without the secret or with a wrong one on every change route, and calls no coordinator tool', async () => {
+    const { port, backend } = await start({ OMC_COORDINATOR_MCP_MUTATIONS: '1' }, { secret: SECRET });
+    const changes: Array<[string, unknown]> = [
+      ['/api/sessions', { cwd: '/work/projekt', prompt: 'go' }],
+      ['/api/sessions/s1/prompt', { prompt: 'hello' }],
+      ['/api/sessions/s1/stop', {}],
+      ['/api/questions/q1/answer', { answers: { 'Pick one?': 'B' } }],
+      ['/api/permissions/p1/decision', { decision: 'allow' }],
+    ];
+    const headerSets: Array<Record<string, string>> = [{}, { authorization: `Bearer ${SECRET.slice(0, -1)}` }];
+    for (const headers of headerSets) {
+      for (const [path, body] of changes) {
+        expect((await send(port, 'POST', path, headers, body)).status).toBe(401);
+      }
+    }
+    expect(backend.calls).toEqual([]);
+  });
+
+  it('refuses a first prompt that starts with / or ! when a session starts, and starts nothing', async () => {
+    const { port, backend } = await start({ OMC_COORDINATOR_MCP_MUTATIONS: '1' }, { secret: SECRET });
+    const reply = await send(port, 'POST', '/api/sessions', auth, { cwd: '/work/projekt', prompt: ' !ls' });
+    expect(reply.status).toBe(400);
+    expect(JSON.parse(reply.body).error.code).toBe('prompt_not_allowed');
+    expect(backend.count('start_session')).toBe(0);
+  });
+
+  it('keeps the hub secret out of the environment the coordinator runs with', () => {
+    expect(coordinatorEnvOf({ OMC_HUB: '1', OMC_HUB_SECRET: SECRET, PATH: '/usr/bin' })).toEqual({ OMC_HUB: '1', PATH: '/usr/bin' });
+  });
+
+  it.skipIf(process.platform === 'win32')('never hands the hub secret to the host starter the default coordinator runs', async () => {
+    // The shebang is the absolute node path: the starter runs with an environment without PATH, where `env node` may not find node.
+    // A shebang line cannot hold a space, so the path must have none.
+    if (/\s/.test(process.execPath)) throw new Error(`process.execPath has a space, the starter shebang cannot use it: ${process.execPath}`);
+    const dir = mkdtempSync(join(tmpdir(), 'hub-starter-'));
+    try {
+      const seen = join(dir, 'env-keys.json');
+      const starter = join(dir, 'claude');
+      writeFileSync(starter, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(seen)}, JSON.stringify(Object.keys(process.env)));\nprocess.stdout.write('[]');\n`);
+      chmodSync(starter, 0o755);
+      const server = createHubServer({ env: { OMC_HUB: '1', OMC_HUB_SECRET: SECRET, OMC_JEV_SESSION_STARTER: starter }, secret: SECRET });
+      servers.push(server);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      const port = (server.address() as AddressInfo).port;
+      expect((await send(port, 'GET', '/api/sessions', auth)).status).toBe(200);
+      const keys = JSON.parse(readFileSync(seen, 'utf8')) as string[];
+      expect(keys).toContain('OMC_HUB');
+      expect(keys).not.toContain('OMC_HUB_SECRET');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('refuses a body that is not JSON with 415', async () => {
@@ -449,7 +546,13 @@ interface Element {
   className: string;
   setAttribute(name: string, value: string): void;
   appendChild(child: Element): Element;
-  addEventListener(type: string, listener: () => void): void;
+  selected: boolean;
+  multiple: boolean;
+  disabled: boolean;
+  listeners: Record<string, Array<(event: unknown) => void>>;
+  addEventListener(type: string, listener: (event: unknown) => void): void;
+  click(): void;
+  dispatch(type: string, event?: unknown): void;
 }
 
 /** A minimal DOM: elements, text and listeners. Every element created is kept, so a test can search them. */
@@ -481,7 +584,19 @@ function fakeDocument(html: string) {
         this.children.push(child);
         return child;
       },
-      addEventListener() {},
+      selected: false,
+      multiple: false,
+      disabled: false,
+      listeners: {},
+      addEventListener(type: string, listener: (event: unknown) => void) {
+        this.listeners[type] = [...(this.listeners[type] ?? []), listener];
+      },
+      click() {
+        this.dispatch('click');
+      },
+      dispatch(type: string, event: unknown = { preventDefault() {} }) {
+        for (const listener of this.listeners[type] ?? []) listener(event);
+      },
     };
     created.push(element);
     return element;
@@ -489,6 +604,7 @@ function fakeDocument(html: string) {
   for (const match of html.matchAll(/\sid="([^"]+)"/g)) byId.set(match[1], make('div'));
   return {
     created,
+    byId,
     document: {
       getElementById: (id: string) => byId.get(id) ?? null,
       createElement: (tag: string) => make(tag),
@@ -530,8 +646,7 @@ describe('hub page', () => {
       EventSource: class {
         close() {}
       },
-      setInterval: () => 0,
-      clearInterval: () => {},
+      setTimeout: () => 0,
       console,
     });
     for (let tick = 0; tick < 5; tick++) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -562,11 +677,10 @@ describe('hub page', () => {
       EventSource: class {
         close() {}
       },
-      setInterval: (refresh: () => void) => {
+      setTimeout: (refresh: () => void) => {
         tick = refresh;
         return 0;
       },
-      clearInterval: () => {},
       console,
     });
     const settle = async () => {
@@ -575,13 +689,13 @@ describe('hub page', () => {
     await settle();
     const [picked] = dom.created.filter((element) => element.tagName === 'SELECT');
     expect(picked).toBeDefined();
-    picked.value = 'B';
+    picked.children[1].selected = true;
     changed = true;
     tick();
     await settle();
     const selects = dom.created.filter((element) => element.tagName === 'SELECT');
     expect(selects).toHaveLength(3);
-    expect(selects[1].value).toBe('B');
+    expect(selects[1].children.map((option) => option.selected)).toEqual([false, true]);
   });
 
   it('does not rebuild the question box on a refresh when the questions did not change', async () => {
@@ -604,11 +718,10 @@ describe('hub page', () => {
       EventSource: class {
         close() {}
       },
-      setInterval: (refresh: () => void) => {
+      setTimeout: (refresh: () => void) => {
         tick = refresh;
         return 0;
       },
-      clearInterval: () => {},
       console,
     });
     const settle = async () => {
@@ -620,5 +733,297 @@ describe('hub page', () => {
     tick();
     await settle();
     expect(dom.created.filter((element) => element.tagName === 'SELECT')).toHaveLength(built);
+  });
+});
+
+type PageRequest = { url: string; method: string; body: unknown };
+type PageReply = { status?: number; data: Record<string, unknown> };
+
+interface MountedPage {
+  dom: ReturnType<typeof fakeDocument>;
+  sources: Array<{ onmessage?: (message: { data: string }) => void }>;
+  tick: () => void;
+  settle: () => Promise<void>;
+  timers: { armed: number };
+}
+
+/** Loads the page script into the fake DOM; `reply` answers every fetch the page makes. */
+async function mountPage(reply: (request: PageRequest) => PageReply | Promise<PageReply>): Promise<MountedPage> {
+  const { port } = await start({}, { secret: SECRET });
+  const page = await send(port, 'GET', '/', { cookie: `omc_hub=${encodeURIComponent(SECRET)}` });
+  const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(page.body)?.[1] ?? '';
+  const dom = fakeDocument(page.body);
+  const sources: MountedPage['sources'] = [];
+  const timers = { armed: 0 };
+  let tick: () => void = () => {};
+  const fetchStub = async (url: string, init?: { method?: string; body?: string }) => {
+    const out = await reply({ url, method: init?.method ?? 'GET', body: init?.body === undefined ? undefined : JSON.parse(init.body) });
+    const status = out.status ?? 200;
+    return { ok: status < 400, status, json: async () => out.data };
+  };
+  runInNewContext(script, {
+    document: dom.document,
+    fetch: fetchStub,
+    EventSource: class {
+      onmessage?: (message: { data: string }) => void;
+      constructor() {
+        sources.push(this);
+      }
+      close() {}
+    },
+    setTimeout: (refresh: () => void) => {
+      tick = refresh;
+      timers.armed += 1;
+      return 0;
+    },
+    console,
+  });
+  const settle = async () => {
+    for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setTimeout(resolve, 5));
+  };
+  await settle();
+  return { dom, sources, timers, tick: () => tick(), settle };
+}
+
+/** The listings the page reads on each refresh, answered from the given sessions; undefined for any other request. */
+function listings(request: PageRequest, sessions: unknown[] = []): PageReply | undefined {
+  if (request.url.startsWith('/api/sessions')) return { data: { sessions, errors: [] } };
+  if (request.url.startsWith('/api/questions')) return { data: { questions: [], errors: [] } };
+  if (request.url.startsWith('/api/permissions')) return { data: { requests: [], errors: [] } };
+  return undefined;
+}
+
+function setValue(dom: ReturnType<typeof fakeDocument>, id: string, value: string): void {
+  const field = dom.byId.get(id);
+  if (field) field.value = value;
+}
+
+function findButton(dom: ReturnType<typeof fakeDocument>, label: string): Element | undefined {
+  return dom.created.find((element) => element.tagName === 'BUTTON' && element.textContent === label);
+}
+
+describe('hub page actions', () => {
+  it('sends every option picked in a multi-select question, not just the first', async () => {
+    const posted: PageRequest[] = [];
+    const multi = {
+      question_id: 'q9',
+      session: 's1',
+      questions: [{ question: 'Which?', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }] }],
+    };
+    const { dom, settle } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        posted.push(request);
+        return { data: { accepted: true } };
+      }
+      if (request.url.startsWith('/api/questions')) return { data: { questions: [multi], errors: [] } };
+      if (request.url.startsWith('/api/permissions')) return { data: { requests: [], errors: [] } };
+      return { data: { sessions: [], errors: [] } };
+    });
+    const select = dom.created.find((element) => element.tagName === 'SELECT');
+    expect(select?.multiple).toBe(true);
+    const [first, , third] = select?.children ?? [];
+    first.selected = true;
+    third.selected = true;
+    findButton(dom, 'Answer')?.click();
+    await settle();
+    expect(posted.map((request) => [request.url, request.body])).toEqual([['/api/questions/q9/answer', { answers: { 'Which?': ['A', 'C'] } }]]);
+  });
+
+  it('sends the one option picked in a single-choice question as its label, not as a list', async () => {
+    const posted: PageRequest[] = [];
+    const single = { question_id: 'q8', session: 's1', questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }] };
+    const { dom, settle } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        posted.push(request);
+        return { data: { accepted: true } };
+      }
+      if (request.url.startsWith('/api/questions')) return { data: { questions: [single], errors: [] } };
+      return listings(request) ?? { data: {} };
+    });
+    const select = dom.created.find((element) => element.tagName === 'SELECT');
+    expect(select?.multiple).toBe(false);
+    const [, second] = select?.children ?? [];
+    second.selected = true;
+    findButton(dom, 'Answer')?.click();
+    await settle();
+    expect(posted.map((request) => [request.url, request.body])).toEqual([['/api/questions/q8/answer', { answers: { 'Which?': 'B' } }]]);
+  });
+
+  it('keeps a refused message in view through the refresh and clears it only once it is sent', async () => {
+    let refused = true;
+    const { dom, settle, tick } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        return refused ? { status: 409, data: { error: { code: 'session_busy' } } } : { data: { accepted: true } };
+      }
+      return listings(request, [{ id: 's1', name: 'work', state: 'done' }]) ?? { data: {} };
+    });
+    findButton(dom, 'work')?.click();
+    setValue(dom, 'send-prompt', 'hello');
+    dom.byId.get('send')?.dispatch('submit');
+    await settle();
+    tick();
+    await settle();
+    expect(dom.byId.get('actionline')?.textContent).toBe('session_busy');
+    expect(dom.byId.get('statusline')?.textContent).toMatch(/^Updated /);
+    expect(dom.byId.get('send-prompt')?.value).toBe('hello');
+    refused = false;
+    dom.byId.get('send')?.dispatch('submit');
+    await settle();
+    expect(dom.byId.get('actionline')?.textContent).toBe('Message sent.');
+    expect(dom.byId.get('send-prompt')?.value).toBe('');
+  });
+
+  it('keeps a message typed while the send is pending, and clears only the message that was sent', async () => {
+    let release: () => void = () => {};
+    const { dom, settle } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        return new Promise<PageReply>((resolve) => {
+          release = () => resolve({ data: { accepted: true } });
+        });
+      }
+      return listings(request, [{ id: 's1', name: 'work', state: 'done' }]) ?? { data: {} };
+    });
+    findButton(dom, 'work')?.click();
+    setValue(dom, 'send-prompt', 'first');
+    dom.byId.get('send')?.dispatch('submit');
+    await settle();
+    setValue(dom, 'send-prompt', 'second');
+    release();
+    await settle();
+    expect(dom.byId.get('actionline')?.textContent).toBe('Message sent.');
+    expect(dom.byId.get('send-prompt')?.value).toBe('second');
+  });
+
+  it('keeps a first prompt typed while the start is pending, and clears only the fields that were sent', async () => {
+    let release: () => void = () => {};
+    const { dom, settle } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        return new Promise<PageReply>((resolve) => {
+          release = () => resolve({ data: { key: 'new-1' } });
+        });
+      }
+      return listings(request) ?? { data: {} };
+    });
+    setValue(dom, 'new-cwd', '/work/projekt');
+    setValue(dom, 'new-prompt', 'go');
+    dom.byId.get('new-session')?.dispatch('submit');
+    await settle();
+    setValue(dom, 'new-prompt', 'next');
+    release();
+    await settle();
+    expect(dom.byId.get('new-cwd')?.value).toBe('');
+    expect(dom.byId.get('new-prompt')?.value).toBe('next');
+  });
+
+  it('sends one start for a double press, with one idempotency key, and clears the form once it succeeds', async () => {
+    const starts: PageRequest[] = [];
+    let release: () => void = () => {};
+    const { dom, settle } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        starts.push(request);
+        return new Promise<PageReply>((resolve) => {
+          release = () => resolve({ data: { key: 'new-1' } });
+        });
+      }
+      return listings(request) ?? { data: {} };
+    });
+    setValue(dom, 'new-cwd', '/work/projekt');
+    setValue(dom, 'new-prompt', 'go');
+    const form = dom.byId.get('new-session');
+    form?.dispatch('submit');
+    form?.dispatch('submit');
+    await settle();
+    expect(starts).toHaveLength(1);
+    expect(starts[0].body).toMatchObject({ cwd: '/work/projekt', prompt: 'go', idempotency_key: expect.any(String) });
+    expect(dom.byId.get('start-button')?.disabled).toBe(true);
+    release();
+    await settle();
+    expect(dom.byId.get('start-button')?.disabled).toBe(false);
+    expect(dom.byId.get('new-prompt')?.value).toBe('');
+    expect(dom.byId.get('new-cwd')?.value).toBe('');
+  });
+
+  it('sends each permission decision and the stop with its own method and path', async () => {
+    const sent: PageRequest[] = [];
+    const { dom, sources, settle } = await mountPage((request) => {
+      if (request.method === 'POST') {
+        sent.push(request);
+        return { data: { ok: true } };
+      }
+      if (request.url.startsWith('/api/permissions')) {
+        return { data: { requests: [{ request_id: 'p1', session: 's1', tool_name: 'Bash', tool_input: {} }], errors: [] } };
+      }
+      return listings(request, [{ id: 's1', name: 'work', state: 'done' }]) ?? { data: {} };
+    });
+    findButton(dom, 'work')?.click();
+    await settle();
+    findButton(dom, 'Allow')?.click();
+    await settle();
+    findButton(dom, 'Deny')?.click();
+    await settle();
+    dom.byId.get('stop')?.click();
+    await settle();
+    expect(sent.map((request) => [request.url, request.body])).toEqual([
+      ['/api/permissions/p1/decision', { decision: 'allow' }],
+      ['/api/permissions/p1/decision', { decision: 'deny' }],
+      ['/api/sessions/s1/stop', {}],
+    ]);
+    sources[0].onmessage?.({ data: JSON.stringify({ type: 'turn_completed', last_assistant_message: 'done here' }) });
+    expect(dom.byId.get('tail')?.textContent).toBe('done here');
+  });
+
+  it('shows a permission request as text, markup included', async () => {
+    const { dom, settle } = await mountPage((request) => {
+      if (request.url.startsWith('/api/permissions')) {
+        return { data: { requests: [{ request_id: 'p1', session: NAME, tool_name: NAME, tool_input: { command: NAME } }], errors: [] } };
+      }
+      return listings(request) ?? { data: {} };
+    });
+    await settle();
+    expect(dom.created.some((element) => element.textContent === `Session ${NAME} asks to use ${NAME}`)).toBe(true);
+    expect(dom.byId.get('statusline')?.textContent).toMatch(/^Updated /);
+    expect(dom.created.some((element) => element.tagName === 'IMG')).toBe(false);
+  });
+
+  it('arms the next refresh only after the previous one settles', async () => {
+    let open: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const { timers, settle } = await mountPage(async (request) => {
+      await gate;
+      return listings(request) ?? { data: {} };
+    });
+    expect(timers.armed).toBe(0);
+    open();
+    await settle();
+    expect(timers.armed).toBe(1);
+  });
+
+  it('does not rebuild the permission cards on a refresh when the requests did not change', async () => {
+    const { dom, tick, settle } = await mountPage((request) => {
+      if (request.url.startsWith('/api/permissions')) {
+        return { data: { requests: [{ request_id: 'p1', session: 's1', tool_name: 'Bash', tool_input: { command: 'ls' } }], errors: [] } };
+      }
+      return listings(request) ?? { data: {} };
+    });
+    const cards = () => dom.created.filter((element) => element.tagName === 'PRE');
+    const built = cards().length;
+    expect(built).toBe(1);
+    tick();
+    await settle();
+    expect(cards()).toHaveLength(built);
+  });
+
+  it('rebuilds the permission cards on a refresh when the requests changed', async () => {
+    let requests: unknown[] = [{ request_id: 'p1', session: 's1', tool_name: 'Bash', tool_input: { command: 'ls' } }];
+    const { dom, tick, settle } = await mountPage((request) => {
+      if (request.url.startsWith('/api/permissions')) return { data: { requests, errors: [] } };
+      return listings(request) ?? { data: {} };
+    });
+    requests = [{ request_id: 'p2', session: 's1', tool_name: 'Edit', tool_input: { command: 'pwd' } }];
+    tick();
+    await settle();
+    expect(dom.byId.get('permissions')?.children.map((card) => card.children[0]?.textContent)).toEqual(['Session s1 asks to use Edit']);
   });
 });
