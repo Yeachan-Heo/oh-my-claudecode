@@ -83,15 +83,15 @@ const SECRET_LABEL_QUOTE =
  * for a secret word by the caller. Each part is read once, so the cost is linear.
  */
 const BLOCK_HEADER =
-  /^(?<before>(?<lead>[ \t]*(?:-[ \t]+)*)"?(?<key>'[^'\r\n]*'|(?:--)?[^\s:=#"'\-](?:[^:=#\r\n]*[^\s:=#\r\n])?)[ \t]*(?::|=(?!>))[ \t]*(?:(?:!\S*|&\S+)[ \t]+)*)[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
+  /^(?<before>(?<lead>[ \t]*(?:-[ \t]+)*)"?(?<key>'[^'\r\n]*'|(?:--)?[^\s:=#"'\-](?:[^:=#\r\n]*[^\s:=#\r\n])?)[ \t]*(?::|=(?!>))[ \t]*(?:(?:!\S*|&\S+)[ \t]+)*)[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#[^\r\n]*|[ \t]*)$/;
 /** A secret word anywhere in a key name: `SECRET_KEY_BASE`, `secrets`, `API key`, `DB_PASSWORD`. */
 const SECRET_KEY_WORD = /key|token|secret|password|passwd|passphrase|pwd|pass|credential/i;
 /**
  * The prefix of a line of a quoted, diffed or numbered text: one or more `>` quote marks, `+`, a `-` (a diff mark or the dash of a grep line
  * number; `--` opens a key and is not a prefix), or a line number: `12: ` and `12-` from grep, or the padded number of `cat -n` and the tab or
- * arrow after it. It is removed before the indentation of a block is read.
+ * arrow after it. It is removed before the indentation of a block is read; a number counts only with its separator, so a bare digit line stays content.
  */
-const BLOCK_LINE_PREFIX = /^(?:>+[ \t]?|\+|-(?!-)|[ \t]*\d+(?:\t|\u2192)|\d+(?:[:|][ \t]?|[ \t]|-)?)?/;
+const BLOCK_LINE_PREFIX = /^(?:>+[ \t]?|\+|-(?!-)|[ \t]*\d+(?:\t|\u2192)|\d+(?:[:|][ \t]?|[ \t]|-))?/;
 /** The most characters of a quoted value that are masked. A value that does not close within the limit is masked to the end of the text. */
 const QUOTED_SECRET_LIMIT = 2000;
 /**
@@ -183,144 +183,79 @@ const JSON_STRING_OPEN = /[:,[]\s*"/g;
 const JSON_OPEN_TRIES = 32;
 
 /**
- * The header of a block in a line, after its prefix: at the start of the line, or after a JSON string that opens in the line, as in
- * `{"text": "token: >-`. The openers are tried from the right and the first one that reads as a header wins, whatever its key: a quoted
- * text after the real header that reads as a header with another key (`{"a":"token: >- # see, "a: |`) takes its place, and the secret
- * header to its left is then not seen. `start` is where the header begins in `rest`; `groups` are its named groups.
+ * The header with a secret key in a piece, after its prefix: at the start of the piece, or after a JSON string that opens in it, as in
+ * `{"text": "token: >-`. The start is tried first, then the openers from the right. A header with another key is passed over, so a quoted
+ * text after the secret header (`{"a":"token: >- # see, "a: |`) does not hide it. `start` is where the header begins in `rest`.
  */
 function findBlockHeader(rest: string): { start: number; groups: Record<string, string | undefined> } | undefined {
-  const match = BLOCK_HEADER.exec(rest);
-  if (match?.groups) return { start: 0, groups: match.groups };
   const starts: number[] = [];
   for (const open of rest.matchAll(JSON_STRING_OPEN)) starts.push((open.index ?? 0) + open[0].length);
-  for (const start of starts.slice(-JSON_OPEN_TRIES).reverse()) {
-    const inner = BLOCK_HEADER.exec(rest.slice(start));
-    if (inner?.groups) return { start, groups: inner.groups };
+  for (const start of [0, ...starts.slice(-JSON_OPEN_TRIES).reverse()]) {
+    const match = BLOCK_HEADER.exec(rest.slice(start));
+    if (match?.groups && SECRET_KEY_WORD.test(match.groups.key ?? '')) return { start, groups: match.groups };
   }
   return undefined;
 }
 
-/** A piece or a whole text line as the block rules read it: its prefix, the text after it, its indentation, the measured indentation and whether it is blank. */
-interface BlockShape {
+/** A piece of a text as the block rules read it: its prefix, the text after it, the white space that starts it and its indentation. */
+interface PieceShape {
   readonly prefix: string;
   readonly rest: string;
+  readonly lead: number;
   readonly indent: number;
-  readonly measured: number;
-  readonly blank: boolean;
 }
 
-function blockShape(text: string): BlockShape {
-  const prefix = BLOCK_LINE_PREFIX.exec(text)?.[0] ?? '';
-  const rest = text.slice(prefix.length);
-  const indent = rest.length - rest.trimStart().length;
-  // The leading white space of the whole text counts too: the padding of a numbered line is no part of the content.
-  return { prefix, rest, indent, measured: Math.max(text.length - text.trimStart().length, indent), blank: rest.trim() === '' };
-}
-
-/** The index of the last piece of the text line that starts at `from`: its serialized breaks are followed up to the next real LF. */
-function lineEnd(parts: readonly string[], from: number): number {
-  let end = from;
-  while (end + 2 < parts.length && !(parts[end + 1] ?? '').includes('\n')) end += 2;
-  return end;
+function pieceShape(piece: string): PieceShape {
+  const prefix = BLOCK_LINE_PREFIX.exec(piece)?.[0] ?? '';
+  const rest = piece.slice(prefix.length);
+  const lead = rest.length - rest.trimStart().length;
+  // The padding of a numbered line counts too: it can only make the line deeper, so the line is masked.
+  return { prefix, rest, lead, indent: Math.max(piece.length - piece.trimStart().length, lead) };
 }
 
 /**
- * Masks every line of a YAML block scalar under a secret key: the header's indicators, then each following line indented deeper than the
- * key, blank lines included while the block lasts. The block ends at the first non-blank line at or left of the key's column; that line
- * and the text after it are left as they are. A masked line keeps its prefix and indentation, and the header's indicator becomes `****` only
- * once a content line is masked; otherwise the header stays for the other masks. Runs before them, so they read no block indicator that was
- * masked.
- *
- * The rule, where a serialized break (`\n`, `\r` or U+2028 written as text) is read as a break of the text:
- * - A text line that starts outside a written block is read whole, up to its next real LF; a lone CR or U+2028 stays in it. The whole line is
- *   masked when its indentation, measured over the whole line, is deeper than the key's column, so an indented line followed by a serialized
- *   break is masked whole. A blank whole line keeps the block.
- * - A line that ends the block, or that is read outside any block, is read again from its start: a header is looked for in the whole line
- *   first, so a serialized `\n` in its comment (`token: | # C:\new`) does not hide it; then in its first piece alone.
- * - Any other piece is read alone: its own indentation decides, and a header in it is found. A content piece masks the rest of its line.
- * - Where two readings disagree, the line is masked. Each piece is joined at most once, so the cost is linear.
+ * Masks the content of a YAML block scalar under a secret key: each line indented deeper than the key's column, and each piece after a
+ * serialized break that the block reaches. A block ends at a non-blank line that starts after a real line feed and is indented no deeper
+ * than the key. Serialized breaks (`\n`, `\r`, U+2028 written as text), a lone CR and U+2028 never end a block: the text is cut at all of
+ * them and each piece is read on its own. A secret header is looked for in every piece, also in the line that ends a block; a shallower
+ * one stays visible and lowers the column, a deeper one is masked. Where in doubt the text is masked: in a one-line JSON the text after a
+ * secret header, apart from later headers, becomes `****`. Each piece is read once, so the cost is linear.
  */
 function maskBlockScalars(text: string): string {
   const parts = text.split(SPLIT_BREAK); // a piece, its break, the next piece, ...
   const out: string[] = []; // the pieces and breaks in order; a masked piece is written in its place
   let column = -1; // the key's column while a block lasts, -1 outside one
-  let written = false; // the header's break is a serialized `\n`, not a real one: the pieces after it are read alone
-  let header = -1; // index in `out` of the header, replaced by `head` and `****` once a content line is masked
+  let header = -1; // index in `out` of the block's header; it becomes `head` and `****` once a content piece is masked
   let head = '';
-  let index = 0;
-  let lineStart = true; // the piece at index starts a text line
-  while (index < parts.length) {
+  let lineStart = true; // a real line feed comes before the piece
+  for (let index = 0; index < parts.length; index += 2) {
     const piece = parts[index] ?? '';
-    const pieceShape = blockShape(piece);
-    // A text line that starts here is read whole, unless a written header leaves its pieces to be read alone.
-    const whole = lineStart && !written;
-    const lineEndAt = whole ? lineEnd(parts, index) : index;
-    const line = lineEndAt === index ? piece : parts.slice(index, lineEndAt + 1).join('');
-    const lineShape = lineEndAt === index ? pieceShape : blockShape(line);
-    let end = index; // the last piece this step reads
-    let masked = piece; // the text written in place of parts[index..end]
-    let masks = false; // this step masks a block line
-    let reads = false; // this step looks for a header
-    if (column >= 0 && whole) {
-      if (lineShape.blank) {
-        // a blank line keeps the block
-        end = lineEndAt;
-        masked = line;
-      } else if (lineShape.measured > column) {
-        end = lineEndAt;
-        masked = `${line.slice(0, lineShape.prefix.length + lineShape.indent)}****`;
-        masks = true;
-      } else if (!pieceShape.blank) {
-        reads = true; // the line ends the block; a blank first piece keeps it, and the pieces after it are read alone
+    const shape = pieceShape(piece);
+    const blank = lineStart ? shape.rest.trim() === '' : piece.trim() === '';
+    if (column >= 0 && lineStart && !blank && shape.indent <= column) column = -1; // the block ends
+    const found = findBlockHeader(shape.rest);
+    const headerColumn = (found?.groups.lead ?? '').length;
+    const headText = found ? `${lineStart ? shape.prefix : ''}${shape.rest.slice(0, found.start)}${found.groups.before ?? ''}` : '';
+    let masked = piece;
+    if (found && column >= 0 && !blank && shape.indent <= column) {
+      column = Math.min(column, headerColumn); // a shallower header stays visible and lowers the column
+      header = out.length;
+      head = headText;
+    } else if (column >= 0 && !blank) {
+      masked = lineStart ? `${piece.slice(0, shape.prefix.length + shape.lead)}****` : '****';
+      if (header >= 0) {
+        out[header] = `${head}****`;
+        header = -1;
       }
-    } else if (column >= 0 && !written) {
-      if (pieceShape.measured > column && !pieceShape.blank) {
-        end = lineEnd(parts, index);
-        masked = `${piece.slice(0, pieceShape.prefix.length + pieceShape.indent)}****`;
-        masks = true;
-      } else if (!pieceShape.blank) {
-        reads = true;
-      }
-    } else if (column >= 0) {
-      if (pieceShape.measured > column && !pieceShape.blank) {
-        masked = `${piece.slice(0, pieceShape.prefix.length + pieceShape.indent)}****`;
-        masks = true;
-      } else if (!pieceShape.blank) {
-        reads = true;
-      }
-    } else {
-      reads = true;
-    }
-    if (masks && header >= 0) {
-      out[header] = `${head}****`;
-      header = -1;
-    }
-    if (reads) {
-      column = -1;
-      written = false;
-      const candidates: Array<[BlockShape, boolean]> = whole
-        ? [
-            [lineShape, true],
-            [pieceShape, false],
-          ]
-        : [[pieceShape, false]];
-      for (const [shape, isLine] of candidates) {
-        const found = findBlockHeader(shape.rest);
-        if (!found || !SECRET_KEY_WORD.test(found.groups.key ?? '')) continue;
-        column = (found.groups.lead ?? '').length;
-        written = !isLine && (parts[index + 1] ?? '').startsWith('\\');
-        header = out.length;
-        head = shape.prefix + shape.rest.slice(0, found.start) + (found.groups.before ?? '');
-        end = isLine ? lineEndAt : index;
-        masked = isLine ? line : piece;
-        break;
-      }
+    } else if (found) {
+      column = headerColumn;
+      header = out.length;
+      head = headText;
     }
     out.push(masked);
-    const brk = parts[end + 1];
+    const brk = parts[index + 1];
     if (brk !== undefined) out.push(brk);
     lineStart = brk !== undefined && brk.includes('\n');
-    index = end + 2;
   }
   return out.join('');
 }
