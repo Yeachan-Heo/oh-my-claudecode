@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -585,6 +585,46 @@ describe('omc mcp servers, tools and call', () => {
       expect(await run(['call', 'stub', 'echo', 'text=ok', '--json'])).toBe(0);
     });
 
+    it('reads the local settings of a linked worktree of a bare repository from the worktree root, which its subdirectory inherits', async () => {
+      const bare = join(root, 'bare.git');
+      const linked = join(bare, 'worktrees', 'wt');
+      mkdirSync(linked, { recursive: true });
+      writeFileSync(join(linked, 'commondir'), '../..\n');
+      const worktree = join(root, 'wt');
+      mkdirSync(join(worktree, '.claude'), { recursive: true });
+      mkdirSync(join(worktree, 'sub'));
+      writeFileSync(join(worktree, '.git'), `gitdir: ${linked}\n`);
+      writeFileSync(join(worktree, '.claude', 'settings.local.json'), JSON.stringify({ enabledPlugins: { 'pkg@market': false } }));
+      const plugin = join(root, 'plugin-off-at-worktree-root');
+      mkdirSync(plugin);
+      writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({ mcpServers: { stubby: STUB_ENTRY } }));
+      writePluginRegistry({ 'pkg@market': [{ scope: 'user', installPath: plugin }] }, {});
+      process.chdir(join(worktree, 'sub'));
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([{ name: 'stub', source: 'user', transport: 'stdio' }]);
+      expect(await run(['call', 'plugin:pkg:stubby', 'echo'])).toBe(2);
+    });
+
+    it('keeps a submodule, whose .git file names a directory without a commondir, as its own root', async () => {
+      const linked = join(root, 'super', '.git', 'modules', 'sub');
+      mkdirSync(linked, { recursive: true });
+      const sub = join(root, 'sub');
+      mkdirSync(sub);
+      writeFileSync(join(sub, '.git'), `gitdir: ${linked}\n`);
+      process.chdir(sub);
+      writeFileSync(join(root, 'claude.json'), JSON.stringify({
+        mcpServers: { stub: STUB_ENTRY },
+        projects: { [sub]: { mcpServers: { here: STUB_ENTRY } } },
+      }));
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'here', source: 'local', transport: 'stdio' },
+      ]);
+    });
+
     it('turns every server off, and starts no plugin, while the repository of the directory cannot be read', async () => {
       // The commondir of the linked worktree is a directory, so reading it fails and the repository is unknown.
       const linked = join(root, 'shared.git', 'worktrees', 'wt');
@@ -595,6 +635,31 @@ describe('omc mcp servers, tools and call', () => {
       process.chdir(worktree);
       writeFileSync(join(worktree, '.mcp.json'), JSON.stringify({ mcpServers: { proj: STUB_ENTRY } }));
       const plugin = join(root, 'plugin-unknown-repo');
+      mkdirSync(plugin);
+      writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({ mcpServers: { pluginOne: STUB_ENTRY } }));
+      writePluginRegistry({ 'pkg@market': [{ scope: 'user', installPath: plugin }] }, { 'pkg@market': true });
+
+      expect(await run(['servers', '--json'])).toBe(0);
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio', disabled: true },
+        { name: 'proj', source: 'project', transport: 'stdio', disabled: true },
+      ]);
+      expect(printedOutput()).toContain('cannot read the repository');
+      expect(await run(['call', 'stub', 'echo', 'text=x'])).toBe(2);
+    });
+
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('turns every server off, and starts no plugin, while the commondir of the linked worktree is unreadable for a reason other than its absence', async () => {
+      // The commondir exists but cannot be read (EACCES). Only a missing commondir marks a submodule, so the repository is unknown.
+      const linked = join(root, 'shared.git', 'worktrees', 'wt');
+      mkdirSync(linked, { recursive: true });
+      writeFileSync(join(linked, 'commondir'), '../..\n');
+      chmodSync(join(linked, 'commondir'), 0o000);
+      const worktree = join(root, 'wt');
+      mkdirSync(worktree);
+      writeFileSync(join(worktree, '.git'), `gitdir: ${linked}\n`);
+      process.chdir(worktree);
+      writeFileSync(join(worktree, '.mcp.json'), JSON.stringify({ mcpServers: { proj: STUB_ENTRY } }));
+      const plugin = join(root, 'plugin-unreadable-commondir');
       mkdirSync(plugin);
       writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({ mcpServers: { pluginOne: STUB_ENTRY } }));
       writePluginRegistry({ 'pkg@market': [{ scope: 'user', installPath: plugin }] }, { 'pkg@market': true });

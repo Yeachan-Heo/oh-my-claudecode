@@ -141,8 +141,8 @@ function normalizeKey(path: string): string {
   return path.replace(/\\/g, '/');
 }
 
-/** The root of the repository that holds a directory: the directory whose .git is a directory, or for a linked worktree (whose .git is a file) its main checkout, or for a worktree of a bare repository the bare repository's directory. Undefined outside a repository. Throws when a file that names the root cannot be read. */
-function repositoryRootOf(projectDir: string): string | undefined {
+/** The checkout that holds a directory, and the key under which Claude Code keeps the config of that directory. The root is the directory whose .git is a directory, or for a linked worktree (whose .git is a file) its main checkout; a worktree of a bare repository and a submodule stay their own root. The key is the root, except for a worktree of a bare repository, whose key is the bare repository's directory, as Claude Code keys the config of its worktrees. Undefined outside a repository. Throws when a file that names the root cannot be read. */
+function repositoryOf(projectDir: string): { root: string; key: string } | undefined {
   let root = projectDir;
   while (!existsSync(join(root, '.git'))) {
     const parent = dirname(root);
@@ -150,35 +150,49 @@ function repositoryRootOf(projectDir: string): string | undefined {
     root = parent;
   }
   const marker = join(root, '.git');
-  return statSync(marker).isDirectory() ? root : mainCheckoutOf(root, marker);
+  if (statSync(marker).isDirectory()) return { root, key: root };
+  const shared = sharedDirOf(root, marker);
+  if (shared === undefined) return { root, key: root };
+  return basename(shared) === '.git' ? { root: dirname(shared), key: dirname(shared) } : { root, key: shared };
 }
 
-/** A linked worktree's .git file reads "gitdir: <dir>"; that dir's commondir names the shared directory. A shared directory named .git gives its parent, the main checkout. Any other shared directory (a bare repository) is the root itself, as Claude Code keys the config of its worktrees. A submodule has no commondir and stays its own root. */
-function mainCheckoutOf(worktreeRoot: string, marker: string): string {
+/** A linked worktree's .git file reads "gitdir: <dir>"; that dir's commondir names the shared directory. Undefined when there is no commondir, as for a submodule, which is its own repository. Only a missing commondir (ENOENT) means that: any other read error is thrown, so the repository is reported as unreadable rather than taken for a submodule. */
+function sharedDirOf(worktreeRoot: string, marker: string): string | undefined {
   const gitdir = /^gitdir:[ \t]*(.+?)\s*$/m.exec(readFileSync(marker, 'utf8'))?.[1];
-  if (gitdir === undefined) return worktreeRoot;
+  if (gitdir === undefined) return undefined;
   const linkedDir = resolve(worktreeRoot, gitdir);
-  const commondir = join(linkedDir, 'commondir');
-  if (!existsSync(commondir)) return worktreeRoot;
-  const shared = resolve(linkedDir, readFileSync(commondir, 'utf8').trim());
-  return basename(shared) === '.git' ? dirname(shared) : shared;
+  let commondir: string;
+  try {
+    commondir = readFileSync(join(linkedDir, 'commondir'), 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  return resolve(linkedDir, commondir.trim());
 }
 
-/** Where Claude Code keeps the config of a directory: the root of its repository (undefined outside one) and the keys that config is stored under, the root first, then the directory itself. Undefined when the repository cannot be read: it warns, since what the repository holds is then unknown. */
+/** Where Claude Code keeps the config of a directory. root is the root of its checkout, where the local settings file lives (undefined outside a repository). keys are the keys that config is stored under: the repository's key, then the directory itself. pluginKeys are the projectPath values of a plugin install that apply here: the checkout root, then the directory itself. Undefined when the repository cannot be read: it warns, since what the repository holds is then unknown. */
 interface ProjectScope {
   root: string | undefined;
   keys: string[];
+  pluginKeys: string[];
 }
 
 function projectScopeOf(projectDir: string): ProjectScope | undefined {
-  let root: string | undefined;
+  let repository: { root: string; key: string } | undefined;
   try {
-    root = repositoryRootOf(projectDir);
+    repository = repositoryOf(projectDir);
   } catch (error) {
     warn(`cannot read the repository of ${projectDir}: ${errorMessage(error)}`);
     return undefined;
   }
-  return { root, keys: root === undefined || root === projectDir ? [projectDir] : [root, projectDir] };
+  if (repository === undefined) return { root: undefined, keys: [projectDir], pluginKeys: [projectDir] };
+  const { root, key } = repository;
+  return {
+    root,
+    keys: key === projectDir ? [projectDir] : [key, projectDir],
+    pluginKeys: root === projectDir ? [projectDir] : [root, projectDir],
+  };
 }
 
 /** A field of this project's entry in the Claude config (projects[<key>]), from the first of the project's keys that stores it. */
@@ -402,7 +416,7 @@ function configuredServers(projectDir: string): Map<string, ConfiguredServer> {
   add('local', Object.entries(localServersOf(claudeConfig, keys)), turnedOff);
   add(
     'plugin',
-    scope === undefined || settings === undefined ? [] : pluginServers(configDir, projectDir, scope.keys, settings),
+    scope === undefined || settings === undefined ? [] : pluginServers(configDir, projectDir, scope.pluginKeys, settings),
     turnedOff,
   );
   return servers;
