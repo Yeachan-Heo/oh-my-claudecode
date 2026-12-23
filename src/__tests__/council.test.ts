@@ -318,6 +318,21 @@ describe('council diff masking', () => {
     expect(maskDiff(diff)).not.toContain('correct-horse-battery');
   });
 
+  it('keeps the code rules of a code file renamed to another code name', () => {
+    const diff = [
+      'diff --git a/src/a.ts b/src/b.ts',
+      'similarity index 90%',
+      'rename from src/a.ts',
+      'rename to src/b.ts',
+      '--- a/src/a.ts',
+      '+++ b/src/b.ts',
+      '@@ -1 +1 @@',
+      ' const key = item.id;',
+      '',
+    ].join('\n');
+    expect(maskDiff(diff)).toBe(diff);
+  });
+
   it('lets a quote of an ordinary added line pass the grounding check', () => {
     const text = maskDiff('diff --git a/src/auth.ts b/src/auth.ts\n@@ -1 +1 @@\n+const key = item.id;\n');
     const result = verifyGrounding('The seat reads `const key = item.id;` here.', {
