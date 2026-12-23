@@ -106,6 +106,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { commandAsWritten } from './lib/secret-substitute.mjs';
 
 // --- constants: exemptions and ranges ---------------------------------------
 
@@ -183,8 +184,12 @@ export function normalizeResponse(resp) {
   return { text, error: flagValue };
 }
 
-/** sha256-12 of tool_name + NUL + stable JSON of tool_input. */
-export const callSignature = (tool, input) => digest12(String(tool) + '\x00' + stableJson(input ?? {}));
+/**
+ * sha256-12 of tool_name + NUL + stable JSON of tool_input, the command taken as the model wrote it (commandAsWritten). A call that
+ * PreToolUse sees with a secret marker and PostToolUse sees rewritten (nonce reads, proxy wrapper) gets the same signature.
+ */
+const asWrittenInput = (input) => (input && typeof input.command === 'string' ? { ...input, command: commandAsWritten(input.command) } : input ?? {});
+export const callSignature = (tool, input) => digest12(String(tool) + '\x00' + stableJson(asWrittenInput(input)));
 
 /** sha256-12 of the normalized response text plus the error flag (after a NUL). */
 export const responseSignature = (resp) => {

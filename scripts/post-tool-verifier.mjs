@@ -1734,7 +1734,8 @@ async function main() {
         recordHandoffWrite(await resolveOmcStateRoot(directory), {
           sessionId: data.session_id || data.sessionId || '',
           directory,
-          filePath: toolInput.file_path || toolInput.path || '',
+          // The path is written to the handoff marker: a stored secret in it is masked first, as the rest of the written data is.
+          filePath: maskStoredSecretsIn(toolInput.file_path || toolInput.path || '', secretLiterals),
         });
       } catch { /* best-effort: never breaks the hook */ }
     }
@@ -1759,7 +1760,8 @@ async function main() {
         const temp = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'temp-tracker.mjs')).href);
         if (temp.tempCleanupMode() !== 'off') {
           const stateDir = join(await resolveOmcStateRoot(directory), 'state');
-          temp.trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput, toolResponse: data.tool_response, toolUseId: data.tool_use_id, scratchpadDir: data.scratchpad_dir, projectDir: directory });
+          // The paths the call touched are written to the state: the call text and the result are masked with the stored secrets first.
+          temp.trackToolCallTempFiles({ stateDir, sessionId, toolName, toolInput: maskStoredSecretsIn(toolInput, secretLiterals), toolResponse: maskStoredSecretsIn(rawResponse, secretLiterals), toolUseId: data.tool_use_id, scratchpadDir: data.scratchpad_dir, projectDir: directory });
         }
       } catch { /* never breaks the hook */ }
     }
@@ -1799,7 +1801,8 @@ async function main() {
           typeof data.prompt === 'string' && data.prompt.trim().length > 0
             ? data.prompt
             : 'Ralph loop activated via Skill tool';
-        await initializeRalphStateForSkill(directory, omcRoot, sessionId, rawPrompt);
+        // The prompt is written to the ralph state: masked with the stored secrets first.
+        await initializeRalphStateForSkill(directory, omcRoot, sessionId, maskStoredSecretsIn(rawPrompt, secretLiterals));
       }
 
       const currentState = readSkillActiveState(directory, sessionId);

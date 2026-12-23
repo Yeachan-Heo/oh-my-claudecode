@@ -258,6 +258,26 @@ function commandWordForms(command) {
   ];
 }
 
+// The command as the model wrote it. The rewrite (rewriteSecretCommand) puts a nonce read, `$(omc secret get NAME --nonce N)`, where the
+// model wrote a marker, quotes a marker that stood bare, and wraps a protected marker's command in the proxy wrapper with `${NAME}`.
+// Each nonce read reads as its marker again, a quoted marker reads without the quotes, the wrapper is taken off and its `${NAME}`
+// variables read as markers. A nonce changes on every rewrite, so no signature may contain it. Text that is no rewritten command is
+// returned as it is. PreToolUse sees the command as written, PostToolUse the rewritten one: both take their signature from this text.
+const NONCE_READ = /\$\(omc secret get ([A-Z][A-Z0-9_]{1,63}) --nonce [^\s)]+\)/g;
+const QUOTED_MARKER = /"(\{\{omc-secret:[A-Z][A-Z0-9_]{1,63}\}\})"/g;
+const PROXY_VARIABLE = /\$\{([A-Z][A-Z0-9_]{1,63})\}/g;
+
+export function commandAsWritten(command) {
+  if (typeof command !== 'string') return command;
+  let text = command;
+  const inner = unwrapSecretProxy(command);
+  if (inner !== command) {
+    const names = (/--names\s+(\S+)/.exec(command)?.[1] ?? '').split(',');
+    text = inner.replace(PROXY_VARIABLE, (whole, name) => (names.includes(name) ? `{{omc-secret:${name}}}` : whole));
+  }
+  return text.replace(NONCE_READ, (_, name) => `{{omc-secret:${name}}}`).replace(QUOTED_MARKER, '$1');
+}
+
 // An absolute path of a tool argument: `~` expanded, relative paths taken from the session directory, symbolic links followed.
 function canonical(path, base) {
   const expanded = path === '~' || path.startsWith('~/') ? resolve(homedir(), path.slice(2)) : path;
