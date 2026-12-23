@@ -17,7 +17,7 @@ import {
   type SearchHit,
 } from '../../scripts/lib/fts-store.mjs';
 import { OUTPUT_INDEX_NAME, OUTPUT_RETENTION_DAYS } from '../../scripts/lib/tool-output-compress.mjs';
-import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { getOmcRoot, toolProjectRoot } from '../lib/worktree-paths.js';
 import { frameUntrusted } from './tool-output.js';
 
 /** The longest reply of either tool, in bytes. */
@@ -81,11 +81,11 @@ const invalidArguments = (tool: string, error: z.ZodError) =>
  * Runs `action` on the output index of this project. The index is opened for the call and closed after it; an index that is
  * off, or a failure, answers with the reason as an error reply.
  */
-export function withOutputIndex(action: (store: FtsStore) => Reply): Reply {
+export function withOutputIndex(action: (store: FtsStore) => Reply, workingDirectory?: string): Reply {
   let store: FtsStore | null = null;
   try {
     store = openStore(OUTPUT_INDEX_NAME, {
-      stateRoot: getOmcRoot(validateWorkingDirectory()),
+      stateRoot: getOmcRoot(toolProjectRoot(workingDirectory)),
       retentionDays: OUTPUT_RETENTION_DAYS,
     });
     if (!store) return reply(ftsStoreUnavailableReason() ?? 'the output index is unavailable', true);
@@ -114,7 +114,7 @@ function formatFetch(result: FetchResult): string {
   return `${meta}\n${result.text}`;
 }
 
-const outputSearchTool = {
+const outputSearchTool = (workingDirectory?: string) => ({
   name: 'output_search',
   description: 'Search the outputs kept from compressed tool results (the output index). Returns the best hits with their sha: read one with output_fetch {sha}.',
   schema: outputSearchSchema,
@@ -126,11 +126,11 @@ const outputSearchTool = {
     return withOutputIndex((store) => {
       const hits = search(store, query, { limit, source, sort });
       return framedReply('output_search', hits.length === 0 ? `output_search: no hit for "${query}"` : formatHits(query, hits));
-    });
+    }, workingDirectory);
   },
-};
+});
 
-const outputFetchTool = {
+const outputFetchTool = (workingDirectory?: string) => ({
   name: 'output_fetch',
   description: 'Read one output of the output index by its sha: a slice of characters (offset, limit) or the lines that match a pattern with context. The reply names next_offset (where the rest starts, null at the end) and total_lines.',
   schema: outputFetchSchema,
@@ -149,9 +149,14 @@ const outputFetchTool = {
       }
       if (!result) return reply(`output_fetch: sha ${sha} not found; the spill may have expired (7 days)`, true);
       return framedReply('output_fetch', formatFetch(result));
-    });
+    }, workingDirectory);
   },
-};
+});
+
+/** The output tools bound to a project: the session's working directory, or the host's project when none is given. */
+export function createOutputTools(workingDirectory?: string) {
+  return [outputSearchTool(workingDirectory), outputFetchTool(workingDirectory)];
+}
 
 /** The output tools, registered only with OMC_OUTPUT_INDEX=1. */
-export const outputTools = [outputSearchTool, outputFetchTool];
+export const outputTools = createOutputTools();

@@ -2193,6 +2193,14 @@ export function validateWorkingDirectory(workingDirectory?: string): string {
 }
 
 /**
+ * The project of a tool: the directory its session is bound to (its git root, or the directory itself outside git), or the host's
+ * trusted project when no directory is given. A session in another repository reads and writes that repository.
+ */
+export function toolProjectRoot(workingDirectory?: string): string {
+  return workingDirectory === undefined ? validateWorkingDirectory() : resolveToWorktreeRoot(workingDirectory);
+}
+
+/**
  * Resolve a state-tool workingDirectory with visible repository-boundary
  * failures. Git sessions may target the same repository or a linked worktree;
  * git-less sessions retain an explicit child directory while still rejecting

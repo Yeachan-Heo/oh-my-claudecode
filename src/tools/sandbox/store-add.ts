@@ -12,7 +12,7 @@ import { join, relative } from 'node:path';
 import { z } from 'zod';
 import { ftsStoreUnavailableReason, replaceSource } from '../../../scripts/lib/fts-store.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
-import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { toolProjectRoot } from '../../lib/worktree-paths.js';
 import { resolvePinnedAddress } from '../../utils/ssrf-guard.js';
 import { UNMASKABLE_REFUSAL, withOutputIndex } from '../output-tools.js';
 import { capToolText, resolveToolFile } from '../tool-output.js';
@@ -52,9 +52,9 @@ function collectFiles(dir: string, found: string[]): void {
   }
 }
 
-function readProjectPath(path: string): Gathered {
-  const root = realpathSync(validateWorkingDirectory());
-  const real = resolveToolFile(path, { insideProject: true });
+function readProjectPath(path: string, workingDirectory?: string): Gathered {
+  const root = realpathSync(toolProjectRoot(workingDirectory));
+  const real = resolveToolFile(path, { insideProject: true, workingDirectory });
   const files: string[] = [];
   if (statSync(real).isDirectory()) collectFiles(real, files);
   else files.push(real);
@@ -156,7 +156,7 @@ async function readUrl(url: string): Promise<Gathered> {
   throw new Error(`store_add: more than ${REDIRECTS_MAX} redirects`);
 }
 
-async function storeAdd(label: string, path: string | undefined, url: string | undefined): Promise<Reply> {
+async function storeAdd(label: string, path: string | undefined, url: string | undefined, workingDirectory?: string): Promise<Reply> {
   const unavailable = ftsStoreUnavailableReason();
   if (unavailable !== null) return errorReply(`store_add: ${unavailable}`);
   // Checked before the document is read: a document is kept in the index with the stored secret literals masked, or not at all.
@@ -165,7 +165,7 @@ async function storeAdd(label: string, path: string | undefined, url: string | u
 
   let gathered: Gathered;
   try {
-    gathered = path !== undefined ? readProjectPath(path) : await readUrl(url as string);
+    gathered = path !== undefined ? readProjectPath(path, workingDirectory) : await readUrl(url as string);
   } catch (error) {
     return errorReply(error instanceof Error ? error.message : String(error));
   }
@@ -185,10 +185,10 @@ async function storeAdd(label: string, path: string | undefined, url: string | u
     }
     const summary = `store_add: ${gathered.docs.length} document(s) under doc:${label}; ${already} already indexed, ${gathered.skipped} skipped (binary or over 1 MB), ${gathered.notRead} not read (beyond ${FILES_MAX} files)`;
     return { content: [{ type: 'text', text: capToolText([summary, ...lines].join('\n'), REPLY_MAX_BYTES) }] };
-  });
+  }, workingDirectory);
 }
 
-export const storeAddTool = {
+export const createStoreAddTool = (workingDirectory?: string) => ({
   name: 'store_add',
   description: 'Index a project file, a project directory (up to 200 text files) or a URL as doc:<label> sources for output_search. Give exactly one of path and url.',
   schema: storeAddSchema,
@@ -200,6 +200,6 @@ export const storeAddTool = {
     }
     const { path, url, label } = parsed.data;
     if ((path === undefined) === (url === undefined)) return errorReply('store_add: give exactly one of path and url');
-    return storeAdd(label, path, url);
+    return storeAdd(label, path, url, workingDirectory);
   },
-};
+});
