@@ -1454,7 +1454,8 @@ $ ultrawork search the codebase`,
           missionStatePath,
           JSON.stringify({
             missions: [
-              { id: `ralph-${staleSessionId}`, source: 'session' },
+              { id: `session:${staleSessionId}:ralph`, source: 'session' },
+              { id: `session:worker-${staleSessionId}`, source: 'session' },
               { id: 'team-still-owned', source: 'team' },
             ],
           }),
@@ -1478,7 +1479,10 @@ $ ultrawork search the codebase`,
         const missionState = JSON.parse(readFileSync(missionStatePath, 'utf-8')) as {
           missions: Array<{ id: string; source: string }>;
         };
-        expect(missionState.missions).toEqual([{ id: 'team-still-owned', source: 'team' }]);
+        expect(missionState.missions).toEqual([
+          { id: `session:worker-${staleSessionId}`, source: 'session' },
+          { id: 'team-still-owned', source: 'team' },
+        ]);
         expect(existsSync(join(tempDir, '.omc', 'state', 'sessions', currentSessionId, 'session-started.json'))).toBe(true);
         expect(existsSync(legacyRalphStatePath)).toBe(true);
         expect(existsSync(otherLegacyAutopilotStatePath)).toBe(true);

@@ -12,7 +12,7 @@ import net from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import { makeTmp, fakeKeyFile, processAlive, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
+import { makeTmp, fakeKeyFile, processAlive, waitProcessGone, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
 import { backoffDelayMs } from '../../../scripts/provider/provider-proxy.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
@@ -53,14 +53,21 @@ function serverProcesses(dir) {
   return found;
 }
 
-function killServers(dir) {
-  for (const pid of serverProcesses(dir)) {
+// SIGKILL is delivered asynchronously: the process can still be listed for a moment after kill() returns. The
+// wait is bounded. Only the wait in afterAll is checked: a server that outlives it is still listed there, so the
+// check in afterAll fails on it. The wait in afterEach is not checked.
+const KILL_WAIT_MS = 5000;
+
+async function killServers(dir) {
+  const found = serverProcesses(dir);
+  for (const pid of found) {
     for (const target of [-pid, pid]) {
       try {
         process.kill(target, 'SIGKILL');
       } catch { /* gone */ }
     }
   }
+  await Promise.all(found.map((pid) => waitProcessGone(pid, KILL_WAIT_MS)));
 }
 
 describe.skipIf(process.platform === 'win32')('provider proxy', () => {
@@ -72,11 +79,11 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     tmp = makeTmp('provider-proxy-');
   });
   afterEach(async () => {
-    killServers(tmp.dir);
+    await killServers(tmp.dir);
     while (fakes.length) await fakes.pop().close();
   });
-  afterAll(() => {
-    killServers(tmp.dir);
+  afterAll(async () => {
+    await killServers(tmp.dir);
     expect(serverProcesses(tmp.dir)).toEqual([]);
     tmp.cleanup();
   });
