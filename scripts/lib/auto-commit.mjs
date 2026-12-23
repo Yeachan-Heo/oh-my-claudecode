@@ -4,7 +4,8 @@
 // nothing retries it. During a merge, rebase, cherry-pick or revert, or with unmerged paths, nothing is committed.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { hardenWindowsExeSearch } from './windows-search.mjs';
 
@@ -60,13 +61,29 @@ function indexIsBusy(root, entries, budget) {
   return entries.some((entry) => entry.code.includes('U') || entry.code === 'AA' || entry.code === 'DD');
 }
 
-/** Blob hash of the worktree file, the target of a symlink, 'dir' for a directory, or 'deleted' when it is gone. */
-function worktreeState(root, path, budget) {
-  const stats = lstatSync(join(root, path), { throwIfNoEntry: false });
-  if (!stats) return 'deleted';
-  if (stats.isDirectory()) return 'dir';
-  if (stats.isSymbolicLink()) return `link:${readlinkSync(join(root, path))}`;
-  return git(root, ['hash-object', '--', path], undefined, timeFor(budget)).trim();
+/**
+ * path -> state of each worktree path: its blob hash, the target of a symlink, 'dir' for a directory, or 'deleted' when it is
+ * gone. One `hash-object` process hashes all regular files; it reads one path per line, so a path with a line break is hashed alone.
+ */
+function worktreeStates(root, paths, budget) {
+  const states = new Map();
+  const files = [];
+  for (const path of paths) {
+    const stats = lstatSync(join(root, path), { throwIfNoEntry: false });
+    if (!stats) states.set(path, 'deleted');
+    else if (stats.isDirectory()) states.set(path, 'dir');
+    else if (stats.isSymbolicLink()) states.set(path, `link:${readlinkSync(join(root, path))}`);
+    else files.push(path);
+  }
+  const lines = files.filter((path) => !path.includes('\n'));
+  if (lines.length > 0) {
+    const hashes = git(root, ['hash-object', '--stdin-paths'], `${lines.join('\n')}\n`, timeFor(budget)).trim().split('\n');
+    lines.forEach((path, index) => states.set(path, hashes[index]));
+  }
+  for (const path of files) {
+    if (!states.has(path)) states.set(path, git(root, ['hash-object', '--', path], undefined, timeFor(budget)).trim());
+  }
+  return states;
 }
 
 /** Blob hash of a path in HEAD, or null when HEAD has no such file. */
@@ -93,9 +110,10 @@ function headOf(root, budget) {
 export function dirtySnapshot(cwd) {
   const root = repoRoot(cwd);
   if (!root) return {};
-  const snapshot = {};
-  for (const entry of dirtyEntries(root)) snapshot[entry.path] = worktreeState(root, entry.path);
-  return snapshot;
+  // An untracked path is only looked up by name at Stop, so it is recorded without a hash.
+  const entries = dirtyEntries(root);
+  const states = worktreeStates(root, entries.filter((entry) => entry.code !== '??').map((entry) => entry.path));
+  return Object.fromEntries(entries.map((entry) => [entry.path, entry.code === '??' ? 'untracked' : states.get(entry.path)]));
 }
 
 function commitMessage(subject, paths, trailers = []) {
@@ -109,16 +127,30 @@ function literal(paths) {
   return paths.map((path) => `:(literal)${path}`);
 }
 
+/** Run fn with the commit message in a file, because `git commit` then reads its pathspecs from stdin. */
+function withMessageFile(message, fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-commit-'));
+  try {
+    const file = join(dir, 'MESSAGE');
+    writeFileSync(file, message);
+    return fn(file);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** Stage exactly these paths and commit only them; returns false when the staged change is empty. */
 function commitPaths(root, paths, message, budget) {
-  const specs = literal(paths);
   // A path gone from the worktree can only be staged as a removal: `git add` refuses a pathspec that matches nothing.
+  // The pathspecs go to git on stdin, so no argument list grows with the number of files; `git rm` takes no such input.
   const present = paths.filter((path) => lstatSync(join(root, path), { throwIfNoEntry: false }) !== undefined);
   const gone = paths.filter((path) => !present.includes(path));
-  if (present.length > 0) git(root, ['add', '-A', '--', ...literal(present)], undefined, timeFor(budget));
+  if (present.length > 0) git(root, ['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], literal(present).join('\0'), timeFor(budget));
   if (gone.length > 0) git(root, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...literal(gone)], undefined, timeFor(budget));
-  if (git(root, ['diff', '--cached', '--name-only', '--', ...specs], undefined, timeFor(budget)).trim() === '') return false;
-  git(root, ['commit', '-q', '-o', '-F', '-', '--', ...specs], message, timeFor(budget));
+  const staged = git(root, ['diff', '--cached', '--name-only', '--no-renames', '-z'], undefined, timeFor(budget)).split('\0');
+  if (!paths.some((path) => staged.includes(path))) return false;
+  withMessageFile(message, (file) =>
+    git(root, ['commit', '-q', '-o', '-F', file, '--pathspec-from-file=-', '--pathspec-file-nul'], literal(paths).join('\0'), timeFor(budget)));
   return true;
 }
 
@@ -171,13 +203,14 @@ export function commitTurnChanges(cwd, { sessionId, turn, prompt, startDirty, bu
     if (!root) return { committed: false, failed: false };
     const entries = dirtyEntries(root, budget);
     if (indexIsBusy(root, entries, budget)) return { committed: false, failed: false };
+    const states = worktreeStates(root, entries.filter((entry) => entry.code !== '??').map((entry) => entry.path), budget);
     for (const entry of entries) {
-    if (entry.code === '??') {
-      if (!Object.hasOwn(startDirty, entry.path) && !CREDENTIAL_NAME.test(basename(entry.path))) changed.push(entry.path);
-      continue;
-    }
-    const baseline = Object.hasOwn(startDirty, entry.path) ? startDirty[entry.path] : headBlob(root, entry.path, budget);
-    if (worktreeState(root, entry.path, budget) !== baseline) changed.push(entry.path);
+      if (entry.code === '??') {
+        if (!Object.hasOwn(startDirty, entry.path) && !CREDENTIAL_NAME.test(basename(entry.path))) changed.push(entry.path);
+        continue;
+      }
+      const baseline = Object.hasOwn(startDirty, entry.path) ? startDirty[entry.path] : headBlob(root, entry.path, budget);
+      if (states.get(entry.path) !== baseline) changed.push(entry.path);
     }
   } catch {
     // A git failure before staging (the budget spent on the status, an unreadable file) fails the turn commit; nothing is staged.

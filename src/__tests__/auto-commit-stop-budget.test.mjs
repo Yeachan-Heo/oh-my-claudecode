@@ -11,9 +11,12 @@ import * as autoCommit from '../../scripts/lib/auto-commit.mjs';
 
 // Reads of HEAD made by the turn commit: `pass` reads run for real, then `fail` reads throw as a timed-out git call does.
 const headReads = vi.hoisted(() => ({ pass: 0, fail: 0 }));
+// The arguments of every git call, to check what the turn commit hands to git.
+const gitCalls = vi.hoisted(() => []);
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal();
   const execFileSync = (file, args, options) => {
+    if (file === 'git') gitCalls.push(args);
     if (file === 'git' && args[0] === 'rev-parse' && args[1] === '--verify' && args[3] === 'HEAD') {
       if (headReads.pass > 0) headReads.pass -= 1;
       else if (headReads.fail > 0) {
@@ -88,6 +91,7 @@ describe('turn commit behaviour in a temporary repository', () => {
   afterEach(() => {
     headReads.pass = 0;
     headReads.fail = 0;
+    gitCalls.length = 0;
   });
 
   it('commits a rename and a deletion by their paths', () => {
@@ -169,6 +173,30 @@ describe('turn commit behaviour in a temporary repository', () => {
 
     expect(outcome).toEqual({ committed: false, failed: true });
     expect(git(dir, ['diff', '--cached', '--name-only'])).toBe('staged.txt');
+  });
+
+  it('hashes all dirty tracked files in one git call', () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'a.txt'), 'a user\n');
+    writeFileSync(join(dir, 'pages', 'd.ts'), 'd user\n');
+    writeFileSync(join(dir, 'pages', '[id].ts'), 'id user\n');
+    gitCalls.length = 0;
+
+    const snapshot = autoCommit.dirtySnapshot(dir);
+
+    expect(Object.keys(snapshot).sort()).toEqual(['a.txt', 'pages/[id].ts', 'pages/d.ts']);
+    expect(gitCalls.filter((args) => args[0] === 'hash-object')).toHaveLength(1);
+  });
+
+  it('gives the turn pathspecs to git on stdin, not in argv', () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'a.txt'), 'agent\n');
+    gitCalls.length = 0;
+
+    expect(autoCommit.commitTurnChanges(dir, turn)).toEqual({ committed: true, failed: false });
+    const staging = gitCalls.filter((args) => args[0] === 'add' || args[0] === 'commit');
+    expect(staging.map((args) => args[0])).toEqual(['add', 'commit']);
+    for (const args of staging) expect(args.join(' ')).not.toContain('a.txt');
   });
 
   it('fails without staging when HEAD cannot be read before the commit', () => {
