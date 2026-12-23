@@ -28,7 +28,6 @@ import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
-import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import {
   markStarReminderShown,
   readStarReminderState,
@@ -38,6 +37,8 @@ import {
 } from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
+import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
+import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -1141,22 +1142,32 @@ function buildSessionStartAdditionalContext(messages) {
 
   const budget = sessionStartBudgetFor(messages);
   let used = 0;
+  let omissionNoticeSelected = false;
   const selected = [];
   for (const message of ordered) {
     const separator = selected.length > 0 ? 1 : 0;
     if (used + separator + message.length > budget) {
       const remainingBudget = budget - used - separator;
+      if (indivisibleMessages.has(message)) {
+        // An untrusted-data envelope is never cut: its start without its closing marker would leave the rest unframed.
+        // It is left out whole. The omission notice takes its place once, when it fits and is counted in the budget; the
+        // loop goes on, so the lower-priority sections that still fit are kept.
+        const notice = sessionStartOmissionNotice(budget);
+        if (!omissionNoticeSelected && remainingBudget >= notice.length) {
+          selected.push(notice);
+          used += separator + notice.length;
+          omissionNoticeSelected = true;
+        }
+        continue;
+      }
       if (remainingBudget > 0) {
         // With the text cleaning switch or the memory frame on, the section is cut by whole lines (see compactBudgetedLines);
         // otherwise by characters, as it always was.
         const omission = () => compactBudgetedText(sessionStartOmissionNotice(budget), remainingBudget);
-        if (indivisibleMessages.has(message)) {
-          // An untrusted-data envelope is never cut: its start without its closing marker would leave the rest unframed.
-          // It is left out whole, with the omission notice when the notice fits.
-          const notice = sessionStartOmissionNotice(budget);
-          if (remainingBudget >= notice.length) selected.push(notice);
-        } else if (remainingBudget <= 120) selected.push(omission());
-        else if (contextText || projectMemoryFrameEnabled()) selected.push(compactBudgetedLines(message, remainingBudget) ?? compactBudgetedText(message, remainingBudget));
+        if (remainingBudget <= 120) {
+          // The notice is given once: an earlier left-out section may have given it already.
+          if (!omissionNoticeSelected) selected.push(omission());
+        } else if (contextText || projectMemoryFrameEnabled()) selected.push(compactBudgetedLines(message, remainingBudget) ?? compactBudgetedText(message, remainingBudget));
         else selected.push(compactBudgetedText(message, remainingBudget));
       }
       break;
@@ -1906,7 +1917,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
   if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
-  return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads].filter(Boolean), tree, repoMap, refreshOffNotice };
+  return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads].filter(Boolean), tree, autoMemory, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2110,6 +2121,8 @@ async function main() {
       await clearReadDedupSession(directory, sessionId);
     }
     startAutoMemoryInBackground(directory, sessionId);
+    // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1.
+    startSemanticIndexBuild(directory, { script: __filename });
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -2725,16 +2738,23 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const { advisories: workspaceAdvisories, tree, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree, autoMemory, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
     if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     if (advisories.length > 0) {
-      const withAdvisories = [...messages, ...advisories];
-      const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
-      const restoreAbsent = !pendingRestoreMessage || !messages.includes(pendingRestoreMessage);
-      if (restoreAbsent || withAdvisoriesContext.includes(pendingRestoreMessage)) {
-        messages = withAdvisories;
-        additionalContext = withAdvisoriesContext;
+      // The blocks fitted before the advisories (restore, handoff, plan) stay whole with them. When the advisories push one of
+      // them out, the auto memory advisory (the largest) is dropped first; all advisories are dropped only when the blocks still
+      // do not fit without it.
+      const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered].filter((block) => block && messages.includes(block));
+      const fittingWith = (texts) => {
+        const candidate = [...messages, ...texts];
+        const candidateContext = buildSessionStartAdditionalContext(candidate);
+        return fittedBlocks.every((block) => candidateContext.includes(block)) ? { messages: candidate, additionalContext: candidateContext } : null;
+      };
+      const kept = fittingWith(advisories) ?? fittingWith(advisories.filter((advisory) => advisory !== autoMemory));
+      if (kept) {
+        messages = kept.messages;
+        additionalContext = kept.additionalContext;
       }
     }
 
@@ -2836,6 +2856,20 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
     ? Math.min(requestedWaitMs, POST_TOOL_FAILURE_DEFERRED_WAIT_MS)
     : POST_TOOL_FAILURE_DEFERRED_WAIT_MS;
   purgeLegacyToolFailureState(omcRoot, waitMs)
+    .catch(() => {})
+    .finally(() => process.exit(0));
+} else if (process.argv[2] === SEMANTIC_INDEX_BUILD_FLAG) {
+  // The detached semantic index build stops at the deadline of build-lock.ts. The files it finished are kept, so the next session goes on.
+  const semanticIndexDir = join(getRuntimeBaseDir(), 'dist', 'features', 'semantic-index');
+  Promise.all([
+    import(pathToFileURL(join(semanticIndexDir, 'build-lock.js')).href),
+    import(pathToFileURL(join(semanticIndexDir, 'background.js')).href),
+  ])
+    .then(([{ SEMANTIC_INDEX_BUILD_DEADLINE_MS }, { runBackgroundBuild }]) => {
+      const deadline = setTimeout(() => process.exit(0), SEMANTIC_INDEX_BUILD_DEADLINE_MS);
+      deadline.unref();
+      return runBackgroundBuild(process.argv[3]);
+    })
     .catch(() => {})
     .finally(() => process.exit(0));
 } else if (process.argv[2] === CHECK_STAR_REMINDER_FLAG) {

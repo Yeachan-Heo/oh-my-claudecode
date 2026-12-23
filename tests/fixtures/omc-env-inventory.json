@@ -1018,6 +1018,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SEMANTIC_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SEMANTIC_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SEMANTIC_INDEX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SEMANTIC_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SEMANTIC_PROVIDER",
+      "class": "public"
+    },
+    {
       "name": "OMC_SERVE_TOKEN",
       "class": "public"
     },
@@ -1079,6 +1099,10 @@
     },
     {
       "name": "OMC_SLASH_SEED_AFTER_FILTERS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SMITHERY_API_KEY",
       "class": "public"
     },
     {
@@ -1219,6 +1243,10 @@
     },
     {
       "name": "OMC_TEAM_SKIP_READY_WAIT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_STACK_BASE",
       "class": "internal"
     },
     {
