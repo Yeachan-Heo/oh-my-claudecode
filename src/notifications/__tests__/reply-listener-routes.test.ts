@@ -179,7 +179,7 @@ function update(updateId: number, messageId: number, text: string, fromId: numbe
 // Env that the tests set. Each test saves the values it finds and puts them back after it, so no test depends on an earlier one.
 // The registry is read from OMC_TEST_REGISTRY_DIR only while it is set: without it a write goes to the sandbox and a read
 // goes to the real state directory, so a reply to a registered message is not found.
-const ENV_KEYS = ["OMC_REPLY_ROUTES", "OMC_REPLY_DEBOUNCE_MS", "OMC_TEST_REGISTRY_DIR", "OMC_CHANNELS_OPS"] as const;
+const ENV_KEYS = ["OMC_REPLY_ROUTES", "OMC_REPLY_DEBOUNCE_MS", "OMC_TEST_REGISTRY_DIR", "OMC_CHANNELS_OPS", "OMC_SLACK_BOT_ALLOWED_USERS"] as const;
 let saved: Record<string, string | undefined>;
 
 beforeEach(() => {
@@ -842,9 +842,13 @@ describe("chat routes of an adapter message whose session has no pane", () => {
       sentAt: Date.now(),
     };
 
+    // The sender must pass the adapter's allow list, or the message is rejected before any route is reached.
+    process.env.OMC_SLACK_BOT_ALLOWED_USERS = "U1";
     const outcome = await processAdapterMessage(message, config, daemonState(), rateLimiter);
 
     expect(outcome).toEqual({ prompt: "dropped", disposition: { accepted: false } });
+    // The route's no-pane warning tells this case apart from a sender rejection, which also ends as dropped.
+    expect(readFileSync(join(sandbox.root, "reply-listener.log"), "utf-8")).toContain("the session of its route has no pane (s-route-no-pane)");
     await deliverRoutedMessages(config, daemonState(), rateLimiter);
     expect(sendToPane).not.toHaveBeenCalled();
   });
