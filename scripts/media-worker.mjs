@@ -62,7 +62,7 @@ async function runAttempt(job, name, config, attempt) {
   let handle;
   let finished = false; // the provider reported done or failed, so its request is no longer running
   try {
-    handle = await adapter.start({ kind: job.kind, prompt: job.prompt, config, env });
+    handle = await adapter.start({ kind: job.kind, prompt: job.prompt, config, env, deadline });
     for (;;) {
       const { state, error } = await retryTransient(deadline, () => adapter.poll(handle, { env }));
       if (state === 'done') {

@@ -1,8 +1,9 @@
 // Providers of the background media tools. An adapter has the interface { available, start, poll, download, cancel? }:
 // start sends the request and returns a handle, poll reports 'running', 'done' or 'failed', download returns where the
 // output is (a URL to fetch or a local file), and cancel stops a running request (it may throw; the worker records that).
-// Every request has its own window (REQUEST_TIMEOUT_MS), independent of the attempt's deadline: the worker decides a timeout
-// after each reply, so a reply that arrives late is still used. Two adapters are built in: fal (the public
+// A fal API request has its own window (REQUEST_TIMEOUT_MS), not cut to the attempt's remaining time; the start gets the
+// attempt's window instead, as it is paid and never retried. The worker decides a timeout after each reply, so a reply that
+// arrives late is still used. Two adapters are built in: fal (the public
 // queue protocol: POST <base>/<model>, then status_url and response_url) and command (a configured executable that gets the
 // request as JSON on stdin and prints {"path": "<absolute file>"} on stdout). Neither runs through a shell.
 
@@ -22,7 +23,8 @@ export const MUSIC_MIN_TIMEOUT_MS = 120_000;
 export const RESULT_GRACE_MS = 60_000;
 // A cancel is sent after the attempt's deadline, so it has its own budget.
 const CANCEL_TIMEOUT_MS = 30_000;
-// One request to a provider (a start, a poll, the JSON of a reply) gets this window. It is not cut to the attempt's remaining time.
+// A poll and the JSON of a reply get this window, and so does a request of a download; a cancel has its own. The start gets the
+// attempt's window (see falAdapter.start). None of them is cut to the attempt's remaining time.
 const REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_FAL_BASE_URL = 'https://queue.fal.run';
 export const PROVIDER_NAMES = ['fal', 'command'];
@@ -186,12 +188,15 @@ const falAdapter = {
   available(kind, config, env) {
     return falKeyOf(env) !== '' && Boolean(config.models[kind].fal);
   },
-  async start({ kind, prompt, config, env }) {
+  async start({ kind, prompt, config, env, deadline }) {
     const model = config.models[kind].fal;
     if (!model) throw new Error(`fal has no model for ${kind}: set media.models.${kind}.fal`);
+    // The start is paid and never retried, so it waits for the attempt's window, and never for less than one request window.
+    const timeoutMs = deadline === undefined ? REQUEST_TIMEOUT_MS : Math.max(REQUEST_TIMEOUT_MS, deadline - Date.now());
     const reply = await falJson(`${config.falBaseUrl}/${model}`, falKeyOf(env), {
       method: 'POST',
       body: JSON.stringify({ prompt }),
+      timeoutMs,
     });
     if (typeof reply.status_url !== 'string' || typeof reply.response_url !== 'string') {
       throw new Error('fal reply has no status_url or response_url');

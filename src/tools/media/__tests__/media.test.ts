@@ -217,6 +217,22 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     await expect(started).rejects.not.toThrow(/SECRETKEY123/);
   });
 
+  it('fal: the start is not cut to one request window; it gets the time left until the attempt deadline', async () => {
+    let base = '';
+    base = await localServer((_req, res) => {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ status_url: `${base}/s`, response_url: `${base}/r` }));
+    });
+    const config = readMediaConfig(configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } }));
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      await ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env: { FAL_KEY: 'k' }, deadline: Date.now() + 300_000 });
+      expect(Number(timeout.mock.calls[0]?.[0])).toBeGreaterThan(200_000);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
   it('fal: the queue runs to COMPLETED, and the output names the video URL', async () => {
     let base = '';
     let statusCalls = 0;
