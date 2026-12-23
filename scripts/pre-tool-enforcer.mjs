@@ -4252,9 +4252,12 @@ async function main() {
     // GitHub MCP write. A push whose commits cannot be read is refused: the check is not skipped.
     if (process.env.OMC_PUBLIC_BOUNDARY === '1') {
       const { publicBoundaryDenial } = await import('./lib/public-boundary.mjs');
+      // A sandbox call is judged as the Bash command of its bash programs: the commands of a batch, in order, one per line.
+      const boundaryCall = SANDBOX_TOOL_PATTERN.test(toolName)
+        ? { toolName: 'Bash', toolInput: { command: sandboxRuns(toolName, data.tool_input ?? data.toolInput).filter((run) => run.language === 'bash').map((run) => run.code).join('\n') } }
+        : { toolName, toolInput: data.tool_input ?? data.toolInput ?? {} };
       const boundaryReason = publicBoundaryDenial({
-        toolName,
-        toolInput: data.tool_input ?? data.toolInput ?? {},
+        ...boundaryCall,
         cwd: directory,
         configPath: join(getClaudeConfigDir(), '.omc-config.json'),
       });
