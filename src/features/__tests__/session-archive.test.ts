@@ -301,6 +301,8 @@ describe('omc session archive, archived, restore', () => {
     writeTranscript(SESSION, 25);
     expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
     const original = writeTranscript(SESSION, 25);
+    // The session grew after it was archived: the new bytes extend the archived ones, so only the write check can refuse them.
+    writeFileSync(original, `${readFileSync(original, 'utf-8')}${JSON.stringify(transcriptRows(SESSION, 'plain')[0])}\n`);
     const old = (Date.now() - 2 * DAY_MS) / 1000;
     utimesSync(original, old, old);
     const gz = join(archiveDir, PROJECT, `${SESSION}.jsonl.gz`);
