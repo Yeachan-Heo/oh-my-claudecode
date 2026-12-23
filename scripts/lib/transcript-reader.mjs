@@ -19,11 +19,11 @@
 //
 // Format probe: `node scripts/lib/transcript-reader.mjs --stats <file>` prints the counts of usage rows, repeated
 // message ids, sidechain rows and compaction rows as JSON.
-import { createReadStream } from 'node:fs';
+import { accessSync, constants as fsConstants, createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -129,6 +129,50 @@ export async function readTranscript(file, { agent = null } = {}) {
     for (const entry of entriesOf(record, agent)) entries.push({ ...entry, line: records });
   }
   return { entries, skipped, records };
+}
+
+// A subagent writes its own transcript, <session>/subagents/agent-<agent_id>.jsonl, while transcript_path names the main session's
+// transcript. A subagent never reads the main transcript: when its own file cannot be read, the history is '' (no transcript).
+// Without an agent id the main transcript is the history.
+export function historyPathOf(transcriptPath, sessionId, agentId) {
+  if (!agentId) return transcriptPath;
+  const file = join(dirname(transcriptPath), sessionId, 'subagents', `agent-${agentId}.jsonl`);
+  try {
+    accessSync(file, fsConstants.R_OK);
+    return file;
+  } catch {
+    return '';
+  }
+}
+
+/** The bytes a tail read takes from the end of a transcript: the last user message and the last tool calls of a session. */
+export const TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Reads the entries of the last `maxBytes` of a transcript, for the keys that need only its end. The line the cut falls in is
+ * dropped. A transcript smaller than the cap is read whole. Throws the file system error when the file cannot be read.
+ */
+export async function readTranscriptTail(file, { maxBytes = TRANSCRIPT_TAIL_BYTES } = {}) {
+  const { size } = await stat(file);
+  const start = Math.max(0, size - maxBytes);
+  const entries = [];
+  let skipped = 0;
+  let records = 0;
+  const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8', start }), crlfDelay: Infinity });
+  let cut = start > 0;
+  for await (const raw of lines) {
+    if (cut) {
+      cut = false;
+      continue;
+    }
+    if (!raw.trim()) continue;
+    let record;
+    try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
+    if (!isObject(record)) { skipped += 1; continue; }
+    records += 1;
+    for (const entry of entriesOf(record, null)) entries.push({ ...entry, line: records });
+  }
+  return { entries, skipped, records, truncated: start > 0 };
 }
 
 // Counts for the format probe. Each count is per record, not per entry.

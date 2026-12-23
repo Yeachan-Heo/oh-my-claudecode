@@ -114,6 +114,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ATTENTION",
+      "class": "public"
+    },
+    {
       "name": "OMC_AUTOPILOT_NEEDS_FIX_FAILS",
       "class": "public"
     },
@@ -131,6 +135,10 @@
     },
     {
       "name": "OMC_BUDGET_ENFORCE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHANGE_WINDOW",
       "class": "public"
     },
     {
@@ -167,6 +175,22 @@
     },
     {
       "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CONTENT_RULES_WHEN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COORDINATOR_MCP_MUTATIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COORDINATOR_MCP_ROOTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COORDINATOR_MCP_WEBHOOK_URL",
       "class": "public"
     },
     {
@@ -271,6 +295,10 @@
     },
     {
       "name": "OMC_DISABLE_MULTIREPO",
+      "class": "public"
+    },
+    {
+      "name": "OMC_DISABLE_TELEMETRY",
       "class": "public"
     },
     {
@@ -462,6 +490,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GREP_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_GRAPH",
+      "class": "public"
+    },
+    {
       "name": "OMC_GROK_DEFAULT_MODEL",
       "class": "public"
     },
@@ -630,11 +666,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_POOL_SESSION_COUNTER",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_PROFILE",
       "class": "public"
     },
     {
       "name": "OMC_JEV_QUIET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_SESSION_STARTER",
       "class": "public"
     },
     {
@@ -752,6 +796,10 @@
     {
       "name": "OMC_MODEL_MEDIUM",
       "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_PROFILE",
+      "class": "public"
     },
     {
       "name": "OMC_NETWORK_ACCESS",
@@ -1499,6 +1547,10 @@
     },
     {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_INSPECT",
       "class": "internal"
     },
     {

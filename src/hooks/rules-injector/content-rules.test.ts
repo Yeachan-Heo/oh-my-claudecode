@@ -31,6 +31,42 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+describe('loadContentRule state key', () => {
+  // The when block is read only with OMC_CONTENT_RULES_WHEN=1; without it the rule has no when and is not loaded.
+  beforeEach(() => {
+    process.env.OMC_CONTENT_RULES_WHEN = '1';
+  });
+  afterEach(() => {
+    delete process.env.OMC_CONTENT_RULES_WHEN;
+  });
+
+  it('gives a rule with another when block another content hash', () => {
+    const hashOf = (): string => {
+      const file = collectContentRuleFiles(cwd).find((candidate) => candidate.relativePath === '.omc/rules/a.md');
+      const loaded = file ? loadContentRule(file) : null;
+      if (!loaded || !('rule' in loaded)) throw new Error('rule not loaded');
+      return loaded.rule.contentHash;
+    };
+    write(join(cwd, '.omc', 'rules', 'a.md'), '---\nwhen: { path: "src/**" }\n---\nSame body');
+    const before = hashOf();
+    write(join(cwd, '.omc', 'rules', 'a.md'), '---\nwhen: { path: "lib/**" }\n---\nSame body');
+    expect(hashOf()).not.toBe(before);
+  });
+
+  it('gives a rule with another classifier name another content hash', () => {
+    const hashOf = (): string => {
+      const file = collectContentRuleFiles(cwd).find((candidate) => candidate.relativePath === '.omc/rules/a.md');
+      const loaded = file ? loadContentRule(file) : null;
+      if (!loaded || !('rule' in loaded)) throw new Error('rule not loaded');
+      return loaded.rule.contentHash;
+    };
+    write(join(cwd, '.omc', 'rules', 'a.md'), '---\nwhen: { "noul.risky": ">=0.7" }\nclassifier.risky: { type: noul, question: "Is this risky?" }\n---\nSame body');
+    const before = hashOf();
+    write(join(cwd, '.omc', 'rules', 'a.md'), '---\nwhen: { "noul.risky": ">=0.7" }\nclassifier.other: { type: noul, question: "Is this risky?" }\n---\nSame body');
+    expect(hashOf()).not.toBe(before);
+  });
+});
+
 describe('collectContentRuleFiles', () => {
   it('finds project .omc/rules files and user ~/.omc/rules files', () => {
     write(join(cwd, '.omc', 'rules', 'x.md'), '---\ncondition: rm\n---\nbody');
@@ -127,6 +163,17 @@ describe('loadContentRule', () => {
       expect(loaded.rule.content).toBe('Never force push.');
       expect(loaded.rule.metadata).toMatchObject({ condition: 'git\\s+push\\s+.*--force', action: 'deny' });
       expect(loaded.rule.contentHash).toHaveLength(16);
+    }
+  });
+
+  it('skips a file whose when map does not parse, with the invalid-field reason', () => {
+    process.env.OMC_CONTENT_RULES_WHEN = '1';
+    try {
+      write(join(cwd, '.omc', 'rules', 'bad-when.md'), '---\nwhen: lines\naction: remind\n---\nbody');
+      const [file] = collectContentRuleFiles(cwd);
+      expect(loadContentRule(file)).toEqual({ skip: 'invalid-field' });
+    } finally {
+      delete process.env.OMC_CONTENT_RULES_WHEN;
     }
   });
 
