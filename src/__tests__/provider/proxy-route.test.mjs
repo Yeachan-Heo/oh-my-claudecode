@@ -566,7 +566,7 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'backup' };
     const translated = { wireApi: 'chat-completions' };
     doc.profiles.backup = {
-      baseUrl: `${backup.url}/v1`,
+      baseUrl: backup.url,
       accounts: [{ id: 'gamma', label: 'gamma', type: 'api-key', key: { file: fakeKeyFile(join(c.dir, 'backup-key'), 'FAKE-KEY-GAMMA-0004') } }],
       models: { opus: { id: 'gpt-5', ...translated }, sonnet: { id: 'gpt-5', ...translated }, haiku: { id: 'gpt-mini', ...translated }, default: 'sonnet' },
       extraModels: { see: { id: 'fb-seer', wireApi: 'anthropic', vision: true, agent: true } },
