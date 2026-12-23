@@ -60,8 +60,13 @@ export function changeWindowInstall({ cwd, windows = [], tz, mode, out = console
 
 export function changeWindowUninstall({ cwd, out = console.log }: ChangeWindowCommonOptions): number {
   try {
-    const removed = uninstallChangeWindow(repoRoot(cwd));
-    out(removed ? "change window uninstalled; the previous git hook settings are restored" : "change window is not installed");
+    const { installed, remaining } = uninstallChangeWindow(repoRoot(cwd)) as { installed: boolean; remaining: string[] };
+    if (remaining.length > 0) {
+      const here = installed ? "uninstalled in this worktree" : "not installed in this worktree";
+      out(`change window ${here}; it stays installed in ${remaining.join(", ")}, which keeps this worktree under its schedule`);
+      return 0;
+    }
+    out(installed ? "change window uninstalled; the previous git hook settings are restored" : "change window is not installed");
     return 0;
   } catch (error) {
     return failure(out, "uninstall", error);

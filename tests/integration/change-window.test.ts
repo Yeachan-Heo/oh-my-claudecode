@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
@@ -215,6 +215,27 @@ describe('change window install and uninstall', () => {
     expect(existsSync(wiring)).toBe(true);
     expect(changeWindowUninstall({ cwd: worktree, out: captured().out })).toBe(0);
     expect(git(worktree, ['config', '--get', 'core.hooksPath']).trim()).toBe('old/hooks');
+  });
+
+  it('names the worktrees that keep the window when uninstall runs in one of them', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    const worktree = join(mkdtempSync(join(tmpdir(), 'omc-change-window-linked-')), 'side');
+    dirs.push(join(worktree, '..'));
+    git(repo, ['worktree', 'add', '-q', '-b', 'side', worktree]);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+    expect(changeWindowInstall({ cwd: worktree, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    const first = captured();
+    expect(changeWindowUninstall({ cwd: repo, out: first.out })).toBe(0);
+    expect(first.lines.join('\n')).toContain(`uninstalled in this worktree; it stays installed in ${realpathSync(worktree)}`);
+    expect(first.lines.join('\n')).not.toContain('previous git hook settings are restored');
+
+    const second = captured();
+    expect(changeWindowUninstall({ cwd: repo, out: second.out })).toBe(0);
+    expect(second.lines.join('\n')).toContain('not installed in this worktree; it stays installed in');
   });
 
   it.skipIf(process.platform !== 'win32')('verify accepts a fresh install on Windows, where every file reports mode 0666', () => {

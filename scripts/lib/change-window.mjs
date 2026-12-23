@@ -419,22 +419,24 @@ function syncSshWiring(root, locator, entry) {
 
 /**
  * Removes the window of `root`. The wiring stays while another worktree still has the window installed, and is removed with
- * the git values restored once no worktree has it. False when none is installed.
+ * the git values restored once no worktree has it. `installed` tells whether `root` was in the install, and `remaining` lists
+ * the worktrees that still have the window. Both are empty or false when none is installed.
  */
 export function uninstallChangeWindow(root) {
   const locator = readLocator(root);
-  if (locator === null) return false;
+  if (locator === null) return { installed: false, remaining: [] };
+  const installed = locator.worktrees.includes(root);
   rmSync(configOf(root), { force: true });
   locator.worktrees = locator.worktrees.filter((worktree) => worktree !== root && existsSync(configOf(worktree)));
   if (locator.worktrees.length > 0) {
     syncSshWiring(root, locator, scriptPath(ENTRY_NAME));
     atomicWriteFileSync(locatorOf(root), `${JSON.stringify(locator, null, 2)}\n`);
-    return true;
+    return { installed, remaining: [...locator.worktrees] };
   }
   restoreLocalConfig(root, 'core.hooksPath', locator.hooksPath);
   if (locator.sshManaged) restoreLocalConfig(root, 'core.sshCommand', locator.sshLocal);
   rmSync(wiringDirOf(root), { recursive: true, force: true });
-  return true;
+  return { installed, remaining: [] };
 }
 
 function wrapperIsIntact(path, entry) {
