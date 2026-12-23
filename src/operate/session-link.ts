@@ -132,8 +132,9 @@ function markersForPane(
 
 /**
  * The markers of the program that holds the pane now. A marker written before that program started was left by an earlier
- * one in the same pane. Every reader of the link uses this filter, so a stale marker beside the live one does not block a
- * send. Without a known start time nothing is dropped, so two markers still refuse.
+ * one in the same pane. Every reader of the link uses this filter, except a check with checkPid false, which asks tmux for
+ * nothing. A stale marker beside the live one does not block a send. Without a known start time nothing is dropped, so two
+ * markers still refuse.
  */
 function markersOfProgram(
   omcRoot: string,
@@ -243,10 +244,10 @@ export function sessionMarkerForPane(
 
 /**
  * Checks a saved link before a key is sent: the markers that name the pane on its server name the linked session only,
- * and unless `checkPid` is false, the pane pid is the saved one. With `checkPid` false tmux is not asked at all: a
- * respawned pane gets a new pid, and a dead pane may not be reported by pid. With `allowRemovedMarker` a pane whose
- * marker is gone passes: SessionEnd removes the marker when claude exits normally. The caller must then confirm the pane
- * is dead before it restarts it.
+ * and unless `checkPid` is false, the pane pid is the saved one. With `checkPid` false tmux is not asked at all, neither for
+ * the pid nor for the program start: a respawned pane gets a new pid, and a dead pane may not be reported by pid. With
+ * `allowRemovedMarker` a pane whose marker is gone passes: SessionEnd removes the marker when claude exits normally. The
+ * caller must then confirm the pane is dead before it restarts it.
  */
 export function verifySessionLink(
   omcRoot: string,
@@ -255,7 +256,11 @@ export function verifySessionLink(
 ): LinkCheck {
   if (link.tmuxSocket === null) return { ok: false, reason: `the link of pane ${link.paneId} names no tmux server` };
   const socket = link.tmuxSocket;
-  const markers = markersOfProgram(omcRoot, link.paneId, socket, options.programStartedAt ?? (() => paneProgramStartedAt(link.paneId, socket)));
+  // With checkPid false no program start is read, so no marker is dropped as stale. After a respawn the marker of the same
+  // session predates the new program, and dropping it would refuse the continuation.
+  const programStartedAt =
+    options.checkPid === false ? () => null : (options.programStartedAt ?? (() => paneProgramStartedAt(link.paneId, socket)));
+  const markers = markersOfProgram(omcRoot, link.paneId, socket, programStartedAt);
   const sessions = sessionsOf(markers);
   if (sessions.length === 0) {
     if (!options.allowRemovedMarker) return { ok: false, reason: `no session start marker names pane ${link.paneId}` };

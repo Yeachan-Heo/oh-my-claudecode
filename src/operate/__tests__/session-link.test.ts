@@ -135,8 +135,8 @@ describe('session link: stale markers and socket spelling', () => {
     writeMarker(omcRoot, 'sess-now', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET, started_at: '2026-06-01T10:00:05.000Z' });
     const link = { paneId: '%7', panePid: '4242', tmuxSocket: TEST_TMUX_SOCKET, sessionId: 'sess-now', transcriptPath: null };
     // Without the start filter the two markers name two sessions and the check refuses.
-    expect(verifySessionLink(omcRoot, link, { checkPid: false, programStartedAt: () => null }).ok).toBe(false);
-    expect(verifySessionLink(omcRoot, link, { checkPid: false, programStartedAt: () => programStarted })).toEqual({ ok: true });
+    expect(verifySessionLink(omcRoot, link, { programStartedAt: () => null }).ok).toBe(false);
+    expect(verifySessionLink(omcRoot, link, { programStartedAt: () => programStarted })).toEqual({ ok: true });
     expect(sessionMarkerForPane(omcRoot, '%7', TEST_TMUX_SOCKET, { programStartedAt: () => programStarted })).toMatchObject({ sessionId: 'sess-now' });
     expect(sessionMarkerForPane(omcRoot, '%7', TEST_TMUX_SOCKET, { programStartedAt: () => null })).toBeNull();
   });
@@ -260,6 +260,16 @@ describe('session link', () => {
     const check = verifySessionLink(omcRoot, link);
     expect(check.ok).toBe(false);
     expect(check.ok ? '' : check.reason).toContain('sess-new');
+  });
+
+  it('continues a respawned pane without asking tmux for the program start, so the marker of the same session is kept', () => {
+    writeMarker(omcRoot, 'sess-resume', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET, started_at: '2026-01-01T10:00:00.000Z' });
+    respawnPane('%7', 'sess-resume', TEST_TMUX_SOCKET);
+    const link = { paneId: '%7', panePid: '4242', tmuxSocket: TEST_TMUX_SOCKET, sessionId: 'sess-resume', transcriptPath: null };
+    // The marker predates the respawned program, which the start filter would drop. With checkPid false the check must not
+    // ask tmux for the program start at all.
+    expect(verifySessionLink(omcRoot, link, { checkPid: false })).toEqual({ ok: true });
+    expect(tmuxExecMock.mock.calls.some(([args]) => withoutSocket(args).includes('display-message'))).toBe(false);
   });
 
   it('starts a session in a new pane with --session-id when claude supports the flag (drogi B)', async () => {
