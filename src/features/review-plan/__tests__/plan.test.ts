@@ -93,6 +93,19 @@ describe('planReview', () => {
     expect(plan.excluded).toEqual([{ path: 'vendor/lib/CachedClient.ts', reason: 'vendored' }]);
     expect(plan.wrapperSignal).toBe(false);
   });
+  it('leaves OMC state out of the plan and keeps the skills under .omc/skills', () => {
+    const plan = planReview(HEAD, [
+      file('.omc/state/session.json', 4),
+      file('sub/.omc/notepad.md', 2),
+      file('.omc/skills/review.md', 3, { addedLines: ['# review'] }),
+    ]);
+
+    expect(plan.excluded).toEqual([
+      { path: '.omc/state/session.json', reason: 'omc-state' },
+      { path: 'sub/.omc/notepad.md', reason: 'omc-state' },
+    ]);
+    expect(plan.units.flatMap((unit) => unit.files)).toEqual(['.omc/skills/review.md']);
+  });
 });
 
 describe('readReviewPlan', () => {
@@ -319,5 +332,23 @@ describe('readReviewPlan', () => {
       { path: 'nested/', reason: 'unreadable' },
       { path: 'src/big.ts', reason: 'unreadable' },
     ]);
+  });
+
+  it('lists the tracked change of the whole repository from a subdirectory when diff.relative is set', () => {
+    repo = mkdtempSync(join(tmpdir(), 'omc-review-plan-'));
+    mkdirSync(join(repo, 'src'));
+    mkdirSync(join(repo, 'docs'));
+    git(repo, 'init', '-q');
+    writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(repo, 'docs', 'guide.md'), 'Guide\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'base');
+    writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\nexport const b = 2;\n');
+    writeFileSync(join(repo, 'docs', 'guide.md'), 'Guide\nMore\n');
+    git(repo, 'config', 'diff.relative', 'true');
+
+    const plan = readReviewPlan({ cwd: join(repo, 'src'), base: 'HEAD', maxUnits: 6 });
+
+    expect(plan.units.flatMap((unit) => unit.files).sort()).toEqual(['docs/guide.md', 'src/a.ts']);
   });
 });

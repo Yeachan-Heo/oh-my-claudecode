@@ -104,7 +104,7 @@ function planText(plan: ReviewPlan): string {
   for (const unit of plan.units) lines.push(`  ${unit.name} (${unit.changedLines} lines): ${unit.files.join(', ')}`);
   for (const excluded of plan.excluded) lines.push(`Excluded ${excluded.reason}: ${excluded.path}`);
   lines.push(`Wrapper signal: ${plan.wrapperSignal ? 'yes' : 'no'}`);
-  return lines.join('\n');
+  return lines.map(printable).join('\n');
 }
 
 function planCommand(args: string[], cwd: string): void {
