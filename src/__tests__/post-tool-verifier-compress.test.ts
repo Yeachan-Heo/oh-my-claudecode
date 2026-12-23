@@ -621,3 +621,11 @@ describe('composeToolOutput: a stored secret literal in the shadow and on modes,
     expect(out.updatedToolOutput).toBeUndefined();
   });
 });
+
+describe('composeToolOutput: a Bash command wrapped by secret proxy keeps its filter', () => {
+  it('cuts the output with the filter of the command the proxy runs', () => {
+    const command = "omc secret proxy --names API_KEY -- bash -c 'git status'";
+    const out = compressed({ tool_name: 'Bash', session_id: 'sess-wrapped', tool_input: { command }, tool_response: bashResult(gitStatusOutput()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+    expect(out.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'git-status', shadow: true })]);
+  });
+});
