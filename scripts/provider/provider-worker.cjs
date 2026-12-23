@@ -18,9 +18,9 @@
 //     The model of a task team comes from the task itself (see the task model section below), the model and effort of
 //     other teams from the profile (worker.model, worker.effort). A Claude role of a profile with accountPool.enabled takes a lease of an
 //     account of the pool for the run of the child: gateway transport (the lead's account session passes its keys on) or process transport
-//     (the leased account's token in the child environment only; refused with exit 2 when ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or an apiKeyHelper is set in the
-//     environment or in the user or project settings, when an ANTHROPIC_BASE_URL outside Anthropic is set in the env block of those settings, and when the
-//     lead is an account session on the gateway).
+//     (the leased account's token in the child environment only, without the gateway variables of an account-session lead; refused with exit 2 when
+//     ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or an apiKeyHelper is set in the environment or in the user or project settings, and when an
+//     ANTHROPIC_BASE_URL outside Anthropic is set in the env block of those settings).
 //     A limit or a rejected login that the StopFailure hook reports for such a child (rows of accounts/failures.jsonl with this start's
 //     worker id) ends the child and starts the session again with --resume on another account (process transport, two resumes per task).
 //  3. otherwise: the real `claude` with the arguments unchanged; with a foreign ANTHROPIC_BASE_URL in the env and no provider
@@ -581,9 +581,6 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       refuse('the account pool is on for this profile, so a Claude worker starts only through the account gateway: the lead must run as an account session (provider-accounts-launch)', RESULT.ABORTED_BAD_CONFIG, 3);
     }
     if (poolTransport === 'process') {
-      // A gateway lead passes the gateway address in the environment: the child would send its requests to the gateway with the client token, not with
-      // the leased account, so a rate limit could not be cured by a resume on another account. The start is refused.
-      if (isAccountPoolGateway(env)) refuse('the lead is an account session on the gateway, and the process transport of the account pool does not go through the gateway; start the worker from a lead without the gateway', RESULT.ABORTED_BAD_CONFIG, 2);
       const filled = (name) => typeof env[name] === 'string' && env[name].trim() !== '';
       const credential = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].find(filled);
       if (credential) refuse(`${credential} is set in the environment and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);

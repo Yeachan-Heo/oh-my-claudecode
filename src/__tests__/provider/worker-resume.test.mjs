@@ -48,7 +48,7 @@ const FAKE_CLAUDE = [
   'const argv = process.argv.slice(2);',
   "const at = (name) => { const k = argv.indexOf(name); return k < 0 ? null : argv[k + 1]; };",
   "const sessionId = at('--session-id') || at('--resume');",
-  "fs.writeFileSync(home + '/runs/' + n + '.json', JSON.stringify({ argv, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, workerId: process.env.OMC_ACCOUNTS_WORKER_ID ?? null, stateDir: process.env.OMC_ACCOUNTS_STATE_DIR ?? null }));",
+  "fs.writeFileSync(home + '/runs/' + n + '.json', JSON.stringify({ argv, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, workerId: process.env.OMC_ACCOUNTS_WORKER_ID ?? null, stateDir: process.env.OMC_ACCOUNTS_STATE_DIR ?? null, gateway: ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT'].filter((name) => name in process.env) }));",
   "if (process.env.FAKE_ALIEN === '1') { fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: 'another-start' }) + '\\n'); process.exit(1); }",
   "const empty = Number(process.env.FAKE_EMPTY || 0);",
   'if (n === empty) {',
@@ -271,12 +271,13 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     expect(rows.some((row) => row.result === 'resumed_on')).toBe(false);
   }, 60_000);
 
-  it('process transport with an account-session lead (gateway keys in the environment): refused with exit 2, no claude runs', () => {
+  it('process transport with an account-session lead: the worker starts without any gateway variable and a limit resumes it on another account', () => {
     const f = fixture(pool(['a', 'b']), 'process');
-    const r = f.run({ ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state });
-    expect(r.status, r.stderr).toBe(2);
-    expect(f.runs()).toHaveLength(0);
-    expect(r.stderr).toMatch(/gateway/);
+    const r = f.run({ ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state, FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit' });
+    expect(r.status, r.stderr).toBe(0);
+    const runs = f.runs();
+    expect(runs.map((run) => run.token)).toEqual([tokenOf('a'), tokenOf('b')]);
+    expect(runs.map((run) => run.gateway)).toEqual([[], []]);
   }, 60_000);
 
   it('process transport: an ANTHROPIC_API_KEY in the env block of the worker settings wins over the account token, so the start is refused', () => {
