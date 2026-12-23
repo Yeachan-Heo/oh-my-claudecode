@@ -1383,11 +1383,15 @@ describe("registerTeamCustomProviders reads only the user team.customProviders",
     registerCustomProviders(undefined, {});
   });
 
-  it("does not read the config while the switch is off, so a broken project section is ignored", () => {
+  it("does not read the config while the switch is off, so a broken user file is never parsed", () => {
     vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "0");
+    writeFileSync(join(configHome, "claude-omc", "config.jsonc"), '{ "team": { "customProviders": ');
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
     expect(() => registerTeamCustomProviders(tempDir)).not.toThrow();
     expect(getCustomProviderContract("mycli")).toBeUndefined();
+    expect(error).not.toHaveBeenCalled();
+    error.mockRestore();
   });
 
   it("registers the user's custom providers while a broken project section is present", () => {
