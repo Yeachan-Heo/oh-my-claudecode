@@ -66,6 +66,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
 
 // Repo-level scripts a skill tells the user to run from the repository root, by skill name.
 const REPO_ROOT_LINKS: Partial<Record<string, string[]>> = {
+  'instructions-promote': ['scripts/probe-instructions-gh.mjs'],
   'prompt-craft': ['scripts/tool-prompt-probe.mjs'],
   refine: ['scripts/rubric-score.mjs'],
 };

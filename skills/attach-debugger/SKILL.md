@@ -11,7 +11,7 @@ metadata:
 
 # Attach Debugger
 
-Use this when a bug needs the live state at one point: a value at a breakpoint, a stack at the moment of failure, or an expression evaluated in a frame. Skip it when `console.log` or a failing test already shows the cause in a minute.
+Use this when a bug needs live state at one point: a value at a breakpoint, a stack at the moment of failure, or an expression in a frame. Skip it when `console.log` or a failing test already shows the cause in a minute.
 
 Do not use this for production processes. Attach only to a process the operator started for this investigation, and only after the operator agrees in the current conversation.
 
@@ -30,7 +30,7 @@ Prefer the script before tmux: it needs no terminal and its output is JSON you c
 
 - `node --inspect-brk=0 app.js` pauses before the first line and prints the chosen port on stderr: `Debugger listening on ws://127.0.0.1:PORT/`. Use `--inspect-brk` when the bug happens at startup.
 - `node --inspect=0 app.js` starts without pausing. Use it when the bug needs a warm process.
-- `--inspect=0` asks the OS for a free port, which avoids a collision with another process on 9229.
+- `--inspect=0` takes a free port from the OS, so it cannot collide with one on 9229.
 - Attach to a process already running with `kill -USR1 <pid>`, which makes Node open the inspector on the default port; then `node inspect -p <pid>` connects to it.
 
 Inspector ports must bind to `127.0.0.1` only. The inspector gives code execution to anyone who can reach its port. Do not pass `--inspect=0.0.0.0:...`, and do not forward the port.
@@ -61,7 +61,7 @@ Rules for live sessions:
 
 - Give each debugger its own port. Two inspectors on one port collide, and `NODE_OPTIONS=--inspect-brk` passes the inspector to child processes, so each child needs its own port.
 - Bind every inspector and debug server to `127.0.0.1`. Confirm the target with `/json/list` before you attach.
-- Cleanup before commit: remove only the debugger lines this session added. In tracked files, `git diff -U0 HEAD -- '*.py' | rg -n '^\+.*(\bbreakpoint\(|pdb\.set_trace|debugpy\.)'` (HEAD also covers lines already staged). New files this session created are not in `git diff`: search each one with `rg -n '\bbreakpoint\(|pdb\.set_trace|debugpy\.' <file>`. Then remove those lines. Breakpoints, listeners and functions that were in the repo before the session stay.
+- Cleanup before commit: remove only the debugger lines this session added. In tracked files, `git diff -U0 HEAD -- '*.py' | rg -n '^\+.*(\bbreakpoint\(|pdb\.set_trace|debugpy\.)'` (HEAD also covers staged lines). Files this session created are not in `git diff`: search each Python one with `rg -n 'breakpoint\(|pdb\.set_trace|debugpy\.' --type py <file>`. Then remove those lines. Breakpoints, listeners and functions that were in the repo before the session stay.
 - Rerun the normal test command without the debugger, with `PYTHONBREAKPOINT=0` set, so a leftover `breakpoint()` cannot pause the run.
 
 ## Checklist
