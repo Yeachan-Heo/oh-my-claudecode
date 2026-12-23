@@ -2465,7 +2465,16 @@ async function spawnV2Worker(
       },
       fence.read,
     ).catch(() => false);
-    if (!cleaned)
+    // The pane kill stops only the runtime client, so the container goes too, even when the pane cleanup failed.
+    const containerRemoved = (() => {
+      try {
+        removeWorkerContainer(launchDescriptor, opts.teamName, opts.workerName, opts.cwd);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    if (!cleaned || !containerRemoved)
       throw new Error(
         `worker_startup_cleanup_unverified:${opts.workerName}:${paneId}`,
       );
@@ -3560,14 +3569,13 @@ export async function buildRecoveryPaneContext(
     descriptor,
     input.teamName,
     sagaInput.workerName,
+    input.cwd,
   );
   const sameProviderPath =
     process.platform === "win32"
       ? currentProviderPath.toLowerCase() === descriptor.binary.toLowerCase()
       : currentProviderPath === descriptor.binary;
   if (!sameProviderPath) throw new Error("provider path changed");
-  // A killed pane can leave its container running under the deterministic name; the relaunch would fail on that name.
-  removeWorkerContainer(descriptor, input.teamName, sagaInput.workerName);
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
@@ -3660,10 +3668,11 @@ function currentLaunchBinaryPath(
   descriptor: { provider: CliAgentType; binary: string; args: readonly string[] },
   teamName: string,
   workerName: string,
+  leaderCwd: string,
 ): string {
   const runtime = containerRuntimeOfDescriptor(
     descriptor,
-    containerNameFor(teamName, workerName),
+    containerNameFor(teamName, workerName, leaderCwd),
   );
   return runtime
     ? resolveContainerRuntimeBinary(runtime)
@@ -6500,6 +6509,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             launchDescriptor,
             input.teamName,
             sagaInput.workerName,
+            input.cwd,
           );
           const sameProviderPath =
             process.platform === "win32"
@@ -6736,6 +6746,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             launchDescriptor.provider,
             launchDescriptor.binary_attestation,
           );
+          // A killed pane can leave its container running under the deterministic name, and the new spawn would fail on that name.
+          // Only a new spawn needs the name free: an adopted live pane keeps its container.
+          removeWorkerContainer(launchDescriptor, input.teamName, sagaInput.workerName, input.cwd);
           pending.startupContext = await spawnOwnedWorkerInPane(
             config.tmux_session,
             pending.ownership,
@@ -7754,7 +7767,7 @@ function startupCleanupIncompleteError(cause: unknown): Error {
   return error;
 }
 
-async function rollbackStartedNativeWorktreeStartup(args: {
+export async function rollbackStartedNativeWorktreeStartup(args: {
   teamName: string;
   cwd: string;
   cause: unknown;
@@ -7769,6 +7782,10 @@ async function rollbackStartedNativeWorktreeStartup(args: {
     launchAttemptId?: string;
     provider: string;
     provenUnspawned?: boolean;
+  }>;
+  startedContainers: Array<{
+    workerName: string;
+    descriptor: WorkerLaunchDescriptor;
   }>;
   instance: TeamInstanceBinding;
 }): Promise<void> {
@@ -7792,39 +7809,128 @@ async function rollbackStartedNativeWorktreeStartup(args: {
     // Preserve the initiating startup error; evidence write failure is handled
     // as cleanup uncertainty only when cleanup is otherwise required.
   }
+  // Each container is removed by name before the panes: the pane kill stops only the runtime client, not the container it started.
+  // A failure is recorded and the remaining containers and panes are still cleaned up.
+  const cleanupErrors: unknown[] = [];
+  for (const container of args.startedContainers) {
+    try {
+      removeWorkerContainer(
+        container.descriptor,
+        args.teamName,
+        container.workerName,
+        args.cwd,
+      );
+    } catch {
+      cleanupErrors.push(
+        new Error(
+          `worker_cleanup_incomplete:${container.workerName}:container_remove_failed`,
+        ),
+      );
+    }
+  }
   try {
     for (const worker of args.launchedWorkers ?? []) {
-      if (!worker.launchAttemptId) {
-        let provenUnspawned = worker.provenUnspawned === true;
-        if (!provenUnspawned) {
-          try {
-            const config = await readTeamConfig(args.teamName, args.cwd);
-            provenUnspawned =
-              config?.workers.find(
-                (candidate) =>
-                  candidate.name === worker.name &&
-                  candidate.pane_id === worker.paneId,
-              )?.proven_unspawned_pane === true;
-          } catch {
-            provenUnspawned = false;
+      try {
+        if (!worker.launchAttemptId) {
+          let provenUnspawned = worker.provenUnspawned === true;
+          if (!provenUnspawned) {
+            try {
+              const config = await readTeamConfig(args.teamName, args.cwd);
+              provenUnspawned =
+                config?.workers.find(
+                  (candidate) =>
+                    candidate.name === worker.name &&
+                    candidate.pane_id === worker.paneId,
+                )?.proven_unspawned_pane === true;
+            } catch {
+              provenUnspawned = false;
+            }
           }
+          if (provenUnspawned) {
+            const ownership: WorkerPaneOwnership = {
+              provider: providerForTeamTarget(args.sessionName, worker.paneId),
+              providerTarget: args.sessionName,
+              paneId: worker.paneId,
+              splitTarget: "",
+              leaderPaneId: args.leaderPaneId ?? "",
+              reservedPaneIds: args.workerPaneIds.filter(
+                (paneId) => paneId !== worker.paneId,
+              ),
+              source: "adopted",
+              ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
+                ? { tmuxServerIdentity: args.tmuxServerIdentity }
+                : {}),
+            };
+            if (await cleanupProvenUnspawnedPane(ownership)) continue;
+            await writeStartedStartupRollbackEvidence({
+              ...args,
+              reason: "provider_cleanup_unverified",
+              worker: worker.name,
+            });
+            throw new Error(
+              `worker_cleanup_incomplete:${worker.name}:provider_cleanup_unverified`,
+            );
+          }
+          await writeStartedStartupRollbackEvidence({
+            ...args,
+            reason: "missing_launch_attempt_id",
+            worker: worker.name,
+          });
+          throw new Error(
+            `worker_cleanup_incomplete:${worker.name}:missing_launch_attempt_id`,
+          );
         }
-        if (provenUnspawned) {
-          const ownership: WorkerPaneOwnership = {
-            provider: providerForTeamTarget(args.sessionName, worker.paneId),
-            providerTarget: args.sessionName,
-            paneId: worker.paneId,
-            splitTarget: "",
-            leaderPaneId: args.leaderPaneId ?? "",
-            reservedPaneIds: args.workerPaneIds.filter(
-              (paneId) => paneId !== worker.paneId,
-            ),
-            source: "adopted",
-            ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
-              ? { tmuxServerIdentity: args.tmuxServerIdentity }
-              : {}),
-          };
-          if (await cleanupProvenUnspawnedPane(ownership)) continue;
+        const attempt = await loadWorkerLaunchAttempt({
+          cwd: args.cwd,
+          teamName: args.teamName,
+          instanceId: args.instance.instance_id,
+          workerName: worker.name,
+          paneId: worker.paneId,
+          provider: worker.provider as CliAgentType,
+          attemptId: worker.launchAttemptId,
+          runtimeCliPath: resolveRuntimeCliPath(),
+        });
+        if (
+          !attempt ||
+          attempt.attempt_id !== worker.launchAttemptId ||
+          attempt.pane_id !== worker.paneId
+        ) {
+          await writeStartedStartupRollbackEvidence({
+            ...args,
+            reason: "launch_attempt_identity_unverified",
+            worker: worker.name,
+          });
+          throw new Error(
+            `worker_cleanup_incomplete:${worker.name}:launch_attempt_identity_unverified`,
+          );
+        }
+        const ownership: WorkerPaneOwnership = {
+          provider: providerForTeamTarget(args.sessionName, worker.paneId),
+          providerTarget: args.sessionName,
+          paneId: worker.paneId,
+          splitTarget: "",
+          leaderPaneId: args.leaderPaneId ?? "",
+          reservedPaneIds: args.workerPaneIds.filter((p) => p !== worker.paneId),
+          source: "adopted",
+          ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
+            ? { tmuxServerIdentity: args.tmuxServerIdentity }
+            : {}),
+        };
+        const fence = paneTreeFence(ownership);
+        const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
+          attempt,
+          "startup_rollback",
+          async () => {
+            await fence.terminate();
+            if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
+            await killOwnedWorkerPane({
+              ...ownership,
+            });
+            return (await getOwnedWorkerLiveness(ownership)) === "dead";
+          },
+          fence.read,
+        );
+        if (cleaned !== true) {
           await writeStartedStartupRollbackEvidence({
             ...args,
             reason: "provider_cleanup_unverified",
@@ -7834,77 +7940,12 @@ async function rollbackStartedNativeWorktreeStartup(args: {
             `worker_cleanup_incomplete:${worker.name}:provider_cleanup_unverified`,
           );
         }
-        await writeStartedStartupRollbackEvidence({
-          ...args,
-          reason: "missing_launch_attempt_id",
-          worker: worker.name,
-        });
-        throw new Error(
-          `worker_cleanup_incomplete:${worker.name}:missing_launch_attempt_id`,
-        );
-      }
-      const attempt = await loadWorkerLaunchAttempt({
-        cwd: args.cwd,
-        teamName: args.teamName,
-        instanceId: args.instance.instance_id,
-        workerName: worker.name,
-        paneId: worker.paneId,
-        provider: worker.provider as CliAgentType,
-        attemptId: worker.launchAttemptId,
-        runtimeCliPath: resolveRuntimeCliPath(),
-      });
-      if (
-        !attempt ||
-        attempt.attempt_id !== worker.launchAttemptId ||
-        attempt.pane_id !== worker.paneId
-      ) {
-        await writeStartedStartupRollbackEvidence({
-          ...args,
-          reason: "launch_attempt_identity_unverified",
-          worker: worker.name,
-        });
-        throw new Error(
-          `worker_cleanup_incomplete:${worker.name}:launch_attempt_identity_unverified`,
-        );
-      }
-      const ownership: WorkerPaneOwnership = {
-        provider: providerForTeamTarget(args.sessionName, worker.paneId),
-        providerTarget: args.sessionName,
-        paneId: worker.paneId,
-        splitTarget: "",
-        leaderPaneId: args.leaderPaneId ?? "",
-        reservedPaneIds: args.workerPaneIds.filter((p) => p !== worker.paneId),
-        source: "adopted",
-        ...(worker.paneId.startsWith("%") && args.tmuxServerIdentity
-          ? { tmuxServerIdentity: args.tmuxServerIdentity }
-          : {}),
-      };
-      const fence = paneTreeFence(ownership);
-      const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
-        attempt,
-        "startup_rollback",
-        async () => {
-          await fence.terminate();
-          if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
-          await killOwnedWorkerPane({
-            ...ownership,
-          });
-          return (await getOwnedWorkerLiveness(ownership)) === "dead";
-        },
-        fence.read,
-      );
-      if (cleaned !== true) {
-        await writeStartedStartupRollbackEvidence({
-          ...args,
-          reason: "provider_cleanup_unverified",
-          worker: worker.name,
-        });
-        throw new Error(
-          `worker_cleanup_incomplete:${worker.name}:provider_cleanup_unverified`,
-        );
+      } catch (error) {
+        cleanupErrors.push(error);
       }
     }
     if (
+      cleanupErrors.length === 0 &&
       sessionCleanupRequired &&
       !(
         args.workerPaneIds.length === 0 &&
@@ -7951,7 +7992,7 @@ async function rollbackStartedNativeWorktreeStartup(args: {
         }
       }
     }
-    if (worktreeCleanupRequired) {
+    if (cleanupErrors.length === 0 && worktreeCleanupRequired) {
       const cleanup = cleanupTeamWorktrees(args.teamName, args.cwd);
       if (cleanup.preserved.length > 0) {
         throw new Error(
@@ -7959,27 +8000,35 @@ async function rollbackStartedNativeWorktreeStartup(args: {
         );
       }
     }
-    try {
-      await disposeTeamInstanceUnderLock(
-        args.instance,
-        TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION,
-      );
-    } catch (error) {
-      throw new Error(
-        `worker_cleanup_incomplete:state_cleanup_unverified:${error instanceof Error ? error.message : String(error)}`,
-      );
+    if (cleanupErrors.length === 0) {
+      try {
+        await disposeTeamInstanceUnderLock(
+          args.instance,
+          TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION,
+        );
+      } catch (error) {
+        throw new Error(
+          `worker_cleanup_incomplete:state_cleanup_unverified:${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
   } catch (error) {
-    try {
-      await writeStartedStartupRollbackEvidence({
-        ...args,
-        reason: error instanceof Error ? error.message : String(error),
-      });
-    } catch {
-      // Evidence write failures remain a cleanup failure.
-    }
-    throw startupCleanupIncompleteError(error);
+    cleanupErrors.push(error);
   }
+  if (cleanupErrors.length === 0) return;
+  try {
+    await writeStartedStartupRollbackEvidence({
+      ...args,
+      reason: cleanupErrors
+        .map((error) => (error instanceof Error ? error.message : String(error)))
+        .join("; "),
+    });
+  } catch {
+    // Evidence write failures remain a cleanup failure.
+  }
+  // Every container and pane was attempted. The cleanup failure is thrown; the start
+  // error stays in `cause`, and startup-failure.json records both.
+  throw startupCleanupIncompleteError(args.cause);
 }
 
 // ---------------------------------------------------------------------------
@@ -8316,15 +8365,19 @@ export async function startTeamV2(
         instance,
       );
     };
+    const startedContainers: Array<{
+      workerName: string;
+      descriptor: WorkerLaunchDescriptor;
+    }> = [];
     const rollbackAfterConfig = async (
       args: Omit<
         Parameters<typeof rollbackStartedNativeWorktreeStartup>[0],
-        "instance"
+        "instance" | "startedContainers"
       >,
     ): Promise<void> => {
       if (startupRollbackIssued) return;
       startupRollbackIssued = true;
-      await rollbackStartedNativeWorktreeStartup({ ...args, instance });
+      await rollbackStartedNativeWorktreeStartup({ ...args, instance, startedContainers });
     };
     try {
       const pendingConfig = buildTeamInstancePendingConfig(instance);
@@ -8484,6 +8537,7 @@ export async function startTeamV2(
             teamName: sanitized,
             workerName,
             cwd: worktree?.path ?? leaderCwd,
+            leaderCwd,
             resolvedBinaryPath: binary,
             model: assignment.model,
             reasoningEffort: assignment.reasoningEffort,
@@ -8768,6 +8822,10 @@ export async function startTeamV2(
         if (!prepared) continue;
         const workerInfo = workersInfo[workerIndex];
         if (!workerInfo) continue;
+        startedContainers.push({
+          workerName: wName,
+          descriptor: prepared.descriptor,
+        });
         const workerLaunch = await spawnV2Worker({
           sessionName,
           ...(session.tmuxServerIdentity
@@ -11647,11 +11705,11 @@ export async function shutdownTeamV2(
   for (const worker of config.workers) {
     if (
       !worker.launch_descriptor ||
-      !isContainerLaunch(worker.launch_descriptor, sanitized, worker.name)
+      !isContainerLaunch(worker.launch_descriptor, sanitized, worker.name, cwd)
     )
       continue;
     try {
-      removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name);
+      removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name, cwd);
     } catch (err) {
       containerFailures.push(
         `${worker.name}: ${err instanceof Error ? err.message : String(err)}`,

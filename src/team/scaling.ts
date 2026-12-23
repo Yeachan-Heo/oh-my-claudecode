@@ -793,6 +793,11 @@ export async function scaleUpOwned(
         }
       };
 
+      // Containers started by this scale-up, removed by name on rollback: the pane kill stops only the runtime client.
+      const createdContainers: Array<{
+        workerName: string;
+        descriptor: Parameters<typeof removeWorkerContainer>[0];
+      }> = [];
       const rollbackScaleUp = async (
         error: string,
         paneId?: string,
@@ -1001,6 +1006,18 @@ export async function scaleUpOwned(
           await cleanupIdentity(worker.name);
           if (idx >= 0 && !preserveIdentity.has(worker.name))
             config.workers.splice(idx, 1);
+        }
+        for (const container of createdContainers) {
+          try {
+            removeWorkerContainer(
+              container.descriptor,
+              sanitized,
+              container.workerName,
+              leaderCwd,
+            );
+          } catch {
+            cleanupFailures.push(`${container.workerName}:container:remove_failed`);
+          }
         }
         for (const pending of pendingWorktrees) {
           if (preserveIdentity.has(pending.workerName)) {
@@ -1390,6 +1407,7 @@ export async function scaleUpOwned(
                   teamName: sanitized,
                   workerName,
                   cwd: workerCwd,
+                  leaderCwd,
                   resolvedBinaryPath: launchBinary,
                   ...(workerModel ? { model: workerModel } : {}),
                   ...(workerReasoningEffort
@@ -1408,6 +1426,7 @@ export async function scaleUpOwned(
               );
             }
           }
+          createdContainers.push({ workerName, descriptor: launchDescriptor });
           // Re-attest before the split allocates a pane, as startup does: a refusal then leaves no pane whose
           // termination a failed scale-up would have to track without a launch receipt.
           try {
@@ -2732,9 +2751,9 @@ export async function scaleDownOwned(
       }
 
       for (const w of targetWorkers) {
-        if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name)) {
+        if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name, leaderCwd)) {
           try {
-            removeWorkerContainer(w.launch_descriptor, sanitized, w.name);
+            removeWorkerContainer(w.launch_descriptor, sanitized, w.name, leaderCwd);
           } catch (err) {
             const reason = `Failed to remove container for ${w.name}: ${err instanceof Error ? err.message : String(err)}`;
             await markScaleDownFailed(reason);
