@@ -1707,6 +1707,7 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `vision` | `vision_describe` |
 | `review` | `report_findings` |
 | `secrets` | `secret_request`, `secret_list`, `secret_delete` |
+| `media` | `video_generate`, `music_generate` (only with a configured provider) |
 
 ### Review findings (`review`)
 
