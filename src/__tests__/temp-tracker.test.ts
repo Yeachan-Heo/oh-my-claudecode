@@ -73,7 +73,7 @@ describe('classifyTempFile', () => {
     expect(classifyTempFile(makeFile('scratch_e.md'))?.category).toBe('temp');
   });
 
-  it('rejects other names, symlinks, claude-* trees and paths outside the temp root', () => {
+  it('rejects other names, symlinks, claude-* trees, scratchpad paths and paths outside the temp root', () => {
     expect(classifyTempFile(makeFile('notes.md'))).toBeNull();
 
     const target = makeFile('test_target.py');
@@ -83,6 +83,9 @@ describe('classifyTempFile', () => {
 
     expect(classifyTempFile(makeFile('test_c.py', join(root, 'claude-1000')))).toBeNull();
 
+    const scratch = join(root, 'work', 'scratch-dir');
+    const inScratch = makeFile('test_s.py', scratch);
+    expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
     // The alternative root exists, so the refusal comes from the containment check and not from a missing root.
     mkdirSync(join(root, 'elsewhere'), { recursive: true });
@@ -98,10 +101,14 @@ describe('classifyTempFile', () => {
     expect(classifyTempFile(outside, { tmpRoot: root })?.category).toBe('test');
   });
 
-  it('treats folders whose names start with two dots as inside, for the scope and .git checks', () => {
+  it('treats folders whose names start with two dots as inside, for the scope, scratchpad and .git checks', () => {
     // '..cache' is a folder name, not a parent step: only a relative path that is exactly '..' or starts with '../' leaves the folder.
     const dotted = makeFile('test_dotted.py', join(root, '..cache'));
     expect(classifyTempFile(dotted)?.category).toBe('test');
+
+    const scratch = join(root, 'work', 'scratch-dir');
+    const inDottedScratch = makeFile('test_ds.py', join(scratch, '..sub'));
+    expect(classifyTempFile(inDottedScratch, { scratchpadDir: scratch })).toBeNull();
 
     const repo = join(root, '..repo');
     mkdirSync(join(repo, '.git'), { recursive: true });
