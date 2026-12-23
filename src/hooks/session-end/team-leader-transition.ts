@@ -89,3 +89,26 @@ export function recordTeamLeaderTransition(directory: string, sessionId: string,
   fs.mkdirSync(path.dirname(markerPath), { recursive: true });
   atomicWriteJsonSync(markerPath, marker);
 }
+
+/** The marker file's text, or null when there is no file. The SessionStart side waits on it to see whether an end is still writing. */
+export function readTransitionMarkerText(markerPath: string): string | null {
+  try {
+    return fs.readFileSync(markerPath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * SessionStart side, after a complete hand-over: drops the handed-over sessions from the marker. A session that ended on this host
+ * while the hand-over ran stays in it; the file is removed only when no session is left.
+ */
+export function releaseHandedOverPredecessors(markerPath: string, hostPid: number, hostStartedAt: string, handedOver: ReadonlySet<string>): void {
+  const latest = readPendingTransitionMarker(markerPath, hostPid, hostStartedAt);
+  const remaining = latest?.session_ids.filter((id) => !handedOver.has(id)) ?? [];
+  if (!latest || remaining.length === 0) {
+    fs.rmSync(markerPath, { force: true });
+    return;
+  }
+  atomicWriteJsonSync(markerPath, { ...latest, session_ids: remaining });
+}

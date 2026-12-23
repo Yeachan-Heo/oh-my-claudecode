@@ -151,6 +151,7 @@ function runSessionStartOutsideGit(
   variant: (typeof SESSION_START_SCRIPTS)[number],
   source: string,
   stubThrows: boolean,
+  stubHangs = false,
 ): SessionStartOutsideGit {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-handover-root-'));
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-handover-home-'));
@@ -169,9 +170,11 @@ function runSessionStartOutsideGit(
     }
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ type: 'module' }));
     fs.mkdirSync(path.join(root, 'dist', 'hooks', 'session-end'), { recursive: true });
-    const stubBody = stubThrows
-      ? "  throw new Error('stub hand-over failed');"
-      : `  writeFileSync(${JSON.stringify(callPath)}, JSON.stringify({ directory, sessionId, source }));`;
+    const stubBody = stubHangs
+      ? '  await new Promise(() => {});'
+      : stubThrows
+        ? "  throw new Error('stub hand-over failed');"
+        : `  writeFileSync(${JSON.stringify(callPath)}, JSON.stringify({ directory, sessionId, source }));`;
     fs.writeFileSync(
       path.join(root, 'dist', 'hooks', 'session-end', 'index.js'),
       `import { writeFileSync } from 'node:fs';\nexport async function rebindSessionOwnedTeamsOnTransition(directory, sessionId, source) {\n${stubBody}\n}\n`,
@@ -219,6 +222,13 @@ describe.each(SESSION_START_SCRIPTS)('session start hands a /clear or /resume ov
     const result = runSessionStartOutsideGit(variant, 'startup', false);
     expect(result.status, result.stderr).toBe(0);
     expect(result.call).toBeNull();
+  }, 120_000);
+
+  it('stops waiting for a hand-over that does not finish, prints it on stderr and exits 0', () => {
+    const result = runSessionStartOutsideGit(variant, 'clear', false, true);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain('[OMC] session-start: team leader hand-over not run: not finished in 2000 ms');
+    expect(JSON.parse(result.stdout.trim()).continue).toBe(true);
   }, 120_000);
 
   it('prints a failed hand-over on stderr, exits 0 and still gives the normal output', () => {

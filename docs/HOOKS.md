@@ -515,7 +515,7 @@ Saves agent activity, token usage, and other session data to `.omc/sessions/`. I
 A `/clear` or `/resume` keeps the workflow in the same pane, so the teams led by the ending session move to the new session. The SessionEnd hook records the ending session in a marker under the state root, keyed by the host process (`OMC_SESSION_OWNER_PID`, else the parent process). The SessionStart of the new session hands the teams over, inside a git worktree and outside git alike. Three rules apply:
 
 - A `/resume` into another conversation in the same process moves the live team to that conversation too. The team then closes with force when that conversation ends normally.
-- The marker acts for 30 minutes. A hand-over that fails leaves the marker for the next SessionStart of the same host, and an end that comes before the hand-over keeps the earlier leader sessions in the marker. A failure is printed on stderr.
+- The marker acts for 30 minutes after the last session end that wrote it. Each later end on the host keeps the leader sessions still waiting and restarts the 30 minutes for all of them. A hand-over that fails, or is not finished within 2 seconds in SessionStart, leaves the marker for the next SessionStart of the same host; a session whose teams are handed over is removed from the marker, and the marker is removed when none is left. A failure is printed on stderr.
 - In the template install (`templates/hooks`) the hand-over needs `CLAUDE_PLUGIN_ROOT`. Without it the team keeps the ended session as its leader and must be closed by hand.
 
 #### Last reply in session-idle notifications (`OMC_NOTIFY_LAST_REPLY`)

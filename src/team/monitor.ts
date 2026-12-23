@@ -804,6 +804,8 @@ export async function saveTeamConfigAtRevision(
 /**
  * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
  * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
+ * Returns false when the team already has another leader (nothing to move). Throws when the leader cannot be moved:
+ * the config is missing or not revisioned, or every attempt lost a revision race.
  */
 const REBIND_LEADER_ATTEMPTS = 3;
 
@@ -811,12 +813,12 @@ export async function rebindTeamLeaderSession(teamName: string, cwd: string, fro
   for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
     // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
     const current = await readRevisionedTeamConfig(teamName, cwd);
-    if (!current || current.config.leader_session_id !== fromSessionId) return false;
+    if (!current) throw new Error('team config is missing or not revisioned; the leader was not moved');
+    if (current.config.leader_session_id !== fromSessionId) return false;
     const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
     if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, { leaderSessionRebind: { from: fromSessionId } })) return true;
   }
-  process.stderr.write(`[omc] team ${teamName}: leader hand-over to session ${toSessionId} lost ${REBIND_LEADER_ATTEMPTS} revision races; the team keeps its previous leader.\n`);
-  return false;
+  throw new Error(`lost ${REBIND_LEADER_ATTEMPTS} revision races; the leader was not moved`);
 }
 
 export async function readTeamManifest(teamName: string, cwd: string): Promise<TeamManifestV2 | null> {
