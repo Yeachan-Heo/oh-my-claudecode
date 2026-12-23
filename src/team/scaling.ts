@@ -96,8 +96,9 @@ import { parseReadyTimeoutMs } from "./ready-timeout.js";
 import {
   TeamPaths,
   absPath,
-  canonicalTeamCwd,
   canonicalTeamStatePath,
+  teamIdentityCwd,
+  teamOmcRoot,
   teamStateRoot as resolveTeamStateRoot,
 } from "./state-paths.js";
 import { writeWorkerOverlay } from "./worker-bootstrap.js";
@@ -113,7 +114,6 @@ import {
   restoreWorktreeRootAgents,
   type TeamWorktreeMode,
 } from "./git-worktree.js";
-import { getOmcRoot } from "../lib/worktree-paths.js";
 import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
@@ -292,7 +292,7 @@ async function assertScalingInstanceUnderLock(
   if (
     config.name !== teamName ||
     (config.leader_cwd !== undefined &&
-      canonicalTeamCwd(config.leader_cwd) !== canonicalTeamCwd(cwd))
+      teamIdentityCwd(config.leader_cwd) !== teamIdentityCwd(cwd))
   ) {
     throw new Error("team_instance_mismatch");
   }
@@ -440,6 +440,8 @@ export async function scaleUpOwned(
       }
       let config = revisioned.config;
       let configRevision = revisioned.stateRevision;
+      // New workers start in the directory the team was started from (leader_cwd), not in the caller's cwd.
+      const workCwd = revisioned.config.leader_cwd ?? leaderCwd;
       if (!config.instance_id)
         return { ok: false, error: "team_instance_authority_missing" };
       let originalInstanceId = config.instance_id;
@@ -1014,7 +1016,7 @@ export async function scaleUpOwned(
               container.descriptor,
               sanitized,
               container.workerName,
-              leaderCwd,
+              workCwd,
             );
           } catch {
             cleanupFailures.push(`${container.workerName}:container:remove_failed`);
@@ -1338,7 +1340,7 @@ export async function scaleUpOwned(
           let worktree: ReturnType<typeof ensureWorkerWorktree> = null;
           if (worktreeMode !== "disabled") {
             const worktreePath = join(
-              getOmcRoot(leaderCwd),
+              teamOmcRoot(leaderCwd),
               "team",
               sanitized,
               "worktrees",
@@ -1352,7 +1354,7 @@ export async function scaleUpOwned(
               path: worktreePath,
             };
             pendingWorktrees.push(pending);
-            worktree = ensureWorkerWorktree(sanitized, workerName, leaderCwd, {
+            worktree = ensureWorkerWorktree(sanitized, workerName, workCwd, {
               mode: worktreeMode,
               requireCleanLeader: true,
             });
@@ -1361,7 +1363,7 @@ export async function scaleUpOwned(
               pending.path = worktree.path;
             }
           }
-          const workerCwd = worktree?.path ?? leaderCwd;
+          const workerCwd = worktree?.path ?? workCwd;
           let launchDescriptor;
           if (resolveExecutionBackend(env) === "host") {
             let launchArgs: string[];
@@ -1408,7 +1410,7 @@ export async function scaleUpOwned(
                   teamName: sanitized,
                   workerName,
                   cwd: workerCwd,
-                  leaderCwd,
+                  leaderCwd: workCwd,
                   resolvedBinaryPath: launchBinary,
                   ...(workerModel ? { model: workerModel } : {}),
                   ...(workerReasoningEffort
@@ -1459,7 +1461,7 @@ export async function scaleUpOwned(
             team_state_root: teamStateRoot,
             ...(worktree
               ? {
-                  worktree_repo_root: leaderCwd,
+                  worktree_repo_root: workCwd,
                   worktree_path: worktree.path,
                   worktree_branch: worktree.branch,
                   worktree_detached: worktree.detached,
@@ -1497,7 +1499,7 @@ export async function scaleUpOwned(
             ),
             ...cliHomeEnv(workerCliHome),
             OMC_TEAM_STATE_ROOT: teamStateRoot,
-            OMC_TEAM_LEADER_CWD: leaderCwd,
+            OMC_TEAM_LEADER_CWD: workCwd,
             ...(worktree
               ? {
                   OMC_TEAM_WORKTREE_PATH: worktree.path,
@@ -1518,7 +1520,7 @@ export async function scaleUpOwned(
                   subject: t.subject,
                   description: t.description,
                 })),
-                cwd: leaderCwd,
+                cwd: workCwd,
                 instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
                 // A reviewer role gets no publication step, as at team start (runtime-v2 startTeamV2 and spawnV2Worker).
                 ...(prFlowPublishBase(canonical, config.pr_flow_base_branch) !== undefined
@@ -1533,7 +1535,7 @@ export async function scaleUpOwned(
               installWorktreeRootAgents(
                 sanitized,
                 workerName,
-                leaderCwd,
+                workCwd,
                 worktree.path,
                 overlayContent,
               );
@@ -1661,7 +1663,7 @@ export async function scaleUpOwned(
             team_state_root: teamStateRoot,
             ...(worktree
               ? {
-                  worktree_repo_root: leaderCwd,
+                  worktree_repo_root: workCwd,
                   worktree_path: worktree.path,
                   worktree_branch: worktree.branch,
                   worktree_detached: worktree.detached,
@@ -2751,10 +2753,12 @@ export async function scaleDownOwned(
         return { ok: false, error };
       }
 
+      // Container names are keyed on the team's leader_cwd, as at team start and scale-up.
+      const workCwd = config.leader_cwd ?? leaderCwd;
       for (const w of targetWorkers) {
-        if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name, leaderCwd)) {
+        if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name, workCwd)) {
           try {
-            removeWorkerContainer(w.launch_descriptor, sanitized, w.name, leaderCwd);
+            removeWorkerContainer(w.launch_descriptor, sanitized, w.name, workCwd);
           } catch (err) {
             const reason = `Failed to remove container for ${w.name}: ${err instanceof Error ? err.message : String(err)}`;
             await markScaleDownFailed(reason);
