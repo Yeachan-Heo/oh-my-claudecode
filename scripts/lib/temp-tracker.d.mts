@@ -53,6 +53,17 @@ export declare function readTempTracked(file: string): TempTrackedFile;
 
 export declare function writeTempTracked(file: string, data: { endedAt?: string | null; entries: TempEntry[] }): void;
 
+export declare function recordTempFile(options: {
+  stateDir: string;
+  sessionId: string;
+  filePath: string;
+  tmpRoot?: string;
+  scratchpadDir?: string;
+  projectDir?: string;
+  category?: string;
+  now?: Date;
+}): { ok: true; added: boolean; path: string } | { ok: false; rule: string };
+
 export declare function trackTempFile(options: {
   stateDir: string;
   sessionId: string;
@@ -62,6 +73,19 @@ export declare function trackTempFile(options: {
   projectDir?: string;
   now?: Date;
 }): boolean;
+
+export declare function listDeepCandidates(options: {
+  stateDir: string;
+  tmpRoot?: string;
+  now?: Date;
+}): { dirs: string[]; files: string[] };
+
+export declare function deleteDeepCandidates(options: {
+  stateDir: string;
+  dirs: string[];
+  files: string[];
+  now?: Date;
+}): string[];
 
 export declare function listTempTracked(stateDir: string): Array<TempEntry>;
 

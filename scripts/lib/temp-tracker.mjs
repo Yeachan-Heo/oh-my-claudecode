@@ -19,6 +19,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -75,24 +76,46 @@ function realpathOr(path) {
  *
  * @returns {{ category: 'test' | 'temp', path: string, inode: number, size: number } | null}
  */
-export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, projectDir } = {}) {
-  if (typeof filePath !== 'string' || filePath === '') return null;
-  const category = categoryOf(basename(filePath));
-  if (!category) return null;
+export function classifyTempFile(filePath, options = {}) {
+  const check = checkTempFile(filePath, options);
+  return check.ok ? check.hit : null;
+}
+
+// Off a Windows-style mount point (/mnt/<letter>), where the temp root check would not hold.
+const MNT_DRIVE = /^\/mnt\/[a-zA-Z](\/|$)/;
+
+/**
+ * Checks a file a tool call touched or `omc tmp track` named. A given category (`test` or `temp`) replaces the name rule.
+ * A refusal names the rule that failed.
+ *
+ * @returns {{ ok: true, hit: { category: 'test' | 'temp', path: string, dev: number, inode: number, birthtimeMs?: number, size: number, mtimeMs: number } } | { ok: false, rule: string }}
+ */
+export function checkTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, projectDir, category: given } = {}) {
+  if (given !== undefined && given !== 'test' && given !== 'temp') return { ok: false, rule: 'bad-category' };
+  if (typeof filePath !== 'string' || filePath === '') return { ok: false, rule: 'bad-path' };
+  const category = given ?? categoryOf(basename(filePath));
+  if (!category) return { ok: false, rule: 'name-not-temp' };
+  let stat;
+  let path;
+  let root;
   try {
-    const stat = lstatSync(filePath);
-    if (!stat.isFile()) return null;
-    const path = realpathSync(filePath);
-    const root = realpathSync(tmpRoot);
-    if (!isInside(root, path)) return null;
-    if (relative(root, path).split(sep).some((segment) => segment.startsWith('claude-'))) return null;
-    if (scratchpadDir && isInside(realpathOr(scratchpadDir), path)) return null;
-    if (projectDir && isInside(realpathOr(projectDir), path)) return null;
-    if (inGitTree(root, path)) return null;
-    return { category, path, ...identityOf(stat) };
+    stat = lstatSync(filePath);
+    if (stat.isSymbolicLink()) return { ok: false, rule: 'symlink' };
+    if (!stat.isFile()) return { ok: false, rule: 'not-regular-file' };
+    path = realpathSync(filePath);
+    root = realpathSync(tmpRoot);
   } catch {
-    return null;
+    return { ok: false, rule: 'missing' };
   }
+  if (MNT_DRIVE.test(path)) return { ok: false, rule: 'mnt-drive' };
+  if (!isInside(root, path)) return { ok: false, rule: 'outside-temp-root' };
+  if (relative(root, path).split(sep).some((segment) => segment.startsWith('claude-'))) {
+    return { ok: false, rule: 'claude-dir' };
+  }
+  if (scratchpadDir && isInside(realpathOr(scratchpadDir), path)) return { ok: false, rule: 'scratchpad' };
+  if (projectDir && isInside(realpathOr(projectDir), path)) return { ok: false, rule: 'project-dir' };
+  if (inGitTree(root, path)) return { ok: false, rule: 'git-tree' };
+  return { ok: true, hit: { category, path, ...identityOf(stat) } };
 }
 
 // True when a directory from the file's own directory up to the temp root (exclusive) holds a .git entry.
@@ -295,11 +318,22 @@ export function writeTempTracked(file, data) {
  * Tracks a file a tool call created. Returns true when a new row was written.
  * @returns {boolean}
  */
-export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchpadDir, projectDir, now = new Date() }) {
-  if (typeof sessionId !== 'string' || !SESSION_ID_ALLOWLIST.test(sessionId)) return false;
+export function trackTempFile(options) {
+  const result = recordTempFile(options);
+  return result.ok && result.added;
+}
+
+/**
+ * Writes the tracking row for a file a tool call created or `omc tmp track` named. A row whose file changed identity
+ * takes the identity of the file on disk. A given category (`test` or `temp`) replaces the name rule.
+ * @returns {{ ok: true, added: boolean, path: string } | { ok: false, rule: string }}
+ */
+export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchpadDir, projectDir, category, now = new Date() }) {
+  if (typeof sessionId !== 'string' || !SESSION_ID_ALLOWLIST.test(sessionId)) return { ok: false, rule: 'bad-session' };
   const root = realpathOr(tmpRoot ?? tmpdir());
-  const hit = classifyTempFile(filePath, { tmpRoot: root, scratchpadDir, projectDir });
-  if (!hit) return false;
+  const check = checkTempFile(filePath, { tmpRoot: root, scratchpadDir, projectDir, category });
+  if (!check.ok) return check;
+  const { hit } = check;
   const file = sessionFile(stateDir, sessionId);
   mkdirSync(dirname(file), { recursive: true });
   // The read and the write happen under the session file's lock: the parallel hooks of one turn each add a row, and an
@@ -308,7 +342,9 @@ export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchp
     const data = readTempTracked(file);
     const tracked = data.entries.find((entry) => entry.path === hit.path);
     if (tracked) {
-      if (sameFile(tracked, hit) && tracked.size === hit.size && tracked.mtimeMs === hit.mtimeMs) return false;
+      if (sameFile(tracked, hit) && tracked.size === hit.size && tracked.mtimeMs === hit.mtimeMs) {
+        return { ok: true, added: false, path: hit.path };
+      }
       // The path was created again, so the row takes the identity of the file now on disk.
       Object.assign(tracked, hit, { trackedAt: now.toISOString(), tmpRoot: root });
     } else {
@@ -316,9 +352,115 @@ export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchp
     }
     // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
     writeTempTracked(file, { endedAt: null, entries: data.entries });
-    return true;
+    return { ok: true, added: true, path: hit.path };
   });
-  return locked.acquired ? locked.value : false;
+  return locked.acquired ? locked.value : { ok: false, rule: 'locked' };
+}
+
+// Directories OMC creates directly under os.tmpdir(), with the place that creates each:
+// omc-jev-: scripts/lib/jev-shadow.mjs:530
+// omc-ask-: scripts/run-provider-advisor.js:299
+// provider-advisor-: scripts/provider/provider-advisor.cjs:340
+export const TEMP_DEEP_DIR_PREFIXES = ['omc-jev-', 'omc-ask-', 'provider-advisor-'];
+export const TEMP_DEEP_MAX_DIR_AGE_MS = 24 * 60 * 60 * 1000;
+export const TEMP_DEEP_LARGE_BYTES = 500 * 1024 * 1024;
+
+function isLargeFile(path) {
+  try {
+    const stat = lstatSync(path);
+    return stat.isFile() && stat.size > TEMP_DEEP_LARGE_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Candidates for `omc tmp deep`: directories directly under tmpRoot with an OMC prefix that are plain directories owned
+ * by the current user, last modified more than 24 hours ago; and tracked regular files above TEMP_DEEP_LARGE_BYTES.
+ *
+ * @returns {{ dirs: string[], files: string[] }}
+ */
+export function listDeepCandidates({ stateDir, tmpRoot = tmpdir(), now = new Date() }) {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  let names = [];
+  try {
+    names = readdirSync(tmpRoot);
+  } catch {
+    // No temp root, no directories to list.
+  }
+  const dirs = [];
+  for (const name of names) {
+    if (!TEMP_DEEP_DIR_PREFIXES.some((prefix) => name.startsWith(prefix))) continue;
+    const path = join(tmpRoot, name);
+    let stat;
+    try {
+      stat = lstatSync(path);
+    } catch {
+      continue;
+    }
+    if (!stat.isDirectory() || (uid !== null && stat.uid !== uid)) continue;
+    if (now.getTime() - stat.mtimeMs <= TEMP_DEEP_MAX_DIR_AGE_MS) continue;
+    dirs.push(path);
+  }
+  const files = [...new Set(listTempTracked(stateDir).map((entry) => entry.path).filter(isLargeFile))];
+  return { dirs, files };
+}
+
+/**
+ * Deletes what listDeepCandidates found. Each tracked file is checked again (inode, path, size) before it is unlinked;
+ * a row that no longer matches is dropped without deleting. Every decision is appended to the cleanup log.
+ *
+ * @returns {string[]} deleted paths
+ */
+export function deleteDeepCandidates({ stateDir, dirs, files, now = new Date() }) {
+  const deleted = [];
+  for (const dir of dirs) {
+    try {
+      if (!lstatSync(dir).isDirectory()) continue;
+      rmSync(dir, { recursive: true, force: true });
+      appendLog(stateDir, now, 'DELETED', dir, 'deep=dir');
+      deleted.push(dir);
+    } catch (error) {
+      appendLog(stateDir, now, 'ERROR', dir, `rm: ${error?.code ?? 'failed'}`);
+    }
+  }
+  const large = new Set(files);
+  for (const file of listSessionFiles(stateDir)) {
+    const data = readTempTracked(file);
+    const keep = [];
+    let changed = false;
+    for (const entry of data.entries) {
+      if (!large.has(entry.path)) {
+        keep.push(entry);
+        continue;
+      }
+      const reason = dropReason(entry, tmpdir());
+      if (reason === OTHER_TEMP_ROOT) {
+        keep.push(entry);
+        continue;
+      }
+      if (reason !== null) {
+        appendLog(stateDir, now, 'DROPPED', entry.path, reason);
+        changed = true;
+        continue;
+      }
+      if (!isLargeFile(entry.path)) {
+        keep.push(entry);
+        continue;
+      }
+      try {
+        unlinkSync(entry.path);
+        appendLog(stateDir, now, 'DELETED', entry.path, 'deep=file');
+        deleted.push(entry.path);
+        changed = true;
+      } catch (error) {
+        appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
+        keep.push(entry);
+      }
+    }
+    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: keep });
+  }
+  return deleted;
 }
 
 function listSessionFiles(stateDir, first) {
