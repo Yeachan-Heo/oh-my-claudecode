@@ -2,10 +2,40 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LEASE_REFRESH_MS, LEASE_TTL_MS, type LeaseOwner, refreshLease } from '../channel-lease.js';
+import { acquireLease, LEASE_REFRESH_MS, LEASE_TTL_MS, type LeaseOwner, refreshLease } from '../channel-lease.js';
 import { planChannelSources, sourceInstructions, startChannelSources } from '../channel-runtime.js';
 import { createChannelServer } from '../channel-server.js';
 import { registerChannelSource } from '../channel-sources.js';
+
+const fsHooks = vi.hoisted(() => ({
+  beforeMutation: undefined as ((op: 'renameSync' | 'rmSync') => void) | undefined,
+}));
+
+// Runs `fsHooks.beforeMutation` before each rename and remove, so a test can act between the steps of channel-lease.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const beforeMutation = (op: 'renameSync' | 'rmSync'): void => {
+    const hook = fsHooks.beforeMutation;
+    if (!hook) return;
+    fsHooks.beforeMutation = undefined; // calls made by the hook itself are not hooked
+    try {
+      hook(op);
+    } finally {
+      fsHooks.beforeMutation = hook;
+    }
+  };
+  return {
+    ...actual,
+    renameSync: (...args: Parameters<typeof actual.renameSync>) => {
+      beforeMutation('renameSync');
+      return actual.renameSync(...args);
+    },
+    rmSync: (...args: Parameters<typeof actual.rmSync>) => {
+      beforeMutation('rmSync');
+      return actual.rmSync(...args);
+    },
+  };
+});
 
 registerChannelSource('fake-singleton', () => {}, { singleton: true });
 // The names of the sources whose signal was aborted.
@@ -114,6 +144,51 @@ describe('channel singleton lease', () => {
 
     expect(refreshLease(leasePath, holder)).toBe(false);
     expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(1002);
+  });
+
+  it('keeps the lease in place while another session tries to take it during a refresh', () => {
+    planChannelSources(['fake-singleton'], { omcRoot: dir, owner: session(1001, clock, alive) });
+    const leasePath = join(dir, 'state', 'channel', 'fake-singleton.lease');
+    const holder = session(1001, clock, alive);
+    const rival = session(1002, clock, alive);
+    const rivalResults: boolean[] = [];
+    // Session 1002 asks for the lease at every step of the refresh: it must never get it.
+    fsHooks.beforeMutation = () => {
+      rivalResults.push(acquireLease(leasePath, rival));
+    };
+
+    clock.now = LEASE_REFRESH_MS;
+    try {
+      expect(refreshLease(leasePath, holder)).toBe(true);
+    } finally {
+      fsHooks.beforeMutation = undefined;
+    }
+
+    expect(rivalResults.length).toBeGreaterThan(0);
+    expect(rivalResults).not.toContain(true);
+    expect(JSON.parse(readFileSync(leasePath, 'utf8'))).toEqual({ pid: 1001, refreshedAt: LEASE_REFRESH_MS });
+  });
+
+  it('throws on a failed rename of an older lease, and treats ENOENT as a lease that is already gone', () => {
+    planChannelSources(['fake-singleton'], { omcRoot: dir, owner: session(1001, clock, alive) });
+    const leasePath = join(dir, 'state', 'channel', 'fake-singleton.lease');
+    const holder = session(1001, clock, alive);
+    // An older lease is taken aside by rename, so the rename is where the refresh can fail.
+    clock.now = LEASE_TTL_MS - 5_000;
+    try {
+      fsHooks.beforeMutation = (op) => {
+        if (op === 'renameSync') throw Object.assign(new Error('rename refused'), { code: 'EPERM' });
+      };
+      expect(() => refreshLease(leasePath, holder)).toThrow('rename refused');
+
+      fsHooks.beforeMutation = (op) => {
+        if (op === 'renameSync') throw Object.assign(new Error('no lease'), { code: 'ENOENT' });
+      };
+      expect(refreshLease(leasePath, holder)).toBe(false);
+    } finally {
+      fsHooks.beforeMutation = undefined;
+    }
+    expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(1001);
   });
 
   it('starts a singleton source once when its name is listed twice', () => {

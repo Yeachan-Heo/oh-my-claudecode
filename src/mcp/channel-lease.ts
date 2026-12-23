@@ -50,14 +50,36 @@ export function acquireLease(path: string, owner: LeaseOwner): boolean {
   return false;
 }
 
+/** A lease younger than this is replaced in place by refreshLease; an older one is taken aside first. */
+const REPLACE_IN_PLACE_MS = LEASE_TTL_MS - LEASE_REFRESH_MS;
+
 /** Moves the refresh time forward. Returns false when the lease is no longer held by `owner`. */
 export function refreshLease(path: string, owner: LeaseOwner): boolean {
   const current = readLease(path);
   if (!current || current.pid !== owner.pid) return false;
-  const next: LeaseRecord = { pid: owner.pid, refreshedAt: owner.now() };
-  // The lease read above must still be in place when it is taken aside, so a takeover made after the read is not overwritten.
+  const now = owner.now();
+  const next: LeaseRecord = { pid: owner.pid, refreshedAt: now };
+  if (now - current.refreshedAt < REPLACE_IN_PLACE_MS) return replaceLease(path, current, next);
+  // An older lease is taken aside first. The lease read above must still be in place then, so a takeover made after the read is not overwritten.
   if (!takeLeaseAside(path, current)) return false;
   return createLease(path, next);
+}
+
+/**
+ * Replaces a young lease with a rename, so the path never lacks a lease while it is refreshed and acquireLease cannot
+ * take it in that moment. The lease is checked again after `next` is built, so a takeover that landed since the read is
+ * left in place.
+ */
+function replaceLease(path: string, expected: LeaseRecord, next: LeaseRecord): boolean {
+  if (!sameRecord(readLease(path), expected)) return false;
+  const staged = stagePath(path);
+  writeFileSync(staged, JSON.stringify(next), { mode: 0o600 });
+  try {
+    renameSync(staged, path);
+    return true;
+  } finally {
+    rmSync(staged, { force: true });
+  }
 }
 
 export function releaseLease(path: string, owner: LeaseOwner): void {
@@ -80,8 +102,9 @@ function takeLeaseAside(path: string, expected: LeaseRecord | null): boolean {
   const moved = stagePath(path);
   try {
     renameSync(path, moved);
-  } catch {
-    return false; // gone already
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; // gone already
+    throw error;
   }
   if (sameRecord(readLease(moved), expected)) {
     rmSync(moved, { force: true });
