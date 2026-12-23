@@ -51,6 +51,7 @@ export const defaultIntakeRunner: IntakeRunner = (cmd, args, options) => {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     timeout: 60_000,
+    maxBuffer: 64 * 1024 * 1024,
     input: options.input,
     env: options.env ? { ...process.env, ...options.env } : process.env,
   });
