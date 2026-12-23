@@ -51,7 +51,7 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
-import { hookIntegrityMode } from './lib/hook-integrity.mjs';
+import { hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { bashWriteTargets, anyPathJudge, subLists } from './lib/bash-write-targets.mjs';
 import { ansiValue, tokenizeBash } from './lib/shell-parse.mjs';
 import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
@@ -3543,8 +3543,8 @@ function runsBaselineStore(src, depth = 0) {
   if (depth > STORE_MAX_DEPTH) return /hook-integrity\s+store/.test(src);
   const { tokens, heredocs, errors } = tokenizeBash(src);
   // Text the tokenizer cannot read is refused only when it names the store or the baseline directory: a commit message with an apostrophe
-  // names the checker and is no store.
-  if (errors.length) return /hook-integrity\s+store|hook-integrity[\\/]/.test(src);
+  // names the checker and is no store. The words read before the error are checked below as usual: bash runs them before it stops.
+  if (errors.length && /hook-integrity\s+store|hook-integrity[\\/]/.test(src)) return true;
   const words = [];
   const texts = heredocs.map((h) => h.body ?? '');
   // The word after a redirection operator is its target, not an argument: `omc hook-integrity >/tmp/x store` runs the store. A here-document's
@@ -3568,12 +3568,12 @@ function runsBaselineStore(src, depth = 0) {
     }
   };
   collect(tokens);
-  // An unreadable word (NUL) after the name counts only after omc: `grep -rn hook-integrity "$DIR"` is a search, not a store.
-  if (/(?:^|\s)hook-integrity\s+store(?=\s|$)|\bomc\s+hook-integrity\s+\u0000(?=\s|$)/.test(words.join(' '))) return true;
+  // An unreadable word (NUL) after the name counts only after a bin name (omc, omc-cli, oh-my-claudecode): `grep -rn hook-integrity "$DIR"` is a search, not a store.
+  if (/(?:^|\s)hook-integrity\s+store(?=\s|$)|\b(?:omc|omc-cli|oh-my-claudecode)\s+hook-integrity\s+\u0000(?=\s|$)/.test(words.join(' '))) return true;
   return texts.some((text) => text !== src && runsBaselineStore(text, depth + 1));
 }
 
-// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <state root of the plugin>/hook-integrity is written by the hooks
+// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <integrityStateDir()>/hook-integrity is written by the hooks
 // and by omc hook-integrity only. A write tool call, or a Bash command, that writes into that directory, into one of its parents (rm -rf
 // of the state root) or by a wildcard that matches one of them is refused. So is a Bash command with a target the scanner cannot place
 // (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc. Fail-open: an error gives no refusal.
@@ -3581,7 +3581,7 @@ async function evaluateHookIntegrityGuard(toolName, data, directory) {
   if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !isWriteTool(toolName))) return null;
   try {
     const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-    const baselineDir = join(await resolveOmcStateRoot(join(dirname(fileURLToPath(import.meta.url)), '..')), 'hook-integrity');
+    const baselineDir = join(integrityStateDir(), 'hook-integrity');
     const command = toolName === 'Bash' ? (data?.tool_input?.command ?? data?.toolInput?.command) : null;
     const scanned = typeof command === 'string' ? bashWriteTargets(tokenizeBash(command), { cwd, judge: integrityJudge }) : [];
     const paths = toolName === 'Bash'

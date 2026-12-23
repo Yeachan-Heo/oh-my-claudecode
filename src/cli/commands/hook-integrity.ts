@@ -7,8 +7,7 @@
 import { existsSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
-import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
-import { readBaseline, storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
+import { integrityStateDir, readBaseline, storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
 
 export interface HookIntegrityOptions {
   /** Plugin root; CLAUDE_PLUGIN_ROOT, then the plugin root above this module (the built CLI sits in <plugin>/bridge), by default. */
@@ -69,7 +68,7 @@ function existingPluginRoot(options: HookIntegrityOptions): string | null {
 export async function hookIntegrityVerifyCommand(options: HookIntegrityOptions = {}): Promise<number> {
   const root = existingPluginRoot(options);
   if (root === null) return 1;
-  const stateRoot = await resolveOmcStateRoot(root);
+  const stateRoot = integrityStateDir();
   const entries = verifyHookIntegrity(root, stateRoot);
   if (options.json) {
     console.log(JSON.stringify(entries, null, 2));
@@ -93,7 +92,7 @@ export async function hookIntegrityVerifyCommand(options: HookIntegrityOptions =
 export async function hookIntegrityStoreCommand(options: HookIntegrityOptions = {}): Promise<number> {
   const root = existingPluginRoot(options);
   if (root === null) return 1;
-  const stateRoot = await resolveOmcStateRoot(root);
+  const stateRoot = integrityStateDir();
   // Without hooks.json the files come from the baseline being replaced; an empty list would store a baseline that checks nothing.
   const kept = existsSync(join(root, 'hooks', 'hooks.json'))
     ? undefined

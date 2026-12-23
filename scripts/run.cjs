@@ -1161,19 +1161,17 @@ function manifestVersion(pluginRoot) {
 }
 
 function closureTampered(pluginRoot) {
-  const checker = join(__dirname, 'lib', 'hook-integrity.mjs');
-  let stat;
-  try { stat = lstatSync(checker); } catch { return null; }
-  if (stat.isSymbolicLink()) return CHECKER_REL;
+  // The record is read here, in this process, at the path integrityStateDir and baselinePath give in scripts/lib/hook-integrity.mjs (the
+  // store writes the same file): no state-root resolver, no child process.
+  let record;
   try {
-    // The state root comes from state-root.mjs in a child of its own: resolveOmcStateRoot is async, and the checker is not loaded here.
-    const probe = spawnSync(process.execPath, ['-e', 'import(require("url").pathToFileURL(process.argv[1]).href).then((m) => m.resolveOmcStateRoot(process.argv[2])).then((root) => process.stdout.write(root))', join(__dirname, 'lib', 'state-root.mjs'), pluginRoot], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true,
-    });
-    if (probe.status !== 0 || !probe.stdout) return null;
-    // The record and the version rule mirror baselinePath and loadPattern of scripts/lib/hook-integrity.mjs.
+    const stateDir = process.env.OMC_STATE_DIR || join(require('os').homedir(), '.omc');
     const key = createHash('sha256').update(realpathSync(pluginRoot)).digest('hex').slice(0, 16);
-    const record = JSON.parse(readFileSync(join(probe.stdout, 'hook-integrity', `${key}.json`), 'utf8'));
+    record = JSON.parse(readFileSync(join(stateDir, 'hook-integrity', `${key}.json`), 'utf8'));
+  } catch {
+    return null;
+  }
+  try {
     const version = manifestVersion(pluginRoot);
     if (version && record?.version !== version) return null;
     const expected = record?.files ?? {};
@@ -1185,7 +1183,11 @@ function closureTampered(pluginRoot) {
       if (rel.startsWith('../')) return rel;
       const abs = join(pluginRoot, ...rel.split('/'));
       let file;
-      try { file = lstatSync(abs); } catch { continue; } // a missing module fails its import, and the gate then gives no verdict
+      try { file = lstatSync(abs); } catch {
+        // A module the record names and that is gone is a violation. One it does not name fails its import, and the gate gives no verdict.
+        if (typeof expected[rel] === 'string') return rel;
+        continue;
+      }
       if (!file.isFile()) return rel;
       const bytes = readFileSync(abs);
       if (typeof expected[rel] === 'string' && createHash('sha256').update(bytes).digest('hex') !== expected[rel]) return rel;

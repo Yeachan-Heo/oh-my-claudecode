@@ -39,7 +39,7 @@ import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-
 import { HISTORICAL_AGENT_OWNERSHIP, type HistoricalAgentOwnership } from './historical-agent-ownership.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
 import { parseHookInvocation } from '../../scripts/lib/hook-command-normalizer.mjs';
-import { hookIntegrityMode, readBaseline, storeBaseline } from '../../scripts/lib/hook-integrity.mjs';
+import { hookIntegrityMode, integrityStateDir, readBaseline, storeBaseline } from '../../scripts/lib/hook-integrity.mjs';
 import { buildStatusLineCommand as buildSharedStatusLineCommand, isOmcStatusLine } from '../../scripts/lib/hud-statusline.mjs';
 
 /** Claude Code configuration directory */
@@ -1072,9 +1072,9 @@ function ensureStandaloneHookScripts(log: (msg: string) => void): void {
   // earlier opt-in install is refreshed on every install: otherwise it still names the old bytes and verify reports Tampered.
   // A failed store (an unwritable state directory) only skips the baseline: the hooks are already in place and the switch stays opt-in.
   const integrityMode = hookIntegrityMode();
-  if (integrityMode || readBaseline(getOmcRoot(HOOKS_DIR), HOOKS_DIR) !== null) {
+  if (integrityMode || readBaseline(integrityStateDir(), HOOKS_DIR) !== null) {
     try {
-      storeBaseline(HOOKS_DIR, getOmcRoot(HOOKS_DIR), [
+      storeBaseline(HOOKS_DIR, integrityStateDir(), [
         ...STANDALONE_HOOK_TEMPLATE_FILES,
         ...STANDALONE_HOOK_LIB_FILES.map((filename) => `lib/${filename}`),
         'find-node.sh',

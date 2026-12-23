@@ -1,15 +1,15 @@
 /* global process */
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce). A baseline holds the SHA-256 of every code file under scripts/ of a plugin root,
 // and of the hooks/ modules that hooks.json lists, at the version that stored it. scripts/run.cjs compares the target of each hook
-// and every code file under scripts/ with the baseline before it starts; `omc hook-integrity verify` compares all of them. The baseline lives in the state root of the plugin root (`~/.omc` for an installed plugin), not of the project, so one
+// and every code file under scripts/ with the baseline before it starts; `omc hook-integrity verify` compares all of them. The baseline lives in integrityStateDir() (OMC_STATE_DIR, else `~/.omc`), not of the project, so one
 // baseline serves every project of a user; it is written read-only (0444). It protects against a change to a file after the first
 // start of a version; it does not stop a malicious package or a process that also rewrites the baseline outside a session.
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
+import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { atomicWriteFileSync } from './atomic-write.mjs';
-import { resolveOmcStateRoot } from './state-root.mjs';
 import { hardenWindowsExeSearch } from './windows-search.mjs';
 
 export const HOOK_INTEGRITY_STATES = Object.freeze({
@@ -28,6 +28,11 @@ const CODE_FILE_RE = /\.(?:mjs|cjs|js)$/;
 export function hookIntegrityMode(env = process.env) {
   const value = String(env?.OMC_HOOK_INTEGRITY ?? '').trim();
   return value === 'warn' || value === 'enforce' ? value : null;
+}
+
+/** The directory of the baseline records: OMC_STATE_DIR, else ~/.omc. Every store and read goes through it; run.cjs repeats this rule. */
+export function integrityStateDir() {
+  return process.env.OMC_STATE_DIR || join(homedir(), '.omc');
 }
 
 function sha256(buffer) {
@@ -224,8 +229,7 @@ export function pluginRelativePath(pluginRoot, absolutePath) {
 export async function gateHookTarget(pluginRoot, targetPath) {
   const rel = pluginRelativePath(pluginRoot, targetPath);
   if (rel === null) return { rel: null, event: null, state: null, tampered: null };
-  const stateRoot = await resolveOmcStateRoot(pluginRoot);
-  const pattern = loadPattern(pluginRoot, stateRoot);
+  const pattern = loadPattern(pluginRoot, integrityStateDir());
   // A baseline entry under those directories counts as well: a file replaced by a symbolic link is listed by the baseline alone.
   const stored = Object.keys(pattern.stored).filter((key) => GATE_MODULE_DIRS.some((dir) => key.startsWith(`${dir}/`)));
   const rels = [...new Set([rel, ...GATE_MODULE_DIRS.flatMap((dir) => codeFilesUnder(pluginRoot, dir)), ...stored])];

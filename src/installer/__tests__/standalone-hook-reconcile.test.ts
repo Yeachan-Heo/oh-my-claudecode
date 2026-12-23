@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { readBaseline, storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
+import { integrityStateDir, readBaseline, storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
@@ -1367,7 +1367,7 @@ describe('install() standalone hook integrity baseline', () => {
     expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
 
     const hooksDir = join(testClaudeDir, 'hooks');
-    const stateRoot = getOmcRoot(hooksDir);
+    const stateRoot = integrityStateDir();
     const baselineDir = join(stateRoot, 'hook-integrity');
     const [baselineName] = readdirSync(baselineDir);
     expect(statSync(join(baselineDir, baselineName)).mode & 0o777).toBe(0o444);
