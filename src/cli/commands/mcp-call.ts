@@ -469,7 +469,7 @@ function createTransport(name: string, entry: ServerEntry, pluginVariables: Plug
   if (target.kind === 'stdio') {
     const env = Object.fromEntries(Object.entries(entry.env ?? {}).map(([key, value]) => [key, expand(value)]));
     // Claude Code exports the plugin variables to a plugin's stdio server, overriding an env entry of the same name.
-    const exported = pluginVariables === undefined ? {} : {
+    const exported: Record<string, string> = pluginVariables === undefined ? {} : {
       CLAUDE_PLUGIN_ROOT: pluginVariables.root,
       CLAUDE_PLUGIN_DATA: pluginVariables.data,
       CLAUDE_PROJECT_DIR: pluginVariables.projectDir,
