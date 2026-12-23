@@ -20,7 +20,7 @@ import { appendRegularFile } from './regular-file.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './stop-reasons.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
-import { contextKeysOf, exitCodeOf, intentOf, judgeKeysHold, judgeKeysOf, recentCallsOf, whenHolds, whenIsValid } from './content-rule-when.mjs';
+import { contextKeysOf, exitCodeOf, intentOf, judgeKeysHold, judgeKeysOf, RECENT_CALLS, recentCallsOf, whenHolds, whenIsValid } from './content-rule-when.mjs';
 import { readTranscriptTail } from './transcript-reader.mjs';
 import { JUDGE_BUDGET_MS, classifierIsValid, judgeRule } from './content-rule-judge.mjs';
 
@@ -265,22 +265,25 @@ async function readCallContext(rules, { directory, transcriptPath }) {
     || rules.some((rule) => rule.metadata.when !== undefined && judgeKeysOf(rule.metadata.when).length > 0);
   if (wantsIntent || keys.has('recent_calls')) {
     // Null when the transcript cannot be read: the keys then do not hold, instead of holding for an empty transcript.
-    const entries = await transcriptEntries(transcriptPath);
-    if (entries !== null && wantsIntent) context.intent = intentOf(entries);
-    if (entries !== null && keys.has('recent_calls')) context.recentCalls = recentCallsOf(entries);
+    const tail = await readCallTail(transcriptPath);
+    if (tail !== null) {
+      // A cut tail holds only the end of the session. The intent needs a user message in it; recent_calls needs RECENT_CALLS
+      // tool calls in it, or an earlier call could be one of the last. Each key is decided on its own.
+      if (wantsIntent && (!tail.truncated || tail.entries.some((entry) => entry.kind === 'user'))) context.intent = intentOf(tail.entries);
+      const toolCalls = tail.entries.filter((entry) => entry.kind === 'tool_use').length;
+      if (keys.has('recent_calls') && (!tail.truncated || toolCalls >= RECENT_CALLS)) context.recentCalls = recentCallsOf(tail.entries);
+    }
   }
   if (keys.has('goal')) context.goal = await activeGoalObjective(directory);
   return context;
 }
 
-async function transcriptEntries(transcriptPath) {
+/** The end of a transcript as read by readTranscriptTail, or null when the transcript cannot be read. */
+async function readCallTail(transcriptPath) {
   if (!transcriptPath) return null;
   try {
     // The last user message and the last tool calls are at the end; a whole large transcript is not parsed on every call.
-    const tail = await readTranscriptTail(transcriptPath);
-    // A cut tail without a user message or without a tool call cannot tell the keys apart from an empty transcript: they do not hold.
-    if (tail.truncated && !(tail.entries.some((entry) => entry.kind === 'user') && tail.entries.some((entry) => entry.kind === 'tool_use'))) return null;
-    return tail.entries;
+    return await readTranscriptTail(transcriptPath);
   } catch {
     return null;
   }

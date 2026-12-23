@@ -262,6 +262,25 @@ describe('content rules, call conditions (when) on tool output', () => {
     expect(await postAdditionalContext('ls', CLEAN_OUTPUT, {}, { transcript_path: path })).not.toContain('Cut tail rule.');
   });
 
+  it('a cut tail with only tool calls still decides recent_calls, so a deny rule on them denies', async () => {
+    resetRules();
+    writeRule('.omc/rules/cut-calls.md', ['action: deny', 'on: tool-input', 'tools: Bash', 'when: { recent_calls: { count: ">=1", match: "npm test" } }'].join('\n'), 'Denied after npm test.');
+    const path = join(tmp, 'cut-calls.jsonl');
+    writeFileSync(path, `${JSON.stringify(assistantBash('a', 'npm test'))}\n`.repeat(13000));
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, transcript_path: path }));
+    expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it('a cut tail with only a user message still decides intent, so a deny rule on it denies', async () => {
+    resetRules();
+    writeRule('.omc/rules/cut-user.md', ['action: deny', 'on: tool-input', 'tools: Bash', 'when: { intent: "login" }'].join('\n'), 'Denied by intent of a cut tail.');
+    const path = join(tmp, 'cut-user.jsonl');
+    const filler = `${JSON.stringify(userText('x'.repeat(1000)))}\n`;
+    writeFileSync(path, filler.repeat(2200) + `${JSON.stringify(userText('Please fix the login bug'))}\n`);
+    const out = outputOf(await runHook(PRE_SCRIPT, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, transcript_path: path }));
+    expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
   it('a PreToolUse subagent without its own transcript reads no intent from the main transcript', async () => {
     resetRules();
     writeRule('.omc/rules/pre-subagent-intent.md', ['action: deny', 'on: tool-input', 'tools: Bash', 'when: { intent: "login" }'].join('\n'), 'Denied by subagent intent.');
