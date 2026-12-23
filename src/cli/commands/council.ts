@@ -180,6 +180,13 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
   if (typeof roster === 'string') return fail(2, `[council] ${roster}`);
   const resolved = resolveMode(flags, roster.length);
   if (typeof resolved === 'string') return fail(2, `[council] ${resolved}`);
+  // A debate takes one seat per provider, and a repeated name would vote twice; refused before any call.
+  if (resolved.mode === 'debate') {
+    const repeated = roster.filter((provider, index) => roster.indexOf(provider) !== index);
+    if (repeated.length > 0) {
+      return fail(2, `[council] --mode debate takes one seat per provider; the roster repeats ${Array.from(new Set(repeated)).join(', ')}. Remove the repeat from OMC_COUNCIL_ROSTER.`);
+    }
+  }
   // Debate values sent to a council or panel run would be ignored without a message, so they are refused instead.
   if (resolved.mode !== 'debate') {
     if (flags.rounds !== undefined || flags.critique !== undefined || flags.words !== undefined) {

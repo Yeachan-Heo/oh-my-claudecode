@@ -39,13 +39,15 @@ Put one decision to models from different labs. Each seat argues, answers the ot
 
 ## Seats
 
-The seats are the providers in `OMC_COUNCIL_ROSTER`, or the installed ones among codex, gemini and claude when it is unset; the runner needs at least two and dispatches only those three. Model families: claude is anthropic, codex is openai, gemini is google. A panel whose voters share one family is reported as not independent, and only a tally with at least two families supports a recommendation.
+The seats are the providers in `OMC_COUNCIL_ROSTER`, or the installed ones among codex, gemini and claude when it is unset; the runner needs at least two and dispatches only those three. Each provider takes one seat in a debate: a repeated name in the roster is refused (exit 2) before any call. Model families: claude is anthropic, codex is openai, gemini is google. A panel whose voters share one family is reported as not independent, and only a tally with at least two families supports a recommendation.
+
+On a plugin-only install, where `omc` is not on PATH, replace the `omc` prefix in every command below with `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs` (the same CLI). If neither form is available, STOP and report the failure.
 
 ## Steps
 
 1. **Thesis.** Restate the decision as one sentence to defend and to refute. Settle it from context; do not interrogate the user.
 2. **Questions.** Unless the flags already answer them, ask four questions with AskUserQuestion before the start: the round-2 view (`cross` or `blinded`), the number of rounds (1, 2 or 3), the style, and whether to write `deliverable.md` (`--synthesize`). Never ask about a setting the flags already fix.
-3. **Cost.** First check the families of the roster: with fewer than two, the tally would report `invalid_panel` after the calls are paid, so stop and tell the user. Then count the calls: seats times rounds, plus at most one elaboration per answer that scores under 50. Show the count and the providers, and ask for consent with AskUserQuestion. Without consent, stop.
+3. **Cost.** First check the families of the roster: with fewer than two, the tally would report `invalid_panel` after the calls are paid, so stop and tell the user. Then count the calls: seats times rounds, plus at most one elaboration per answer that scores under 50. Show the count, the providers, and that the working-tree diff against `OMC_COUNCIL_DIFF_BASE` (default `HEAD`) goes to every seat with secrets masked, so every provider CLI receives it, external ones included. Say that the masking misses an unquoted secret in a source file, such as `aws_secret_access_key = wJalr7XUtnFEMI` in a `.ts` file. Ask for consent with AskUserQuestion. Without consent, stop.
 4. **Start.** Write the thesis from step 1 to a file with the write tool, for example `<decision-file>`. Then run the runner with the settings, passing the file through `$(cat <decision-file>)`:
 
    ```bash

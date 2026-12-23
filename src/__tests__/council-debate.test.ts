@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
 import { homedir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -11,6 +12,7 @@ import { startCouncilRun, waitCouncilRun } from '../cli/commands/council.js';
 // a veto for a verifier in the ratification phase (COUNCIL_STUB_VETO_FORM sets the verdict line of that veto). Round 1
 // answers cite a source but name no other seat; later rounds name one. COUNCIL_STUB_FAIL_BIN lists the providers that exit
 // with an error at once; COUNCIL_STUB_BLIND_BIN answers with a fabricated code quote outside the ratification and chair.
+// COUNCIL_STUB_EXIT_ONE_BIN lists the providers that print their answer and then exit with code 1.
 const STUB_SOURCE = [
   '#!/usr/bin/env node',
   "const fs = require('fs');",
@@ -43,10 +45,11 @@ const STUB_SOURCE = [
   "  if (vetoing && process.env.COUNCIL_STUB_QUOTE_VETO === '1') text = 'Must not write VERDICT: REJECT for a small risk.\\nVERDICT: APPROVE';",
   "  if (vetoing && process.env.COUNCIL_STUB_VETO_FORM) text = process.env.COUNCIL_STUB_VETO_FORM + '\\nUnsupported claim in the chair synthesis.';",
   "  if (prompt.includes('You are the council chair')) text = 'Chair synthesis from the stub.\\nVERDICT: APPROVE';",
+  "  const exitOne = (process.env.COUNCIL_STUB_EXIT_ONE_BIN || '').split(',').includes(name);",
   '  setTimeout(() => {',
-  "    emit({ ev: 'end', code: 0 });",
+  "    emit({ ev: 'end', code: exitOne ? 1 : 0 });",
   '    process.stdout.write(text + "\\n");',
-  '    process.exit(0);',
+  "    process.exit(exitOne ? 1 : 0);",
   '  }, 100);',
   '});',
   '',
@@ -218,6 +221,59 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
       expect(prompt).toContain('Quality check, 25 points each: a length of 50 to 1000 words, a citation in [brackets] or a link, a code block. 50 points pass.');
       expect(prompt).toContain('Cite at least one source in [brackets] or with a link.');
     }
+  });
+
+  it('refuses a debate roster that repeats a provider before any call, exit 2', async () => {
+    const start = await startCouncilRun({
+      cwd: wd,
+      env: debateEnv({ OMC_COUNCIL_ROSTER: 'codex,codex,gemini' }),
+      task: 'Should the cache ship?',
+      contextFiles: [],
+      argv: ['council', 'run'],
+      flags: { mode: 'debate', rounds: 1 },
+    } as Parameters<typeof startCouncilRun>[0]);
+    expect(start.exitCode).toBe(2);
+    expect(start.message).toContain('the roster repeats codex');
+    expect(readJsonLines(stubLog)).toEqual([]);
+  });
+
+  it('still starts a council run on a roster that repeats a provider', async () => {
+    const start = await startCouncilRun({
+      cwd: wd,
+      env: councilEnv({ OMC_COUNCIL_ROSTER: 'codex,codex,gemini' }),
+      task: 'Should the cache ship?',
+      contextFiles: [],
+      argv: ['council', 'run'],
+      flags: {},
+    } as Parameters<typeof startCouncilRun>[0]);
+    expect(start.exitCode, start.message).toBe(0);
+    await waitCouncilRun({ runDir: start.runDir as string, timeoutSec: 60, pollMs: 100 });
+  });
+
+  it('counts a seat that exits 1 as failed, even with a complete answer, and does not write that answer', async () => {
+    const { runDir, summary } = await runWith(debateEnv({ COUNCIL_STUB_EXIT_ONE_BIN: 'gemini' }), {
+      mode: 'debate',
+      rounds: 2,
+      critique: 'blinded',
+    });
+    expect(summary?.status).toBe('failed');
+    const gemini = summary?.seats.find((seat: Record<string, any>) => seat.provider === 'gemini');
+    expect(gemini).toMatchObject({ status: 'failed', answer: null });
+    expect(readdirSync(join(runDir, 'rounds')).filter((file) => file.endsWith('_B.md'))).toEqual([]);
+    const state = JSON.parse(readFileSync(join(runDir, 'state.json'), 'utf8'));
+    expect(state.rounds[0].status).toBe('incomplete');
+  });
+
+  it('sends the working-tree diff to every seat in round 1', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: wd });
+    execFileSync('git', ['add', 'src'], { cwd: wd });
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'base'], { cwd: wd });
+    writeFileSync(join(wd, 'src', 'service.ts'), 'export const limit = 5;\n', 'utf8');
+    const { summary } = await runWith(debateEnv(), { mode: 'debate', rounds: 1, critique: 'cross' });
+    expect(summary?.status).toBe('complete');
+    const prompts = readJsonLines(stubLog).filter((event) => event.ev === 'start').map((event) => String(event.prompt));
+    expect(prompts).toHaveLength(2);
+    for (const prompt of prompts) expect(prompt).toContain('+export const limit = 5;');
   });
 
   it('stops before any provider call on a dry run that exceeds --max-calls and exits 0', async () => {

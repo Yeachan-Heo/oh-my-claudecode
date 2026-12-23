@@ -61,7 +61,7 @@ Each dispatch has a 10 minute limit. At the limit the seat's process tree is kil
 ## summary.json
 
 - `command`, `run_id`, `status`: `complete`, `partial` (also when no chair answer was written) or `failed`; `dry-run` for a panel run with `--dry-run`, which calls no seat and writes no other field; `error` and `status: "error"` when the worker crashed or could not start.
-- `quorum`: `met` (at least two valid seats), `valid`, `blind_seats`.
+- `quorum`: `met`, `valid`, `blind_seats`. In a council round `met` means at least two valid seats; a panel needs the minimum from `quorumFor(depth)` in `scripts/lib/council/panel.mjs`; in a debate it means every round completed.
 - `failed`: seat letters whose advice dispatch failed.
 - `seats[]`: `seat`, `provider`, `status` (`valid`, `blind`, `failed`), `grounding`.
 - `chair`: `seat`, `status` (the grounding status of the chair answer, or `failed`), `attempts`.
