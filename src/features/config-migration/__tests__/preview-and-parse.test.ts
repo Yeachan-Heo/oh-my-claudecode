@@ -52,7 +52,7 @@ describe('maskEntry (preview): other schemes and flag forms', () => {
 });
 
 describe('maskEntry (preview): every secret form, and ordinary arguments', () => {
-  const SECRET = 'S3cr3t-value';
+  const SECRET = ['S3cr3t', 'value'].join('-');
   const secretForms: Array<[string, string[]]> = [
     ['-e PGPASSWORD=', ['-e', `PGPASSWORD=${SECRET}`]],
     ['NGROK_AUTHTOKEN=', ['-e', `NGROK_AUTHTOKEN=${SECRET}`]],
@@ -72,6 +72,8 @@ describe('maskEntry (preview): every secret form, and ordinary arguments', () =>
     ['mongodb+srv url', [`mongodb+srv://user:${SECRET}@host/db`]],
     ['--url=https url', [`--url=https://user:${SECRET}@host.example.com/mcp`]],
     ['--header=Authorization', [`--header=Authorization: Bearer ${SECRET}`]],
+    ['-e DATABASE_URL= url password', ['-e', `DATABASE_URL=postgresql://user:${SECRET}@host/db`]],
+    ['--env=DATABASE_URL= url password', [`--env=DATABASE_URL=postgresql://user:${SECRET}@host/db`]],
   ];
 
   it.each(secretForms)('does not show the value of %s', (_form, args) => {
