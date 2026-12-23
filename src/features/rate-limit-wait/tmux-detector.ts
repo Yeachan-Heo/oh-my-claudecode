@@ -14,7 +14,12 @@ import { randomBytes } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmuxExec, tmuxSpawn } from '../../cli/tmux-utils.js';
-import { readWindowsChildrenSync, type WindowsChild } from '../../platform/windows-process-table.js';
+import {
+  knownChildrenOf,
+  readWindowsChildrenSync,
+  readWindowsProcessTableSync,
+  type WindowsProcessTable,
+} from '../../platform/windows-process-table.js';
 import { getNewPaneTail } from './pane-fresh-capture.js';
 import type { TmuxPane, PaneAnalysisResult, BlockedPane } from './types.js';
 import {
@@ -1044,7 +1049,7 @@ export const panelQuotaTmux = {
  * prompt it is the shell's own group; while a wrapper script or the provider runs it is another group.
  *
  * Native Windows has no process groups, so a shell there is read through the process table (see windowsShellRunsProvider):
- * it runs the provider when its only child is the provider or a script that starts it, and has exited otherwise.
+ * it runs the provider when the provider is in the tree under its only child, and has exited otherwise.
  */
 function paneProviderRunning(paneId: string, socket?: string, server?: string): boolean | null {
   if (!isTmuxAvailable() || !isValidPaneId(paneId)) {
@@ -1136,25 +1141,88 @@ function windowsProgramIdentity(panePid: number): string | null {
 }
 
 /**
- * Whether a shell in the pane runs the provider on native Windows. True only when the shell has exactly one child and that
- * child is the provider or a script that starts it (isWindowsProviderChild). False when the shell has no child, several
- * children, or one child that is not the provider: no key is sent to a shell that runs something else. Null when the process
- * table cannot tell: unreadable, the shell not listed or without a start time, or a child without one.
+ * Whether a shell in the pane runs the provider on native Windows. The shell must have exactly one child, and the provider must
+ * be that child or one below it: a worker launch leaves the provider under its runtime CLI and a supervising cmd (see
+ * windowsTreeRunsProvider). False when the shell has no child, several children, or one child whose tree holds no provider (a
+ * background job, or a launcher whose provider has exited): no key is sent to a shell that runs something else. Null when the
+ * process table cannot tell: unreadable, the shell not listed or without a start time, or a child without one.
  */
 function windowsShellRunsProvider(shellPid: string): boolean | null {
   if (!/^\d+$/.test(shellPid)) return null;
-  const children = readWindowsChildrenSync(Number(shellPid));
+  const table = readWindowsProcessTableSync();
+  if (table === null) return null;
+  const children = knownChildrenOf(table, Number(shellPid));
   if (children === null) return null;
-  return children.length === 1 && isWindowsProviderChild(children[0]);
+  return children.length === 1 && windowsTreeRunsProvider(table, children[0].pid);
 }
 
-// The provider's program is named claude (claude.exe). A script that starts it names claude in its command line, as a file
-// (claude.cmd, claude.ps1) or a path segment (npm's claude-code\cli.js).
-const WINDOWS_PROVIDER_NAME = /^claude(\.exe)?$/i;
-const WINDOWS_PROVIDER_COMMAND_LINE = /(?:^|[\\/"'\s])claude(?=[-.\\/"'\s]|$)/i;
+/**
+ * Whether the process, or a process below it through trusted parent links (see knownChildrenOf), is the provider. Null when
+ * the walk met a process whose children cannot be listed and found no provider: such a child may be the provider.
+ */
+function windowsTreeRunsProvider(table: WindowsProcessTable, rootPid: number): boolean | null {
+  const seen = new Set<number>();
+  const pending = [rootPid];
+  let unknown = false;
+  for (let pid = pending.pop(); pid !== undefined; pid = pending.pop()) {
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    const entry = table.get(pid);
+    if (entry === undefined) continue;
+    if (isWindowsProviderProcess(entry)) return true;
+    const children = knownChildrenOf(table, pid);
+    if (children === null) {
+      unknown = true;
+    } else {
+      for (const child of children) pending.push(child.pid);
+    }
+  }
+  return unknown ? null : false;
+}
 
-function isWindowsProviderChild(child: WindowsChild): boolean {
-  return WINDOWS_PROVIDER_NAME.test(child.name) || WINDOWS_PROVIDER_COMMAND_LINE.test(child.commandLine);
+// What starts the provider on native Windows: the program claude.exe; node running the script of npm's package
+// (@anthropic-ai/claude-code/cli.js); or a cmd or PowerShell line that runs the claude shim (claude.cmd, claude.ps1, or bare
+// claude, which cmd resolves through PATHEXT). Each is read from the program and its arguments, never from a word anywhere in
+// the line: a folder named claude, a file named CLAUDE.md or a user called Claude does not start the provider.
+const WINDOWS_PROVIDER_PROGRAM = /^claude\.exe$/i;
+const WINDOWS_NODE_PROGRAM = /^node(\.exe)?$/i;
+const WINDOWS_SHELL_PROGRAM = /^(cmd|powershell|pwsh)(\.exe)?$/i;
+const WINDOWS_PROVIDER_CLI = /[\\/]@anthropic-ai[\\/]claude-code[\\/]cli\.js$/i;
+const WINDOWS_PROVIDER_SHIM = /(?:^|[\\/])claude(?:\.(?:cmd|ps1|exe))?$/i;
+
+function isWindowsProviderProcess(entry: { name: string; commandLine: string }): boolean {
+  if (WINDOWS_PROVIDER_PROGRAM.test(entry.name)) return true;
+  if (WINDOWS_NODE_PROGRAM.test(entry.name)) {
+    // The script is the first argument that is not an option; word 0 is node itself.
+    const script = windowsCommandLineWords(entry.commandLine).slice(1).find((word) => !word.startsWith('-'));
+    return script !== undefined && WINDOWS_PROVIDER_CLI.test(script);
+  }
+  if (WINDOWS_SHELL_PROGRAM.test(entry.name)) {
+    const script = windowsShellScript(entry.name, entry.commandLine);
+    return script !== null && WINDOWS_PROVIDER_SHIM.test(script);
+  }
+  return false;
+}
+
+/** The words of a command line: a quoted run is one word without its quotes, any other word ends at a space. */
+function windowsCommandLineWords(commandLine: string): string[] {
+  return [...commandLine.matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2]);
+}
+
+/**
+ * The program or script a cmd or PowerShell line runs: the word after /c or /k for cmd (cmd /s keeps one more pair of quotes
+ * around a quoted path, so those are skipped), the word after -File for PowerShell. Null when the line names none.
+ */
+function windowsShellScript(name: string, commandLine: string): string | null {
+  if (/^cmd(\.exe)?$/i.test(name)) {
+    const command = /\s\/[ck]\s+([\s\S]*)$/i.exec(commandLine);
+    if (command === null) return null;
+    const quoted = /^"+([^"]*)/.exec(command[1]);
+    return quoted ? quoted[1] : (/^\S*/.exec(command[1])?.[0] ?? '');
+  }
+  const words = windowsCommandLineWords(commandLine);
+  const file = words.findIndex((word) => /^-file$/i.test(word));
+  return file === -1 ? null : (words[file + 1] ?? null);
 }
 
 /** True when a job other than the shell itself holds the terminal of the pane's shell; null when ps cannot tell. */

@@ -3,7 +3,9 @@
  * one wait run through that adapter. tmux is replaced by the mocked tmux-utils wrappers and Win32_Process by a mocked
  * execFileSync; the platform is set to win32 for each test. Native Windows has no process groups: the program in a pane is
  * the one direct child of the pane's root process, and a shell in the pane is sent the key only when its one child is the
- * provider or a script that starts it (a child named claude, or a command line that names claude).
+ * provider, or a process below that child, and the provider is a program claude.exe, node running npm's cli.js, or a cmd or
+ * PowerShell line running the claude shim. A word elsewhere in a command line (a folder, a user or a file named claude) is not
+ * the provider.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { panelQuotaTmux } from '../../features/rate-limit-wait/tmux-detector.js';
@@ -34,6 +36,22 @@ const PROVIDER = '4243|4242|1795000000123|claude.exe|claude --resume';
 const PROVIDER_SCRIPT = '4243|4242|1795000000123|cmd.exe|cmd.exe /d /s /c ""C:\\Users\\u\\AppData\\Roaming\\npm\\claude.cmd" --resume"';
 const NODE_CLI = '4243|4242|1795000000123|node.exe|"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js"';
 const BACKGROUND_JOB = '4243|4242|1795000000123|notepad.exe|notepad notes.txt';
+const CMD_ROOT = '4242|100|7000|cmd.exe|C:\\WINDOWS\\system32\\cmd.exe';
+// The rows a worker launch leaves below its pane's shell on native Windows. The pane runs launch.cmd, so the runtime CLI is its
+// child; the runtime CLI starts a supervising cmd (launch.cmd in omc-provider-*), which runs the provider line from its
+// environment in an inner cmd, and that cmd runs npm's claude.cmd shim, so the provider's node is the inner cmd's child. After
+// the provider exits, the supervisor holds with a ping. `parent` starts the runtime CLI, `base` is its PID.
+function launchRows(parent: number, base: number) {
+  return {
+    runtime: `${base}|${parent}|7100|node.exe|"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\u\\.claude\\plugins\\cache\\omc\\oh-my-claudecode\\bridge\\runtime-cli.cjs" --worker-launch`,
+    supervisor: `${base + 1}|${base}|7200|cmd.exe|C:\\WINDOWS\\System32\\cmd.exe /d /v:off /s /c ""C:\\Users\\u\\AppData\\Local\\Temp\\omc-provider-Ab3dEf\\launch.cmd""`,
+    inner: `${base + 2}|${base + 1}|7300|cmd.exe|C:\\WINDOWS\\System32\\cmd.exe /d /v:off /s /c "set "_OMC_PL_0F1E2D3C4B5A6978=" & %_OMC_PL_0F1E2D3C4B5A6978%"`,
+    provider: `${base + 3}|${base + 2}|7400|node.exe|"C:\\Program Files\\nodejs\\node.exe"  "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js" --resume`,
+    hold: `${base + 4}|${base + 1}|7500|PING.EXE|C:\\WINDOWS\\system32\\PING.EXE -n 3600 127.0.0.1`,
+  };
+}
+// The same launch from a pwsh pane: pwsh runs launch.cmd through a cmd.exe that is the pane root's only child.
+const PWSH_LAUNCHER = '4243|4242|7050|cmd.exe|C:\\WINDOWS\\system32\\cmd.exe /d /s /c ".omc\\state\\team\\t\\workers\\worker-1\\launch-attempts\\a1\\launch.cmd"';
 const table = (...rows: string[]): string => `0|0|||\n${rows.join('\n')}\n`;
 const failure = (): Error => Object.assign(new Error('spawn powershell ENOENT'), { code: 'ENOENT' });
 
@@ -149,6 +167,48 @@ describe('panel quota wait on native Windows', () => {
       expect(panelQuotaTmux.providerRunning(PANE)).toBe(true);
     });
 
+    it('a cmd pane whose one child is a worker launch runs the provider under it: true', () => {
+      paneAnswers('cmd');
+      const rows = launchRows(4242, 4243);
+      processTable = table(CMD_ROOT, rows.runtime, rows.supervisor, rows.inner, rows.provider);
+      expect(panelQuotaTmux.providerRunning(PANE)).toBe(true);
+    });
+
+    it('a pwsh pane whose launch goes through a cmd launcher runs the provider below the launcher and the supervisor: true', () => {
+      const rows = launchRows(4243, 4244);
+      processTable = table(ROOT, PWSH_LAUNCHER, rows.runtime, rows.supervisor, rows.inner, rows.provider);
+      expect(panelQuotaTmux.providerRunning(PANE)).toBe(true);
+    });
+
+    it('a cmd pane whose provider exited while the supervisor holds with a ping has no provider: false', () => {
+      paneAnswers('cmd');
+      const rows = launchRows(4242, 4243);
+      processTable = table(CMD_ROOT, rows.runtime, rows.supervisor, rows.hold);
+      expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
+    });
+
+    it('a cmd pane with only the runtime CLI, before the provider starts, has no provider: false', () => {
+      paneAnswers('cmd');
+      processTable = table(CMD_ROOT, launchRows(4242, 4243).runtime);
+      expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
+    });
+
+    it('a worker launch with a process below it that has no start time is not told apart: null', () => {
+      paneAnswers('cmd');
+      const rows = launchRows(4242, 4243);
+      processTable = table(CMD_ROOT, rows.runtime, '4244|4243||cmd.exe|C:\\WINDOWS\\System32\\cmd.exe /d /v:off /s /c "x"');
+      expect(panelQuotaTmux.providerRunning(PANE)).toBeNull();
+    });
+
+    it('a single child that names claude only in a path, a file or a user name is not the provider: false', () => {
+      processTable = table(ROOT, '4243|4242|1795000000456|notepad.exe|notepad "C:\\Users\\u\\CLAUDE.md"');
+      expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
+      processTable = table(ROOT, '4243|4242|1795000000456|node.exe|"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\claude-mem\\worker.js"');
+      expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
+      processTable = table(ROOT, '4243|4242|1795000000456|python.exe|"C:\\Users\\Claude\\AppData\\Local\\Programs\\python.exe" -m http.server');
+      expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
+    });
+
     it('a shell whose one child is a background job that is not the provider has no provider: false', () => {
       processTable = table(ROOT, BACKGROUND_JOB);
       expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
@@ -227,6 +287,26 @@ describe('panel quota wait on native Windows', () => {
 
     it('a background job of the shell that is not the provider gets no key', async () => {
       const { state } = await waitThrough(table(ROOT, PROVIDER), table(ROOT, BACKGROUND_JOB));
+      expect(sendKeys()).toEqual([]);
+      expect(state.panes[KEY_A]?.state).toBe('resumed');
+    });
+
+    it('a cmd pane running a worker launch gets the key at the reset: two send-keys to its pane', async () => {
+      paneAnswers('cmd');
+      const rows = launchRows(4242, 4243);
+      const running = table(CMD_ROOT, rows.runtime, rows.supervisor, rows.inner, rows.provider);
+      const { state } = await waitThrough(running, running);
+      expect(sendKeys()).toEqual([['send-keys', '-t', '%7', '-l', '--', 'continue'], ['send-keys', '-t', '%7', 'Enter']]);
+      expect(state.panes[KEY_A]?.state).toBe('resumed');
+    });
+
+    it('a cmd pane whose provider exited during the wait gets no key, and the wait ends', async () => {
+      paneAnswers('cmd');
+      const rows = launchRows(4242, 4243);
+      const { state } = await waitThrough(
+        table(CMD_ROOT, rows.runtime, rows.supervisor, rows.inner, rows.provider),
+        table(CMD_ROOT, rows.runtime, rows.supervisor, rows.hold),
+      );
       expect(sendKeys()).toEqual([]);
       expect(state.panes[KEY_A]?.state).toBe('resumed');
     });

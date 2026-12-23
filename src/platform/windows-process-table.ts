@@ -34,6 +34,11 @@ export interface WindowsChild {
 
 export const WINDOWS_PROCESS_TABLE_TIMEOUT_MS = 5000;
 
+// Every row carries the full command line of its process (Win32_Process allows 32 767 characters each), so the output of a
+// busy host passes execFile's default 1 MiB. 64 MiB leaves room for hundreds of long command lines; past it the call fails
+// and the table reads as unknown.
+export const WINDOWS_PROCESS_TABLE_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+
 // One line per process: "<pid>|<parent pid>|<start ticks>|<name>|<command line>". The ticks are empty when the process
 // cannot be opened. The separator cannot occur in a file name, so the name is the field before the command line, which
 // keeps its own pipes.
@@ -41,14 +46,19 @@ const PROCESS_TABLE_SCRIPT = "Get-CimInstance Win32_Process -ErrorAction Stop | 
 
 const PROCESS_TABLE_ARGS = ['-NoProfile', '-NonInteractive', '-Command', PROCESS_TABLE_SCRIPT];
 
-type RunOptions = { encoding: 'utf8'; timeout: number; windowsHide: boolean };
+type RunOptions = { encoding: 'utf8'; timeout: number; maxBuffer: number; windowsHide: boolean };
 export type AsyncRun = (file: string, args: string[], options: RunOptions) => Promise<{ stdout: string }>;
 export type SyncRun = (file: string, args: string[], options: RunOptions) => string;
 
 // Looked up at call time: a test that mocks node:child_process without execFile still loads this module.
 const execFileAsync: AsyncRun = (file, args, options) =>
   promisify(execFile)(file, args, options) as unknown as Promise<{ stdout: string }>;
-const runOptions = (): RunOptions => ({ encoding: 'utf8', timeout: WINDOWS_PROCESS_TABLE_TIMEOUT_MS, windowsHide: true });
+const runOptions = (): RunOptions => ({
+  encoding: 'utf8',
+  timeout: WINDOWS_PROCESS_TABLE_TIMEOUT_MS,
+  maxBuffer: WINDOWS_PROCESS_TABLE_MAX_BUFFER_BYTES,
+  windowsHide: true,
+});
 
 const ROW = /^(\d+)\|(\d+)\|(\d*)\|([^|]*)\|(.*)$/;
 

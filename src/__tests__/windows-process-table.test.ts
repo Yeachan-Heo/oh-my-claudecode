@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import {
+  WINDOWS_PROCESS_TABLE_MAX_BUFFER_BYTES,
   WINDOWS_PROCESS_TABLE_TIMEOUT_MS,
   parseWindowsProcessTable,
   readWindowsChildrenSync,
@@ -77,13 +78,15 @@ describe('readWindowsProcessTable', () => {
     const table = await readWindowsProcessTable(run);
     expect(table?.get(4243)?.ppid).toBe(4242);
     expect(run).toHaveBeenCalledTimes(1);
-    const [file, args, options] = run.mock.calls[0] as unknown as [string, string[], { timeout: number }];
+    const [file, args, options] = run.mock.calls[0] as unknown as [string, string[], { timeout: number; maxBuffer: number }];
     expect(file).toBe('powershell');
     expect(args.slice(0, 3)).toEqual(['-NoProfile', '-NonInteractive', '-Command']);
     expect(args[3]).toContain('Get-CimInstance Win32_Process');
     expect(args[3]).toContain('$_.CommandLine');
     expect(options.timeout).toBe(WINDOWS_PROCESS_TABLE_TIMEOUT_MS);
     expect(WINDOWS_PROCESS_TABLE_TIMEOUT_MS).toBe(5000);
+    expect(options.maxBuffer).toBe(WINDOWS_PROCESS_TABLE_MAX_BUFFER_BYTES);
+    expect(WINDOWS_PROCESS_TABLE_MAX_BUFFER_BYTES).toBeGreaterThanOrEqual(64 * 1024 * 1024);
   });
 
   it('returns null when the call cannot start', async () => {
@@ -94,6 +97,29 @@ describe('readWindowsProcessTable', () => {
   it('returns null when the call times out or is killed', async () => {
     const run = vi.fn(async () => { throw Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM', code: null }); });
     expect(await readWindowsProcessTable(run)).toBeNull();
+  });
+
+  it('reads a table past execFile\'s default 1 MiB buffer, as both the async and the sync call', async () => {
+    // Each row carries its full command line (up to 32 767 characters on Windows). This table is about 1.3 MB; the fake call
+    // fails the way execFile does when the output is larger than the buffer it was given.
+    const longLine = 'x'.repeat(32_000);
+    const rows = Array.from({ length: 40 }, (_, index) => `${5000 + index}|4242|1795000000456|chrome.exe|${longLine}`);
+    const big = ['4242|100|1795000000123|pwsh.exe|pwsh', ...rows, ''].join('\n');
+    expect(Buffer.byteLength(big)).toBeGreaterThan(1024 * 1024);
+    const run = vi.fn(async (_file: string, _args: string[], options: { maxBuffer: number }) => {
+      if (Buffer.byteLength(big) > options.maxBuffer) {
+        throw Object.assign(new Error('stdout maxBuffer length exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
+      }
+      return { stdout: big };
+    });
+    const table = await readWindowsProcessTable(run);
+    expect(table?.size).toBe(41);
+    expect(table?.get(5039)?.commandLine).toHaveLength(32_000);
+    const sync = readWindowsProcessTableSync(vi.fn((_file: string, _args: string[], options: { maxBuffer: number }) => {
+      if (Buffer.byteLength(big) > options.maxBuffer) throw new Error('stdout maxBuffer length exceeded');
+      return big;
+    }));
+    expect(sync?.size).toBe(41);
   });
 
   it('returns null when the output does not parse', async () => {
