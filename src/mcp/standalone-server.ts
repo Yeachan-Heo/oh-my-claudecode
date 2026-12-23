@@ -292,6 +292,7 @@ async function main() {
         stateDir: getGlobalOmcStatePath('mcp-tasks'),
         taskContext: pythonTaskContext,
       },
+      ...(secretsProbe ? { onInitialized: recordClientCapabilities } : {}),
     }, {
       onerror: (error: Error) => console.error(`OMC MCP transport error: ${error.message}`),
     });

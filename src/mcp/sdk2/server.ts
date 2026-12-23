@@ -37,6 +37,8 @@ export interface Sdk2ServerOptions {
   callTool(name: string, args: unknown, signal?: AbortSignal): Promise<StandaloneToolResult>;
   sessionResources?: Sdk2SessionResources;
   tasks?: Sdk2TaskPolicy;
+  /** Called once the client has sent notifications/initialized, with the capabilities it declared at initialize. */
+  onInitialized?: (clientCapabilities: unknown) => void;
 }
 
 /** Accepts any params: each handler reads the fields it needs. */
@@ -67,6 +69,8 @@ export function createSdk2Server(options: Sdk2ServerOptions): McpServer {
     },
   );
   const server = mcp.server;
+  const onInitialized = options.onInitialized;
+  if (onInitialized) server.oninitialized = () => onInitialized(server.getClientCapabilities());
 
   server.setRequestHandler('tools/list', anySchemas, async () => options.listTools());
 

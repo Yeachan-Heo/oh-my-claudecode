@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -304,6 +304,33 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
     expect(result.content).toEqual([{ type: 'text', text: '7' }]);
     expect(result).not.toHaveProperty('taskId');
     await client.close();
+  });
+
+  it('hands the capabilities a 2025-11-25 client declares to onInitialized', async () => {
+    const declared: unknown[] = [];
+    const pipes = serve(serverOptions({ onInitialized: (capabilities) => declared.push(capabilities) }));
+    const client = new Client(
+      { name: 'probe-test-client', version: '1.0.0' },
+      { capabilities: { elicitation: { form: {} } } },
+    );
+    await client.connect(new PipeClientTransport(pipes));
+    await until(async () => declared, (calls) => calls.length > 0);
+    expect(declared).toHaveLength(1);
+    expect(declared[0]).toMatchObject({ elicitation: {} });
+    await client.close();
+  });
+
+  it('skips a task file that is null or whose taskId is not its own id, and starts', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, 'null-record.json'), 'null');
+    writeTask(dir, 'foreign-id', { taskId: 'other-task', pid: 2147483646 });
+    new FileTaskStore({ dir });
+    expect(readFileSync(join(dir, 'null-record.json'), 'utf8')).toBe('null');
+    expect(JSON.parse(readFileSync(join(dir, 'foreign-id.json'), 'utf8'))).toMatchObject({
+      taskId: 'other-task',
+      status: 'working',
+    });
+    expect(existsSync(join(dir, 'other-task.json'))).toBe(false);
   });
 
   it('settles a task left working by a stopped server as failed', async () => {

@@ -207,15 +207,25 @@ export class FileTaskStore implements TaskStore {
     this.#write(record);
   }
 
+  /** The record of a task file, or undefined when the file is not JSON or its taskId is not the file's own id. */
+  #readOwnRecord(file: string): StoredTask | undefined {
+    let value: unknown;
+    try {
+      value = JSON.parse(readFileSync(join(this.#dir, file), 'utf8'));
+    } catch {
+      return undefined;
+    }
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+    const { taskId } = value as { taskId?: unknown };
+    if (typeof taskId !== 'string' || !TASK_ID.test(taskId) || `${taskId}.json` !== file) return undefined;
+    return value as StoredTask;
+  }
+
   #settleInterrupted(): void {
     for (const file of readdirSync(this.#dir)) {
       if (!file.endsWith('.json')) continue;
-      let record: StoredTask;
-      try {
-        record = JSON.parse(readFileSync(join(this.#dir, file), 'utf8')) as StoredTask;
-      } catch {
-        continue;
-      }
+      const record = this.#readOwnRecord(file);
+      if (record === undefined) continue;
       if (expired(record, Date.now())) {
         rmSync(join(this.#dir, file), { force: true });
         continue;
