@@ -63,6 +63,8 @@ export function parseGithubIssueUrl(url: string): IssueRef | null {
     return null;
   }
   if (parsed.protocol !== 'https:' || parsed.hostname !== 'github.com') return null;
+  // A login or password in the URL would reach the cursor file and the output, so such a URL is not an issue reference.
+  if (parsed.username !== '' || parsed.password !== '') return null;
   const parts = parsed.pathname.split('/').filter((part) => part !== '');
   if (parts.length !== 4 || (parts[2] !== 'issues' && parts[2] !== 'pull')) return null;
   const [owner, repo, , number] = parts;
@@ -98,6 +100,17 @@ export async function issueMetadata(ref: IssueRef, env: NodeJS.ProcessEnv): Prom
     html_url: String(body.html_url ?? ''),
     author: typeof user?.login === 'string' ? user.login : null,
   };
+}
+
+/**
+ * Refuses a repository that is private or whose visibility is unknown: the public probe and the reply monitor read public repositories
+ * only, as their names and the source map say.
+ */
+export async function assertPublicRepo(ref: IssueRef, env: NodeJS.ProcessEnv): Promise<void> {
+  const body = (await ghApiGet([`repos/${ref.owner}/${ref.repo}`], env)) as Record<string, unknown>;
+  if (body.private !== false) {
+    throw new GhError(`${ref.owner}/${ref.repo} is private or its visibility is unknown; these commands read public repositories only`, false);
+  }
 }
 
 /**

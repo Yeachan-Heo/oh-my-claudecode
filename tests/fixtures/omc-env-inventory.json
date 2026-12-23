@@ -990,6 +990,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SESSION_OWNER_PID",
+      "class": "internal"
+    },
+    {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
       "class": "public"
     },
