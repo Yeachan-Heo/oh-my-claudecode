@@ -10,6 +10,7 @@ import { artifactProviders } from '../../../tools/artifact/providers.js';
 import { listProjectTranscripts, type SessionTarget } from '../../session-artifacts.js';
 import { redactSession, renderSessionPage, type PublishSession } from '../render-html.js';
 import { publishSession } from '../publish-session.js';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import { readSessionFile } from '../session.js';
 
 vi.mock('../../../tools/artifact/core.js', async (importOriginal) => {
@@ -1431,6 +1432,41 @@ describe('switch', () => {
     expect(result.lines.join('\n')).toContain('No session missing');
   });
 
+});
+
+describe('off-record session', () => {
+  it('refuses a session marked off-record, even with --yes, before the page is built, and calls no provider', async () => {
+    const env = { ...CLOUD_ENV, OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(fixtures, 'jev') };
+    setOffRecord({ sessionId: 'abc', offRecord: true }, env);
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [transcriptTarget()],
+      confirm: true,
+      env,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.lines.join('\n')).toContain('off-record');
+    expect(calls).toEqual([]);
+    expect(existsSync(join(root, '.omc'))).toBe(false);
+  });
+
+  it('publishes a session without the marker', async () => {
+    const env = { ...CLOUD_ENV, OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(fixtures, 'jev') };
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [transcriptTarget()],
+      confirm: true,
+      env,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(calls.length).toBeGreaterThan(0);
+  });
 });
 
 describe('T5 the messages come from the Claude transcript', () => {
