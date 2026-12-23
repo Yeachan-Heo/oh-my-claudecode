@@ -33,9 +33,19 @@ import {
   STAR_REMINDER_MESSAGE,
 } from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
+import {
+  claimMcpHealthRefresh,
+  mcpHealthNotice,
+  MCP_HEALTH_MAX_AGE_MS,
+  MCP_HEALTH_REFRESH_INTERVAL_MS,
+  readMcpHealth,
+  refreshMcpHealth,
+  readRequiredServers,
+  toolSearchDisabled,
+} from './lib/mcp-health.mjs';
+import { childEnv } from './lib/windows-search.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
-import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -43,6 +53,8 @@ const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
 const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
 // Detached star-reminder check: argv flag. The gh call inside has its own 10 s limit.
 const CHECK_STAR_REMINDER_FLAG = '--check-star-reminder';
+// Detached MCP health refresh: argv flag, then the project directory.
+const REFRESH_MCP_HEALTH_FLAG = '--refresh-mcp-health';
 // Detached skill-curator run (OMC_SKILL_CURATOR=1): argv flag and the child's overall deadline.
 const SKILL_CURATOR_FLAG = '--run-skill-curator';
 const SKILL_CURATOR_DEADLINE_MS = 3000;
@@ -1615,6 +1627,32 @@ async function runSkillCuratorAndExit() {
   process.exit(0);
 }
 
+// MCP health refresh: `claude mcp list` can take seconds, so it runs in a detached child keyed by the project directory.
+// The start is claimed first: at most one refresh per project per interval, failed ones included.
+function checkMcpHealthInBackground(directory) {
+  if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    if (!claimMcpHealthRefresh(directory)) return;
+    const child = spawn(process.execPath, [__filename, REFRESH_MCP_HEALTH_FLAG, directory], {
+      cwd: directory,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: childEnv({ ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' }),
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The MCP notice is advisory and must never affect hook output.
+  }
+}
+
+// Detached child entrypoint: store the current `claude mcp list` result for the directory, then exit.
+function refreshMcpHealthAndExit(directory) {
+  try { if (directory) refreshMcpHealth(directory, Date.now()); } catch {}
+  process.exit(0);
+}
+
 // Check if HUD is properly installed (with retry for race conditions)
 async function checkHudInstallation(retryCount = 0) {
   const hudDir = join(configDir, 'hud');
@@ -1835,7 +1873,6 @@ function batchCollectMessage(directory) {
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
 // The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
 // returned apart: the main path fits them after the advisories.
-// The beads hint comes last and is opt-in (OMC_BEADS_DETECT=1), so under a tight budget it is the first advisory cut.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
@@ -1859,14 +1896,13 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
       refreshOffNotice = resolved === null ? null : repoMapRefreshOffNotice(runtimeBase, resolved);
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
-  const [wiki, summary, tree, repoMap, beads] = await Promise.all([
+  const [wiki, summary, tree, repoMap] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
-    settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
   ]);
-  return { advisories: [wiki, summary, escalation, ...(await runs), beads].filter(Boolean), tree, repoMap, refreshOffNotice };
+  return { advisories: [wiki, summary, escalation, ...(await runs)].filter(Boolean), tree, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2007,13 +2043,10 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
-      // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
-      const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
       const additionalContext = buildSessionStartAdditionalContext([
         compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
         await whatsNewNoticeMessage(),
-        beads,
       ].filter(Boolean));
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
@@ -2277,6 +2310,33 @@ async function main() {
 
     if (shouldEmitModelRoutingOverride(directory)) {
       messages.push(MODEL_ROUTING_OVERRIDE_MESSAGE);
+    }
+
+    // MCP health (opt-in, OMC_MCP_HEALTH=1): the stored `claude mcp list` result, with its check time in the notice.
+    // A refresh runs in a detached child when the record is missing, older than an hour, or shows a notice, so a
+    // fixed server is re-checked at the next session.
+    if (process.env.OMC_MCP_HEALTH === '1') {
+      try {
+        const health = readMcpHealth(directory, MCP_HEALTH_MAX_AGE_MS);
+        let notice = null;
+        let required = null;
+        try {
+          required = readRequiredServers(join(configDir, '.omc-config.json'));
+        } catch (error) {
+          messages.push(`<system-reminder>\n[OMC] MCP health: cannot read mcp.required from ${error.message} (invalid JSON, or not a list of server names); the MCP notice is not shown.\n</system-reminder>`);
+        }
+        if (health && required) {
+          notice = mcpHealthNotice(health, {
+            required,
+            toolSearchOff: toolSearchDisabled(process.env),
+          });
+          if (notice) messages.push(notice);
+        }
+        const stale = !health || Date.now() - Date.parse(health.checkedAt) >= MCP_HEALTH_REFRESH_INTERVAL_MS;
+        if (stale || notice) checkMcpHealthInBackground(directory);
+      } catch {
+        // The MCP notice is advisory and must never affect hook output.
+      }
     }
 
     // Check for ralph loop state
@@ -2768,6 +2828,8 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
     .finally(() => process.exit(0));
 } else if (process.argv[2] === CHECK_STAR_REMINDER_FLAG) {
   checkStarReminderAndExit();
+} else if (process.argv[2] === REFRESH_MCP_HEALTH_FLAG) {
+  refreshMcpHealthAndExit(process.argv[3]);
 } else if (process.argv[2] === STABILIZE_TOOL_FAILURE_CLEANUP_FLAG) {
   const omcRoot = process.argv[3];
   if (!omcRoot) {
