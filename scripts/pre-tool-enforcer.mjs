@@ -3356,8 +3356,13 @@ const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 // Built-in writers resolve relative paths against the call's cwd. The patch, text and edit_file tools resolve them against the
 // writer's project root (patchWriterRoot), the same root the TDD guard and the freeze use. The two can differ when Claude runs
 // from a subdirectory or a directory without Git.
+// The cwd the call names, else the hook's directory. freezeVerdict takes this cwd and resolves the writer root itself.
+function callCwd(data, directory) {
+  return typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+}
+
 function writeGuardCwd(toolName, data, directory) {
-  const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  const cwd = callCwd(data, directory);
   return PATCH_WRITE_TOOL.test(toolName) || isEditFileTool(toolName) ? patchWriterRoot(cwd) : cwd;
 }
 
@@ -3813,8 +3818,7 @@ async function main() {
     // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
     const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
     if (sessionGuard) {
-      const cwd = writeGuardCwd(toolName, data, directory);
-      const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, cwd, sessionGuard);
+      const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, callCwd(data, directory), sessionGuard);
       if (frozen) {
         const reason = `[GUARD] Writes are frozen to "${frozen.frozen}", so "${frozen.path.slice(0, 300)}" is refused. Run the guard skill with unfreeze to lift the freeze.`;
         emitPreToolUseOutput({

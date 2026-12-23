@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
 const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -65,6 +66,8 @@ const STANDALONE_HOOK_LIB_FILES = [
   'config-dir.mjs',
   'kernel-path.mjs',
   'effect-accept.mjs',
+  'edit-apply.mjs',
+  'edit-file-targets.mjs',
   'effect-guard.mjs',
   'model-routing-override-message.mjs',
   'patch-targets.mjs',
@@ -170,6 +173,19 @@ describe('install() standalone hook reconciliation', () => {
         readFileSync(join(process.cwd(), 'scripts', 'lib', filename)),
       );
     }
+  });
+
+  it('loads session-guard.mjs from the installed hooks/lib, so every helper it imports is installed', async () => {
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+    expect(result.success).toBe(true);
+    const guardUrl = pathToFileURL(join(testClaudeDir, 'hooks', 'lib', 'session-guard.mjs')).href;
+    const loaded = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', `const guard = await import(${JSON.stringify(guardUrl)}); if (typeof guard.freezeVerdict !== 'function') process.exit(3);`],
+      { encoding: 'utf8', timeout: 15_000 },
+    );
+    expect(loaded.status, loaded.stderr).toBe(0);
   });
 
   it('wires the opt-in beads hint into the standalone SessionStart hook with and without a workspace marker', async () => {

@@ -8,7 +8,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { WRITE_PATH_FIELDS, WRITE_TOOLS, walkKernelPath } from './kernel-path.mjs';
-import { patchTargetsOf, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL } from './patch-targets.mjs';
+import { patchTargetsOf, patchWriterRoot, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL } from './patch-targets.mjs';
 import { ansiValue, MAX_NESTING, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 import {
   envSplitWords,
@@ -104,14 +104,15 @@ function writeTargetsOf(toolName, toolInput) {
 
 // For a write call with a frozen directory: the first path of the call that the kernel does not reach inside that directory
 // ({ path, frozen }), or null. A path that cannot be resolved is outside. apply_patch_undo names no path, so it is refused. Other
-// tools, and calls without a path, are not judged. The paths resolve against cwd (the writer's root for the patch and text tools).
+// tools, and calls without a path, are not judged. The paths resolve against cwd; the patch, text and edit_file tools resolve them against the writer's project root (patchWriterRoot of cwd).
 export function freezeVerdict(toolName, toolInput, cwd, guard) {
   if (!guard?.freeze) return null;
   if (PATCH_UNDO_TOOL.test(toolName)) return { path: 'apply_patch_undo', frozen: guard.freeze };
-  // The patch, text and edit_file tools write to resolve(cwd, value), the path the writer takes: `..` is taken before a link is followed.
+  // The patch, text and edit_file tools write to resolve(root, value), the path the writer takes: `..` is taken before a link is followed.
   const lexical = PATCH_WRITE_TOOL.test(toolName) || isEditFileTool(toolName);
+  const base = lexical ? patchWriterRoot(cwd) : cwd;
   for (const value of writeTargetsOf(toolName, toolInput)) {
-    const real = walkKernelPath(lexical ? resolve(cwd, value) : value, cwd);
+    const real = walkKernelPath(lexical ? resolve(base, value) : value, base);
     if (real === null || !insideDirectory(real, guard.freeze)) return { path: value, frozen: guard.freeze };
   }
   return null;

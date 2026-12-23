@@ -143,6 +143,23 @@ describe('debug tool lifecycle', () => {
     expect(text(second)).toContain('still active. Terminate it before launching another.');
   }, 30_000);
 
+  it('gives a second launch after a failed start the same start error, not already starting', async () => {
+    // The program exists, but the working directory does not: the adapter process cannot be spawned (ENOENT).
+    const launchFromMissingDir = () => call({
+      action: 'launch',
+      program: join(project, 'prog.py'),
+      cwd: join(work, 'no-such-dir'),
+      adapter: 'fake',
+    });
+    const first = await launchFromMissingDir();
+    expect(first.isError).toBe(true);
+    expect(text(first)).toContain('it did not start');
+    const second = await launchFromMissingDir();
+    expect(second.isError).toBe(true);
+    expect(text(second)).toBe(text(first));
+    expect(text(second)).not.toContain('already starting');
+  }, 30_000);
+
   it('sends setBreakpoints with the line, stops on continue, and reports the frame and an evaluation', async () => {
     await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
     const set = await call({ action: 'set_breakpoint', file: 'prog.py', line: 3 });
