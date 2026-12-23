@@ -152,6 +152,8 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_GROK_DEFAULT_MODEL`         | _(provider default)_ | Default model for Grok Build CLI workers                                                                                                                                                                                                                                |
 | `OMC_LSP_TIMEOUT_MS`       | `15000`              | LSP timeout in positive whole milliseconds (maximum `2147483647`; invalid or out-of-range values use the default). Increase for large repos or slow language servers                                                                                                                                                                                            |
 | `OMC_MIGRATE_LEGACY_STATE` | _(unset)_            | Set to `1` to enable one-shot legacy→session-scoped state migration on next read. See [Legacy state migration](#legacy-state-migration-omc_migrate_legacy_state) below.                                                                                                      |
+| `OMC_SECRETS_HELPER` | _(unset)_ | Set to `1` to let OMC run the helper in `secrets.command` of `.omc-config.json` (see [Secrets helper](#secrets-helper-omc_secrets_helper)). Off by default. |
+| `OMC_POLICY_SESSION_CHECK` | _(unset)_ | Set to `1` to show the `omc policy` drift notice at SessionStart, as a message for the user and never as model context (see [omc policy](#omc-policy)). Off by default. |
 | `OMC_MISSION_BOARD_SERVE` | _(unset)_ | Set to `1` to allow `omc mission-board --serve`, which serves the live mission board over HTTP (`/`, `/snapshot`, `/events`; GET and HEAD only). Binds `127.0.0.1` by default; any other `--host` needs `--token`, and a request must send it as `Authorization: Bearer` or as the `token` query parameter. Unset, the command refuses to serve. |
 | `OMC_DESKTOP` | _(unset)_ | Set to `1` to register `desktop_observe` and `desktop_act` (Linux X11 through AT-SPI; needs python3-gi, gir1.2-atspi-2.0 and xdotool for `click` and `key`). `desktop_act` clicks, types and sends keys on the desktop. Unset, the tools are not registered. See [TOOLS.md](TOOLS.md#desktop). |
 | `OMC_SUBAGENT_QUESTIONS` | _(unset)_ | Set to `1` to let a subagent ask its parent a question: the first line of its report `NEED: question \| option \| option` makes the parent ask the user and resume the agent with SendMessage. Unset, the hook output is unchanged. |
@@ -472,8 +474,9 @@ Default `off`. With `observe`, a prompt sent to a session that another live Clau
 
 - The owner is the host process: `OMC_SESSION_OWNER_PID` when set, otherwise the parent process of the hook. Its record is `session-owners/<session_id>.json` under the global OMC state root, so every project and worktree sees the same owner.
 - `enforce` blocks the prompt and names the command `claude --resume <id> --fork-session`. `observe` lets the prompt through and adds the same text as a system message.
-- A live owner is recognised by PID and start identity. A dead owner, or a PID now used by another process, is taken over without a notice. If the identity probe gives no answer within 500 ms, the prompt goes on with a warning.
+- A live owner is recognised by PID and start identity. A dead owner, or a PID now used by another process, is taken over without a notice. If the identity probe gives no answer within 500 ms (3 s on Windows, where PowerShell starts slowly), the prompt goes on with a warning.
 - SessionStart claims the session and SessionEnd releases it. Neither warns or blocks.
+- The check runs only in the plugin install. The standalone install copies its own hook scripts, which do not contain it, so `OMC_SESSION_OWNERSHIP` does nothing there.
 - `OMC_SKIP_HOOKS=keyword-detector` and `DISABLE_OMC=1` also turn off this check, because the prompt check runs in the keyword detector. Team workers (`OMC_TEAM_WORKER`) never check.
 
 #### Extra disallowed tools (`OMC_AGENT_EXTRA_DISALLOWED_TOOLS`)
@@ -1161,6 +1164,35 @@ Records the file's current text as its attested version in the project's plan at
 - Usage and selector errors exit 2; other errors exit 1. With several PRDs and no file or `--target`, the command exits 2 and lists them.
 
 The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)). An attested plan whose file is deleted or moved gets one note per session that says the attested plan is gone; its registry entry stays in `state/plan-attest.json` until `omc plan attest <file> --clear` removes it.
+
+## CLI Commands: policy and secrets
+
+### omc policy
+
+The policy is `.omc/policy.jsonc` in the working directory. `omc policy` reads the settings files, `.mcp.json`, the `.claude.json` file of the config dir and the OMC security switches, and reports every rule the policy names.
+
+- `omc policy check [--json]`: exit 0 with no findings, 1 with findings, 2 on error.
+- `omc policy fix [--apply]`: a dry run by default. Automatic repairs go to `.claude/settings.local.json` only with `--apply`; findings without an automatic repair are listed as manual. A violation that has only automatic repairs prints no "no findings" line.
+- `omc policy accept`: stores the attestation of a clean state in `.omc/policy-accepted.json`; it refuses a state with findings.
+- `omc policy watch [--once] [--interval-ms <ms>]`: checks again and reports a change from the accepted state.
+- `omc policy compare`: checks that a policy file is at least as strict as the base policy.
+
+Rules that read settings:
+
+- `hooks.requireCommands` and `hooks.denyCommands` read only the `hooks` of the settings files (managed, local, project and user). Hooks that an enabled plugin brings in from its own `hooks/hooks.json` are not read, so a required hook a plugin provides is reported as missing. The finding text says so.
+- `disableAllHooks`: the highest source that sets it decides. `true` in managed settings switches off every hook. `true` in any other source switches off only the hooks outside the managed settings, as Claude Code does. A required hook that is switched off is reported as missing.
+- `enabledPlugins`: the closest source that names a plugin decides it. A `false` in the project file overrides a `true` in the user file.
+- `env.denyPlaintextSecrets`: a non-empty value is a finding when its name ends in `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `KEY` or `CREDENTIAL(S)` (`OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `DB_PASSWORD`), and when the value has a provider credential shape under any name. A credential word at the start or in the middle of a name (`TOKEN_BUDGET`, `PASSWORD_STORE_DIR`) is not a finding, and neither is an empty value. Findings name the variable, never its value.
+
+### omc secrets check
+
+`omc secrets check [--json] [--helper]` reads `.omc-config.json` in the config dir and reports the JSON path, never the value, of every plain-text secret: `botToken`, `webhookUrl`, `appToken`, `appSecret` and `signingSecret` under `notifications`, `notificationProfiles` and `stopHookCallbacks`, and the `url` of a `webhook` block with its credential headers (`Authorization`, and any header name with `token`, `key`, `secret` or `signature`). Exit 0 when clean, 1 when plain text is found, 2 on error. With `--helper` the helper runs once, and any status other than `ok` is an error, and so is a run longer than 1 s, because hooks stop the helper at 1 s and run without its values. The secrets helper does not supply webhook addresses or headers.
+
+### Secrets helper (`OMC_SECRETS_HELPER`)
+
+With `OMC_SECRETS_HELPER=1` and `secrets` in `.omc-config.json`, OMC runs `secrets.command` (an argv array) and reads its `NAME=value` lines. Only the names OMC uses for notifications, the Feishu app secret and `OMC_FACTORY_HMAC_SECRET` are taken; other names are ignored. Values already in the environment are kept unless `overrideExisting` is `true`. `helperTimeoutSeconds` sets the run limit (default 3 s).
+
+A run that starts from a hook has a budget of 1 s; the run is stopped at that limit. Long-lived processes (the reply listener daemon and `omc factory`) ask for no budget, so only the configured timeout applies. The standalone MCP server runs the helper on the first use of `telegram_send_file`, also without the budget, and not at startup. The first call in a process sets its budget.
 
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 

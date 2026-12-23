@@ -412,15 +412,67 @@ function applyHookAndEnvMerge(config: NotificationConfig, env: NodeJS.ProcessEnv
 }
 
 /**
+ * Fills the blank fields of a platform block the file already has from the env, one field at a time. buildConfigFromEnv
+ * builds a block only when every required value is set, so a value that completes a file block (a token from the secrets
+ * helper while the channel sits in the file) would otherwise be lost. File values keep precedence.
+ */
+function fillFileBlocksFromEnv(config: NotificationConfig, env: NodeJS.ProcessEnv): NotificationConfig {
+  let merged = config;
+  if (merged["discord-bot"]) {
+    merged = {
+      ...merged,
+      "discord-bot": {
+        ...merged["discord-bot"],
+        botToken: merged["discord-bot"].botToken || env.OMC_DISCORD_NOTIFIER_BOT_TOKEN,
+        channelId: merged["discord-bot"].channelId || env.OMC_DISCORD_NOTIFIER_CHANNEL,
+      },
+    };
+  }
+  if (merged.telegram) {
+    // botToken and chatId are required strings in the type, so a value the env lacks keeps the file's value (??).
+    const botToken = merged.telegram.botToken || env.OMC_TELEGRAM_BOT_TOKEN || env.OMC_TELEGRAM_NOTIFIER_BOT_TOKEN;
+    const chatId =
+      merged.telegram.chatId || env.OMC_TELEGRAM_CHAT_ID || env.OMC_TELEGRAM_NOTIFIER_CHAT_ID || env.OMC_TELEGRAM_NOTIFIER_UID;
+    merged = {
+      ...merged,
+      telegram: { ...merged.telegram, botToken: botToken ?? merged.telegram.botToken, chatId: chatId ?? merged.telegram.chatId },
+    };
+  }
+  if (merged["slack-bot"]) {
+    merged = {
+      ...merged,
+      "slack-bot": {
+        ...merged["slack-bot"],
+        appToken: merged["slack-bot"].appToken || env.OMC_SLACK_APP_TOKEN,
+        botToken: merged["slack-bot"].botToken || env.OMC_SLACK_BOT_TOKEN,
+        channelId: merged["slack-bot"].channelId || env.OMC_SLACK_BOT_CHANNEL,
+      },
+    };
+  }
+  if (merged.feishu && env.OMC_FEISHU === "1") {
+    merged = {
+      ...merged,
+      feishu: {
+        ...merged.feishu,
+        appId: merged.feishu.appId || env.OMC_FEISHU_APP_ID,
+        appSecret: merged.feishu.appSecret || env.OMC_FEISHU_APP_SECRET,
+        chatId: merged.feishu.chatId || env.OMC_FEISHU_CHAT_ID,
+      },
+    };
+  }
+  return merged;
+}
+
+/**
  * Apply env-var mention patching and platform merge to a notification config.
  * Shared logic used by both profile and default config resolution paths.
  */
 function applyEnvMerge(config: NotificationConfig, env: NodeJS.ProcessEnv): NotificationConfig {
   // Deep-merge: env platforms fill missing blocks in file config
   const envConfig = buildConfigFromEnv(env);
-  let merged = config;
+  let merged = fillFileBlocksFromEnv(config, env);
   if (envConfig) {
-    merged = mergeEnvIntoFileConfig(config, envConfig);
+    merged = mergeEnvIntoFileConfig(merged, envConfig);
   } else {
     // Without env platforms, file Discord mentions are still validated; Slack mentions keep their previous handling.
     if (merged["discord-bot"]) {

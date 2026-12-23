@@ -131,28 +131,38 @@ function sameFile(entry, identity) {
   return entry.inode === identity.inode && (entry.dev === undefined || entry.dev === identity.dev) && (entry.birthtimeMs === undefined || entry.birthtimeMs === identity.birthtimeMs);
 }
 
+// Reads, changes and writes one session file under its lock; `change` returns true when it changed a row. A file that another
+// process holds is left as it is: a row that then no longer matches its file is dropped at the sweep, not deleted.
+function updateRows(file, change) {
+  lockSession(file, () => {
+    const data = readTempTracked(file);
+    if (change(data.entries)) writeTempTracked(file, { endedAt: data.endedAt, entries: data.entries });
+  });
+}
+
 // Refreshes the rows that keep a birth time after a Bash call, where the file is still the one the row tracks. A Bash call names no path, so every
 // such row is checked. A row without a birth time keeps size and mtime as its identity, and a file that Bash rewrote is then dropped at the sweep.
 // A replaced file (another inode, device or birth time) is never refreshed.
 function refreshTempFiles(stateDir) {
   for (const file of listSessionFiles(stateDir)) {
-    const data = readTempTracked(file);
-    let changed = false;
-    for (const entry of data.entries) {
-      if (entry.birthtimeMs === undefined) continue;
-      let stat;
-      try {
-        stat = lstatSync(entry.path);
-      } catch {
-        continue;
+    updateRows(file, (entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        if (entry.birthtimeMs === undefined) continue;
+        let stat;
+        try {
+          stat = lstatSync(entry.path);
+        } catch {
+          continue;
+        }
+        if (!stat.isFile()) continue;
+        const identity = identityOf(stat);
+        if (!sameFile(entry, identity) || (entry.size === identity.size && entry.mtimeMs === identity.mtimeMs)) continue;
+        Object.assign(entry, identity);
+        changed = true;
       }
-      if (!stat.isFile()) continue;
-      const identity = identityOf(stat);
-      if (!sameFile(entry, identity) || (entry.size === identity.size && entry.mtimeMs === identity.mtimeMs)) continue;
-      Object.assign(entry, identity);
-      changed = true;
-    }
-    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: data.entries });
+      return changed;
+    });
   }
 }
 
@@ -195,15 +205,16 @@ export function markTempRewrite({ stateDir, sessionId, toolName, toolInput, tool
   const tag = rewriteTagOf(toolUseId, sessionId);
   if (path === null || !tag) return;
   for (const file of listSessionFiles(stateDir)) {
-    const data = readTempTracked(file);
-    let changed = false;
-    for (const entry of data.entries) {
-      if (entry.path !== path) continue;
-      if (dropReason(entry) === null) entry.rewriteTag = tag;
-      else delete entry.rewriteTag;
-      changed = true;
-    }
-    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: data.entries });
+    updateRows(file, (entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        if (entry.path !== path) continue;
+        if (dropReason(entry, tmpdir()) === null) entry.rewriteTag = tag;
+        else delete entry.rewriteTag;
+        changed = true;
+      }
+      return changed;
+    });
   }
 }
 
@@ -214,23 +225,24 @@ function settleTempRewrite({ stateDir, sessionId, toolName, toolInput, toolUseId
   if (path === null) return;
   const tag = rewriteTagOf(toolUseId, sessionId);
   for (const file of listSessionFiles(stateDir)) {
-    const data = readTempTracked(file);
-    let changed = false;
-    for (const entry of data.entries) {
-      if (entry.path !== path || entry.rewriteTag === undefined) continue;
-      const marked = entry.rewriteTag === tag;
-      delete entry.rewriteTag;
-      changed = true;
-      if (!marked) continue;
-      let stat;
-      try {
-        stat = lstatSync(path);
-      } catch {
-        continue;
+    updateRows(file, (entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        if (entry.path !== path || entry.rewriteTag === undefined) continue;
+        const marked = entry.rewriteTag === tag;
+        delete entry.rewriteTag;
+        changed = true;
+        if (!marked) continue;
+        let stat;
+        try {
+          stat = lstatSync(path);
+        } catch {
+          continue;
+        }
+        if (stat.isFile()) Object.assign(entry, identityOf(stat));
       }
-      if (stat.isFile()) Object.assign(entry, identityOf(stat));
-    }
-    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: data.entries });
+      return changed;
+    });
   }
 }
 
@@ -446,6 +458,10 @@ function sweepSessionFile(file, { stateDir, endingSessionId, now, dryRun, budget
         keep.push(entry);
         continue;
       }
+    }
+    if (reason === OTHER_TEMP_ROOT) {
+      keep.push(entry);
+      continue;
     }
     appendLog(stateDir, now, 'DROPPED', entry.path, reason);
     changed = true;

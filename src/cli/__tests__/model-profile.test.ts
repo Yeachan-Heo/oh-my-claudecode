@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../../config/loader.js";
@@ -59,13 +59,42 @@ describe("omc model-profile", () => {
     expect(loadConfig(tempDir).agents?.executor?.model).toBe("haiku");
   });
 
-  it("--use --project writes activeModelProfile to .claude/omc.jsonc", () => {
-    writeUser(`{ "modelProfiles": { "eco": { "agents": { "executor": { "model": "haiku" } } } } }`);
+  it("--use --project writes activeModelProfile to .claude/omc.jsonc when the project config defines the name", () => {
+    mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(projectConfig, `{ "modelProfiles": { "eco": { "main": "haiku" } } }`);
 
     const written = setActiveModelProfile("eco", { project: true, cwd: tempDir });
 
     expect(written).toBe(projectConfig);
-    expect(JSON.parse(readFileSync(projectConfig, "utf-8"))).toEqual({ activeModelProfile: "eco" });
+    expect(JSON.parse(readFileSync(projectConfig, "utf-8"))).toMatchObject({ activeModelProfile: "eco" });
+  });
+
+  it("--use --project refuses a name that only the user config defines, and writes no project file", () => {
+    writeUser(`{ "modelProfiles": { "eco": { "main": "haiku" } } }`);
+
+    expect(() => setActiveModelProfile("eco", { project: true, cwd: tempDir })).toThrow(/only in the user config/);
+    expect(existsSync(projectConfig)).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")("--use writes through a symlinked config file and keeps the link", () => {
+    const dotfiles = join(tempDir, "dotfiles-config.jsonc");
+    writeFileSync(dotfiles, `{ "modelProfiles": { "eco": {} } }`);
+    mkdirSync(join(configHome, "claude-omc"), { recursive: true });
+    symlinkSync(dotfiles, userConfig);
+
+    setActiveModelProfile("eco", { project: false, cwd: tempDir });
+
+    expect(lstatSync(userConfig).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(dotfiles, "utf-8"))).toMatchObject({ activeModelProfile: "eco" });
+  });
+
+  it("--use warns when OMC_MODEL_PROFILE keeps another profile active here", () => {
+    writeUser(`{ "modelProfiles": { "eco": {}, "daily": {} } }`);
+
+    const result = runModelProfileCommand("eco", { use: true }, tempDir, "daily");
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr.join("\n")).toMatch(/"daily"[\s\S]*OMC_MODEL_PROFILE=daily/);
   });
 
   it("--use with an unknown name exits 2, lists the names and leaves the file unchanged", () => {

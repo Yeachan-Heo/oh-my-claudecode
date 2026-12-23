@@ -21,6 +21,7 @@ import type { TempEntry } from '../../scripts/lib/temp-tracker.mjs';
 import {
   classifyTempFile,
   forgetTempPath,
+  markTempRewrite,
   readTempTracked,
   sweepTempCleanup,
   TEMP_CLEANUP_LOG,
@@ -107,6 +108,32 @@ describe('tracking state is written under the session lock', () => {
       release();
     }
   }, 30000);
+
+  it('markTempRewrite puts no mark on the row while another process holds the lock of its session file', async () => {
+    const file = makeFile('test_locked_mark.py');
+    expect(trackTempFile({ stateDir, sessionId: 'lockM', filePath: file })).toBe(true);
+    const release = await holdLockInOtherProcess(sessionFile('lockM'));
+    try {
+      markTempRewrite({ stateDir, sessionId: 'lockM', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'u1' });
+      expect(entriesOf('lockM').map((entry) => entry.rewriteTag)).toEqual([undefined]);
+    } finally {
+      release();
+    }
+  }, 30000);
+});
+
+describe('markTempRewrite on a file that left the tracked scope', () => {
+  it('clears the mark of the row instead of throwing once the folder of the file holds a git repository', () => {
+    const file = makeFile('test_left_scope.py');
+    expect(trackTempFile({ stateDir, sessionId: 'scope', filePath: file })).toBe(true);
+    markTempRewrite({ stateDir, sessionId: 'scope', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'u1' });
+    expect(entriesOf('scope').map((entry) => entry.rewriteTag)).toEqual(['u1']);
+    initProject(join(root, 'work'));
+
+    markTempRewrite({ stateDir, sessionId: 'scope', toolName: 'Edit', toolInput: { file_path: file }, toolUseId: 'u2' });
+
+    expect(entriesOf('scope').map((entry) => entry.rewriteTag)).toEqual([undefined]);
+  });
 });
 
 /** Writes the session file of `sessionId` with the given rows and an ended mark, as a previous session end would. */
