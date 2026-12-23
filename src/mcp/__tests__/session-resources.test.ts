@@ -424,6 +424,7 @@ describe('session resources: the standalone server', () => {
     execFileSync('git', ['init', '-q'], { cwd: realProject });
     const subdir = join(realProject, 'packages', 'app');
     const sibling = join(realProject, 'packages', 'web');
+    mkdirSync(subdir, { recursive: true });
     const subdirTranscripts = join(root, 'claude', 'projects', encodeProjectPath(subdir));
     const siblingTranscripts = join(root, 'claude', 'projects', encodeProjectPath(sibling));
     mkdirSync(subdirTranscripts, { recursive: true });
