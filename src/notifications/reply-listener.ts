@@ -2312,8 +2312,10 @@ async function isReplyToBot(target: FeishuTarget, parentId: string): Promise<boo
  * write throws, so the message is not injected without its inbox record.
  */
 function routeLark(message: InboundMessage, msg: FeishuMessage, config: ReplyListenerDaemonConfig): boolean {
-  if (!resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId)) return false;
-  if (larkProviderEnabled(process.env) && message.appId !== undefined) {
+  const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
+  if (!match) return false;
+  // A route whose session has no pane is dropped by routeInbound. It is not captured here: a captured item would stay in the inbox.
+  if (match.paneId !== null && larkProviderEnabled(process.env) && message.appId !== undefined) {
     const captured = captureItem(getGlobalOmcStateRoot(), {
       kind: "message",
       messageId: msg.message_id,
@@ -2329,7 +2331,7 @@ function routeLark(message: InboundMessage, msg: FeishuMessage, config: ReplyLis
       return true;
     }
   }
-  return routeInbound(message, config);
+  return routeInbound(message, config, null);
 }
 
 /**

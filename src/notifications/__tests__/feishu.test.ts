@@ -690,6 +690,16 @@ describe("Feishu reply channel", () => {
       expect(sendToPane).toHaveBeenCalledTimes(1);
     });
 
+    it("drops a routed message whose session has no pane, and does not capture it in the inbox", async () => {
+      const noPaneConfig: ReplyListenerDaemonConfig = {
+        ...config,
+        routes: parseReplyRoutes([{ ...ROUTE, target: { session: "s-route-no-pane" } }]),
+      };
+      await pollAndDeliver([message({ message_id: "om_route_no_pane", parent_id: undefined })], {}, noPaneConfig);
+      expect(sendToPane).not.toHaveBeenCalled();
+      expect(readItem(stateRoot, routeName, "om_route_no_pane")).toBeNull();
+    });
+
     it("marks an injected item processing before the Lark token read, which fails here", async () => {
       installFeishuFetch([listPage([message({ message_id: "om_route_token", parent_id: undefined })])]);
       const state = freshState();
