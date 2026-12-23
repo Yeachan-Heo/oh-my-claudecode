@@ -187,8 +187,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       fail(5, 'worker role unknown: no OMC_TEAM_ROLE and no entry in the team state');
     }
   }
-  // A role taken from the team state reaches the child too: the PreToolUse guard (scripts/lib/role-bash-guard.mjs) reads OMC_TEAM_ROLE.
-  if (role && env.OMC_TEAM_ROLE !== role) env.OMC_TEAM_ROLE = role;
+  // A role taken from the team state is not copied into OMC_TEAM_ROLE: that variable is the explicit role only (the PreToolUse guard reads it),
+  // and a role from the state may be one the task text routed, not one the task named.
   const onProvider = profile.roles.includes(role);
   // A Claude role of a profile with the account pool takes part in the pool; a provider role never does.
   const poolWorker = !onProvider && profile.accountPool.enabled;

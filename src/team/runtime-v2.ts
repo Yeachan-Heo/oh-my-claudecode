@@ -1616,6 +1616,8 @@ interface SpawnV2WorkerOptions {
    * is populated for the completion handler.
    */
   role?: CanonicalTeamRole;
+  /** The role the task names itself (task.role). It alone reaches the worker env as OMC_TEAM_ROLE, which the PreToolUse guard reads. */
+  permissionRole?: CanonicalTeamRole;
   verdictAssignmentId?: string;
   /** CLI home of the account the role names; set only for that role's worker. */
   cliHome?: CliHome;
@@ -2343,7 +2345,7 @@ async function spawnV2Worker(
       opts.workerName,
       opts.agentType,
       process.env,
-      opts.role,
+      opts.permissionRole,
     ),
     ...cliHomeEnv(opts.cliHome),
     OMC_TEAM_STATE_ROOT: teamStateRoot(opts.cwd, opts.teamName),
@@ -3535,6 +3537,22 @@ async function resumeRefusedAdoptedPaneRetirement(
   return cleaned;
 }
 
+// The role a task names itself (task.role), as a canonical role; undefined when it names none or names a role that is not canonical. taskId is
+// the 1-based id that the worker was given (String(index + 1)), so the task is config.tasks[id - 1]. A recovery takes the same role from the
+// team config that the launch took, so a recovered worker keeps the read profile of its explicit role and gets no role from the task text.
+export function explicitTaskRole(
+  config: { tasks: readonly { role?: string }[] } | null | undefined,
+  taskId: string | undefined,
+): CanonicalTeamRole | undefined {
+  const index = Number(taskId) - 1;
+  const role = Number.isInteger(index) && index >= 0 ? config?.tasks[index]?.role : undefined;
+  if (typeof role !== "string" || role.length === 0) return undefined;
+  const normalized = normalizeDelegationRole(role);
+  return (CANONICAL_TEAM_ROLES as readonly string[]).includes(normalized)
+    ? (normalized as CanonicalTeamRole)
+    : undefined;
+}
+
 export async function buildRecoveryPaneContext(
   input: RecoverDeadWorkerOwnerInput,
   sagaInput: RecoverySagaInput,
@@ -3562,6 +3580,7 @@ export async function buildRecoveryPaneContext(
       sagaInput.workerName,
       agentType,
       withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
+      explicitTaskRole(recoveryConfig, worker.assigned_tasks?.[0]),
     ),
     ...cliHomeEnv(worker.cli_home),
     OMC_TEAM_STATE_ROOT: teamStateRoot(input.cwd, input.teamName),
@@ -8449,6 +8468,7 @@ export async function startTeamV2(
       {
         agentType: CliAgentType;
         role?: CanonicalTeamRole;
+        permissionRole?: CanonicalTeamRole;
         cliHome?: CliHome;
         descriptor: WorkerLaunchDescriptor;
         verdictAssignmentId?: string;
@@ -8600,6 +8620,7 @@ export async function startTeamV2(
         preparedLaunches.set(workerName, {
           agentType: assignment.agentType,
           ...(assignment.role ? { role: assignment.role } : {}),
+          ...(assignment.permissionRole ? { permissionRole: assignment.permissionRole } : {}),
           ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
           descriptor,
           ...(verdictAssignmentId ? { verdictAssignmentId } : {}),
@@ -8892,6 +8913,7 @@ export async function startTeamV2(
           autoMerge: Boolean(config.autoMerge),
           ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
           ...(prepared.role ? { role: prepared.role } : {}),
+          ...(prepared.permissionRole ? { permissionRole: prepared.permissionRole } : {}),
           ...(prepared.cliHome ? { cliHome: prepared.cliHome } : {}),
           ...(prepared.verdictAssignmentId
             ? { verdictAssignmentId: prepared.verdictAssignmentId }

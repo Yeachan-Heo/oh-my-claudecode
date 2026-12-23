@@ -3,6 +3,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { evaluateRoleBash, evaluateRoleToolCall, parseRoleBashRoles, roleGuardsTool } from '../../scripts/lib/role-bash-guard.mjs';
+import { formatOmcCliInvocation } from '../../src/utils/omc-cli-rendering.js';
 
 const ro = (command: string) => evaluateRoleBash(command, 'readonly').ok;
 const vf = (command: string) => evaluateRoleBash(command, 'verify').ok;
@@ -265,6 +266,17 @@ describe('readonly profile: file writers, Monitor, PowerShell and the team worke
     expect(evaluateRoleBash('omc team api x; rm -rf x', 'readonly', team).ok).toBe(false);
     expect(evaluateRoleBash('omc team', 'readonly', team).ok).toBe(false);
     expect(evaluateRoleBash('./omc team api x', 'readonly', team).ok).toBe(false);
+    // The bridge form that OMC renders when omc is not on PATH is the same team API call.
+    const bridge = formatOmcCliInvocation('team api claim-task --input \'{"team_name":"t","task_id":"1","worker":"w"}\' --json', { omcAvailable: false, env: { CLAUDE_PLUGIN_ROOT: '/plugin' } as NodeJS.ProcessEnv });
+    expect(bridge.startsWith('node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api claim-task')).toBe(true);
+    expect(evaluateRoleBash(bridge, 'readonly', team).ok).toBe(true);
+    expect(evaluateRoleBash(bridge, 'readonly').ok).toBe(false);
+    expect(evaluateRoleBash(`${bridge}; rm -rf x`, 'readonly', team).ok).toBe(false);
+    expect(evaluateRoleBash('node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs ask codex x', 'readonly', team).ok).toBe(false);
+    expect(evaluateRoleBash('node ./bridge/cli.cjs team api claim-task', 'readonly', team).ok).toBe(false);
+    const noPlugin = formatOmcCliInvocation('team api read-task --input \'{}\'', { omcAvailable: false, env: {} as NodeJS.ProcessEnv });
+    expect(noPlugin).toBe('omc team api read-task --input \'{}\'');
+    expect(evaluateRoleBash(noPlugin, 'readonly', team).ok).toBe(true);
   });
 
   it('refuses Bash writes, and Monitor and PowerShell writes, with the read commands allowed', () => {

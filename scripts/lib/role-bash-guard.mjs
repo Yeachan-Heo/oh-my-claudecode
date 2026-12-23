@@ -170,7 +170,13 @@ function readonlyArgv(words, table, top) {
 
 // The team API of a team worker (`omc team api ...`): the protocol calls that claim tasks and write the worker's status. Only a team worker
 // gets it (options.teamApi); a role that runs as a subagent does not change the team state.
-const teamApiCommand = (words) => words.length >= 3 && commandPathAllowed(words[0]) && commandName(words[0]) === 'omc' && words[1] === 'team' && words[2] === 'api';
+// The bridge form of the same call, which OMC writes when `omc` is not on PATH (formatOmcCliInvocation, src/utils/omc-cli-rendering.ts):
+// `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api ...`. The word is read with its expansion as written. Nothing else counts as the team API.
+const TEAM_API_BRIDGE_PROGRAM = '$CLAUDE_PLUGIN_ROOT/bridge/cli.cjs';
+const teamApiCommand = (words) => {
+  if (words.length >= 3 && commandPathAllowed(words[0]) && commandName(words[0]) === 'omc' && words[1] === 'team' && words[2] === 'api') return true;
+  return words.length >= 4 && words[0] === 'node' && words[1] === TEAM_API_BRIDGE_PROGRAM && words[2] === 'team' && words[3] === 'api';
+};
 
 // The protocol file of a team worker: an Edit under its own worker directory (the read profile writes its status and heartbeat there).
 const ownWorkerFile = (dir, file) => typeof dir === 'string' && dir !== '' && typeof file === 'string' && resolve(file).startsWith(resolve(dir) + sep);
