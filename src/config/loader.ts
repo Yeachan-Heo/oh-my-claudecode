@@ -801,6 +801,46 @@ export function validateAutopilotWorkflows(config: unknown, source: string): voi
   }
 }
 
+/** The plain-object value of a role entry, or null for anything else. */
+function roleRecordOf(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+/**
+ * A role's `account` is the CLI home of the provider the user set it for. When a later layer (the project file, or the environment) moves that role to another provider
+ * and sets no account of its own, the inherited account would name a home variable the new provider does not have. It is dropped from
+ * the layer it is given, so the later layer alone decides the role. A layer without such a role is returned unchanged.
+ */
+function dropAccountsOfChangedProviders(userConfig: PluginConfig, projectConfig: Partial<PluginConfig> | null): PluginConfig {
+  const userRouting = roleRecordOf((userConfig.team as Record<string, unknown> | undefined)?.roleRouting);
+  const projectRouting = roleRecordOf((projectConfig?.team as Record<string, unknown> | undefined)?.roleRouting);
+  if (!userRouting || !projectRouting) return userConfig;
+
+  const projectSpecs = new Map<string, Record<string, unknown>>();
+  for (const [rawRole, rawSpec] of Object.entries(projectRouting)) {
+    const spec = roleRecordOf(rawSpec);
+    if (spec) projectSpecs.set(normalizeDelegationRole(rawRole), spec);
+  }
+
+  let changed = false;
+  const roleRouting: Record<string, unknown> = { ...userRouting };
+  for (const [rawRole, rawSpec] of Object.entries(userRouting)) {
+    const spec = roleRecordOf(rawSpec);
+    // An account without a provider is invalid in the user file on its own: it is left for validation to report.
+    if (!spec || spec.account === undefined || spec.provider === undefined) continue;
+    const projectSpec = projectSpecs.get(normalizeDelegationRole(rawRole));
+    if (!projectSpec || projectSpec.provider === undefined || projectSpec.provider === spec.provider) continue;
+    if (projectSpec.account !== undefined) continue;
+    const withoutAccount = { ...spec };
+    delete withoutAccount.account;
+    roleRouting[rawRole] = withoutAccount;
+    changed = true;
+  }
+
+  if (!changed) return userConfig;
+  return { ...userConfig, team: { ...userConfig.team, roleRouting } } as PluginConfig;
+}
+
 function composeAutopilotWorkflows(
   config: PluginConfig,
   userConfig: PluginConfig | null,
@@ -924,6 +964,18 @@ function rejectProjectTeamCustomProviders(projectConfig: PluginConfig): void {
   }
 }
 
+/**
+ * Register the custom providers for a team directory. Recovery owners, service repair and scale-up
+ * run in processes that never started the team, so they call this before they resolve a provider.
+ * Only the user config is read, and only when the switch is on: an error in any other section or in
+ * the project file must not stop recovery, repair, scale-up or the Stop hook.
+ */
+export function registerTeamCustomProviders(teamCwd: string): void {
+  if (process.env.OMC_TEAM_CUSTOM_PROVIDERS !== "1") return;
+  const userConfig = loadJsoncFile(getConfigPaths(teamCwd).user);
+  registerCustomProviders(userConfig?.team?.customProviders);
+}
+
 export function loadConfig(workingDirectory?: string): PluginConfig {
   const paths = getConfigPaths(workingDirectory);
 
@@ -933,12 +985,12 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // Validate workflow profiles in each file before ordinary merging so a malformed
   // project replacement can never mask a malformed user profile.
   const userConfig = loadJsoncFile(paths.user);
+  const projectConfig = loadJsoncFile(paths.project);
   if (userConfig) {
     validateAutopilotWorkflows(userConfig, "user");
-    config = deepMerge(config, userConfig);
+    config = deepMerge(config, dropAccountsOfChangedProviders(userConfig, projectConfig));
   }
 
-  const projectConfig = loadJsoncFile(paths.project);
   if (projectConfig) {
     validateAutopilotWorkflows(projectConfig, "project");
     rejectProjectTeamAccounts(projectConfig);
@@ -953,7 +1005,7 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // Merge environment variables (highest precedence); environment has no workflow
   // profile inputs and therefore cannot define or replace profiles.
   const envConfig = loadEnvConfig();
-  config = deepMerge(config, envConfig);
+  config = deepMerge(dropAccountsOfChangedProviders(config, envConfig), envConfig);
 
   // Auto-enable forceInherit for non-standard providers (issues #1201, #1025)
   // Only auto-enable if user hasn't explicitly set it via config or env var.

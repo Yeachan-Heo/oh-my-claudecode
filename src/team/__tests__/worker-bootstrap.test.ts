@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import type { CustomProviderName } from '../providers.js';
 import {
   generateMailboxTriggerMessage,
   generatePromptModeStartupPrompt,
@@ -293,6 +294,11 @@ describe('worker-bootstrap', () => {
       const geminiOverlay = generateWorkerOverlay({ ...baseParams, agentType: 'gemini' });
       expect(geminiOverlay).toContain('Agent-Type Guidance (gemini)');
       expect(geminiOverlay).toContain('milestone');
+    });
+    it('names a custom provider in its own guidance header, not the claude one', () => {
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'acme-llm' as CustomProviderName });
+      expect(overlay).toContain('### Agent-Type Guidance (acme-llm)');
+      expect(overlay).not.toContain('Agent-Type Guidance (claude)');
     });
     it('keeps a cursor executor in session after the task transition', () => {
       const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'cursor' });

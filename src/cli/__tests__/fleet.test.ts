@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,6 +13,23 @@ vi.mock('../../factory/map-ingest.js', async (importOriginal) => ({
 }));
 
 const SWITCH_HINT = 'omc fleet is off. Set OMC_FLEET=1 to enable it (default off).';
+
+/** A shell's gh host, gh config or fleet settings would change every repo key and limit: each test starts without them. */
+let savedEnv: NodeJS.ProcessEnv = {};
+
+beforeEach(() => {
+  savedEnv = { ...process.env };
+  for (const name of Object.keys(process.env)) {
+    if (name === 'GH_HOST' || name === 'GH_CONFIG_DIR' || name.startsWith('OMC_FLEET')) delete process.env[name];
+  }
+});
+
+afterEach(() => {
+  for (const name of Object.keys(process.env)) {
+    if (!(name in savedEnv)) delete process.env[name];
+  }
+  Object.assign(process.env, savedEnv);
+});
 
 describe('omc fleet', () => {
   let repo: string;
@@ -87,7 +104,7 @@ describe('omc fleet', () => {
     const labels = [{ name: 'omc:takeover' }, { name: 'omc:needs-human' }];
     vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
       status: 0,
-      stdout: args[0] === 'label' && args[1] === 'list' ? JSON.stringify(labels) : '',
+      stdout: args[0] === 'api' ? '[[]]' : args[0] === 'label' && args[1] === 'list' ? JSON.stringify(labels) : '',
       stderr: '',
     }));
 
@@ -95,10 +112,26 @@ describe('omc fleet', () => {
 
     expect(process.exitCode).toBeUndefined();
     expect(logs).toEqual(['recorded round 1 for o/r#5: 1 rounds, 0 failed in a row']);
-    const calls = vi.mocked(defaultGhRunner).mock.calls.map(([args]) => args.slice(0, 2).join(' '));
-    expect(calls).toEqual(['label create', 'label create', 'pr edit']);
+    const calls = vi.mocked(defaultGhRunner).mock.calls.map(([args]) => {
+      const at = args.indexOf('--hostname');
+      return (at === -1 ? args : [...args.slice(0, at), ...args.slice(at + 2)]).slice(0, 2).join(' ');
+    });
+    expect(calls).toEqual(['api --paginate', 'label create', 'label create', 'pr edit']);
+    expect(vi.mocked(defaultGhRunner).mock.calls[0][0].slice(0, 3)).toEqual(['api', '--hostname', 'github.com']);
     const registry = JSON.parse(readFileSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'), 'utf8'));
-    expect(registry.prs['o/r#5']).toMatchObject({ repo: 'o/r', pr: 5, rounds: 1, lastVerdict: 'progress', takeover: true });
+    expect(registry.prs['github.com/o/r#5']).toMatchObject({ repo: 'github.com/o/r', pr: 5, rounds: 1, lastVerdict: 'progress', takeover: true });
+  });
+
+  it('anchors the registry at the worktree root when run from a subdirectory', async () => {
+    process.env.OMC_FLEET = '1';
+    vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({ status: 0, stdout: args[0] === 'api' ? '[[]]' : '', stderr: '' }));
+    mkdirSync(join(repo, 'src'));
+    process.chdir(join(repo, 'src'));
+
+    await run('record', '--repo', 'o/r', '--pr', '5', '--round', '1', '--verdict', 'progress');
+
+    expect(process.exitCode).toBeUndefined();
+    expect(existsSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'))).toBe(true);
   });
 
   it('escalates a PR at OMC_FLEET_MAX_ROUNDS and tells babysit to stop the loop', async () => {
@@ -107,7 +140,7 @@ describe('omc fleet', () => {
     try {
       vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
         status: 0,
-        stdout: args[0] === 'pr' && args[1] === 'view' ? '{"comments":[]}' : '',
+        stdout: args[0] === 'api' ? '[[]]' : args[0] === 'pr' && args[1] === 'view' ? '{"comments":[]}' : '',
         stderr: '',
       }));
 
@@ -127,8 +160,10 @@ describe('omc fleet', () => {
     process.env.OMC_FLEET = '1';
     vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
       status: 0,
-      stdout: args[0] === 'pr' && args[1] === 'list'
-        ? JSON.stringify([{ number: 5, title: 'Fix', labels: [{ name: 'omc:takeover' }], mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [] }])
+      stdout: args[0] === 'api' && args.includes('graphql')
+        ? JSON.stringify([{ data: { repository: { pullRequests: { nodes: (args.find((arg) => arg.startsWith('query=')) ?? '').includes('omc:needs-human')
+          ? []
+          : [{ number: 5, title: 'Fix', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] } }] } } } }])
         : '',
       stderr: '',
     }));
@@ -136,33 +171,96 @@ describe('omc fleet', () => {
     await run('list', '--repo', 'o/r', '--json');
 
     expect(process.exitCode).toBeUndefined();
-    expect(JSON.parse(logs[0])).toEqual([{ repo: 'o/r', pr: 5, title: 'Fix', state: 'idle' }]);
+    expect(JSON.parse(logs[0])).toEqual([{ repo: 'github.com/o/r', pr: 5, title: 'Fix', state: 'idle' }]);
+  });
+
+  it('escapes a bidi control in a PR title that list prints as text', async () => {
+    process.env.OMC_FLEET = '1';
+    vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
+      status: 0,
+      stdout: args[0] === 'api' && args.includes('graphql')
+        ? JSON.stringify([{ data: { repository: { pullRequests: { nodes: (args.find((arg) => arg.startsWith('query=')) ?? '').includes('omc:needs-human')
+          ? []
+          : [{ number: 5, title: 'fix \u202Egnp', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] } }] } } } }])
+        : '',
+      stderr: '',
+    }));
+
+    await run('list', '--repo', 'o/r');
+
+    expect(process.exitCode).toBeUndefined();
+    expect(logs).toEqual(['github.com/o/r#5\tidle\tfix \\u202egnp']);
+  });
+
+  it('escapes a bidi control in a PR title that list prints as JSON', async () => {
+    process.env.OMC_FLEET = '1';
+    vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
+      status: 0,
+      stdout: args[0] === 'api' && args.includes('graphql')
+        ? JSON.stringify([{ data: { repository: { pullRequests: { nodes: (args.find((arg) => arg.startsWith('query=')) ?? '').includes('omc:needs-human')
+          ? []
+          : [{ number: 5, title: 'fix \u202Egnp', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] } }] } } } }])
+        : '',
+      stderr: '',
+    }));
+
+    await run('list', '--repo', 'o/r', '--json');
+
+    expect(process.exitCode).toBeUndefined();
+    expect(JSON.parse(logs[0])).toEqual([{ repo: 'github.com/o/r', pr: 5, title: 'fix \\u202egnp', state: 'idle' }]);
+  });
+
+  it('says that a round is not recorded when another state root escalated the stop', async () => {
+    process.env.OMC_FLEET = '1';
+    vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => {
+      const path = args[args.length - 1];
+      if (args[0] === 'api' && path.includes('/labels')) {
+        return { status: 0, stdout: '[[{"name":"omc:takeover"},{"name":"omc:needs-human"}]]', stderr: '' };
+      }
+      if (args[0] === 'api') return { status: 0, stdout: '[[]]', stderr: '' };
+      if (args[0] === 'pr' && args[1] === 'view') return { status: 0, stdout: '{"comments":[]}', stderr: '' };
+      return { status: 0, stdout: '', stderr: '' };
+    });
+
+    await run('record', '--repo', 'o/r', '--pr', '5', '--round', '1', '--verdict', 'progress');
+
+    expect(process.exitCode).toBeUndefined();
+    expect(logs).toEqual([expect.stringContaining('round not recorded for o/r#5: the stop was adopted from another state root;')]);
+    const registry = JSON.parse(readFileSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'), 'utf8'));
+    expect(registry.prs['github.com/o/r#5']).toMatchObject({ rounds: 0, needsHumanAt: expect.any(String) });
   });
 
   it('resolves the repository from gh when list has no --repo', async () => {
     process.env.OMC_FLEET = '1';
     vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => {
-      if (args[0] === 'repo') return { status: 0, stdout: '{"nameWithOwner":"o/r"}', stderr: '' };
+      if (args[0] === 'repo') return { status: 0, stdout: '{"nameWithOwner":"o/r","url":"https://github.com/o/r"}', stderr: '' };
+      const nodes = (args.find((arg) => arg.startsWith('query=')) ?? '').includes('omc:needs-human')
+        ? []
+        : [{ number: 5, title: 'Fix', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] } }];
       return {
         status: 0,
-        stdout: JSON.stringify([{ number: 5, title: 'Fix', labels: [{ name: 'omc:takeover' }], mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [] }]),
+        stdout: JSON.stringify([{ data: { repository: { pullRequests: { nodes } } } }]),
         stderr: '',
       };
     });
 
     await run('list');
 
-    expect(logs).toEqual(['o/r#5\tidle\tFix']);
-    expect(vi.mocked(defaultGhRunner).mock.calls[0][0]).toEqual(['repo', 'view', '--json', 'nameWithOwner']);
+    expect(logs).toEqual(['github.com/o/r#5\tidle\tFix']);
+    expect(vi.mocked(defaultGhRunner).mock.calls[0][0]).toEqual(['repo', 'view', '--json', 'nameWithOwner,url']);
   });
 
   it('reports an empty sweep and releases nothing when no takeover is stopped', async () => {
     process.env.OMC_FLEET = '1';
-    vi.mocked(defaultGhRunner).mockImplementation(() => ({ status: 0, stdout: '[]', stderr: '' }));
+    vi.mocked(defaultGhRunner).mockImplementation(() => ({
+      status: 0,
+      stdout: JSON.stringify([{ data: { repository: { pullRequests: { nodes: [] } } } }]),
+      stderr: '',
+    }));
 
     await run('sweep', '--repo', 'o/r');
 
-    expect(logs).toEqual(['no takeover to release in o/r']);
+    expect(logs).toEqual(['no takeover to release in github.com/o/r']);
     expect(process.exitCode).toBeUndefined();
   });
 
@@ -170,7 +268,7 @@ describe('omc fleet', () => {
     process.env.OMC_FLEET = '1';
     vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
       status: 0,
-      stdout: args[0] === 'pr' && args[1] === 'view' ? '{"comments":[]}' : '',
+      stdout: args[0] === 'api' ? '[[]]' : args[0] === 'pr' && args[1] === 'view' ? '{"comments":[]}' : '',
       stderr: '',
     }));
     await run('record', '--repo', 'o/r', '--pr', '5', '--round', '1', '--verdict', 'progress');
@@ -180,6 +278,6 @@ describe('omc fleet', () => {
     expect(process.exitCode).toBeUndefined();
     expect(logs).toEqual(['re-armed o/r#5: omc:needs-human removed, omc:takeover restored, rounds reset to 0']);
     const registry = JSON.parse(readFileSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'), 'utf8'));
-    expect(registry.prs['o/r#5']).toMatchObject({ rounds: 0, takeover: true, needsHumanAt: null });
+    expect(registry.prs['github.com/o/r#5']).toMatchObject({ rounds: 0, takeover: true, needsHumanAt: null });
   });
 });

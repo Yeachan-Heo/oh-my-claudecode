@@ -9,7 +9,9 @@ import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
+import { addMcpCallCommands } from '../mcp-call.js';
 import { mcpCommand } from '../mcp-registry.js';
+import { buildToolArguments } from '../mcp-call.js';
 
 const STUB_PATH = fileURLToPath(new URL('../../__tests__/fixtures/stub-mcp-server.mjs', import.meta.url));
 const STUB_ENTRY = { command: process.execPath, args: [STUB_PATH] };
@@ -27,6 +29,7 @@ async function loadStub(): Promise<StubModule> {
 async function run(args: string[]): Promise<number> {
   process.exitCode = undefined;
   const command = mcpCommand();
+  addMcpCallCommands(command);
   command.exitOverride();
   await command.parseAsync(args, { from: 'user' });
   return Number(process.exitCode ?? 0);
@@ -63,6 +66,27 @@ async function startHttpServer(
         server.close(() => resolve());
       }),
   };
+}
+
+/** A streamable HTTP server with the stub tool, answering only at /mcp; any other path gets 404. */
+async function startStreamableStub() {
+  const stub = await loadStub();
+  return startHttpServer(async (req, res) => {
+    if (req.url !== '/mcp') {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    const body = await readBody(req);
+    const server = stub.createStubServer();
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    res.on('close', () => {
+      void transport.close();
+      void server.close();
+    });
+    await server.connect(transport);
+    await transport.handleRequest(req, res, body ? JSON.parse(body) : undefined);
+  });
 }
 
 describe('omc mcp servers, tools and call', () => {
@@ -121,6 +145,23 @@ describe('omc mcp servers, tools and call', () => {
       expect(printed).not.toContain('s3cret-value');
       expect(printed).not.toContain('tok-xyz');
     });
+
+    it('marks an entry of an unknown type unsupported and lists the other servers', async () => {
+      writeUserConfig({
+        stub: STUB_ENTRY,
+        odd: { type: 'grpc', url: 'grpc://127.0.0.1:9' },
+        remote: { type: 'streamable-http', url: 'https://example.com/mcp' },
+      });
+
+      expect(await run(['servers', '--json'])).toBe(0);
+
+      expect(loggedJson()).toEqual([
+        { name: 'stub', source: 'user', transport: 'stdio' },
+        { name: 'odd', source: 'user', transport: 'unsupported' },
+        { name: 'remote', source: 'user', transport: 'http' },
+      ]);
+      expect(await run(['tools', 'odd'])).toBe(2);
+    });
   });
 
   describe('tools', () => {
@@ -128,7 +169,7 @@ describe('omc mcp servers, tools and call', () => {
       expect(await run(['tools', 'stub', '--json'])).toBe(0);
 
       const tools = loggedJson() as Array<{ name: string }>;
-      expect(tools.map((tool) => tool.name)).toEqual(['echo']);
+      expect(tools.map((tool) => tool.name)).toEqual(['echo', 'shape', 'fail']);
     });
 
     it('exits 2 without OMC_MCP_CALL=1 and never starts the server', async () => {
@@ -148,6 +189,24 @@ describe('omc mcp servers, tools and call', () => {
       expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'hi' }] });
     });
 
+    it('exits 2 without OMC_MCP_CALL=1 and never connects to the server', async () => {
+      let requests = 0;
+      const http = await startHttpServer((_req, res) => {
+        requests += 1;
+        res.statusCode = 500;
+        res.end();
+      });
+      servers.push(http);
+      writeUserConfig({ remote: { url: `http://127.0.0.1:${http.port}/mcp` } });
+      vi.stubEnv('OMC_MCP_CALL', undefined);
+
+      expect(await run(['call', 'remote', 'echo', 'text=hi'])).toBe(2);
+
+      expect(requests).toBe(0);
+      expect(String(errorSpy.mock.calls[0]?.[0])).toContain('OMC_MCP_CALL=1');
+      expect(logSpy).not.toHaveBeenCalled();
+    });
+
     it('exits 1 when the server has no such tool', async () => {
       expect(await run(['call', 'stub', 'nope'])).toBe(1);
     });
@@ -156,6 +215,19 @@ describe('omc mcp servers, tools and call', () => {
       expect(await run(['call', 'stub', 'echo', '--args', '{"text":"from args"}', '--json'])).toBe(0);
 
       expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'from args' }] });
+    });
+
+    it('keeps the JSON type of a key=value argument and passes plain text as a string', async () => {
+      expect(await run(['call', 'stub', 'shape', 'n=3', 'b=true', 'o={"a":1}', 's=text', '--json'])).toBe(0);
+
+      const result = loggedJson() as { content: Array<{ text: string }> };
+      expect(JSON.parse(result.content[0].text)).toEqual({ n: 3, b: true, o: { a: 1 }, s: 'text' });
+    });
+
+    it('exits 1 and prints the result when the tool reports isError', async () => {
+      expect(await run(['call', 'stub', 'fail', '--json'])).toBe(1);
+
+      expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'tool failed' }], isError: true });
     });
 
     it('exits 2 when one key is given both in --args and as key=value', async () => {
@@ -222,24 +294,36 @@ describe('omc mcp servers, tools and call', () => {
     });
 
     it('calls a tool over streamable HTTP with the url transport', async () => {
-      const stub = await loadStub();
-      const http = await startHttpServer(async (req, res) => {
-        const body = await readBody(req);
-        const server = stub.createStubServer();
-        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-        res.on('close', () => {
-          void transport.close();
-          void server.close();
-        });
-        await server.connect(transport);
-        await transport.handleRequest(req, res, body ? JSON.parse(body) : undefined);
-      });
+      const http = await startStreamableStub();
       servers.push(http);
       writeUserConfig({ remote: { url: `http://127.0.0.1:${http.port}/mcp` } });
 
       expect(await run(['call', 'remote', 'echo', 'text=over-http', '--json'])).toBe(0);
 
       expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'over-http' }] });
+    });
+
+    it('treats type streamable-http as the http transport', async () => {
+      const http = await startStreamableStub();
+      servers.push(http);
+      writeUserConfig({ remote: { type: 'streamable-http', url: `http://127.0.0.1:${http.port}/mcp` } });
+
+      expect(await run(['call', 'remote', 'echo', 'text=alias', '--json'])).toBe(0);
+
+      expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'alias' }] });
+    });
+
+    it('expands ${VAR:-default}: the default applies when the variable is unset or empty', async () => {
+      const http = await startStreamableStub();
+      servers.push(http);
+      writeUserConfig({ remote: { url: `http://127.0.0.1:${http.port}/\${OMC_MCP_CALL_TEST_PATH:-mcp}` } });
+      vi.stubEnv('OMC_MCP_CALL_TEST_PATH', undefined);
+
+      expect(await run(['call', 'remote', 'echo'])).toBe(0);
+      vi.stubEnv('OMC_MCP_CALL_TEST_PATH', '');
+      expect(await run(['call', 'remote', 'echo'])).toBe(0);
+      vi.stubEnv('OMC_MCP_CALL_TEST_PATH', 'other');
+      expect(await run(['call', 'remote', 'echo'])).toBe(1);
     });
 
     it('calls a tool over SSE with the sse transport', async () => {
@@ -266,7 +350,7 @@ describe('omc mcp servers, tools and call', () => {
       expect(loggedJson()).toEqual({ content: [{ type: 'text', text: 'over-sse' }] });
     });
 
-    it('exits 1 with a login hint when the server answers 401', async () => {
+    it('exits 1 and says what to do when a configured server answers 401', async () => {
       const http = await startHttpServer((_req, res) => {
         res.statusCode = 401;
         res.end('unauthorized');
@@ -276,7 +360,33 @@ describe('omc mcp servers, tools and call', () => {
 
       expect(await run(['call', 'remote', 'echo'])).toBe(1);
 
-      expect(errorSpy.mock.calls.map((call) => String(call[0])).join('\n')).toContain('claude mcp login remote');
+      const printed = errorSpy.mock.calls.map((call) => String(call[0])).join('\n');
+      expect(printed).toContain('remote answered 401');
+      expect(printed).toContain('headers');
+      expect(printed).not.toContain('claude mcp login');
+    });
+
+    it('exits 1 for an ad hoc --url answering 401, without a login command', async () => {
+      const http = await startHttpServer((_req, res) => {
+        res.statusCode = 401;
+        res.end('unauthorized');
+      });
+      servers.push(http);
+
+      expect(await run(['call', 'adhoc', 'echo', '--url', `http://127.0.0.1:${http.port}/mcp`])).toBe(1);
+
+      const printed = errorSpy.mock.calls.map((call) => String(call[0])).join('\n');
+      expect(printed).toContain('--url sends no credentials');
+      expect(printed).not.toContain('claude mcp login');
+    });
+  });
+});
+
+describe('buildToolArguments', () => {
+  it('keeps an integer beyond 2^53 as text and a safe integer as a number', () => {
+    expect(buildToolArguments(['id=123456789012345678', 'n=9007199254740991'], undefined)).toEqual({
+      id: '123456789012345678',
+      n: 9007199254740991,
     });
   });
 });

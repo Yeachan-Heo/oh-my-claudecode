@@ -130,7 +130,9 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
-import { isKnownProvider, listKnownProviders } from "./providers.js";
+import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "./providers.js";
+import { customProviderFingerprint } from "./custom-providers.js";
+import { registerTeamCustomProviders } from "../config/loader.js";
 
 // ── Environment gate ──────────────────────────────────────────────────────────
 
@@ -414,6 +416,7 @@ export async function scaleUpOwned(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ScaleUpResult | ScaleError> {
   assertScalingEnabled(env);
+  registerTeamCustomProviders(cwd);
   const cliAgentType = asCliAgentType(agentType);
 
   if (!Number.isInteger(count) || count < 1) {
@@ -1259,12 +1262,16 @@ export async function scaleUpOwned(
           if (routedPair) {
             const { primary } = routedPair;
             const primaryProvider = primary.provider;
-            if (isKnownProvider(primaryProvider)) {
-              workerAgentType = primaryProvider;
-              workerModel = primary.model;
-              workerReasoningEffort = primary.reasoningEffort;
-              workerCliHome = primary.cliHome;
+            if (!isKnownProvider(primaryProvider)) {
+              // A stored route names the provider the team runs on; starting another CLI would silently change it.
+              return await rollbackScaleUp(
+                `Routed provider ${primaryProvider} for ${workerName} is not a registered team provider`,
+              );
             }
+            workerAgentType = primaryProvider;
+            workerModel = primary.model;
+            workerReasoningEffort = primary.reasoningEffort;
+            workerCliHome = primary.cliHome;
             if (!workerModel) {
               const modelEnv =
                 workerAgentType === "claude" ||
@@ -1364,6 +1371,9 @@ export async function scaleUpOwned(
                 model: workerModel ?? null,
                 binary: launchBinary,
                 args: [...launchArgs],
+                ...(isBuiltinAgentType(workerAgentType)
+                  ? {}
+                  : { provider_config_sha256: customProviderFingerprint(workerAgentType) }),
                 ...(launchAttestation ? { binary_attestation: launchAttestation } : {}),
               });
             } catch (error) {

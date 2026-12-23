@@ -4,6 +4,7 @@ import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { collectContentRuleFiles, loadContentRule } from './index.js';
+import { matchContentRules } from './matcher.js';
 
 let root: string;
 let cwd: string;
@@ -153,5 +154,23 @@ describe('loadContentRule', () => {
     const [file] = collectContentRuleFiles(cwd);
     expect(loadContentRule(file, { isSafe: () => false })).toEqual({ skip: 'unsafe-condition' });
     expect(loadContentRule(file, { isSafe: () => true })).toMatchObject({ rule: { relativePath: join('.omc', 'rules', 'nested.md') } });
+  });
+});
+
+describe('user-level content rules reach the matcher with userLevel set', () => {
+  it('keeps userLevel from discovery to the matcher, so a user-level rule still applies outside the project', () => {
+    write(join(root, 'home', '.omc', 'rules', 'no-env.md'), '---\ncondition: "KEY="\nglobs: "**/.env"\naction: deny\n---\nNo env writes.\n');
+    write(join(cwd, '.omc', 'rules', 'proj.md'), '---\ncondition: "KEY="\nglobs: "**/.env"\naction: deny\n---\nNo env writes here.\n');
+    const files = collectContentRuleFiles(cwd);
+    const userFile = files.find((file) => file.path === join(root, 'home', '.omc', 'rules', 'no-env.md'));
+    const projectFile = files.find((file) => file.path === join(cwd, '.omc', 'rules', 'proj.md'));
+
+    expect(projectFile && loadContentRule(projectFile)).toMatchObject({ rule: { userLevel: false } });
+    const loaded = userFile && loadContentRule(userFile);
+    if (!loaded || !('rule' in loaded)) throw new Error('user-level rule did not load');
+    expect(loaded.rule.userLevel).toBe(true);
+
+    const result = matchContentRules([loaded.rule], { on: 'tool-input', toolName: 'Write', filePath: join(root, 'other', '.env'), text: 'KEY=1' });
+    expect(result.matches).toEqual([loaded.rule]);
   });
 });
