@@ -1,45 +1,28 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { registerMessageChannelTool } from './channel-message-tool.js';
 import { parseAllowedSenders } from './channel-gate.js';
-import {
-  type ChannelRuntime,
-  planChannelSourcesFromEnv,
-  sourceInstructions,
-  startChannelSources,
-} from './channel-runtime.js';
-import { registerChannelSource } from './channel-sources.js';
-import { createChannelServer, pollChannelInbox, runChannelServer } from './channel-server.js';
+import { planChannelSourcesFromEnv, registerInboxSource, runChannelSources } from './channel-runtime.js';
 
 hardenWindowsExeSearch();
-
-// The inbox is the file queue that `omc watch comments --sink channel` writes. It starts unless OMC_CHANNEL_SOURCES is set without it. It is delivered directly, not through emit, so the sender gate does not see its events.
-registerChannelSource('inbox', (ctx) => pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal));
+registerInboxSource();
 
 async function main(): Promise<void> {
+  if (process.env.OMC_CHANNEL !== '1') console.error('[omc-channel] OMC_CHANNEL is not 1: the entries stay in the inbox in this session');
   const plan = planChannelSourcesFromEnv(
-    { OMC_CHANNEL_SOURCES: process.env.OMC_CHANNEL_SOURCES },
+    { OMC_CHANNEL: process.env.OMC_CHANNEL, OMC_CHANNEL_SOURCES: process.env.OMC_CHANNEL_SOURCES },
     { omcRoot: getOmcRoot(getGitTopLevel() ?? process.cwd()) },
   );
   for (const name of plan.unknown) {
     console.error(`[omc-channel] unknown channel source: ${name}`);
   }
 
-  const server = createChannelServer(sourceInstructions(plan));
-  registerMessageChannelTool(server, process.env);
-  let runtime: ChannelRuntime | undefined;
-  await runChannelServer({
-    server,
+  await runChannelSources({
+    plan,
     transport: new StdioServerTransport(),
-    // The sources start once the server is connected: their events are sent as they come.
-    onConnected: () => {
-      runtime = startChannelSources(server, plan, {
-        allowedSenders: parseAllowedSenders(process.env.OMC_CHANNEL_ALLOWED_SENDERS),
-      });
-    },
-    onShutdown: () => runtime?.close(),
+    allowedSenders: parseAllowedSenders(process.env.OMC_CHANNEL_ALLOWED_SENDERS),
+    configure: (server) => registerMessageChannelTool(server, process.env),
   });
   process.exit(0);
 }

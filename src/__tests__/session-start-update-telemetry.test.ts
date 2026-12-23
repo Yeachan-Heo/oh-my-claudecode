@@ -48,7 +48,7 @@ describe('session-start.mjs update telemetry from the refresh child', () => {
     for (const socket of sockets) socket.destroy();
     sockets.clear();
     await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
-    rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
   });
 
   function track(server: HttpServer | TcpServer): void {

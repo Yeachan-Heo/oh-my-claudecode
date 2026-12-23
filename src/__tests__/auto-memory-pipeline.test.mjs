@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 
 const PIPELINE = fileURLToPath(new URL('../../scripts/auto-memory.mjs', import.meta.url));
 const HOUR = 60 * 60 * 1000;
@@ -25,11 +26,19 @@ fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({
   anthropicBaseUrl: process.env.ANTHROPIC_BASE_URL ?? null,
   prompt: stdin,
 }) + '\\n');
+if (process.env.FAKE_FAIL_ON && stdin.includes(process.env.FAKE_FAIL_ON)) process.exit(1);
 if (process.env.FAKE_SLEEP_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_SLEEP_MS));
 const result = phase === 'summary'
   ? (process.env.FAKE_SUMMARY ?? 'Summary line.')
   : (process.env.FAKE_EXTRACT ?? 'Decision: keep tabs. Key sk-ant-abc123def456');
 process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result, total_cost_usd: 0.25 }) + '\\n');
+if (process.env.FAKE_SWITCH_SID && phase === 'extract') {
+  // The user switches another session off-record while this run is going on: its trace and its marker are written.
+  for (const name of ['off-record-seen', 'off-record']) {
+    fs.mkdirSync(require('node:path').join(process.env.OMC_JEV_LOG_DIR, name), { recursive: true });
+    fs.writeFileSync(require('node:path').join(process.env.OMC_JEV_LOG_DIR, name, process.env.FAKE_SWITCH_SID), '');
+  }
+}
 if (process.env.FAKE_DONE) fs.writeFileSync(process.env.FAKE_DONE, 'done');
 `;
 
@@ -143,6 +152,23 @@ describe('auto memory pipeline: switch and selection', () => {
     expect(existsSync(join(storeOf(box, box.project), 'memory_summary.md'))).toBe(true);
   }, 120000);
 
+  it('stops at a session whose call fails: three failed runs, then the next run reads the older session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'bad-session', { idleMs: 13 * HOUR, firstUser: 'POISON: the build breaks.' });
+    writeSession(box, box.project, 'old-session', { idleMs: 72 * HOUR });
+    const env = { FAKE_FAIL_ON: 'POISON' };
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      expect(rebuild(box, box.project, [], env).status).toBe(0);
+      expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(attempt);
+      expect(existsSync(join(storeOf(box, box.project), 'raw', 'old-session.md'))).toBe(false);
+    }
+    expect(rebuild(box, box.project, [], env).status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(4);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'old-session.md'))).toBe(true);
+    const jobs = JSON.parse(readFileSync(join(storeOf(box, box.project), 'jobs.json'), 'utf8'));
+    expect(jobs['bad-session']).toMatchObject({ state: 'failed', attempts: 3 });
+  }, 120000);
+
   it.skipIf(process.getuid?.() === 0)('records a transcript that cannot be read as failed, so the same file time is not read again', () => {
     const box = sandbox();
     const file = writeSession(box, box.project, 'locked', { idleMs: 20 * HOUR });
@@ -216,9 +242,109 @@ describe('auto memory pipeline: model call and files', () => {
     expect(second.status).toBe(0);
     expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
   });
+  it('stops at a call that could not start, records no failure, and the next rebuild reads the session', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'waiting', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], { OMC_CLAUDE_CHILD_BIN: join(box.root, 'no-such-claude') }).status).toBe(0);
+    expect(existsSync(join(storeOf(box, box.project), 'jobs.json'))).toBe(false);
+    expect(rebuild(box, box.project).status).toBe(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'waiting.md'))).toBe(true);
+  });
+});
+
+describe('auto memory pipeline: off-record sessions', () => {
+  // The marker of a session the switch wrote: <OMC_JEV_LOG_DIR>/off-record/<session id>.
+  function markOffRecord(logDir, sid) {
+    mkdirSync(join(logDir, 'off-record'), { recursive: true });
+    writeFileSync(join(logDir, 'off-record', sid), '');
+  }
+
+  it('does not read the transcript of a session switched off-record: no model call, no extract', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    const logDir = join(box.root, 'jev');
+    markOffRecord(logDir, 'secret');
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir });
+    expect(result.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(false);
+  });
+
+  it('does not read a session switched off, used, and switched back on: the trace keeps it out of the memory', () => {
+    const box = sandbox();
+    const logDir = join(box.root, 'jev');
+    const env = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir };
+    expect(setOffRecord({ sessionId: 'secret', offRecord: true }, env)).toBe(true);
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    expect(setOffRecord({ sessionId: 'secret', offRecord: false }, env)).toBe(true);
+    expect(existsSync(join(logDir, 'off-record', 'secret'))).toBe(false);
+    const result = rebuild(box, box.project, [], env);
+    expect(result.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(false);
+  });
+
+  it('does not read a session switched on again, also in a run without the switch', () => {
+    const box = sandbox();
+    const logDir = join(box.root, 'jev');
+    const env = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir };
+    expect(setOffRecord({ sessionId: 'secret', offRecord: true }, env)).toBe(true);
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    expect(setOffRecord({ sessionId: 'secret', offRecord: false }, env)).toBe(true);
+    // The trace outlives the switch: a run with OMC_OFF_RECORD unset still skips the session.
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '', OMC_JEV_LOG_DIR: logDir });
+    expect(result.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(false);
+  });
+
+  it('skips a session switched off-record during the run, before its transcript is sent to the model', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'first', { idleMs: 19 * HOUR });
+    writeSession(box, box.project, 'second', { idleMs: 20 * HOUR });
+    const logDir = join(box.root, 'jev');
+    // The model call for 'first' (the newer session, read first) switches 'second' off-record.
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir, FAKE_SWITCH_SID: 'second' });
+    expect(result.status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'first.md'))).toBe(true);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'second.md'))).toBe(false);
+  });
+
+  it('control: the same session is read when it has no marker and the switch is on', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    const logDir = join(box.root, 'jev');
+    mkdirSync(logDir, { recursive: true });
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir });
+    expect(result.status).toBe(0);
+    expect(calls(box).filter((c) => c.phase === 'extract')).toHaveLength(1);
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'secret.md'))).toBe(true);
+  });
+
+  it('does not read a session whose marker cannot be read', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR });
+    // The state directory is a file, so the marker cannot be read: the session counts as off-record.
+    const logFile = join(box.root, 'jev-is-a-file');
+    writeFileSync(logFile, '');
+    const result = rebuild(box, box.project, [], { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logFile });
+    expect(result.status).toBe(0);
+    expect(calls(box)).toHaveLength(0);
+  });
 });
 
 describe('auto memory pipeline: skill drafts and CLI commands', () => {
+  it('gives a promoted skill draft the triggers the learner needs to load it', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const summary = 'Build notes.\nSKILLS:\n## release-checklist\nRun the tests before tagging.\n';
+    expect(rebuild(box, box.project, [], { FAKE_SUMMARY: summary }).status).toBe(0);
+    expect(run(box, ['skills', 'promote', 'release-checklist', '--project', box.project]).status).toBe(0);
+    const promoted = readFileSync(join(box.project, '.omc', 'skills', 'release-checklist.md'), 'utf8');
+    expect(promoted).toMatch(/^triggers:\n {2}- 'release-checklist'\n {2}- 'release'\n {2}- 'checklist'$/m);
+  });
+
   it('writes skill drafts to skills/ outside .omc/skills, lists them, promotes one once, and masks the drafts', () => {
     const box = sandbox();
     writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });

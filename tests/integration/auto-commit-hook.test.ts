@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -119,6 +119,91 @@ describe('auto commits of a turn', () => {
     expect(git(dir, ['show', 'HEAD~1:a.txt'])).toBe('user edit');
   });
 
+  it.each(['mcp__t__python_repl', 'mcp__plugin_oh-my-claudecode_t__python_repl'])('commits a turn whose only write is the OMC tool %s', async (toolName) => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const env = { OMC_AUTO_COMMIT: '1' };
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'run the script', cwd: dir }, dir, hookEnv(home, env));
+    const tool = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: toolName, tool_input: { code: "open('a.txt','w').write('x')" } }, dir, hookEnv(home, env));
+    expect(tool.code).toBe(0);
+    writeFileSync(join(dir, 'a.txt'), 'agent edit\n');
+    await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env));
+
+    expect(git(dir, ['log', '--format=%s', '-1'])).toBe('chore(omc): run the script');
+    expect(git(dir, ['show', 'HEAD:a.txt'])).toBe('agent edit');
+  });
+
+  it('makes no turn commit for a turn with no write call, even when the user edited a file during it', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const env = { OMC_AUTO_COMMIT: '1' };
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'explain a.txt', cwd: dir }, dir, hookEnv(home, env));
+    writeFileSync(join(dir, 'a.txt'), 'user edit\n');
+    await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env));
+
+    expect(git(dir, ['log', '--format=%s']).split('\n')).toEqual(['init']);
+    expect(git(dir, ['status', '--porcelain'])).toContain('a.txt');
+  });
+
+  it('makes no turn commit at a Stop in another worktree of the repository than the turn started in', async () => {
+    const dir = gitRepo();
+    const other = join(tempDir('omc-auto-other-'), 'worktree');
+    git(dir, ['worktree', 'add', '-q', '-b', 'other', other]);
+    const home = tempDir('omc-auto-home-');
+    const env = { OMC_AUTO_COMMIT: '1', OMC_STATE_DIR: join(home, 'omc-state') };
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'fix bug', cwd: dir }, dir, hookEnv(home, env));
+    await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Write', tool_input: { file_path: 'a.txt' } }, dir, hookEnv(home, env));
+    writeFileSync(join(dir, 'a.txt'), 'agent edit\n');
+    writeFileSync(join(other, 'a.txt'), 'other edit\n');
+    await runHook(AUTO_COMMIT, STOP(other), other, hookEnv(home, env));
+
+    expect(git(dir, ['log', '--format=%s']).split('\n')).toEqual(['init']);
+    expect(git(dir, ['status', '--porcelain'])).toContain('a.txt');
+    expect(git(other, ['log', '--format=%s']).split('\n')).toEqual(['init']);
+    expect(git(other, ['status', '--porcelain'])).toContain('a.txt');
+  });
+
+  it('saves a turn-start snapshot failure as no turn commit, and keeps the edits made between the turns out of it', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const env = { OMC_AUTO_COMMIT: '1' };
+    await userEditThenAgentTurn(dir, home, env);
+    const index = join(dir, '.git', 'index');
+    const indexBytes = readFileSync(index);
+    // The second turn starts with a corrupt index, so the snapshot of its dirty files fails.
+    writeFileSync(index, 'not an index');
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'second', cwd: dir }, dir, hookEnv(home, env));
+    writeFileSync(index, indexBytes);
+    writeFileSync(join(dir, 'a.txt'), 'user edit 2\n');
+    await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Write', tool_input: { file_path: 'c.txt' } }, dir, hookEnv(home, env));
+    writeFileSync(join(dir, 'c.txt'), 'turn 2\n');
+    const stop = await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env));
+
+    expect(git(dir, ['log', '-1', '--format=%s'])).toBe('chore(omc): save uncommitted changes');
+    expect(git(dir, ['show', 'HEAD:a.txt'])).toBe('user edit 2');
+    expect(git(dir, ['log', '--format=%s']).split('\n')).not.toContain('chore(omc): second');
+    expect(JSON.parse(stop.stdout).systemMessage).toMatch(/commit/);
+  });
+
+  it('makes no turn commit and gives the notice when the save of the user files was refused by a git hook', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const hook = join(dir, '.git', 'hooks', 'pre-commit');
+    const env = { OMC_AUTO_COMMIT: '1' };
+    writeFileSync(join(dir, 'a.txt'), 'user edit\n');
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+    chmodSync(hook, 0o755);
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'fix bug', cwd: dir }, dir, hookEnv(home, env));
+    await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Write', tool_input: { file_path: 'a.txt' } }, dir, hookEnv(home, env));
+    // The hook accepts commits again: the turn commit would now take the user's edit along, so it must not run.
+    rmSync(hook);
+    writeFileSync(join(dir, 'a.txt'), 'agent edit\n');
+    const stop = await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env));
+
+    expect(git(dir, ['log', '--format=%s']).split('\n')).toEqual(['init']);
+    expect(JSON.parse(stop.stdout).systemMessage).toMatch(/commit/);
+  });
+
   it('leaves the user edit uncommitted and out of the turn commit when OMC_AUTO_COMMIT_DIRTY=off', async () => {
     const dir = gitRepo();
     const home = tempDir('omc-auto-home-');
@@ -139,13 +224,34 @@ describe('auto commits of a turn', () => {
     expect(git(dir, ['log', '--format=%s']).split('\n')).not.toContain('chore(omc): save uncommitted changes');
   });
 
-  it('creates nothing while OMC_AUTO_COMMIT is off', async () => {
+  it('creates nothing while OMC_AUTO_COMMIT is off, even with a turn state from OMC_AUTO_CHECKPOINT', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    // The user's dirty tracked file is there before the first write tool: a turn commit would save it apart.
+    writeFileSync(join(dir, 'a.txt'), 'user edit\n');
+    const env = { OMC_AUTO_CHECKPOINT: '1' };
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'fix bug', cwd: dir }, dir, hookEnv(home, env));
+    await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Write', tool_input: { file_path: 'a.txt' } }, dir, hookEnv(home, env));
+    writeFileSync(join(dir, 'a.txt'), 'agent edit\n');
+    await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env));
+
+    expect(git(dir, ['log', '--format=%s']).split('\n')).toEqual(['init']);
+    expect(git(dir, ['status', '--porcelain'])).toContain('a.txt');
+  });
+
+  it('saves no user edit and makes no turn commit when OMC_SKIP_HOOKS lists auto-commit', async () => {
     const dir = gitRepo();
     const home = tempDir('omc-auto-home-');
     writeFileSync(join(dir, 'a.txt'), 'user edit\n');
-    await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home));
+
+    const env = { OMC_AUTO_COMMIT: '1', OMC_SKIP_HOOKS: 'auto-commit' };
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'fix bug', cwd: dir }, dir, hookEnv(home, env));
+    await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Write', tool_input: { file_path: 'a.txt' } }, dir, hookEnv(home, env));
+    writeFileSync(join(dir, 'a.txt'), 'agent edit\n');
+    await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env));
 
     expect(git(dir, ['log', '--format=%s']).split('\n')).toEqual(['init']);
+    expect(git(dir, ['status', '--porcelain'])).toContain('a.txt');
   });
 
   it('keeps the files dirty when a git hook refuses the commit, and says so once per session', async () => {

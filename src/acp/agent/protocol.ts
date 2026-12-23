@@ -3,7 +3,7 @@
  * Everything except protocol messages goes to stderr, so stdout stays a clean protocol stream.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import type { McpServerConfig, PermissionMode } from '@anthropic-ai/claude-agent-sdk';
@@ -18,6 +18,14 @@ import { AcpError, JsonRpcError, JsonRpcPeer, maxMessageBytes } from '../jsonrpc
 
 /** Modes an editor can pick (session/set_mode), mapped to the SDK permission modes. */
 const MODES: readonly PermissionMode[] = ['default', 'acceptEdits', 'plan'];
+
+/** Names of the modes, shown by the editor in session/new and session/load. */
+const MODE_NAMES: Record<string, string> = { default: 'Default', acceptEdits: 'Accept Edits', plan: 'Plan' };
+
+/** The mode state of a new or loaded session: the SDK starts every session in the default mode. */
+function modeState(): unknown {
+  return { currentModeId: 'default', availableModes: MODES.map((id) => ({ id, name: MODE_NAMES[id] })) };
+}
 
 export interface AcpAgentIo {
   input: Readable;
@@ -102,7 +110,7 @@ class AcpAgentServer {
   private initialize(): unknown {
     return {
       protocolVersion: ACP_PROTOCOL_VERSION,
-      agentCapabilities: { loadSession: true },
+      agentCapabilities: { loadSession: true, mcpCapabilities: { http: true, sse: true } },
       authMethods: [],
     };
   }
@@ -113,7 +121,7 @@ class AcpAgentServer {
     const now = new Date().toISOString();
     const record: AgentSessionRecord = { id: randomUUID(), cwd, createdAt: now, updatedAt: now };
     this.start(record, mcpServers);
-    return { sessionId: record.id };
+    return { sessionId: record.id, modes: modeState() };
   }
 
   /**
@@ -135,7 +143,7 @@ class AcpAgentServer {
       const { entries } = await readTranscript(transcript);
       for (const update of historyUpdates(entries)) this.peer.notify('session/update', { sessionId, update });
     }
-    return {};
+    return { modes: modeState() };
   }
 
   /** Starts the conversation of a session and keeps its record current with the Claude session id. */
@@ -163,7 +171,10 @@ class AcpAgentServer {
     const { session } = this.sessionFor(sessionId);
     const text = promptText(recordOf(params).prompt);
     const stopReason = await session.prompt(text, {
-      onEvent: (event) => this.peer.notify('session/update', { sessionId, update: eventUpdate(event) }),
+      onEvent: (event) => {
+        const update = eventUpdate(event);
+        if (update) this.peer.notify('session/update', { sessionId, update });
+      },
       onPermission: (request) => this.requestPermission(sessionId, request),
     });
     return { stopReason };
@@ -207,10 +218,11 @@ function recordOf(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }
 
+/** The working directory as a real path, so a symlink and its target name the same session store and record. */
 function absoluteCwd(params: unknown): string {
   const cwd = requireString(params, 'cwd');
   if (!isAbsolute(cwd)) throw new JsonRpcError(-32602, 'cwd must be an absolute path');
-  return cwd;
+  return existsSync(cwd) ? realpathSync(cwd) : cwd;
 }
 
 function requireString(params: unknown, key: string): string {
@@ -219,19 +231,24 @@ function requireString(params: unknown, key: string): string {
   return value;
 }
 
-/** The text of a prompt: its text content blocks, in order. */
+/** The text of a prompt in block order: text blocks as they are, resource_link blocks as name and uri. */
 function promptText(prompt: unknown): string {
   if (!Array.isArray(prompt)) throw new JsonRpcError(-32602, 'prompt must be an array of content blocks');
-  const text = prompt
-    .filter((block) => recordOf(block).type === 'text' && typeof recordOf(block).text === 'string')
-    .map((block) => recordOf(block).text as string)
-    .join('\n');
-  if (text === '') throw new JsonRpcError(-32602, 'prompt must contain a text block');
+  const parts: string[] = [];
+  for (const block of prompt) {
+    const content = recordOf(block);
+    if (content.type === 'text' && typeof content.text === 'string') parts.push(content.text);
+    else if (content.type === 'resource_link' && typeof content.name === 'string' && typeof content.uri === 'string') {
+      parts.push(`Resource ${content.name}: ${content.uri}`);
+    }
+  }
+  const text = parts.join('\n');
+  if (text === '') throw new JsonRpcError(-32602, 'prompt must contain a text or resource_link block');
   return text;
 }
 
 /** ACP session/update payload for one engine event. */
-function eventUpdate(event: AgentEvent): Record<string, unknown> {
+function eventUpdate(event: AgentEvent): Record<string, unknown> | undefined {
   switch (event.type) {
     case 'text':
       return { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: event.text } };
@@ -244,6 +261,9 @@ function eventUpdate(event: AgentEvent): Record<string, unknown> {
         status: event.status,
         ...(event.output !== undefined ? { content: [{ type: 'content', content: { type: 'text', text: event.output } }] } : {}),
       };
+    case 'steer_dropped':
+      // Only the HTTP serve layer steers an AgentSession, so ACP sessions never receive this event.
+      return undefined;
   }
 }
 

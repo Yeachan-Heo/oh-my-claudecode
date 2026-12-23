@@ -652,6 +652,45 @@ describe('run-provider-advisor script contract', () => {
     }
   });
 
+  it('writes no .json sibling of the artifact without OMC_ASK_ARTIFACT_JSON=1', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-sidecar-off-'));
+    try {
+      const binDir = writeFakeProviderBinary(wd, 'claude');
+      const result = runAdvisorScript(
+        ['claude', '--print', 'no sidecar'],
+        wd,
+        { PATH: `${binDir}:${process.env.PATH || ''}` },
+      );
+
+      expect(result.status).toBe(0);
+      const artifactPath = result.stdout.trim();
+      expect(existsSync(artifactPath)).toBe(true);
+      expect(existsSync(artifactPath.replace(/\.md$/, '.json'))).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('writes the provider run next to the artifact with OMC_ASK_ARTIFACT_JSON=1', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-sidecar-on-'));
+    try {
+      const binDir = writeFakeProviderBinary(wd, 'claude');
+      const result = runAdvisorScript(
+        ['claude', '--print', 'sidecar contract'],
+        wd,
+        { PATH: `${binDir}:${process.env.PATH || ''}`, OMC_ASK_ARTIFACT_JSON: '1' },
+      );
+
+      expect(result.status).toBe(0);
+      const sidecar = JSON.parse(readFileSync(result.stdout.trim().replace(/\.md$/, '.json'), 'utf8')) as Record<string, unknown>;
+      expect(Object.keys(sidecar).sort()).toEqual(['exitCode', 'provider', 'stderr', 'stdout']);
+      expect(sidecar).toMatchObject({ provider: 'claude', exitCode: 0 });
+      expect(String(sidecar.stdout)).toContain('FAKE_PROVIDER_OK:sidecar contract');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
   it('accepts OMX original-task alias in Phase-1 with deprecation warning', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-original-alias-'));
     try {
@@ -1666,7 +1705,7 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
       expect(calls[1]).toMatchObject({
         command: 'claude',
-        args: ['-p', 'review this', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'],
+        args: ['-p', 'review this', '--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob'],
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -1694,7 +1733,7 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
       }>;
       expect(calls[1]).toMatchObject({
         command: 'claude',
-        args: ['-p', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'],
+        args: ['-p', '--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob'],
         options: { input: multilinePrompt },
       });
     } finally {
@@ -1836,7 +1875,7 @@ describe('scripts/lib/provider-args.mjs', () => {
     expect(codex).not.toContain('--dangerously-bypass-approvals-and-sandbox');
     expect(buildProviderArgs('gemini', 'p', { readOnly: true })).toEqual(['-p', 'p', '--approval-mode', 'plan']);
     expect(buildProviderArgs('claude', 'p', { readOnly: true })).toEqual([
-      '-p', 'p', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob',
+      '-p', 'p', '--permission-mode', 'plan', '--no-session-persistence', '--tools', 'Read,Grep,Glob',
     ]);
   });
 

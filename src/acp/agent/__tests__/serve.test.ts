@@ -24,8 +24,12 @@ const TOKEN = 'tk-test';
 const ENV = { OMC_ACP_AGENT: '1', OMC_SERVE_TOKEN: TOKEN };
 const AUTH = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
 
+/** Texts the SDK was sent, in order. */
+const received: string[] = [];
+
 /** "slow" runs until interrupted, "ask" asks for a permission, anything else answers "Hello". */
 const respond: Responder = async function* (text: string, control: QueryControl) {
+  received.push(text);
   if (text === 'crash') throw new Error('sdk crash');
   if (text === 'slow') {
     yield assistantText('s', 'working');
@@ -48,6 +52,7 @@ let base: string;
 
 beforeEach(async () => {
   queryControls.length = 0;
+  received.length = 0;
   vi.mocked(query).mockImplementation(((params: Parameters<typeof query>[0]) =>
     makeQuery(params as never, respond)) as typeof query);
   server = await startServe({ port: 0, env: ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-')) });
@@ -77,8 +82,8 @@ async function readEvents(runId: string, until: (text: string) => boolean): Prom
   return text;
 }
 
-async function startRun(prompt: string): Promise<string> {
-  const response = await post('/v1/runs', { prompt });
+async function startRun(prompt: string, session?: string): Promise<string> {
+  const response = await post('/v1/runs', { prompt, session });
   expect(response.status).toBe(202);
   const body = (await response.json()) as Message;
   return body.run_id as string;
@@ -160,6 +165,41 @@ describe('omc serve (06.6)', () => {
     expect(events).toContain('"text":"allow"');
   });
 
+  it('a permission request answered deny reaches the tool as a denial', async () => {
+    const runId = await startRun('ask');
+    const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
+    const approvalId = /"approval_id":"([^"]+)"/.exec(requested)?.[1];
+
+    const decided = await post(`/v1/runs/${runId}/approval`, { approval_id: approvalId, decision: 'deny' });
+    expect(decided.status).toBe(200);
+
+    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
+    expect(events).toContain('"text":"deny"');
+    expect(events).not.toContain('"text":"allow"');
+  });
+
+  it('POST /v1/chat/completions sends the system text and the earlier turns with the last user message', async () => {
+    const response = await post('/v1/chat/completions', {
+      messages: [
+        { role: 'system', content: 'Answer briefly.' },
+        { role: 'user', content: 'pytanie A' },
+        { role: 'assistant', content: 'odpowiedz A' },
+        { role: 'user', content: [{ type: 'text', text: 'pytanie B' }] },
+      ],
+    });
+    expect(response.status).toBe(200);
+    expect(received).toEqual(['Answer briefly.\n\nEarlier conversation:\nUser: pytanie A\nAssistant: odpowiedz A\n\npytanie B']);
+  });
+
+  it('POST /v1/chat/completions refuses a message part that is not text with 400', async () => {
+    const response = await post('/v1/chat/completions', {
+      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.test/a.png' } }] }],
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 'unsupported_content' } });
+    expect(received).toEqual([]);
+  });
+
   it('POST /v1/chat/completions returns the reply as choices[0].message.content', async () => {
     const response = await post('/v1/chat/completions', { messages: [{ role: 'user', content: 'Hello' }] });
     expect(response.status).toBe(200);
@@ -186,6 +226,21 @@ describe('omc serve (06.6)', () => {
     expect(text.trimEnd().endsWith('data: [DONE]')).toBe(true);
   });
 
+  it('POST /v1/chat/completions sends developer text ahead of the user message, and answers 400 for an unknown role', async () => {
+    const response = await post('/v1/chat/completions', {
+      messages: [
+        { role: 'developer', content: 'Answer in one word.' },
+        { role: 'user', content: 'Hello' },
+      ],
+    });
+    expect(response.status).toBe(200);
+    expect(received[received.length - 1]).toBe('Answer in one word.\n\nHello');
+
+    const unknown = await post('/v1/chat/completions', { messages: [{ role: 'tool', content: 'x' }, { role: 'user', content: 'Hello' }] });
+    expect(unknown.status).toBe(400);
+    expect(await unknown.json()).toMatchObject({ error: { code: 'unsupported_role' } });
+  });
+
   it('a client that disconnects from a streamed chat stops its turn', async () => {
     const controller = new AbortController();
     const response = await fetch(`${base}/v1/chat/completions`, {
@@ -199,6 +254,95 @@ describe('omc serve (06.6)', () => {
     expect(new TextDecoder().decode(first.value)).toContain('working');
     controller.abort();
     await waitFor(() => (queryControls[queryControls.length - 1].interruptCalls === 1 ? true : undefined), 'interrupt after disconnect');
+  });
+
+  it('POST /steer on a running run answers 200, and the steered text reaches the SDK after the turn', async () => {
+    const seen: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(query).mockImplementationOnce(((params: Parameters<typeof query>[0]) =>
+      makeQuery(params as never, async function* (text: string) {
+        seen.push(text);
+        if (text === 'first') {
+          yield assistantText('s', 'working');
+          await gate;
+        }
+        yield assistantText('s', `answer to ${text}`);
+        yield resultMessage('s');
+      })) as typeof query);
+    const runId = await startRun('first');
+    await readEvents(runId, (text) => text.includes('working'));
+
+    const steered = await post(`/v1/runs/${runId}/steer`, { text: 'more' });
+    expect(steered.status).toBe(200);
+    expect(await steered.json()).toMatchObject({ status: 'accepted' });
+
+    release();
+    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
+    expect(seen).toEqual(['first', 'more']);
+    expect(events).toContain('"text":"answer to more"');
+  });
+
+  it('a steer the run ends before sending is reported as steer.dropped before run.cancelled', async () => {
+    const runId = await startRun('slow');
+    await readEvents(runId, (text) => text.includes('working'));
+
+    const steered = await post(`/v1/runs/${runId}/steer`, { text: 'more' });
+    expect(steered.status).toBe(200);
+    await post(`/v1/runs/${runId}/stop`, {});
+
+    const events = await readEvents(runId, (text) => text.includes('event: run.cancelled'));
+    expect(events).toContain('event: steer.dropped\ndata: {"text":"more"}\n\n');
+    expect(events.indexOf('event: steer.dropped')).toBeLessThan(events.indexOf('event: run.cancelled'));
+  });
+
+  it('closing the server interrupts a turn that is still running', async () => {
+    const local = await startServe({ port: 0, env: ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-')) });
+    const response = await fetch(`http://127.0.0.1:${local.port}/v1/runs`, { method: 'POST', headers: AUTH, body: JSON.stringify({ prompt: 'slow' }) });
+    expect(response.status).toBe(202);
+    await waitFor(() => (queryControls.length === 1 ? true : undefined), 'the run query');
+
+    await local.close();
+    expect(queryControls[0].interruptCalls).toBe(1);
+  });
+
+  it('a named session keeps its conversation while a run is open, and a second run gets 409 session_busy', async () => {
+    const slow = await startRun('slow', 'ci');
+    await readEvents(slow, (text) => text.includes('working'));
+
+    const busy = await post('/v1/runs', { prompt: 'Hello', session: 'ci' });
+    expect(busy.status).toBe(409);
+    expect(await busy.json()).toMatchObject({ error: { code: 'session_busy' } });
+
+    await post(`/v1/runs/${slow}/stop`, {});
+    await readEvents(slow, (text) => text.includes('event: run.cancelled'));
+    const next = await startRun('Hello', 'ci');
+    await readEvents(next, (text) => text.includes('event: run.completed'));
+    expect(queryControls).toHaveLength(1);
+    expect(received).toEqual(['slow', 'Hello']);
+  });
+
+  it('drops a finished run and closes an idle named session after the retention time', async () => {
+    const shared = base;
+    const local = await startServe({ port: 0, env: ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-')), retentionMs: 50 });
+    base = `http://127.0.0.1:${local.port}`;
+    try {
+      const first = await startRun('Hello', 'ci');
+      await readEvents(first, (text) => text.includes('event: run.completed'));
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect((await fetch(`${base}/v1/runs/${first}/events`, { headers: AUTH })).status).toBe(404);
+      // The idle named session is closed, so the SDK's prompt stream ends.
+      expect(queryControls[0].inputEnded).toBe(true);
+
+      const second = await startRun('Hello', 'ci');
+      await readEvents(second, (text) => text.includes('event: run.completed'));
+      expect(queryControls).toHaveLength(2);
+    } finally {
+      base = shared;
+      await local.close();
+    }
   });
 
   it('a named session that ended is replaced by a new one on the next run', async () => {

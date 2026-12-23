@@ -68,6 +68,7 @@ describe('session/load (06.4)', () => {
 
     const loaded = await restarted.request('session/load', { sessionId: first.sessionId, cwd, mcpServers: [] });
     expectNoError(loaded);
+    expect(loaded.result.modes.currentModeId).toBe('default');
     expect(queryControls[1].options.resume).toBe(SDK_SESSION);
     await restarted.close();
   });
@@ -80,6 +81,9 @@ describe('session/load (06.4)', () => {
       join(projectDir, `${SDK_SESSION}.jsonl`),
       [
         { type: 'user', message: { role: 'user', content: 'question' } },
+        { type: 'user', isMeta: true, message: { role: 'user', content: 'Caveat: local command output, not typed by the user' } },
+        { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'Read', input: { file_path: 'a.txt' } }] } },
+        { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'file body' }] } },
         { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] } },
       ].map((record) => JSON.stringify(record)).join('\n') + '\n',
     );
@@ -94,10 +98,40 @@ describe('session/load (06.4)', () => {
     const replayed = restarted.updates();
     expect(replayed).toContainEqual({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'question' } });
     expect(replayed).toContainEqual({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'answer' } });
+    expect(replayed).toContainEqual(expect.objectContaining({ sessionUpdate: 'tool_call', toolCallId: 'tu1', title: 'Read' }));
+    expect(replayed).toContainEqual(expect.objectContaining({ sessionUpdate: 'tool_call_update', toolCallId: 'tu1', status: 'completed' }));
+    // A meta record (isMeta) is not typed by the user and is not replayed as a message.
+    expect(JSON.stringify(replayed)).not.toContain('Caveat');
     expect(vi.mocked(query).mock.calls.length).toBe(callsBefore + 1);
     // The saved question was not sent to the SDK again: only the prompt of the first session reached respond.
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(responded).toEqual(['hi']);
+    await restarted.close();
+  });
+
+  it('replays a tool result with is_error as a failed tool call', async () => {
+    const cwd = workdir();
+    const projectDir = join(configDir, 'projects', encodeProjectPath(cwd));
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, `${SDK_SESSION}.jsonl`),
+      [
+        { type: 'user', message: { role: 'user', content: 'run it' } },
+        { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-err', name: 'Bash', input: { command: 'false' } }] } },
+        { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-err', content: 'exit 1', is_error: true }] } },
+        { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-ok', content: 'fine' }] } },
+      ].map((record) => JSON.stringify(record)).join('\n') + '\n',
+    );
+    const first = await startSession(cwd);
+    await first.agent.request('session/prompt', { sessionId: first.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+    await first.agent.close();
+
+    const restarted = new AgentHarness(ENV);
+    await restarted.request('session/load', { sessionId: first.sessionId, cwd, mcpServers: [] });
+
+    const replayed = restarted.updates();
+    expect(replayed).toContainEqual(expect.objectContaining({ sessionUpdate: 'tool_call_update', toolCallId: 'tu-err', status: 'failed' }));
+    expect(replayed).toContainEqual(expect.objectContaining({ sessionUpdate: 'tool_call_update', toolCallId: 'tu-ok', status: 'completed' }));
     await restarted.close();
   });
 
