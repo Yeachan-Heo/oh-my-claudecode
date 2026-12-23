@@ -15,7 +15,7 @@ describe.skipIf(process.platform === 'win32')('executor environment allow-list',
     }
   });
 
-  it('(a2) session mode drops the worker variables, keeps the session variables', () => {
+  it('(a2) session mode drops the worker launch id, keeps the session variables, OMC_STATE_DIR included', () => {
     const input = {
       OMC_WORKER_LAUNCH_ATTEMPT_ID: 'abc-123',
       OMC_STATE_DIR: '/fixture/state',
@@ -28,8 +28,7 @@ describe.skipIf(process.platform === 'win32')('executor environment allow-list',
     const profile = { envPassthrough: { names: ['FIXTURE_SESSION_KEY'], prefixes: [] } };
     const session = executorEnv(input, { session: true, profile });
     expect('OMC_WORKER_LAUNCH_ATTEMPT_ID' in session).toBe(false);
-    expect('OMC_STATE_DIR' in session).toBe(false);
-    for (const name of ['SSH_AUTH_SOCK', 'CLAUDE_CONFIG_DIR', 'XDG_RUNTIME_DIR', 'FIXTURE_SESSION_KEY']) {
+    for (const name of ['SSH_AUTH_SOCK', 'CLAUDE_CONFIG_DIR', 'XDG_RUNTIME_DIR', 'OMC_STATE_DIR', 'FIXTURE_SESSION_KEY']) {
       expect(session[name], `session pass-through lost: ${name}`).toBe(input[name]);
     }
     expect(session.OMC_JEV_LOG_LEVEL).toBe('info');

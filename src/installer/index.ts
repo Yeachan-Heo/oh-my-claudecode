@@ -309,13 +309,15 @@ const OMC_HOOK_FILENAMES = new Set([
  * Shared helpers copied from scripts/lib/ into the standalone hooks/lib directory.
  * state-lock.mjs is not listed: the installer provisions it as a bridge.
  */
-const STANDALONE_HOOK_LIB_FILES = [
+export const STANDALONE_HOOK_LIB_FILES = [
   'atomic-write.mjs',
   'beads-detect.mjs',
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'completion-claim.mjs',
+  'conflict-scan.mjs',
   'config-dir.mjs',
+  'context-text-sanitize.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',
@@ -339,6 +341,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'skill-states.mjs',
   'state-root.mjs',
   'stdin.mjs',
+  'tool-groups.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
   'whats-new-manifest.mjs',

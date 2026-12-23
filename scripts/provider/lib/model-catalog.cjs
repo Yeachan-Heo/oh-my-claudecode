@@ -266,13 +266,16 @@ async function refreshCatalog({ stateDir, url = MODELS_DEV_URL, fetchImpl = fetc
 }
 
 // Starts the refresh in a detached child process that outlives the launcher. Nothing starts unless both
-// switches are on. Returns whether a child was started.
+// switches are on, and not within the interval after a failed attempt. Returns whether a child was started.
 function startCatalogRefresh(env, stateDir) {
   if (!refreshEnabled(env)) return false;
+  const now = Date.now();
+  const failedAt = lastStamp([readJson(attemptFile(stateDir))?.attemptedAt], now);
+  if (failedAt !== undefined && now - failedAt < REFRESH_INTERVAL_MS) return false;
   const child = spawn(process.execPath, [__filename, stateDir], {
     detached: true,
     stdio: 'ignore',
-    env: { PATH: env.PATH, HOME: env.HOME, HTTPS_PROXY: env.HTTPS_PROXY, https_proxy: env.https_proxy, NO_PROXY: env.NO_PROXY, no_proxy: env.no_proxy, NODE_USE_ENV_PROXY: '1', NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS, OMC_PROVIDER_MODEL_CATALOG_URL: refreshUrl(env) },
+    env: { PATH: env.PATH, HOME: env.HOME, HTTPS_PROXY: env.HTTPS_PROXY, https_proxy: env.https_proxy, HTTP_PROXY: env.HTTP_PROXY, http_proxy: env.http_proxy, NO_PROXY: env.NO_PROXY, no_proxy: env.no_proxy, NODE_USE_ENV_PROXY: '1', NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS, OMC_PROVIDER_MODEL_CATALOG_URL: refreshUrl(env) },
   });
   child.on('error', () => {});
   child.unref();

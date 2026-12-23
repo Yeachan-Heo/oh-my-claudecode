@@ -24,6 +24,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'bot-webhook-ui', maxBytes: 4000 },
   { name: 'ccg', maxBytes: 700 },
   { name: 'co-change', maxBytes: 6000 },
+  { name: 'code-wiki', maxBytes: 8000 },
   { name: 'compress-file', maxBytes: 6000 },
   { name: 'connectors', maxBytes: 2048 },
   { name: 'curate-skills', maxBytes: 3000 },

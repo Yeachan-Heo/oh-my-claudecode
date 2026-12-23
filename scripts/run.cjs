@@ -141,7 +141,9 @@ const PROTOCOL_SOURCE_IDLE_MS = 80;
 // post-tool-use-failure.mjs.
 const TRUSTED_WORKER_HOOKS = new Map([
   ['keyword-detector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 8000 }],
-  ['skill-injector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 12000 }],
+  // The media step of skill-injector (OMC_MEDIA_UNDERSTANDING=1) can run for its whole media deadline, so the cap is lifted
+  // to the manifest budget while that switch is on.
+  ['skill-injector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 12000, timeoutCapLiftedBy: 'OMC_MEDIA_UNDERSTANDING' }],
   ['git-guardrails.mjs', { event: 'PreToolUse' }],
   ['pre-tool-enforcer.mjs', { event: 'PreToolUse' }],
   ['post-tool-verifier.mjs', { event: 'PostToolUse' }],
@@ -156,7 +158,9 @@ const TRUSTED_WORKER_HOOKS = new Map([
 
 function resolveTrustedWorkerTimeoutMs(targetPath, manifestHook) {
   const calculatedTimeoutMs = resolveInnerTimeoutMs(manifestHook);
-  const capMs = TRUSTED_WORKER_HOOKS.get(basename(targetPath))?.timeoutCapMs;
+  const trusted = TRUSTED_WORKER_HOOKS.get(basename(targetPath));
+  const lifted = trusted?.timeoutCapLiftedBy !== undefined && process.env[trusted.timeoutCapLiftedBy] === '1';
+  const capMs = lifted ? undefined : trusted?.timeoutCapMs;
   return capMs ? Math.min(calculatedTimeoutMs, capMs) : calculatedTimeoutMs;
 }
 
