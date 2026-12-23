@@ -523,6 +523,9 @@ function wroteByUndo(wikiDir: string, filename: string, undoRequestId: string): 
 function undo(root: string, targetId: string, undoRequestId: string): void {
   const target = readReceipt(root, targetId);
   if (!target) throw new Error(`no receipt for ${targetId}`);
+  // undoneBy is the last write of an undo, after every step. When it names this request, the steps are done and only the
+  // undo's receipt is missing (the caller writes it): a retry returns without running them again.
+  if (target.undoneBy === undoRequestId) return;
   if (target.action === 'undo') throw new Error('an undo cannot be undone');
   if (target.undoneBy) throw new Error(`${targetId} was already undone by ${target.undoneBy}`);
 
