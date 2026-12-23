@@ -82,7 +82,10 @@ describe('config migration apply and rollback', () => {
   });
 
   afterEach(() => {
-    process.env = originalEnv;
+    for (const key of Object.keys(process.env)) {
+      if (!(key in originalEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, originalEnv);
     rmSync(testRoot, { recursive: true, force: true });
   });
 
@@ -169,7 +172,7 @@ describe('config migration apply and rollback', () => {
     expect(Object.keys(readUnifiedMcpRegistry())).toEqual([]);
     const after = readJson(claudeJsonPath);
     expect(after.hostKey).toBe('set-by-host');
-    expect(after.mcpServers).toBeUndefined();
+    expect(after.mcpServers).toEqual({});
   });
 
   it('keeps no secret values in the manifest and writes backups with mode 0600', () => {

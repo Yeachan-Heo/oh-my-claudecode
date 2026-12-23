@@ -13,6 +13,13 @@ export interface TempEntry {
   category: TempCategory;
   trackedAt: string;
   sessionId: string;
+  // The temp folder the file was classified under when tracked; absent on rows written before it was recorded.
+  tmpRoot?: string;
+  dev?: number;
+  birthtimeMs?: number;
+  mtimeMs?: number;
+  // The tag of the call whose PreToolUse marked the row (see markTempRewrite); absent when no call is pending.
+  rewriteTag?: string;
 }
 
 export interface TempTrackedFile {
@@ -25,10 +32,22 @@ export declare function tempCleanupMode(env?: NodeJS.ProcessEnv): 'off' | 'track
 
 export declare function classifyTempFile(
   filePath: string,
-  options?: { tmpRoot?: string; projectDir?: string },
+  options?: { tmpRoot?: string; scratchpadDir?: string; projectDir?: string },
 ): { category: TempCategory; path: string; inode: number; size: number } | null;
 
 export declare function tempPathsOfToolCall(toolName: string, toolInput: unknown, toolResponse: unknown): string[];
+
+export declare function trackToolCallTempFiles(options: {
+  stateDir: string;
+  sessionId: string;
+  toolName: string;
+  toolInput: unknown;
+  toolResponse: unknown;
+  toolUseId?: string;
+  scratchpadDir?: string;
+  projectDir?: string;
+  now?: Date;
+}): void;
 
 export declare function readTempTracked(file: string): TempTrackedFile;
 
@@ -39,6 +58,7 @@ export declare function trackTempFile(options: {
   sessionId: string;
   filePath: string;
   tmpRoot?: string;
+  scratchpadDir?: string;
   projectDir?: string;
   now?: Date;
 }): boolean;
@@ -51,6 +71,15 @@ export declare function sweepTempCleanup(options: {
   now?: Date;
   dryRun?: boolean;
   max?: number;
+  tmpRoot?: string;
 }): { deleted: string[]; candidates: string[] };
 
 export declare function forgetTempPath(options: { stateDir: string; filePath: string }): number;
+
+export declare function markTempRewrite(options: {
+  stateDir: string;
+  sessionId: string;
+  toolName: string;
+  toolInput: unknown;
+  toolUseId?: string;
+}): void;

@@ -39,7 +39,7 @@ Recommend who should review a pull request and, with consent, request exactly on
    - `--identity-map-json`: a JSON object from commit e-mail to GitHub login. Only mapped history authors can be recommended.
    - `--maintainers-json`: `{"routes":[{"path_prefix":"src/","primary":["login"],"fallback":["login"]}]}`. The most specific prefix applies; an empty prefix is the repository-wide fallback.
 
-3. Show the user the candidates with their score and reason codes. Report any `codeowners_pattern_unsupported` diagnostic: that CODEOWNERS line was skipped, so its owners are not in the ranking.
+3. Show the user the candidates with their score and reason codes. Report any `codeowners_pattern_unsupported` diagnostic: that CODEOWNERS line was skipped, so its owners are not in the ranking. Report any `codeowners_owner_unsupported` diagnostic: that owner (a team or an e-mail address) is not in the ranking; the other owners of the line still are.
 4. Preview the request. This makes no write:
 
    ```sh
@@ -55,7 +55,7 @@ Recommend who should review a pull request and, with consent, request exactly on
 
 - `requested_verified`: the reviewer is in the pull request's review requests.
 - `commented_verified`: GitHub refused the request with HTTP 403 or 404, so one comment mentioning the reviewer was posted and is visible.
-- `already_requested`: a person has already been asked or has reviewed, or the reviewer is already mentioned. Nothing was written.
+- `already_requested`: a person has already been asked or has reviewed (a bot review does not count), or a fallback comment this script posted for any reviewer already asks for the review. Nothing was written.
 - `no_candidates`: every ranked candidate was excluded.
 - `request_failed` or `request_unverified`: report the status and stop. Do not retry the write and do not post another comment.
 - `head_mismatch`: the checkout is not the pull request's head. Check out the pull request and run the command again.
