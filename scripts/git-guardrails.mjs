@@ -1965,19 +1965,70 @@ function parameterProgramHit(words) {
   return programParameterHit(words, command);
 }
 
-// The programs a variable can hold, from the values the text assigns to it. The program of a value is its first word, and its name is the last segment of that
-// word's path. A literal name is read as itself: git or gh holds that program (`git`, `/usr/bin/gh`, `gh.exe`), any other literal name holds neither, and so does
-// an empty value (`PY="$VENV/bin/python"` names python, `CXX=g++` names g++). A name that is not literal (a $, a quote, a substitution) may be either, so both are
-// read (`G=$(which git)`).
+// The words a wrapper runs before its program (sudo, env -u X git, command): the index of the first word after the wrappers, their options and (after
+// a wrapper) the assignments of env. 0 when the first word is no wrapper. An option whose value the wrapper table names takes that value too.
+function overlayEnd(words) {
+  let i = 0;
+  let wrapped = false;
+  while (i < words.length) {
+    const name = words[i].split(/[\\/]/).pop();
+    if (wrapped && /^[A-Za-z_]\w*=/.test(words[i])) {
+      i += 1;
+    } else if (Object.hasOwn(GIT_WRAPPERS, name)) {
+      wrapped = true;
+      i += 1;
+      while (i < words.length && words[i].startsWith('-')) i += GIT_WRAPPERS[name].val?.includes(words[i]) ? 2 : 1;
+    } else {
+      break;
+    }
+  }
+  return wrapped ? Math.min(i, words.length) : 0;
+}
+
+// The X of a substitution that finds a program: $(which X), $(command -v X), $(type -p X) and the same in backticks (which also by path), and ${N:-X}.
+// Null for any other text.
+const WHICH_SUBSTITUTION = [
+  /^\$\(\s*(?:[^\s()`]*[\\/])?(?:which|command\s+-v|type\s+-p)\s+([^\s()`]+)\s*\)$/,
+  /^`\s*(?:[^\s()`]*[\\/])?(?:which|command\s+-v|type\s+-p)\s+([^\s()`]+)\s*`$/,
+];
+const DEFAULT_VALUE = /^\$\{[A-Za-z_]\w*:-([^}]*)\}$/;
+function substitutedProgram(text) {
+  for (const pattern of WHICH_SUBSTITUTION) {
+    const match = pattern.exec(text);
+    if (match) return match[1];
+  }
+  const match = DEFAULT_VALUE.exec(text);
+  return match ? match[1] : null;
+}
+
+// The program a value of a variable names, in this order: 'git' or 'gh' when the whole value is one path whose last segment is that program (spaces, / and
+// \ allowed, .exe too); the program behind a wrapper (overlayEnd); the X of a substitution (substitutedProgram); a first word whose last path segment is literal:
+// 'other', unless that segment is git or gh, which is 'unknown' (`G="git -C dir"` is not read as a program). An empty value holds no program: 'other'. Any
+// other value (a $, a quote, a substitution it does not read) is 'unknown'.
+function programName(value) {
+  const text = value.trim();
+  if (text === '') return 'other';
+  const whole = text.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+  if (whole === 'git' || whole === 'gh') return whole;
+  const words = text.split(/\s+/);
+  const end = overlayEnd(words);
+  if (end > 0) return end < words.length ? programName(words.slice(end).join(' ')) : 'other';
+  const substituted = substitutedProgram(text);
+  if (substituted !== null) return programName(substituted);
+  const segment = words[0].split(/[\\/]/).pop();
+  if (!LITERAL_NAME.test(segment)) return 'unknown';
+  const name = segment.toLowerCase().replace(/\.exe$/, '');
+  return name === 'git' || name === 'gh' ? 'unknown' : 'other';
+}
+
+// The programs a variable can hold, from the values the text assigns to it (programName). A value that is unknown may hold either program, so both are read
+// (`G=$(echo git)`); a value that names another program holds neither (`CXX=g++`, `PY="$VENV/bin/python"`).
 function programReadings(values) {
   const readings = new Set();
   for (const value of values) {
-    const first = value.trim().split(/\s+/)[0];
-    if (first === '') continue;
-    const segment = first.split(/[\\/]/).pop();
-    if (!LITERAL_NAME.test(segment)) return new Set(['git', 'gh']);
-    const name = segment.toLowerCase().replace(/\.exe$/, '');
-    if (name === 'git' || name === 'gh') readings.add(name);
+    const name = programName(value);
+    if (name === 'unknown') return new Set(['git', 'gh']);
+    if (name !== 'other') readings.add(name);
   }
   return readings;
 }
