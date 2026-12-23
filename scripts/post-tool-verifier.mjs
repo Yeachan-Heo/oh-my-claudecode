@@ -1972,6 +1972,7 @@ async function main() {
             - 1024,
         )
       : Infinity;
+    const stateRootForCompose = compressMode() ? await resolveOmcStateRoot(directory).catch(() => null) : null;
     const composed = composeToolOutput(
       data,
       combineMessages(
