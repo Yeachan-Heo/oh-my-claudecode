@@ -49,6 +49,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'sandbox': 'sandbox',
   'effect': 'effect',
   'artifact': 'artifact',
+  'custom': 'custom',
+  'document': 'document',
   'tts': 'tts',
 };
 
@@ -76,6 +78,8 @@ const OPT_IN_GROUPS = [
   'sandbox',
   'effect',
   'artifact',
+  'custom',
+  'document',
   'tts',
 ];
 
