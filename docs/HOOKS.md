@@ -213,6 +213,15 @@ Opt-in with `OMC_PLAN_REMINDER=1` (off by default). A plan that `ExitPlanMode` n
 
 Opt-in with `OMC_PROJECT_REGISTERS=1` (off by default). The SessionStart context gets a `<project-registers>` block with up to two lines: `Designs on branch <branch>: N revisions, latest <file>` (the revisions under `<state root>/designs/` whose file name is a revision name and whose frontmatter names the current branch; with `OMC_CONTEXT_TEXT_SANITIZE` on, the branch is cleaned as host text and the file name is written as an identifier) and `Open issues: N (k critical, m high)` (from `<state root>/ISSUES.md`). A line is left out when its register has no entry. The two lines stay within 440 bytes; when they do not, the designs line is dropped. The block is fitted after the advisories and before the workspace layout block, through the shared start budget (`OMC_SESSION_START_CONTEXT_BUDGET`), so it never pushes out the restore or an advisory that fits. The `design-lineage` and `issues` skills write the registers. The block is listed in the text-cleaning section below. The registers belong to the state root, not to one repository: every repository that shares a state root (the repositories of a workspace, or a submodule that uses its superproject's `.omc/`) shares its designs and `ISSUES.md`, and a design matches the branch by name only.
 
+### Repo map at session start (`scripts/lib/repo-map-start.mjs`)
+
+Opt-in with `OMC_REPO_MAP_START=1` (off by default; without it the start context is unchanged). The block is `<repo-map>`: the ranked definitions of the working directory, the same map the `repo_map` tool prints, cut to `OMC_REPO_MAP_START_TOKENS` tokens (default `1024`, at most `4096`; other values fall back to the default). Focus is the files changed in the recent git commits.
+
+- **Source.** The block is read from the cache that `repo_map` writes (`<state root>/state/repo-map/<hash>.json`). No source file is parsed at start. A cached file whose path, mtime or size no longer matches the disk is left out.
+- **Refresh.** A start with the switch on runs one detached child, the refresh bundle `bridge/repo-map-refresh.cjs` (built by `npm run build` from `src/tools/repo-map-refresh.ts`, with `zod` inlined), which calls `repo_map` over the directory, so the next session has the current map. The child stops itself after 2 minutes. It maps only a folder inside a git repository, never the home folder or a filesystem root; its listing stops after 30 seconds or 200000 directory entries. A folder has one refresh at a time (a lock beside the cache file, released when the child ends or after 10 minutes; the child removes only the lock that names its own pid). `@ast-grep/napi` stays external and is resolved the way the bundle's banner resolves it: from the plugin root's `node_modules`, then on `NODE_PATH`, then in the global npm root. Where it resolves nowhere no child starts, the block keeps the cache it has, and the user is told once per plugin location, in the system message, that the refresh is off, with the command that installs the plugin's dependencies.
+- **Cold start.** With no cache the session gets no map block; the first session after the switch is turned on has none.
+- **Budget.** With the switch on the default context budget (`OMC_SESSION_START_CONTEXT_BUDGET`, 6000 characters) grows by the map budget plus 32 characters for the tags, only while the map block is in the context. The context never passes 9800 characters (the limit of one hook's additionalContext is 10000), and the map is cut to the room left, at a whole line. An explicit `OMC_SESSION_START_CONTEXT_BUDGET` is used as it is. The block is kept only whole, after the advisories and before the workspace tree (`OMC_WORKSPACE_TREE`), and it sorts after the project memory and the notepad.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.
@@ -1314,6 +1323,51 @@ The graph runtime (`omc graph`) reads these variables. None of them changes beha
 
 **Signals without the switch.** With `OMC_GRAPH_SIGNAL_CLEANUP` unset, the graph code installs no SIGINT or SIGTERM handler, and a running step is not stopped. The CLI still does not exit on SIGTERM: the LSP client manager (`src/tools/lsp/client.ts`) registers SIGTERM, SIGINT and SIGHUP listeners at startup that stop the language servers and do not exit, so SIGTERM ends neither the run nor its step. The SIGTERM behavior is covered by a test (`command-signal-process.test.ts`, switch off).
 
+## Herdr Status Bridge
+
+`OMC_HERDR_BRIDGE=1` makes OMC report its lifecycle to the Herdr pane that hosts the session: `working`, `blocked` or `idle`. It acts only inside a Herdr pane (`HERDR_ENV=1` with a well-formed `HERDR_PANE_ID`) and only through a Herdr binary named by an absolute `HERDR_BIN_PATH`, or a `HERDR_SOCKET_PATH`. Without the switch the hooks start no bridge process.
+
+With the switch on, the existing hooks report. A hook waits at most 250 ms for its report. Before that wait, two steps run and the wait does not cut them short: the state root lookup (up to three git calls) and the sequence lock, which waits at most 100 ms. A report whose sequence lock is not taken is not sent. By default only a Bash permission prompt is reported as `blocked`; the other prompts need the Notification registration below.
+
+| Event | Script | Reported state |
+|-------|--------|----------------|
+| UserPromptSubmit | `keyword-detector.mjs` | `working` |
+| PostToolUse | `post-tool-verifier.mjs` | `working` |
+| SessionStart | `session-start.mjs` | `idle` on `startup`, `resume` and `clear`; `working` on `compact`. Only in a directory with a workspace anchor (`.omc-workspace` or `.git`): elsewhere the hook writes no bridge state and reports nothing |
+| PermissionRequest | `permission-handler.mjs` | `blocked` for a Bash permission request that the user decides (the registered matcher is `Bash`); a command the handler auto-allows (`gh pr view`, `git status`, ...) reports nothing. Other permission prompts do not report `blocked` unless you register `herdr-report.mjs` on Notification (`permission_prompt`). `blocked` is sent when the prompt opens and no hook reports the answer, so the pane stays `blocked` until the next report (the tool's PostToolUse) |
+| Stop | `persistent-mode.mjs` | `working` when persistent-mode's Stop output blocks the stop, `idle` otherwise. `idle` is also sent when persistent-mode is skipped (`OMC_SKIP_HOOKS` or `DISABLE_OMC`), its input is not JSON, or its safety timeout ends it first. Other Stop hooks (`context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `code-simplifier.mjs`) can block the stop without this report, so the pane then shows `idle` until the next UserPromptSubmit or PostToolUse |
+| SessionEnd | `session-end.mjs` | release the pane when the session ends. Exception: after `/clear` or `/resume` (SessionEnd reason `clear` or `resume`) a running workflow keeps the pane, so it reports `idle` and the next session continues there. The report is sent after the wiki capture intent is sealed and the bootstrap has run, so a slow Herdr call cannot delay them |
+
+**Notification is not registered by default.** `scripts/herdr-report.mjs` reports a Notification (`blocked` for a permission or elicitation prompt, `idle` for an idle prompt). To use it, add this to the user-level `settings.json` (replace `<plugin-root>` with the absolute path of the installed plugin):
+
+```json
+{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input|idle_prompt",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<plugin-root>/scripts/run.cjs\" \"<plugin-root>/scripts/herdr-report.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Each matching notification then starts one extra node process, so add it only if you want that report.
+
+**Team rollup.** While team mode is active, a `working` or `idle` event shows the rollup of the team's workers. Only the teams this session leads are read: a team whose `manifest.json` names another leader session, or whose `phase-state.json` is `completed` or `failed`, is skipped, and so is a worker status written before its team started. Only workers the manifest currently lists (or the config file, when a legacy manifest lists none) count, so a worker removed by a scale-down keeps no vote from its remaining status directory. A blocked worker counts as blocked on the user when its reason contains `user`, `input`, `approval`, `permission`, `decision` or `confirm`. That is free-text matching: worker status has no field that marks a user block. A team worker session (`OMC_TEAM_WORKER` set) does not roll up; its pane shows its own state.
+
+**Authority records.** The bridge keeps one record per pane, `adapters/herdr/authority/<pane>.json`, with the owner process (the Claude Code process, `OMC_SESSION_OWNER_PID` when set). Sessions in different panes of one state root keep their own records. The bridge writes the pane's handoff record under the authority lock before it sends a report, and restores the previous record when the report fails. A report whose authority lock is not taken is skipped, like one whose sequence lock is busy, so a report is never sent while the record still names the previous session. Releasing a pane removes only the record that the same session wrote. An event without a session id (a skipped or non-JSON Stop) keeps the session of the record it finds, so the record stays clearable by its SessionEnd. A SessionStart removes the records whose owner process is gone.
+
+**Legacy state files.** A workflow counts as active when its session-scoped `state/sessions/<session>/<mode>-state.json` is active. A legacy `state/<mode>-state.json` that is not session-scoped counts only if it was written in the last two hours, so a run killed mid-workflow does not keep the pane busy for later sessions.
+
+**`omc adapt` reads the bridge state.** `omc adapt herdr <op>` and `omc adapt openclaw <op>` print read-only evidence about the two targets, with the ops `probe`, `status`, `envelope` and `doctor`; `--json` prints JSON. For herdr they show the gate, the pane environment, the last seq and the authority records (one per pane); `doctor` lists the checks that the bridge needs. The command writes nothing. It is off unless `OMC_ADAPT=1`: without it every op exits with code 2 and a message that names the switch, and nothing is read. Any other target or op also exits with code 2.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_GRAPH_WAITS` | (unset) | `1` enables `human-ask` nodes: a node that waits for a person's answer without blocking its sibling branches. Descriptors with such a node are refused without it. With `omc graph run --suspend-when-blocked`, a run whose only remaining work is an open question exits 22; rerun it with the same run id to resume. A run interrupted before its first committed step is refused on rerun (exit 20). |
