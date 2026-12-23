@@ -69,6 +69,13 @@ if (command === "users" && subcommand === "get") {
 } else if (command === "messages" && subcommand === "get") {
   // Like the CLI: --limit is the page size, and a CLI that caps silently returns fewer events than asked for.
   const limit = Number(flag("--limit"));
+  // refuse-<channel>.txt holds how many of the next calls to that channel are refused, whatever their limit.
+  const refuseFile = ${JSON.stringify(dir)} + "/refuse-" + flag("--channel") + ".txt";
+  const pending = existsSync(refuseFile) ? Number(readFileSync(refuseFile, "utf-8")) : 0;
+  if (pending > 0) {
+    writeFileSync(refuseFile, String(pending - 1));
+    process.exit(1);
+  }
   if (${options.failGet ?? false} || limit > ${options.rejectLimitAbove ?? Infinity}) process.exit(1);
   const file = ${JSON.stringify(dir)} + "/get-" + flag("--channel") + ".json";
   const events = existsSync(file) ? JSON.parse(readFileSync(file, "utf-8")) : [];
@@ -442,7 +449,31 @@ describe("buzz backlog after a restart", () => {
     expect(homeLimits(fake)).toEqual([50, 500]);
   });
 
-  it("retries a refused resume once with the live limit, warns, and reads the channel again on the next sweep", async () => {
+  /** Makes the next `count` `messages get` calls on the home channel fail, whatever their limit. */
+  function refuseNextReads(fake: FakeBuzz, count: number): void {
+    writeFileSync(join(fake.dir, `refuse-${HOME_CHANNEL}.txt`), String(count));
+  }
+
+  it("retries a refused resume on the next sweep with the resume limit, and delivers the whole backlog", async () => {
+    const fake = fakeBuzz();
+    const fakeEnv = env(fake);
+    await runSweeps(fakeEnv, 1, () => {});
+    writeFileSync(join(fake.dir, `get-${HOME_CHANNEL}.json`), JSON.stringify(backlog(120)));
+    refuseNextReads(fake, 1);
+
+    const logs: string[] = [];
+    const resumed = collect();
+    const restarted = await freshBuzz();
+    await runSweeps(fakeEnv, 2, resumed.onMessage, (message) => logs.push(message), restarted.runBuzzInbound);
+
+    // The first run reads with 50; the resume with 500 is refused once, and the next sweep reads with 500 again.
+    expect(homeLimits(fake)).toEqual([50, 500, 500]);
+    expect(resumed.messages).toHaveLength(120);
+    expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home failed"))).toHaveLength(1);
+    expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home returned 120 events"))).toHaveLength(1);
+  }, 30_000);
+
+  it("reads with the live limit after three resumes refused in a row, and resumes again when that read is refused too", async () => {
     const fake = fakeBuzz({ rejectLimitAbove: 50 });
     const fakeEnv = env(fake);
     await runSweeps(fakeEnv, 1, () => {});
@@ -451,14 +482,43 @@ describe("buzz backlog after a restart", () => {
     const logs: string[] = [];
     const resumed = collect();
     const restarted = await freshBuzz();
-    await runSweeps(fakeEnv, 2, resumed.onMessage, (message) => logs.push(message), restarted.runBuzzInbound);
+    await runSweeps(fakeEnv, 4, resumed.onMessage, (message) => logs.push(message), restarted.runBuzzInbound);
 
-    // The first run reads with 50; the resume with 500 is refused, the same read with 50 succeeds, and the next sweep reads with 50.
-    expect(homeLimits(fake)).toEqual([50, 500, 50, 50]);
+    // The first run reads with 50. The resume with 500 is refused three times, then the read with 50 succeeds.
+    expect(homeLimits(fake)).toEqual([50, 500, 500, 500, 50]);
     expect(resumed.messages.map((message) => message.messageId)).toEqual(backlog(120).slice(0, 50).map((event) => event.id));
-    expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home failed"))).toHaveLength(1);
+    expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home failed"))).toHaveLength(3);
+    expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home refused 3 times"))).toHaveLength(1);
     expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home returned 50 events"))).toHaveLength(1);
-  });
+  }, 30_000);
+
+  it("keeps resuming the channel when the read with the live limit is refused too", async () => {
+    const fake = fakeBuzz();
+    const fakeEnv = env(fake);
+    await runSweeps(fakeEnv, 1, () => {});
+    writeFileSync(join(fake.dir, `get-${HOME_CHANNEL}.json`), JSON.stringify(backlog(120)));
+    // Refused: three reads with 500, then the first read with 50.
+    refuseNextReads(fake, 4);
+
+    const logs: string[] = [];
+    const resumed = collect();
+    const restarted = await freshBuzz();
+    await runSweeps(fakeEnv, 5, resumed.onMessage, (message) => logs.push(message), restarted.runBuzzInbound);
+
+    expect(homeLimits(fake)).toEqual([50, 500, 500, 500, 50, 50]);
+    expect(resumed.messages.map((message) => message.messageId)).toEqual(backlog(120).slice(0, 50).map((event) => event.id));
+    expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home failed"))).toHaveLength(4);
+    // The read with 50 is logged on each sweep it is used: after three refusals, and again after the fourth.
+    expect(logs.filter((message) => message.startsWith("WARN: buzz resume of chan-home refused"))).toHaveLength(2);
+    // Every read of the restarted run reaches back from the stored cursor, so the channel was still in its resume.
+    const sinces = readFileSync(fake.log, "utf-8")
+      .split("\n")
+      .filter((line) => line.includes("messages get --channel chan-home"))
+      .map((line) => Number(/--since (\d+)/.exec(line)?.[1]))
+      .slice(1);
+    expect(sinces).toHaveLength(5);
+    expect(new Set(sinces).size).toBe(1);
+  }, 30_000);
 
   it("warns when the CLI returns fewer events than the resume limit but at least the live limit, since the backlog may be cut", async () => {
     const fake = fakeBuzz({ limitCap: 100 });

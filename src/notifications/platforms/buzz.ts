@@ -30,11 +30,14 @@ const DM_REFRESH_EVERY = 5;
 /** Events requested from one `messages get` call. */
 const FETCH_LIMIT = 50;
 /**
- * Events requested from the first `messages get` of a channel after a restart. The CLI is called without pages, so the
- * backlog comes in one call. A failed call is retried once with FETCH_LIMIT; a call that returns FETCH_LIMIT events or more
- * is logged, because the rest of the backlog may not have been fetched.
+ * Events requested from the `messages get` calls that resume a channel after a restart. The CLI is called without pages, so
+ * the backlog comes in one call. A refused call is repeated on the next sweep with the same limit; after
+ * RESUME_REFUSALS_BEFORE_FALLBACK refusals in a row the channel is read with FETCH_LIMIT until a read succeeds. A call that
+ * returns FETCH_LIMIT events or more is logged, because the rest of the backlog may not have been fetched.
  */
 const RESUME_FETCH_LIMIT = 500;
+/** Refused resume reads in a row before a channel is read with FETCH_LIMIT. */
+const RESUME_REFUSALS_BEFORE_FALLBACK = 3;
 /** A CLI call that takes longer is killed. */
 const CLI_TIMEOUT_MS = 30_000;
 const SEEN_LIMIT = 5000;
@@ -400,6 +403,8 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
   const cursors = new Map<string, number>(Object.entries(stored.cursors));
   // A stored cursor reaches back into the window before this start, once: the first fetch of that channel after a restart.
   const resuming = new Set(cursors.keys());
+  // Refused resume reads in a row, per channel; in process memory, so a restart starts the count again.
+  const resumeRefusals = new Map<string, number>();
   const directMessages = new Set<string>();
   const startedAt = Math.floor(Date.now() / 1000);
   const delivery: Delivery = { selfPubkey, seen, cursors, startedAt, statePath, log, onMessage };
@@ -426,20 +431,31 @@ export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void>
       }
       // A stored cursor is resumed one overlap before it, with the resume limit; a live cursor never reaches back before the daemon's start.
       const resumed = resuming.has(channel);
+      const refusals = resumeRefusals.get(channel) ?? 0;
       const since = resumed ? cursor - CURSOR_OVERLAP_S : Math.max(startedAt, cursor - CURSOR_OVERLAP_S);
-      const messagesGet = (limit: number) =>
-        runBuzz(settings, ["messages", "get", "--channel", channel, "--limit", String(limit), "--since", String(since)], env);
-      let result = await messagesGet(resumed ? RESUME_FETCH_LIMIT : FETCH_LIMIT);
-      if (resumed && result.code !== 0) {
-        // The same read is retried once with the live limit; when that fails too, the channel is resumed on the next sweep.
-        log(`WARN: buzz resume of ${channel} failed, retrying with limit ${FETCH_LIMIT}: ${cliFailure(settings, result)}`);
-        result = await messagesGet(FETCH_LIMIT);
+      // A refused resume keeps the channel in `resuming`, so the next sweep reads it again with the resume limit; after enough
+      // refusals in a row, the read uses the live limit.
+      const limit = resumed && refusals < RESUME_REFUSALS_BEFORE_FALLBACK ? RESUME_FETCH_LIMIT : FETCH_LIMIT;
+      if (resumed && limit === FETCH_LIMIT) {
+        log(`WARN: buzz resume of ${channel} refused ${refusals} times in a row, reading ${FETCH_LIMIT} events`);
       }
+      const result = await runBuzz(
+        settings,
+        ["messages", "get", "--channel", channel, "--limit", String(limit), "--since", String(since)],
+        env,
+      );
       if (result.code !== 0) {
-        log(`WARN: buzz messages get failed: ${cliFailure(settings, result)}`);
+        if (resumed) {
+          const failures = refusals + 1;
+          resumeRefusals.set(channel, failures);
+          log(`WARN: buzz resume of ${channel} failed (${failures} in a row): ${cliFailure(settings, result)}`);
+        } else {
+          log(`WARN: buzz messages get failed: ${cliFailure(settings, result)}`);
+        }
         continue;
       }
       resuming.delete(channel);
+      resumeRefusals.delete(channel);
       const events = parseObjects(result.stdout);
       if (resumed && events.length >= FETCH_LIMIT) {
         log(`WARN: buzz resume of ${channel} returned ${events.length} events; the backlog may be cut, the rest is not fetched`);

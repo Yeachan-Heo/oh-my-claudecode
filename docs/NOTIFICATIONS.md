@@ -263,8 +263,9 @@ Behaviour:
 - A channel met for the first time is polled from the daemon's start. Each channel's read position (its cursor and the
   events read in the 60 second overlap before it) is kept in `buzz-state.json`. After a restart, the first poll of a
   channel asks from its stored cursor minus 60 seconds: messages sent while the daemon was down are delivered, and events
-  already read are not. That poll asks for up to 500 events; when the CLI returns 500, the adapter logs a WARN and the rest
-  of the backlog is not fetched. Later polls ask from the channel's last event, with the same 60 second overlap, and never
+  already read are not. That poll asks for up to 500 events. A refused poll is repeated on the next sweep with the same limit; after three
+  refusals in a row, the channel is polled with 50 events, with a WARN, until a poll succeeds. A poll that returns 50
+  events or more logs a WARN, because the rest of the backlog may not be fetched. Later polls ask from the channel's last event, with the same 60 second overlap, and never
   from before the daemon's start. The adapter does not check timestamps itself, so a CLI that ignores `--since` also
   returns older messages.
 - A message is delivered once, by event id.
