@@ -8,7 +8,7 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
-import { keepOutOfGit, projectRootOf } from '../../owner-goals/scripts/lib/store.mjs';
+import { keepFilesOutOfGit, projectRootOf } from '../../owner-goals/scripts/lib/store.mjs';
 import {
   dayHeading,
   estimateTokens,
@@ -185,7 +185,7 @@ async function main(argv) {
   const outDir = resolve(values.out);
   const built = await buildProject({ root, project });
   mkdirSync(outDir, { recursive: true });
-  keepOutOfGit(outDir, ['timeline.md', ...(values.usage ? ['usage.md'] : [])]);
+  keepFilesOutOfGit(outDir, ['timeline.md', ...(values.usage ? ['usage.md'] : [])]);
   const file = join(outDir, 'timeline.md');
   writeFileSync(file, built.text, { mode: 0o600 });
   if (values.usage) writeFileSync(join(outDir, 'usage.md'), renderUsage({ project, sessions: built.sessions }), { mode: 0o600 });

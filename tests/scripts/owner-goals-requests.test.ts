@@ -256,9 +256,8 @@ describe('owner-goals request ledger: progress and titles', () => {
 
     expect(shown.request.id).toBe(id);
     expect(shown.request.sessions).toHaveLength(2);
-    expect(Array.isArray(shown.commits)).toBe(true);
-    expect(shown.evidence).toHaveProperty('verificationLedger');
-    expect(shown.evidence).toHaveProperty('decisionTrails');
+    expect(shown.commits).toEqual([]);
+    expect(shown.evidence).toEqual({ verificationLedger: null, decisionTrails: [] });
   });
 
   it('refuses a focus id that owner-goals.json does not hold and records a known one', () => {
@@ -284,5 +283,284 @@ describe('owner-goals request ledger: progress and titles', () => {
     run(['record-story', '-'], '## Chapter\n\nThe cards shipped.\n');
 
     expect(readFileSync(join(project, '.omc', 'owner-goals', 'story.md'), 'utf-8')).toContain('The cards shipped.');
+  });
+});
+
+describe('owner-goals request ledger: decisions across windows, roots and records', () => {
+  const git = (cwd: string, args: string[]): string =>
+    execFileSync('git', ['-C', cwd, '-c', 'user.name=test', '-c', 'user.email=test@example.com', ...args], { encoding: 'utf-8' });
+
+  // One Claude transcript of one session; each text is a user prompt, a minute apart, starting `daysAgo` days back.
+  function transcriptOf(id: string, cwd: string, daysAgo: number, texts: string[]): void {
+    mkdirSync(join(claudeDir, 'projects', id), { recursive: true });
+    const lines = texts.map((text, index) =>
+      JSON.stringify({
+        type: 'user',
+        timestamp: new Date(Date.now() - daysAgo * DAY + index * 60_000).toISOString(),
+        sessionId: id,
+        cwd,
+        entrypoint: 'cli',
+        origin: { kind: 'human' },
+        isSidechain: false,
+        message: { role: 'user', content: text },
+      }),
+    );
+    writeFileSync(join(claudeDir, 'projects', id, `${id}.jsonl`), `${lines.join('\n')}\n`);
+  }
+
+  it('groups the root with the most undecided sessions, even when a session of another root is older', () => {
+    const repos = setup();
+    transcriptOf('b0', repos.B, 9, ['Oldest prompt in repo B about the pricing page']);
+    transcriptOf('a0', repos.A, 7, ['Another prompt for the request cards in repo A']);
+
+    const batch = JSON.parse(run(['grouping-input', '--days', '14']).stdout) as {
+      root: string;
+      sessions: Array<{ session: string }>;
+      remaining: number;
+    };
+
+    expect(batch.root).toBe(repos.A);
+    expect(batch.sessions.map((item) => item.session)).toEqual(['a0', 's1', 's2']);
+    expect(batch.remaining).toBe(2);
+  });
+
+  it('keeps the window of the last grouping-input as a fixed bound, so apply decides only the sessions that batch listed', () => {
+    setup();
+    run(['grouping-input', '--days', '14']);
+    const file = ledgerPath();
+    const ledger = JSON.parse(readFileSync(file, 'utf-8')) as { grouping: { lower: number } };
+    expect(Math.abs(ledger.grouping.lower - (Date.now() - 14 * DAY))).toBeLessThan(60_000);
+    // The window has moved past s1, which is three days old, since the batch: the stored bound no longer holds it.
+    ledger.grouping.lower = Date.now() - 2 * DAY;
+    writeFileSync(file, JSON.stringify(ledger));
+
+    const refused = run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1'], title: 'Build the request cards' }] }, true);
+
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('is not an undecided session of the window');
+  });
+
+  it('leaves the decided sessions out of the next batch', () => {
+    setup();
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1', 's2'], title: 'Live request cards for My Work' }] });
+
+    const next = JSON.parse(run(['grouping-input', '--days', '14']).stdout) as {
+      sessions: Array<{ session: string }>;
+      remaining: number;
+    };
+
+    expect(next.sessions.map((item) => item.session)).toEqual(['s3']);
+    expect(next.remaining).toBe(0);
+  });
+
+  it('continues a request of the same root and records the decision on the request', () => {
+    setup();
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1'], title: 'Build the request cards' }] });
+    const requestId = firstRequestId();
+
+    run(['apply', '-'], { decisions: [{ decision: 'continue', sessions: ['s2'], requestId }] });
+
+    const ledger = JSON.parse(readFileSync(ledgerPath(), 'utf-8')) as {
+      requests: Array<{ id: string; sessions: Array<{ session: string }> }>;
+      decisions: Record<string, { decision: string; requestId: string | null }>;
+    };
+    expect(ledger.requests.find((item) => item.id === requestId)?.sessions.map((item) => item.session)).toEqual(['s1', 's2']);
+    expect(ledger.decisions.s2).toMatchObject({ decision: 'continue', requestId });
+  });
+
+  it('refuses continue between sessions that have no project root and records nothing', () => {
+    const looseA = join(root, 'loose-a');
+    const looseB = join(root, 'loose-b');
+    mkdirSync(looseA);
+    mkdirSync(looseB);
+    transcriptOf('l1', looseA, 2, ['Loose session one about the request cards']);
+    transcriptOf('l2', looseB, 1, ['Loose session two about the request cards']);
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['l1'], title: 'Loose request cards one' }] });
+    const requestId = firstRequestId();
+    const before = readFileSync(ledgerPath(), 'utf-8');
+
+    const joined = run(['apply', '-'], { decisions: [{ decision: 'continue', sessions: ['l2'], requestId }] }, true);
+
+    expect(joined.status).toBe(1);
+    expect(joined.stderr).toContain('continue needs sessions inside a project root');
+    expect(readFileSync(ledgerPath(), 'utf-8')).toBe(before);
+  });
+
+  it('applies a decision on a session older than the default window that a longer grouping listed', () => {
+    const repos = setup();
+    transcriptOf('old1', repos.A, 40, ['Old request about the export of prompts']);
+
+    const batch = JSON.parse(run(['grouping-input', '--days', '60']).stdout) as { sessions: Array<{ session: string }> };
+    expect(batch.sessions.map((item) => item.session)).toContain('old1');
+
+    expect(run(['apply', '-'], { decisions: [{ decision: 'ignore', sessions: ['old1'], reason: 'Older than the goals' }] }).status).toBe(0);
+  });
+
+  it('lists the existing requests of the chosen root in grouping-input', () => {
+    const repos = setup();
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1'], title: 'Build the request cards' }] });
+    const id = firstRequestId();
+
+    const batch = JSON.parse(run(['grouping-input', '--days', '14']).stdout) as {
+      root: string;
+      requests: Array<{ id: string; title: string; titled: boolean; state: string | null }>;
+    };
+
+    expect(batch.root).toBe(repos.A);
+    expect(batch.requests).toEqual([{ id, title: 'Build the request cards', titled: false, state: null }]);
+  });
+
+  it('keeps the root of a session whose worktree was removed', () => {
+    const repos = setup();
+    transcriptOf('gone', join(repos.A, '.worktrees', 'removed'), 1, ['Prompt from a worktree that was removed later']);
+
+    const batch = JSON.parse(run(['grouping-input', '--days', '14']).stdout) as {
+      sessions: Array<{ session: string; projectRoot: string | null }>;
+    };
+
+    expect(batch.sessions.find((item) => item.session === 'gone')?.projectRoot).toBe(repos.A);
+  });
+
+  it('opens the session with the owner prompt after a /clear command record', () => {
+    const repos = setup();
+    transcriptOf('clr', repos.A, 1, [
+      '<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>',
+      'Build the request cards for My Work',
+    ]);
+
+    const batch = JSON.parse(run(['grouping-input', '--days', '14']).stdout) as { sessions: Array<{ session: string; opening: string }> };
+
+    expect(batch.sessions.find((item) => item.session === 'clr')?.opening).toBe('Build the request cards for My Work');
+  });
+
+  it('leaves out a long prompt an agent wrote that opens as a role assignment, as the export does', () => {
+    const repos = setup();
+    transcriptOf('w1', repos.A, 1, [
+      `You are the reviewer for the request cards. Read the diff of the branch, check each acceptance point against the code, and report the verdict with file and line for every finding. ${'Keep the report short. '.repeat(12)}`,
+    ]);
+
+    const batch = JSON.parse(run(['grouping-input', '--days', '14']).stdout) as { sessions: Array<{ session: string }> };
+
+    expect(batch.sessions.map((item) => item.session)).toEqual(['s1', 's2']);
+  });
+
+  it('refuses --days on apply, which takes the decisions of any grouping window', () => {
+    setup();
+
+    const refused = run(['apply', '-', '--days', '30'], { decisions: [] }, true);
+
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain('--days goes with grouping-input only');
+  });
+
+  it('drops a request from title-input once it has a title', () => {
+    setup();
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1', 's2'], title: 'Live request cards for My Work' }] });
+    const id = firstRequestId();
+    expect(JSON.parse(run(['title-input']).stdout)).toMatchObject({ requests: [{ id }] });
+
+    run(['record-titles', '-'], { titles: [{ request: id, title: 'Live request cards for My Work' }] });
+
+    expect(JSON.parse(run(['title-input']).stdout)).toEqual({ requests: [] });
+  });
+
+  it('keeps the store out of git status after a decision in a fresh repository', () => {
+    const repos = setup();
+
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1'], title: 'Build the request cards' }] }, false, repos.A);
+
+    expect(existsSync(join(repos.A, '.omc', 'owner-goals', 'requests.json'))).toBe(true);
+    expect(git(repos.A, ['status', '--porcelain'])).toBe('');
+  });
+
+  it('reads the commits of every worktree branch and the evidence files written by the producers', async () => {
+    const repos = setup();
+    git(repos.A, ['commit', '-q', '--allow-empty', '-m', 'Start the request cards']);
+    const tree = join(root, 'repo-a-cards');
+    git(repos.A, ['worktree', 'add', '-q', '-b', 'feature/cards', tree]);
+    git(tree, ['commit', '-q', '--allow-empty', '-m', 'Ship the request cards on the branch']);
+    const paths = (await import(pathToFileURL(join(REPO, 'dist', 'lib', 'worktree-paths.js')).href)) as {
+      getOmcRoot: (worktreeRoot?: string) => string;
+      getProjectIdentifier: (worktreeRoot?: string, env?: NodeJS.ProcessEnv) => string;
+    };
+    const ledgerDir = join(paths.getOmcRoot(repos.A), paths.getProjectIdentifier(repos.A), 'state');
+    const trailDir = join(paths.getOmcRoot(repos.A), paths.getProjectIdentifier(repos.A, { ...process.env, OMC_DISABLE_MULTIREPO: '1' }), 'state');
+    mkdirSync(ledgerDir, { recursive: true });
+    mkdirSync(trailDir, { recursive: true });
+    writeFileSync(join(ledgerDir, 'verification-ledger.tsv'), 'ts\tkind\tref\tsha\tverdict\tevidence\tverifier\n2026-12-21T10:00:00Z\ttest\t\t\tpassed\tvitest green on the cards\t\n');
+    writeFileSync(join(trailDir, 'decision-trail-cards.tsv'), 'ts\ttask\tdecision\trejected\tevidence\n2026-12-21T10:01:00Z\tcards\tkeep the cards\tnone\towner asked\n');
+    const treeLedgerDir = join(paths.getOmcRoot(tree), paths.getProjectIdentifier(tree), 'state');
+    mkdirSync(treeLedgerDir, { recursive: true });
+    writeFileSync(join(treeLedgerDir, 'verification-ledger.tsv'), 'ts\tkind\tref\tsha\tverdict\tevidence\tverifier\n2026-12-21T11:00:00Z\ttest\t\t\tpassed\tvitest green in the worktree\t\n');
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1'], title: 'Build the request cards' }] });
+    const id = firstRequestId();
+
+    const shown = JSON.parse(run(['show', id]).stdout) as {
+      commits: string[];
+      evidence: { verificationLedger: Array<{ file: string; lines: string[] | null }> | null; decisionTrails: Array<{ file: string; lines: string[] | null }> };
+    };
+
+    expect(shown.commits.join('\n')).toContain('Ship the request cards on the branch');
+    expect(shown.commits.join('\n')).toContain('Start the request cards');
+    expect(shown.evidence.verificationLedger).toHaveLength(2);
+    expect(JSON.stringify(shown.evidence.verificationLedger)).toContain('vitest green on the cards');
+    expect(JSON.stringify(shown.evidence.verificationLedger)).toContain('vitest green in the worktree');
+    expect(shown.evidence.decisionTrails).toEqual([expect.objectContaining({ file: 'decision-trail-cards.tsv' })]);
+  });
+
+  it('counts only the commits of HEAD and the local branches, not remote-tracking refs', () => {
+    const repos = setup();
+    git(repos.A, ['commit', '-q', '--allow-empty', '-m', 'Start the request cards']);
+    const remote = git(repos.A, ['commit-tree', 'HEAD^{tree}', '-m', 'Remote only work on the cards']).trim();
+    git(repos.A, ['update-ref', 'refs/remotes/origin/cards', remote]);
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1'], title: 'Build the request cards' }] });
+
+    const shown = JSON.parse(run(['show', firstRequestId()]).stdout) as { commits: string[] };
+
+    expect(JSON.stringify(shown.commits)).toContain('Start the request cards');
+    expect(JSON.stringify(shown.commits)).not.toContain('Remote only work on the cards');
+  });
+
+  it('leaves out a long prompt that an agent wrote in a subagent transcript', () => {
+    const repos = setup();
+    const prompt = `Please compare the store with the cached copies and name every file that only one side holds. ${'Keep both copies. '.repeat(8)}`;
+    writeSessions([{ id: 'sub-owner', cwd: repos.A, daysAgo: 3, text: prompt }]);
+    const subagents = join(claudeDir, 'projects', 'sub-owner', 'sub-owner', 'subagents');
+    mkdirSync(subagents, { recursive: true });
+    writeFileSync(
+      join(subagents, 'agent-1.jsonl'),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(Date.now() - 4 * DAY).toISOString(),
+        sessionId: 'sub-owner',
+        cwd: repos.A,
+        isSidechain: true,
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 't-1', name: 'Bash', input: { command: `echo ${prompt}` } }] },
+      }) + '\n',
+    );
+
+    const batch = JSON.parse(run(['grouping-input', '--days', '14']).stdout) as { sessions: Array<{ session: string }> };
+
+    expect(batch.sessions.map((item) => item.session)).not.toContain('sub-owner');
+  });
+
+  it('accepts a decision on a session that grouping-input showed, though an agent wrote its prompt long before', () => {
+    const repos = setup();
+    const prompt = `Please list the cached copies that have no matching file in the store and ask before any deletion. ${'Keep the log. '.repeat(8)}`;
+    mkdirSync(join(claudeDir, 'projects', 'late'), { recursive: true });
+    writeFileSync(
+      join(claudeDir, 'projects', 'late', 'late.jsonl'),
+      [
+        { type: 'user', timestamp: new Date(Date.now() - 5 * DAY).toISOString(), sessionId: 'late', cwd: repos.A, entrypoint: 'cli', origin: { kind: 'human' }, isSidechain: false, message: { role: 'user', content: prompt } },
+        { type: 'assistant', timestamp: new Date(Date.now() - 30 * DAY).toISOString(), sessionId: 'late', cwd: repos.A, isSidechain: false, message: { role: 'assistant', content: [{ type: 'text', text: `Earlier I wrote: ${prompt}` }] } },
+      ].map((record) => JSON.stringify(record)).join('\n') + '\n',
+    );
+
+    const batch = JSON.parse(run(['grouping-input', '--days', '14']).stdout) as { sessions: Array<{ session: string }> };
+    expect(batch.sessions.map((item) => item.session)).toContain('late');
+
+    run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['late'], title: 'Check the cached copies' }] });
+
+    expect(JSON.parse(run(['title-input']).stdout)).toMatchObject({ requests: [expect.objectContaining({ title: 'Check the cached copies' })] });
   });
 });

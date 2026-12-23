@@ -60,6 +60,13 @@ describe('owner-goals skill: frontmatter and layout', () => {
     }
   });
 
+  it('keeps the full run and the run after --since in blocks of their own, so the one cannot stand in for the other', () => {
+    const blocks = [...body.matchAll(/```bash\n([\s\S]*?)```/g)].map((match) => match[1] ?? '');
+
+    expect(blocks.some((block) => block.includes('--map') && block.includes('--carried-before'))).toBe(false);
+    expect(blocks.filter((block) => block.includes('--carried-before'))).toHaveLength(1);
+  });
+
   it('keeps SKILL.md within the size the shim budget allows', () => {
     expect(statSync(join(SKILL_DIR, 'SKILL.md')).size).toBeLessThan(12_000);
     expect(statSync(join(SKILL_DIR, 'references', 'map-prompt.md')).size).toBeLessThan(6_000);

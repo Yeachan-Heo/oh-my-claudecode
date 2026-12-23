@@ -7,7 +7,7 @@ import { join, sep } from 'node:path';
 import { maskSecrets } from '../../../../scripts/lib/jev-mask.mjs';
 import { listTranscripts, readTranscript } from '../../../../scripts/lib/transcript-reader.mjs';
 import { findWorkspaceRoot, repositoryIdentifierOf, resolveOmcStateRoot, workspaceIdentifier } from '../../../../scripts/lib/state-root.mjs';
-import { agentWrittenPrompts, isOwnerTyped, normalizeText, stripMemoryTags, unescapeJsonText } from '../../../owner-goals/scripts/lib/owner-prompts.mjs';
+import { agentWrittenPrompts, isOwnerTyped, normalizeText, ownerTextOf, stripMemoryTags, unescapeJsonText } from '../../../owner-goals/scripts/lib/owner-prompts.mjs';
 import { projectRootOf } from '../../../owner-goals/scripts/lib/store.mjs';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -100,7 +100,7 @@ function transcriptParts(entries) {
     const epoch = Date.parse(entry.ts);
     if (!Number.isFinite(epoch)) continue;
     if (isOwnerTyped(entry)) {
-      const text = stripMemoryTags(entry.text ?? '');
+      const text = ownerTextOf(stripMemoryTags(entry.text ?? '')) ?? '';
       if (text !== '') typed.push({ epoch, text });
     } else if (entry.role === 'assistant' && (entry.kind === 'text' || entry.kind === 'tool_use')) {
       const piece = entry.kind === 'text' ? entry.text ?? '' : unescapeJsonText(entry.input ?? '');
@@ -116,8 +116,8 @@ function transcriptParts(entries) {
 // The sessions of every Claude transcript modified since `since` (epoch ms), oldest first. A session has its root (the project root of
 // its working directory, or the directory itself outside git, or '' without a working directory), its owner prompts (the prompts the
 // owner typed), the last assistant text of the main thread and its usage rows. With `root`, only the transcripts of that project are
-// parsed. A transcript whose working directory is no longer a git checkout (a removed worktree, for example) cannot be placed in a
-// project: it is counted in `stats.unplaced_transcripts`, and it is parsed only without `root`. `stats.transcripts_read` counts the
+// parsed. A transcript whose working directory lies in no git repository (a removed worktree whose folder sat outside one, for example)
+// cannot be placed in a project: it is counted in `stats.unplaced_transcripts`, and it is parsed only without `root`. `stats.transcripts_read` counts the
 // transcripts parsed. Subagent transcripts (`subagents/*.jsonl`) have no owner prompts; their usage rows are sidechain rows. An owner prompt
 // that an agent wrote first is left out by the text of the agent in every transcript read, the subagents' included.
 export async function readSessions({ since = 0, root = null, includeSubagents = false, stats = {} } = {}) {

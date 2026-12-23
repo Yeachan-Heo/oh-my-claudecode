@@ -3,13 +3,17 @@
 // is covered when the prompt of its minute (the `at` of the quote, the header of owner-prompts.md) contains it. Uncovered quotes are
 // dropped; a position left without its quotes is dropped; a write that would leave nothing is refused. An update that brings a new uncovered
 // quote is refused too, and nothing is written. Rules are suggested in rules-suggested.md and never stored elsewhere by this script.
+// With no arguments it prints the project root, and writes nothing.
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, copyFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { normalizeText } from './lib/owner-prompts.mjs';
-import { readJsonIfExists, storeDir, writeAtomic } from './lib/store.mjs';
+import { readJsonIfExists, rootOf, storeDir, writeAtomic } from './lib/store.mjs';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const KINDS = ['focus_areas', 'asks', 'rules'];
 const MAXIMUM_QUOTE_CHARACTERS = 240;
@@ -38,6 +42,8 @@ export function promptBodies(markdown) {
 }
 
 const isCovered = (quote, bodies) => bodies.some((prompt) => prompt.minute === quote.at && prompt.body.includes(collapse(quote.text)));
+// A quote's identity in the stored goals: its minute and its text.
+const quoteKey = (quote) => `${quote.at}\n${quote.text}`;
 
 // Checks the shape of the goals file. Anything malformed is an error; a quote no prompt covers is not, that is checked against the prompts.
 export function readGoals(raw) {
@@ -66,7 +72,8 @@ export function readGoals(raw) {
 }
 
 // Keeps the covered quotes; reports the uncovered ones and the positions left without enough quotes (rules need 2, the others 1).
-export function checkCoverage(goals, bodies) {
+// A quote the stored goals already hold stays covered: the prompt it came from may have left the export window since.
+export function checkCoverage(goals, bodies, stored = new Set()) {
   const kept = {};
   const uncovered = [];
   let droppedPositions = 0;
@@ -75,7 +82,7 @@ export function checkCoverage(goals, bodies) {
     for (const position of goals[kind]) {
       const quotes = [];
       for (const quote of position.quotes) {
-        if (isCovered(quote, bodies)) quotes.push(quote);
+        if (stored.has(quoteKey(quote)) || isCovered(quote, bodies)) quotes.push(quote);
         else uncovered.push(quote);
       }
       if (quotes.length < (kind === 'rules' ? 2 : 1)) {
@@ -88,8 +95,9 @@ export function checkCoverage(goals, bodies) {
   return { kept, uncovered, droppedPositions };
 }
 
-// The stored store merged with this save: positions named again are active with the new quotes; positions the save no longer names are
-// dropped, unless they were active and every quote is older than the carried-before minute. Dismissed rules are removed.
+// The stored store merged with this save: positions named again are active with the new quotes. A position the save does not name keeps its
+// status in an incremental update (carried-before given: the mapper repeats only the new positions), and becomes dropped in a full run.
+// Dismissed rules are removed.
 export function mergeStore(previous, kept, { carriedBefore, dismissed, generatedAt }) {
   const store = { schema: 1, generated_at: generatedAt };
   for (const kind of KINDS) {
@@ -97,8 +105,7 @@ export function mergeStore(previous, kept, { carriedBefore, dismissed, generated
     const positions = kept[kind].map((position) => ({ id: position.id, text: position.text, status: 'active', quotes: position.quotes }));
     for (const old of previous?.[kind] ?? []) {
       if (named.has(old.id)) continue;
-      const carried = Boolean(carriedBefore) && old.status === 'active' && old.quotes.every((quote) => quote.at < carriedBefore);
-      positions.push({ ...old, status: carried ? 'active' : 'dropped' });
+      positions.push({ ...old, status: carriedBefore ? old.status : 'dropped' });
     }
     store[kind] = kind === 'rules' ? positions.filter((rule) => !dismissed.has(rule.id)) : positions;
   }
@@ -118,6 +125,10 @@ function suggestedMarkdown(rules) {
   }
   return `${lines.join('\n')}\n`;
 }
+
+// Dismissed rules are kept with their text: the mapper reads the text to avoid a reworded rule, which gets a new id.
+const dismissedJson = (dismissed) =>
+  `${JSON.stringify([...dismissed].map(([id, text]) => ({ id, text })).sort((a, b) => a.id.localeCompare(b.id)), null, 2)}\n`;
 
 function parseOptions(argv) {
   const { values } = parseArgs({
@@ -149,25 +160,29 @@ export function main(argv, root = process.cwd()) {
   const store = storeDir(root);
   mkdirSync(store, { recursive: true });
   const dismissedFile = join(store, 'dismissed-rules.json');
-  const dismissed = new Set(readJsonIfExists(dismissedFile, []));
+  const storeFile = join(store, 'owner-goals.json');
+  const previous = readJsonIfExists(storeFile, null);
+  const dismissed = new Map(readJsonIfExists(dismissedFile, []).map((rule) => [rule.id, rule.text]));
   const newlyDismissed = values['dismiss-rule'] ?? [];
-  for (const id of newlyDismissed) dismissed.add(id);
+  for (const id of newlyDismissed) {
+    if (dismissed.has(id)) continue;
+    const rule = (previous?.rules ?? []).find((item) => item.id === id);
+    if (!rule) throw new Error(`rule ${id} is not in owner-goals.json; nothing was written`);
+    dismissed.set(id, rule.text);
+  }
 
   if (values.goals === undefined) {
-    writeAtomic(dismissedFile, `${JSON.stringify([...dismissed].sort(), null, 2)}\n`);
-    return { dismissed: [...dismissed].sort() };
+    writeAtomic(dismissedFile, dismissedJson(dismissed));
+    return { dismissed: [...dismissed.keys()].sort() };
   }
 
   const goals = readGoals(JSON.parse(readFileSync(resolve(root, values.goals), 'utf-8')));
   const bodies = promptBodies(readFileSync(resolve(root, values.prompts), 'utf-8'));
-  const storeFile = join(store, 'owner-goals.json');
-  const previous = readJsonIfExists(storeFile, null);
-  const { kept, uncovered, droppedPositions } = checkCoverage(goals, bodies);
+  const stored = new Set(KINDS.flatMap((kind) => (previous?.[kind] ?? []).flatMap((position) => position.quotes.map(quoteKey))));
+  const { kept, uncovered, droppedPositions } = checkCoverage(goals, bodies, stored);
 
-  if (previous) {
-    const stored = new Set(KINDS.flatMap((kind) => previous[kind].flatMap((position) => position.quotes.map((quote) => `${quote.at}\n${quote.text}`))));
-    const fresh = uncovered.find((quote) => !stored.has(`${quote.at}\n${quote.text}`));
-    if (fresh) throw new Error(`the update brings a quote no prompt covers ("${fresh.text.slice(0, 60)}"); nothing was written`);
+  if (previous && uncovered.length > 0) {
+    throw new Error(`the update brings a quote no prompt covers ("${uncovered[0].text.slice(0, 60)}"); nothing was written`);
   }
   if (KINDS.every((kind) => kept[kind].length === 0)) {
     throw new Error('no position keeps a quote that a prompt covers; nothing was written');
@@ -180,7 +195,7 @@ export function main(argv, root = process.cwd()) {
   });
   writeAtomic(storeFile, `${JSON.stringify(merged, null, 2)}\n`);
   writeAtomic(join(store, 'rules-suggested.md'), suggestedMarkdown(merged.rules));
-  if (newlyDismissed.length > 0) writeAtomic(dismissedFile, `${JSON.stringify([...dismissed].sort(), null, 2)}\n`);
+  if (newlyDismissed.length > 0) writeAtomic(dismissedFile, dismissedJson(dismissed));
   const map = values.map === undefined ? null : resolve(root, values.map);
   // The map may already sit in the store (the path the skill names); copying a file onto itself is skipped.
   if (map !== null && map !== join(store, 'owner-map.md')) copyFileSync(map, join(store, 'owner-map.md'));
@@ -192,10 +207,11 @@ export function main(argv, root = process.cwd()) {
   };
 }
 
-const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href;
 if (isMain) {
   try {
-    process.stdout.write(`${JSON.stringify(main(process.argv.slice(2)))}\n`);
+    if (process.argv.length === 2) process.stdout.write(`${rootOf()}\n`);
+    else process.stdout.write(`${JSON.stringify(main(process.argv.slice(2)))}\n`);
   } catch (error) {
     process.stderr.write(`${error.message}\n`);
     process.exitCode = 1;

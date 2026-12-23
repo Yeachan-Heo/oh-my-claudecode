@@ -1,4 +1,4 @@
-export type TranscriptKind = 'user' | 'text' | 'thinking' | 'tool_use' | 'tool_result' | 'image' | 'compaction' | 'meta';
+export type TranscriptKind = 'user' | 'text' | 'thinking' | 'tool_use' | 'tool_result' | 'image' | 'compaction' | 'meta' | 'notification';
 
 export interface TranscriptEntry {
   ts: string | null;
@@ -8,6 +8,10 @@ export interface TranscriptEntry {
   tool: string | null;
   toolUseId: string | null;
   target: string | null;
+  /** The input field `target` comes from; null unless the entry is a tool_use with a target. */
+  targetKey: string | null;
+  /** Set on tool_result entries: the is_error flag of the block. */
+  isError?: boolean;
   input: string | null;
   text: string | null;
   chars: number;

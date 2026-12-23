@@ -1,12 +1,17 @@
 // Tests of skills/content-anatomy/scripts/validate-urls.mjs. DNS is a fake resolver passed in as a
-// parameter; no test performs a real lookup. The command-line cases stop at the usage check or use
-// IP literals and non-https URLs, so they never reach DNS.
+// parameter; no test performs a real lookup. The command-line cases read URLs from stdin and use
+// IP literals, the usage check or non-https URLs, so they never reach DNS.
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { lookup } from 'node:dns/promises';
+import { describe, expect, it, vi } from 'vitest';
 import { validateUrl, validateUrls } from '../../skills/content-anatomy/scripts/validate-urls.mjs';
+
+// Only the default resolver is replaced; the tests that pass resolveHost never reach it.
+vi.mock('node:dns/promises', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:dns/promises')>()), lookup: vi.fn() }));
 
 const SKILL_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'skills', 'content-anatomy');
 const SCRIPT = join(SKILL_DIR, 'scripts', 'validate-urls.mjs');
@@ -25,8 +30,8 @@ const noLookup = async (host: string): Promise<string[]> => {
   throw new Error(`unexpected DNS lookup: ${host}`);
 };
 
-function runCli(args: string[]) {
-  const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
+function runCli(stdin: string) {
+  const r = spawnSync(process.execPath, [SCRIPT], { encoding: 'utf8', input: stdin });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
@@ -118,6 +123,23 @@ describe('content-anatomy URL validation', () => {
     expect(v6).toMatchObject({ ok: false, reason: 'dns-private' });
   });
 
+  it('uses the default resolver for all answers, without network, and rejects a private one', async () => {
+    vi.mocked(lookup).mockResolvedValueOnce([
+      { address: '93.184.216.34', family: 4 },
+      { address: '10.0.0.1', family: 4 },
+    ] as never);
+    const r = await validateUrl('https://example.com/');
+    expect(lookup).toHaveBeenLastCalledWith('example.com', { all: true });
+    expect(r).toMatchObject({ ok: false, reason: 'dns-private', fetch_url: null });
+    vi.mocked(lookup).mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }] as never);
+    expect(await validateUrl('https://example.com/')).toMatchObject({ ok: true, fetch_url: 'https://example.com/' });
+  });
+
+  it('accepts a name whose answers are public IPv4 and public IPv6', async () => {
+    const r = await validateUrl('https://example.com/', { resolveHost: fakeResolver(['93.184.216.34', '2606:4700:4700::1111']).resolveHost });
+    expect(r).toMatchObject({ ok: true, reason: null, fetch_url: 'https://example.com/' });
+  });
+
   it('fails closed when the lookup throws or answers nothing', async () => {
     const failing = await validateUrl('https://example.com/', {
       resolveHost: async () => {
@@ -172,6 +194,33 @@ describe('content-anatomy URL validation', () => {
   });
 });
 
+describe('content-anatomy run directory', () => {
+  it('gives a second run in the same second a failing mkdir and keeps the files of the first run', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'anatomy-run-'));
+    const stub = mkdtempSync(join(tmpdir(), 'anatomy-date-'));
+    try {
+      // A fixed clock makes two runs share one timestamp.
+      writeFileSync(join(stub, 'date'), '#!/bin/sh\necho 2026-12-22-120000\n');
+      chmodSync(join(stub, 'date'), 0o755);
+      const skillText = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf-8');
+      const command = skillText.split('\n').find((line) => line.startsWith('mkdir -p .omc/content-anatomy'));
+      expect(command).toContain('$(date +%F-%H%M%S)');
+      const env = { PATH: `${stub}:${process.env.PATH ?? ''}` };
+      const first = spawnSync('bash', ['-c', command as string], { cwd, encoding: 'utf8', env });
+      expect(first.status).toBe(0);
+      const runDir = join(cwd, first.stdout.trim());
+      writeFileSync(join(runDir, 'content-anatomy.md'), 'first run');
+      const second = spawnSync('bash', ['-c', command as string], { cwd, encoding: 'utf8', env });
+      expect(second.status).not.toBe(0);
+      expect(readFileSync(join(runDir, 'content-anatomy.md'), 'utf-8')).toBe('first run');
+      expect(skillText).not.toContain('<YYYY-MM-DD>');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+      rmSync(stub, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('content-anatomy documents the limit of the DNS check', () => {
   it('says in SKILL.md and in the security frame that the DNS check does not stop DNS rebinding', () => {
     expect(readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf-8')).toMatch(/rebinding/i);
@@ -180,20 +229,56 @@ describe('content-anatomy documents the limit of the DNS check', () => {
 });
 
 describe('content-anatomy URL validation command line', () => {
-  it('exits 1 with no URL and with more than five', () => {
-    expect(runCli([]).status).toBe(1);
-    const six = Array.from({ length: 6 }, (_, i) => `https://93.184.216.${i + 1}/`);
+  it('exits 1 with no URL on stdin and with more than five', () => {
+    expect(runCli('').status).toBe(1);
+    const six = Array.from({ length: 6 }, (_, i) => `https://93.184.216.${i + 1}/`).join('\n');
     const r = runCli(six);
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('give 1 to 5 URLs');
   });
 
-  it('prints one JSON record per URL and exits 0 when the input is valid to read', () => {
-    const r = runCli(['https://93.184.216.34/', 'http://example.com/']);
+  it('prints one JSON record per line of stdin and exits 0', () => {
+    const r = runCli('https://93.184.216.34/\nhttp://example.com/\n');
     expect(r.status).toBe(0);
     expect(JSON.parse(r.stdout)).toEqual([
       { url: 'https://93.184.216.34/', ok: true, reason: null, fetch_url: 'https://93.184.216.34/' },
       { url: 'http://example.com/', ok: false, reason: 'https-only', fetch_url: null },
     ]);
+  });
+
+  it('runs when the script is started through a symbolic link', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'anatomy-link-'));
+    try {
+      const link = join(dir, 'validate-urls.mjs');
+      symlinkSync(SCRIPT, link);
+      const r = spawnSync(process.execPath, [link], { encoding: 'utf8', input: 'https://93.184.216.34/\n' });
+      expect(r.status).toBe(0);
+      expect(JSON.parse(r.stdout)).toEqual([{ url: 'https://93.184.216.34/', ok: true, reason: null, fetch_url: 'https://93.184.216.34/' }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs the documented command on a URL with $(...), quotes, a space and & without executing it', () => {
+    // The URL reaches the validator through the file the skill writes, so the shell only sees the path.
+    const dir = mkdtempSync(join(tmpdir(), 'anatomy-urls-'));
+    try {
+      const marker = join(dir, 'ran');
+      const hostile = `https://93.184.216.34/a$(touch ${marker})"b c&d`;
+      writeFileSync(join(dir, 'urls.txt'), `${hostile}\n`);
+      const skillText = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf-8');
+      const command = skillText.split('\n').find((line) => line.startsWith('for H in '));
+      expect(command).toBeDefined();
+      const shell = (command as string).split('<run>').join(dir);
+      const r = spawnSync('bash', ['-c', shell], {
+        encoding: 'utf8',
+        env: { PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ''}`, CLAUDE_SKILL_DIR: SKILL_DIR },
+      });
+      expect(r.status).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(JSON.parse(r.stdout)).toEqual([{ url: hostile, ok: true, reason: null, fetch_url: new URL(hostile).href }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

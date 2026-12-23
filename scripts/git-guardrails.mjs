@@ -9,9 +9,10 @@
  *   - an active unattended mode (ralph, autopilot, team, ultragoal)
  *     discovered from the mode state files    (dark-run default)
  * OMC_GIT_GUARDRAILS=0 always wins over both. Without either, the hook
- * exits silently. A team worker under OMC_TEAM_PR_FLOW=1 is held to the PR
- * flow whatever OMC_GIT_GUARDRAILS says: it pushes only its own branch and
- * never merges (scripts/lib/pr-flow-guard.mjs).
+ * exits silently. The git commit label is opt-in: an unattended mode does not
+ * block it, only OMC_GIT_GUARDRAILS=1 does. A team worker under
+ * OMC_TEAM_PR_FLOW=1 is held to the PR flow whatever OMC_GIT_GUARDRAILS says:
+ * it pushes only its own branch and never merges (scripts/lib/pr-flow-guard.mjs).
  *
  * Blocked operations (exit code 2, stderr shown to the model):
  *   git push                      - publishing history is not an agent decision
@@ -19,6 +20,8 @@
  *   git clean -f / --force        - destroys untracked files
  *   git branch -D                 - force-deletes a branch
  *   git checkout/restore .        - discards working-tree changes
+ *   git commit --no-verify, -n    - bypasses the pre-commit and commit-msg hooks
+ *                                   (OMC_GIT_GUARDRAILS=1 only)
  *   omc checkpoint rollback --force - restores the tree and removes files made after the checkpoint
  *   omc graph approvals decide --rollback ID --force - the same rollback, after a denial
  *   omc undo                      - resets HEAD (a rollback of the last commit)
@@ -69,6 +72,7 @@ const LABELS = {
   forceDelete: 'git branch -D',
   checkout: 'git checkout . (working-tree discard)',
   restore: 'git restore . (working-tree discard)',
+  commit: 'git commit --no-verify',
   omcRollback: 'omc checkpoint rollback --force',
   omcUndo: 'omc undo',
 };
@@ -134,6 +138,13 @@ const REPLACEMENT_LONG = ['replace', 'rpl', 'er', 'extensionreplace', 'bnr', 'ba
 const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 
 function guardMessage(label, activeMode) {
+  // A commit label is a hook bypass, not a destructive operation: the commit runs without the flag.
+  if (COMMIT_LABELS.has(label)) {
+    return [
+      `Git guardrail: blocked "${label}".`,
+      'You do not have authority to skip the commit hooks. Run the commit without --no-verify or -n: the guard blocks skipping the hooks, not the commit.',
+    ].join('\n');
+  }
   const lines = [
     `Git guardrail: blocked "${label}".`,
     'You do not have authority for this operation - it destroys or publishes state the user owns.',
@@ -826,6 +837,69 @@ function containsForceFlag(options, valueOptions = []) {
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
 const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
 
+// The value options of git commit: the word after one is its value, whatever it looks like (-m "--no-verify" is a message). A letter in a short
+// cluster takes the rest of the word, or the next word when the cluster ends there (-am "msg"). -u and -S take an attached value only, so they end the cluster.
+const COMMIT_VALUE_OPTIONS = new Set([
+  '--message', '--file', '--author', '--date', '--template', '--cleanup', '--reuse-message', '--reedit-message', '--squash', '--fixup', '--trailer',
+  '--pathspec-from-file',
+]);
+const COMMIT_VALUE_LETTERS = 'mFCct';
+// A git commit whose option words do not decode: one of them may be the hook-bypass flag (commitLabel).
+const COMMIT_UNDECODED_LABEL = 'git commit with an ambiguous ANSI-C word to inspect';
+// git commit is checked only when OMC_GIT_GUARDRAILS=1 is set, and that is the only switch that blocks it: without it no commit label is
+// computed, so the search for the first destructive label goes on to the later commands of the line (an unattended mode blocks those).
+// Read once: the hook runs as one process per call.
+const COMMIT_CHECKS = process.env.OMC_GIT_GUARDRAILS === '1';
+// The labels of git commit. A commit is never snapshotted: it discards no work.
+const COMMIT_LABELS = new Set([LABELS.commit, COMMIT_UNDECODED_LABEL]);
+
+// A word of git commit that holds an ANSI-C part which does not decode. The letters before that part are read: -m, -am and --message= take the rest of
+// the word as the message, so the word is not the flag (null). A flag letter read before the part is the flag. Otherwise the word cannot be read.
+function undecodedCommitArg(arg) {
+  const prefix = arg.slice(0, arg.indexOf(UNDECODED));
+  if (prefix === '--message=') return null;
+  if (!/^-[^-]+$/.test(prefix)) return COMMIT_UNDECODED_LABEL;
+  for (let i = 1; i < prefix.length; i += 1) {
+    const letter = prefix[i];
+    if (letter === 'n') return LABELS.commit;
+    // A value letter, -u and -S take the rest of the word as their value: the undecoded part is that value.
+    if (COMMIT_VALUE_LETTERS.includes(letter) || letter === 'u' || letter === 'S') return null;
+  }
+  return COMMIT_UNDECODED_LABEL;
+}
+
+// The hook-bypass flag of git commit among its options (before --): --no-verify, any unambiguous prefix of it from --no-v, or -n, also in a short cluster
+// before a value letter (-an, -nm). -mn is -m with the value n, not the flag. Under xargs the input can add the flag, so any commit is refused.
+function commitLabel(args, xargs) {
+  if (!COMMIT_CHECKS) return null;
+  if (xargs) return LABELS.commit;
+  for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
+    const arg = args[index];
+    // A word that may be an option (it starts with a dash, or with a word whose escapes do not decode) is not known when it does not decode.
+    if (arg.includes(UNDECODED) && (arg.startsWith('-') || arg.startsWith(UNDECODED))) {
+      const label = undecodedCommitArg(arg);
+      if (label) return label;
+      continue;
+    }
+    if (arg.length >= 6 && '--no-verify'.startsWith(arg)) return LABELS.commit;
+    if (COMMIT_VALUE_OPTIONS.has(arg)) {
+      index += 1;
+      continue;
+    }
+    if (!/^-[^-]+$/.test(arg)) continue;
+    for (let i = 0; i < arg.length - 1; i += 1) {
+      const letter = arg[i + 1];
+      if (letter === 'n') return LABELS.commit;
+      if (COMMIT_VALUE_LETTERS.includes(letter)) {
+        if (i + 1 === arg.length - 1) index += 1;
+        break;
+      }
+      if (letter === 'u' || letter === 'S') break;
+    }
+  }
+  return null;
+}
+
 // A simple command's words without its redirections: an operator word (>, 2>, &>) and its target, or an attached target (>/tmp/log). The
 // shell text split of shellCommands keeps them as words, so the push arguments are read without them.
 const REDIRECTION_WORD = /^(?:\d*|&)[<>]/;
@@ -869,6 +943,8 @@ function destructiveLabel(tokens, topLevel = false) {
       ? null
       : LABELS.push;
   }
+
+  if (subcommand === 'commit') return commitLabel(args, xargs);
 
   if (subcommand === 'reset') {
     const options = optionsBeforeSeparator(args);
@@ -962,7 +1038,9 @@ function destructiveCommandLabel(command, cwd) {
         else appendAll(commands, shellCommands(nestedCommand));
       }
       const label = destructiveLabel(tokens, index < topLevel);
-      if (label) {
+      // A commit label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
+      // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
+      if (label && !COMMIT_LABELS.has(label)) {
         return index < topLevel
           ? destructiveTarget(label, tokens, location)
           : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
@@ -1206,8 +1284,9 @@ async function main() {
     const sessionId = typeof data.session_id === 'string' ? data.session_id : undefined;
     activeMode = await activeUnattendedMode(directory, sessionId);
   }
-  // A push is never snapshotted: it publishes history and changes no tree.
-  const snapshot = preserve === 'off' || label === LABELS.push ? null : snapshotTarget(target, directory, label === LABELS.clean);
+  // A push and a commit are never snapshotted: neither discards work (a push publishes history, a commit records the index).
+  const snapshot =
+    preserve === 'off' || label === LABELS.push || COMMIT_LABELS.has(label) ? null : snapshotTarget(target, directory, label === LABELS.clean);
   const incomplete = snapshot !== null && !snapshot.snapshotComplete ? snapshot.incompleteReasons.join(', ') : null;
   if (preserve === 'require' && incomplete !== null) {
     process.stderr.write(

@@ -5,25 +5,39 @@
 // states with percent bands, and length limits on summaries, milestones and preferences. Stored in .omc/owner-goals/requests.json.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { pathToFileURL } from 'node:url';
-import { isOwnerTyped, stripMemoryTags } from './lib/owner-prompts.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { DAY_MS, agentWrittenPrompts, provenanceStartOf, readOwnerTranscripts } from './lib/owner-prompts.mjs';
 import { projectRootOf, readJsonIfExists, storeDir, writeAtomic } from './lib/store.mjs';
-import { listTranscripts, readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
+import { listTranscripts } from '../../../scripts/lib/transcript-reader.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 
 hardenWindowsExeSearch();
 
 const DEFAULT_DAYS = 14;
+// The built worktree helpers that name the OMC state directories of a working tree (src/lib/worktree-paths.ts).
+const DIST_WORKTREE_PATHS = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'dist', 'lib', 'worktree-paths.js')).href;
 const BATCH_SIZE = 20;
 const STATES = ['shipped', 'in-progress', 'stalled', 'abandoned', 'unknown'];
 const DECISIONS = ['continue', 'new', 'ignore'];
 const LIMITS = { summary: 280, narrative: 1200, milestone: 200, milestones: 12, preferences: 10, story: 12_000, title: 120 };
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const sha = (text) => createHash('sha1').update(text).digest('hex');
+// The project root of a session's working directory. A removed worktree is looked up from its nearest existing parent, so a worktree
+// inside its repository keeps that repository's root; null outside git.
+const existingDirOf = (cwd) => {
+  let dir = resolve(cwd);
+  while (!existsSync(dir)) {
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+  return dir;
+};
+const rootOf = (cwd) => (cwd ? projectRootOf(existingDirOf(cwd)) : null);
 
 // Percent bands of the source: 0 not started; 10 to 30 exploring or planning; 40 to 70 building; 80 to 95 in review or awaiting release;
 // 100 shipped only.
@@ -34,31 +48,35 @@ export function percentAllowed(percent) {
 const readLedger = () => readJsonIfExists(join(storeDir(), 'requests.json'), { schema: 1, requests: [], decisions: {} });
 const writeLedger = (ledger) => writeAtomic(join(storeDir(), 'requests.json'), `${JSON.stringify(ledger, null, 2)}\n`);
 
-// The owner's sessions of the window that have at least one owner prompt, each with its opening prompt. Oldest first.
-export async function sessionsOf(days) {
+// The owner's sessions of the window that have at least one owner prompt, each with its opening prompt. Oldest first. The prompts are read and
+// checked as the export reads them: a prompt an agent wrote first is not the owner's, and host or command records give no owner text.
+export async function sessionsOf(lower) {
+  const files = await listTranscripts({ since: provenanceStartOf(lower), codexDir: null, includeSubagents: true });
+  const { prompts, chunks } = await readOwnerTranscripts(files, { lower, upper: Infinity });
+  const written = agentWrittenPrompts(prompts, chunks);
   const sessions = new Map();
-  for (const item of await listTranscripts({ days, codexDir: null })) {
-    const { entries } = await readTranscript(item.file, { dedupeUserPrompts: true });
-    const prompts = entries
-      .filter((entry) => isOwnerTyped(entry) && entry.text)
-      .map((entry) => ({ at: entry.ts ?? '', text: maskSecrets(stripMemoryTags(entry.text)) }))
-      .filter((prompt) => prompt.text)
-      .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
-    if (prompts.length === 0) continue;
-    const session = entries.find((entry) => entry.sessionId)?.sessionId ?? basename(item.file, '.jsonl');
-    const cwd = entries.find((entry) => entry.cwd)?.cwd ?? null;
-    const previous = sessions.get(session);
-    if (previous && Date.parse(previous.firstAt) <= Date.parse(prompts[0].at)) continue;
-    sessions.set(session, { session, cwd, projectRoot: projectRootOf(cwd), firstAt: prompts[0].at, opening: prompts[0].text });
+  // The prompts are sorted oldest first, so the first owner prompt of a session is its opening.
+  for (const prompt of prompts) {
+    if (written.has(prompt) || sessions.has(prompt.session)) continue;
+    sessions.set(prompt.session, {
+      session: prompt.session,
+      cwd: prompt.cwd,
+      projectRoot: rootOf(prompt.cwd),
+      firstAt: new Date(prompt.epoch).toISOString(),
+      opening: maskSecrets(prompt.text),
+    });
   }
-  return [...sessions.values()].sort((a, b) => Date.parse(a.firstAt) - Date.parse(b.firstAt));
+  return [...sessions.values()];
 }
 
 const sessionView = (item) => ({ session: item.session, firstAt: item.firstAt, opening: item.opening.slice(0, 600), cwd: item.cwd, projectRoot: item.projectRoot });
 
 export async function groupingInput(days) {
   const ledger = readLedger();
-  const undecided = (await sessionsOf(days)).filter((item) => !ledger.decisions[item.session]);
+  // apply checks its decisions against this window, so it accepts the sessions this input showed. The bound is absolute: a later apply does not move it.
+  const lower = Date.now() - days * DAY_MS;
+  ledger.grouping = { lower };
+  const undecided = (await sessionsOf(lower)).filter((item) => !ledger.decisions[item.session]);
   const counts = new Map();
   for (const item of undecided) counts.set(item.projectRoot, (counts.get(item.projectRoot) ?? 0) + 1);
   // The root with the most undecided sessions; a tie keeps the root of the earliest session.
@@ -67,7 +85,12 @@ export async function groupingInput(days) {
     : [...counts.keys()].reduce((best, root) => (counts.get(root) > counts.get(best) ? root : best), undecided[0].projectRoot);
   const group = undecided.filter((item) => item.projectRoot === chosen);
   const batch = group.slice(0, BATCH_SIZE);
-  return { root: chosen, sessions: batch.map(sessionView), remaining: undecided.length - batch.length };
+  // Requests of the chosen root, so a later batch can continue one of them instead of opening a duplicate.
+  const requests = chosen === null
+    ? []
+    : ledger.requests.filter((request) => request.root === chosen).map((request) => ({ id: request.id, title: request.title, titled: request.titled, state: request.progress?.state ?? null }));
+  writeLedger(ledger);
+  return { root: chosen, requests, sessions: batch.map(sessionView), remaining: undecided.length - batch.length };
 }
 
 function defaultTitle(opening) {
@@ -76,10 +99,12 @@ function defaultTitle(opening) {
 
 // Checks every decision before anything is written: each session is decided once, a decision never mixes roots, and `continue` joins a
 // request of the same root.
-export async function applyDecisions(input, days) {
+export async function applyDecisions(input) {
   if (!isPlainObject(input) || !Array.isArray(input.decisions)) throw new Error('apply takes {"decisions": [...]}');
   const ledger = readLedger();
-  const known = new Map((await sessionsOf(days)).map((item) => [item.session, item]));
+  // The window of the last grouping-input, or the default window before any.
+  const lower = ledger.grouping?.lower ?? Date.now() - DEFAULT_DAYS * DAY_MS;
+  const known = new Map((await sessionsOf(lower)).map((item) => [item.session, item]));
   const decided = new Set();
   const added = [];
   for (const decision of input.decisions) {
@@ -102,6 +127,7 @@ export async function applyDecisions(input, days) {
     if (decision.decision === 'continue') {
       const request = ledger.requests.find((item) => item.id === decision.requestId);
       if (!request) throw new Error('continue needs the requestId of an existing request');
+      if (root === null) throw new Error('continue needs sessions inside a project root');
       if (request.root !== root) throw new Error('continue cannot join a request of another root');
       request.sessions.push(...decision.sessions.map((session) => ({ session, firstAt: known.get(session).firstAt })));
       for (const session of decision.sessions) ledger.decisions[session] = { decision: 'continue', requestId: request.id, at };
@@ -124,7 +150,8 @@ function tailOf(file, lines = 40) {
 }
 
 function gitLog(root, since) {
-  const result = spawnSync('git', ['-C', root, 'log', `--since=${since}`, '--format=%h %s', '-n', '30'], { encoding: 'utf-8' });
+  // HEAD and the local branches: the commits of every branch checked out in a worktree, not remote-tracking refs or stashes.
+  const result = spawnSync('git', ['-C', root, 'log', 'HEAD', '--branches', `--since=${since}`, '--format=%h %s', '-n', '30'], { encoding: 'utf-8' });
   return result.status === 0 ? result.stdout.split('\n').filter(Boolean) : [];
 }
 
@@ -139,21 +166,38 @@ function pullRequestsOf(root) {
   }
 }
 
-export function show(id) {
+// The state directories of one working tree: the project-scoped OMC state that holds the ledger and the decision trails, and the legacy
+// state directory of the tree. The helpers come from the built module, so the script names the producers' paths without copying the
+// project identifier.
+async function stateDirsOf(tree) {
+  const paths = await import(DIST_WORKTREE_PATHS);
+  const omcRoot = paths.getOmcRoot(tree);
+  const ledgerScope = paths.getProjectIdentifier(tree);
+  const trailScope = paths.getProjectIdentifier(tree, { ...process.env, OMC_DISABLE_MULTIREPO: '1' });
+  return [join(omcRoot, ledgerScope, 'state'), join(omcRoot, trailScope, 'state'), join(omcRoot, 'state')].filter((dir) => existsSync(dir));
+}
+
+// The main checkout of a root and every linked worktree that still exists.
+function worktreesOf(root) {
+  const result = spawnSync('git', ['-C', root, 'worktree', 'list', '--porcelain'], { encoding: 'utf-8' });
+  if (result.status !== 0) return [root];
+  return result.stdout.split('\n').filter((line) => line.startsWith('worktree ')).map((line) => line.slice('worktree '.length)).filter((dir) => existsSync(dir));
+}
+
+export async function show(id) {
   const request = readLedger().requests.find((item) => item.id === id);
   if (!request) throw new Error(`no request with id ${id}`);
   const root = request.root;
   const since = request.sessions.map((item) => item.firstAt).sort()[0] ?? request.createdAt;
-  const stateDir = root ? join(root, '.omc', 'state') : null;
-  const trails = stateDir && existsSync(stateDir)
-    ? readdirSync(stateDir).filter((name) => /^decision-trail-.*\.tsv$/.test(name)).sort().map((name) => ({ file: name, lines: tailOf(join(stateDir, name)) }))
-    : [];
+  const dirs = root ? [...new Set((await Promise.all(worktreesOf(root).map(stateDirsOf))).flat())] : [];
+  const ledgerFiles = dirs.map((dir) => join(dir, 'verification-ledger.tsv')).filter((file) => existsSync(file));
+  const trails = dirs.flatMap((dir) => readdirSync(dir).filter((name) => /^decision-trail-.*\.tsv$/.test(name)).sort().map((name) => ({ file: name, lines: tailOf(join(dir, name)) })));
   return {
     request,
     commits: root ? gitLog(root, since) : [],
     pullRequests: root ? pullRequestsOf(root) : null,
     evidence: {
-      verificationLedger: stateDir ? tailOf(join(stateDir, 'verification-ledger.tsv')) : null,
+      verificationLedger: ledgerFiles.length === 0 ? null : ledgerFiles.map((file) => ({ file, lines: tailOf(file) })),
       decisionTrails: trails,
     },
   };
@@ -235,11 +279,12 @@ const readJsonStdin = () => JSON.parse(readStdin());
 export async function run(argv) {
   const { positionals, values } = parseArgs({ args: argv, allowPositionals: true, strict: true, options: { days: { type: 'string' } } });
   const [command, argument] = positionals;
+  if (values.days !== undefined && command !== 'grouping-input') throw new Error('--days goes with grouping-input only');
   const days = values.days === undefined ? DEFAULT_DAYS : Number(values.days);
   if (!Number.isInteger(days) || days < 1) throw new Error('--days takes a whole number of days, 1 or more');
   switch (command) {
     case 'grouping-input': return groupingInput(days);
-    case 'apply': if (argument !== '-') throw new Error('apply reads its decisions from stdin: apply -'); return applyDecisions(readJsonStdin(), days);
+    case 'apply': if (argument !== '-') throw new Error('apply reads its decisions from stdin: apply -'); return applyDecisions(readJsonStdin());
     case 'show': if (!argument) throw new Error('show takes a request id'); return show(argument);
     case 'title-input': return titleInput();
     case 'record-titles': return groupTitles(readJsonStdin());
@@ -260,7 +305,7 @@ export function titleInput() {
   };
 }
 
-const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href;
 if (isMain) {
   run(process.argv.slice(2)).then(
     (result) => process.stdout.write(`${JSON.stringify(result)}\n`),

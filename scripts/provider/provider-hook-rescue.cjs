@@ -41,9 +41,24 @@ const modelOk = (env) => {
 // ---- classification of a check run (test/build/typecheck/lint without a pipe, &&, || or ;: those mask the exit code) ----
 const CHECK_BINARIES = new Set(['pytest', 'py.test', 'vitest', 'jest', 'mocha', 'tsc', 'tsgo', 'mypy', 'pyright', 'eslint', 'biome', 'ruff', 'pylint', 'rubocop', 'golangci-lint', 'shellcheck']);
 const CHECK_SUBCOMMANDS = new Set(['test', 'tests', 'spec', 'specs', 'build', 'compile', 'typecheck', 'type-check', 'lint', 'check', 'checks', 'verify', 'ci']);
+// the text outside quotes: an operator inside a quoted argument (jest -t "a|b") is literal; an escaped character is literal too; a substitution or an unclosed quote keeps the whole text.
+// A quoted span is left as one placeholder character, so a word after an operator (pytest | "tee") stays visible to the operator checks
+function outsideQuotes(text) {
+  if (/\$\(|`/.test(text)) return text;
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\' && quote !== "'") { if (!quote) out += ' '; i += 1; continue; }
+    if (quote) { if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; out += 'x'; continue; }
+    out += c;
+  }
+  return quote ? text : out;
+}
 function isCheckRun(command) {
   const t = String(command ?? '').trim();
-  if (!t || /&&|\|\||\|\s*\S|[;&]\s*\S|\n/.test(t)) return false; // a pipe or a chain: the exit code is masked, not a clean check run
+  if (!t || /&&|\|\||\|\s*\S|[;&]\s*\S|\n/.test(outsideQuotes(t))) return false; // a pipe or a chain: the exit code is masked, not a clean check run
   const tokens = t.split(/\s+/);
   let i = 0;
   while (i < tokens.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]) || tokens[i] === 'cd')) i += tokens[i] === 'cd' ? 2 : 1; // assignments and cd at the start
@@ -81,6 +96,8 @@ const signature = (command, error) => createHash('sha256').update(`${String(comm
 // ---- progress: a falling number of failures; a rise, no change and "attempt N/M" are no progress ----
 function failureCount(text) {
   const s = String(text ?? '');
+  const fraction = /(\d+)\s*\/\s*(\d+)\s+(?:(?:tests?|specs?)\s+)?(passed|failed|failing|failures?)/i.exec(s); // N/M failed: N failures; N/M passed: M-N (before the patterns, which would read M)
+  if (fraction) return /^passed$/i.test(fraction[3]) ? Number(fraction[2]) - Number(fraction[1]) : Number(fraction[1]);
   const patterns = [/(\d+)\s+(?:test|tests|spec|specs)\s+(failed|failing)/i, /(\d+)\s+(?:failed|failing|failures?)/i, /(\d+)\s+(?:errors?|problems?|assertions?)\b/i, /\battempt\s+(\d+)\s*\/\s*\d+/i, /(\d+)\s*\/\s*\d+\s+(?:passed|failed|tests)/i];
   for (const pattern of patterns) { const m = pattern.exec(s); if (m) return Number(m[1]); }
   return null;
