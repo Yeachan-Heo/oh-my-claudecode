@@ -526,7 +526,7 @@ function extraCommand(name, args) {
     if (!dirs.length && typeof scanCwd === 'string') dirs.push(scanCwd); // without -d the members go to the directory of the session
     // the claim judge claims no directory of an extraction, only the named members below
     if (!activeJudge.namesEntries) for (const value of dirs) { const f = hit(changedIn(value)); if (f) return f; }
-    return takeEach(name, archiveTargets(dirs.map((d) => (d.startsWith('/') || typeof scanCwd !== 'string' ? d : posix.join(scanCwd, d))).filter((d) => d.startsWith('/')).map((d) => posix.normalize(d)), shorts.includes('j') ? (activeJudge.namesEntries ? members.map((m) => posix.basename(m)) : []) : members)); // -j drops the directories of the members; the claim judge names each member by its base name
+    return takeEach(name, archiveTargets(dirs.map((d) => (d.startsWith('/') || typeof scanCwd !== 'string' ? d : posix.join(scanCwd, d))).filter((d) => d.startsWith('/')).map((d) => posix.normalize(d)), shorts.includes('j') ? (activeJudge.namesEntries ? members.map((m) => posix.basename(m)).filter((n) => !/[*?[]/.test(n)) : []) : members)); // -j drops the directories of the members; the claim judge names each member by its base name, and a base name with a pattern names no file
   }
   if (name === 'awk' || name === 'gawk') { // -i inplace, --include=inplace: the gawk extension that rewrites the files
     const { operands, values } = parseGetopt(args, 'fvFeEilW', (n) => ['--file', '--assign', '--field-separator', '--source', '--exec', '--load'].includes(n) || longIs(n, '--include', 5));
@@ -561,9 +561,10 @@ function intoTarget(target, resolved, sources, fromDirOption, keepSlash, replace
   if (replaces || !(fromDirOption || target.endsWith('/') || activeJudge.isDirectory(resolved))) return [resolved]; // -T and ln -n replace the target itself
   const names = [];
   for (const source of sources) {
-    if (typeof source !== 'string' || source === '' || (keepSlash && source.endsWith('/')) || /[*?[]/.test(source)) continue; // a glob names no file either
+    if (typeof source !== 'string' || source === '' || (keepSlash && source.endsWith('/'))) continue;
     const base = posix.basename(source.replace(/\/+$/, ''));
     if (base === '' || base === '.' || base === '..' || base.includes('\u0000')) continue; // an expansion in the name leaves no name to claim
+    if (/[*?[]/.test(base) && !sourceExists(source)) continue; // a glob in the name names no file, unless a file of that literal name exists; a glob in a directory of the path does not matter
     if (sourceIsDirectory(source)) continue; // a directory is copied; no record is made for it
     names.push(posix.join(resolved, base));
   }
@@ -575,6 +576,13 @@ function sourceIsDirectory(source) {
   if (source.includes('\u0000')) return false;
   if (source.startsWith('/')) return activeJudge.isDirectory(source);
   return typeof scanCwd === 'string' && activeJudge.isDirectory(posix.join(scanCwd, source));
+}
+
+// Whether a source names an existing path on disk, resolved as sourceIsDirectory resolves it.
+function sourceExists(source) {
+  if (source.includes('\u0000')) return false;
+  if (source.startsWith('/')) return activeJudge.exists(source);
+  return typeof scanCwd === 'string' && activeJudge.exists(posix.join(scanCwd, source));
 }
 
 // A finding { what, path } when the command `name args` changes a path under /dev; fed: scripts fed to it on stdin.

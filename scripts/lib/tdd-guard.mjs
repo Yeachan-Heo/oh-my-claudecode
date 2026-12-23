@@ -107,6 +107,9 @@ const claimJudge = {
   isDirectory: (path) => {
     try { return statSync(path).isDirectory(); } catch { return false; }
   },
+  exists: (path) => {
+    try { statSync(path); return true; } catch { return false; }
+  },
 };
 
 /** The paths a Bash command claims for the file edit claims, as `{what, path}`; the unread ones are not listed. */

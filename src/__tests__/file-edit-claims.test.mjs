@@ -455,6 +455,36 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(claimCount()).toBe(0);
   });
 
+  it('claims the file a copy writes into a directory when a directory of its source holds brackets, not the name', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    mkdirSync(file('app/posts'), { recursive: true });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp '${file('app/[id]/page.tsx')}' ${file('app/posts')}/` } }))).toBeNull();
+    expect(decisionOf(hook(editOf('a2', 'app/posts/page.tsx')))).toBe('deny');
+  });
+
+  it('claims the file a copy writes into a directory when its source is an existing file whose name holds brackets', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    mkdirSync(file('pages'), { recursive: true });
+    writeFileSync(file('pages/[slug].tsx'), '');
+    mkdirSync(file('backup'), { recursive: true });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp '${file('pages/[slug].tsx')}' ${file('backup')}/` } }))).toBeNull();
+    expect(decisionOf(hook(editOf('a2', 'backup/[slug].tsx')))).toBe('deny');
+  });
+
+  it('claims the file a copy writes into a -t directory that does not exist yet, named after its source', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp -t ${file('fresh')} ${file('a.ts')}` } }))).toBeNull();
+    expect(existsSync(fileClaimPath(stateDir, file('fresh')))).toBe(false);
+    expect(decisionOf(hook(editOf('a2', 'fresh/a.ts')))).toBe('deny');
+  });
+
+  it('claims no file for an unzip -j member whose base name is a pattern, since that name is not one file', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `unzip -j ${file('a.zip')} 'src/*.ts' -d ${file('out')}` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `unzip -j ${file('b.zip')} 'lib/*.ts' -d ${file('out')}` } }))).toBeNull();
+    expect(claimCount()).toBe(0);
+  });
+
   it('claims the base name of a member that unzip -j extracts into a directory', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `unzip -jo ${file('pkg.zip')} src/x.ts -d ${file('out')}` } }))).toBeNull();
