@@ -7,7 +7,7 @@
  */
 
 import { realpathSync, statSync } from 'fs';
-import { basename, join, relative, sep } from 'path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'path';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   ErrorCode,
@@ -43,10 +43,19 @@ export function serverCapabilities(enabled: boolean): ServerCapabilities {
   return enabled ? { tools: {}, resources: {} } : { tools: {} };
 }
 
-/** The newest project transcripts, one per session id, newest first. */
-function projectSessions(projectRoot: string): ProjectSession[] {
+/** The project root, plus the start directory when it lies inside the root: Claude Code keeps a subdirectory's sessions under its own encoded directory. */
+function transcriptRootsOf(projectRoot: string, projectDir?: string): string[] {
+  if (!projectDir) return [projectRoot];
+  const dir = resolve(projectDir);
+  const rel = relative(projectRoot, dir);
+  const inside = rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
+  return inside ? [projectRoot, dir] : [projectRoot];
+}
+
+/** The newest transcripts of the given roots, one per session id, newest first. */
+function projectSessions(projectRoot: string, transcriptRoots: string[]): ProjectSession[] {
   const byId = new Map<string, ProjectSession>();
-  for (const target of buildCurrentProjectTranscriptTargets(projectRoot)) {
+  for (const target of buildCurrentProjectTranscriptTargets(projectRoot, transcriptRoots)) {
     if (target.sourceType !== 'project-transcript' || !target.filePath.endsWith('.jsonl')) continue;
     const id = basename(target.filePath, '.jsonl');
     if (!SESSION_ID.test(id)) continue;
@@ -92,11 +101,15 @@ export function isConfinedTranscript(filePath: string): boolean {
   }
 }
 
-/** Registers the list and read handlers. Call only when `resources` was declared in the capabilities. */
-export function registerSessionResources(server: Server, projectRoot: string): void {
+/**
+ * Registers the list and read handlers. Call only when `resources` was declared in the capabilities.
+ * `projectDir` is the directory Claude Code was started in (CLAUDE_PROJECT_DIR); its sessions are listed too when it is inside `projectRoot`.
+ */
+export function registerSessionResources(server: Server, projectRoot: string, projectDir?: string): void {
+  const transcriptRoots = transcriptRootsOf(projectRoot, projectDir);
   server.setRequestHandler(ListResourcesRequestSchema, async () => {
     const resources: { uri: string; name: string; mimeType: string }[] = [];
-    for (const session of projectSessions(projectRoot).slice(0, LIST_LIMIT)) {
+    for (const session of projectSessions(projectRoot, transcriptRoots).slice(0, LIST_LIMIT)) {
       resources.push({
         uri: `${URI_PREFIX}${session.id}`,
         name: (await sessionName(session.filePath)) ?? session.id,
@@ -112,7 +125,7 @@ export function registerSessionResources(server: Server, projectRoot: string): v
     if (!SESSION_ID.test(id)) {
       throw new McpError(ErrorCode.InvalidParams, `Not a session resource URI: ${uri}`);
     }
-    const session = projectSessions(projectRoot).find((candidate) => candidate.id === id);
+    const session = projectSessions(projectRoot, transcriptRoots).find((candidate) => candidate.id === id);
     if (!session || !isConfinedTranscript(session.filePath)) {
       throw new McpError(ErrorCode.InvalidParams, `Session not found in this project: ${id}`);
     }

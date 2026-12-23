@@ -2573,7 +2573,7 @@ async function main() {
     await recordPromptShape(data);
     finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
-    const prompt = extractPrompt(input);
+    let prompt = extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
@@ -2605,7 +2605,11 @@ async function main() {
       }));
       return;
     }
-    if (recordSwitch.command === 'no-recall') attachNoRecallNote();
+    if (recordSwitch.command === 'no-recall') {
+      attachNoRecallNote();
+      // The rest of the prompt is what the detectors read, so its own prefixes (quick:, force:, !, /ralplan) count from its start.
+      prompt = recordSwitch.rest;
+    }
 
     // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
     // This covers both the hasActionableKeyword() call sites AND alternative
