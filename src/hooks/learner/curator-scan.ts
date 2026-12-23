@@ -45,7 +45,7 @@ export function runSkillCuratorAtSessionStart(now: number, sessionId?: string): 
     const schedule = readSchedule();
     const trackingStartedAt = schedule.trackingStartedAt;
     if (trackingStartedAt === null || isObservationGap(schedule, now)) {
-      writeSchedule({ ...schedule, sessionStartAt: now, trackingStartedAt: now });
+      writeSchedule({ ...schedule, sessionStartAt: now, trackingStartedAt: now, activityWhileDisabledAt: null });
       return null;
     }
     writeSchedule({ ...schedule, sessionStartAt: now });
