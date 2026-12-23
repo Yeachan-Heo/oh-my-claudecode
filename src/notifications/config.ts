@@ -1054,6 +1054,8 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     } catch (error) {
       console.warn(`[notifications] Chat routes disabled: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
   // Rooms are read only while OMC_ROOM_EVENTS=1; without the switch every route keeps its own visible replies.
   const listened = getReplyListenerPlatformConfig(notifConfig);
   const rooms =
@@ -1063,7 +1065,6 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
           slackChannelId: listened.slackChannelId,
         })
       : [];
-  }
 
   // The X adapter is read on its own: an invalid reply.x turns only X off and logs why, as invalid routes do.
   let x: ReturnType<typeof parseXReplyConfig> = undefined;
