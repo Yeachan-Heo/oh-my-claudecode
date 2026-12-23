@@ -2036,7 +2036,7 @@ export function deliveryTargets(command, cwd) {
     const read = parsedDeliveryStages(command);
     const unreadStages = new Set();
     for (const stage of ['push', 'merge']) {
-      const known = found.filter((target) => target.stage === stage).length;
+      const known = found.filter((target) => target.stage === stage && !target.alias).length;
       if (read.filter((s) => s === stage).length !== known) unreadStages.add(stage);
     }
     for (const marker of read) {
