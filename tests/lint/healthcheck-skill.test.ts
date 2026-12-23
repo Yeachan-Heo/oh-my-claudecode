@@ -183,11 +183,13 @@ describe('healthcheck skill', () => {
     expect(hardening).toContain('Docker-published ports bypass ufw');
   });
 
-  it('rolls a closed port back to its saved rules, and keeps the access conditions of items 6 to 8', () => {
+  it('rolls a closed port back to its saved rules, and keeps the access warnings and conditions of items 6 to 8', () => {
     const hardening = readText(join(SKILL_DIR, 'hardening.md'));
     const access = readText(join(SKILL_DIR, 'hardening-access.md'));
     expect(hardening).toContain("re-add the port's saved rules (`allow`/`limit`, with `from`/`on`).");
+    expect(access).toContain('These can cut access.');
     expect(access).toContain('Run item 5 in `hardening.md` before item 6.');
+    expect(access).toContain('`Disable-BitLocker`, after item 5.');
     expect(access).toContain('keep the session open until a new key login works.');
     expect(access).toContain('with no firewalld or nftables rules.');
     expect(access).toContain('--header <file on another disk> <device>');
