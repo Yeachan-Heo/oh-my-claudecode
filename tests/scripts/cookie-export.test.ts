@@ -89,6 +89,19 @@ function spyFs(): SpyFs {
   return { calls, fs };
 }
 
+// A file system whose listing of /mnt is given (an Error stands for a failed listing); other paths are read for real.
+function mountedFs(listings: Record<string, string[] | Error>) {
+  return {
+    existsSync: nodeFs.existsSync,
+    readdirSync: (path: string) => {
+      const listing = listings[path];
+      if (listing === undefined) throw Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' });
+      if (listing instanceof Error) throw listing;
+      return listing;
+    },
+  };
+}
+
 function refusalCode(fn: () => unknown): string | undefined {
   try {
     fn();
@@ -242,6 +255,38 @@ describe('cookie export from a dedicated browser profile', () => {
     makeFirefoxProfile(winLive, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
     expect(refusalCode(() => readCookies({ browser: 'firefox', profileDir: macLive, domain: 'ex.com', env, platform: 'darwin' }))).toBe('live_profile');
     expect(refusalCode(() => readCookies({ browser: 'firefox', profileDir: winLive, domain: 'ex.com', env: winEnv, platform: 'win32' }))).toBe('live_profile');
+  });
+
+  it('refuses a live Firefox profile of a Windows user under /mnt/<drive>/Users, whatever the case of the path', () => {
+    const mounted = mountedFs({ '/mnt': ['c', 'wslg'], '/mnt/c/Users': ['alice'] });
+    for (const profileDir of [
+      '/mnt/c/Users/alice/AppData/Roaming/Mozilla/Firefox/abc.default',
+      '/mnt/C/USERS/Alice/appdata/roaming/mozilla/firefox/abc.default',
+    ]) {
+      expect(refusalCode(() => readCookies({ browser: 'firefox', profileDir, domain: 'ex.com', env, fs: mounted })), profileDir).toBe('live_profile');
+    }
+    // Not a Firefox profile root of that user: not live, so the export goes on and finds no database.
+    expect(refusalCode(() => readCookies({ browser: 'firefox', profileDir: '/mnt/c/Users/alice/Documents/abc', domain: 'ex.com', env, fs: mounted }))).toBe('no_database');
+  });
+
+  it('refuses every export while /mnt/<drive>/Users cannot be listed, since a live Windows profile cannot be ruled out', () => {
+    const denied = mountedFs({ '/mnt': ['c'], '/mnt/c/Users': Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }) });
+    const profile = join(root, 'profiles', 'ff-unknown');
+    makeFirefoxProfile(profile, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    for (const profileDir of [profile, '/mnt/c/Users/alice/AppData/Roaming/Mozilla/Firefox/abc.default']) {
+      expect(refusalCode(() => readCookies({ browser: 'firefox', profileDir, domain: 'ex.com', env, fs: denied })), profileDir).toBe('live_profile_unknown');
+    }
+    expect(() => readCookies({ browser: 'firefox', profileDir: profile, domain: 'ex.com', env, fs: denied })).toThrow('cannot list /mnt/c/Users');
+  });
+
+  it('exports a profile normally on a host without /mnt, and a live profile of the user is refused before /mnt is listed', () => {
+    const profile = join(root, 'profiles', 'ff-no-mnt');
+    makeFirefoxProfile(profile, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    expect(readCookies({ browser: 'firefox', profileDir: profile, domain: 'ex.com', env, fs: mountedFs({}) })).toEqual([expect.objectContaining({ name: 'sid' })]);
+    const denied = mountedFs({ '/mnt': Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }) });
+    const live = join(home, '.mozilla', 'firefox', 'abc.default');
+    makeFirefoxProfile(live, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    expect(refusalCode(() => readCookies({ browser: 'firefox', profileDir: live, domain: 'ex.com', env, fs: denied }))).toBe('live_profile');
   });
 
   it('refuses every export without OMC_COOKIE_EXPORT=1 and reads nothing', () => {

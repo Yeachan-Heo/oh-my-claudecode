@@ -23,12 +23,14 @@
  * the plaintext starts with the SHA-256 of the host key, which is checked and removed. A value that does not decrypt to printable ASCII is refused, not guessed.
  * The live-profile guard covers the common locations of Firefox on Linux, macOS and Windows, and of the Chromium family
  * on Linux (beta, dev, nightly, snap and Flatpak builds included; the list is in liveRoots), after resolving links; a profile
- * elsewhere is not checked. Firefox also keeps its profiles under $XDG_CONFIG_HOME/mozilla/firefox from version 147.
+ * elsewhere is not checked. Under WSL the Firefox profiles of each Windows user, /mnt/<drive>/Users/<user>/AppData/Roaming/Mozilla/Firefox,
+ * are checked too; when /mnt cannot be listed the export is refused (live_profile_unknown). Windows Chromium profiles under /mnt are not checked.
+ * Firefox also keeps its profiles under $XDG_CONFIG_HOME/mozilla/firefox from version 147.
  * Exit codes: 0 written, 2 usage error, 3 refused, 1 other failure.
  */
 import { spawnSync } from 'node:child_process';
 import { createDecipheriv, createHash, pbkdf2Sync, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -77,12 +79,13 @@ const EXIT_CODES = {
   invalid_profile: 2,
   disabled: 3,
   live_profile: 3,
+  live_profile_unknown: 3,
   unsupported_encryption: 3,
   unsupported_platform: 3,
   keyring_unavailable: 3,
   inside_repository: 3,
 };
-const DEFAULT_FS = { existsSync, mkdirSync, writeFileSync, chmodSync, renameSync, rmSync };
+const DEFAULT_FS = { existsSync, mkdirSync, readdirSync, writeFileSync, chmodSync, renameSync, rmSync };
 const DEFAULT_CRYPTO = { createDecipheriv, pbkdf2Sync, createHash };
 
 export class CookieExportError extends Error {
@@ -134,6 +137,30 @@ function liveRoots(env) {
   ];
 }
 
+// WSL reaches the Windows drives under /mnt. The Firefox profiles of each Windows user are live for that user, so their roots
+// are listed when the static roots do not match; the profile itself is not read.
+function windowsFirefoxRoots(fs) {
+  return listDirectory(fs, '/mnt')
+    .filter((drive) => /^[a-z]$/i.test(drive))
+    .flatMap((drive) => listDirectory(fs, join('/mnt', drive, 'Users')).map((user) => join('/mnt', drive, 'Users', user, 'AppData', 'Roaming', 'Mozilla', 'Firefox')));
+}
+
+// The names in `dir`. A missing directory is not a Windows drive. Any other error leaves the live profiles unknown, so the
+// export is refused rather than run.
+function listDirectory(fs, dir) {
+  try {
+    return fs.readdirSync(dir);
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return [];
+    throw new CookieExportError('live_profile_unknown', `cannot list ${dir}, so a live Firefox profile of a Windows user cannot be ruled out (${error.code ?? error.message})`);
+  }
+}
+
+// Windows paths are case-insensitive, and so are the drives under /mnt.
+function comparablePath(path) {
+  return path.startsWith('/mnt/') ? path.toLowerCase() : path;
+}
+
 // Links and case are resolved where the path exists; a missing path is compared as written.
 function realPath(path) {
   try {
@@ -157,12 +184,13 @@ function realPathOfNearest(path) {
   }
 }
 
-function isLiveProfile(profileDir, env) {
-  const target = realPath(profileDir);
-  return liveRoots(env).some((root) => {
-    const live = realPath(root);
+function isLiveProfile(profileDir, env, fs) {
+  const target = comparablePath(realPath(profileDir));
+  const isUnder = (root) => {
+    const live = comparablePath(realPath(root));
     return target === live || target.startsWith(live + sep);
-  });
+  };
+  return liveRoots(env).some(isUnder) || windowsFirefoxRoots(fs).some(isUnder);
 }
 
 // better-sqlite3 is native and a plugin install may have no node_modules: it is loaded only when a database is read.
@@ -395,7 +423,7 @@ export function readCookies({
   if (browser !== 'firefox' && browser !== 'chromium') throw new CookieExportError('invalid_browser', 'browser must be firefox or chromium');
   const name = normalizeDomain(domain);
   if (typeof profileDir !== 'string' || profileDir === '') throw new CookieExportError('invalid_profile', '--profile is required');
-  if (isLiveProfile(profileDir, env)) {
+  if (isLiveProfile(profileDir, env, fs)) {
     throw new CookieExportError(
       'live_profile',
       'the profile is a live browser profile of this user; use a dedicated automation profile, or attach to the running browser over CDP (browser.profiles mode "attach")',
