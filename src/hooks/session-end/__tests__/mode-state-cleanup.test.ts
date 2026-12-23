@@ -63,6 +63,7 @@ describe('processSessionEnd mode state cleanup (issue #1427)', () => {
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;
     vi.clearAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('removes active session-scoped mode state for the ending session', async () => {
@@ -255,6 +256,7 @@ describe('processSessionEnd mode state cleanup (issue #1427)', () => {
   });
 
   it('removes the mission state file of the ending session and keeps the one of another session', async () => {
+    vi.stubEnv('OMC_ATTENTION', '1');
     const endingSessionId = 'pid-session-file-ending';
     const otherSessionId = 'pid-session-file-other';
     const endingPath = resolveSessionStatePaths('mission-state', endingSessionId, tmpDir).sessionScoped;
@@ -275,5 +277,24 @@ describe('processSessionEnd mode state cleanup (issue #1427)', () => {
 
     expect(fs.existsSync(endingPath)).toBe(false);
     expect(fs.existsSync(otherPath)).toBe(true);
+  });
+
+  it('keeps the mission state file of the ending session without OMC_ATTENTION=1', async () => {
+    vi.stubEnv('OMC_ATTENTION', '0');
+    const endingSessionId = 'pid-session-file-kept';
+    const endingPath = resolveSessionStatePaths('mission-state', endingSessionId, tmpDir).sessionScoped;
+    fs.mkdirSync(path.dirname(endingPath), { recursive: true });
+    fs.writeFileSync(endingPath, JSON.stringify({ updatedAt: new Date().toISOString(), missions: [] }), 'utf-8');
+
+    await processSessionEnd({
+      session_id: endingSessionId,
+      transcript_path: transcriptPath,
+      cwd: tmpDir,
+      permission_mode: 'default',
+      hook_event_name: 'SessionEnd',
+      reason: 'clear',
+    });
+
+    expect(fs.existsSync(endingPath)).toBe(true);
   });
 });

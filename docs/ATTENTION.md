@@ -6,7 +6,7 @@
 
 - Host sessions come from `claude agents --json --all`. A session is listed while its `status` is `waiting` or its `state` is `blocked`.
 - OMC items come from the current directory: ultragoal goals in `review_blocked` or `failed`, and blocked missions.
-- A blocked mission is listed while the host lists its session. A session that has ended drops out of the queue: its own `mission-state.json` is removed at its SessionEnd. While the host does not answer, the blocked missions of the current directory stay listed, with a note that the liveness of their session was not checked; the output names the host status.
+- A blocked mission is listed while the host lists its session. A session that has ended drops out of the queue: its own `mission-state.json` is removed at its SessionEnd only with `OMC_ATTENTION=1`; without the switch the file stays, and its missions stay in `omc mission-board`. While the host does not answer, the blocked missions of the current directory stay listed, with a note that the liveness of their session was not checked; the output names the host status.
 - `--all` keeps the host sessions of every directory. OMC items stay those of the current directory.
 - Sorted by severity (high, medium, low), then by start time.
 

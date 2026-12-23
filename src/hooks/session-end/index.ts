@@ -1038,7 +1038,8 @@ export async function runForegroundSessionEndCleanup(directory: string, sessionI
   const removed = cleanupTransientState(directory, sessionId);
   cleanupModeStates(directory, sessionId);
   cleanupMissionState(directory, sessionId);
-  cleanupSessionMissionState(directory, sessionId);
+  // Only with OMC_ATTENTION=1: without it an ended session would drop out of omc mission-board at once.
+  if (process.env.OMC_ATTENTION === '1') cleanupSessionMissionState(directory, sessionId);
   cleanupSessionStartedMarker(directory, sessionId);
   const outcome: Record<string, unknown> = { removedTransientFiles: removed, completedAt: new Date().toISOString() };
   // Only mode clean adds the key: with the switch off the outcome keeps the shape it had before temp tracking.

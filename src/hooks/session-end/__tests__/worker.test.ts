@@ -591,6 +591,12 @@ describe('SessionEnd durable worker', () => {
 
       expect(env.UNRELATED_VAR).toBeUndefined();
     });
+
+    it('passes OMC_ATTENTION to the detached worker, which runs the foreground cleanup', () => {
+      vi.stubEnv('OMC_ATTENTION', '1');
+
+      expect(workerEnvironment().OMC_ATTENTION).toBe('1');
+    });
   });
 
 });
