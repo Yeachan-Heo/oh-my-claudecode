@@ -58,11 +58,15 @@ const reaches = (path, entry) => entry.path === path || entry.path.startsWith(pr
 const compilePattern = (source) => { try { return new RegExp(source); } catch { return new RegExp(ESCAPE_RE(source)); } };
 // The config directories a guard protects: the default ~/.claude always, and the directory each of CLAUDE_CONFIG_DIR and OMC_CLAUDE_CONFIG_DIR names
 // when it is set (a child whose scrubbed environment has only OMC_CLAUDE_CONFIG_DIR loads that one). A named value resolves as configDirOf resolves it
-// (the rule of scripts/lib/config-dir.mjs), so ~ is the home directory.
+// (the rule of scripts/lib/config-dir.mjs), so ~ is the home directory; the value as written is kept too when it differs.
 function protectedConfigDirs(env, home) {
   const named = ['CLAUDE_CONFIG_DIR', 'OMC_CLAUDE_CONFIG_DIR']
     .filter((key) => (env[key] ?? '').trim() !== '')
-    .map((key) => configDirOf({ [key]: env[key] }, home));
+    .flatMap((key) => {
+      const expanded = configDirOf({ [key]: env[key] }, home);
+      const raw = resolve(env[key]);
+      return raw === expanded ? [expanded] : [expanded, raw];
+    });
   return [join(home, '.claude'), ...named];
 }
 // Scope: a provider session (OMC_PROVIDER) applies every rule of the executor; an account session (OMC_ACCOUNT_POOL, no OMC_PROVIDER) reads

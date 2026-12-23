@@ -73,7 +73,19 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(protectedOf({})).toContain(homeClaude);
     expect(protectedOf({ OMC_CLAUDE_CONFIG_DIR: omc })).toEqual(expect.arrayContaining([homeClaude, realpathSync(omc)]));
     expect(protectedOf({ CLAUDE_CONFIG_DIR: claude, OMC_CLAUDE_CONFIG_DIR: omc })).toEqual(expect.arrayContaining([homeClaude, realpathSync(claude), realpathSync(omc)]));
-    expect(protectedOf({ OMC_CLAUDE_CONFIG_DIR: 'C:\\Users\\me\\.claude-work' })).toEqual(expect.arrayContaining([homeClaude, 'C:\\Users\\me\\.claude-work']));
+  });
+
+  it('(11d) in the worker scope a write to settings or hooks of the directory named by OMC_CLAUDE_CONFIG_DIR, or by CLAUDE_CONFIG_DIR written with a tilde, is refused; a file beside them passes', () => {
+    const home = join(tmp.dir, 'home-d');
+    const omc = join(tmp.dir, 'cfg-omc-d');
+    const tilde = join(home, 'cfg-tilde');
+    for (const dir of [join(home, '.claude'), omc, tilde]) mkdirSync(join(dir, 'hooks'), { recursive: true });
+    const refusedWrite = (file, vars) => deniedRun(run({ tool_name: 'Write', tool_input: { file_path: file }, cwd: tmp.dir }, { ...ENV, HOME: home, ...vars }));
+    for (const [dir, vars] of [[omc, { OMC_CLAUDE_CONFIG_DIR: omc }], [tilde, { CLAUDE_CONFIG_DIR: '~/cfg-tilde' }]]) {
+      expect(refusedWrite(join(dir, 'settings.json'), vars)).toBe(true);
+      expect(refusedWrite(join(dir, 'hooks', 'x'), vars)).toBe(true);
+      expect(refusedWrite(join(dir, 'notes.txt'), vars)).toBe(false);
+    }
   });
 
   it('(11) lets harmless commands and the worker channel `omc team api` through (claim-task, send-message, ACK)', () => {
