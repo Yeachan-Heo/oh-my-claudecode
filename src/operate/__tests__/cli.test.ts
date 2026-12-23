@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from '../../cli/commands/operate.js';
 import { tmuxExec } from '../../cli/tmux-utils.js';
@@ -443,6 +444,124 @@ describe('omc operate start and status', () => {
     const lines: string[] = [];
     expect(operateStatus({ cwd: repo, id: '0badc0de', out: (line) => lines.push(line) })).toBe(1);
     expect(lines.join('\n')).toContain('no run with id 0badc0de');
+  });
+});
+
+describe('omc operate from a subdirectory of the repository', () => {
+  let sub: string;
+
+  beforeEach(() => {
+    sub = join(repo, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+  });
+
+  it('observe reads the marker that the hook wrote at the repository root', () => {
+    writeMarker(omcRoot, 'sess-sub-observe', { tmux_pane: '%7' });
+    const lines: string[] = [];
+    const code = operateObserve({ cwd: sub, pane: '%7', json: true, out: (line) => lines.push(line) });
+    expect(code).toBe(0);
+    expect(JSON.parse(lines.join('\n'))).toMatchObject({ status: 'observed', sessionId: 'sess-sub-observe' });
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+
+  it('start --pane links the pane through the root marker and saves the run at the root', async () => {
+    writeMarker(omcRoot, 'sess-sub-start', { tmux_pane: '%7', tmux_socket: TEST_TMUX_SOCKET });
+    vi.mocked(spawn).mockImplementation(() => fakeChild(4327) as unknown as ChildProcess);
+    const code = await operateStart({
+      cwd: sub,
+      goal: 'Ship the subdirectory link',
+      pane: '%7',
+      maxIterations: 10,
+      noFinalize: true,
+      restart: false,
+      detach: true,
+      out: () => undefined,
+    });
+    expect(code).toBe(0);
+    const saved = listOperateStates(omcRoot).find((state) => state.goal === 'Ship the subdirectory link');
+    expect(saved).toMatchObject({ status: 'running', paneId: '%7', sessionId: 'sess-sub-start' });
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+    expect(vi.mocked(spawn)).toHaveBeenCalledWith(
+      process.execPath,
+      [process.argv[1], 'operate', 'resume', saved?.id],
+      expect.objectContaining({ cwd: sub, detached: true, stdio: 'ignore' }),
+    );
+  });
+
+  it('status reads the run saved at the repository root, by id and in the list', () => {
+    runState('d1e2f3a4', 'sess-sub-status', { promptSent: true, status: 'complete' });
+    const lines: string[] = [];
+    expect(operateStatus({ cwd: sub, id: 'd1e2f3a4', out: (line) => lines.push(line) })).toBe(0);
+    expect(lines.join('\n')).toContain('operate d1e2f3a4: complete');
+    const all: string[] = [];
+    expect(operateStatus({ cwd: sub, out: (line) => all.push(line) })).toBe(0);
+    expect(all.join('\n')).toContain('operate d1e2f3a4: complete');
+  });
+
+  it('resume reads the run saved at the repository root and exits with its code', async () => {
+    runState('e2f3a4b5', 'sess-sub-resume', { promptSent: true, status: 'complete' });
+    const lines: string[] = [];
+    expect(await operateResume({ cwd: sub, id: 'e2f3a4b5', out: (line) => lines.push(line) })).toBe(0);
+    expect(lines.join('\n')).toContain('operate e2f3a4b5: complete');
+  });
+
+  it('stop writes the request file at the repository root and nothing under the subdirectory', () => {
+    runState('f3a4b5c6', 'sess-sub-stop', { promptSent: true, status: 'running', loopPid: Number(DEAD_PID), loopBootId: null });
+    expect(operateStop({ cwd: sub, id: 'f3a4b5c6', out: () => undefined })).toBe(0);
+    expect(existsSync(join(omcRoot, 'state', 'operate', 'f3a4b5c6.stop'))).toBe(true);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+});
+
+describe('omc operate in a submodule with OMC_STATE_DIR', () => {
+  let stateDir: string;
+  let sourceRepo: string;
+  let submodule: string;
+  let deep: string;
+
+  beforeEach(() => {
+    stateDir = mkdtempSync(join(tmpdir(), 'operate-state-'));
+    sourceRepo = makeRepo('submodule-source');
+    submodule = join(repo, 'lib', 'inner');
+    execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sourceRepo, 'lib/inner'], { cwd: repo });
+    deep = join(submodule, 'src', 'deep');
+    mkdirSync(deep, { recursive: true });
+    process.env.OMC_STATE_DIR = stateDir;
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_STATE_DIR;
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(sourceRepo, { recursive: true, force: true });
+  });
+
+  it('status and stop from a subdirectory of the submodule use the state root of the submodule', () => {
+    const submoduleOmcRoot = getOmcRoot(submodule);
+    const state = createOperateState(
+      {
+        goal: 'Ship from the submodule',
+        paneId: '%7',
+        panePid: '4242',
+        tmuxSocket: TEST_TMUX_SOCKET,
+        sessionId: 'sess-submodule',
+        transcriptPath: null,
+        maxIterations: 10,
+        maxRepairsPerClass: 3,
+        maxRepairs: 8,
+        noFinalize: false,
+        restart: false,
+      },
+      'a9b8c7d6',
+    );
+    state.status = 'complete';
+    saveOperateState(submoduleOmcRoot, state);
+
+    const lines: string[] = [];
+    expect(operateStatus({ cwd: deep, id: 'a9b8c7d6', out: (line) => lines.push(line) })).toBe(0);
+    expect(lines.join('\n')).toContain('operate a9b8c7d6: complete');
+    expect(operateStop({ cwd: deep, id: 'a9b8c7d6', out: () => undefined })).toBe(0);
+    expect(existsSync(join(submoduleOmcRoot, 'state', 'operate', 'a9b8c7d6.stop'))).toBe(true);
+    expect(existsSync(join(deep, '.omc'))).toBe(false);
   });
 });
 
