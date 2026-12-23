@@ -18,8 +18,8 @@
 // `line` numbers the records of one file from 1 (lines that are not JSON objects are not numbered), so the entries
 // of one record share it. `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript.
 //
-// readTranscript also returns `lastAssistantText` (the last assistant text of the main session) and `filesTouched` (the
-// unique paths of Write and Edit calls, in order of first use).
+// readTranscript also returns `lastAssistantText` (the last assistant text of the main session) and `filesTouched`
+// (the unique paths of Write, Edit and NotebookEdit calls that did not fail, in order of first use).
 //
 // Format probe: `node scripts/lib/transcript-reader.mjs --stats <file>` prints the counts of usage rows, repeated
 // message ids, sidechain rows and compaction rows as JSON.
@@ -66,6 +66,8 @@ function isTaskNotification(record, text) {
   if (!TASK_NOTIFICATION_ENVELOPE.test(trimmed)) return false;
   return record.promptSource === 'system' || (record.promptSource !== 'typed' && SYSTEM_NOTIFICATION_HEADER.test(trimmed));
 }
+// Tools whose target is a file the session changed.
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'NotebookEdit']);
 
 // Text of a tool result: a plain string, or the text blocks of a content array.
 function resultText(content) {
@@ -117,9 +119,6 @@ export function entriesOf(record, agent = null) {
   return entries;
 }
 
-// Tools whose target is a file the session changed.
-const WRITE_TOOLS = new Set(['Write', 'Edit']);
-
 // Text of the last assistant text entry of the main session; sidechain rows are left out.
 function lastAssistantTextOf(entries) {
   for (let i = entries.length - 1; i >= 0; i -= 1) {
@@ -129,11 +128,12 @@ function lastAssistantTextOf(entries) {
   return null;
 }
 
-// Unique paths of the Write and Edit calls, in order of first use.
+// Unique paths of the Write, Edit and NotebookEdit calls that did not fail, in order of first use.
 function filesTouchedOf(entries) {
+  const failed = new Set(entries.filter((entry) => entry.kind === 'tool_result' && entry.isError).map((entry) => entry.toolUseId));
   const paths = new Set();
   for (const entry of entries) {
-    if (entry.kind === 'tool_use' && WRITE_TOOLS.has(entry.tool) && entry.target) paths.add(entry.target);
+    if (entry.kind === 'tool_use' && WRITE_TOOLS.has(entry.tool) && entry.target && !failed.has(entry.toolUseId)) paths.add(entry.target);
   }
   return [...paths];
 }

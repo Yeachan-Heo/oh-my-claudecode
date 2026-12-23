@@ -19,7 +19,8 @@ export function runningModuleDir(): string {
  * The .mcp.json entry for the omc-channel server, or null when its bundle is missing. The bundle is
  * bridge/channel-mcp.cjs of the package: beside the module in the esbuild bundle, and in the bridge/ of an
  * ancestor from dist/ or src/. argv[1] is the bin shim (bin/oh-my-claudecode.js), so it is not used.
- * `sources` are the names that OMC_CHANNEL_SOURCES lists in the server process.
+ * `sources` are the names that OMC_CHANNEL_SOURCES lists in the server process. OMC_CHANNEL is not set here: the shell that
+ * starts Claude Code exports it, and `omc channel launch` adds it to its private config.
  */
 export function channelServerEntry(
   sources: readonly string[],
@@ -35,6 +36,6 @@ export function channelServerEntry(
   return {
     command: process.execPath,
     args: [bundle],
-    env: { OMC_CHANNEL: '1', OMC_CHANNEL_SOURCES: sources.join(',') },
+    env: { OMC_CHANNEL_SOURCES: sources.join(',') },
   };
 }

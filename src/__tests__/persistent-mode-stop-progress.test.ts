@@ -7,6 +7,7 @@ import * as path from "path";
 import { pathToFileURL } from "url";
 // @ts-expect-error the hook helper module has no type declarations
 import { resolveOmcStateRoot } from "../../scripts/lib/state-root.mjs";
+import { coordinatorEventsPath } from "../../scripts/lib/coordinator-events.mjs";
 import { recordSessionPlanId } from "../ultragoal/artifacts.js";
 
 const WORKTREE = process.cwd();
@@ -464,6 +465,36 @@ describe("persistent-mode Stop background wait and context output", () => {
       expect(readState(root, sid).reinforcement_count).toBe(1);
       expect(journalRows(sid)).toEqual([]);
     }
+  });
+
+  // The coordinator key makes the Stop hook write turn_completed; OMC_HOME keeps the event log in this test's temp directory.
+  const coordinated = (key: string): Record<string, string> => ({ OMC_COORDINATOR_SESSION_KEY: key, OMC_HOME: path.join(TMP, "omc-home") });
+  function turnCompletedRows(key: string): Array<Record<string, unknown>> {
+    process.env.OMC_HOME = path.join(TMP, "omc-home");
+    let file: string;
+    try { file = coordinatorEventsPath(key); } finally { delete process.env.OMC_HOME; }
+    if (!fs.existsSync(file)) return [];
+    return fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>).filter((row) => row.type === "turn_completed");
+  }
+
+  it("a Stop released for the session's own background work writes no turn_completed: the turn stays open", async () => {
+    const sid = "wait-coord-bg";
+    const key = "stop-turn-bg";
+    await writeState(sid);
+    const o = json(runHook({ ...WAIT, ...coordinated(key) }, sid, { transcript_path: writeTranscript(sid), background_tasks: [{ id: "bg-1" }] }));
+    expect(o.continue).toBe(true);
+    expect(String(o.systemMessage ?? "")).toMatch(/waits on its own background work/);
+    expect(turnCompletedRows(key)).toEqual([]);
+  });
+
+  it("an ordinary soft release (acknowledged blocked exit) writes exactly one turn_completed", async () => {
+    const sid = "ack-coord";
+    const key = "stop-turn-ack";
+    await writeState(sid);
+    const o = json(runHook({ OMC_JEV_STOP_PROGRESS: "1", ...coordinated(key) }, sid, { transcript_path: writeTranscript(sid), last_assistant_message: "BLOCKED: no access to the production server and its API key" }));
+    expect(o.continue).toBe(true);
+    expect(String(o.systemMessage ?? "")).toMatch(/acknowledged blocked exit/);
+    expect(turnCompletedRows(key)).toEqual([expect.objectContaining({ session_id: sid })]);
   });
 
   it("emits the continuation as hookSpecificOutput.additionalContext with the context switch on", async () => {
