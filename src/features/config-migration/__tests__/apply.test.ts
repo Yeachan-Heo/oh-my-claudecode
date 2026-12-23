@@ -255,7 +255,7 @@ describe('config migration apply and rollback', () => {
     const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: projectDir });
     writeFileSync(registryPath, '[]');
 
-    expect(() => applyMigrationPlan(plan, { overwrite: false })).toThrow(/Expected a JSON object/);
+    expect(() => applyMigrationPlan(plan, { overwrite: false })).toThrow(/must hold a JSON object/);
     expect(readFileSync(registryPath, 'utf-8')).toBe('[]');
   });
 
