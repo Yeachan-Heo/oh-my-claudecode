@@ -265,6 +265,13 @@ function effectiveHooksDir(root) {
   return resolve(root, git(root, ['rev-parse', '--git-path', HOOKS_NAME]).replace(/\n$/, ''));
 }
 
+// The hooks directory that the window replaces, as the locator stores it. A relative core.hooksPath is kept as written: it names
+// a directory of each worktree, so the worktree that runs the hook resolves it. Other values are resolved here.
+function previousHooksDirOf(root) {
+  const configured = gitOptional(root, ['config', '--type=path', '--get', 'core.hooksPath']);
+  return configured === null ? effectiveHooksDir(root) : configured.replace(/\n$/, '');
+}
+
 function stateDirOf(root) {
   return join(root, STATE_DIR);
 }
@@ -362,7 +369,7 @@ export function installChangeWindow(root, config) {
     locator = {
       version: 2,
       hooksPath: localConfig(root, 'core.hooksPath'),
-      previousHooksDir: effectiveHooksDir(root),
+      previousHooksDir: previousHooksDirOf(root),
       sshManaged: false,
       sshLocal: localConfig(root, 'core.sshCommand'),
       sshPrevious: sshEffective === null ? null : sshEffective.replace(/\n$/, ''),
@@ -449,6 +456,8 @@ export function verifyChangeWindow(root) {
     problems.push('the locator is not mode 0600');
   }
   if (!locator.worktrees.includes(root)) problems.push('this worktree is not listed as installed; run install here or uninstall');
+  const previous = resolve(root, locator.previousHooksDir);
+  if (!existsSync(previous)) problems.push(`the previous hooks directory ${previous} does not exist in this worktree; its hooks do not run here`);
   try {
     if (readConfig(root) === null) problems.push('the config is missing');
   } catch (error) {
@@ -488,6 +497,10 @@ export function hookCommand(hook, args, platform = process.platform) {
 
 /** Runs the hook that the window replaced, with the git arguments and standard input. Its exit code is returned. */
 function runPreviousHook(name, previousDir, args, input) {
+  if (!existsSync(previousDir)) {
+    process.stderr.write(`change window: the previous hooks directory ${previousDir} does not exist; its hooks do not run\n`);
+    return 0;
+  }
   const hook = join(previousDir, name);
   if (!isExecutable(hook)) return 0;
   const { command, args: argv } = hookCommand(hook, args);
@@ -726,9 +739,9 @@ function refuse(root, kind, identity, next, now) {
  */
 export function runClientHook({ name, previousDir, args }) {
   const input = READS_STDIN.includes(name) ? readFileSync(0, 'utf8') : undefined;
-  const previous = runPreviousHook(name, previousDir, args, input);
-  if (previous !== 0 || !GUARDED_HOOKS.includes(name)) return previous;
   const root = repoRoot(process.cwd());
+  const previous = runPreviousHook(name, resolve(root, previousDir), args, input);
+  if (previous !== 0 || !GUARDED_HOOKS.includes(name)) return previous;
   const config = effectiveConfig(root);
   if (config === null) {
     // Without a config only a ref update that creates a commit is refused. Fetch, branch and the other ref updates pass.

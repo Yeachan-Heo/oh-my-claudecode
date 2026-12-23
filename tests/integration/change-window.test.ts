@@ -645,6 +645,41 @@ describe.skipIf(process.platform === 'win32')('change window repository hooks', 
     expect(ledgerEntries(repo).map((entry) => entry.state)).toEqual(['landed', 'pending']);
   });
 
+  it('resolves a relative core.hooksPath in each worktree, also after the worktree that installed the window is removed', () => {
+    const repo = makeRepo();
+    writeExecutable(join(repo, '.githooks', 'pre-commit'), '#!/bin/sh\necho ran >> hook-ran\n');
+    git(repo, ['add', '.githooks/pre-commit']);
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    git(repo, ['config', 'core.hooksPath', '.githooks']);
+
+    const worktree = join(mkdtempSync(join(tmpdir(), 'omc-change-window-linked-')), 'side');
+    dirs.push(join(worktree, '..'));
+    git(repo, ['worktree', 'add', '-q', '-b', 'side', worktree]);
+    clockRoots.push(worktree);
+    setNow(AFTER);
+    expect(changeWindowInstall({ cwd: worktree, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    stageFile(worktree, 'b.txt');
+    expect(gitResult(worktree, ['commit', '-q', '-m', 'side']).status).toBe(0);
+    expect(existsSync(join(worktree, 'hook-ran'))).toBe(true);
+
+    git(repo, ['worktree', 'remove', '--force', worktree]);
+    clockRoots = clockRoots.filter((root) => root !== worktree);
+    stageFile(repo, 'c.txt');
+    expect(gitResult(repo, ['commit', '-q', '-m', 'main']).status).toBe(0);
+    expect(existsSync(join(repo, 'hook-ran'))).toBe(true);
+
+    git(repo, ['rm', '-q', '-r', '.githooks']);
+    const { lines, out } = captured();
+    expect(changeWindowVerify({ cwd: repo, out })).toBe(1);
+    expect(lines.join('\n')).toContain('.githooks');
+    const missing = gitResult(repo, ['commit', '-q', '-m', 'without hooks']);
+    expect(missing.status).toBe(0);
+    expect(missing.stderr).toContain('does not exist');
+  });
+
   it('strict mode refuses an SSH push from a worktree without a config of its own inside the window', () => {
     const repo = makeRepo();
     stageFile(repo, 'a.txt');
