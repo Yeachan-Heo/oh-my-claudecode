@@ -210,7 +210,7 @@ describe('measureSpend', () => {
     expect(priced.observed).toBeCloseTo(6, 6);
     expect(measureSpend({ stateRoot: root, policy, nowMs: NOW, env: {} })).toEqual({ error: 'spend_price_unknown' });
     const other = ledger([usageRow('m1', HOUR, 10, 'm-other')]);
-    expect(measureSpend({ stateRoot: other, policy, nowMs: NOW, env: { OMC_PRICING_FILE: pricing } })).toEqual({ error: 'spend_price_unknown' });
+    expect(measureSpend({ stateRoot: other, policy, nowMs: NOW, env: { OMC_PRICING_FILE: pricing } })).toEqual({ error: 'spend_price_unknown', model: 'm-other' });
   });
 });
 
