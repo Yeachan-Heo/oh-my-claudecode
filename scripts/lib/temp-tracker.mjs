@@ -630,7 +630,7 @@ export function deleteDeepCandidates({ stateDir, dirs, files, now = new Date() }
   const large = new Set(files);
   for (const file of listSessionFiles(stateDir)) {
     // Under the session lock, as every write of a session file. A file that another process holds keeps its rows.
-    lockSession(file, () => {
+    const locked = lockSession(file, () => {
       const data = readTempTracked(file);
       const keep = [];
       let changed = false;
@@ -670,6 +670,12 @@ export function deleteDeepCandidates({ stateDir, dirs, files, now = new Date() }
       }
       if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: keep });
     });
+    // Not acquired and the callback did not run: the large rows stay, and the log says why.
+    if (!locked.acquired && !locked.callbackRan) {
+      for (const entry of readTempTracked(file).entries) {
+        if (large.has(entry.path)) appendLog(stateDir, now, 'SKIPPED', entry.path, 'state-locked');
+      }
+    }
   }
   return deleted;
 }

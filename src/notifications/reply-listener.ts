@@ -1539,6 +1539,8 @@ interface IngressPayload {
   platform: "telegram" | "discord" | "slack";
   mapping?: SessionMapping;
   messageRef: string;
+  /** A Telegram voice transcript: the voice origin is recorded when it is delivered. */
+  voice?: boolean;
 }
 
 let ingressQueue: IngressQueue | null = null;
@@ -1739,6 +1741,10 @@ export async function drainIngressQueue(
     }
     if (outcome !== "delivered") return "retry";
     state.messagesInjected++;
+    if (payload.voice && payload.mapping) {
+      state.voiceOrigin = { at: new Date().toISOString(), sessionId: payload.mapping.sessionId };
+      writeDaemonState(state);
+    }
     await acknowledgeIngress(config, payload);
     followIngressPhases(config, payload, injectedAt);
     return "delivered";
@@ -2595,10 +2601,11 @@ interface TelegramVoiceMedia {
 }
 
 /**
- * Transcribes one Telegram voice message and injects it as "[voice] <text>". The offset is persisted before the
- * download (AT-MOST-ONCE). Each refusal or failure is logged and leaves nothing in the pane. Each network and
- * process step has a 60 s limit, and the steps run in sequence inside the poll loop, so one voice message can hold the
- * loop for several minutes.
+ * Transcribes one Telegram voice message and injects it as "[voice] <text>", through the ingress queue with
+ * OMC_CHANNELS_OPS=1. Without the queue the offset is persisted before the download (AT-MOST-ONCE); with it, after the
+ * transcript is queued, and on every drop. Each refusal or failure is logged and leaves nothing in the pane. Each network
+ * and process step has a 60 s limit, and the steps run in sequence inside the poll loop, so one voice message can hold
+ * the loop for several minutes.
  */
 async function handleTelegramVoice(
   config: ReplyListenerDaemonConfig,
@@ -2617,18 +2624,60 @@ async function handleTelegramVoice(
     return;
   }
 
-  // AT-MOST-ONCE: persist offset BEFORE the download
-  state.telegramLastUpdateId = updateId;
-  writeDaemonState(state);
+  const saveOffset = (): void => {
+    state.telegramLastUpdateId = updateId;
+    writeDaemonState(state);
+  };
+  // AT-MOST-ONCE without the ingress queue: persist offset BEFORE the download
+  if (!channelOpsEnabled()) saveOffset();
 
+  const transcript = await transcribeTelegramVoice(config, messageId, media);
+  if (transcript !== "") {
+    const text = composeInboundText(`[voice] ${transcript}`, []);
+    if (channelOpsEnabled()) {
+      // Queued before the offset is saved, as for a text reply: when the queue refuses it, the update is fetched again
+      enqueueInjection({
+        paneId: mapping.tmuxPaneId,
+        text,
+        platform: "telegram",
+        mapping,
+        messageRef: String(messageId),
+        voice: true,
+      });
+    } else {
+      const injectedAt = Date.now();
+      const success = await injectReply(mapping.tmuxPaneId, text, "telegram", config, mapping);
+      if (success) {
+        state.messagesInjected++;
+        state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
+        writeDaemonState(state);
+        await acknowledgeTelegramInjection(config, messageId, text);
+        followPhaseReactions(config, "telegram", String(messageId), mapping, injectedAt, text);
+      } else {
+        state.errors++;
+      }
+    }
+  }
+  if (channelOpsEnabled()) saveOffset();
+}
+
+/**
+ * Downloads and transcribes one Telegram voice message and returns its text. Returns "" when the message is dropped or
+ * yields no text; each drop is logged.
+ */
+async function transcribeTelegramVoice(
+  config: ReplyListenerDaemonConfig,
+  messageId: number,
+  media: TelegramVoiceMedia,
+): Promise<string> {
   const label = `Voice message ${messageId}`;
   if ((media.duration ?? 0) > VOICE_MAX_SECONDS) {
     log(`${label} dropped: longer than ${VOICE_MAX_SECONDS} seconds`);
-    return;
+    return "";
   }
   if ((media.file_size ?? 0) > VOICE_MAX_BYTES) {
     log(`${label} dropped: larger than 20 MB`);
-    return;
+    return "";
   }
 
   const workDir = mkdtempSync(join(tmpdir(), "omc-voice-telegram-"));
@@ -2641,25 +2690,12 @@ async function handleTelegramVoice(
     const transcript = await transcribe(wavPath);
     if (transcript.text === "") {
       log(`${label} produced no text; nothing injected`);
-      return;
+      return "";
     }
-    const success = await injectReply(
-      mapping.tmuxPaneId,
-      composeInboundText(`[voice] ${transcript.text}`, []),
-      "telegram",
-      config,
-      mapping,
-    );
-    if (success) {
-      state.messagesInjected++;
-      state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
-      writeDaemonState(state);
-      await acknowledgeTelegramInjection(config, messageId, `[voice] ${transcript.text}`);
-    } else {
-      state.errors++;
-    }
+    return transcript.text;
   } catch (error) {
     log(`${label} dropped: ${error instanceof Error ? error.message : String(error)}`);
+    return "";
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

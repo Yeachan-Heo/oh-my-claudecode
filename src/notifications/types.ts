@@ -307,7 +307,7 @@ export interface ReplyConfig {
   mediaMaxMb?: number;
   /** Chat routes for messages that are not replies (read only when OMC_REPLY_ROUTES=1) */
   routes?: ReplyRoute[];
-  /** Rooms (platform:chat): recorded for room_events, never injected; read only when OMC_ROOM_EVENTS=1 */
+  /** Rooms (platform:chat): recorded for room_events, never injected; read only when OMC_ROOM_EVENTS=1 and OMC_REPLY_ROUTES=1 */
   rooms?: string[];
   /** X mention adapter; undefined unless notifications.reply.x.enabled is true */
   x?: XReplyConfig;

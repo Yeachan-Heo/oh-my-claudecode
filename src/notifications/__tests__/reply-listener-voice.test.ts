@@ -410,6 +410,33 @@ describe("Telegram voice messages", () => {
   });
 });
 
+describe("Telegram voice messages with OMC_CHANNELS_OPS=1", () => {
+  beforeEach(() => {
+    process.env.OMC_CHANNELS_OPS = "1";
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_CHANNELS_OPS;
+  });
+
+  it("queues the transcript, injects it on the next drain and records the voice origin then", async () => {
+    telegram.batches.push([voiceUpdate(10, { file_id: "f1", duration: 5, file_size: 1000 })]);
+    const state = daemonState();
+
+    await reply.pollTelegram(daemonConfig(), state, new reply.RateLimiter(60));
+
+    expect(mockSendToPane).not.toHaveBeenCalled();
+    expect(state.telegramLastUpdateId).toBe(10);
+
+    await reply.drainIngressQueue(daemonConfig(), state);
+
+    expect(mockSendToPane).toHaveBeenCalledTimes(1);
+    expect(mockSendToPane.mock.calls[0][1]).toContain("[voice] list the files");
+    expect(state.messagesInjected).toBe(1);
+    expect(state.voiceOrigin?.sessionId).toBe("s1");
+  });
+});
+
 describe("Telegram text messages", () => {
   it("cuts a long reply at maxMessageLength even when the sender types the separator", async () => {
     telegram.batches.push([
