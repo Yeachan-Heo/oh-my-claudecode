@@ -3130,11 +3130,10 @@ describe('runtime v2 startup inbox dispatch', () => {
     try {
       await mkdir(join(xdgConfigHome, 'claude-omc'), { recursive: true });
       await writeFile(join(xdgConfigHome, 'claude-omc', 'config.jsonc'), JSON.stringify({
-        team: { accounts: [{ id: 'codex-2', type: 'cli', key: { dir: accountHome } }] },
-      }), 'utf-8');
-      await mkdir(join(cwd, '.claude'), { recursive: true });
-      await writeFile(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({
-        team: { roleRouting: { 'code-reviewer': { provider: 'codex', account: 'codex-2' } } },
+        team: {
+          accounts: [{ id: 'codex-2', type: 'cli', key: { dir: accountHome } }],
+          roleRouting: { 'code-reviewer': { provider: 'codex', account: 'codex-2' } },
+        },
       }), 'utf-8');
       process.chdir(cwd);
       await useActualModelContractLaunchBuilder();
@@ -3144,7 +3143,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         teamName: 'read-home-team',
         workerCount: 1,
         agentTypes: ['claude'],
-        tasks: [{ subject: 'Review component naming', description: 'code review pass for PR' }],
+        tasks: [{ subject: 'Review component naming', description: 'code review pass for PR', role: 'code-reviewer' }],
         cwd,
       });
 
