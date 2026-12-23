@@ -99,7 +99,8 @@ function ensureDist(baseDir: string): Promise<void> {
       }
       const outDir = join(baseDir, "dist");
       cliEntry = join(outDir, "cli", "index.js");
-      const built = spawnSync(process.execPath, [tscEntry, "--outDir", outDir], {
+      // The build program only: with the test files included, tsc ran out of the default heap (about 2 GB) on a CI runner.
+      const built = spawnSync(process.execPath, ["--max-old-space-size=4096", tscEntry, "-p", "tsconfig.build.json", "--outDir", outDir], {
         cwd: REPO_ROOT,
         stdio: "pipe",
         timeout: 300_000,

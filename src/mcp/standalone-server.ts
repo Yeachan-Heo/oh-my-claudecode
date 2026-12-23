@@ -19,6 +19,7 @@ import type { CallToolRequest, CallToolResult } from '@modelcontextprotocol/sdk/
 import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { terminateActiveGhProcesses } from '../lib/gh-process.js';
+import { stopAllResearchRunners } from '../lib/research-runner.js';
 import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
@@ -28,6 +29,7 @@ import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
+import { recordClientCapabilities } from '../secrets/probe.js';
 import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
 import { killActiveCustomCommands } from '../tools/custom/command-tool.js';
 
@@ -153,6 +155,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Best-effort — do not block exit
   }
   try {
+    await stopAllResearchRunners();
+  } catch {
+    // Best-effort — do not block exit
+  }
+  try {
     await closeLspOnShutdown();
   } catch {
     // Best-effort — do not block exit
@@ -201,10 +208,15 @@ async function main() {
         });
       },
     });
-    // The custom tools load once the host has initialized the session, so a slow or broken custom file cannot hold up the
-    // handshake or the built-in tools. The load ends with the same notification as a reload.
+  }
+  // Owner probe (OMC_SECRETS_PROBE=1): the capabilities that the client declares are recorded (scripts/secret-probe.mjs).
+  const secretsProbe = process.env.OMC_SECRETS_PROBE === '1';
+  // The custom tools load once the host has initialized the session, so a slow or broken custom file cannot hold up the
+  // handshake or the built-in tools. The load ends with the same notification as a reload.
+  if (customToolsEnabled || secretsProbe) {
     server.oninitialized = () => {
-      customToolsStartup = loadCustomToolsAtStart();
+      if (customToolsEnabled) customToolsStartup = loadCustomToolsAtStart();
+      if (secretsProbe) recordClientCapabilities(server.getClientCapabilities());
     };
   }
   const transport = new StdioServerTransport();
