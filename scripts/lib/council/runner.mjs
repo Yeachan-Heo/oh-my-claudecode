@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'child_process';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { cleanTextBlock, untrustedEnvelopeAround } from '../context-text-sanitize.mjs';
-import { maskHighConfidenceSecrets, maskPrivateKeys } from '../jev-mask.mjs';
+import { maskHighConfidenceSecrets, maskPrivateKeys, maskSecrets } from '../jev-mask.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs, buildProviderEnv, shouldPipePromptViaStdin } from '../provider-args.mjs';
 import { sourceFromFile, verifyGrounding } from './grounding.mjs';
 
@@ -128,9 +128,32 @@ export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIME
   });
 }
 
-// Masks the secrets of a diff, and only the shapes maskHighConfidenceSecrets reads as certain. Each line is read without its diff
-// marker (`+`, `-` or a space), so ordinary code such as `const key = item.id;` stays as it is. A private key block runs at most to
-// the end of its hunk: a `diff --git` or `@@` line starts the next one.
+// A run of the secret alphabet, 8 characters or more: the shape of a secret, with or without a known prefix.
+const SECRET_SHAPED_RUN = /[A-Za-z0-9+/_=-]{8,}/g;
+// A plain configuration assignment: `NAME=value` or `name: value`, indented, after `export ` or `- ` if so.
+const PLAIN_ASSIGNMENT = /^[ \t]*(?:export[ \t]+|-[ \t]+)?[A-Za-z_][A-Za-z0-9_.-]*[ \t]*[=:](?!=)[ \t]*\S.*$/;
+
+// True when the text holds a run of the secret shape that has a letter and a digit.
+function hasSecretShape(text) {
+  return (text.match(SECRET_SHAPED_RUN) ?? []).some((run) => /[A-Za-z]/.test(run) && /[0-9]/.test(run));
+}
+
+// True when a quoted string of the text holds a run of the secret shape.
+function hasQuotedSecretShape(text) {
+  return [...text.matchAll(/(["'])([^"'\r\n]*)\1/g)].some((match) => hasSecretShape(match[2]));
+}
+
+// One diff line, read without its marker. A line with no secret shape stays as it is, so ordinary code is not touched. A secret
+// shape in quotes, or a plain assignment that does not end in `;` or `)`, takes the full rules. Any other line takes only the
+// high-confidence rules, which hold to the shapes they can read as certain.
+function maskDiffLine(body) {
+  if (!hasSecretShape(body)) return body;
+  const assignment = PLAIN_ASSIGNMENT.test(body) && !/[;)][ \t]*$/.test(body);
+  return hasQuotedSecretShape(body) || assignment ? maskSecrets(body) : maskHighConfidenceSecrets(body);
+}
+
+// Masks the secrets of a diff. Each line is read without its diff marker (`+`, `-` or a space); see maskDiffLine. A private key
+// block runs at most to the end of its hunk: a `diff --git` or `@@` line starts the next one.
 export function maskDiff(diff) {
   return diff
     .split(/(?=^(?:@@|diff --git))/m)
@@ -142,7 +165,7 @@ export function maskDiff(diff) {
           .split('\n')
           .map((line) => {
             const marker = /^[+\- ]/.test(line) ? line[0] : '';
-            return marker + maskHighConfidenceSecrets(line.slice(marker.length));
+            return marker + maskDiffLine(line.slice(marker.length));
           })
           .join('\n') + end
       );
