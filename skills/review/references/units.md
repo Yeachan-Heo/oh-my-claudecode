@@ -10,7 +10,7 @@ Read the change before any reviewer starts.
 
 1. Write a summary: what the change is meant to do, how it does it, the components it touches, and its riskiest areas (persistence, concurrency, security boundaries, public interfaces, migrations, error paths). Five to twelve sentences.
 2. Check the units from the plan. Each unit holds files that must be read together: an implementation with its test, and its callers or configuration. Every changed file is in exactly one unit, unless the plan excluded it with a reason.
-3. For each unit, name what its reviewer must check and which files outside the unit are worth reading for context.
+3. For each unit, name its `focus`: what its reviewer must check, and which files outside the unit are worth reading for context.
 
 Do not report problems yet and do not modify files.
 

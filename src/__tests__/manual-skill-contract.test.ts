@@ -104,6 +104,13 @@ describe('graph-design guidance', () => {
   });
 });
 
+describe('review units brief', () => {
+  it('names the Triage result that a unit reviewer reads as its focus', () => {
+    const text = readFileSync(join(ROOT, 'skills', 'review', 'references', 'units.md'), 'utf8');
+    expect(text).toMatch(/^3\. For each unit, name its `focus`:/m);
+  });
+});
+
 describe('actions-audit --report-only and decision log', () => {
   const text = readFileSync(join(ROOT, 'skills', 'actions-audit', 'SKILL.md'), 'utf8');
 
