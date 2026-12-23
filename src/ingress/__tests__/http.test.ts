@@ -1,3 +1,4 @@
+import { connect } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { startIngress, type IngressServer } from '../http.js';
 
@@ -76,5 +77,41 @@ describe('ingress receiver', () => {
   it('refuses to start with a bearer route and no token', async () => {
     const route = { method: 'POST' as const, path: '/hook', handle: async () => ({ status: 200 }) };
     await expect(startIngress({ port: 0, token: '', routes: [route] })).rejects.toThrow(/token/);
+  });
+
+  it('answers 400 to a path that is not a valid URL, and keeps serving', async () => {
+    server = await start();
+    const headers = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
+    const broken = await fetch(`http://127.0.0.1:${server.port}//`, { method: 'POST', body: '{}', headers });
+    expect(broken.status).toBe(400);
+    const ok = await fetch(`http://127.0.0.1:${server.port}/hook/mail`, { method: 'POST', body: '{}', headers });
+    expect(ok.status).toBe(202);
+  });
+
+  it('keeps serving after a client breaks off in the middle of the body', async () => {
+    const running = await start();
+    server = running;
+    await new Promise<void>((done, fail) => {
+      const socket = connect(running.port, '127.0.0.1', () => {
+        socket.write(
+          `POST /hook/mail HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{"messages":`,
+        );
+        setTimeout(() => {
+          socket.destroy();
+          done();
+        }, 50);
+      });
+      socket.on('error', fail);
+    });
+    const response = await fetch(`http://127.0.0.1:${running.port}/hook/mail`, {
+      method: 'POST',
+      body: '{"messages":[{"id":"m1"}]}',
+      headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+    });
+    expect(response.status).toBe(202);
+  });
+
+  it('refuses to start without a token', async () => {
+    await expect(startIngress({ port: 0, token: '', routes: [] })).rejects.toThrow(/token/);
   });
 });

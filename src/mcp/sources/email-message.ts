@@ -24,6 +24,8 @@ export interface EmailEnvelope {
   hasAttachment: boolean;
   /** UIDVALIDITY of the mailbox when the list shows it. Absent otherwise. */
   uidValidity?: number;
+  /** When the list shows the date the mail was sent, in ms. Undefined when the list has no readable date. */
+  sentMs?: number;
 }
 
 const AUTOMATED_LOCAL_PARTS: ReadonlySet<string> = new Set(['noreply', 'no-reply', 'mailer-daemon', 'bounce']);
@@ -48,6 +50,12 @@ export function parseMessage(raw: string): EmailMessage {
 
 export function headerValue(headers: readonly EmailHeader[], name: string): string | undefined {
   return headers.find((header) => header.name === name)?.value;
+}
+
+/** The Message-ID of a mail. An absent or blank header counts as no Message-ID. */
+export function messageIdOf(headers: readonly EmailHeader[]): string | undefined {
+  const value = headerValue(headers, 'message-id');
+  return value === undefined || value.trim() === '' ? undefined : value;
 }
 
 /** The address in a header value: the one in angle brackets when there is one. Lowercase. */
@@ -92,8 +100,17 @@ export function parseEnvelopeList(text: string): EmailEnvelope[] {
       subject: typeof record.subject === 'string' ? record.subject : '',
       hasAttachment: record.has_attachment === true || record.hasAttachment === true,
       uidValidity: typeof record.uid_validity === 'number' ? record.uid_validity : undefined,
+      sentMs: listDate(record.date),
     };
   });
+}
+
+/** The date of a list entry as himalaya prints it (`2026-12-22 23:04+01:00`), in ms. Undefined when it is no date. */
+function listDate(value: unknown): number | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = /^\d{4}-\d{2}-\d{2} /.test(value) ? value.replace(' ', 'T') : value;
+  const ms = Date.parse(text);
+  return Number.isNaN(ms) ? undefined : ms;
 }
 
 /**

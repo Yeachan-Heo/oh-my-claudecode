@@ -55,9 +55,10 @@ export interface IngressServer {
 }
 
 export async function startIngress(options: IngressOptions): Promise<IngressServer> {
-  const bearerRoutes = options.routes.some((route) => (route.auth ?? 'bearer') === 'bearer');
+  // Only a receiver whose every route checks its own signature starts without a token.
+  const signatureOnly = options.routes.length > 0 && options.routes.every((route) => route.auth === 'signature');
   let expected: Buffer | undefined;
-  if (bearerRoutes) {
+  if (!signatureOnly) {
     if (options.token === undefined || options.token.length < MIN_TOKEN_LENGTH) {
       throw new Error(`ingress token must be at least ${MIN_TOKEN_LENGTH} characters`);
     }
@@ -65,7 +66,8 @@ export async function startIngress(options: IngressOptions): Promise<IngressServ
   }
   const maxBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const server = createServer((request, response) => {
-    void serve(request, response, options.routes, expected, maxBytes);
+    // A rejection means the client broke off mid-request. The socket is dropped and the server keeps running.
+    serve(request, response, options.routes, expected, maxBytes).catch(() => response.destroy());
   });
   if (options.upgrade !== undefined) {
     const upgrade = options.upgrade;
@@ -103,13 +105,23 @@ async function serve(
   maxBytes: number,
 ): Promise<void> {
   const target = request.url ?? '/';
-  const path = new URL(target, 'http://127.0.0.1').pathname;
+  let path: string | undefined;
+  try {
+    path = new URL(target, 'http://127.0.0.1').pathname;
+  } catch {
+    path = undefined;
+  }
   const onPath = routes.filter((route) => route.path === path);
   const needsBearer =
     onPath.length === 0 ? expected !== undefined : onPath.some((route) => (route.auth ?? 'bearer') === 'bearer');
   if (needsBearer && (expected === undefined || !sameToken(request.headers.authorization ?? '', expected))) {
     request.resume();
     send(response, 401, { 'WWW-Authenticate': 'Bearer' });
+    return;
+  }
+  if (path === undefined) {
+    request.resume();
+    send(response, 400);
     return;
   }
   if (onPath.length === 0) {
