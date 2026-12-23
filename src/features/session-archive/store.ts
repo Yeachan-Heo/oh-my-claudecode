@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync } from 'fs';
 import { dirname, join } from 'path';
 import { gunzipSync, gzipSync } from 'zlib';
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
@@ -129,9 +129,11 @@ export function listTranscripts(): TranscriptFile[] {
         continue;
       }
       const filePath = join(dir, entry.name);
-      const stats = statSync(filePath);
+      // A session removed while the listing runs is left out.
+      const stats = statOrNull(filePath);
+      if (!stats) continue;
       // The newest change of the session: its transcript or one of its subagent transcripts. Selection, --move and the hook read it.
-      const newest = subagentFiles(project, sessionId).reduce((latest, sub) => Math.max(latest, statSync(sub.filePath).mtimeMs), stats.mtimeMs);
+      const newest = newestChangeOf(project, sessionId, filePath);
       transcripts.push({ sessionId, project, filePath, mtimeMs: newest, size: stats.size });
     }
   }
@@ -192,10 +194,44 @@ function assertNotShortened(gzFile: string, archivedSha256: string, bytes: Buffe
   throw new SessionArchiveError('integrity', `${label} is archived as a longer copy that the file on disk does not extend, archive kept: ${gzFile}`);
 }
 
+// An archive file is written under a temporary name next to its final name, and takes the final name only when every check has passed.
+interface Staged {
+  tmp: string;
+  file: string;
+}
+
+function stageFile(file: string, bytes: Buffer): Staged {
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  atomicWriteFileSync(tmp, bytes);
+  return { tmp, file };
+}
+
+// Removes the temporary files of an archive that was refused.
+function discard(staged: Staged[]): void {
+  for (const { tmp } of staged) rmSync(tmp, { force: true });
+}
+
+// The stat of a file, or null when the file is gone (a session can be removed while a listing or an archive runs).
+function statOrNull(file: string) {
+  try {
+    return statSync(file);
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+// The newest change of a session now: its transcript and its subagent transcripts. A file that is gone is not counted.
+function newestChangeOf(project: string, sessionId: string, filePath: string): number {
+  const times = [statOrNull(filePath)?.mtimeMs, ...subagentFiles(project, sessionId).map((sub) => statOrNull(sub.filePath)?.mtimeMs)];
+  return Math.max(...times.filter((time): time is number => time !== undefined));
+}
+
 function archiveOne(transcript: TranscriptFile, move: boolean): ArchiveMeta {
   const { sessionId, project } = transcript;
   const source = statSync(transcript.filePath);
-  if (move && Date.now() - transcript.mtimeMs < MOVE_ACTIVE_WINDOW_MS) {
+  // The window reads the newest change now, not the one the listing saw: a session written to since the listing is still running.
+  if (move && Date.now() - newestChangeOf(project, sessionId, transcript.filePath) < MOVE_ACTIVE_WINDOW_MS) {
     throw new SessionArchiveError('invalid', `session changed within the last 10 minutes, --move refused: ${sessionId}`);
   }
   const bytes = readFileSync(transcript.filePath);
@@ -219,30 +255,41 @@ function archiveOne(transcript: TranscriptFile, move: boolean): ArchiveMeta {
   });
 
   mkdirSync(dir, { recursive: true });
-  atomicWriteFileSync(gzFile, gz);
-  if (move) verifyWritten(gzFile, bytes);
+  // The archive files are staged, and take their final names only after every check below has passed; a refusal leaves the archive as it was.
+  const staged: Staged[] = [];
+  let subagents: ArchiveMeta['subagents'];
+  try {
+    staged.push(stageFile(gzFile, gz));
+    if (move) verifyWritten(staged[0].tmp, bytes);
 
-  const subagents = subagentReads.map(({ name, bytes: subBytes }) => {
-    const subGz = gzipSync(subBytes);
-    mkdirSync(subDir, { recursive: true });
-    const subGzFile = join(subDir, `${name}.gz`);
-    atomicWriteFileSync(subGzFile, subGz);
-    if (move) verifyWritten(subGzFile, subBytes);
-    return { name, bytes: subBytes.length, sha256: sha256Hex(subBytes), archiveSha256: sha256Hex(subGz) };
-  });
+    subagents = subagentReads.map(({ name, bytes: subBytes }) => {
+      const subGz = gzipSync(subBytes);
+      mkdirSync(subDir, { recursive: true });
+      const subGzFile = join(subDir, `${name}.gz`);
+      const subStaged = stageFile(subGzFile, subGz);
+      staged.push(subStaged);
+      if (move) verifyWritten(subStaged.tmp, subBytes);
+      return { name, bytes: subBytes.length, sha256: sha256Hex(subBytes), archiveSha256: sha256Hex(subGz) };
+    });
+
+    // A file written after it was read is not in the archive: nothing is listed as archived, and every original is kept.
+    if (move) {
+      for (const file of removable) {
+        const now = statSync(file.filePath);
+        if (now.size !== file.size || now.mtimeMs !== file.mtimeMs) {
+          throw new SessionArchiveError('integrity', `changed while archiving, original kept: ${file.filePath}`);
+        }
+      }
+    }
+  } catch (error) {
+    discard(staged);
+    throw error;
+  }
+  for (const { tmp, file } of staged) renameSync(tmp, file);
+
   // Subagent transcripts archived earlier and no longer in the session directory keep their meta entries and archive files.
   const present = new Set(subagents.map((sub) => sub.name));
   subagents.push(...(existing?.subagents ?? []).filter((sub) => !present.has(sub.name)));
-
-  // A file written after it was read is not in the archive: nothing is listed as archived, and every original is kept.
-  if (move) {
-    for (const file of removable) {
-      const now = statSync(file.filePath);
-      if (now.size !== file.size || now.mtimeMs !== file.mtimeMs) {
-        throw new SessionArchiveError('integrity', `changed while archiving, original kept: ${file.filePath}`);
-      }
-    }
-  }
 
   const meta: ArchiveMeta = {
     sessionId,
@@ -256,7 +303,7 @@ function archiveOne(transcript: TranscriptFile, move: boolean): ArchiveMeta {
     subagents,
   };
   atomicWriteJsonSync(join(dir, `${sessionId}.meta.json`), meta);
-  appendFileSync(join(archiveRoot(), META_LOG), `${JSON.stringify(meta)}\n`);
+  appendFileSync(join(archiveRoot(), META_LOG), `${JSON.stringify(meta)}\n`, { mode: 0o600 });
 
   // Only the originals of this archive are removed, after its meta file and log line are written.
   if (move) {

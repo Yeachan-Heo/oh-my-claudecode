@@ -13,7 +13,7 @@ import {
   sessionRestoreCommand,
 } from '../../cli/commands/session-archive.js';
 import { runSessionArchiveHook } from '../session-archive/hook.js';
-import { listArchives, prunePlan } from '../session-archive/store.js';
+import { archiveTranscripts, listArchives, listTranscripts, prunePlan } from '../session-archive/store.js';
 import { searchSessionHistory } from '../session-history-search/index.js';
 
 const DAY_MS = 86_400_000;
@@ -294,6 +294,24 @@ describe('omc session archive, archived, restore', () => {
     expect(sha256(readFileSync(unpacked))).toBe(sha256(before));
     expect(unpacked.startsWith(archiveDir)).toBe(true);
     expect(existsSync(original)).toBe(false);
+  });
+});
+
+describe('session archive move window and archive meta log', () => {
+  it('refuses --move of a session written to after it was listed', () => {
+    const file = writeTranscript(SESSION, 0);
+    // The listing saw the session two days ago; it was written to just now.
+    const listed = { sessionId: SESSION, project: PROJECT, filePath: file, mtimeMs: Date.now() - 2 * DAY_MS, size: 1 };
+
+    expect(() => archiveTranscripts([listed], { move: true })).toThrow(/changed within the last 10 minutes/);
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('writes the archive meta log for its owner only', () => {
+    writeTranscript(SESSION, 25);
+    archiveTranscripts(listTranscripts());
+
+    expect(statSync(join(archiveDir, 'archive-meta.jsonl')).mode & 0o777).toBe(0o600);
   });
 });
 
