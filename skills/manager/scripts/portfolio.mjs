@@ -11,7 +11,7 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -143,8 +143,9 @@ async function stateRootOf(fs, root) {
 
 /** The highest ancestor of `directory` whose OMC state root is still `omcRoot`: the top of the repository or workspace. */
 async function repositoryTop(directory, omcRoot) {
-  const home = resolve(homedir());
-  let top = directory;
+  const home = await realpath(homedir()).catch(() => resolve(homedir()));
+  // The walk starts from the real directory, so a link into a repository subdirectory climbs from that repository.
+  let top = await realpath(directory);
   // The home directory is the top of the shared home state, so the walk stops there and never reaches '/'.
   while (top !== home) {
     // With OMC_STATE_DIR the checkouts of one repository (worktrees, workspace members) share a state root: stop at the checkout top.

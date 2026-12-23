@@ -15,7 +15,8 @@
  *
  * Firefox expiry is in milliseconds from database schema 16 on and is written in seconds. Firefox session cookies are
  * not stored in cookies.sqlite, so they are not exported. A partitioned cookie is exported only when its top-level site is
- * the domain or a parent of it; a partitioned copy is dropped when an unpartitioned cookie has the same name, host and path.
+ * the domain or a parent of it; a partitioned copy is dropped when a live unpartitioned cookie has the same name, host and path, and an expired unpartitioned
+ * cookie is dropped when a live partitioned copy has the same key.
  *
  * Chromium values are read on Linux only. Their encryption is decrypted with the v10 key (fixed) or
  * the v11 key (keyring, under application chrome or chromium, whichever decrypts); from cookie database schema version 24
@@ -217,11 +218,14 @@ function isExpired(expires) {
 }
 
 // Keeps the unpartitioned cookies and the partitioned ones whose top-level site is the domain or a parent of it, so the
-// first-party session of the domain stays. A partitioned copy is dropped when a live unpartitioned cookie has the same key:
-// an expired one does not hide a fresh copy.
+// first-party session of the domain stays. A partitioned copy is dropped when a live unpartitioned cookie has the same key.
+// An expired unpartitioned cookie is dropped when a live partitioned copy has the same key, so the export holds one live
+// cookie per key.
 function keepFirstParty(entries, domain) {
   const plain = new Set(entries.filter((entry) => !entry.partitioned && !entry.expired).map((entry) => entry.key));
-  return entries.filter((entry) => !entry.partitioned || (entry.site !== null && inDomain(domain, entry.site) && !plain.has(entry.key)));
+  const kept = new Set(entries.filter((entry) => entry.partitioned && entry.site !== null && inDomain(domain, entry.site) && !plain.has(entry.key)));
+  const live = new Set([...kept].filter((entry) => !entry.expired).map((entry) => entry.key));
+  return entries.filter((entry) => (entry.partitioned ? kept.has(entry) : !(entry.expired && live.has(entry.key))));
 }
 
 function readFirefox(profileDir, domain, fs) {

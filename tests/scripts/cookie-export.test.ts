@@ -557,14 +557,14 @@ describe('cookie export from a dedicated browser profile', () => {
     expect(values).toEqual(['kept']);
   });
 
-  it('an expired unpartitioned cookie does not hide a fresh partitioned copy of the same key', () => {
+  it('an expired unpartitioned cookie is dropped when a fresh partitioned copy of the same key is exported', () => {
     const profile = join(root, 'profiles', 'cr-expired-plain');
     makeChromiumProfile(profile, [
       { host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('old'), V10_KEY), expiresUtc: 10_000_000 },
       { host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('fresh'), V10_KEY), topFrameSite: 'https://ex.com' },
     ]);
     const values = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux' }).map((cookie) => cookie.value).sort();
-    expect(values).toEqual(['fresh', 'old']);
+    expect(values).toEqual(['fresh']);
   });
 
   it('removes the temporary file when writing the export fails, and leaves no export behind', () => {

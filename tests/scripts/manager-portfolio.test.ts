@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,6 +56,22 @@ function addWorktree(repo: string, path: string): void {
   const add = spawnSync('git', ['-C', repo, 'worktree', 'add', '-q', '--detach', path]);
   expect(add.status, add.stderr.toString()).toBe(0);
 }
+
+/** The dist resolver of a plugin copy: the git top level of a directory, or null outside git, and the OMC root beside it. */
+const WORKTREE_PATHS_DIST = `import { execFileSync } from 'node:child_process';
+function topLevel(directory) {
+  try {
+    return execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return null;
+  }
+}
+export const getWorktreeRoot = topLevel;
+export const getGitTopLevel = topLevel;
+export function getOmcRoot(root) {
+  return (root ?? process.env.HOME) + '/.omc';
+}
+`;
 
 /** Environment without the plugin root or the state dir variables, so the default state root is the one of the directory. */
 function cleanEnv(home: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
@@ -256,6 +272,36 @@ describe('manager portfolio', () => {
     expect(calls).toEqual([worktree]);
     expect(portfolio.roots[0]).toMatchObject({ root: join(worktree, 'pakiet') });
     expect(portfolio.coverageGaps).toEqual([]);
+  });
+
+  it('walks up from the real directory of a link into a repository subdirectory, so the repository top is read', async () => {
+    const plugin = join(work, 'plugin-real');
+    mkdirSync(join(plugin, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(plugin, 'package.json'), '{"type": "module"}\n');
+    writeFileSync(join(plugin, 'dist', 'lib', 'worktree-paths.js'), WORKTREE_PATHS_DIST);
+    const sub = join(rootWithPlan, 'pakiet');
+    mkdirSync(sub, { recursive: true });
+    const link = join(work, 'link');
+    symlinkSync(sub, link);
+    const saved = process.env.CLAUDE_PLUGIN_ROOT;
+    process.env.CLAUDE_PLUGIN_ROOT = plugin;
+    try {
+      const calls: string[] = [];
+      const portfolio = await readPortfolio({
+        roots: [link],
+        window: { start: '2026-12-17T00:00', end: '2026-12-18T00:00', tz: 'Europe/Berlin' },
+        inventory: async (root: string) => {
+          calls.push(root);
+          return { total: 1, complete: 0, inProgress: 1, pending: 0, unreadable: 0 };
+        },
+      });
+      expect(calls).toEqual([rootWithPlan]);
+      expect(portfolio.roots[0]).toMatchObject({ root: link });
+      expect(portfolio.coverageGaps).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = saved;
+    }
   });
 
   it('counts a planner plan with checked items as in progress, and a legacy ultragoal plan by the ledger beside its goals.json', () => {
