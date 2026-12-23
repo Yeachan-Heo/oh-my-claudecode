@@ -910,7 +910,7 @@ With the switch on:
 - `wiki_timeline` lists the live claims, except confirmations, by `occurred_at`, `recorded_at`, `updated_at` or `due_at`, grouped by day or by source.
 - `wiki_status` returns the ontology fingerprint, the counts, and the evidence that drifted or went missing.
 - `wiki_lint` adds `claim-contradiction` (a `contradicts` annotation and the claim it annotates, both live), `claim-health` (no evidence, drift, missing file, missing subject or relation target page, or past `expires_at`) and `privacy-review` (a claim with recall fields that rests on private evidence). `wiki_lint {writeReports: true}` and `omc memory report` write `.omc/wiki/reports/lint.md`.
-- With `OMC_WIKI_GRAPH=1`, active relation claims are edges of `wiki_graph`; a `reaffirms` or `contradicts` annotation is not an edge of its own.
+- With `OMC_WIKI_GRAPH=1`, active relation claims are edges of `wiki_graph`, except claims whose `from` or `to` page is missing, withdrawn or superseded; a `reaffirms` or `contradicts` annotation is not an edge of its own.
 
 ## Task List
 
