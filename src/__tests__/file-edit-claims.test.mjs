@@ -59,6 +59,21 @@ const ownershipOf = (sessionId, agentId) => {
   return state.agents.find((a) => a.agent_id === agentId)?.file_ownership;
 };
 
+describe('releaseLock', () => {
+  it('refuses to release a claim within its lease, and the message says that the lease holds it', () => {
+    trackerState('s1', { a1: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(releaseLock(file('src/x.ts'), { directory: project })).toBe(1);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('is still within its lease'));
+    } finally {
+      error.mockRestore();
+    }
+    expect(claimCount()).toBe(1);
+  });
+});
+
 describe('fileLocksOn', () => {
   it('is on only for OMC_FILE_LOCKS=1', () => {
     expect(fileLocksOn({ OMC_FILE_LOCKS: '1' })).toBe(true);
@@ -347,6 +362,7 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `chmod +x ${file('src/a.sh')}` } });
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `chmod 755 ${file('src/a.sh')}` } }))).toBe('deny');
+    expect(claimCount()).toBe(1);
   });
 
   it('claims the file a copy writes into a directory, not the directory, so two agents copying into one directory do not block each other', () => {
@@ -396,6 +412,68 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `install --mode 755 ${file('x.sh')} ${file('dir')}/` } }))).toBeNull();
     expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `install --mode 755 ${file('y.sh')} ${file('dir')}/` } }))).toBeNull();
     expect(claimCount()).toBe(2);
+  });
+
+  it('claims the file a copy writes into a directory named without a trailing slash, and denies an overwrite of it', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp ${file('a.ts')} ${file('src')}` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `cp ${file('b.ts')} ${file('src')}` } }))).toBeNull();
+    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBe('deny');
+    expect(claimCount()).toBe(2);
+  });
+
+  it('denies a copy into a directory named without a trailing slash that overwrites a file another agent claimed', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    hook(editOf('a1', 'src/x.ts'));
+    const denied = hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `cp ${file('other/x.ts')} ${file('src')}` } });
+    expect(decisionOf(denied)).toBe('deny');
+    expect(reasonOf(denied)).toContain('x.ts');
+  });
+
+  it('claims the file a move writes into a directory, named after its source', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `mv ${file('a.ts')} ${file('src')}/` } }))).toBeNull();
+    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBe('deny');
+  });
+
+  it('claims the file a copy writes into the directory of -t, named after its source', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp -t ${file('src')} ${file('a.ts')}` } }))).toBeNull();
+    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBe('deny');
+  });
+
+  it('claims the file an rsync of one file writes into a directory, named after its source', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `rsync -a ${file('a.ts')} ${file('src')}/` } }))).toBeNull();
+    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBe('deny');
+  });
+
+  it('claims the file an rsync -T writes into a directory, since -T there takes a value and is no target', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `rsync -a -T ${file('tmp')} ${file('a.ts')} ${file('src')}/` } }))).toBeNull();
+    expect(decisionOf(hook(editOf('a2', 'src/a.ts')))).toBe('deny');
+    expect(existsSync(fileClaimPath(stateDir, file('src')))).toBe(false);
+  });
+
+  it('claims the link path of an ln -sfn into a real directory, not the directory itself', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    mkdirSync(file('dir'), { recursive: true });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `ln -sfn ${file('a.ts')} ${file('dir')}` } }))).toBeNull();
+    expect(existsSync(fileClaimPath(stateDir, join(file('dir'), 'a.ts')))).toBe(true);
+    expect(existsSync(fileClaimPath(stateDir, file('dir')))).toBe(false);
+  });
+
+  it('claims no file for a copy whose source is a glob, since the name is not one file', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `cp ${file('build')}/*.d.ts ${file('src')}/` } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: `cp ${file('other')}/*.d.ts ${file('src')}/` } }))).toBeNull();
+    expect(claimCount()).toBe(0);
+  });
+
+  it('claims the base name of a member that unzip -j extracts into a directory', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `unzip -jo ${file('pkg.zip')} src/x.ts -d ${file('out')}` } }))).toBeNull();
+    expect(decisionOf(hook(editOf('a2', 'out/x.ts')))).toBe('deny');
   });
 
   it('claims a named member of an unzip, so an edit of that file by another agent is denied', () => {
