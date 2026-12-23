@@ -697,26 +697,12 @@ const INCLUDE_VALUE = /(?:^|')include(?:if)?\./i;
 const CONFIG_READ_OPTIONS = new Set(['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--get-color', '--get-colorbool', '--list', '-l']);
 const CONFIG_WRITE_OPTIONS = new Set(['--add', '--replace-all', '--unset', '--unset-all', '--rename-section', '--remove-section', '--edit', '-e']);
 
-// The options of git config that take no word of their own. Before the key only these may stand: after any other option every word is read as a key.
-const CONFIG_BARE_OPTIONS = new Set(['--global', '--local', '--system', '--worktree', '--add', '--replace-all', '--all']);
-
 // The arguments of git config that write a key defining an alias or an include. A read (--get, --list) writes nothing, and a key with no value is a read.
 function writesSourceKey(args) {
   if (args.some((arg) => CONFIG_READ_OPTIONS.has(arg))) return false;
-  const words = args.filter((arg) => !arg.startsWith('-'));
-  const writes = words.length >= 2 || args.some((arg) => CONFIG_WRITE_OPTIONS.has(arg));
-  return writes && configKeyWords(args, words).some((key) => SOURCE_KEY.test(key) || unreadableName(key));
-}
-
-// The words that may be the key. git config KEY VALUE takes the key first, so a value the guard cannot read (git config user.name "$NAME") is no key. The
-// unreadable words are skipped only when the first word after the options (and after set) is a readable key that is not a source key, and the options before
-// it take no word. Every other layout reads every word, as before.
-function configKeyWords(args, words) {
-  const firstWord = args.findIndex((arg) => !arg.startsWith('-'));
-  const options = firstWord < 0 ? args : args.slice(0, firstWord);
-  const key = words[words[0] === 'set' ? 1 : 0];
-  const plainKey = key !== undefined && !unreadableName(key) && !SOURCE_KEY.test(key);
-  return plainKey && options.every((arg) => CONFIG_BARE_OPTIONS.has(arg)) ? words.filter((word) => !unreadableName(word)) : words;
+  const keys = args.filter((arg) => !arg.startsWith('-'));
+  const writes = keys.length >= 2 || args.some((arg) => CONFIG_WRITE_OPTIONS.has(arg));
+  return writes && keys.some((key) => SOURCE_KEY.test(key) || unreadableName(key));
 }
 
 // Whether a simple command is a git config that writes such a key: the subcommand is the first word after the git options.
@@ -1483,7 +1469,7 @@ function destructiveCommandLabel(command, cwd) {
     if (oversized) return { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true };
     activeBudget = freshBudget();
     // The second detector starts from the variables of the whole command, here-document lines included, as the first one reads them. A nested body
-    // inherits the variables of the path that reaches it, so it is read once per set of inherited variables, and each read is charged to the budget.
+    // then inherits the same variables on every path that reaches it, so it is read once, not once per set of enclosing bodies.
     const label = parsedDestructiveLabel(command, new Set(), assigned, true);
     return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
   } finally {
@@ -1770,13 +1756,9 @@ function listBodies(source, lists, docAt) {
 
 // topLevel: the command is the command line itself (see destructiveLabel): its pushes may be exempt under the team PR flow.
 function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map(), topLevel = false) {
-  // A text is read once for each set of inherited assignments: under other assignments the same text may run another alias. Each such set is a new key,
-  // and its length is charged to the budget of the pass, empty texts included, so the reads of a nest stay within the budget.
-  const budget = activeBudget ?? freshBudget();
+  // A text is read once for each set of inherited assignments: under other assignments the same text may run another alias.
   const key = JSON.stringify([command, [...inherited]]);
   if (seen.has(key)) return null;
-  budget.remaining -= key.length;
-  if (budget.remaining < 0) return OVERSIZED_LABEL;
   seen.add(key);
   const parsed = tokenizeBash(command);
   if (parsed.errors.some((e) => e.kind === 'too-deep')) return TOO_DEEP_LABEL;
@@ -1799,12 +1781,15 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
     }
   }
   // A body that a shell runs is command text: it is read the way a command line is, so a hook-bypass commit in it keeps its label.
-  // Each body is read again as text, so its length is charged to the text budget, as a shell text is.
+  // Each body is read again as text, so its length, and the length of the variables it inherits, is charged to the text budget, empty bodies
+  // included: nested here-documents read at most the budget allows.
   // The body inherits the variables of the text, as the text of bash -c does, so the same aliases are read in it.
+  const budget = activeBudget ?? freshBudget();
   for (const { text, sourced } of scriptBodies(command, parsed.tokens, heredocsByStart(parsed.heredocs))) {
-    budget.remaining -= text.length;
+    const child = sourced ? new Map(assigned).set(CONFIG_WRITTEN, ['']) : assigned;
+    budget.remaining -= text.length + JSON.stringify([...child]).length;
     if (budget.remaining < 0) return OVERSIZED_LABEL;
-    const label = parsedDestructiveLabel(text, seen, sourced ? new Map(assigned).set(CONFIG_WRITTEN, ['']) : assigned);
+    const label = parsedDestructiveLabel(text, seen, child);
     if (label) return label;
   }
   return null;

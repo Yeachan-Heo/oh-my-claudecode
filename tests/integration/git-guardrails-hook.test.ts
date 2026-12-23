@@ -957,7 +957,7 @@ describe('git-guardrails hook', () => {
     ['builtin eval "export HOME=/tmp/h"; git x', 'git alias to inspect'],
     ['time eval "export HOME=/tmp/h"; git x', 'git alias to inspect'],
     ['{ eval "export HOME=/tmp/h"; }; git x', 'git alias to inspect'],
-    // The key of a config write is the first word: a key a shell may expand is refused, whatever the words after it are.
+    // Every word after git config is read: a key a shell may expand is refused, whatever the words after it are.
     ['sh -c \'git config "$NAME" push\'; git lfs pull', 'git alias to inspect'],
     // An option that takes a word of its own puts the key after it: every word is read, so the unreadable key after -f FILE is refused.
     ['git config --file /tmp/c.cfg "$KEY" push; git lfs pull', 'git alias to inspect'],
@@ -965,6 +965,12 @@ describe('git-guardrails hook', () => {
     ['git config set alias.x \'reset --hard\'; git x', 'git alias to inspect'],
     ['git config set --global alias.co \'!git push -f\'; git co', 'git alias to inspect'],
     ['git config -t path alias.x \'reset --hard\'; git x', 'git alias to inspect'],
+    // A value the guard cannot read is read as a key too: git config user.name "$NAME" in a shell text may write an alias, so the next unknown git
+    // subcommand is refused. This is the known cost of that cautious rule; the workaround is a separate command.
+    ['sh -c \'git config user.name "$NAME"\'; git lfs pull', 'git alias to inspect'],
+    ['sh -c \'git config set user.name "$NAME"\'; git lfs pull', 'git alias to inspect'],
+    ['git config set -f /tmp/c.cfg "$KEY" push; git lfs pull', 'git alias to inspect'],
+    ['git config rename-section foo "$DST"; git x', 'git alias to inspect'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -983,8 +989,9 @@ describe('git-guardrails hook', () => {
   });
 
   // Forty substitutions nested in unquoted here-document bodies, each with an assignment of its own: the innermost git commit -n is read, and the guard answers
-  // within the hook's time limit (hooks/hooks.json: 20 s for git-guardrails.mjs). A commit label does not end the first detector, so the second one reads the
-  // nest to its bottom. The depth is under the tokenizer's nesting limit (MAX_NESTING, 64).
+  // within the hook's time limit (hooks/hooks.json: 20 s for git-guardrails.mjs). The commit label is decided by the second detector, which reads the whole text
+  // once: parsedSubcommands collects the substitutions of every unquoted body from that one parse, so git commit -n is found in the loop over the subcommands,
+  // before scriptBodies reads any body again. The depth is under the tokenizer's nesting limit (MAX_NESTING, 64).
   it('reads forty nested substitutions in unquoted here-documents within the hook time limit', async () => {
     let text = 'git commit -n -m x';
     for (let level = 39; level >= 0; level -= 1) {
@@ -1007,6 +1014,21 @@ describe('git-guardrails hook', () => {
     }
     const started = Date.now();
     const result = await runHook(`cat <<'Q'\n'\nQ\n${text}`, enabled);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "shell text too large to inspect"');
+  }, 30_000);
+
+  // The variables a text inherits are charged to the budget with each body that reads them. The assignment of about 100 kB before the here-document nest is
+  // inherited by all thirty bodies, so the budget ends the walk after about twenty of them. The nest holds no git command and no alias, so the charge is the
+  // only reason for the refusal.
+  it('charges the variables inherited by a nest of here-documents to the budget', async () => {
+    let text = 'echo ok';
+    for (let level = 30; level >= 1; level -= 1) {
+      text = `bash <<E${level}\n: $(${text}\n)\nE${level}`;
+    }
+    const started = Date.now();
+    const result = await runHook(`V=${'a'.repeat(100_000)}\ncat <<'Q'\n'\nQ\n${text}`, enabled);
     expect(Date.now() - started).toBeLessThan(20_000);
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('blocked "shell text too large to inspect"');
@@ -1044,10 +1066,6 @@ describe('git-guardrails hook', () => {
     // The contrasts of the wrappers above: the wrapper is skipped and the command behind it is not destructive, or it is not git.
     // Git config on the command line that defines no destructive alias, or an alias the command does not run.
     'git -c user.name=x commit',
-    // A value after the key of a config write is not a key: only the first word is read as the key.
-    'sh -c \'git config user.name "$NAME"\'; git lfs pull',
-    // The same with the set subcommand: its key is user.name, and the unreadable value after it is not a key.
-    'sh -c \'git config set user.name "$NAME"\'; git lfs pull',
     // A wrapper that is not in this shell (sudo) runs eval in a child process, so its assignment does not reach git x.
     'sudo eval "export HOME=/tmp/h"; git x',
     'git reset --soft HEAD~1',
