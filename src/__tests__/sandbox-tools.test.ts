@@ -1,5 +1,5 @@
 /**
- * The sandbox tools (sandbox_run, sandbox_batch, store_add): their registration behind OMC_ENABLE_TOOLS=sandbox and
+ * The sandbox tools (sandbox_run, sandbox_batch, store_add): their registration behind OMC_ENABLE_TOOLS=sandbox-run and
  * OMC_DISABLE_TOOLS, the run of python, node and bash in a child process with a 30 s limit, and the reply of a large
  * output: its best chunks for `intent` and its sha, which output_fetch reads back from the output index.
  */
@@ -49,14 +49,14 @@ const replyText = (reply: Reply) => reply.content.map((part) => part.text).join(
 const SHA_IN_TEXT = /sha=([0-9a-f]{12})/;
 
 describe('sandbox tools: registration', () => {
-  it('are not registered without OMC_ENABLE_TOOLS=sandbox', () => {
+  it('are not registered without OMC_ENABLE_TOOLS=sandbox-run', () => {
     for (const env of [{}, { OMC_ENABLE_TOOLS: 'sqlite' }]) {
       const names = buildAllTools(env).map((tool) => tool.name);
       expect(names, JSON.stringify(env)).not.toContain('sandbox_run');
     }
   });
 
-  it('are registered with OMC_ENABLE_TOOLS=sandbox in the sandbox category, with destructiveHint', () => {
+  it('are registered with OMC_ENABLE_TOOLS=sandbox-run in the sandbox-run category, with destructiveHint', () => {
     const tool = toolNamed('sandbox_run');
     expect(tool.category).toBe('sandbox-run');
     expect(tool.annotations?.destructiveHint).toBe(true);
