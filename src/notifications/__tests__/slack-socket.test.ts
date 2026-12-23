@@ -112,6 +112,17 @@ describe("SlackSocketClient", () => {
       expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     });
 
+    it("rejects on HTTP 401 whose body is not JSON when failOnRefusal is set", async () => {
+      vi.mocked(globalThis.fetch).mockResolvedValue({
+        status: 401,
+        json: () => Promise.reject(new SyntaxError("Unexpected token < in JSON")),
+      } as unknown as Response);
+      const client = new SlackSocketClient(config, mockHandler, mockLog);
+
+      await expect(client.start({ failOnRefusal: true })).rejects.toThrow("Unexpected token < in JSON");
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    });
+
     it.each(["ratelimited", "internal_error", "fatal_error"])(
       "keeps reconnecting after the transient Slack error %s when failOnRefusal is set",
       async (error) => {
