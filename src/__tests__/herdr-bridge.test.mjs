@@ -15,22 +15,30 @@ import {
   rollupTeamState,
   sanitizeMessage,
 } from '../../scripts/lib/herdr-bridge.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const SCRIPTS_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'scripts');
 // The hook entry point's seq lock limits (scripts/lib/herdr-bridge.mjs HOOK_SEQ_LOCK).
 const HOOK_LOCK_FOR_TEST = { attempts: 3, busyTimeoutMs: 20, processProbeTimeoutMs: 50, overallTimeoutMs: 100 };
 const REPORT_SCRIPT = join(SCRIPTS_DIR, 'herdr-report.mjs');
-// The reasons herdr-bridge.mjs gives when a lock was busy and no report was sent (SEQ_LOCK_BUSY_REASON, AUTHORITY_LOCK_BUSY_REASON).
+// The reasons herdr-bridge.mjs gives when no report was sent because a lock was not taken (SEQ_LOCK_BUSY_REASON, AUTHORITY_LOCK_BUSY_REASON).
+// The seq reason also covers a lock that could not be verified, so a skip means the lock was not taken, not necessarily that it was busy.
 const LOCK_BUSY_REASONS = ['seq lock busy: no report sent', 'authority lock busy: no report sent'];
-// herdr-report.mjs prints nothing when it skips a report, so this script runs the same call and writes the outcome to stdout:
-// the skip reason is the only proof that a missing report was blocked by a busy lock.
+// herdr-report.mjs prints nothing when it skips a report, so this script runs the same call and writes the outcome to stdout.
+// It writes OUTCOME_READY to stderr just before the call, so a test knows the report has started.
+const OUTCOME_READY = 'ready';
+// The transport limit is wide so a slow start of the fake binary cannot turn into ok: false. The 5 s hook limit is tested on herdr-report.mjs.
+const OUTCOME_TRANSPORT_TIMEOUT_MS = 30_000;
+// The lock is released this long after the report call starts: inside the 500 ms the standalone seq lock wait allows.
+const RELEASE_AFTER_READY_MS = 150;
 const BRIDGE_URL = pathToFileURL(join(SCRIPTS_DIR, 'lib', 'herdr-bridge.mjs')).href;
 const OUTCOME_SCRIPT = [
-  `import { reportHerdrLifecycle, STANDALONE_TRANSPORT_TIMEOUT_MS } from ${JSON.stringify(BRIDGE_URL)};`,
+  `import { reportHerdrLifecycle } from ${JSON.stringify(BRIDGE_URL)};`,
   'const chunks = [];',
   'for await (const chunk of process.stdin) chunks.push(chunk);',
   'const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));',
-  'const outcome = await reportHerdrLifecycle(data.hook_event_name, data, process.env, { timeoutMs: STANDALONE_TRANSPORT_TIMEOUT_MS });',
+  `process.stderr.write("${OUTCOME_READY}\\n");`,
+  `const outcome = await reportHerdrLifecycle(data.hook_event_name, data, process.env, { timeoutMs: ${OUTCOME_TRANSPORT_TIMEOUT_MS} });`,
   'process.stdout.write(JSON.stringify(outcome));',
 ].join('\n');
 const PANE_ENV = { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', OMC_HERDR_BRIDGE: '1' };
@@ -115,6 +123,36 @@ async function holdLockInAnotherProcess(filePath) {
 
 function readSeqs() {
   return readRawArgv().map((line) => Number(/--seq (\d+)/.exec(line)?.[1]));
+}
+
+// Runs OUTCOME_SCRIPT with one hook payload; resolves with the exit code and the outcome it printed.
+// onReady runs once, when the script has started its report call.
+function runOutcomeProcess(payload, env, onReady) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', OUTCOME_SCRIPT], { cwd: dir, env });
+    let stdout = '';
+    let stderr = '';
+    let ready = false;
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+      if (!ready && onReady && stderr.includes(OUTCOME_READY)) {
+        ready = true;
+        onReady();
+      }
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      try {
+        resolve({ code, outcome: JSON.parse(stdout) });
+      } catch (error) {
+        reject(error);
+      }
+    });
+    child.stdin.end(JSON.stringify(payload));
+  });
 }
 
 function listenSocket(onRequest) {
@@ -243,24 +281,10 @@ describe('herdr lifecycle bridge: CLI transport', () => {
     process.env.OMC_STATE_DIR = stateDir;
     let results;
     try {
-      results = await Promise.all(Array.from({ length: 20 }, () => new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, ['--input-type=module', '-e', OUTCOME_SCRIPT], {
-          cwd: dir,
-          env: isolatedEnv({ ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_STATE_DIR: stateDir }),
-        });
-        let stdout = '';
-        child.stdout.setEncoding('utf8');
-        child.stdout.on('data', (chunk) => { stdout += chunk; });
-        child.on('error', reject);
-        child.on('close', (code) => {
-          try {
-            resolve({ code, outcome: JSON.parse(stdout) });
-          } catch (error) {
-            reject(error);
-          }
-        });
-        child.stdin.end(JSON.stringify({ hook_event_name: 'Notification', notification_type: 'permission_prompt', cwd: dir }));
-      })));
+      results = await Promise.all(Array.from({ length: 20 }, () => runOutcomeProcess(
+        { hook_event_name: 'Notification', notification_type: 'permission_prompt', cwd: dir },
+        isolatedEnv({ ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_STATE_DIR: stateDir }),
+      )));
     } finally {
       if (previous === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = previous;
@@ -281,6 +305,34 @@ describe('herdr lifecycle bridge: CLI transport', () => {
     expect(seqs).toHaveLength(sent.length);
     expect([...seqs].sort((a, b) => a - b)).toEqual([...sent].sort((a, b) => a - b));
     expect(new Set(seqs).size).toBe(seqs.length);
+  }, 60_000);
+
+  it('sends a standalone report when the seq lock is released during its wait', async () => {
+    const stateDir = join(dir, 'state-dir');
+    const previous = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    let seqPath;
+    try {
+      seqPath = herdrSeqPath(await resolveOmcStateRoot(dir));
+    } finally {
+      if (previous === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous;
+    }
+    // Another process holds the seq lock while the report starts. It releases the lock RELEASE_AFTER_READY_MS after the report
+    // call starts, so a report that waits for the lock sends, and one that gives up at once is skipped.
+    const holder = await holdLockInAnotherProcess(seqPath);
+    try {
+      const { code, outcome } = await runOutcomeProcess(
+        { hook_event_name: 'Notification', notification_type: 'permission_prompt', cwd: dir },
+        isolatedEnv({ ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_STATE_DIR: stateDir }),
+        () => { setTimeout(() => { void holder.release(); }, RELEASE_AFTER_READY_MS); },
+      );
+      expect(code).toBe(0);
+      expect(outcome).toMatchObject({ attempted: true, ok: true });
+      expect(readSeqs()).toEqual([outcome.seq]);
+    } finally {
+      await holder.release();
+    }
   }, 60_000);
 
   it('keeps a developer pane socket out of the concurrent report processes', async () => {
