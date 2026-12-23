@@ -79,6 +79,22 @@ describe('manual skill contract', () => {
   });
 });
 
+describe('graph-design guidance', () => {
+  const text = readFileSync(join(ROOT, 'skills', 'graph-design', 'SKILL.md'), 'utf8');
+
+  it('says a rerun with the same run_id repeats the stored result, and names how to run again', () => {
+    expect(text).toContain('repeats its stored result');
+    expect(text).toContain('a new `run_id`');
+    expect(text).toContain('--runs-root <other dir>');
+  });
+
+  it('says an agent answer does not stop the run, and makes a command node that exits non-zero the gate', () => {
+    expect(text).toContain('does not stop the run');
+    expect(text).toContain('does not reach later nodes');
+    expect(text).toContain('exits non-zero');
+  });
+});
+
 describe('actions-audit --report-only and decision log', () => {
   const text = readFileSync(join(ROOT, 'skills', 'actions-audit', 'SKILL.md'), 'utf8');
 
