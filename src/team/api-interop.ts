@@ -631,7 +631,8 @@ function findWorkerDispatchTarget(
 {
   return teamReadConfig(teamName, cwd).then((config) => {
     if (toWorker === 'leader-fixed') {
-      return { paneId: config?.leader_pane_id ?? undefined };
+      // The leader's state root is absolute: a leader started in a subdirectory must not resolve the mailbox against its own cwd.
+      return { paneId: config?.leader_pane_id ?? undefined, instructionStateRoot: teamStateRoot(cwd, teamName) };
     }
     const recipient = config?.workers.find((worker) => worker.name === toWorker);
     return {
