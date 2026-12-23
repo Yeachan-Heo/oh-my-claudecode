@@ -44,7 +44,7 @@ function writeCompletePluginPayload(root: string): void {
 
 function shippedStandaloneHookPayload(filename: string, location: 'hooks' | 'hooks/lib'): string {
   if (location === 'hooks') {
-    if (filename === 'find-node.sh') {
+    if (filename === 'find-node.sh' || filename === 'workflow-drift-guard.mjs') {
       return readFileSync(join(process.cwd(), 'scripts', filename), 'utf-8');
     }
     return readFileSync(join(process.cwd(), 'templates', 'hooks', filename), 'utf-8');
@@ -743,6 +743,7 @@ describe('install() plugin-provided hook deduplication (#2252)', () => {
       'persistent-mode.mjs',
       'code-simplifier.mjs',
       'stop-continuation.mjs',
+      'workflow-drift-guard.mjs',
       'find-node.sh',
     ];
     for (const filename of legacyFiles) {
@@ -768,6 +769,20 @@ describe('install() plugin-provided hook deduplication (#2252)', () => {
     expect(readFileSync(join(hooksDir, 'notify-mac.sh'), 'utf-8')).toBe('user hook');
     expect(readFileSync(join(hooksLibDir, 'user-helper.mjs'), 'utf-8')).toBe('user helper');
     expect(readFileSync(join(hooksDir, 'attention', 'notify.mjs'), 'utf-8')).toBe('user nested hook');
+  });
+
+  it('keeps a workflow-drift-guard.mjs copy that differs from the shipped file', async () => {
+    setupPluginWithHooks();
+
+    const hooksDir = join(testClaudeDir, 'hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    writeFileSync(join(hooksDir, 'workflow-drift-guard.mjs'), 'user guard');
+
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+
+    expect(result.success).toBe(true);
+    expect(readFileSync(join(hooksDir, 'workflow-drift-guard.mjs'), 'utf-8')).toBe('user guard');
   });
 
   it('preserves helpers when a default-format standalone OMC hook remains active in plugin mode', async () => {

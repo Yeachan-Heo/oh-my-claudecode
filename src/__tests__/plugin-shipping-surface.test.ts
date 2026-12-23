@@ -247,10 +247,34 @@ describe('plugin shipping surface transaction', () => {
     );
   });
 
-  it('ships the session coordinator bundle as a required package payload', () => {
-    const packageJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { files: string[] };
+  it('ships the session coordinator bundle through the bridge directory and the build script, not an explicit files entry', () => {
+    const packageJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
+      files: string[];
+      scripts: Record<string, string>;
+    };
 
-    expect(packageJson.files).toContain('bridge/session-coordinator-mcp.cjs');
+    expect(packageJson.files).toContain('bridge');
+    expect(packageJson.files).not.toContain('bridge/session-coordinator-mcp.cjs');
+    expect(packageJson.scripts.build).toContain('npm run build:session-coordinator');
+  });
+
+  it('passes verify without the session coordinator bundle and inventories it when the bundle is present', async () => {
+    const absent = createFixture();
+    const absentResult = run(absent.root, 'verify');
+    expect(absentResult.status).toBe(0);
+
+    const module = await shippingSurface;
+    expect(module.inspectPluginShippingSurface(absent.root).requiredPaths).not.toContain(
+      'bridge/session-coordinator-mcp.cjs',
+    );
+
+    const present = createFixture();
+    writeFileSync(join(present.root, 'bridge', 'session-coordinator-mcp.cjs'), 'module.exports = true;\n');
+    const presentResult = run(present.root, 'verify');
+    expect(presentResult.status).toBe(0);
+    expect(module.inspectPluginShippingSurface(present.root).requiredPaths).toContain(
+      'bridge/session-coordinator-mcp.cjs',
+    );
   });
 
   it('fails closed when a reachable generated module is missing', () => {
