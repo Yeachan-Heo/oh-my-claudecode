@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
+import { offRecordMarkerPath } from '../../../scripts/lib/off-record-gate.mjs';
 import { cloudflarePagesSettings, createCloudflarePagesProvider, publishSwitchOn } from '../../tools/artifact/cloudflare-pages.js';
 import { collectArtifactFiles, publishArtifact } from '../../tools/artifact/core.js';
 import type { SessionTarget } from '../session-artifacts.js';
@@ -57,11 +57,16 @@ export async function publishSession(input: PublishSessionInput): Promise<Publis
   if (!publishSwitchOn(input.env)) {
     return { exitCode: 1, lines: ['Publishing is off. Set OMC_PUBLISH=1 to enable omc publish.'] };
   }
-  // An off-record session sends nothing. Its marker is read here, before the transcript, the page or any request is touched.
-  if (isOffRecordEgress({ sessionId: input.sessionId }, input.env)) {
+  // An off-record session sends nothing. The marker alone refuses it, without OMC_OFF_RECORD=1 in this terminal.
+  // It is read here, before the transcript, the page or any request is touched.
+  const marker = offRecordMarkerPath(input.sessionId, input.env);
+  if (marker !== undefined && existsSync(marker)) {
     return {
       exitCode: 1,
-      lines: [`Session ${input.sessionId} is off-record (marked with \`omc: off-record\`): nothing is published.`],
+      lines: [
+        `Session ${input.sessionId} is off-record (marked with \`omc: off-record\`): nothing is published.`,
+        'To publish it, run `omc: on-record` as the first line of a prompt in that session, then publish again.',
+      ],
     };
   }
   // The transcript holds the messages; a SessionMetrics summary does not, so it is not enough to publish.

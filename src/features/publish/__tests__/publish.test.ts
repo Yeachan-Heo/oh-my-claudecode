@@ -1453,6 +1453,26 @@ describe('off-record session', () => {
     expect(existsSync(join(root, '.omc'))).toBe(false);
   });
 
+  it('refuses a marked session with --yes when the terminal has no OMC_OFF_RECORD=1, and sends no request', async () => {
+    const markEnv = { ...CLOUD_ENV, OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(fixtures, 'jev') };
+    setOffRecord({ sessionId: 'abc', offRecord: true }, markEnv);
+    const env = { ...CLOUD_ENV, OMC_JEV_LOG_DIR: join(fixtures, 'jev') };
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [transcriptTarget()],
+      confirm: true,
+      env,
+      fetchFn,
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.lines.join('\n')).toContain('off-record');
+    expect(result.lines.join('\n')).toContain('omc: on-record');
+    expect(calls).toEqual([]);
+    expect(existsSync(join(root, '.omc'))).toBe(false);
+  });
+
   it('publishes a session without the marker', async () => {
     const env = { ...CLOUD_ENV, OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(fixtures, 'jev') };
     const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
