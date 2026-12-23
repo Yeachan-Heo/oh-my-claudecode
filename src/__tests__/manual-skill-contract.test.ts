@@ -10,6 +10,7 @@ const ROOT = join(import.meta.dirname, '..', '..');
 // sorted by name. `maxBytes` caps the SKILL.md size.
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'actions-audit', maxBytes: 7000 },
+  { name: 'api-design', maxBytes: 4000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'bot-webhook-ui', maxBytes: 4000 },
   { name: 'co-change', maxBytes: 6000 },
@@ -21,8 +22,10 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'healthcheck', maxBytes: 3600 },
   { name: 'plan-attest', maxBytes: 1280 },
   { name: 'pr-program', maxBytes: 8192 },
+  { name: 'refine', maxBytes: 6000 },
   { name: 'repo-health', maxBytes: 6000 },
   { name: 'screenpipe', maxBytes: 4096 },
+  { name: 'string-review', maxBytes: 4000 },
   { name: 'webchat', maxBytes: 1400 },
 ];
 
