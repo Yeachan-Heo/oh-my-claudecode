@@ -17,6 +17,7 @@ import process from 'node:process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { channelStreamFlags, recordChannelStreamRow } from '../../scripts/lib/progress-draft.mjs';
+import { secretsDir, setSecret } from '../../scripts/lib/secret-store.mjs';
 
 const ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const HOOK = join(ROOT, 'scripts', 'channel-stream-hook.mjs');
@@ -254,6 +255,25 @@ describe('channel stream rows from the other hook scripts', () => {
       tool_response: { stdout: '' },
     });
     expect(rowsOf('s-pt').some((row) => row.kind === 'tool' && row.tool === 'Bash' && row.arg === 'ls -la')).toBe(true);
+  });
+
+  it('the post-tool verifier keeps a stored secret out of the progress row it writes', () => {
+    const LIT = 'stored-literal-7f3a9c2e';
+    setSecret(secretsDir(), { name: 'CHANNEL_LEAK_TEST', kind: 'env', value: LIT });
+    process.env.OMC_ENABLE_TOOLS = 'secrets';
+    try {
+      runScript('post-tool-verifier.mjs', {
+        hook_event_name: 'PostToolUse',
+        session_id: 's-secret',
+        tool_name: 'Bash',
+        tool_input: { command: `curl https://host/?t=${LIT}` },
+        tool_response: { stdout: '' },
+      });
+    } finally {
+      delete process.env.OMC_ENABLE_TOOLS;
+    }
+    expect(readFileSync(pointerOf('s-secret').progressPath, 'utf8')).not.toContain(LIT);
+    expect(rowsOf('s-secret').some((row) => row.kind === 'tool' && row.arg.startsWith('curl https://host/?t='))).toBe(true);
   });
 
   it('persistent mode writes an end row on a plain stop', () => {

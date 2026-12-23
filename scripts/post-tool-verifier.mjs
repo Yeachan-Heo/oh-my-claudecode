@@ -1641,10 +1641,11 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
 
   // With either switch or a stored literal the result is masked, and the cut and the replacement below use the masked value only.
   // The stored secret literals (secret-mask.mjs) run whenever the secrets group is on. The credential patterns run with
-  // OMC_REDACT_TOOL_OUTPUT=1, and before a compression: with stored literals only for a result the compression replaces.
+  // OMC_REDACT_TOOL_OUTPUT=1, for a tool on the compression list in either mode, and for a computer-use tree that is cut (shadow included).
   if (redactOn || mode || literals.length > 0) {
     try {
-      const patterns = redactOn || (mode !== null && (literals.length === 0 || (mode === 'on' && compressTools().has(toolName))));
+      const listed = mode !== null && compressTools().has(toolName);
+      const patterns = redactOn || listed || (mode !== null && computerUseEnabled() && isComputerTool(toolName));
       masked = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
       if ((redactOn || literals.length > 0) && NO_REPLACE.has(toolName)) {
         if (masked.changed) {
@@ -1655,7 +1656,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
         const observed = cut(masked.value);
         // The masked value replaces the result when masking changed it and the replacement is masked (OMC_REDACT_TOOL_OUTPUT=1, a
         // stored literal, or the compression of this tool with OMC_COMPRESS_OUTPUT=1), or when the element tree cut changed it.
-        const maskReplaces = redactOn || literals.length > 0 || (mode === 'on' && compressTools().has(toolName));
+        const maskReplaces = redactOn || literals.length > 0 || (mode === 'on' && listed);
         const replaces = observed.changed || (masked.changed && maskReplaces);
         if (replaces) composed.updatedToolOutput = observed.value;
         // A withheld part is logged with OMC_REDACT_TOOL_OUTPUT=1 or a stored literal, and also when it is in the replacement
@@ -1896,7 +1897,7 @@ async function main() {
     // Channel stream (OMC_CHANNEL_STREAM): one tool row for the reply daemon's progress draft.
     if (process.env.OMC_CHANNEL_STREAM) {
       try {
-        (await import('./lib/progress-draft.mjs')).recordChannelStreamRow('PostToolUse', data, directory);
+        (await import('./lib/progress-draft.mjs')).recordChannelStreamRow('PostToolUse', maskedData, directory);
       } catch { /* never breaks the hook */ }
     }
 
