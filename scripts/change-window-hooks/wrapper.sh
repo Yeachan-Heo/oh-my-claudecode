@@ -5,8 +5,10 @@
 # or Node.js moves, the replaced hook still runs; commits and pushes are refused with the way out, because the window cannot
 # be checked. The other hooks pass.
 if [ ! -x @NODE@ ] || [ ! -f @ENTRY@ ]; then
-  if [ -x @PREVIOUS@/@HOOK@ ]; then
-    @PREVIOUS@/@HOOK@ "$@" || exit $?
+  # The guard of the entry, keyed the same way: a previous hook that calls this wrapper again does not run the replaced hook twice.
+  running="$(printf '%s\n%s\n%s' @HOOK@ @PREVIOUS@ "$(git rev-parse --show-toplevel 2>/dev/null)")"
+  if [ -x @PREVIOUS@/@HOOK@ ] && [ "${OMC_CHANGE_WINDOW_RUNNING_PREVIOUS:-}" != "$running" ]; then
+    OMC_CHANGE_WINDOW_RUNNING_PREVIOUS="$running" @PREVIOUS@/@HOOK@ "$@" || exit $?
   fi
   case @HOOK@ in
     pre-commit|pre-merge-commit|pre-push)
