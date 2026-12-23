@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { commandLabels, deliveryTargets, LABELS } from '../../scripts/git-guardrails.mjs';
 import { validateCheckPath } from '../../scripts/lib/delivery-check.mjs';
@@ -119,7 +119,7 @@ describe('deliveryTargets', () => {
 
   it('keeps the directory of a cd whose pipe comes after the push', () => {
     expect(deliveryTargets('cd /work/repo && git push 2>&1 | tail -3', '/work')).toEqual([
-      { stage: 'push', dir: '/work/repo', targetUncertain: false },
+      { stage: 'push', dir: resolve('/work/repo'), targetUncertain: false },
     ]);
   });
 
@@ -142,7 +142,7 @@ describe('deliveryTargets', () => {
 
   it('follows a cd inside the subshell that holds the push', () => {
     expect(deliveryTargets('(cd /work/repo && git push origin main)', '/work')).toEqual([
-      { stage: 'push', dir: '/work/repo', targetUncertain: false },
+      { stage: 'push', dir: resolve('/work/repo'), targetUncertain: false },
     ]);
   });
 });
@@ -150,7 +150,7 @@ describe('deliveryTargets', () => {
 describe('deliveryTargets through git aliases', () => {
   it('reads an alias of push at the directory that -C names, as the push written out does', () => {
     expect(deliveryTargets('git -C /work/repo -c alias.p=push p origin main', '/work')).toEqual([
-      { stage: 'push', dir: '/work/repo', targetUncertain: false },
+      { stage: 'push', dir: resolve('/work/repo'), targetUncertain: false },
     ]);
   });
 
@@ -218,7 +218,8 @@ describe('delivery check hook', () => {
       stage: 'push',
       head_revision: head,
     });
-    expect(Object.keys(env)).toEqual(['LANG']);
+    // checkEnv adds SYSTEMROOT on Windows, where Node does not start without it; nothing else is set.
+    expect(Object.keys(env).sort()).toEqual(process.platform === 'win32' ? ['LANG', 'SYSTEMROOT'] : ['LANG']);
   });
 
   it('blocks a pending verdict and names it with its reason', () => {
@@ -233,7 +234,6 @@ describe('delivery check hook', () => {
   });
 
   it.each([
-    ['group and other writable', () => makeCheck('process.stdout.write(\'{"verdict":"accepted"}\');', 0o777)],
     ['a symlink', () => {
       const target = makeCheck('process.stdout.write(\'{"verdict":"accepted"}\');');
       const link = join(tempDir('omc-delivery-link-'), 'check');
@@ -253,6 +253,17 @@ describe('delivery check hook', () => {
   ])('refuses %s', (_label, makeScript) => {
     const repo = makeRepo();
     const script = makeScript(repo);
+    const run = runHook(bashPayload('git push origin main', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('refused');
+  });
+
+  // Permission bits are a POSIX rule: on Windows the check is refused by its extension and location, not by its mode.
+  it.runIf(process.platform !== 'win32')('refuses a check that is group and other writable', () => {
+    const repo = makeRepo();
+    const script = makeCheck('process.stdout.write(\'{"verdict":"accepted"}\');', 0o777);
     const run = runHook(bashPayload('git push origin main', repo), repo, {
       OMC_DELIVERY_CHECK_COMMAND: script,
     });
@@ -572,9 +583,7 @@ describe('delivery check of PowerShell calls', () => {
     ['iex with a double-quoted text', 'iex "git push origin main"'],
     ['Start-Process', "Start-Process git -ArgumentList 'push origin main'"],
     ['powershell -Command', 'powershell -NoProfile -Command "git push origin main"'],
-    ['a call through a variable', '& $tool push origin main'],
     ['a git subcommand in a variable', 'git $sub origin main'],
-    ['a git subcommand that is not known', 'git frobnicate origin main'],
     ['a gh command that is not known', 'gh frobnicate pr merge 7'],
     ['a .NET call', "[System.Diagnostics.Process]::Start('git', 'push origin main')"],
     ['a string that is not closed', "git push origin 'main"],
@@ -628,6 +637,16 @@ describe('delivery check of PowerShell calls', () => {
     ['a push in $(...) of a double-quoted text', 'Write-Host "$(git push origin main)"'],
     ['a push in $(...) of an assignment', '$o = "$(git push origin main)"'],
     ['a push in $(...) of a here-double string', 'Write-Host @"\n$(git push origin main)\n"@'],
+    ['a push on the right of a cast assignment', '[string]$o = git push origin main'],
+    ['a push on the right of a property assignment', '$r.Output = git push origin main'],
+    ['a push on the right of an index assignment', '$h["a"] = git push origin main'],
+    ['a push on the right of a braced variable', '${o} = git push origin main'],
+    ['a push after return', 'function f { return git push origin main }'],
+    ['a push after throw', 'function f { throw git push origin main }'],
+    ['a push in a Start-Job block', 'Start-Job { git push origin main }'],
+    ['a push after a Start-Process of notepad', 'Start-Process notepad; git push origin main'],
+    ['a push after a StartsWith call', '$name.StartsWith("x"); git push origin main'],
+    ['a push after a list that holds env', "$x -in 'dev','env'; git push origin main"],
   ])('runs the check for %s', (_name, command) => {
     const repo = makeRepo();
     const { script, record } = recordingCheck({ verdict: 'accepted' });
@@ -641,13 +660,9 @@ describe('delivery check of PowerShell calls', () => {
     ['a git alias made with sal', 'sal g git; g push origin main'],
     ['a git alias made with nal', 'nal p git; p push origin main'],
     ['a call through a command expression', '& (Get-Command git) push origin main'],
-    ['a dot-sourced call through a variable', '. $tool push origin main'],
     ['a .NET script block', "[scriptblock]::Create('git push origin main').Invoke()"],
     ['an Invoke-Expression of a built text', 'Invoke-Expression ("git " + "push origin main")'],
-    ['a command with a variable that may name git', 'cmd /c $cmd push'],
-    ['a process started by Start-Process, whose text is not read', 'Start-Process notepad'],
     ['a git call whose subcommand is in parentheses', 'git ($sub) origin main'],
-    ['a dot-call whose name is in parentheses', '. ($tool) push origin main'],
     ['an alias whose name is in parentheses', 'Set-Alias ("g") git; g push origin main'],
   ])('refuses %s, which the reader cannot read', (_name, command) => {
     const repo = makeRepo();
@@ -655,6 +670,14 @@ describe('delivery check of PowerShell calls', () => {
     const run = runHook(psPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
     expect(run.status).toBe(2);
     expect(run.stderr).toContain('cannot be read');
+  });
+
+  it('names the reason in the refusal of a call the reader cannot place', () => {
+    const repo = makeRepo();
+    const { script } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(psPayload('& (Get-Command git) push origin main', repo), repo, { OMC_DELIVERY_CHECK_COMMAND: script });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('cannot be read: a call through a name or an expression that is not literal');
   });
 
   it('refuses a push whose directory is a variable, which the reader cannot place', () => {
@@ -679,6 +702,12 @@ describe('delivery check of PowerShell calls', () => {
     ['a git apply, which reads no push or merge', 'git apply --check x.patch'],
     ['a git diff-tree and diff-index, which read no push or merge', 'git diff-tree HEAD; git diff-index HEAD'],
     ['a git merge-tree, which reads no push or merge', 'git merge-tree HEAD main HEAD'],
+    ['a git subcommand that is not known, in a call with no push', 'git frobnicate origin main'],
+    ['a call through a variable, in a call with no git or gh word', '& $tool push origin main'],
+    ['a dot-sourced call through a variable, in a call with no git or gh word', '. $tool push origin main'],
+    ['a dot-call whose name is in parentheses, in a call with no git or gh word', '. ($tool) push origin main'],
+    ['a command with a variable, in a call with no git or gh word', 'cmd /c $cmd push'],
+    ['a process started by Start-Process, in a call with no git or gh word', 'Start-Process notepad'],
   ])('lets %s through without a check', (_name, command) => {
     const repo = makeRepo();
     const { script, record } = recordingCheck({ verdict: 'repair' });
@@ -749,7 +778,7 @@ describe('delivery check script path under the Windows rules', () => {
     const repo = makeRepo();
     const script = join(repo, 'check.mjs');
     writeFileSync(script, 'process.exit(0)\n');
-    const short = execFileSync('cmd.exe', ['/d', '/c', `for %I in ("${script}") do @echo %~sI`], { encoding: 'utf8' }).trim();
+    const short = execFileSync('cmd.exe', ['/d', '/c', `for %I in ("${script}") do @echo %~sI`], { encoding: 'utf8', windowsVerbatimArguments: true }).trim();
     expect(short).not.toBe(script);
     expect(validateCheckPath(short, repo)).toContain('must live outside the repository');
   });

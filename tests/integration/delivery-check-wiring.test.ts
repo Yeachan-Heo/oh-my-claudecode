@@ -3,7 +3,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { commandLabels, deliveryTargets, MERGE_LABEL } from '../../scripts/git-guardrails.mjs';
 import { checkTimeoutMs, deliveryCheckTimeoutMs, GIT_TIMEOUT_MS, MAX_TIMEOUT_S, runDeliveryCheck } from '../../scripts/lib/delivery-check.mjs';
@@ -197,19 +197,19 @@ describe('deliveryTargets', () => {
 
   it('reads -C and ignores --work-tree when both are given', () => {
     expect(deliveryTargets('git -C /a --work-tree=/b push origin main', '/here')).toEqual([
-      { stage: 'push', dir: '/a', targetUncertain: false },
+      { stage: 'push', dir: resolve('/a'), targetUncertain: false },
     ]);
   });
 
   it('reads the directory of git -C', () => {
     expect(deliveryTargets('git -C /other/repo push origin main', '/here')).toEqual([
-      { stage: 'push', dir: '/other/repo', targetUncertain: false },
+      { stage: 'push', dir: resolve('/other/repo'), targetUncertain: false },
     ]);
   });
 
   it('follows a cd before the push', () => {
     expect(deliveryTargets('cd /other/repo && git push origin main', '/here')).toEqual([
-      { stage: 'push', dir: '/other/repo', targetUncertain: false },
+      { stage: 'push', dir: resolve('/other/repo'), targetUncertain: false },
     ]);
   });
 
@@ -332,7 +332,7 @@ describe('deliveryTargets', () => {
     ['a loop with a redirection in a subshell', '(for f in a; do echo $f; done > log) ; cd /repo && git push origin main'],
     ['a subshell in a loop in a subshell', '(for f in a; do (if b; then :; fi); done) && cd /repo && git push origin main'],
   ])('reads the directory after a cd that follows %s', (_name, command) => {
-    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/repo', targetUncertain: false }]);
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: resolve('/repo'), targetUncertain: false }]);
   });
 
   it.each([

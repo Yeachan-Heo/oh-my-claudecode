@@ -77,8 +77,8 @@ async function main() {
   // One budget for every check of this call: the checks run one after another, so each one gets what the earlier ones left.
   const deadlineMs = Date.now() + MAX_TIMEOUT_S * 1000;
   const checked = new Set();
-  for (const { stage, dir, targetUncertain, unread } of checks) {
-    if (unread) refuse(`the ${stage} cannot be read; write it as a plain command in its own call`);
+  for (const { stage, dir, targetUncertain, unread, why } of checks) {
+    if (unread) refuse(`the ${stage} cannot be read${why ? `: ${why}` : ''}; write it as a plain command in its own call`);
     if (targetUncertain) refuse(`the directory of the ${stage} cannot be read; run it from the repository it targets`);
     const key = `${stage}\0${dir}`;
     if (checked.has(key)) continue;

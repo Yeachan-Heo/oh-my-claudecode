@@ -2,27 +2,35 @@
 // (git-guardrails.mjs) reads Bash text only; this one reads the PowerShell tool text with the PowerShell tokenizer of
 // shell-parse.mjs, the same one shell-checks.mjs uses.
 //
-// The reader is conservative about a call that may be a push or a merge. A call it cannot place is 'unread', and the hook refuses
-// the call: a call through a name that is not literal (& $tool, & (Get-Command git)); a dot-call with no name; a command that runs a
-// text or starts a process (Invoke-Expression, Start-Process, powershell, cmd, ...), whose text is not read; an alias definition
-// (Set-Alias, New-Alias, sal, nal); a .NET call that starts a process or runs a text ([Diagnostics.Process]::Start,
-// [scriptblock]::Create, .Start(), .Invoke()); a git or gh call with no literal subcommand; a git or gh subcommand that is not known
-// to be harmless (it may be an alias of push or merge); and a text the tokenizer cannot close.
-// A value is not a call: $x.Count, $x -ne 0, $x in $y and the text of an assignment are read as values, and a $(...) inside "..." or
-// @"..."@ is read as a command of its own. A script run by its path (.\deploy.ps1) is not read, as the Bash guard does not read ./script.sh.
+// The sieve goes first and reads nothing: a text with no git or gh word passes, and so does a text with git or gh but no push
+// (for gh: no merge) word. A name or subcommand of git or gh assembled from a variable or an expression is not passed by the sieve.
+// A text the sieve lets through to the reader is read exactly: the right side of an assignment and the words after return or throw
+// are commands; a $(...) inside "..." or @"..."@ is a command of its own; a call the reader cannot place is 'unread', with the reason,
+// and the hook refuses it with that reason. A script run by its path (.\deploy.ps1) is not read, as the Bash guard does not read
+// ./script.sh.
 
 import { homedir } from 'node:os';
 import { isAbsolute, resolve } from 'node:path';
 import { tokenizePowerShell } from './shell-parse.mjs';
 
+// The sieve, on the text of the call with its backticks and quotes removed. git and gh match as words, with .exe and after a path
+// separator (C:\tools\git.exe is git); push and merge match as whole words.
+const SIEVE_GIT = /(?<![\p{L}\p{N}_.-])git(?:\.exe)?(?![\p{L}\p{N}_-])/iu;
+const SIEVE_GH = /(?<![\p{L}\p{N}_.-])gh(?:\.exe)?(?![\p{L}\p{N}_-])/iu;
+const SIEVE_PUSH = /(?<![\p{L}\p{N}_-])push(?![\p{L}\p{N}_-])/iu;
+const SIEVE_MERGE = /(?<![\p{L}\p{N}_-])merge(?![\p{L}\p{N}_-])/iu;
+// git or gh followed, before the end of its statement, by a $, (, @, { or &: the name or subcommand is an expression, not a word.
+const SIEVE_ASSEMBLED = /(?<![\p{L}\p{N}_.-])(?:git|gh)(?:\.exe)?(?![\p{L}\p{N}_-])[^;|&(){}\r\n]*?[$(@{&]/iu;
+
 // A .NET call that runs a process or a text as code: a static member of these types, or a method that starts or runs something.
 // Only code is checked for these, so the same text inside a string is not a call.
 const DOTNET_RUN = /\[\s*(?:[\p{L}\p{N}_.]*\.)?(?:Process|ProcessStartInfo|PowerShell|ScriptBlock|Assembly|Activator)\s*\]\s*::/iu;
-const DOTNET_METHOD = /\.(?:Start|Invoke|InvokeScript|Run|Exec|Execute|Create)\w*\s*\(/i;
-// Commands that run a text as code or start a process from one: their text is not read, so the call is unread.
+const DOTNET_METHOD = /\.(?:Start|Invoke|InvokeScript|Run|Exec|Execute)\s*\(/i;
+// Commands that run a text as code or start a process from one. Their text is not read: the call is unread when its arguments are
+// not literal, name git or gh, or take a pipeline (see readWords).
 const EVALUATORS = new Set([
   'invoke-expression', 'iex', 'invoke-command', 'icm', 'start-process', 'saps', 'start', 'start-job', 'sajb', 'cmd', 'bash', 'sh',
-  'wsl', 'powershell', 'pwsh', 'sudo', 'runas', 'env', 'wt', 'wscript', 'cscript', 'mshta', 'rundll32',
+  'wsl', 'powershell', 'pwsh', 'sudo', 'runas', 'wt', 'wscript', 'cscript', 'mshta', 'rundll32',
 ]);
 // Commands that define an alias. An alias of git or gh is a name the reader cannot follow, so every alias definition is unread.
 const ALIAS_MAKERS = new Set(['set-alias', 'new-alias', 'sal', 'nal']);
@@ -33,6 +41,8 @@ const LOCATION_PATH = new Set(['-path', '-literalpath']);
 // The aliases written without a space: cd.. goes up, cd\ goes to the root.
 const LOCATION_ALIAS = new Map([['cd..', '..'], ['cd\\', '\\']]);
 const LEAVE = new Set(['pop-location', 'popd']);
+// Words that stand before a command and are followed by one: the command after them is read as a command.
+const RETURN_WORDS = new Set(['return', 'throw']);
 // Same list as HEAD_MOVES in git-guardrails.mjs: subcommands that move HEAD before a push or merge in one call.
 const GIT_HEAD = new Set(['commit', 'merge', 'rebase', 'cherry-pick', 'revert', 'am', 'pull', 'reset', 'checkout', 'switch']);
 // git subcommands known not to push or merge. Any other subcommand may be an alias of push, so it is unread.
@@ -53,15 +63,13 @@ const GH_KNOWN = new Set([
 // gh flags that take the next word as their value.
 const GH_VALUE_FLAGS = new Set(['-R', '--repo']);
 
-const SEPARATORS = new Set([';', '|', '&', ',']);
+const SEPARATORS = new Set([';', '|', '&']);
 const OPENERS = new Set(['(', '{']);
 const CLOSERS = new Set([')', '}']);
 // The characters a literal word is made of: names, paths, options, a leading ~ and a drive colon.
 const LITERAL_CHAR = /[\p{L}\p{N}_.\-:\\/~]/u;
-// $name=value (no space) and $name+=value: the value is a command.
-const ASSIGNED_HEAD = /^\$[\p{L}\p{N}_:]+(?:[+\-*/%]|\?\?)?=/u;
-const ASSIGN_OPS = new Set(['=', '+=', '-=', '*=', '/=', '%=', '??=']);
-const VARIABLE = /^\$[\p{L}\p{N}_:]+$/u;
+// An assignment operator at the start of a word: = and +=, -=, *=, /=, %=, ??=. The text after it is the first word of the right side.
+const ASSIGN_OP = /^(?:\+|-|\*|\/|%|\?\?)?=/u;
 
 function isLiteral(text) {
   return [...text].every((ch) => LITERAL_CHAR.test(ch));
@@ -70,6 +78,17 @@ function isLiteral(text) {
 // The name of a command or a path word, in lower case: the last path segment without .exe (C:\tools\git.exe is git).
 function leafOf(text) {
   return text.toLowerCase().split(/[\\/]/).pop().replace(/\.exe$/, '');
+}
+
+// The sieve: true when the text may hold a push or a merge that the reader must read. A text with no git or gh word passes; a text with
+// git or gh passes when it has no push (git) or merge (gh) word, unless a name or subcommand is assembled from an expression.
+function mayDeliver(command) {
+  const flat = command.replace(/[`"']/g, '');
+  const git = SIEVE_GIT.test(flat);
+  const gh = SIEVE_GH.test(flat);
+  if (!git && !gh) return false;
+  if (SIEVE_ASSEMBLED.test(flat)) return true;
+  return (git && SIEVE_PUSH.test(flat)) || (gh && SIEVE_MERGE.test(flat));
 }
 
 // The index of the ) that closes a $( whose code starts at from, or -1 when the code cannot be followed: it is not closed, or it holds
@@ -113,27 +132,27 @@ function closeOfString(text, from) {
 }
 
 // The commands of each $(...) in the text of a double-quoted or here-double string, read as commands one level down: a cd inside
-// them leaves the directory of the commands after them unknown. Null when a $(...) cannot be followed to its end or is not readable.
+// them leaves the directory of the commands after them unknown. why is set when a $(...) cannot be followed to its end or is not readable.
 function substitutionCommands(text, depth) {
   const commands = [];
   for (let i = 0; i < text.length; i += 1) {
     if (text[i] === '`') i += 1;
     else if (text[i] === '$' && text[i + 1] === '(') {
       const end = closeOf(text, i + 2);
-      if (end === -1) return null;
+      if (end === -1) return { commands, why: 'a $( that is not closed, or holds a here-string' };
       const nested = readCommands(text.slice(i + 2, end), depth + 1);
-      if (nested === null) return null;
-      commands.push(...nested);
+      if (nested.why) return { commands, why: nested.why };
+      commands.push(...nested.commands);
       i = end;
     }
   }
-  return commands;
+  return { commands, why: '' };
 }
 
 // The simple commands of a text, in order: { words, opener, depth }. A word is { text, literal }; literal means its text is fixed
-// (no $, backtick, @ or quote expansion). opener is what the command follows (a separator, '=', '&', or null); depth is the number of
-// ( and { the command is inside, counted from depth0. Returns null when the text is not read: a string or here-string is not closed,
-// or the code holds a .NET call that starts a process or runs a text.
+// (no $, backtick, @ or quote expansion). opener is what the command follows (a separator, '=', '&', '(' or '{', or null); depth is the
+// number of ( and { the command is inside, counted from depth0. Returns { commands, why }: why is the reason the text is not read (a
+// string or here-string that is not closed, a .NET call that starts a process or runs a text, a ${ that is not closed), or '' when it is.
 function readCommands(command, depth0) {
   const commands = [];
   let words = [];
@@ -141,7 +160,10 @@ function readCommands(command, depth0) {
   let opener = null;
   let depth = depth0;
   let redirect = false;
-  let broken = false;
+  let why = '';
+  const fail = (reason) => {
+    if (!why) why = reason;
+  };
   const endWord = () => {
     if (word === null) return;
     if (redirect) redirect = false;
@@ -150,7 +172,8 @@ function readCommands(command, depth0) {
   };
   const endCommand = (next) => {
     endWord();
-    if (words.length > 0) commands.push({ words, opener, depth });
+    // group: a ( opens right after this command, so its last word takes a group as its argument (Invoke-Expression ("git push")).
+    if (words.length > 0) commands.push({ words, opener, depth, group: next === '(' });
     words = [];
     opener = next;
   };
@@ -159,26 +182,27 @@ function readCommands(command, depth0) {
     word.text += text;
     word.literal = word.literal && literal;
   };
+  const nested = (text) => {
+    const found = substitutionCommands(text, depth);
+    commands.push(...found.commands);
+    fail(found.why);
+  };
   for (const seg of tokenizePowerShell(command)) {
     if (seg.kind === 'comment') continue;
-    if (!seg.closed) broken = true;
+    if (!seg.closed) fail('a string or here-string that is not closed');
     if (seg.kind === 'single') addText(seg.text.slice(1, -1).replace(/''/g, "'"), true);
     else if (seg.kind === 'double') {
       const inner = seg.text.slice(1, -1);
       addText(inner, !/[$`]/.test(inner));
-      const nested = substitutionCommands(seg.text, depth);
-      if (nested === null) broken = true;
-      else commands.push(...nested);
+      nested(seg.text);
     } else if (seg.kind === 'here-single') addText(seg.text, false);
     else if (seg.kind === 'here-double') {
       addText(seg.text, false);
-      const nested = substitutionCommands(seg.text, depth);
-      if (nested === null) broken = true;
-      else commands.push(...nested);
+      nested(seg.text);
     }
     if (seg.kind !== 'code') continue;
     const text = seg.text;
-    if (DOTNET_RUN.test(text) || DOTNET_METHOD.test(text)) broken = true;
+    if (DOTNET_RUN.test(text) || DOTNET_METHOD.test(text)) fail('a .NET call that starts a process or runs a text');
     for (let i = 0; i < text.length; i += 1) {
       const ch = text[i];
       if (ch === '`') {
@@ -189,6 +213,15 @@ function readCommands(command, depth0) {
           addText(text[i + 1] ?? '', false);
           i += 1;
         }
+      } else if (ch === '$' && text[i + 1] === '{') {
+        // ${name} is one variable name, not a block: its braces belong to the word.
+        const end = text.indexOf('}', i + 2);
+        if (end === -1) {
+          fail('a ${ that is not closed');
+          break;
+        }
+        addText(text.slice(i, end + 1), false);
+        i = end;
       } else if (ch === ' ' || ch === '\t' || ch === '\r') endWord();
       else if (ch === '\n') endCommand(';');
       else if (ch === '>' || ch === '<') {
@@ -213,7 +246,24 @@ function readCommands(command, depth0) {
     }
   }
   endCommand(null);
-  return broken ? null : commands;
+  return { commands, why };
+}
+
+// The right side of an assignment, as words: the words after its operator. The left side (a variable, a cast and a variable, a
+// property, an index, ${name}) is not read. null when the words are not an assignment.
+function assignedRight(words) {
+  const [head, ...args] = words;
+  if (head.literal) return null;
+  const eq = head.text.indexOf('=');
+  if (eq !== -1) {
+    // $name=value (no space): the value follows the =.
+    const rest = head.text.slice(eq + 1);
+    return [...(rest === '' ? [] : [{ text: rest, literal: isLiteral(rest) }]), ...args];
+  }
+  const at = args.findIndex((word) => ASSIGN_OP.test(word.text));
+  if (at === -1) return null;
+  const rest = args[at].text.replace(ASSIGN_OP, '');
+  return [...(rest === '' ? [] : [{ text: rest, literal: isLiteral(rest) }]), ...args.slice(at + 1)];
 }
 
 // The directory a literal path names, from base; null when the path is not literal or base is unknown.
@@ -256,40 +306,51 @@ function ghCall(args) {
 }
 
 // Reads the words of one command into items: { kind: 'delivery', stage, dir } for a push or merge (dir null where the directory is not
-// known), { kind: 'head' } for a move of HEAD, and { kind: 'unread' } for a call the reader cannot place. A word that is not literal and
-// starts no call is a value, and reads as nothing.
-function readWords(words, opener, depth, state, items) {
+// known), { kind: 'head' } for a move of HEAD, and { kind: 'unread', why } for a call the reader cannot place. A word that is not literal
+// and starts no call is a value, and reads as nothing.
+function readWords(words, opener, depth, state, items, group) {
   if (words.length === 0) return;
+  const right = assignedRight(words);
+  if (right !== null) {
+    // The right side of an assignment is a command: $o = git push, [string]$o = git push, $r.Output = git push, ${o} = git push.
+    readWords(right, '=', depth, state, items, group);
+    return;
+  }
   const [head, ...args] = words;
-  if (ASSIGNED_HEAD.test(head.text)) {
-    // $name=value (no space): the value is a command, read as one.
-    const value = head.text.slice(head.text.indexOf('=') + 1);
-    const rest = value === '' ? args : [{ text: value, literal: isLiteral(value) }, ...args];
-    return readWords(rest, '=', depth, state, items);
-  }
-  if (VARIABLE.test(head.text) && args[0] && ASSIGN_OPS.has(args[0].text)) {
-    // $name = value: the value is a command, read as one.
-    return readWords(args.slice(1), '=', depth, state, items);
-  }
   if (head.literal && head.text === '.') {
     // . name args runs the command like &: the name after the dot is the name of the call. A dot with no name (. ($tool)) is unread.
-    if (args.length === 0) items.push({ kind: 'unread' });
-    else readWords(args, '&', depth, state, items);
+    if (args.length === 0) items.push({ kind: 'unread', why: 'a dot-call with no name' });
+    else readWords(args, '&', depth, state, items, group);
     return;
   }
   if (!head.literal) {
-    // A call through a name that is not literal (& $tool) may be any command: unread. Any other such word is a value ($x.Count, $x -ne 0).
-    if (opener === '&') items.push({ kind: 'unread' });
+    // A call through a name or an expression that is not literal (& $tool, & (Get-Command git)) may be any command: unread. Any other
+    // such word is a value ($x.Count, $x -ne 0) and reads as nothing.
+    if (opener === '&') items.push({ kind: 'unread', why: 'a call through a name or an expression that is not literal' });
     return;
   }
   const name = head.text.toLowerCase();
+  if (RETURN_WORDS.has(name)) {
+    // return and throw are followed by a command, read as one.
+    readWords(args, opener, depth, state, items, group);
+    return;
+  }
   if (LOCATION_ALIAS.has(name)) {
     state.dir = literalDir({ text: LOCATION_ALIAS.get(name), literal: true }, state.dir);
     return;
   }
   const leaf = leafOf(head.text);
-  if (EVALUATORS.has(leaf) || ALIAS_MAKERS.has(leaf)) {
-    items.push({ kind: 'unread' });
+  if (ALIAS_MAKERS.has(leaf)) {
+    items.push({ kind: 'unread', why: `an alias definition (${leaf}) that may name git or gh` });
+    return;
+  }
+  if (EVALUATORS.has(leaf)) {
+    // The text such a command runs is not read. It is unread when its arguments are not literal, name git or gh, take a group or a
+    // pipeline; Start-Process notepad or cmd /c dir, with literal arguments that name neither, passes.
+    const text = args.map((word) => word.text).join(' ');
+    if (group || opener === '|' || args.some((word) => !word.literal) || SIEVE_GIT.test(text) || SIEVE_GH.test(text)) {
+      items.push({ kind: 'unread', why: `${leaf} runs a text or starts a process` });
+    }
     return;
   }
   if (LOCATION.has(leaf)) {
@@ -308,7 +369,7 @@ function readWords(words, opener, depth, state, items) {
     // A git with no literal subcommand is unread: its arguments may sit in a group (git ($sub)) that this reader does not join to it.
     const call = gitCall(args, state.dir);
     if (!call.sub || !call.sub.literal) {
-      items.push({ kind: 'unread' });
+      items.push({ kind: 'unread', why: 'a git call with no literal subcommand' });
       return;
     }
     const sub = call.sub.text.toLowerCase();
@@ -316,42 +377,44 @@ function readWords(words, opener, depth, state, items) {
       const dry = call.rest.some((word) => word.text === '--dry-run' || word.text === '-n');
       if (!dry) items.push({ kind: 'delivery', stage: 'push', dir: call.dir });
     } else if (GIT_HEAD.has(sub)) items.push({ kind: 'head' });
-    else if (!GIT_KNOWN.has(sub)) items.push({ kind: 'unread' });
+    else if (!GIT_KNOWN.has(sub)) items.push({ kind: 'unread', why: `git ${call.sub.text} may be an alias of push` });
     return;
   }
   if (leaf === 'gh') {
     const call = ghCall(args);
     if (!call.top || !call.top.literal) {
-      items.push({ kind: 'unread' });
+      items.push({ kind: 'unread', why: 'a gh call with no literal subcommand' });
       return;
     }
     const top = call.top.text.toLowerCase();
     if (top === 'pr') {
       if (!call.sub || !call.sub.literal) {
-        items.push({ kind: 'unread' });
+        items.push({ kind: 'unread', why: 'a gh pr call with no literal subcommand' });
         return;
       }
       const action = call.sub.text.toLowerCase();
       if (action === 'merge') items.push({ kind: 'delivery', stage: 'merge', dir: state.dir });
       else if (action === 'checkout') items.push({ kind: 'head' });
-    } else if (!GH_KNOWN.has(top)) items.push({ kind: 'unread' });
+    } else if (!GH_KNOWN.has(top)) items.push({ kind: 'unread', why: `gh ${call.top.text} may be an alias of pr merge` });
   }
 }
 
-// The checks of a PowerShell command for the hook: { checks, headMoves }. A check is { stage, dir, targetUncertain, unread }; headMoves
+// The checks of a PowerShell command for the hook: { checks, headMoves }. A check is { stage, dir, targetUncertain, unread, why }; headMoves
 // says that a move of HEAD comes before a push or merge in the same call (the hook refuses such a call, as the Bash guard does).
-// A command the reader cannot read at all is one unread check, in the directory of the hook payload.
+// A text the sieve passes has no checks. A text the reader cannot read at all is one unread check, in the directory of the hook payload.
 export function powershellDelivery(command, cwd) {
-  const unreadCall = { checks: [{ stage: 'push', dir: cwd, targetUncertain: false, unread: true }], headMoves: false };
-  const commands = readCommands(command, 0);
-  if (commands === null) return unreadCall;
+  if (!mayDeliver(command)) return { checks: [], headMoves: false };
+  const read = readCommands(command, 0);
+  if (read.why) {
+    return { checks: [{ stage: 'push', dir: cwd, targetUncertain: false, unread: true, why: read.why }], headMoves: false };
+  }
   const items = [];
   const state = { dir: cwd };
-  for (const cmd of commands) readWords(cmd.words, cmd.opener, cmd.depth, state, items);
+  for (const cmd of read.commands) readWords(cmd.words, cmd.opener, cmd.depth, state, items, cmd.group);
   const checks = items
     .filter((item) => item.kind !== 'head')
     .map((item) => (item.kind === 'unread'
-      ? { stage: 'push', dir: cwd, targetUncertain: false, unread: true }
+      ? { stage: 'push', dir: cwd, targetUncertain: false, unread: true, why: item.why }
       : { stage: item.stage, dir: item.dir ?? cwd, targetUncertain: item.dir === null, unread: false }));
   const first = items.findIndex((item) => item.kind === 'head');
   const headMoves = first !== -1 && items.slice(first + 1).some((item) => item.kind !== 'head');
