@@ -305,7 +305,8 @@ export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratch
   const root = realpathOr(tmpRoot ?? tmpdir());
   const check = checkTempFile(filePath, { tmpRoot: root, scratchpadDir, projectDir, category });
   if (!check.ok) return check;
-  const { hit } = check;
+  // A category named by the caller replaces the file-name rule, so the row records it for the scope check of a later sweep.
+  const hit = category === undefined ? check.hit : { ...check.hit, namedCategory: true };
   const file = sessionFile(stateDir, sessionId);
   const data = readTempTracked(file);
   const tracked = data.entries.find((entry) => entry.path === hit.path);
@@ -383,7 +384,7 @@ const OTHER_TEMP_ROOT = 'other temp root';
 
 // Returns null when the entry may be deleted, or the reason it must only be dropped from tracking. The state file is read back
 // without an integrity check, so the file must still be one the tracker would track now: the scope rule runs again here.
-function dropReason(entry, tmpRoot) {
+function dropReason(entry, tmpRoot = tmpdir()) {
   let stat;
   try {
     stat = lstatSync(entry.path);
@@ -399,7 +400,7 @@ function dropReason(entry, tmpRoot) {
   if (stat.size !== entry.size) return 'size changed';
   if (entry.mtimeMs !== undefined && stat.mtimeMs !== entry.mtimeMs) return 'mtime changed';
   if (realpathOr(entry.path) !== entry.path) return 'path moved';
-  const hit = classifyTempFile(entry.path, { tmpRoot });
+  const hit = classifyRow(entry, tmpRoot);
   if (!hit || hit.path !== entry.path || hit.category !== entry.category) {
     if (isInside(realpathOr(tmpRoot), entry.path)) return 'out of scope';
     return trackedInOtherRoot(entry) ? OTHER_TEMP_ROOT : 'out of scope';
@@ -411,8 +412,13 @@ function dropReason(entry, tmpRoot) {
 // A hand-written row, or one written before tmpRoot was recorded, has no tmpRoot and is refused.
 function trackedInOtherRoot(entry) {
   if (typeof entry.tmpRoot !== 'string' || entry.tmpRoot === '') return false;
-  const hit = classifyTempFile(entry.path, { tmpRoot: entry.tmpRoot });
+  const hit = classifyRow(entry, entry.tmpRoot);
   return hit !== null && hit.path === entry.path && hit.category === entry.category;
+}
+
+// classifyTempFile for a tracked row: a row written with a named category keeps it instead of the file-name rule.
+function classifyRow(entry, tmpRoot) {
+  return classifyTempFile(entry.path, { tmpRoot, category: entry.namedCategory ? entry.category : undefined });
 }
 
 /**
@@ -604,6 +610,10 @@ export function deleteDeepCandidates({ stateDir, dirs, files, now = new Date() }
         continue;
       }
       const reason = dropReason(entry);
+      if (reason === OTHER_TEMP_ROOT) {
+        keep.push(entry);
+        continue;
+      }
       if (reason !== null) {
         appendLog(stateDir, now, 'DROPPED', entry.path, reason);
         changed = true;

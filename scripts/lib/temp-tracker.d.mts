@@ -15,6 +15,8 @@ export interface TempEntry {
   sessionId: string;
   // The temp folder the file was classified under when tracked; absent on rows written before it was recorded.
   tmpRoot?: string;
+  // Set when the caller named the category (`omc tmp track`), which then replaces the file-name rule.
+  namedCategory?: true;
   dev?: number;
   birthtimeMs?: number;
   mtimeMs?: number;
