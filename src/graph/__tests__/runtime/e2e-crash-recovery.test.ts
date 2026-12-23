@@ -99,7 +99,8 @@ function ensureDist(baseDir: string): Promise<void> {
       }
       const outDir = join(baseDir, "dist");
       cliEntry = join(outDir, "cli", "index.js");
-      const built = spawnSync(process.execPath, [tscEntry, "--outDir", outDir], {
+      // The full program no longer fits in the default heap of a CI runner (about 2 GB on Node.js 20).
+      const built = spawnSync(process.execPath, ["--max-old-space-size=4096", tscEntry, "--outDir", outDir], {
         cwd: REPO_ROOT,
         stdio: "pipe",
         timeout: 300_000,
