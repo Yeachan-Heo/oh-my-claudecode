@@ -8,7 +8,10 @@ export function writeOwnerOnlyFile(path: string, content: string): void {
   chmodSync(path, 0o600);
 }
 
-/** Reads a secret input: a regular file with a single link and mode 0600. */
+/**
+ * Reads a secret input: a regular file with a single link and mode 0600. Node reports mode 0666 or 0444 for every
+ * file on Windows, so the mode check is skipped there, as in atomic-write.ts.
+ */
 export function readOwnerOnlyFile(path: string, what: string): string {
   let info: ReturnType<typeof lstatSync>;
   try {
@@ -17,7 +20,9 @@ export function readOwnerOnlyFile(path: string, what: string): string {
     throw new CiEvidenceError(`${what}: cannot read ${path}`);
   }
   if (!info.isFile() || info.nlink !== 1) throw new CiEvidenceError(`${what}: must be a regular file with one link`);
-  if ((info.mode & 0o777) !== 0o600) throw new CiEvidenceError(`${what}: must have mode 0600`);
+  if (process.platform !== 'win32' && (info.mode & 0o777) !== 0o600) {
+    throw new CiEvidenceError(`${what}: must have mode 0600`);
+  }
   return readDocument(path, what);
 }
 

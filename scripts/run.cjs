@@ -65,6 +65,7 @@ function resolveTarget(targetPath) {
     if (existsSync(targetPath)) {
       return {
         targetPath: path.resolve(realpathSync(targetPath)),
+        entryPath: path.resolve(targetPath),
         trustedPluginRoot: configuredRoot,
       };
     }
@@ -98,6 +99,7 @@ function resolveTarget(targetPath) {
       const trustedPluginRoot = canonicalPluginRoot(selectedRoot);
       return {
         targetPath: path.resolve(realpathSync(candidate)),
+        entryPath: path.resolve(candidate),
         trustedPluginRoot,
       };
 
@@ -150,6 +152,7 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['context-guard-stop.mjs', { event: 'Stop' }],
   ['pre-compact.mjs', { event: 'PreCompact' }],
   ['permission-handler.mjs', { event: 'PermissionRequest' }],
+  ['computer-guard.mjs', { event: 'PreToolUse' }],
 ]);
 
 function resolveTrustedWorkerTimeoutMs(targetPath, manifestHook) {
@@ -183,7 +186,7 @@ function resolveHookTimeoutMsFromRoot(pluginRoot, targetPath, extraArgs) {
         const timeout = Number(hook?.timeout);
         if (!scriptPattern.test(invocation)) continue;
         if (!Number.isFinite(timeout) || timeout <= 0) continue;
-        if (!argNeedles.every(arg => invocation.includes(` ${arg}`) || invocation.endsWith(` ${arg}`))) continue;
+        if (!argNeedles.every(arg => new RegExp(`\\s${escapeRegex(arg)}(?=\\s|$)`).test(invocation))) continue;
         return { event, timeoutMs: Math.floor(timeout * 1000) };
       }
     }
@@ -1149,26 +1152,28 @@ function startHookTiming(targetPath, args) {
 }
 
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the target is compared with its baseline by scripts/lib/hook-integrity.mjs in a
-// child process, since that module is ESM. Returns null when the hook runs. A tampered hook gives one of two outcomes: under warn a
+// child process, since that module is ESM. `entryPath` is the hook path as invoked, with only its symbolic links in the directory
+// resolved: a symbolic link to the script itself stays in the path, so the gate sees it as Tampered and does not follow it.
+// Returns null when the hook runs. A tampered hook gives one of two outcomes: under warn a
 // stderr line and the hook still runs; under enforce a PreToolUse hook is refused with a permission decision, and any other hook is
 // skipped with a systemMessage. A failed check runs the hook (fail-open).
-function hookIntegrityOutcome(targetPath) {
+function hookIntegrityOutcome(entryPath) {
   const mode = String(process.env.OMC_HOOK_INTEGRITY ?? '').trim();
   if (mode !== 'warn' && mode !== 'enforce') return null;
-  const pluginRoot = dirname(dirname(targetPath));
-  const gate = spawnSync(process.execPath, [join(__dirname, 'lib', 'hook-integrity.mjs'), pluginRoot, targetPath], {
+  const pluginRoot = dirname(dirname(entryPath));
+  const gate = spawnSync(process.execPath, [join(__dirname, 'lib', 'hook-integrity.mjs'), '--gate', pluginRoot, entryPath], {
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true,
   });
   if (gate.status !== 0) return null;
   let verdict;
   try { verdict = JSON.parse(gate.stdout); } catch { return null; }
   if (verdict?.state !== 'Tampered') return null;
-  const name = basename(targetPath);
-  if (mode === 'warn') return { stderr: `[run.cjs] hook ${name} differs from its baseline (hook-integrity)\n` };
+  const name = basename(entryPath);
+  if (mode === 'warn') return { stderr: `[run.cjs] hook ${name} differs from its baseline (hook-integrity): ${verdict.tampered}\n` };
   if (verdict.event === 'PreToolUse') {
-    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline; run omc hook-integrity verify` } })}\n` };
+    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline (${verdict.tampered}); run omc hook-integrity verify` } })}\n` };
   }
-  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped` })}\n` };
+  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped (${verdict.tampered} differs from its baseline)` })}\n` };
 }
 
 if (require.main === module) {
@@ -1189,7 +1194,7 @@ if (require.main === module) {
       process.exitCode = 0;
     } else {
       const extraArgs = process.argv.slice(3);
-      const integrity = hookIntegrityOutcome(resolution.targetPath);
+      const integrity = hookIntegrityOutcome(resolution.entryPath);
       if (integrity?.stdout) {
         process.stdout.write(integrity.stdout);
         process.exitCode = 0;

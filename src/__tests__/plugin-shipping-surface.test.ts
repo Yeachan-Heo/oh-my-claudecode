@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, extname, join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -121,6 +121,86 @@ afterEach(() => {
     const root = tempRoots.pop();
     if (root) rmSync(root, { recursive: true, force: true });
   }
+});
+
+type ShippingSurfaceModule = {
+  inspectPluginShippingSurface(root: string): { requiredPaths: string[] };
+};
+
+// bridge/ and dist/ hold build output, which a clean checkout lacks. The fixture writes a stand-in only at a path the
+// shipping closure reports as missing there; any other missing path still fails the test.
+const STAND_IN_ROOTS = ['bridge', 'dist'];
+const STAND_IN_SOURCE = 'module.exports = true;\n';
+
+function isStandInPath(repoPath: string): boolean {
+  return STAND_IN_ROOTS.some(root => repoPath === root || repoPath.startsWith(`${root}/`));
+}
+
+function standInPathFor(root: string, message: string): string | null {
+  const missing = /^required generated runtime file is missing: (.+)$/.exec(message);
+  if (missing) return isStandInPath(missing[1]) ? missing[1] : null;
+  const unresolved = /^reachable generated runtime module is missing: (.+) -> (.+)$/.exec(message);
+  if (!unresolved) return null;
+  const target = relative(root, join(root, dirname(unresolved[1]), unresolved[2])).split(sep).join('/');
+  const repoPath = extname(target) ? target : `${target}.js`;
+  return isStandInPath(repoPath) ? repoPath : null;
+}
+
+function inspectWithStandIns(module: ShippingSurfaceModule, root: string) {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    try {
+      return module.inspectPluginShippingSurface(root);
+    } catch (error) {
+      const repoPath = standInPathFor(root, error instanceof Error ? error.message : String(error));
+      if (!repoPath) throw error;
+      mkdirSync(dirname(join(root, repoPath)), { recursive: true });
+      writeFileSync(join(root, repoPath), STAND_IN_SOURCE);
+    }
+  }
+  throw new Error('shipping closure did not settle after 500 stand-ins');
+}
+
+// Copies this repository's manifests and scripts, and only the SessionStart group of hooks/hooks.json. Every other hook
+// group would add scripts to parse on each inspection pass, and the requirement must come from SessionStart alone. The
+// package payload has no directory entry for bridge/ or dist/: such an entry would require every built file there. So
+// bridge/repo-map-refresh.cjs is required only because a copied script that SessionStart reaches names it.
+function createShippedRuntimeFixture(): string {
+  const root = mkdtempSync(join(tmpdir(), 'omc-shipped-runtime-'));
+  tempRoots.push(root);
+  mkdirSync(join(root, 'hooks'), { recursive: true });
+  mkdirSync(join(root, 'docs'), { recursive: true });
+  cpSync(join(REPO_ROOT, '.claude-plugin'), join(root, '.claude-plugin'), { recursive: true });
+  cpSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), { recursive: true });
+  copyFileSync(join(REPO_ROOT, '.mcp.json'), join(root, '.mcp.json'));
+  const shippedHooks = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf8'));
+  writeJson(join(root, 'hooks', 'hooks.json'), { hooks: { SessionStart: shippedHooks.hooks.SessionStart } });
+  copyFileSync(join(REPO_ROOT, 'docs', 'CLAUDE.md'), join(root, 'docs', 'CLAUDE.md'));
+
+  const shippedPackage = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
+  writeJson(join(root, 'package.json'), {
+    name: shippedPackage.name,
+    version: shippedPackage.version,
+    type: 'module',
+    main: './dist/index.js',
+    files: shippedPackage.files.filter((entry: string) => entry !== 'bridge' && entry !== 'dist'),
+  });
+
+  const sourceSha256 = createHash('sha256').update(readFileSync(join(root, 'docs', 'CLAUDE.md'))).digest('hex');
+  mkdirSync(join(root, 'bridge'), { recursive: true });
+  writeFileSync(
+    join(root, 'bridge', 'claude-md-coordinator.cjs'),
+    `#!/usr/bin/env node\nif (process.argv.includes('--handshake')) process.stdout.write(JSON.stringify({ schemaVersion: 1, engineVersion: '${shippedPackage.version}', sourceSha256: '${sourceSha256}' }));\n`,
+  );
+  git(root, ['init', '--quiet']);
+  return root;
+}
+
+describe('plugin shipping surface of this repository', () => {
+  it('requires bridge/repo-map-refresh.cjs, the refresh child that SessionStart starts', async () => {
+    const module: ShippingSurfaceModule = await shippingSurface;
+    const surface = inspectWithStandIns(module, createShippedRuntimeFixture());
+    expect(surface.requiredPaths).toContain('bridge/repo-map-refresh.cjs');
+  }, 30_000);
 });
 
 describe('plugin shipping surface transaction', () => {

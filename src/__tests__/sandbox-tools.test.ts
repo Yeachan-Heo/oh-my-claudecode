@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
 
 const SWITCHES = ['OMC_STATE_DIR', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS', 'OMC_OUTPUT_INDEX'] as const;
-const SANDBOX = { OMC_ENABLE_TOOLS: 'sandbox', OMC_OUTPUT_INDEX: '1' };
+const SANDBOX = { OMC_ENABLE_TOOLS: 'sandbox-run', OMC_OUTPUT_INDEX: '1' };
 const REPLY_MAX_BYTES = 3000;
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 
@@ -58,13 +58,13 @@ describe('sandbox tools: registration', () => {
 
   it('are registered with OMC_ENABLE_TOOLS=sandbox in the sandbox category, with destructiveHint', () => {
     const tool = toolNamed('sandbox_run');
-    expect(tool.category).toBe('sandbox');
+    expect(tool.category).toBe('sandbox-run');
     expect(tool.annotations?.destructiveHint).toBe(true);
   });
 
-  it('are hidden by OMC_DISABLE_TOOLS=sandbox and only by it', () => {
+  it('are hidden by OMC_DISABLE_TOOLS=sandbox-run and only by it', () => {
     const tools = buildAllTools(SANDBOX);
-    const disabled = getEnabledTools('sandbox', tools).map((tool) => tool.name);
+    const disabled = getEnabledTools('sandbox-run', tools).map((tool) => tool.name);
     expect(disabled).not.toContain('sandbox_run');
     const other = getEnabledTools('lsp', tools).map((tool) => tool.name);
     expect(other).toContain('sandbox_run');
@@ -163,7 +163,7 @@ describe('sandbox_run: a child process with a 30 s limit', () => {
 describe('sandbox_batch: commands in order, their outputs in the index, hits for queries', () => {
   it('is registered in the sandbox category with destructiveHint', () => {
     const tool = toolNamed('sandbox_batch');
-    expect(tool.category).toBe('sandbox');
+    expect(tool.category).toBe('sandbox-run');
     expect(tool.annotations?.destructiveHint).toBe(true);
   });
 
@@ -195,7 +195,7 @@ describe('store_add: files, directories and URLs as doc: sources', () => {
 
   it('is registered in the sandbox category with destructiveHint', () => {
     const tool = toolNamed('store_add');
-    expect(tool.category).toBe('sandbox');
+    expect(tool.category).toBe('sandbox-run');
     expect(tool.annotations?.destructiveHint).toBe(true);
   });
 

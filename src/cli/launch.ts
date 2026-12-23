@@ -34,6 +34,7 @@ import {
   stripRetiredTeamMcpServers,
 } from '../installer/mcp-registry.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { resolveLaunchProfileDir } from './commands/profile.js';
 import {
   resolveLaunchPolicy,
   buildTmuxSessionName,
@@ -776,6 +777,39 @@ export function extractDiscordFlag(args: string[]): { discordEnabled: boolean | 
     remainingArgs.push(arg);
   }
   return { discordEnabled, remainingArgs };
+}
+
+/**
+ * Extract the OMC-specific --profile <name> (or --profile=<name>, -P <name>) flag.
+ * Selects the omc profile directory for this launch and is stripped before Claude CLI.
+ * Throws when the flag has no value. Stops at the `--` terminator: it and every argument after it
+ * pass through unchanged, so task text after `--` is never read as an OMC option.
+ */
+export function extractProfileFlag(args: string[]): { profileName: string | undefined; remainingArgs: string[] } {
+  let profileName: string | undefined = undefined;
+  const remainingArgs: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') {
+      remainingArgs.push(...args.slice(i));
+      break;
+    }
+    if (arg === '--profile' || arg === '-P') {
+      const value = args[i + 1];
+      if (value === undefined || value.startsWith('-')) throw new Error(`${arg} needs a profile name`);
+      profileName = value;
+      i++;
+      continue;
+    }
+    if (arg.startsWith('--profile=')) {
+      const value = arg.slice('--profile='.length);
+      if (!value) throw new Error('--profile needs a profile name');
+      profileName = value;
+      continue;
+    }
+    remainingArgs.push(arg);
+  }
+  return { profileName, remainingArgs };
 }
 
 /**
@@ -1710,9 +1744,16 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.OMC_WEBHOOK = '0';
   }
 
+  let profileFlag: { profileName: string | undefined; remainingArgs: string[] };
+  try {
+    profileFlag = extractProfileFlag(argsAfterWebhook);
+  } catch (err) {
+    console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  }
   // Extract OMC-specific --headroom flag: the session goes through the local Headroom proxy.
   // Nothing is written to settings.json; the variables reach tmux panes via TMUX_ENV_FORWARD.
-  const { headroomEnabled, remainingArgs: argsAfterHeadroom } = extractHeadroomFlag(argsAfterWebhook);
+  const { headroomEnabled, remainingArgs: argsAfterHeadroom } = extractHeadroomFlag(profileFlag.remainingArgs);
   if (headroomEnabled) {
     const headroom = await resolveHeadroomLaunch(process.env);
     if (!headroom.ok) {
@@ -1738,7 +1779,14 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const launchConfigDir = prepareOmcLaunchConfigDir();
+  let profileDir: string | undefined;
+  try {
+    profileDir = resolveLaunchProfileDir(profileFlag.profileName);
+  } catch (err) {
+    console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  }
+  const launchConfigDir = prepareOmcLaunchConfigDir(profileDir);
   if (isDefaultClaudeConfigDirPath(launchConfigDir)) {
     delete process.env.CLAUDE_CONFIG_DIR;
   } else {
