@@ -32,7 +32,7 @@ import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, replacementValue, withheldToolResponse } from './lib/tool-output-redact.mjs';
 import { compressToolOutput, compressedMarker, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
-import { computerUseEnabled } from './lib/computer-use.mjs';
+import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 import { observeComputerResult } from './computer-observe.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
@@ -1560,15 +1560,15 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
 }
 
 /**
- * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_REDACT_TOOL_OUTPUT=1 the tool result is masked
- * first, so a credential is masked before the element tree of a computer-use result is cut. (2) With OMC_COMPUTER=1 the element tree
- * of that result is cut (computer-observe.mjs). (3) With OMC_COMPRESS_OUTPUT the masked result is cut (see compressResult); a result
- * whose element tree was cut, or whose tree cut failed, is not cut again, because a second cut could drop the focused rows. (4) The text of the
+ * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_REDACT_TOOL_OUTPUT=1, or OMC_COMPRESS_OUTPUT set, the tool result is masked
+ * first, so a credential is masked before the element tree of a computer-use result is cut and before any compression. (2) With OMC_COMPUTER=1 the element tree
+ * of that result is cut (computer-observe.mjs). (3) With OMC_COMPRESS_OUTPUT the masked result is cut (see compressResult); a computer-use
+ * result is not cut again while OMC_COMPUTER=1, because a second cut could drop the focused rows. (4) The text of the
  * content rules (OMC_CONTENT_RULES) is added to the message; the rules read the original result, which the caller passes in
  * `contentRules` already matched. (5) With OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of
  * the result. (6) The replacement of the tool result is present only when a cut or the masking changed something. A failure of the
  * element tree cut skips it, with a notice and a log row, and the result stays masked when OMC_REDACT_TOOL_OUTPUT=1. A failed
- * compression keeps the result as it was, and a failed masking of the result skips the compression. A failure of the content rules is
+ * compression keeps the result as it was, and a failed masking of the result skips the compression and sets no replacement. A failure of the content rules is
  * caught by the caller before this call, which skips them without a notice. A failure of the masking of the result replaces the
  * result with the notice, and a failure of the masking of the message replaces the message with it: no text is returned unmasked.
  * Returns `{ message, updatedToolOutput, rows, savings }`; `rows` are the redaction log rows and `savings` the savings log rows,
@@ -1584,31 +1584,31 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
   const notices = [];
-  // Set when the element tree cut changed the result or failed: the compression leaves such a result alone.
+  // Set for a computer-use result while OMC_COMPUTER=1, whatever the tree cut did: the compression leaves such a result alone,
+  // because a second cut could drop the focused rows of its element tree.
   let treeHandled = false;
   // The cut of the element tree. A failure keeps the value as it is and adds a notice and a log row.
   const cut = (value) => {
-    if (!computerUseEnabled()) return { changed: false, value };
+    if (!computerUseEnabled() || !isComputerTool(toolName)) return { changed: false, value };
+    treeHandled = true;
     try {
-      const observed = observeComputerResult(toolName, value);
-      if (observed.changed) treeHandled = true;
-      return observed;
+      return observeComputerResult(toolName, value);
     } catch {
-      treeHandled = true;
       notices.push(CUT_FAILED_NOTICE);
       composed.rows.push({ tool_name: toolName, reason: 'cut-error' });
       return { changed: false, value };
     }
   };
 
-  // Masking serves the replacement and the compression: the compressed text and its stored original hold only masked text.
+  // Both switches off: the element tree is cut on the result as the host sent it, as on dev.
   let masked = null;
-  if (!redactOn) {
+  if (!redactOn && !mode) {
     const observed = cut(rawResponse);
     if (observed.changed && !NO_REPLACE.has(toolName)) composed.updatedToolOutput = replacementValue(toolName, observed.value);
   }
 
-  // The masking runs on the result as the host sent it, so the cuts below only see masked text.
+  // With either switch the result is masked, and the cut and the replacement below use the masked value only. A failed masking
+  // sets no replacement, so the result stays as the host sent it.
   if (redactOn || mode) {
     try {
       masked = redactToolResponse(toolName, rawResponse, { budgetMs });
@@ -1617,10 +1617,13 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
           notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
           composed.rows.push({ tool_name: toolName, size: masked.chars, reason: 'no-replace' });
         }
-      } else if (redactOn) {
-        if (masked.unscanned > 0) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
+      } else if (!NO_REPLACE.has(toolName)) {
+        if (redactOn && masked.unscanned > 0) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
         const observed = cut(masked.value);
-        if (masked.changed || observed.changed) composed.updatedToolOutput = observed.value;
+        // The masked value replaces the result when masking changed it and the replacement is masked (OMC_REDACT_TOOL_OUTPUT=1, or the
+        // compression of this tool with OMC_COMPRESS_OUTPUT=1), or when the element tree cut changed it.
+        const maskReplaces = redactOn || (mode === 'on' && compressTools().has(toolName));
+        if (observed.changed || (masked.changed && maskReplaces)) composed.updatedToolOutput = observed.value;
       }
     } catch {
       masked = null;
