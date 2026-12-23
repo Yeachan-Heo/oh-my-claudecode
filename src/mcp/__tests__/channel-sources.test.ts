@@ -47,10 +47,16 @@ describe('channel source registry', () => {
 
   it('plans the inbox when OMC_CHANNEL_SOURCES is unset, and no source when it is empty', () => {
     registerChannelSource('inbox', () => {});
-    expect(planChannelSourcesFromEnv({}, { omcRoot: tmpdir(), owner }).started.map((source) => source.name)).toEqual([
+    expect(planChannelSourcesFromEnv({ OMC_CHANNEL: '1' }, { omcRoot: tmpdir(), owner }).started.map((source) => source.name)).toEqual([
       'inbox',
     ]);
-    expect(planChannelSourcesFromEnv({ OMC_CHANNEL_SOURCES: '' }, { omcRoot: tmpdir(), owner }).started).toEqual([]);
+    expect(planChannelSourcesFromEnv({ OMC_CHANNEL: '1', OMC_CHANNEL_SOURCES: '' }, { omcRoot: tmpdir(), owner }).started).toEqual([]);
+  });
+
+  it('plans no source when the channel is not enabled, so the entries stay in the inbox', () => {
+    const plan = planChannelSourcesFromEnv({ OMC_CHANNEL_SOURCES: 'inbox' }, { omcRoot: tmpdir(), owner });
+    expect(plan.started).toEqual([]);
+    expect(plan.unknown).toEqual([]);
   });
 });
 

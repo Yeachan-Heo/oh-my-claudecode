@@ -13,8 +13,9 @@ hardenWindowsExeSearch();
 registerChannelSource('inbox', (ctx) => pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal));
 
 async function main(): Promise<void> {
+  if (process.env.OMC_CHANNEL !== '1') console.error('[omc-channel] OMC_CHANNEL is not 1: the entries stay in the inbox in this session');
   const plan = planChannelSourcesFromEnv(
-    { OMC_CHANNEL_SOURCES: process.env.OMC_CHANNEL_SOURCES },
+    { OMC_CHANNEL: process.env.OMC_CHANNEL, OMC_CHANNEL_SOURCES: process.env.OMC_CHANNEL_SOURCES },
     { omcRoot: getOmcRoot(getGitTopLevel() ?? process.cwd()) },
   );
   for (const name of plan.unknown) {

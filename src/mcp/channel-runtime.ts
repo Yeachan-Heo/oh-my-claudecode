@@ -72,12 +72,15 @@ export function planChannelSources(
   return { omcRoot: options.omcRoot, owner, started, heldElsewhere, leases, unknown };
 }
 
-/** The plan for the names that OMC_CHANNEL_SOURCES lists in `env`: the inbox when it is unset. */
+/**
+ * The plan for the names that OMC_CHANNEL_SOURCES lists in `env`: the inbox when it is unset. Without OMC_CHANNEL=1 the
+ * session does not take channel events, so no source starts and no lease is taken.
+ */
 export function planChannelSourcesFromEnv(
-  env: { readonly OMC_CHANNEL_SOURCES?: string },
+  env: { readonly OMC_CHANNEL?: string; readonly OMC_CHANNEL_SOURCES?: string },
   options: { omcRoot: string; owner?: LeaseOwner },
 ): ChannelSourcePlan {
-  return planChannelSources(channelSourceNames(env.OMC_CHANNEL_SOURCES), options);
+  return planChannelSources(env.OMC_CHANNEL === '1' ? channelSourceNames(env.OMC_CHANNEL_SOURCES) : [], options);
 }
 
 /** Instruction lines for the server: sources another session holds, and how to acknowledge durable events. */
