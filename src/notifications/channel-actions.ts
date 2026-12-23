@@ -12,11 +12,12 @@ import { basename, isAbsolute, join } from 'path';
 import { verifyPath } from '../../scripts/provider/lib/advisor-input.cjs';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { resolveToolFile } from '../tools/tool-output.js';
+import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import type { HttpClient, HttpResponse } from './channel-transports.js';
 import { slackEscape } from './channel-transports.js';
 import { sendTelegramDocument } from './dispatcher.js';
 import { isAdapterActivated, platformAdapter } from './platforms/registry.js';
-import { redactTokens } from './redact.js';
+import { redactReplyTokens, redactTokens } from './redact.js';
 import type { NotificationConfig, NotificationPayload } from './types.js';
 
 export type ChannelActionName = 'send' | 'react' | 'upload-file' | 'send-rich';
@@ -59,7 +60,17 @@ interface ConfiguredChat {
 }
 
 /** Runs one action. Errors are thrown with a message that carries no token. */
-export async function runChannelAction(request: ChannelActionRequest, deps: ChannelActionDeps): Promise<string> {
+export async function runChannelAction(input: ChannelActionRequest, deps: ChannelActionDeps): Promise<string> {
+  // Every action sends to a chat (a reaction and a file upload included), so the off-record switch refuses all of them.
+  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+    throw new Error('This session is off-record: nothing is sent to a chat.');
+  }
+  // Text the model writes is masked as reply text is in notifications, before it leaves the process.
+  const request: ChannelActionRequest = {
+    ...input,
+    ...(input.message !== undefined ? { message: redactReplyTokens(input.message) } : {}),
+    ...(input.title !== undefined ? { title: redactReplyTokens(input.title) } : {}),
+  };
   if (request.chat_id !== undefined) {
     if (request.target !== undefined) throw new Error(EXACTLY_ONE);
     throw new Error('chat_id replies have no reply path in this build: name a configured chat with target');
