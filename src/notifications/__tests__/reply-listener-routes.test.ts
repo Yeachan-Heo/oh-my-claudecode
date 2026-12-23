@@ -427,7 +427,7 @@ describe("bot identity failures", () => {
   // The outage line is written once per outage; the log file is shared by the cases, so the count is taken as a difference.
   const outageLines = (): number => {
     try {
-      return (readFileSync(join(sandbox.root, "reply-listener.log"), "utf-8").match(/telegram bot identity unavailable/g) ?? []).length;
+      return (readFileSync(join(sandbox.root, "reply-listener.log"), "utf-8").match(/telegram identity unavailable/g) ?? []).length;
     } catch {
       return 0;
     }

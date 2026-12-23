@@ -672,7 +672,7 @@ async function routeIdentity<T>(platform: string, read: () => Promise<T>): Promi
     identityOutage.set(platform, { waitMs, retryAt: Date.now() + waitMs });
     if (outage === undefined) {
       log(
-        `WARN: ${platform} bot identity unavailable, chat routes skipped until it is read: ${redactTokens(error instanceof Error ? error.message : String(error))}`,
+        `WARN: ${platform} identity unavailable, chat routes skipped until it is read: ${redactTokens(error instanceof Error ? error.message : String(error))}`,
       );
     }
     return null;
