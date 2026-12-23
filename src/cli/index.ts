@@ -2763,7 +2763,7 @@ program
   });
 
 /**
- * Browser hub for the session coordinator - serves a page for sessions, questions and permissions (docs/COORDINATOR.md)
+ * Stream Deck control of interactive cmux sessions: status | reply (see docs/STREAMDECK.md)
  */
 program
   .command('deck [subcommand] [args...]')
@@ -2777,7 +2777,7 @@ program
   });
 
 /**
- * Stream Deck control of interactive cmux sessions: status | reply (see docs/STREAMDECK.md)
+ * Browser hub for the session coordinator - serves a page for sessions, questions and permissions (docs/COORDINATOR.md)
  */
 program
   .command('hub [subcommand] [args...]')
@@ -2786,8 +2786,8 @@ program
   .allowUnknownOption(true)
   .allowExcessArguments(true)
   .action(async (subcommand: string | undefined, args: string[] | undefined) => {
-    const { deckCommand } = await import('./commands/deck.js');
-    process.exitCode = await deckCommand(subcommand, args ?? []);
+    const { hubCommand } = await import('./commands/hub.js');
+    process.exitCode = await hubCommand(subcommand, args ?? []);
   });
 
 /**
