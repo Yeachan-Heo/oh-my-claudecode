@@ -80,7 +80,7 @@ function seedTeam(cwd: string): { stateRoot: string; instanceId: string } {
   writeFileSync(join(binding.state_root, 'config.json'), JSON.stringify({
     name: TEAM,
     instance_id: binding.instance_id,
-    leader_cwd: binding.cwd,
+    leader_cwd: cwd,
     team_state_root: binding.state_root,
     lifecycle_state: 'active',
     task: 'subdirectory anchor test',
