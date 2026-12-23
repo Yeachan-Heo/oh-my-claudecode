@@ -8,6 +8,7 @@ import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath, projectDirectoryPrefix } from '../../utils/encode-project-path.js';
 import { buildCurrentProjectTargets, isWithinProject } from '../session-history-search/index.js';
 import { isSessionTranscript } from '../session-history-search/transcript.js';
+import { offRecordMarkedSync } from '../../../scripts/lib/off-record-gate.mjs';
 
 export interface TranscriptFile {
   sessionId: string;
@@ -28,7 +29,8 @@ export function projectTranscriptFiles(projectRoot: string): TranscriptFile[] {
   const own = buildCurrentProjectTargets(projectRoot)
     .filter((target) => target.sourceType === 'project-transcript' && isSessionTranscript(target.filePath))
     .map((target) => ({ sessionId: basename(target.filePath, '.jsonl'), filePath: target.filePath }));
-  return own.concat(sessionsBelow(projectRoot));
+  // An off-record session (OMC_OFF_RECORD=1 and its marker) is left out: the tuner sends its transcript to a model.
+  return own.concat(sessionsBelow(projectRoot)).filter((file) => !offRecordMarkedSync(file.sessionId));
 }
 
 // The sessions started below the root. Their Claude project directories start with the encoded root, and so do those of a sibling
