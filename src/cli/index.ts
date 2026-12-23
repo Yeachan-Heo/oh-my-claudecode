@@ -75,6 +75,7 @@ import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
@@ -302,6 +303,20 @@ program
   .allowUnknownOption()
   .action(async (args: string[]) => {
     process.exitCode = await asideCommand(args || []);
+  });
+/**
+ * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
+ */
+program
+  .command('sparkshell [args...]')
+  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
+  .helpOption(false)
+  .allowUnknownOption()
+  // Commander drops a `--` after the first operand unless options pass through: the wrapped command's own `--` must stay.
+  .passThroughOptions()
+  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
+  .action(async (args: string[]) => {
+    process.exitCode = await sparkshellCommand(args || []);
   });
 /**
  * Adapt command - Read adapter evidence (herdr, openclaw)
