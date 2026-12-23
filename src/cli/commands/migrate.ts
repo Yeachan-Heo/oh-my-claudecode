@@ -57,6 +57,9 @@ function formatApplyResult(result: ApplyResult): string {
   for (const item of result.skipped) {
     lines.push(`  skipped: ${labelOf(item.name, item.kind)} (${item.action}${item.reason ? `: ${item.reason}` : ''})`);
   }
+  for (const name of result.codexKept) {
+    lines.push(`  not synced to Codex: ${name} keeps its manual [mcp_servers.${name}] table; the import does not change it`);
+  }
   for (const note of result.sideEffects) {
     lines.push(`  side effect: ${note}`);
   }

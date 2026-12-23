@@ -431,11 +431,21 @@ function entriesEqual(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+/** Claude Code writes "type": "stdio" next to a command; a registry entry leaves it out, so it is not a difference. */
+function withoutStdioType(entry: UnifiedMcpRegistryEntry): UnifiedMcpRegistryEntry {
+  if (entry.type !== 'stdio' || !entry.command) return entry;
+  const copy = { ...entry };
+  delete copy.type;
+  return copy;
+}
+
 function codexEntriesEqual(
   codexEntry: UnifiedMcpRegistryEntry,
   registryEntry: UnifiedMcpRegistryEntry,
   typeFieldPresent: boolean,
+  unsupported: boolean,
 ): boolean {
+  if (unsupported) return false;
   if (typeFieldPresent && codexEntry.type === undefined) {
     return false;
   }
@@ -1118,9 +1128,14 @@ export function syncCodexConfigToml(
 ): { content: string; changed: boolean; skipped: string[] } {
   const base = stripManagedCodexBlock(existingContent);
   const existingServerNames = parseCodexMcpServerNames(base);
-  const skipped = Object.keys(registry).filter((name) => (
-    CODEX_MCP_SERVER_NAME_PATTERN.test(name) && existingServerNames.has(name)
-  ));
+  const manual = parseCodexMcpRegistryEntries(base);
+  // A manual table that equals the registry entry is in sync, so it is not skipped; only a table that differs is.
+  const skipped = Object.keys(registry).filter((name) => {
+    if (!CODEX_MCP_SERVER_NAME_PATTERN.test(name) || !existingServerNames.has(name)) return false;
+    const normalized = normalizeRegistryEntry(registry[name]);
+    const codexEntry = manual.entries[name];
+    return !(normalized && codexEntry && codexEntriesEqual(codexEntry, normalized, manual.typeFieldsPresent.has(name), manual.unsupportedNames.has(name)));
+  });
   const managedRegistry = Object.fromEntries(
     Object.entries(registry).filter(([name]) => (
       CODEX_MCP_SERVER_NAME_PATTERN.test(name) && !existingServerNames.has(name)
@@ -1145,6 +1160,8 @@ export interface ParsedCodexMcpRegistry {
   unreadableEnv: Set<string>;
   /** Per server, the Codex keys (and tables) the registry format does not carry; they are not in `entries`. */
   droppedFields: Map<string, string[]>;
+  /** Names whose manual table holds a key the registry does not model (such as enabled = false): never in sync. */
+  unsupportedNames: Set<string>;
 }
 
 /** Keys of a Codex server table that the unified registry carries. Any other key is reported in droppedFields. */
@@ -1206,6 +1223,7 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
     if (!fields.includes(field)) fields.push(field);
     droppedFields.set(server, fields);
   };
+  const unsupportedNames = new Set<string>();
   const lines = content.split(/\r?\n/);
   let currentName: string | null = null;
   let currentEntry: UnifiedMcpRegistryEntry = {};
@@ -1248,6 +1266,8 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
         }
         currentSection = 'server';
       } else {
+        // A subtable of a server other than env and headers holds keys this parser does not model: the server is never in sync.
+        if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length > 2) unsupportedNames.add(name);
         flushCurrent();
         // A table of a server that the registry does not carry (for example [mcp_servers.x.oauth]) is reported as a whole.
         if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length >= 3) dropField(name, `[${tableKeys.slice(2).join('.')}]`);
@@ -1256,6 +1276,13 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
     }
 
     if (line.startsWith('[[')) {
+      // An array of tables under a server is not modelled either. The server name is bare or quoted: [[mcp_servers.x.tools]], [[mcp_servers."x".tools]].
+      const arrayMatch = /^\[\[mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_-]+))[.\]\s]/.exec(line);
+      const arrayName = arrayMatch?.[1] ?? arrayMatch?.[2];
+      if (arrayName && CODEX_MCP_SERVER_NAME_PATTERN.test(arrayName)) {
+        unsupportedNames.add(arrayName);
+        dropField(arrayName, stripTomlTrailingComment(line));
+      }
       flushCurrent();
       continue;
     }
@@ -1271,6 +1298,9 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
 
     const key = parseTomlKey(rawKey);
     if (!key) {
+      // A dotted key (env.EXTRA = "1") is not modelled: the server it sits in is never in sync, and the key is reported.
+      unsupportedNames.add(currentName);
+      dropField(currentName, currentSection === 'server' ? rawKey.trim() : `${currentSection}.${rawKey.trim()}`);
       continue;
     }
     let value = rawValueParts.join('=').trim();
@@ -1338,6 +1368,8 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
     } else if (key === 'startup_timeout_sec') {
       const parsed = Number(value);
       if (Number.isFinite(parsed) && parsed > 0) currentEntry.timeout = parsed;
+    } else {
+      unsupportedNames.add(currentName);
     }
     if (currentSection === 'server' && !CARRIED_CODEX_SERVER_KEYS.has(key)) {
       dropField(currentName, key);
@@ -1350,6 +1382,7 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
     typeFieldsPresent,
     unreadableEnv,
     droppedFields,
+    unsupportedNames,
   };
 }
 
@@ -1431,6 +1464,64 @@ export function syncUnifiedMcpRegistryTargets(
   };
 }
 
+/**
+ * The unified registry as the next sync reads it: the registry file when it
+ * exists, otherwise the Claude MCP servers the first sync would bootstrap from.
+ */
+export function readUnifiedMcpRegistry(): UnifiedMcpRegistry {
+  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
+    if (existsSync(registryPath)) {
+      return loadRegistryFromDisk(registryPath);
+    }
+  }
+  return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
+}
+
+/**
+ * readUnifiedMcpRegistry for a caller that reads the registry before a write: a registry file that exists but is not valid JSON
+ * throws. The error names the file and does not quote it, because the file can hold secrets.
+ */
+export function readUnifiedMcpRegistryStrict(): UnifiedMcpRegistry {
+  return normalizeRegistry(readUnifiedMcpRegistryRawStrict());
+}
+
+/**
+ * The registry as the file holds it, every key kept, for a write that changes only the entries it adds. Without a registry file,
+ * the Claude MCP servers the first sync would bootstrap from.
+ */
+export function readUnifiedMcpRegistryRawStrict(): Record<string, unknown> {
+  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
+    if (existsSync(registryPath)) return readRawRegistryFileStrict(registryPath);
+  }
+  return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
+}
+
+/** Writes the unified registry file atomically; `syncUnifiedMcpRegistryTargets` applies it to the hosts. */
+export function writeUnifiedMcpRegistry(registry: Record<string, unknown>): void {
+  const registryPath = getUnifiedMcpRegistryPath();
+  ensureParentDir(registryPath);
+  atomicWriteJsonSync(registryPath, registry);
+}
+
+/**
+ * The targets that already hold an entry under this name which differs from `entry`: "Claude" for the Claude MCP config,
+ * "Codex" for the Codex config. Each one is compared as the sync reads it, so an identical entry is not a difference.
+ */
+export function getUnifiedMcpTargetMismatches(name: string, entry: UnifiedMcpRegistryEntry): string[] {
+  const normalized = normalizeRegistryEntry(entry);
+  if (!normalized) return [];
+  const mismatches: string[] = [];
+  const claudeEntry = extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()))[name];
+  if (claudeEntry && !entriesEqual(withoutStdioType(claudeEntry), withoutStdioType(normalized))) mismatches.push('Claude');
+  const codexConfigPath = getCodexConfigPath();
+  if (existsSync(codexConfigPath)) {
+    const codex = parseCodexMcpRegistryEntries(readFileSync(codexConfigPath, 'utf-8'));
+    const codexEntry = codex.entries[name];
+    if (codexEntry && !codexEntriesEqual(codexEntry, normalized, codex.typeFieldsPresent.has(name), codex.unsupportedNames.has(name))) mismatches.push('Codex');
+  }
+  return mismatches;
+}
+
 /** The registry entry with this name, as the registry file holds it, or undefined when there is none. */
 export function getUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistryEntry | undefined {
   const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
@@ -1507,44 +1598,6 @@ export function findUnifiedMcpEntryLocations(name: string): UnifiedMcpEntryLocat
   return locations;
 }
 
-/**
- * The unified registry as the next sync reads it: the registry file when it
- * exists, otherwise the Claude MCP servers the first sync would bootstrap from.
- */
-export function readUnifiedMcpRegistry(): UnifiedMcpRegistry {
-  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
-    if (existsSync(registryPath)) {
-      return loadRegistryFromDisk(registryPath);
-    }
-  }
-  return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
-}
-
-/**
- * readUnifiedMcpRegistry for a caller that writes the registry back: a registry file that exists but is not valid JSON
- * throws, so the file is never replaced by the servers of one import.
- */
-export function readUnifiedMcpRegistryStrict(): UnifiedMcpRegistry {
-  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
-    if (existsSync(registryPath)) {
-      const parsed: unknown = JSON.parse(readFileSync(registryPath, 'utf-8'));
-      // Valid JSON that is not an object (`[]`, `null`) is as much a bad registry file as invalid JSON.
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error(`Expected a JSON object in ${registryPath}`);
-      }
-      return normalizeRegistry(parsed);
-    }
-  }
-  return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
-}
-
-/** Writes the unified registry file atomically; `syncUnifiedMcpRegistryTargets` applies it to the hosts. */
-export function writeUnifiedMcpRegistry(registry: UnifiedMcpRegistry): void {
-  const registryPath = getUnifiedMcpRegistryPath();
-  ensureParentDir(registryPath);
-  atomicWriteJsonSync(registryPath, registry);
-}
-
 function readJsonObject(path: string): Record<string, unknown> {
   if (!existsSync(path)) {
     return {};
@@ -1610,7 +1663,7 @@ export function inspectUnifiedMcpRegistrySync(): UnifiedMcpRegistryStatus {
   const claudeEntries = extractClaudeMcpRegistry(claudeSettings);
   const codexRegistry = existsSync(codexConfigPath)
     ? parseCodexMcpRegistryEntries(readFileSync(codexConfigPath, 'utf-8'))
-    : { entries: {} as UnifiedMcpRegistry, typeFieldsPresent: new Set<string>(), unreadableEnv: new Set<string>(), droppedFields: new Map<string, string[]>() };
+    : { entries: {} as UnifiedMcpRegistry, typeFieldsPresent: new Set<string>(), unreadableEnv: new Set<string>(), droppedFields: new Map<string, string[]>(), unsupportedNames: new Set<string>() };
   const codexEntries = codexRegistry.entries;
 
   const claudeMissing: string[] = [];
@@ -1627,7 +1680,7 @@ export function inspectUnifiedMcpRegistrySync(): UnifiedMcpRegistryStatus {
 
     if (!codexEntries[name]) {
       codexMissing.push(name);
-    } else if (!codexEntriesEqual(codexEntries[name], entry, codexRegistry.typeFieldsPresent.has(name))) {
+    } else if (!codexEntriesEqual(codexEntries[name], entry, codexRegistry.typeFieldsPresent.has(name), codexRegistry.unsupportedNames.has(name))) {
       codexMismatched.push(name);
     }
   }
