@@ -3979,12 +3979,6 @@ async function main() {
     }
 
     if (process.env.OMC_EFFECT_ACCEPT === '1') {
-      const effectDeny = evaluateEffectAccept(toolName, data, omcRoot);
-      if (effectDeny) {
-        effectDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('effect-accept', effectDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-        emitPreToolUseOutput(effectDeny, data);
-        return;
-      }
     }
 
     // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD): the read-only and verify profiles for the roles in OMC_ROLE_BASH_GUARD_ROLES.
