@@ -324,6 +324,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'computer-use', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Desktop control skill over the opt-in qwen-cua-driver MCP server (OMC_COMPUTER=1); the PreToolUse guard in scripts/computer-guard.mjs is a best-effort advisory check, not a boundary.' }),
   entry({ name: 'co-change', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked companion-file check for a diff; reports missing files, never edits.' }),
   entry({ name: 'pr-program', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in PR program inventory across repositories with a stored baseline; read-only on GitHub, reports material changes, never merges (ported from loopx, Apache-2.0).' }),
+  entry({ name: 'streamdeck-cmux', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual Stream Deck operator skill for interactive cmux sessions; answers through omc deck only.' }),
   entry({ name: 'plan-attest', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Records a local hash of an approved plan; the hash is not a human approval.' }),
 ];
 

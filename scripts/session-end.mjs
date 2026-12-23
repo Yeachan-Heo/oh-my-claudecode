@@ -7,6 +7,7 @@ import { isMainThread } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { ownershipMode, releaseSession, resolveHostPid } from './lib/session-owner.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 
 const fallback = { continue: true, suppressOutput: true };
 
@@ -25,6 +26,8 @@ export async function runSessionEndHook() {
   } catch (error) {
     console.error('[session-end] Team leader transition marker not recorded:', error?.message ?? error);
   }
+  // The Stream Deck entry of a session that ends is removed: no prompt of it can be answered any more.
+  clearDeckEntry(frame.value.session_id);
   if (process.env.OMC_KEEP_AWAKE === '1') {
     try {
       const { releaseLease } = await import('./lib/keep-awake.mjs');
