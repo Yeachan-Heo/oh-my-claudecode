@@ -171,8 +171,8 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     }
     return finalize(failure(input, pane.error), 'none', 'not_started');
   }
-  if (!pane.ok) return finalize(failure(input, pane.error), tasks.length ? 'reserved' : 'none', 'not_started');
-  if (!pane.paneId.trim()) return finalize(failure(input, 'spawn_failed'), tasks.length ? 'reserved' : 'none', 'not_started');
+  if (!pane.ok) return finalize(failure(input, pane.error, undefined, Object.keys(sequences).length > 0), tasks.length ? 'reserved' : 'none', 'not_started');
+  if (!pane.paneId.trim()) return finalize(failure(input, 'spawn_failed', undefined, Object.keys(sequences).length > 0), tasks.length ? 'reserved' : 'none', 'not_started');
 
 
   let persisted: { stateRevision: number; manifestSync: 'synced' | 'repair_required' };
@@ -183,7 +183,7 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
       persisted = await deps.persistActive(input, pane.paneId);
     } catch (error) {
       await deps.killAttemptPane(pane.paneAttemptId);
-      return finalize(failure(input, 'config_commit_failed', error instanceof Error ? error.message : String(error)), tasks.length ? 'reserved' : 'none', 'not_started');
+      return finalize(failure(input, 'config_commit_failed', error instanceof Error ? error.message : String(error), Object.keys(sequences).length > 0), tasks.length ? 'reserved' : 'none', 'not_started');
     }
   }
   if (persisted.manifestSync !== 'synced') {
