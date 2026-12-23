@@ -130,4 +130,29 @@ describe('parseCodexMcpRegistryEntries', () => {
     expect(parsed.droppedFields.get('remote')).toEqual(['bearer_token_env_var', 'enabled']);
     expect(parsed.droppedFields.has('local')).toBe(false);
   });
+
+  it('reports a dotted key as a dropped field, and the server is never in sync', () => {
+    const parsed = parseCodexMcpRegistryEntries([
+      '[mcp_servers.fs]',
+      'command = "npx"',
+      'env.EXTRA = "1"',
+    ].join('\n'));
+    expect(parsed.droppedFields.get('fs')).toEqual(['env.EXTRA']);
+    expect(parsed.unsupportedNames.has('fs')).toBe(true);
+  });
+
+  it('reports an array of tables under a server, with a bare or a quoted server name', () => {
+    const parsed = parseCodexMcpRegistryEntries([
+      '[mcp_servers.fs]',
+      'command = "npx"',
+      '',
+      '[[mcp_servers.fs.tools]]',
+      'name = "read"',
+      '',
+      '[[mcp_servers."fs".tools]]',
+      'name = "write"',
+    ].join('\n'));
+    expect(parsed.droppedFields.get('fs')).toEqual(['[[mcp_servers.fs.tools]]', '[[mcp_servers."fs".tools]]']);
+    expect(parsed.unsupportedNames.has('fs')).toBe(true);
+  });
 });
