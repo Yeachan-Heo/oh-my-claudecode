@@ -65,7 +65,9 @@ function indexIsBusy(root, entries, budget) {
 
 /**
  * path -> state of each worktree path: its blob hash, the target of a symlink, 'dir' for a directory, or 'deleted' when it is
- * gone. One `hash-object` process hashes all regular files; it reads one path per line, so a path with a line break is hashed alone.
+ * gone. One `hash-object` process hashes most regular files; it reads one path per line, so a path with a line break, a path that
+ * starts with a quote and a path that ends with a carriage return are hashed alone, because git reads those lines with its own unquoting
+ * and line-ending handling.
  */
 function worktreeStates(root, paths, budget) {
   const states = new Map();
@@ -77,7 +79,7 @@ function worktreeStates(root, paths, budget) {
     else if (stats.isSymbolicLink()) states.set(path, `link:${readlinkSync(join(root, path))}`);
     else files.push(path);
   }
-  const lines = files.filter((path) => !path.includes('\n'));
+  const lines = files.filter((path) => !path.includes('\n') && !path.startsWith('"') && !path.endsWith('\r'));
   if (lines.length > 0) {
     const hashes = git(root, ['hash-object', '--stdin-paths'], `${lines.join('\n')}\n`, timeFor(budget)).trim().split('\n');
     lines.forEach((path, index) => states.set(path, hashes[index]));
@@ -124,6 +126,11 @@ function commitMessage(subject, paths, trailers = []) {
   return `${lines.join('\n')}\n`;
 }
 
+/** True when the path was untracked at the start of the turn: the user's file, which the turn does not commit. */
+function untrackedAtStart(startDirty, path) {
+  return Object.hasOwn(startDirty, path) && startDirty[path] === 'untracked';
+}
+
 /** Pathspecs that match these exact names only: a name with * or [ is not a pattern. */
 function literal(paths) {
   return paths.map((path) => `:(literal)${path}`);
@@ -144,11 +151,11 @@ function withMessageFile(message, fn) {
 /** Stage exactly these paths and commit only them; returns false when the staged change is empty. */
 function commitPaths(root, paths, message, budget) {
   // A path gone from the worktree can only be staged as a removal: `git add` refuses a pathspec that matches nothing.
-  // The pathspecs go to git on stdin, so no argument list grows with the number of files; `git rm` takes no such input.
+  // The pathspecs go to git on stdin (`git add`, `git rm` and `git commit` all read them), so no argument list grows with the number of files.
   const present = paths.filter((path) => lstatSync(join(root, path), { throwIfNoEntry: false }) !== undefined);
   const gone = paths.filter((path) => !present.includes(path));
   if (present.length > 0) git(root, ['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], literal(present).join('\0'), timeFor(budget));
-  if (gone.length > 0) git(root, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...literal(gone)], undefined, timeFor(budget));
+  if (gone.length > 0) git(root, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--pathspec-from-file=-', '--pathspec-file-nul'], literal(gone).join('\0'), timeFor(budget));
   const staged = git(root, ['diff', '--cached', '--name-only', '--no-renames', '-z'], undefined, timeFor(budget)).split('\0');
   if (!paths.some((path) => staged.includes(path))) return false;
   withMessageFile(message, (file) =>
@@ -205,8 +212,10 @@ export function commitTurnChanges(cwd, { sessionId, turn, prompt, startDirty, bu
     if (!root) return { committed: false, failed: false };
     const entries = dirtyEntries(root, budget);
     if (indexIsBusy(root, entries, budget)) return { committed: false, failed: false };
-    const states = worktreeStates(root, entries.filter((entry) => entry.code !== '??').map((entry) => entry.path), budget);
-    for (const entry of entries) {
+    // A path untracked at the start of the turn stays the user's even after the agent's `git add -A` has staged it.
+    const own = entries.filter((entry) => !untrackedAtStart(startDirty, entry.path));
+    const states = worktreeStates(root, own.filter((entry) => entry.code !== '??').map((entry) => entry.path), budget);
+    for (const entry of own) {
       if (entry.code === '??') {
         if (!Object.hasOwn(startDirty, entry.path) && !CREDENTIAL_NAME.test(basename(entry.path))) changed.push(entry.path);
         continue;

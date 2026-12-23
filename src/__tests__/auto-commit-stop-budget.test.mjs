@@ -161,6 +161,19 @@ describe('turn commit behaviour in a temporary repository', () => {
     expect(git(dir, ['status', '--porcelain'])).toContain('?? .env');
   });
 
+  it('leaves an untracked file of the turn start out of the turn commit, even when the agent stages it with git add -A', () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'notes.txt'), 'user notes\n');
+    const startDirty = autoCommit.dirtySnapshot(dir);
+    git(dir, ['add', '-A']);
+    writeFileSync(join(dir, 'a.txt'), 'agent\n');
+
+    const outcome = autoCommit.commitTurnChanges(dir, { ...turn, startDirty });
+
+    expect(outcome).toEqual({ committed: true, failed: false });
+    expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n')).toEqual(['a.txt']);
+  });
+
   it('keeps the user staged files staged when a git hook refuses the commit', () => {
     const dir = repo();
     writeFileSync(join(dir, 'staged.txt'), 'staged\n');
@@ -200,15 +213,34 @@ describe('turn commit behaviour in a temporary repository', () => {
     expect(gitCalls.filter((args) => args[0] === 'hash-object')).toHaveLength(1);
   });
 
-  it('gives the turn pathspecs to git on stdin, not in argv', () => {
+  it.skipIf(process.platform === 'win32')('hashes a name that starts with a quote or ends with a carriage return as that file', () => {
+    const dir = repo();
+    const names = ['x.txt', '"x.txt"', 'Icon\r'];
+    for (const name of names) writeFileSync(join(dir, name), `${name} base\n`);
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'names']);
+    for (const name of ['"x.txt"', 'Icon\r']) writeFileSync(join(dir, name), `${name} user\n`);
+
+    const snapshot = autoCommit.dirtySnapshot(dir);
+
+    expect(Object.keys(snapshot).sort()).toEqual(['"x.txt"', 'Icon\r'].sort());
+    for (const name of ['"x.txt"', 'Icon\r']) expect(snapshot[name]).toBe(git(dir, ['hash-object', '--', name]));
+  });
+
+  it('gives the turn pathspecs to git on stdin, not in argv, for added, removed and committed paths', () => {
     const dir = repo();
     writeFileSync(join(dir, 'a.txt'), 'agent\n');
+    rmSync(join(dir, 'pages', 'd.ts'));
     gitCalls.length = 0;
 
     expect(autoCommit.commitTurnChanges(dir, turn)).toEqual({ committed: true, failed: false });
-    const staging = gitCalls.filter((args) => args[0] === 'add' || args[0] === 'commit');
-    expect(staging.map((args) => args[0])).toEqual(['add', 'commit']);
-    for (const args of staging) expect(args.join(' ')).not.toContain('a.txt');
+    const staging = gitCalls.filter((args) => ['add', 'rm', 'commit'].includes(args[0]));
+    expect(staging.map((args) => args[0])).toEqual(['add', 'rm', 'commit']);
+    for (const args of staging) {
+      expect(args.join(' ')).not.toContain('a.txt');
+      expect(args.join(' ')).not.toContain('pages/d.ts');
+    }
+    expect(git(dir, ['ls-tree', '-r', '--name-only', 'HEAD']).split('\n')).not.toContain('pages/d.ts');
   });
 
   it('fails without staging when HEAD cannot be read before the commit', () => {
