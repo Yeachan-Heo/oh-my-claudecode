@@ -3780,7 +3780,9 @@ async function main() {
     if (SANDBOX_TOOL_PATTERN.test(toolName)) {
       const sandboxCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
       for (const run of sandboxRuns(toolName, data.tool_input ?? data.toolInput)) {
-        const sandboxEffectGuard = evaluateEffectGuard('Bash', { command: run.code }, omcRoot, sandboxCwd);
+        // A bash program is judged as it is; a python or node program is judged with its interpreter name, as Bash judges `node -e`.
+        const command = run.language === 'bash' ? run.code : `${run.language} ${run.code}`;
+        const sandboxEffectGuard = evaluateEffectGuard('Bash', { command }, omcRoot, sandboxCwd);
         if (sandboxEffectGuard) {
           emitPreToolUseOutput({
             continue: true,
@@ -3912,7 +3914,9 @@ async function main() {
         stateDir,
       });
       if (contentSession) {
-        const bashCommands = sandboxRuns(toolName, data.tool_input ?? data.toolInput).filter((run) => run.language === 'bash').map((run) => run.code);
+        const bashCommands = SANDBOX_TOOL_PATTERN.test(toolName)
+          ? sandboxRuns(toolName, data.tool_input ?? data.toolInput).filter((run) => run.language === 'bash').map((run) => run.code)
+          : [];
         contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {}, bashCommands });
       }
     } catch { /* the content rules are skipped for this call */ }

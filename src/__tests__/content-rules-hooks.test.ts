@@ -185,6 +185,8 @@ describe('content rules, PreToolUse (pre-tool-enforcer.mjs)', () => {
     expect(denyReason(sandbox('mcp__t__sandbox_batch', { commands: ['echo ok', 'git push --force origin main'] }))).toBe(reason);
     expect(denyReason(sandbox('mcp__t__sandbox_run', { language: 'bash', code: 'git push origin main' }))).toBeUndefined();
     expect(denyReason(sandbox('mcp__t__sandbox_run', { language: 'python', code: "print('git push --force origin main')" }))).toBeUndefined();
+    expect(denyReason(sandbox('mcp__inny__sandbox_run', { language: 'bash', code: 'git push --force origin main' }))).toBeUndefined();
+    expect(denyReason(sandbox('mcp__inny__sandbox_batch', { commands: ['git push --force origin main'] }))).toBeUndefined();
   });
 
   it('does not read a condition from .claude/rules and logs host-loaded-dir', () => {
