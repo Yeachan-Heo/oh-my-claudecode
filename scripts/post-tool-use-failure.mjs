@@ -425,7 +425,7 @@ async function main() {
     const data = JSON.parse(input);
     // The stored secret literals (secret-mask.mjs, the same as the PostToolUse hook). A sink that writes or sends call text gets
     // maskedData; a sink that only matches a path, a command or the error reads data.
-    const { literals: secretLiterals, notice: secretNotice } = await loadSecretLiterals();
+    const { literals: secretLiterals, notice: secretNotice } = loadSecretLiterals();
     const maskedData = maskedCallData(data, secretLiterals);
 
     await runAgentPool(maskedData);

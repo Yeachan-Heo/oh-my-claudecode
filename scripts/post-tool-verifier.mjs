@@ -1401,14 +1401,14 @@ function listReplyOutput(text) {
 
 // The question of a foreground agent: the Agent result whose first text block starts with `NEED: ...`. A background
 // launch has no report yet; its question comes with the SubagentStop of the agent.
-function foregroundNeed(toolName, toolInput, rawResponse) {
+function foregroundNeed(toolName, toolInput, rawResponse, literals) {
   if (!isAgentDelegationTool(toolName) || isBackgroundToolInvocation(toolInput)) return null;
   if (!isRecord(rawResponse) || rawResponse.status === 'async_launched') return null;
   if (typeof rawResponse.agentId !== 'string' || rawResponse.agentId === '') return null;
   const block = Array.isArray(rawResponse.content)
     ? rawResponse.content.find((item) => isRecord(item) && item.type === 'text' && typeof item.text === 'string')
     : undefined;
-  const need = parseNeed(block?.text);
+  const need = parseNeed(block?.text, literals);
   return need ? { agentId: rawResponse.agentId, ...need } : null;
 }
 
@@ -1441,7 +1441,7 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
       used += cost;
       return true;
     };
-    const foreground = foregroundNeed(toolName, toolInput, rawResponse);
+    const foreground = foregroundNeed(toolName, toolInput, rawResponse, literals);
     if (!inSubagent && foreground) {
       const reminder = needReminder(foreground, literals);
       // Claim only what fits: an overflow question stays pending for a later PostToolUse instead of being lost.
@@ -1593,7 +1593,7 @@ async function main() {
     const data = JSON.parse(input);
     // The stored secret literals (secret-mask.mjs). A sink that writes or sends call text gets maskedData, the call with the literals
     // masked; a sink that only matches a path, a command or a hook field reads data.
-    const { literals: secretLiterals, notice: secretNotice } = await loadSecretLiterals();
+    const { literals: secretLiterals, notice: secretNotice } = loadSecretLiterals();
     const maskedData = maskedCallData(data, secretLiterals);
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
     if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, maskedData);

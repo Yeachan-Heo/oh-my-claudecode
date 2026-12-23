@@ -3,18 +3,19 @@
 // value stays out of the state files, the shell history and the messages to the model.
 
 import { maskSecretLiterals, secretMaskLiterals } from './secret-mask.mjs';
+import { loadEntries, secretsDir } from './secret-store.mjs';
+import { isToolGroupEnabled } from './tool-groups.mjs';
 
 // The masking literals of the stored secrets while the secrets group is on; none otherwise. A store that cannot be read gives none,
 // and the notice says so: the output then is not masked, and the model is told that.
 export const SECRET_STORE_UNREADABLE_NOTICE = '[SECRETS] the secret store cannot be read: stored values are not masked in this output. Repair the store file (secrets/store.json).';
 
-export async function loadSecretLiterals() {
+// Synchronous: the SubagentStop hook reads the literals on a path that cannot await.
+export function loadSecretLiterals() {
   if (!process.env.OMC_ENABLE_TOOLS) return { literals: [], notice: '' };
   try {
-    const { isToolGroupEnabled } = await import('./tool-groups.mjs');
     if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return { literals: [], notice: '' };
-    const store = await import('./secret-store.mjs');
-    return { literals: secretMaskLiterals(store.loadEntries(store.secretsDir())), notice: '' };
+    return { literals: secretMaskLiterals(loadEntries(secretsDir())), notice: '' };
   } catch {
     return { literals: [], notice: SECRET_STORE_UNREADABLE_NOTICE };
   }
