@@ -181,6 +181,22 @@ describe("createCheckpoint", () => {
 
   const posixIt = process.platform === "win32" ? it.skip : it;
 
+  posixIt("refuses a path holding a worktree-only name that is not valid UTF-8, and changes nothing", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "conf"), { recursive: true });
+    writeFileSync(join(dir, "conf", "keep.txt"), "keep\n");
+    git(dir, ["add", "."]);
+    git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add conf"]);
+    const id = createCheckpoint(dir, "before");
+    // Created after the checkpoint: the rollback would remove it, and its name cannot be decoded for that.
+    const rawName = Buffer.concat([Buffer.from(`${dir}/conf/new`), Buffer.from([0xff]), Buffer.from(".txt")]);
+    writeFileSync(rawName, "raw\n");
+
+    expect(() => rollbackToCheckpoint(dir, id, false, { paths: ["conf"] })).toThrow(/not valid UTF-8/);
+    expect(existsSync(rawName)).toBe(true);
+    expect(readFileSync(join(dir, "conf", "keep.txt"), "utf8")).toBe("keep\n");
+  });
+
   posixIt("keeps a non-UTF-8 filename outside the sparse cone", () => {
     const dir = makeRepo();
     mkdirSync(join(dir, "sub"), { recursive: true });
@@ -781,11 +797,15 @@ describe("rollback of .omc files and of paths", () => {
     commit(dir, "add a submodule and a file beside it");
     const id = createCheckpoint(dir, "before changes");
     writeFileSync(join(dir, "vendor", "own.txt"), "v2\n");
+    // A change inside the submodule, with submodule.recurse=true: the restore must not recurse into the submodule.
+    writeFileSync(join(dir, "vendor", "lib", "lib.txt"), "lib changed\n");
+    git(dir, ["config", "submodule.recurse", "true"]);
 
     rollbackToCheckpoint(dir, id, false, { paths: ["vendor"] });
 
     expect(readFileSync(join(dir, "vendor", "own.txt"), "utf8")).toBe("v1\n");
     expect(existsSync(join(dir, "vendor", "lib", "lib.txt"))).toBe(true);
+    expect(readFileSync(join(dir, "vendor", "lib", "lib.txt"), "utf8")).toBe("lib changed\n");
   });
 
   it("refuses a path under an ignored link to a directory outside the repository, and leaves the link and its target alone", () => {

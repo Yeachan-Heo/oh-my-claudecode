@@ -660,6 +660,16 @@ function within(spec: string, file: string): boolean {
 }
 
 /**
+ * Decodes one path git printed as raw bytes. A name that is not valid UTF-8 does not survive decoding, so its lookup on disk
+ * would miss the real file: it is recorded in `undecodable` and the rollback refuses it.
+ */
+function decodePath(raw: Buffer, undecodable: Set<string>): string {
+  const file = raw.toString("utf8");
+  if (!Buffer.from(file, "utf8").equals(raw)) undecodable.add(file);
+  return file;
+}
+
+/**
  * Plan a path rollback. A path must be in the checkpoint or in the worktree snapshot; one in neither (an ignored file, a
  * nested repository, a path that does not exist) is refused. The snapshot holds only what the rollback may touch, so the
  * only files removed are those it holds and the checkpoint lacks. Every refusal is raised here, before any change.
@@ -674,25 +684,22 @@ function planPathRestore(repo: Repo, full: string, preTree: string, targets: rea
     if (record === "") continue;
     const tab = record.indexOf("\t");
     const [mode, , sha] = record.slice(0, tab).split(" ");
-    const raw = Buffer.from(record.slice(tab + 1), "latin1");
-    const file = raw.toString("utf8");
-    if (!Buffer.from(file, "utf8").equals(raw)) undecodable.add(file);
+    const file = decodePath(Buffer.from(record.slice(tab + 1), "latin1"), undecodable);
     checkpoint.set(file, { mode, sha });
   }
   const snapshot = new Set(gitBytes(repo, ["ls-tree", "-r", "-z", "--name-only", preTree]).toString("utf8").split("\0").filter(Boolean));
-  const remove = new Set(
-    gitBytes(repo, [
-      "diff-tree", "-r", "-z", "--name-only", "--diff-filter=A", full, preTree, "--",
-      ...targets.map((target) => `:(literal)${target.spec}`),
-    ])
-      .toString("utf8")
-      .split("\0")
-      .filter(Boolean),
-  );
+  // diff-tree names are decoded as the checkpoint listing above: an undecodable one is refused before anything changes.
+  const remove = new Set<string>();
+  for (const record of gitBytes(repo, [
+    "diff-tree", "-r", "-z", "--name-only", "--diff-filter=A", full, preTree, "--",
+    ...targets.map((target) => `:(literal)${target.spec}`),
+  ]).toString("latin1").split("\0")) {
+    if (record !== "") remove.add(decodePath(Buffer.from(record, "latin1"), undecodable));
+  }
   const restore: string[] = [];
   for (const target of targets) {
     if ([...undecodable].some((file) => within(target.spec, file))) {
-      throw new CheckpointError(`path "${target.path}" holds a name that is not valid UTF-8 in the checkpoint; nothing was changed`);
+      throw new CheckpointError(`path "${target.path}" holds a name that is not valid UTF-8 in the checkpoint or the worktree; nothing was changed`);
     }
     const files = [...checkpoint].filter(([file]) => within(target.spec, file));
     if (files.length === 0 && ![...remove].some((file) => within(target.spec, file))) {
