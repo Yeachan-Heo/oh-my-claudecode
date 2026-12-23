@@ -40,6 +40,7 @@ import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
+import { historyPathOf } from './lib/transcript-reader.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1858,6 +1859,7 @@ async function main() {
           sessionId,
           agentId: data.agent_id || data.agentId || '',
           stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+          transcriptPath: historyPathOf(data.transcript_path || data.transcriptPath || '', sessionId, data.agent_id || data.agentId || ''),
         });
         if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
       } catch { /* the content rules are skipped for this call */ }

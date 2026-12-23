@@ -20,14 +20,17 @@ import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.m
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
 import { escalationStartContext } from './lib/escalation-start.mjs';
 import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { presenceHintCheck } from './lib/presence-hint.mjs';
+import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import {
   markStarReminderShown,
   readStarReminderState,
@@ -37,7 +40,6 @@ import {
 } from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
-import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { spendAlertMessage } from './lib/spend-alert.mjs';
@@ -1878,7 +1880,7 @@ let envelopeText = null;
 const indivisibleMessages = new Set();
 
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
-// summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
+// summary, then the run advisories and the change window line. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
 // The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
@@ -1898,7 +1900,8 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   let refreshOffNotice = null;
   if (repoMapEnabled) {
     try {
-      const { astGrepResolves, npmGlobalRoot, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      const { astGrepResolves, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      const { npmGlobalRoot } = await import('./lib/global-node-modules.mjs');
       const runtimeBase = getRuntimeBaseDir();
       const globalRoot = () => npmGlobalRoot(npmRootTimeoutMs());
       refreshRepoMapInBackground(directory, runtimeBase, { stateRoot: omcRoot, globalRoot });
@@ -1918,7 +1921,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
   if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
-  return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads].filter(Boolean), tree, autoMemory, repoMap, refreshOffNotice };
+  return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads, changeWindowAdvisory(directory)].filter(Boolean), tree, autoMemory, repoMap, refreshOffNotice };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2122,8 +2125,9 @@ async function main() {
       await clearReadDedupSession(directory, sessionId);
     }
     startAutoMemoryInBackground(directory, sessionId);
-    // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1.
-    startSemanticIndexBuild(directory, { script: __filename });
+    // Changed files of the semantic index, in a detached child. Starts nothing unless OMC_SEMANTIC_INDEX=1. An
+    // off-record session sends nothing to the embedding provider.
+    if (!offRecordMarkedSync(sessionId)) startSemanticIndexBuild(directory, { script: __filename });
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -2341,8 +2345,11 @@ async function main() {
       } catch { /* best-effort */ }
       try {
         // Sends the unsent crash signatures to the configured Sentry project, in a detached process (no DSN: nothing starts).
-        const { startCrashRelayInBackground } = await import(pathToFileURL(join(__dirname, 'lib', 'crash-relay.mjs')).href);
-        startCrashRelayInBackground();
+        // An off-record session starts no send; the signatures stay for a later session.
+        if (!offRecordMarkedSync(sessionId)) {
+          const { startCrashRelayInBackground } = await import(pathToFileURL(join(__dirname, 'lib', 'crash-relay.mjs')).href);
+          startCrashRelayInBackground();
+        }
       } catch { /* best-effort */ }
     }
 

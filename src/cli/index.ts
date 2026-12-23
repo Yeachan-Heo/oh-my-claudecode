@@ -58,6 +58,7 @@ import { doctorProvidersCommand } from './commands/doctor-providers.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
+import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
@@ -104,6 +105,16 @@ import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { reviewCommand, REVIEW_HELP } from './commands/review.js';
 import { planAttestCommand } from './commands/plan-attest.js';
+import {
+  changeWindowInstall,
+  changeWindowList,
+  changeWindowRecord,
+  changeWindowReconcile,
+  changeWindowResolve,
+  changeWindowStatus,
+  changeWindowUninstall,
+  changeWindowVerify,
+} from './commands/change-window.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { skillCuratorCommand } from './commands/skill-curator.js';
 import { moaCommand, MOA_HELP } from './commands/moa.js';
@@ -1963,6 +1974,19 @@ Examples:
     process.exit(exitCode);
   });
 
+doctorCmd
+  .command('grep-context')
+  .description('Show the state of the grep context hook: switches, ast-grep, CodeGraph binary and index, last search status')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor grep-context                     Show the state of the grep context hook
+  $ omc doctor grep-context --json              Output the state as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await doctorGrepContextCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
 // Jev judgment points: the state of this machine, read from files only (no request is sent).
 const jevCmd = program
   .command('jev')
@@ -2363,6 +2387,33 @@ program
     }
   });
 
+const attention = program
+  .command('attention')
+  .description('List the sessions and OMC items that wait for you (opt-in: OMC_ATTENTION=1)')
+  .option('--json', 'Print the queue as JSON')
+  .option('--all', 'Keep the host sessions of every directory (OMC items stay those of this one)')
+  .addOption(new Option('--refresh-cache', 'Write the HUD cache and print nothing').hideHelp())
+  .action(async (options) => {
+    const { attentionCommand } = await import('./commands/attention.js');
+    const result = await attentionCommand({
+      json: options.json ?? false,
+      all: options.all ?? false,
+      refreshCache: options.refreshCache ?? false,
+    });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+attention
+  .command('reply <sessionId> <text...>')
+  .description('Send a reply into the panel of a session that waits for you')
+  .action(async (sessionId: string, words: string[]) => {
+    const { attentionReply } = await import('./commands/attention.js');
+    const result = await attentionReply(sessionId, words.join(' '));
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
 program
   .command('mission-board')
   .description('Render the opt-in mission board snapshot for the current workspace')
@@ -2609,6 +2660,76 @@ program
   .addHelpText('after', `\n${ULTRAGOAL_HELP}`)
   .action(async (args: string[]) => {
     await ultragoalCommand(args);
+  });
+
+/**
+ * `omc change-window` — local schedule that blocks commits and pushes in its blocked periods (opt-in per clone).
+ */
+const collectWindow = (value: string, previous: string[]) => [...previous, value];
+const changeWindowCmd = program
+  .command('change-window')
+  .description('Repository change window: block commits and pushes in a local schedule');
+
+changeWindowCmd
+  .command('install')
+  .description('Install the git hooks of the window; --window and --tz write its config')
+  .option('--window <spec>', 'blocked period such as "mon-fri 10:00-21:00" (repeatable)', collectWindow, [])
+  .option('--tz <zone>', 'IANA timezone of the windows')
+  .option('--mode <mode>', 'hooks (commit and push hooks) or strict (also reference-transaction and the SSH route)')
+  .action((options) => {
+    process.exitCode = changeWindowInstall({ cwd: process.cwd(), windows: options.window, tz: options.tz, mode: options.mode });
+  });
+
+changeWindowCmd
+  .command('uninstall')
+  .description('Remove the window and restore the previous git hook settings')
+  .action(() => {
+    process.exitCode = changeWindowUninstall({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('verify')
+  .description('Check the installed wrappers, core.hooksPath, the config and the locator; exit 1 on any problem')
+  .action(() => {
+    process.exitCode = changeWindowVerify({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('status')
+  .description('Show the schedule, whether it blocks now, and the number of pending changes')
+  .action(() => {
+    process.exitCode = changeWindowStatus({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('list')
+  .description('List the ledger of changes')
+  .option('--state <state>', 'pending, landed, dropped or all', 'all')
+  .action((options) => {
+    process.exitCode = changeWindowList({ cwd: process.cwd(), state: options.state });
+  });
+
+changeWindowCmd
+  .command('record')
+  .description('Record the current commit as a pending change')
+  .action(() => {
+    process.exitCode = changeWindowRecord({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('reconcile')
+  .description('Mark pending changes landed when a local branch holds their tree')
+  .action(() => {
+    process.exitCode = changeWindowReconcile({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('resolve')
+  .description('Close a pending change as landed or dropped')
+  .requiredOption('--id <change-id>', 'the change id from omc change-window list')
+  .requiredOption('--as <outcome>', 'landed or dropped')
+  .action((options) => {
+    process.exitCode = changeWindowResolve({ cwd: process.cwd(), id: options.id, as: options.as });
   });
 
 /**

@@ -161,7 +161,7 @@ Write concise release notes.`);
     mkdirSync(libDir, { recursive: true });
     mkdirSync(join(pluginRoot, 'dist', 'hooks'), { recursive: true });
     writeFileSync(join(scriptsDir, 'skill-injector.mjs'), readFileSync(SCRIPT_PATH));
-    for (const file of ['stdin.mjs', 'context-text-loader.mjs']) {
+    for (const file of ['stdin.mjs', 'context-text-loader.mjs', 'hook-context-dedup.mjs']) {
       writeFileSync(join(libDir, file), readFileSync(join(PACKAGE_ROOT, 'scripts', 'lib', file)));
     }
     const longTrigger = `budget-trigger-${'x'.repeat(850)}`;
@@ -219,7 +219,7 @@ Write concise release notes.`);
     mkdirSync(join(pluginRoot, 'dist', 'hooks'), { recursive: true });
     writeFileSync(join(pluginRoot, 'dist', 'hooks', 'skill-bridge.cjs'), readFileSync(join(PACKAGE_ROOT, 'dist', 'hooks', 'skill-bridge.cjs')));
     provisionStandaloneStateLockBridge(PACKAGE_ROOT, join(libDir, 'state-lock.mjs'));
-    for (const file of ['config-dir.mjs', 'stdin.mjs', 'atomic-write.mjs', 'utf8-bom.mjs', 'context-text-loader.mjs', 'windows-search.mjs', 'windows-search.cjs', 'hook-timeout.cjs']) {
+    for (const file of ['config-dir.mjs', 'stdin.mjs', 'atomic-write.mjs', 'utf8-bom.mjs', 'context-text-loader.mjs', 'hook-context-dedup.mjs', 'windows-search.mjs', 'windows-search.cjs', 'hook-timeout.cjs']) {
       writeFileSync(join(libDir, file), readFileSync(join(process.cwd(), 'scripts', 'lib', file)));
     }
     writeFileSync(join(scriptsDir, 'run.cjs'), readFileSync(join(process.cwd(), 'scripts', 'run.cjs')));

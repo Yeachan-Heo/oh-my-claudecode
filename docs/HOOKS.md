@@ -857,6 +857,10 @@ The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that
 
 Opt-in rule files that match the text of a tool call, a tool response or the final assistant message. Default off: `OMC_CONTENT_RULES=1` turns them on. The hooks read the rules from `dist/hooks/rules-injector`, so a build is needed; without `dist/` there are no content rules and one `dist-missing` row per agent and session.
 
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_CONTENT_RULES_WHEN` | (unset) | Only `1` reads the `when` block of a rule (see [Call conditions](#call-conditions-when-omc_content_rules_when1)). Applies only with `OMC_CONTENT_RULES=1`. |
+
 Where the rules are: `.omc/rules/` in the project, `~/.omc/rules/`, `.github/instructions` and `.cursor/rules`. A rule file has a `condition`. A file in `.claude/rules`, or in the rules directory of `CLAUDE_CONFIG_DIR` (`~/.claude/rules` by default), with a `condition` is skipped (the host loads those directories itself; the row says `host-loaded-dir`). Project `.omc/rules/` is ignored by git in repositories that ignore `.omc/`: put a rule that the team must share in `.github/instructions` or `.cursor/rules`.
 
 ```markdown
@@ -983,6 +987,38 @@ The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call for the whole wri
 
 Limits of the guard: a `Bash` write (`cat > src/a.ts`, `sed -i`, a redirection into a source file) is not refused, and the other MCP tools (including `oc_path` set) are not guarded; `lsp_replace_symbol` is guarded only while `OMC_LSP_APPLY=1`. The arming, the test state and the background test mapping are shared by all subagents of one session, since the state is one file per session: a green run of one subagent unlocks writes of another. The arming lasts until the end of the session and nothing disarms it, so later work outside the TDD flow in the same session is refused too. Rust tests written inside a source file (`#[cfg(test)]` in `src/lib.rs`) are source writes and are refused; put Rust tests in `tests/`.
 
+##### Call conditions (`when`, `OMC_CONTENT_RULES_WHEN=1`)
+
+With `OMC_CONTENT_RULES_WHEN=1` a rule file may hold a `when` block, an inline flow map of keys that must all hold for the call the rule is matched on, after its `condition` (if it has one) matched the text. A rule with only a `when` block matches every call its `on`, `tools` and `globs` allow. Without the switch the key is ignored and the rule behaves as before.
+
+```yaml
+on: tool-output
+tools: Bash
+when: { exit_code: "!=0", lines: ">3" }
+```
+
+`exit_code: "!=0"` may not fire for a failing Bash command in this version: `post-tool-use-failure.mjs` does not call the content rules, so the rules of `on: tool-output` see only the PostToolUse result. Whether the host sends a failing command to PostToolUse at all is unverified. The owner's live probe (see [content-rules-when-probe.md](content-rules-when-probe.md)) has not been run yet, so until it shows an `Exit code N` line on PostToolUse, treat `exit_code: "!=0"` as not working. Rules without `exit_code` are not affected by this question.
+
+| Key | Holds when |
+|-----|------------|
+| `tool` | the tool name is this one (case-insensitive) |
+| `path` | the file the call names matches this glob (path-rule globs) |
+| `command` | the command of a Bash-like call matches this regular expression (case-insensitive) |
+| `bytes` | the byte length of the text the rule reads (tool input or tool response) is in range |
+| `lines` | the line count of that text is in range (a final line break starts no line) |
+| `exit_code` | the `Exit code N` line of a tool response (or `Error: Exit code N`, the host's form of a failure) is in range; a response without such a line does not hold, so a successful result has no code and `exit_code: "0"` never holds |
+| `intent` | the start of the last user message of the transcript (200 characters) matches this regular expression; `intent` and `recent_calls` read the last 2 MiB of the transcript, and a transcript that cannot be read holds neither |
+| `goal` | the objective of the active ultragoal goal matches this regular expression |
+| `recent_calls` | `{ count: "<range>", match: "<regular expression>" }`: the number of the last five tool calls of the transcript whose command, path or pattern matches is in range; `match` may be left out to count all of them |
+| `noul.<name>` | the yes-probability (0 to 1) that the judge of the classifier block `<name>` gives is in range (the block must be `type: noul`) |
+| `score.<name>` | the score (0 to 4) that the judge of the block `<name>` gives is in range (the block must be `type: score`) |
+| `class.<name>` | the choice that the judge of the block `<name>` gives is this one (case-insensitive; the block must be `type: choice` with `choices: [...]`) |
+
+A range is a number with an optional operator: `>`, `>=`, `<`, `<=`, `!=`, `=` (a bare number is equal). A block with an unknown key, or with a value of the wrong kind, skips its rule and writes one `invalid-when` row per session. `intent`, `goal` and `recent_calls` read the transcript or the ultragoal plan only when a loaded rule uses them. A rule file that holds a `condition` and a `when` block is never a path rule. The rule's `action: deny` rules with a `classifier` are skipped (`deny-with-judge`).
+
+##### Judges (`classifier`)
+
+A `classifier.<name>` block, an inline flow map, asks a judge about the call: `type: noul` (yes or no), `type: score` (0 to 4) or `type: choice` with `choices: [...]`, and the `question`. Example: `classifier.risky: { type: noul, question: "Does this call touch production data?" }`. The judge is the judgment point `content-rule-judge` (see the table in [JEV.md](JEV.md)): it is opted in with `OMC_JEV=content-rule-judge` (shadow: sent and recorded, no rule gets a fact) or `OMC_JEV=content-rule-judge:active` (the answer counts), and it needs `TYPESAFE_API_KEY` or a loopback `OMC_JEV_ENDPOINT`, as every point does. The judge sees the tool, the masked input and output (2000 characters each) and the intent; an off-record session sends nothing. The judge questions of one hook call share a budget of 2500 ms (`JUDGE_BUDGET_MS`): a question that waits for its answer starts only while the whole budget is left, so one such question is asked per hook call, and a later one gives no answer (`judge-error`, reason `budget`). An answer that does not come within the 2500 ms budget, has a confidence below 0.5, or is missing gives no fact and writes a `judge-error` row (no text in it).
 
 #### Team Runtime Variables
 
@@ -1149,6 +1185,31 @@ The hooks share one loader, `scripts/lib/context-text-loader.mjs`, which imports
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_CONTEXT_TEXT_SANITIZE` | (unset) | `1` or `true` enables the cleaning in the hooks listed above. Any other value leaves the messages unchanged. If the module cannot be loaded, the text is written uncleaned (fail-open). |
+| `OMC_CONTEXT_DEDUP` | (unset) | `1` or `true` makes the hooks below skip context that the transcript already holds (see [Context dedup](#context-dedup)). Ignored while `OMC_JEV_COMPACT_HOST_ATTACHMENTS` is `1` or `true`. |
+
+### Stop dispatcher (`OMC_STOP_PRIMARY=1`)
+
+Off by default. With `OMC_STOP_PRIMARY=1` the Stop hooks `context-guard-stop`, `budget-guard`, `workflow-drift-guard`, `persistent-mode` and `code-simplifier` run through `stop-dispatch.mjs`, and the host gets one answer per Stop. A stop (`continue: false`) of any source wins over the blocks, with or without a `stopReason`; the first such source in priority order is the one. One block is passed through with the joined system messages of all sources; several blocks give the block of the highest-priority source, the reason of each other block in full (except the persistent-mode reason under a budget or context stop, which is only named in the `Deferred:` line), and name the others in a `Deferred:` line. code-simplifier takes part only while `codeSimplifier.enabled` is set; with it off it is neither started nor named. Each decision is appended to `sessions/<id>/stop-primary.jsonl` with the outcome `stop`, `block` or `continue`. A source that exits with code 2 and prints no JSON on stdout blocks with its stderr as the reason (the run-budget guard does so); its block is combined like any other block.
+
+Costs and limits, switch on or off: `hooks/hooks.json` registers the dispatcher on every Stop whether or not the switch is on, so every Stop starts one more `run.cjs` and `node` process (the hook-process budget counts it). A source that outlives its `hooks.json` limit (20 s for `persistent-mode`) is stopped and counts as no answer; the dispatcher's own limit is 25 s. If the dispatcher itself fails, each guard answers `continue` (fail-open, as the dispatcher's header says), so budget enforcement does not block in that case.
+
+### Change window (`OMC_CHANGE_WINDOW=1`)
+
+Off by default. `omc change-window install` writes git hook wrappers in `.git/omc-change-window/hooks` (the git common directory, so a removed or cleaned worktree does not take them away) and points `core.hooksPath` at them: commits, merge commits and pushes are refused inside the configured blocked periods, and the refused change is kept in the `ledger.jsonl` of its worktree. `OMC_CHANGE_WINDOW=1` only adds the SessionStart notice; the install command prints a line when the switch is unset. The wiring belongs to the repository: the values it replaces are kept once, and every worktree where install ran is listed there. A worktree without a config of its own is held to the schedule of an installed worktree. Install and uninstall in any order restore the original `core.hooksPath` and `core.sshCommand` when the last installed worktree uninstalls, and only while each still holds the window's value; a value set after the install is left in place with a warning. A reinstall, or an uninstall that leaves the window in other worktrees, takes such a value as the one to restore. Uninstall names the worktrees that keep the window. A relative `core.hooksPath` (such as `.githooks`) is kept as written and resolved in the worktree that runs the hook; when its directory is missing there, the hook prints one line on stderr and the git operation goes on. In strict mode SSH runs through a wrapper that runs the effective `core.sshCommand` of the install (global, included or local), or else `GIT_SSH`. A push refused in the window records the commits it would send and stays pending until the remote-tracking ref of its target branch (the remote and the remote ref of its pre-push line) holds the sent commit, and a change refused again after a resolve is pending again. A push that deletes a branch stays pending, and a push that is not a fast forward (a replaced sha that is not known locally counts as not a fast forward) lands only when the remote-tracking ref equals the sent commit and did not equal it when the push was refused. A fast forward entry whose remote-tracking ref already held the sent commit when the push was refused stays pending even after a successful retry push, until `omc change-window resolve`. A replaced hook is not run again when a git command inside it calls the wrapper again in the same worktree (the guard is keyed by hook, hooks directory and repository root); the window check still applies, and a commit in another repository runs that repository's hooks. Two repositories whose hooks commit in each other are not guarded. A push to an address is recorded with no remote, and its credentials are kept out of the ledger. An SSH push refused by the strict route names no commits: each refusal is its own entry, pending until it is resolved with `omc change-window resolve`. When the entry of a wrapper is missing, the replaced hook still runs; commits and pushes are refused with the way out, and the other hooks pass. Two exceptions hold in strict mode: the SSH wrapper (`ssh.sh`) stops every SSH call with a Node error that names no way out, so a fetch or a push over SSH fails until the window is reinstalled or uninstalled; and the fallback of the hooks wrapper (`wrapper.sh`) lets `reference-transaction` through, the only guard in strict mode for commits made with `--no-verify`, cherry-pick and revert, so those can be created in the window without a message.
+
+Test clock: a file `.omc/change-window/clock` in the repository (or worktree) replaces the clock only under `NODE_ENV=test`. It is written by the integration tests. No environment variable sets the clock: the git hooks inherit the environment of the git command, so a variable would reach them and turn the window off. A stray `NODE_ENV=test` alone changes nothing.
+
+### Context dedup
+
+The host runs `UserPromptSubmit` also on turns it starts itself (scheduled tasks, `/loop`, background subagent reports), so `keyword-detector.mjs` and `skill-injector.mjs` can write the same context again on every such turn. In `keyword-detector.mjs` the skip covers the output of a turn with a keyword that resolves; the task-list notes of a turn without a keyword are written as before. With `OMC_CONTEXT_DEDUP=1` a part of the context is skipped when the transcript (`transcript_path` of the hook payload) holds it byte for byte, as part of a `hook_additional_context` attachment of the same hook event, written after the last `compact_boundary`. When every part is skipped the hook writes `{ "continue": true, "suppressOutput": true }`. Parts shorter than 40 characters are never skipped. The scan reads the transcript backwards and stops at the first boundary, reading at most 8 MiB from the end; a read error, a missing file or a match beyond that budget counts as not held, so the context is written.
+
+Limit after a rewind (Esc Esc): the scan reads the file linearly and does not follow `parentUuid`. An attachment from an abandoned branch that stays in the same file therefore counts as held, although the model does not receive it, and the part is skipped. How the host writes the new branch to the file after a rewind is not verified (it is not measured by `scripts/probe-hook-context.mjs`). The code is unchanged until it is verified. Affected: `keyword-detector.mjs`, `skill-injector.mjs` and `post-tool-rules-injector.mjs` (the same scan of `hook-context-dedup.mjs`) with `OMC_CONTEXT_DEDUP=1`.
+
+`post-tool-rules-injector.mjs` applies the same rule to the rules it has stored as injected in the session. A stored rule is removed from the store, so it is written again after a compaction that pushed it out of the history, when neither its block (`[Rule: <path>]`, `[Match: ...]` and the body) nor its header alone (`[Rule: <path>]` and `[Match: ...]`), nor its body alone, is in the transcript after the last boundary. In a subagent (the hook payload carries `agent_id`) the check reads the subagent's own transcript, `<session>/subagents/agent-<agent_id>.jsonl`, not `transcript_path`, which names the main session's transcript; when that file is missing or cannot be read, the main transcript is not read: the check finds no block, so a stored rule stays stored and is not written again.
+
+The switch stays off for a session with `OMC_JEV_COMPACT_HOST_ATTACHMENTS=1` or `true`: the Jev module rebuilds the host's attachments, so the transcript on disk does not yet show what the host sent. Known limits: a rule block that the text cleaning (`OMC_CONTEXT_TEXT_SANITIZE`) or the envelope changes is found by its header alone, so that rule is not written again; a rule whose header the transcript does not hold is written again on each call; and when the host does not record a hook's `additionalContext` as an attachment, the check never finds it and the context is written on every call, so enable the switch only after `scripts/probe-hook-context.mjs` shows that the host records it.
+
+Probe, run on a transcript the host wrote in a session with the hooks on: `node scripts/probe-hook-context.mjs <transcript.jsonl> [<text-file>]` prints the number of `hook_additional_context` attachments per hook event and of `compact_boundary` records, and with a text file whether an attachment holds that text byte for byte.
 
 ### Tool result masking (`post-tool-verifier.mjs`)
 
@@ -1181,6 +1242,18 @@ These checks are plugin hooks, registered by `hooks/hooks.json`. A standalone in
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_COMPUTER` | (unset, off) | `1` enables the three checks above. Any other value leaves the hooks unchanged. |
+
+## Grep context hook (`post-tool-grep-context.mjs`)
+
+A PostToolUse hook on Bash and Grep results. For each search hit it adds the function, method or class that holds the line as extra context. The tool output itself is not changed. A grep line without a line number adds nothing.
+
+- Switch: `OMC_GREP_CONTEXT=1` turns the hook on. Default off: without it the annotation script is not started, but the hook dispatcher (`run.cjs`) still starts a `node` process on every Bash and Grep call.
+- `OMC_GREP_GRAPH=1` adds the callers and callees of those symbols from the CodeGraph index, under the context switch. Default off. The graph is dropped for a file newer than the `.codegraph` index, and when the index or the `codegraph` CLI is missing.
+- Repeat rule: the same search within 10 minutes of an annotated one adds nothing, so a model that repeats it gets the raw result.
+- Requirements: the built `dist/` (`npm run build`) and `@ast-grep/napi`, either in the plugin's own `node_modules` or in a global npm root (`npm install -g @ast-grep/napi@0.31`). Before it loads the package, the hook puts the global root that holds it on `NODE_PATH`, as the MCP server does: the Node install prefix is read first, then the root that held the package last time (kept in the hook's state directory and checked before each use), and `npm root -g` runs only when neither holds it, with at most 1 s. Without the package the hook adds nothing, and it asks npm again only after 10 minutes. The hook takes the first directory that holds the package: when that copy fails to load, the hook does not try npm's root, so a stale copy in the Node prefix hides a working install there.
+- Budget: the annotation has 2500 ms of the hook's 5 s limit.
+- State: `last.json` and one file per session, in `omc-grep-context-<uid>` under the OS temp directory. The directory is private to the user (mode 0700); files older than a day are removed.
+- `omc doctor grep-context` reports the two switches, whether `@ast-grep/napi` loads (when it is not installed, one line names the install command and the roots it looked in; there npm gets up to 5 s), whether CodeGraph runs, the index age and the status of the last search.
 
 ## Magic Keywords
 
