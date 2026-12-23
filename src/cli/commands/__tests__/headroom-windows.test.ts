@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type AddressInfo } from 'node:net';
+import { connect, createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import {
@@ -18,6 +18,7 @@ import {
   headroomStopCommand,
   isProcessAlive,
   readHeadroomState,
+  resolveHeadroomLaunch,
 } from '../headroom.js';
 
 /** PowerShell starts take seconds on a CI runner; each check runs it once. */
@@ -99,6 +100,20 @@ async function waitUntilDead(pid: number): Promise<boolean> {
   return false;
 }
 
+/** True once nothing accepts TCP connections on 127.0.0.1:<port>. */
+async function waitUntilPortFree(port: number): Promise<boolean> {
+  for (let i = 0; i < 60; i++) {
+    const open = await new Promise<boolean>((resolve) => {
+      const socket = connect({ host: '127.0.0.1', port });
+      socket.once('connect', () => { socket.destroy(); resolve(true); });
+      socket.once('error', () => { resolve(false); });
+    });
+    if (!open) return true;
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+  }
+  return false;
+}
+
 /** Directory holding a copy of node.exe named `name`; first on PATH, that copy runs as the program `name`. */
 function copyNodeAs(root: string, dir: string, name: string): string {
   const bin = join(root, dir);
@@ -142,7 +157,7 @@ describe.runIf(process.platform === 'win32')('omc headroom on Windows', () => {
     vi.restoreAllMocks();
     if (savedOmcHome === undefined) delete process.env.OMC_HOME;
     else process.env.OMC_HOME = savedOmcHome;
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it('status reports a recorded proxy verified by its Windows command line', async () => {
@@ -222,6 +237,29 @@ describe.runIf(process.platform === 'win32')('omc headroom on Windows', () => {
     }
   }, TIMEOUT_MS);
 
+  it('start stops its own child when its command line cannot be read, and leaves no pidfile', async () => {
+    const port = await freePort();
+    const scripts = join(root, 'scripts');
+    mkdirSync(scripts, { recursive: true });
+    writeFileSync(join(scripts, 'proxy.js'), PROXY_SCRIPT);
+    const savedCwd = process.cwd();
+    process.chdir(scripts);
+    // The broken powershell.exe shadows the real one. The child answers GET /health, but its pid cannot be verified.
+    const restoreBrokenPowershell = prependPath(copyNodeAs(root, 'no-powershell', 'powershell.exe'));
+    const restoreHeadroom = prependPath(copyNodeAs(root, 'bin', 'headroom.exe'));
+    try {
+      expect(await headroomStartCommand({ port: String(port) })).toBe(1);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain('cannot verify the process started');
+      expect(readHeadroomState()).toBeNull();
+      expect(await waitUntilPortFree(port)).toBe(true);
+    } finally {
+      restoreHeadroom();
+      restoreBrokenPowershell();
+      process.chdir(savedCwd);
+    }
+  }, TIMEOUT_MS);
+
   it('start refuses a port that already accepts connections and writes no pidfile', async () => {
     const blocker = createServer(() => {});
     await new Promise<void>((resolve, reject) => {
@@ -248,6 +286,7 @@ describe.runIf(process.platform === 'win32')('omc headroom on Windows', () => {
       expect(await headroomStatusCommand()).toBe(1);
       expect(logged).toHaveLength(1);
       expect(logged[0]).toContain(`pid ${proxy.pid} is unverified`);
+      expect(logged[0]).toContain(headroomStatePath());
       expect(readHeadroomState()).toEqual({ pid: proxy.pid, port });
 
       expect(await headroomStartCommand({ port: String(port) })).toBe(1);
@@ -259,6 +298,18 @@ describe.runIf(process.platform === 'win32')('omc headroom on Windows', () => {
       expect(errors).toHaveLength(2);
       expect(readHeadroomState()).toEqual({ pid: proxy.pid, port });
       expect(isProcessAlive(proxy.pid)).toBe(true);
+
+      const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+      process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+      try {
+        const launch = await resolveHeadroomLaunch({ OMC_HEADROOM: '1', ANTHROPIC_API_KEY: 'test-key' }, root);
+        expect(launch.ok).toBe(false);
+        if (launch.ok) throw new Error('launch allowed with an unverified pid');
+        expect(launch.message).toContain('cannot verify');
+      } finally {
+        if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+      }
     } finally {
       restorePath();
       proxy.kill();

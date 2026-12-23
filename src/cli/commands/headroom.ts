@@ -195,7 +195,7 @@ function recordedProcess(state: HeadroomProxyState | null): RecordedProcess {
 
 /** Reason for a recorded pid that cannot be verified: nothing is signalled and its pidfile is kept. */
 function unverifiedRecordedMessage(pid: number): string {
-  return `pid ${pid} is unverified: its command line could not be read, so it is not confirmed as the Headroom proxy. Nothing was signalled and the pidfile is kept; retry once the command line can be read.`;
+  return `pid ${pid} is unverified: its command line could not be read, so it is not confirmed as the Headroom proxy. Nothing was signalled and the pidfile ${headroomStatePath()} is kept. If pid ${pid} is not the Headroom proxy, delete that file.`;
 }
 
 /** Ends the recorded proxy: signals its pid only when it is verified as the proxy, then removes the pidfile. */
