@@ -246,17 +246,32 @@ function scanLedger({ stateRoot, sessionId, transcriptPath }) {
     else entries.push({ key: sessionKey(sessionId, transcriptPath), path: transcriptPath, required: true });
   }
   for (const { key, path, required } of entries) {
-    if ((required || existsSync(path)) && scanTranscript({ stateRoot, key, transcriptPath: path }) === null) throw unreadableAt(path);
+    if (required || existsSync(path)) scanOrUnreadable({ stateRoot, key, transcriptPath: path });
     for (const { agent, path: file } of walkSubagents(subagentFolder(path))) {
-      if (scanTranscript({ stateRoot, key, transcriptPath: file, agent }) === null) throw unreadableAt(file);
+      scanOrUnreadable({ stateRoot, key, transcriptPath: file, agent });
     }
   }
 }
 
 /**
+ * Scans one transcript into the ledger. It is unreadable at its own path when scanTranscript returns null or throws
+ * (a ledger file it cannot write throws), so the refusal names the transcript that was not measured, not the ledger.
+ */
+function scanOrUnreadable({ stateRoot, key, transcriptPath, agent }) {
+  let scanned = null;
+  try {
+    scanned = scanTranscript({ stateRoot, key, transcriptPath, agent });
+  } catch {
+    scanned = null;
+  }
+  if (scanned === null) throw unreadableAt(transcriptPath);
+}
+
+/**
  * The spend of the window measured now, after the transcripts the ledger knows (see scanLedger) were read into it.
  * Returns {observed} (tokens, or USD for a USD ceiling) or {error: code} (with `model` for a model without a price).
- * A transcript that cannot be read, a ledger with a line that cannot be read, or a model without a price is an error.
+ * A transcript that cannot be read, a ledger file that cannot be read, or a model without a price is an error. A ledger line
+ * that is not JSON is skipped.
  * Only the caller decides whether to call this: with no policy nothing is read here.
  */
 export function measureSpend({ stateRoot, policy, sessionId = null, transcriptPath = null, env = process.env, nowMs = Date.now() }) {
