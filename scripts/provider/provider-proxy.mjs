@@ -1230,7 +1230,8 @@ function startServer(opts, auth, clientToken, onReady) {
     port,
     upstream: opts.upstream.target,
     translation: translationOf(opts),
-    values: valuesOf(opts),
+    values: valuesOf(opts.profile),
+    fallbackValues: valuesOf(opts.fallbackProfile),
     routerSettings: routerSettingsOf(opts),
     limit,
     active: gate.active,
@@ -2511,27 +2512,30 @@ const translationDiffers = (running, opts) => {
   return running !== wanted;
 };
 
-// The values the server applies to each request: the extra headers and body, the affinity header and the keyless mode, of the profile and of
-// its fallback profile. A running server keeps the values it started with, so `start` replaces it when this digest differs. Empty while
-// both profiles keep their defaults, so a server that predates this field matches them. Only the digest reaches the health document.
-const valuesOf = (opts) => {
-  if (!opts.profile) return '';
-  const profiles = [opts.profile, opts.fallbackProfile ?? null];
-  const plain = (profile) => Object.keys(profile.extraHeaders).length === 0 && Object.keys(profile.extraBody).length === 0
+// The values the server applies to the requests of one profile: the extra headers and body, the affinity header and the keyless mode. A
+// running server keeps the values it started with, so `start` replaces it when this digest differs. Empty while the profile keeps its
+// defaults, so a server that predates this field matches them. The health document carries this digest for the profile (`values`) and
+// for its fallback profile (`fallbackValues`); `start` compares each of them on its own.
+const valuesOf = (profile) => {
+  if (!profile) return '';
+  const plain = Object.keys(profile.extraHeaders).length === 0 && Object.keys(profile.extraBody).length === 0
     && profile.sessionAffinityHeader === null && !isKeyless(profile);
-  if (profiles.every((profile) => profile === null || plain(profile))) return '';
-  const shape = (profile) => (profile === null ? null : {
+  if (plain) return '';
+  const shape = {
     extraHeaders: profile.extraHeaders, extraBody: profile.extraBody, sessionAffinityHeader: profile.sessionAffinityHeader, keyless: isKeyless(profile),
-  });
-  return createHash('sha256').update(JSON.stringify(profiles.map(shape))).digest('hex');
+  };
+  return createHash('sha256').update(JSON.stringify(shape)).digest('hex');
 };
 
-// The router settings the server applies, as its health document reports them. Empty while the router is off, so a server that predates
-// this field matches a profile without a router.
+// The router settings the server applies, as its health document reports them: the module, the virtual ids, the timeout, the ids of the
+// three tiers as the router resolves them (haiku takes sonnet when it has no model of its own) and the default tier. Empty while the router
+// is off, so a server that predates this field matches a profile without a router.
 const routerSettingsOf = (opts) => {
   if (!opts.profile || !opts.profile.router.enabled) return '';
   const { module, virtualModels, timeoutMs } = opts.profile.router;
-  return JSON.stringify({ module, virtualModels, timeoutMs });
+  const { models } = opts.profile;
+  const tiers = TIER_ORDER.map((tier) => (models[tier] ?? models.sonnet).id);
+  return JSON.stringify({ module, virtualModels, timeoutMs, tiers, default: models.default });
 };
 
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
@@ -2568,8 +2572,10 @@ export async function commandStart(opts, env) {
     if (normalizeTarget(state.target) !== opts.upstream.target) return replaceServer(state, 'another target');
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
     if (health && translationDiffers(health.translation ?? '', opts)) return replaceServer(state, 'other model translation');
-    // While the fallback profile is broken its values are unknown, so the values are not compared; the warning says so.
-    if (health && opts.fallbackWarning === null && (health.values ?? '') !== valuesOf(opts)) return replaceServer(state, 'other request values');
+    // The profile's own values are always compared. A broken fallback profile has no values (opts.fallbackProfile is null), so its values are
+    // not compared and the running server keeps the ones it started with.
+    if (health && (health.values ?? '') !== valuesOf(opts.profile)) return replaceServer(state, 'other request values');
+    if (health && opts.fallbackWarning === null && (health.fallbackValues ?? '') !== valuesOf(opts.fallbackProfile)) return replaceServer(state, 'other fallback request values');
     if (health && (health.routerSettings ?? '') !== routerSettingsOf(opts)) {
       process.stderr.write(`provider-proxy: pid=${state.pid} runs other router settings; it is kept, because stopping it would cut the sessions that use it. Run stop and then start to apply the profile\n`);
     }

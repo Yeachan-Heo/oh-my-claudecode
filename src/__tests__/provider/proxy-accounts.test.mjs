@@ -831,6 +831,63 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect((await call(c)).status).toBe(200);
   });
 
+  // A fallback profile with broken content at the first start: the gateway starts without the fallback route, exits 0 and warns.
+  it('(FB-start) a fallback profile with broken content at the first start: start exits 0 with a warning, and the gateway answers 200', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-broken-start', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    const file = join(c.dir, 'providers.jsonc');
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.backup.models.sonnet.wireApi = 'bogus';
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const started = await start(c);
+    expect(started.code, started.err).toBe(0);
+    expect(started.err).toContain('the fallback profile backup is not used');
+    expect((await call(c)).status).toBe(200);
+  });
+
+  // The fallback profile is broken, so only the profile's own values are compared: a changed extraBody of the profile replaces the gateway.
+  it('(FB-values) with a broken fallback profile, a changed extraBody of the profile replaces the running gateway: a new pid and exit 0', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-broken-values', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    const file = join(c.dir, 'providers.jsonc');
+    const pid = () => readFileSync(join(c.proxyDir, 'proxy.pid'), 'utf8').trim();
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.backup.models.sonnet.wireApi = 'bogus';
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    expect((await start(c)).code).toBe(0);
+    const running = pid();
+    doc.profiles.acme.extraBody = { top_k: 20 };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const restarted = await start(c);
+    expect(restarted.code, restarted.err).toBe(0);
+    expect(restarted.out).not.toContain('already running');
+    expect(restarted.err).toContain('the fallback profile backup is not used');
+    expect(pid()).not.toBe(running);
+    expect((await call(c)).status).toBe(200);
+  });
+
+  // A working fallback profile: a changed extraBody of the fallback replaces the running gateway, as its own values are compared.
+  it('(FB-values-b) with a working fallback profile, a changed extraBody of the fallback replaces the running gateway: a new pid and exit 0', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-values-changed', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    const file = join(c.dir, 'providers.jsonc');
+    const pid = () => readFileSync(join(c.proxyDir, 'proxy.pid'), 'utf8').trim();
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.backup.extraBody = { min_p: 0.1 };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    expect((await start(c)).code).toBe(0);
+    const running = pid();
+    doc.profiles.backup.extraBody = { min_p: 0.2 };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const restarted = await start(c);
+    expect(restarted.code, restarted.err).toBe(0);
+    expect(restarted.out).not.toContain('already running');
+    expect(pid()).not.toBe(running);
+  });
+
   // Removing accountPool.fallbackProfile is a change of the translation: the running gateway is replaced, as before.
   it('(FB-remove) removing accountPool.fallbackProfile replaces the running gateway: the restart gets a new pid and exits 0', async () => {
     const fake = await makeFake();

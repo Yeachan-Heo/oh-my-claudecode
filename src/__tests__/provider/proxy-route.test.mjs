@@ -193,7 +193,26 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(restarted.out).toContain('already running');
     expect(restarted.err).toContain('runs other router settings');
     expect(pid()).toBe(running);
-    expect((await post(port, text('hi'))).status).toBe(200);
+    const served = await post(port, text('hi'));
+    expect(served.status).toBe(200);
+    expect(JSON.parse(fake.seen.at(-1).body).model).toBe('acme-small');
+  });
+
+  it('(a) a running gateway whose router tier ids differ from the profile is kept: start warns and a restart keeps the pid', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('tier-drift', {});
+    setRoute(c, { model: 'acme-small' });
+    await startGateway(c, fake.url);
+    const pid = () => readFileSync(join(c.stateDir, 'proxy.pid'), 'utf8').trim();
+    const running = pid();
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.models.haiku.id = 'acme-tiny';
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const restarted = await run(['start', '--profile', 'acme', '--upstream', fake.url, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);
+    expect(restarted.code, restarted.err).toBe(0);
+    expect(restarted.out).toContain('already running');
+    expect(restarted.err).toContain('runs other router settings');
+    expect(pid()).toBe(running);
   });
 
   it('(a) router enabled without a module file is a configuration error', async () => {
