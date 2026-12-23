@@ -254,6 +254,12 @@ async function main() {
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || data.sessionid || '';
 
+    // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
+    if (process.env.OMC_RESEARCH_GATE === '1') {
+      const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);
+      await syncResearchGateMarker(directory, sessionId, toolName, toolInput);
+    }
+
     // Handle Skill("...:ralph") invocations so ralph handoffs activate persistent states.
     if (String(toolName).toLowerCase() === 'skill') {
       const skillName = getInvokedSkillName(toolInput);

@@ -1,6 +1,7 @@
 /* global process, setTimeout, URL */
 import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative } from 'node:path';
@@ -195,12 +196,32 @@ beforeEach(() => {
   writeFakeBin();
 });
 
-afterEach(() => {
+// The end-of-session worker that session-end.mjs detaches writes into the fixture until its manifest is terminal. The producer grace
+// is the only delay that is shortened here; 30 s is far above a normal run.
+const SESSION_END_JOB_TIMEOUT_MS = 30_000;
+// The producer grace is read from the environment only under NODE_ENV test (cleanup-manifest.ts).
+const SESSION_END_EXTRA_ENV = { NODE_ENV: 'test', OMC_SESSION_END_TEST_PRODUCER_GRACE_MS: '25' };
+
+// Waits until the worker of a session-end.mjs run has released its job: phase complete and no owner (cleanup-manifest.ts isManifestTerminal).
+async function waitForSessionEndJob(sessionId) {
+  const manifest = join(dir, 'omc-state', 'non-git', 'state', 'session-end-jobs', `${sessionId}.json`);
+  const deadline = Date.now() + SESSION_END_JOB_TIMEOUT_MS;
+  let job = null;
+  while (Date.now() < deadline) {
+    try { job = JSON.parse(readFileSync(manifest, 'utf8')); } catch { job = null; }
+    if (job?.phase === 'complete' && job.owner === null) return job;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`session-end job did not complete: phase=${job?.phase ?? 'missing'} owner=${job?.owner === null ? 'none' : 'held'}`);
+}
+
+afterEach(async () => {
   for (const key of AMBIENT_HERDR_ENV) {
     if (savedAmbient[key] === undefined) delete process.env[key];
     else process.env[key] = savedAmbient[key];
   }
-  rmSync(dir, { recursive: true, force: true });
+  // A detached worker can still write into the fixture for a moment: async rm retries ENOTEMPTY (session-end-process-exit.test.ts).
+  await rm(dir, { recursive: true, force: true, maxRetries: 40, retryDelay: 25 });
 });
 
 describe('herdr lifecycle bridge: CLI transport', () => {
@@ -541,25 +562,29 @@ describe('herdr lifecycle bridge: socket transport', () => {
 describe('herdr lifecycle bridge: hook budget', () => {
   it('reports within the hook budget when the state root lookup takes longer than the budget', async () => {
     // The plugin's dist module takes 400 ms to load, so the state root lookup alone outlasts the 250 ms hook budget.
+    // The report goes over the in-process socket. A CLI call would spend the budget on spawning a process, and on a loaded runner that
+    // spawn can outlast 250 ms: the hook then returns null before the report is answered (scripts/lib/herdr-bridge.mjs reportHerdrHook).
     const plugin = join(dir, 'slow-plugin');
     mkdirSync(join(plugin, 'dist', 'lib'), { recursive: true });
     writeFileSync(join(plugin, 'package.json'), '{"type":"module"}\n');
     writeFileSync(join(plugin, 'dist', 'lib', 'worktree-paths.js'), `export function getOmcRoot() {\n  const end = Date.now() + 400;\n  while (Date.now() < end) { /* busy */ }\n  return ${JSON.stringify(stateRoot)};\n}\n`);
+    const requests = [];
+    const { server, path } = await listenSocket((request) => requests.push(request));
     const previous = { ...process.env };
-    Object.assign(process.env, { ...PANE_ENV, HERDR_BIN_PATH: bin, CLAUDE_PLUGIN_ROOT: plugin });
+    Object.assign(process.env, { ...PANE_ENV, HERDR_SOCKET_PATH: path, HERDR_BIN_PATH: bin, CLAUDE_PLUGIN_ROOT: plugin });
     let outcome;
     try {
       outcome = await reportHerdrHook('UserPromptSubmit', { cwd: dir }, { budgetMs: 250 });
     } finally {
-      for (const key of Object.keys(PANE_ENV).concat(['HERDR_BIN_PATH', 'CLAUDE_PLUGIN_ROOT'])) {
+      for (const key of Object.keys(PANE_ENV).concat(['HERDR_SOCKET_PATH', 'HERDR_BIN_PATH', 'CLAUDE_PLUGIN_ROOT'])) {
         if (previous[key] === undefined) delete process.env[key];
         else process.env[key] = previous[key];
       }
+      await new Promise((resolve) => server.close(resolve));
     }
     expect(outcome?.ok).toBe(true);
-    expect(readArgv()).toEqual([
-      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq N',
-    ]);
+    expect(requests.map((request) => request.method)).toEqual(['pane.report_agent']);
+    expect(existsSync(argvLog)).toBe(false);
   });
 
   it('returns within the hook budget when the binary hangs', async () => {
@@ -579,6 +604,7 @@ describe('herdr lifecycle bridge: hook budget', () => {
     }
     expect(Date.now() - started).toBeLessThan(1500);
   });
+
 });
 
 describe('herdr lifecycle bridge: authority and team rollup', () => {
@@ -998,10 +1024,14 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
 
   it('no hook script does any bridge work with the switch unset', async () => {
     const payload = { hook_event_name: 'PostToolUse', session_id: 's1', tool_name: 'Bash', tool_input: { command: 'echo ok' }, tool_response: { stdout: 'ok', stderr: '', interrupted: false, isImage: false } };
-    for (const script of ['keyword-detector.mjs', 'post-tool-verifier.mjs', 'session-start.mjs', 'session-end.mjs', 'persistent-mode.mjs', 'permission-handler.mjs', 'herdr-report.mjs']) {
+    for (const script of ['keyword-detector.mjs', 'post-tool-verifier.mjs', 'session-start.mjs', 'persistent-mode.mjs', 'permission-handler.mjs', 'herdr-report.mjs']) {
       await runHookScript(script, payload, { switchOn: false });
       expect(existsSync(argvLog), script).toBe(false);
     }
+    // session-end.mjs runs last: its detached worker writes into the fixture until its job is complete, so the run waits for it.
+    await runHookScript('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 's1', reason: 'other' }, { switchOn: false, extraEnv: SESSION_END_EXTRA_ENV });
+    await waitForSessionEndJob('s1');
+    expect(existsSync(argvLog), 'session-end.mjs').toBe(false);
     expect(herdrStateDirs(dir)).toEqual([]);
   }, 240_000);
 
@@ -1013,7 +1043,8 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
   });
 
   it('session-end releases the pane on SessionEnd when no workflow is active', async () => {
-    await runHookScript('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 's1', reason: 'other' });
+    await runHookScript('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 's1', reason: 'other' }, { extraEnv: SESSION_END_EXTRA_ENV });
+    await waitForSessionEndJob('s1');
     expect(readArgv()).toEqual(['pane release-agent w1:p1 --source omc:runtime --seq N']);
   }, HOOK_TEST_TIMEOUT_MS);
 
