@@ -29,7 +29,7 @@ const LOCK_BUSY_REASONS = ['seq lock busy: no report sent', 'authority lock busy
 const OUTCOME_READY = 'ready';
 // The transport limit is wide so a slow start of the fake binary cannot turn into ok: false. The 5 s hook limit is tested on herdr-report.mjs.
 const OUTCOME_TRANSPORT_TIMEOUT_MS = 30_000;
-// The lock is released this long after the report call starts: inside the 500 ms the standalone seq lock wait allows.
+// The lock holder is killed this long after the report call starts: inside the 500 ms the standalone seq lock wait allows.
 const RELEASE_AFTER_READY_MS = 150;
 const BRIDGE_URL = pathToFileURL(join(SCRIPTS_DIR, 'lib', 'herdr-bridge.mjs')).href;
 const OUTCOME_SCRIPT = [
@@ -92,13 +92,16 @@ function writeAuthorityRecord(record, root = stateRoot) {
   writeFileSync(join(dirPath, `${record.pane_id.replace(/[^A-Za-z0-9._-]+/g, '-')}.json`), JSON.stringify(record));
 }
 
-// Hold a state-file lock in another process, as a concurrent hook does, until release clears it.
+// Hold a state-file lock in another process, as a concurrent hook does, until release kills it. A killed holder leaves its lock
+// behind, as a crashed hook does, so the next taker has to recover it.
 async function holdLockInAnotherProcess(filePath) {
   const stateLockUrl = pathToFileURL(join(SCRIPTS_DIR, 'lib', 'state-lock.mjs')).href;
   const script = `import { acquireStateFileLockSync } from ${JSON.stringify(stateLockUrl)};\n`
     + `const lock = acquireStateFileLockSync(${JSON.stringify(filePath)}, 1);\n`
     + "if (!lock) process.exit(2);\nprocess.stdout.write('locked\\n');\nsetInterval(() => {}, 1000);\n";
   const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+  // Taken right after spawn, so the exit event cannot be missed. Every release call returns this same promise.
+  const exited = new Promise((resolve) => { child.once('exit', () => resolve()); });
   await new Promise((resolve, reject) => {
     let output = '';
     child.stdout.setEncoding('utf8');
@@ -110,14 +113,11 @@ async function holdLockInAnotherProcess(filePath) {
     child.once('exit', (code) => reject(new Error(`lock holder exited before taking the lock (code ${code})`)));
   });
   return {
-    release: () => new Promise((resolve) => {
-      if (child.exitCode !== null) {
-        resolve();
-        return;
-      }
-      child.once('exit', () => resolve());
-      child.kill('SIGKILL');
-    }),
+    release: () => {
+      // A process killed by a signal keeps exitCode null and sets signalCode, so both must be checked before killing.
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      return exited;
+    },
   };
 }
 
@@ -307,7 +307,7 @@ describe('herdr lifecycle bridge: CLI transport', () => {
     expect(new Set(seqs).size).toBe(seqs.length);
   }, 60_000);
 
-  it('sends a standalone report when the seq lock is released during its wait', async () => {
+  it('sends a standalone report when the seq lock holder is killed during its wait', async () => {
     const stateDir = join(dir, 'state-dir');
     const previous = process.env.OMC_STATE_DIR;
     process.env.OMC_STATE_DIR = stateDir;
@@ -318,8 +318,8 @@ describe('herdr lifecycle bridge: CLI transport', () => {
       if (previous === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = previous;
     }
-    // Another process holds the seq lock while the report starts. It releases the lock RELEASE_AFTER_READY_MS after the report
-    // call starts, so a report that waits for the lock sends, and one that gives up at once is skipped.
+    // Another process holds the seq lock while the report starts. It is killed RELEASE_AFTER_READY_MS after the report call starts
+    // and leaves the lock behind, so a report that waits takes the lock over and sends, and one that gives up at once is skipped.
     const holder = await holdLockInAnotherProcess(seqPath);
     try {
       const { code, outcome } = await runOutcomeProcess(
