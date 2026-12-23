@@ -68,13 +68,19 @@ function errorResult(text: string): ToolResult {
  * What ext_search shows of a registry entry, and matches: the file name of its command, or the host of its URL. The
  * arguments and the rest of a URL (userinfo, path, query) are never shown, so a query cannot find a secret in them.
  * A command with a space in it shows no file name: its text may carry arguments or secrets, so only the registry name
- * finds it. A URL that does not parse shows nothing.
+ * finds it. A URL that does not parse shows nothing. A URL with an '@' shows only its scheme and <masked>: the URL parser
+ * takes the host from before the '@' when a '#', '?' or '/' comes first in the userinfo, so that host can be a secret.
  */
 function describeEntry(entry: UnifiedMcpRegistryEntry): string {
   // Both separators, so a Windows command path also gives its file name.
   if (entry.command) return /\s/.test(entry.command) ? '' : (entry.command.split(/[\\/]/).pop() ?? '');
+  const url = entry.url ?? '';
+  if (url.includes('@')) {
+    const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(url);
+    return scheme ? `${scheme[1]}://<masked>` : '';
+  }
   try {
-    return new URL(entry.url ?? '').host;
+    return new URL(url).host;
   } catch {
     return '';
   }
@@ -127,13 +133,14 @@ function frameError(text: string, tool: string): ToolResult {
 
 /**
  * The reason a server did not start. A spawn error repeats the command it was given, and a command with a space may carry
- * arguments or secrets: for such a command the error code is given, or a placeholder when the error has none.
+ * arguments or secrets. A server's refusal or a timeout can repeat anything too: for such a command only the error code is
+ * given, never the message.
  */
 function startFailure(command: string, error: unknown): string {
   if (!/\s/.test(command)) return errorMessage(error);
   const code = (error as { code?: unknown }).code;
-  if (typeof code === 'string') return `the command of this server cannot be run (${code})`;
-  return errorMessage(error).split(command).join('<command>');
+  if (typeof code === 'string' || typeof code === 'number') return `the command of this server failed with error code ${code}`;
+  return 'the command of this server failed without an error code';
 }
 
 function proxiedTool(client: Client, remote: Tool, hostName: string): ToolDef {

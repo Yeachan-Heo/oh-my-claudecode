@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -164,17 +164,19 @@ describe('extension manager', () => {
       },
       cli: { command: 'tool', args: ['--api-key=APIKEYVAL', 'sk-SKVAL'], dormant: true },
       remote: { url: 'https://user:URLPASS@mcp.example.com:8443/sse?key=QKEYVAL', dormant: true },
+      hash: { url: 'https://admin:2024#Secret@db.example/sse', dormant: true },
       junk: { url: 'not a url JUNKVAL', dormant: true },
     });
     const lines: string[] = [];
-    for (const query of ['pg', 'hdr', 'cli', 'remote', 'junk']) {
+    for (const query of ['pg', 'hdr', 'cli', 'remote', 'hash', 'junk']) {
       lines.push(textOf(await toolNamed('ext_search').handler({ query })));
     }
     const shown = lines.join('\n');
     expect(shown).toContain('- pg: npx (dormant)');
     expect(shown).toContain('- hdr: mcp-remote (dormant)');
-    expect(shown).toContain('- remote: mcp.example.com:8443 (dormant)');
-    for (const secret of ['HASLO', 'PASSVAL', 'dXNlcjpwYXNz', 'COOKIEVAL', 'APIKEYVAL', 'SKVAL', 'URLPASS', 'QKEYVAL', 'JUNKVAL']) {
+    expect(shown).toContain('- remote: https://<masked> (dormant)');
+    expect(shown).toContain('- hash: https://<masked> (dormant)');
+    for (const secret of ['HASLO', 'PASSVAL', 'dXNlcjpwYXNz', 'COOKIEVAL', 'APIKEYVAL', 'SKVAL', 'URLPASS', 'QKEYVAL', 'JUNKVAL', '2024', 'Secret']) {
       expect(shown).not.toContain(secret);
       const probe = textOf(await toolNamed('ext_search').handler({ query: secret }));
       expect(probe).toContain('No dormant servers match');
@@ -346,6 +348,24 @@ describe('extension manager', () => {
       expect(text).toContain('ENOENT');
       for (const part of ['token', 'postgresql', 'PASS', 'API_KEY', 'my dir']) expect(text).not.toContain(part);
     }
+  });
+
+  it('a start error of a command with a space gives the error code and no message of the server', async () => {
+    const spacedDir = join(root, 'my dir');
+    mkdirSync(spacedDir);
+    symlinkSync(process.execPath, join(spacedDir, 'node'));
+    writeRegistry({
+      spaced: {
+        command: join(spacedDir, 'node'),
+        args: [join(root, 'raw-server.mjs'), JSON.stringify({ initError: 'cannot connect to postgresql://admin:PASS@db' })],
+        dormant: true,
+      },
+    });
+    const started = await toolNamed('ext_enable').handler({ name: 'spaced' });
+    expect(started.isError).toBe(true);
+    const text = textOf(started);
+    expect(text).toContain('spaced did not start: the command of this server failed with error code -32000');
+    for (const part of ['postgresql', 'PASS', 'admin', 'my dir']) expect(text).not.toContain(part);
   });
 
   it('refuses to disable a server that is not enabled', async () => {
