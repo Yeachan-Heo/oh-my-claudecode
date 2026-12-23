@@ -3271,9 +3271,13 @@ const wholeTexts = [];
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
 
-/** Every write tool the guards below check: the built-in writers, and the patch and text tools of the opt-in groups. */
+// The resolve tool of the opt-in conflict group (src/tools/conflict-tools.ts) writes the file named in its `path` argument, which
+// it resolves from the working directory. It is not in PATCH_WRITE_TOOL: that pattern takes the paths from the git root.
+const CONFLICT_WRITE_TOOL = /(^|__)conflict_resolve$/;
+
+/** Every write tool the guards below check: the built-in writers, the patch and text tools, and conflict_resolve of the opt-in groups. */
 function isWriteTool(toolName) {
-  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName);
+  return PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName) || CONFLICT_WRITE_TOOL.test(toolName);
 }
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
@@ -3993,6 +3997,16 @@ async function main() {
           }, data);
           return;
         }
+      } catch { /* fail-open */ }
+    }
+
+    // Opt-in automatic checkpoints and first-write turn saves (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1). Only calls that
+    // pass the checks above reach this point. Fail-open: the tool runs whatever happens here.
+    if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
+      try {
+        const { onPreTool } = await import('./lib/auto-checkpoint.mjs');
+        const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
+        await onPreTool({ sessionId, toolName, agentId: data.agent_id ?? data.agentId, cwd: directory, stateDir });
       } catch { /* fail-open */ }
     }
 

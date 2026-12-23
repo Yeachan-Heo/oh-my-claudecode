@@ -2488,6 +2488,14 @@ async function main() {
       return;
     }
 
+    // Opt-in automatic checkpoints and turn commits (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1): start the turn. Fail-open.
+    if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
+      try {
+        const { onTurn } = await import('./lib/auto-checkpoint.mjs');
+        await onTurn({ sessionId, prompt, cwd: directory, stateDir: join(omcRoot, 'state') });
+      } catch { /* fail-open */ }
+    }
+
     // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
     // This covers both the hasActionableKeyword() call sites AND alternative
     // matchers (e.g. isAntiSlopCleanupRequest) that bypass it. The helper

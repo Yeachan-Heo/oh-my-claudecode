@@ -495,7 +495,9 @@ describe("reply-listener", () => {
       // The else blocks only increment error counters
       const successBlocks = source.match(/if \(success\) \{[\s\S]*?messagesInjected/g);
       expect(successBlocks).not.toBeNull();
-      expect(successBlocks!.length).toBe(4); // one for Discord, one for Telegram, one for Slack inline, one for processSlackSocketMessage
+      // one for Discord, one for Telegram, one for Slack inline, one for processSlackSocketMessage, and one for a
+      // routed chat message, which gets no confirmation message (see deliverRoutedMessages)
+      expect(successBlocks!.length).toBe(5);
     });
   });
 
