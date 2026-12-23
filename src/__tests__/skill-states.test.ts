@@ -16,6 +16,7 @@ import {
   skillStateOf,
 } from '../../scripts/lib/skill-states.mjs';
 import { skillStatesCommand } from '../cli/commands/skill-states.js';
+import { buildHookRegistry, selectApplicableEntries, type HooksJson } from '../hooks/registry/index.js';
 
 const PRE_TOOL_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const EXPANSION_SCRIPT = join(process.cwd(), 'scripts', 'skill-state-expansion.mjs');
@@ -52,6 +53,7 @@ function sandboxEnv(home: string, extra: Record<string, string>): NodeJS.Process
 interface PreToolCallOptions {
   sessionId?: string;
   transcriptPath?: string;
+  payloadCwd?: string;
 }
 
 function runPreToolCall(
@@ -66,7 +68,7 @@ function runPreToolCall(
     cwd,
     input: JSON.stringify({
       tool_name: toolName,
-      cwd,
+      cwd: options.payloadCwd ?? cwd,
       session_id: options.sessionId ?? 'skill-states-session',
       transcript_path: options.transcriptPath ?? '',
       toolInput,
@@ -90,13 +92,17 @@ function denialOf(output: Record<string, unknown>): { decision: unknown; reason:
   };
 }
 
-function runExpansion(cwd: string, commandName: string, env: Record<string, string> = {}): string {
+interface ExpansionCallOptions {
+  payloadCwd?: string;
+}
+
+function runExpansion(cwd: string, commandName: string, env: Record<string, string> = {}, options: ExpansionCallOptions = {}): string {
   return execFileSync(process.execPath, [EXPANSION_SCRIPT], {
     cwd,
     input: JSON.stringify({
       hook_event_name: 'UserPromptExpansion',
       command_name: commandName,
-      cwd,
+      cwd: options.payloadCwd ?? cwd,
       session_id: 'skill-states-session',
     }),
     encoding: 'utf-8',
@@ -277,6 +283,25 @@ describe('skill states in the PreToolUse Skill gate (OMC_SKILL_STATES=1)', () =>
     expect(denialOf(runSkillCall(cwd, 'oh-my-claudecode:plan', { OMC_SKILL_STATES: '1' })).decision).toBe('deny');
   });
 
+  it('reads the skill states of the directory the call runs in, not of the hook process directory', () => {
+    mkdirSync(join(cwd, '.git'));
+    writeJson(join(cwd, 'packages', 'a', '.omc', 'config.json'), { skills: { disabled: ['omc-plan'] } });
+    const agentCall = (payloadCwd: string) =>
+      String(denialOf(runPreToolCall(cwd, 'Agent', { subagent_type: 'oh-my-claudecode:plan', description: 'x', prompt: 'x' }, { OMC_SKILL_STATES: '1' }, { payloadCwd })).reason);
+
+    expect(agentCall(join(cwd, 'packages', 'a'))).not.toContain('SKILL vs AGENT');
+    expect(agentCall(cwd)).toContain('SKILL vs AGENT');
+  });
+
+  it('does not read the project file of the hook process directory for a call that runs in another project', () => {
+    writeJson(join(cwd, '.omc', 'config.json'), { skills: { disabled: ['omc-plan'] } });
+    const other = join(cwd, 'other');
+    mkdirSync(other);
+    const reason = String(denialOf(runPreToolCall(cwd, 'Agent', { subagent_type: 'oh-my-claudecode:plan', description: 'x', prompt: 'x' }, { OMC_SKILL_STATES: '1' }, { payloadCwd: other })).reason);
+
+    expect(reason).toContain('SKILL vs AGENT');
+  });
+
   it('does not arm the TDD guard on a Skill call it refuses', () => {
     writeJson(join(cwd, '.test-home', '.claude', '.omc-config.json'), { skills: { disabled: ['tdd'] } });
     expect(denialOf(runSkillCall(cwd, 'oh-my-claudecode:tdd', { OMC_SKILL_STATES: '1', OMC_TDD_GUARD: '1' })).decision).toBe('deny');
@@ -386,6 +411,32 @@ describe('UserPromptExpansion skill block (scripts/skill-state-expansion.mjs)', 
 
   it('does not block while the switch is off', () => {
     expect(runExpansion(cwd, 'oh-my-claudecode:tdd')).toBe('');
+  });
+
+  it('names the project scope of a skill that the project of the prompt disables, not the project of the hook process', () => {
+    writeJson(join(cwd, 'project', '.omc', 'config.json'), { skills: { disabled: ['ralph'] } });
+    const out = JSON.parse(runExpansion(cwd, 'oh-my-claudecode:ralph', { OMC_SKILL_STATES: '1' }, { payloadCwd: join(cwd, 'project') })) as Record<string, unknown>;
+
+    expect(out.decision).toBe('block');
+    expect(String(out.reason)).toContain('omc skills enable ralph --scope project');
+  });
+
+  it('is selected by the hook registry: the installed UserPromptExpansion matcher is empty and selects every input', () => {
+    const { hooks } = JSON.parse(readFileSync(join(process.cwd(), 'hooks', 'hooks.json'), 'utf-8')) as { hooks: HooksJson };
+    const registry = buildHookRegistry(hooks);
+
+    expect(selectApplicableEntries(registry, 'UserPromptExpansion', undefined).map((entry) => entry.entrypoint)).toEqual(['skill-state-expansion.mjs']);
+  });
+
+  it('treats the empty matcher as every input for any event', () => {
+    const fixture = {
+      PostToolUse: [{ matcher: '', hooks: [{ type: 'command', command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs', '${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-verifier.mjs'], timeout: 5 }] }],
+    };
+    const registry = buildHookRegistry(fixture as unknown as HooksJson);
+
+    for (const input of [undefined, 'Bash']) {
+      expect(selectApplicableEntries(registry, 'PostToolUse', input).map((entry) => entry.entrypoint)).toEqual(['post-tool-verifier.mjs']);
+    }
   });
 });
 
@@ -504,6 +555,17 @@ describe('omc skills command (src/cli/commands/skill-states.ts)', () => {
     expect(readUserSkills().disabled).toEqual([]);
     expect(readUserSkills().enabled).toEqual(['tdd']);
     expect(process.exitCode).toBeUndefined();
+  });
+
+  it('default-off after disable drops the disabled entry, so a project enable lifts the default', async () => {
+    await skillStatesCommand(['disable', 'ralph'], { cwd: project });
+    await skillStatesCommand(['default-off', 'ralph'], { cwd: project });
+
+    expect(readUserSkills().disabled).toEqual([]);
+    expect(readUserSkills().defaultDisabled).toEqual(['ralph']);
+
+    await skillStatesCommand(['enable', 'ralph', '--scope', 'project'], { cwd: project });
+    expect(skillStateOf('ralph', resolveSkillStates({ configDir, cwd: project }))).toEqual({ state: 'on', by: 'enabled' });
   });
 
   it('default-off adds the skill to defaultDisabled and drops it from enabled', async () => {

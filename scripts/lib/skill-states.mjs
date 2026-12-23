@@ -314,7 +314,7 @@ export function skillStateDenialReason(name, by, options = {}) {
 }
 
 // Applies one action to each name in one config file and writes the file atomically. Other keys of the file are kept.
-// disable: add to `disabled`. enable: remove from `disabled`, add to `enabled`. default-off: add to `defaultDisabled`, remove from `enabled`.
+// disable: add to `disabled`. enable: remove from `disabled`, add to `enabled`. default-off: add to `defaultDisabled`, remove from `disabled` and `enabled`.
 export function changeSkillStates(path, action, names) {
   if (!SKILL_STATE_ACTIONS.includes(action)) throw new SkillStateConfigError(`unknown skill state action: ${action}`);
   const config = readConfigFile(path);
@@ -328,6 +328,7 @@ export function changeSkillStates(path, action, names) {
       lists.disabled.delete(name);
       lists.enabled.add(name);
     } else {
+      lists.disabled.delete(name);
       lists.defaultDisabled.add(name);
       lists.enabled.delete(name);
     }
