@@ -56,8 +56,8 @@ function fakeBuzz(
 const { appendFileSync, existsSync, readFileSync, writeFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
-appendFileSync(${JSON.stringify(log)}, args.join(" ") + "\n");
-if (process.env.BUZZ_PRIVATE_KEY) appendFileSync(${JSON.stringify(log)}, "key-in-environment\n");
+appendFileSync(${JSON.stringify(log)}, args.join(" ") + "\\n");
+if (process.env.BUZZ_PRIVATE_KEY) appendFileSync(${JSON.stringify(log)}, "key-in-environment\\n");
 const [command, subcommand] = args;
 if (command === "users" && subcommand === "get") {
   const count = existsSync(${JSON.stringify(usersCount)}) ? Number(readFileSync(${JSON.stringify(usersCount)}, "utf-8")) : 0;
