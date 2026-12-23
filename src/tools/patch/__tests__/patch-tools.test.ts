@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -131,7 +132,9 @@ describe('apply_patch_undo tool', () => {
     expect(text(result)).toMatch(/recorded location/);
     expect(readFileSync(join(sandbox.root, 'other-dir', 'added.txt'), 'utf8')).toBe('hello\n');
     expect(readFileSync(join(sandbox.root, 'moved', 'added.txt'), 'utf8')).toBe('hello\n');
-    expect(existsSync(join(sandbox.state, 'state', 'patch-undo'))).toBe(true);
+    // The record of this patch is still there, so it can be undone later: its manifest, not the directory above it.
+    const project = createHash('sha256').update(sandbox.root).digest('hex');
+    expect(existsSync(join(sandbox.state, 'state', 'patch-undo', project, id, 'manifest.json'))).toBe(true);
   });
 
   it('keeps undo records of sibling repositories apart when they share one state root', async () => {

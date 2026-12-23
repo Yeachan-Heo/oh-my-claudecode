@@ -58,7 +58,7 @@ const PROTECTION_CONFIGS = {
 
 const SKILL_PROTECTION = {
   // Already have mode state → no protection needed
-  'omc-teams': 'none', cancel: 'none',
+  cancel: 'none',
   // Instant / read-only → no protection needed
   trace: 'none', hud: 'none', 'omc-doctor': 'none', 'omc-help': 'none',
   'learn-about-omc': 'none', note: 'none',
@@ -68,14 +68,19 @@ const SKILL_PROTECTION = {
   // Medium protection (5 reinforcements)
   'code-review': 'medium', 'security-review': 'medium', plan: 'medium',
   ralplan: 'medium', review: 'medium', 'external-context': 'medium',
-  sciomc: 'medium', skillify: 'medium', learner: 'medium', 'omc-setup': 'medium',
-  'mcp-setup': 'medium', 'project-session-manager': 'medium',
-  'writer-memory': 'medium', 'ralph-init': 'medium',
+  skillify: 'medium', 'omc-setup': 'medium',
+  'project-session-manager': 'medium',
+  'ralph-init': 'medium',
   // Heavy protection (10 reinforcements)
   deepinit: 'heavy',
 };
 
-const RETIRED_SKILL_NAMES = new Set(['ultrawork', 'ccg']);
+// Retired names keep no protection. The eleven that ship as pointer stubs are listed here too: a stub keeps no state,
+// so a leftover record for one must never make the Stop hook block. Keep this list identical to src/hooks/skill-state.
+const RETIRED_SKILL_NAMES = new Set([
+  'ultrawork', 'ultraqa', 'ccg', 'deep-dive', 'sciomc', 'learner', 'mcp-setup', 'merge-readiness',
+  'omc-reference', 'omc-teams', 'writer-memory',
+]);
 
 function getSkillProtection(skillName) {
   const normalized = (skillName || '').toLowerCase().replace(/^oh-my-claudecode:/, '');
