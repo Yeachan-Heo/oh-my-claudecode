@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   checkFile,
   ensureBaseline,
+  gateHookTarget,
   hookIntegrityMode,
   listHookFiles,
   readBaseline,
@@ -180,7 +181,7 @@ describe('hook integrity baseline and verification', () => {
     expect(checkFile(plugin, 'scripts/a.mjs', sr)).toBe('Verified');
   });
 
-  it('verifyHookIntegrity reports NoBaseline, OrphanedHash and NotInstalled', async () => {
+  it('verifyHookIntegrity reports NoBaseline and NotInstalled; a script dropped from hooks.json is still hashed', async () => {
     const sr = await stateRoot();
     const before = verifyHookIntegrity(plugin, sr).map((e) => [e.rel, e.state]);
     expect(before).toEqual([
@@ -195,7 +196,7 @@ describe('hook integrity baseline and verification', () => {
     unlinkSync(join(plugin, 'scripts', 'a.mjs'));
     expect(verifyHookIntegrity(plugin, sr).map((e) => [e.rel, e.state])).toEqual([
       ['scripts/a.mjs', 'NotInstalled'],
-      ['scripts/b.mjs', 'OrphanedHash'],
+      ['scripts/b.mjs', 'Verified'],
       ['scripts/lib/hook-timeout.cjs', 'Verified'],
       ['scripts/lib/windows-search.cjs', 'Verified'],
       ['scripts/run.cjs', 'Verified'],
@@ -251,7 +252,7 @@ describe('hook integrity baseline and verification', () => {
     expect(existsSync(join(marks, 'ran-a'))).toBe(true);
   });
 
-  it('a local module a hook imports, transitively, is hashed: a changed one is Tampered and the hook is refused under enforce', async () => {
+  it('a changed scripts/lib module that a hook imports, transitively, is Tampered and the hook is refused under enforce', async () => {
     const sr = await stateRoot();
     writeFileSync(join(plugin, 'scripts', 'lib', 'deep.mjs'), 'export const deep = 1;\n');
     writeFileSync(join(plugin, 'scripts', 'lib', 'helper.mjs'), "import './deep.mjs';\nexport const helper = 1;\n");
@@ -268,9 +269,58 @@ describe('hook integrity baseline and verification', () => {
     expect(existsSync(join(marks, 'ran-a'))).toBe(false);
   });
 
-  it('a local module no hook imports is not hashed', () => {
+  it('a code file under scripts/lib that no hook imports is listed and hashed', async () => {
+    const sr = await stateRoot();
     writeFileSync(join(plugin, 'scripts', 'lib', 'unused.mjs'), 'export {};\n');
-    expect(listHookFiles(plugin).map((e) => e.rel)).not.toContain('scripts/lib/unused.mjs');
+    expect(listHookFiles(plugin)).toContainEqual({ rel: 'scripts/lib/unused.mjs', event: null });
+    storeBaseline(plugin, sr);
+    writeFileSync(join(plugin, 'scripts', 'lib', 'unused.mjs'), 'export const changed = 1;\n');
+    expect(checkFile(plugin, 'scripts/lib/unused.mjs', sr)).toBe('Tampered');
+  });
+
+  it('a changed scripts/lib/stdin.mjs or scripts/lib/temp-tracker.mjs is Tampered, and enforce refuses the hook that imports it', async () => {
+    const sr = await stateRoot();
+    writeFileSync(join(plugin, 'scripts', 'lib', 'stdin.mjs'), 'export const stdin = 1;\n');
+    writeFileSync(join(plugin, 'scripts', 'lib', 'temp-tracker.mjs'), 'export const tracker = 1;\n');
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `import './lib/stdin.mjs';\nimport './lib/temp-tracker.mjs';\n${hookScript('ran-a')}`);
+    storeBaseline(plugin, sr);
+    writeFileSync(join(plugin, 'scripts', 'lib', 'stdin.mjs'), 'export const stdin = 2;\n');
+    writeFileSync(join(plugin, 'scripts', 'lib', 'temp-tracker.mjs'), 'export const tracker = 2;\n');
+    const states = new Map(verifyHookIntegrity(plugin, sr).map((e) => [e.rel, e.state]));
+    expect(states.get('scripts/lib/stdin.mjs')).toBe('Tampered');
+    expect(states.get('scripts/lib/temp-tracker.mjs')).toBe('Tampered');
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' });
+    expect(JSON.parse(run.stdout.trim()).hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(existsSync(join(marks, 'ran-a'))).toBe(false);
+  });
+
+  it('a stored scripts/lib module deleted after the baseline is NotInstalled, though no listing names it', async () => {
+    const sr = await stateRoot();
+    writeFileSync(join(plugin, 'scripts', 'lib', 'temp-tracker.mjs'), 'export {};\n');
+    storeBaseline(plugin, sr);
+    unlinkSync(join(plugin, 'scripts', 'lib', 'temp-tracker.mjs'));
+    expect(verifyHookIntegrity(plugin, sr).find((e) => e.rel === 'scripts/lib/temp-tracker.mjs')?.state).toBe('NotInstalled');
+  });
+
+  it('gateHookTarget names the hook event and reports a changed scripts/provider/lib module as Tampered', async () => {
+    const sr = await stateRoot();
+    mkdirSync(join(plugin, 'scripts', 'provider', 'lib'), { recursive: true });
+    writeFileSync(join(plugin, 'scripts', 'provider', 'lib', 'settings.cjs'), 'module.exports = {};\n');
+    storeBaseline(plugin, sr);
+    const target = join(plugin, 'scripts', 'a.mjs');
+    expect(await gateHookTarget(plugin, target)).toEqual({ rel: 'scripts/a.mjs', event: 'PreToolUse', state: 'Verified' });
+    writeFileSync(join(plugin, 'scripts', 'provider', 'lib', 'settings.cjs'), 'module.exports = { changed: true };\n');
+    expect(await gateHookTarget(plugin, target)).toEqual({ rel: 'scripts/a.mjs', event: 'PreToolUse', state: 'Tampered' });
+  });
+
+  it('a hooks/ module that hooks.json no longer lists is OrphanedHash', async () => {
+    const sr = await stateRoot();
+    writeFileSync(join(plugin, 'hooks', 'jev.mjs'), 'export {};\n');
+    writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify({ ...HOOKS_JSON, modules: ['./jev.mjs'] }));
+    storeBaseline(plugin, sr);
+    expect(verifyHookIntegrity(plugin, sr).find((e) => e.rel === 'hooks/jev.mjs')?.state).toBe('Verified');
+    writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify(HOOKS_JSON));
+    expect(verifyHookIntegrity(plugin, sr).find((e) => e.rel === 'hooks/jev.mjs')?.state).toBe('OrphanedHash');
   });
 
   it('an ordinary update that changes a hook and the modules it imports raises no alarm until the new version stores its baseline', async () => {
@@ -433,18 +483,18 @@ describe('hook integrity baseline and verification', () => {
     expect(lines).toContain('PASS scripts/b.mjs');
   });
 
-  it('omc hook-integrity verify exits 1 on FAIL, names the changed file and reports orphans', async () => {
+  it('omc hook-integrity verify exits 1 on FAIL and names the changed file', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     await hookIntegrityStoreCommand({ root: plugin });
     writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
     expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(1);
     expect(log.mock.calls.map((c) => String(c[0]))).toContain('FAIL scripts/a.mjs');
     log.mockClear();
-    // Restore a.mjs first, so the orphan is the only finding and the exit code is the orphan's own.
+    // Restore a.mjs first. b.mjs is no longer listed by hooks.json but is still a code file under scripts/, so it is hashed and passes.
     writeFileSync(join(plugin, 'scripts', 'a.mjs'), hookScript('ran-a'));
     writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify({ hooks: { PreToolUse: HOOKS_JSON.hooks.PreToolUse } }));
     expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(0);
-    expect(log.mock.calls.map((c) => String(c[0]))).toContain('WARN orphaned scripts/b.mjs');
+    expect(log.mock.calls.map((c) => String(c[0]))).toContain('PASS scripts/b.mjs');
   });
 
   it('omc hook-integrity verify without a baseline exits 0 with WARN lines', async () => {

@@ -1,6 +1,5 @@
-import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import { hookImportClosure } from '../../scripts/lib/hook-integrity.mjs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join, normalize, relative, sep } from 'node:path';
 
 export const PACKAGE_ROOT = process.cwd();
 export const HOOKS_JSON_PATH = join(PACKAGE_ROOT, 'hooks', 'hooks.json');
@@ -11,6 +10,9 @@ export const PLUGIN_JSON_PATH = join(
 );
 export const MCP_JSON_PATH = join(PACKAGE_ROOT, '.mcp.json');
 
+const SCRIPTS_ROOT = join(PACKAGE_ROOT, 'scripts');
+const LOCAL_IMPORT_RE =
+  /(?:import\s+(?:[^'"()]+?\s+from\s+)?|import\s*\(|export\s+\*\s+from\s+|export\s+\{[^}]*\}\s+from\s+|require\s*\()\s*['"](\.[^'"]+)['"]/g;
 const PLUGIN_SCRIPT_RE = /(?:\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT)\/(scripts\/[A-Za-z0-9_./-]+)/g;
 
 type HookCommandConfig = {
@@ -111,6 +113,72 @@ function listHookScriptEntries(): string[] {
   return [...entries].sort();
 }
 
+function resolveRelativeScriptImport(
+  fromFile: string,
+  specifier: string,
+): string | null {
+  const resolved = normalize(join(dirname(fromFile), specifier));
+  if (
+    resolved !== SCRIPTS_ROOT &&
+    !resolved.startsWith(`${SCRIPTS_ROOT}${sep}`)
+  ) {
+    return null;
+  }
+
+  const candidates = [
+    resolved,
+    `${resolved}.mjs`,
+    `${resolved}.cjs`,
+    `${resolved}.js`,
+    join(resolved, 'index.mjs'),
+    join(resolved, 'index.cjs'),
+    join(resolved, 'index.js'),
+  ];
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  const fromRelPath = relative(PACKAGE_ROOT, fromFile).replace(/\\/g, '/');
+  throw new Error(
+    `Required local hook dependency is missing: ${specifier} imported from ${fromRelPath}`,
+  );
+}
+
+function collectRequiredScriptFiles(
+  entryRelPath: string,
+  collected = new Set<string>(),
+): Set<string> {
+  const absolutePath = join(PACKAGE_ROOT, entryRelPath);
+  if (!existsSync(absolutePath)) {
+    throw new Error(`Required hook file is missing in repo: ${entryRelPath}`);
+  }
+
+  const normalizedRel = relative(PACKAGE_ROOT, absolutePath).replace(
+    /\\/g,
+    '/',
+  );
+  if (collected.has(normalizedRel)) {
+    return collected;
+  }
+  collected.add(normalizedRel);
+
+  const content = readFileSync(absolutePath, 'utf-8');
+  for (const match of content.matchAll(LOCAL_IMPORT_RE)) {
+    const resolved = resolveRelativeScriptImport(absolutePath, match[1]);
+    if (resolved) {
+      collectRequiredScriptFiles(
+        relative(PACKAGE_ROOT, resolved).replace(/\\/g, '/'),
+        collected,
+      );
+    }
+  }
+
+  return collected;
+}
+
 function listTemplateHookLibFiles(): string[] {
   const templatesLibDir = join(PACKAGE_ROOT, 'templates', 'hooks', 'lib');
   return readdirSync(templatesLibDir)
@@ -126,18 +194,10 @@ export function listSourceControlledPackageFiles(): string[] {
     'hooks/hooks.json',
   ]);
 
-  // The same import closure the runtime hashes (scripts/lib/hook-integrity.mjs), so the package ships every module a hook loads.
-  const closure = hookImportClosure(PACKAGE_ROOT, listHookScriptEntries());
-  for (const { rel, from } of closure.missing) {
-    if (from === null) {
-      throw new Error(`Required hook file is missing in repo: ${rel}`);
+  for (const entryRelPath of listHookScriptEntries()) {
+    for (const file of collectRequiredScriptFiles(entryRelPath)) {
+      requiredFiles.add(file);
     }
-    throw new Error(
-      `Required local hook dependency is missing: ${rel} imported from ${from}`,
-    );
-  }
-  for (const file of closure.files) {
-    requiredFiles.add(file);
   }
 
   for (const file of listTemplateHookLibFiles()) {
