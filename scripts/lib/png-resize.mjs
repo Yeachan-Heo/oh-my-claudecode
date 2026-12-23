@@ -271,7 +271,8 @@ function writeCopy(dir, target, png) {
 
 /**
  * Whether downscaledReadInput would copy this Read: the same tests up to the decode, with nothing written and no pixels decoded. The hook asks it before the
- * organization policy check, so that check runs only for a PNG the copy would replace. False for everything else, and on any error.
+ * organization policy check, so that check runs only for a PNG above the bound by its header. A PNG that the decode then refuses (interlaced, 16-bit, tRNS)
+ * still gets the check and no copy. False for everything else, and on any error.
  */
 export function isDownscaleCandidate({ toolName, toolInput, cwd, env = process.env }) {
   if (env.OMC_IMAGE_DOWNSCALE !== '1' || toolName !== 'Read') return false;

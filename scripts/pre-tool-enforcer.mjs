@@ -2903,7 +2903,8 @@ function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMo
   if (!isWithin(realOriginal, realProject) || !isWithin(realpathOfNearest(join(stateDir, 'images')), realProject)) return null;
   const hidePaths = privatePathMask(process.env);
   if (hidePaths && (hidePaths(original) !== original || hidePaths(realOriginal) !== realOriginal)) return null;
-  // The policy check (a registry query on Windows) runs only for a PNG that the copy would replace: every other Read stops here.
+  // The policy check (a registry read on Windows) runs only for a PNG whose header is above the bound (isDownscaleCandidate): every other Read stops here.
+  // That test reads no pixels, so an interlaced, 16-bit or tRNS PNG above the bound still gets the check, and then no copy.
   if (!isDownscaleCandidate({ toolName, toolInput: { ...toolInput, file_path: original }, cwd })) return null;
   try {
     const settings = createRequire(import.meta.url)('./provider/lib/settings.cjs');

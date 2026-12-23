@@ -493,13 +493,28 @@ describe('organization policy sources', () => {
 
   // The kernel release of a Linux host that is not WSL, injected into the checks that must not see a WSL host.
   const LINUX_KERNEL = 'Linux version 6.12.0 (test kernel)';
-  // A reg.exe stand-in for the Windows checks: `answers` maps a key to the spawnSync-like result of its query, and a key that is not listed is not found
-  // (exit 1). Each call is recorded in `calls` with the file, the arguments and the options it got.
+  // A reg.exe stand-in for the Windows checks. `tree` maps a key, as the code names it, to its `subkeys` and its `values` (name to data, as text). A key that
+  // is not in the tree lists nothing when it is one of the two parents of the policy (HKLM\\SOFTWARE\\Policies, HKCU\\SOFTWARE), and is not found (exit 1)
+  // otherwise. `failing` maps a key to the spawnSync-like result its query gets instead. Each call is recorded in `calls` with the file, the arguments and the options.
+  const HKLM_PARENT = 'HKLM\\SOFTWARE\\Policies';
+  const HKCU_ROOT = 'HKCU\\SOFTWARE';
+  const HKCU_PARENT = 'HKCU\\SOFTWARE\\Policies';
   const HKLM_POLICY = 'HKLM\\SOFTWARE\\Policies\\ClaudeCode';
   const HKCU_POLICY = 'HKCU\\SOFTWARE\\Policies\\ClaudeCode';
-  const fakeReg = (answers, calls = []) => (file, args, options) => {
-    calls.push({ file, args, options });
-    return answers[args[1]] ?? { status: 1, signal: null };
+  const fakeReg = (tree = {}, calls = [], failing = {}) => {
+    const nodes = new Map(Object.entries({ [HKLM_PARENT]: {}, [HKCU_ROOT]: {}, ...tree }).map(([key, node]) => [key.toLowerCase(), node]));
+    const failures = new Map(Object.entries(failing).map(([key, result]) => [key.toLowerCase(), result]));
+    return (file, args, options) => {
+      calls.push({ file, args, options });
+      const key = args[1].toLowerCase();
+      if (failures.has(key)) return failures.get(key);
+      const node = nodes.get(key);
+      if (!node) return { status: 1, stdout: '', signal: null };
+      const full = args[1].replace(/^HKLM/i, 'HKEY_LOCAL_MACHINE').replace(/^HKCU/i, 'HKEY_CURRENT_USER');
+      const values = Object.entries(node.values ?? {}).map(([name, data]) => `    ${name}    REG_SZ    ${data}`);
+      const subkeys = (node.subkeys ?? []).map((name) => `${full}\\${name}`);
+      return { status: 0, stdout: ['', full, ...values, '', ...subkeys, ''].join('\r\n'), signal: null };
+    };
   };
 
   it('orgPolicyPresent: a source that exists makes the answer true, whatever it holds; each source counts on its own; an empty drop-in directory and other entries of the state directory do not', () => {
@@ -534,7 +549,7 @@ describe('organization policy sources', () => {
     expect(settings.orgPolicyPresent(join(root, 'config'), env, 'linux', LINUX_KERNEL)).toBe(true);
     const clean = { OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(tmp.dir, 'clean', 'managed-settings.json') };
     expect(settings.orgPolicyPresent('bad\0config', clean, 'linux', LINUX_KERNEL)).toBe(true);
-    expect(settings.orgPolicyPresent(join(root, 'config'), { ...clean, ProgramFiles: join(tmp.dir, 'clean', 'pf') }, 'win32', LINUX_KERNEL, fakeReg({}))).toBe(false);
+    expect(settings.orgPolicyPresent(join(root, 'config'), { ...clean, ProgramFiles: join(tmp.dir, 'clean', 'pf') }, 'win32', LINUX_KERNEL, fakeReg())).toBe(false);
   });
 
   it('orgPolicyPresent: a WSL host counts as present whatever it holds; WSL is WSLENV set or Microsoft in the kernel release', () => {
@@ -552,31 +567,71 @@ describe('organization policy sources', () => {
     expect(settings.orgPolicyPresent(config, { ...env, CLAUDE_CODE_MANAGED_SETTINGS_PATH: '  ' }, 'linux', LINUX_KERNEL)).toBe(false);
   });
 
-  it('orgPolicyPresent on Windows: the Settings value under HKLM or HKCU counts; a value not found (exit 1) is absent, and only that', () => {
+  it('orgPolicyPresent on Windows: the Settings value under HKLM or HKCU counts; a key or value that is not listed is absent', () => {
     const root = join(tmp.dir, 'win-keys');
     const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
     const config = join(root, 'config');
     expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({}))).toBe(false);
-    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_POLICY]: { status: 0, signal: null } }))).toBe(true);
-    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKCU_POLICY]: { status: 0, signal: null } }))).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCode'] }, [HKLM_POLICY]: { values: { Settings: '{}' } } }))).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKCU_ROOT]: { subkeys: ['Policies'] }, [HKCU_PARENT]: { subkeys: ['ClaudeCode'] }, [HKCU_POLICY]: { values: { Settings: '{}' } } }))).toBe(true);
   });
 
-  it('orgPolicyPresent on Windows asks the system reg.exe by its full path, without a shell, with a time limit and no window, for the Settings value of each key', () => {
+  it('orgPolicyPresent on Windows: names are compared without case; ClaudeCodeX and Settings2 do not match; an empty ClaudeCode key holds no policy', () => {
+    const root = join(tmp.dir, 'win-names');
+    const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    const config = join(root, 'config');
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['CLAUDECODE'] }, [HKLM_POLICY]: { values: { SETTINGS: '{}' } } }))).toBe(true);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCodeX'] }, 'HKLM\\SOFTWARE\\Policies\\ClaudeCodeX': { values: { Settings: '{}' } } }))).toBe(false);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCode'] }, [HKLM_POLICY]: { values: { Settings2: '{}' } } }))).toBe(false);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCode'] }, [HKLM_POLICY]: {} }))).toBe(false);
+    expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKCU_ROOT]: { subkeys: ['Policies'] }, [HKCU_PARENT]: { subkeys: ['ClaudeCodeX'] } }))).toBe(false);
+  });
+
+  it('orgPolicyPresent on Windows: WSLENV set by Windows Terminal does not make a Windows host a WSL host, so an empty registry and no files is no policy', () => {
+    const root = join(tmp.dir, 'win-wt');
+    const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    expect(settings.orgPolicyPresent(join(root, 'config'), { ...env, WSLENV: 'WT_SESSION:WT_PROFILE_ID:' }, 'win32', LINUX_KERNEL, fakeReg())).toBe(false);
+  });
+
+  it('orgPolicyPresent on Windows reads at most five times, each with the time limit, so a check takes at most five seconds', () => {
+    const root = join(tmp.dir, 'win-budget');
+    const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
+    const calls = [];
+    const tree = {
+      [HKLM_PARENT]: { subkeys: ['ClaudeCode'] },
+      [HKLM_POLICY]: {},
+      [HKCU_ROOT]: { subkeys: ['Policies'] },
+      [HKCU_PARENT]: { subkeys: ['ClaudeCode'] },
+      [HKCU_POLICY]: {},
+    };
+    expect(settings.orgPolicyPresent(join(root, 'config'), env, 'win32', LINUX_KERNEL, fakeReg(tree, calls))).toBe(false);
+    expect(calls.length).toBe(5);
+    expect(calls.reduce((sum, c) => sum + c.options.timeout, 0)).toBeLessThanOrEqual(5000);
+  });
+
+  it('the managed settings file of Windows is under ProgramW6432 (the 64-bit Program Files) first, then ProgramFiles', () => {
+    const config = join(tmp.dir, 'pf-config');
+    expect(settings.orgPolicyPaths(config, { ProgramW6432: join('D:', 'pf64'), ProgramFiles: join('D:', 'pf86') }, 'win32')).toContain(join('D:', 'pf64', 'ClaudeCode', 'managed-settings.json'));
+    expect(settings.orgPolicyPaths(config, { ProgramFiles: join('D:', 'pf86') }, 'win32')).toContain(join('D:', 'pf86', 'ClaudeCode', 'managed-settings.json'));
+  });
+
+  it('orgPolicyPresent on Windows asks the system reg.exe by its full path, without a shell, with a time limit and no window; the HKLM parent first, then HKCU', () => {
     const root = join(tmp.dir, 'win-call');
     const env = { SystemRoot: 'D:\\Windows', ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
     const calls = [];
     expect(settings.orgPolicyPresent(join(root, 'config'), env, 'win32', LINUX_KERNEL, fakeReg({}, calls))).toBe(false);
     expect(calls.map((c) => c.file)).toEqual(['D:\\Windows\\System32\\reg.exe', 'D:\\Windows\\System32\\reg.exe']);
-    expect(calls.map((c) => c.args)).toEqual([['query', HKLM_POLICY, '/v', 'Settings'], ['query', HKCU_POLICY, '/v', 'Settings']]);
+    expect(calls.map((c) => c.args)).toEqual([['query', HKLM_PARENT], ['query', HKCU_ROOT]]);
     for (const { options } of calls) {
       expect(options.windowsHide).toBe(true);
       expect(options.shell).toBeFalsy();
       expect(options.timeout).toBeGreaterThan(0);
-      expect(options.timeout).toBeLessThanOrEqual(2000);
+      expect(options.timeout).toBeLessThanOrEqual(1000);
+      expect(options.stdio[1]).toBe('pipe');
     }
   });
 
-  it('orgPolicyPresent on Windows: a spawn error, a time limit, a signal, another exit code or a throw is unknown, and unknown counts as present', () => {
+  it('orgPolicyPresent on Windows: a read that does not succeed is unknown, and unknown counts as present', () => {
     const root = join(tmp.dir, 'win-unknown');
     const env = { ProgramFiles: join(root, 'pf'), OMC_PROVIDER_MANAGED_SETTINGS_FILE: join(root, 'managed-settings.json') };
     const config = join(root, 'config');
@@ -586,10 +641,13 @@ describe('organization policy sources', () => {
       signal: { status: null, signal: 'SIGKILL' },
       'exit code 5': { status: 5, signal: null },
       'exit code 2': { status: 2, signal: null },
+      'exit code 1 (access denied reads the same)': { status: 1, stdout: '', signal: null },
+      'a listing that does not name the key': { status: 0, stdout: 'ERROR: unexpected output\r\n', signal: null },
     };
     for (const [name, result] of Object.entries(unknown)) {
-      expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_POLICY]: result })), `HKLM ${name}`).toBe(true);
-      expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKCU_POLICY]: result })), `HKCU ${name}`).toBe(true);
+      expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({}, [], { [HKLM_PARENT]: result })), `HKLM parent: ${name}`).toBe(true);
+      expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({}, [], { [HKCU_ROOT]: result })), `HKCU root: ${name}`).toBe(true);
+      expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({ [HKLM_PARENT]: { subkeys: ['ClaudeCode'] } }, [], { [HKLM_POLICY]: result })), `HKLM value: ${name}`).toBe(true);
     }
     expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, () => { throw new Error('boom'); })).toBe(true);
   });
@@ -611,12 +669,12 @@ describe('organization policy sources', () => {
     expect(settings.orgPolicyPresent(config, env, 'win32', LINUX_KERNEL, fakeReg({}))).toBe(true);
   });
 
-  it.runIf(process.platform === 'win32')('the real reg.exe: an existing value reads present, a missing key reads absent by exit code 1, and the time of each query is printed', () => {
-    const missing = `HKCU\\SOFTWARE\\Policies\\OmcNoSuchKey-${process.pid}-${Date.now()}\\ClaudeCode`;
+  it.runIf(process.platform === 'win32')('the real reg.exe: an existing value reads present, a name that a listed key does not hold reads absent, and the time of each query is printed', () => {
+    const missing = `OmcNoSuchKey-${process.pid}-${Date.now()}`;
     const t0 = performance.now();
     const present = settings.registryValueState('HKLM\\SOFTWARE\\Microsoft\\Cryptography', 'MachineGuid');
     const t1 = performance.now();
-    const absent = settings.registryValueState(missing, 'Settings');
+    const absent = settings.registrySubkeyState('HKCU\\SOFTWARE', missing);
     const t2 = performance.now();
     console.info(`reg.exe query, existing value: ${(t1 - t0).toFixed(1)} ms; query of a missing key: ${(t2 - t1).toFixed(1)} ms`);
     expect(present).toBe('present');

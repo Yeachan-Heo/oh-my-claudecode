@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { crc32, decodePng, downscaledReadInput, encodePng, imageMaxPx, pngSize, resizeRgba } from '../../scripts/lib/png-resize.mjs';
+import { crc32, decodePng, downscaledReadInput, encodePng, imageMaxPx, isDownscaleCandidate, pngSize, resizeRgba } from '../../scripts/lib/png-resize.mjs';
 
 const HOOK_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 // The hook makes no copy where orgPolicyPresent sees an organization policy source: a WSL host, a system managed settings file, a Windows managed settings
@@ -617,5 +617,40 @@ describe('downscaledReadInput on files that are not read', () => {
     const source = join(dir, 'wide-trns.png');
     writeFileSync(source, pngFrom(800, 2, 2, Buffer.alloc(2 * (800 * 3 + 1)), [chunk('tRNS', Buffer.from([0, 1, 0, 2, 0, 3]))]));
     expect(downscale(source)).toBeNull();
+  });
+});
+
+describe('isDownscaleCandidate (the header test that runs before the organization policy check)', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'omc-png-candidate-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const candidate = (file_path: string, extra: Record<string, unknown> = {}, env: Record<string, string | undefined> = { OMC_IMAGE_DOWNSCALE: '1' }) =>
+    isDownscaleCandidate({ toolName: 'Read', toolInput: { file_path, ...extra }, cwd: dir, env });
+
+  it('is true for a PNG whose longer side is above the bound', () => {
+    const wide = join(dir, 'wide.png');
+    writeFileSync(wide, encodePng(solid(2400, 1600, [30, 60, 90, 255])));
+    expect(candidate(wide)).toBe(true);
+  });
+
+  it('is false for a JPEG, for a PNG at or within the bound, for a targeted read, and with the switch off', () => {
+    const jpeg = join(dir, 'photo.jpg');
+    writeFileSync(jpeg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0xff, 0xd9]));
+    expect(candidate(jpeg)).toBe(false);
+    const small = join(dir, 'small.png');
+    writeFileSync(small, encodePng(solid(600, 400, [30, 60, 90, 255])));
+    expect(candidate(small)).toBe(false);
+    const atBound = join(dir, 'at-bound.png');
+    writeFileSync(atBound, encodePng(solid(768, 100, [30, 60, 90, 255])));
+    expect(candidate(atBound)).toBe(false);
+    const wide = join(dir, 'wide-offset.png');
+    writeFileSync(wide, encodePng(solid(2400, 1600, [30, 60, 90, 255])));
+    expect(candidate(wide, { offset: 1 })).toBe(false);
+    expect(candidate(wide, {}, {})).toBe(false);
   });
 });

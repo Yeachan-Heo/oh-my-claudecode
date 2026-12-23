@@ -591,7 +591,7 @@ function settingsReadRules(file, label) {
 // The documented managed settings file of a platform: the path the host names per system (the file applies above every other level).
 function systemManagedSettingsFile(env = process.env, platform = process.platform) {
   if (platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
-  if (platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
+  if (platform === 'win32') return join(env.ProgramW6432 || env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
   return '/etc/claude-code/managed-settings.json';
 }
 // The managed settings file whose Read rules are read. A test or an installation passes its own path through OMC_PROVIDER_MANAGED_SETTINGS_FILE,
@@ -656,36 +656,72 @@ function wslHost(env, procVersion) {
 function readProcVersion() {
   try { return readFileSync('/proc/version', 'utf8'); } catch { return ''; }
 }
-// The registry keys of the Windows policy, HKLM first (managed-settings: "Windows HKLM registry" and "Windows HKCU registry"). The policy is the JSON text
-// in the `Settings` value of each key.
-const REGISTRY_POLICY_KEYS = ['HKLM\\SOFTWARE\\Policies\\ClaudeCode', 'HKCU\\SOFTWARE\\Policies\\ClaudeCode'];
+// The Windows policy is the JSON text of the `Settings` value under HKLM\SOFTWARE\Policies\ClaudeCode, then under the same key in HKCU (managed-settings:
+// "Windows HKLM registry" and "Windows HKCU registry"). A reg.exe read gives an exit code and a listing. Microsoft documents only 0 (success) and 1 (failure,
+// access denied included), so the exit code alone proves nothing: a subkey or a value counts as absent only when a read with exit code 0 lists its parent
+// without it. Every other result is 'unknown', and unknown counts as present. Names of keys and values and the REG_ type names are not translated, so the
+// listing is read by name, never by its messages. Each read has the time limit REG_TIMEOUT_MS; a check makes at most five reads (HKLM 2, HKCU 3).
 const REG_TIMEOUT_MS = 1000;
-// The state of one registry value, from the exit code of reg.exe alone (its messages depend on the language of the system): 0 when the value exists,
-// 1 when the key or the value is not found. A spawn error, a timeout, a signal or any other exit code is 'unknown'. `runner` takes the arguments of
-// spawnSync; the default is spawnSync, the tests pass their own.
-function registryValueState(key, valueName, env = process.env, runner = spawnSync) {
+// One reg.exe `query` of a key without /v, which lists its subkeys and values: the listing as lines, or null when the read did not succeed (a spawn error,
+// the time limit, a signal, an exit code other than 0, or a listing whose first line does not name the key). `runner` takes the arguments of spawnSync;
+// the default is spawnSync, the tests pass their own.
+function regListing(key, env, runner) {
   // The full path under the system root: a bare name would also be searched for in the working directory on Windows. No shell, no window.
   const exe = win32Path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
+  let result;
   try {
-    const result = runner(exe, ['query', key, '/v', valueName], { stdio: 'ignore', timeout: REG_TIMEOUT_MS, windowsHide: true });
-    if (result.error || result.signal) return 'unknown';
-    if (result.status === 0) return 'present';
-    if (result.status === 1) return 'absent';
-    return 'unknown';
+    result = runner(exe, ['query', key], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: REG_TIMEOUT_MS, windowsHide: true });
   } catch {
-    return 'unknown';
+    return null;
   }
+  if (!result || result.error || result.signal || result.status !== 0 || typeof result.stdout !== 'string') return null;
+  const lines = result.stdout.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line !== '');
+  const name = key.slice(key.lastIndexOf('\\') + 1).toLowerCase();
+  // The first line is the key itself as reg.exe names it (the hive may be spelled differently from the one asked for).
+  if (!lines.length || !lines[0].toLowerCase().endsWith(`\\${name}`)) return null;
+  return lines;
 }
-// Whether the Windows registry holds a policy: only 'absent' for both keys says no. Any other state for one key counts as present.
+// Whether `key` lists a subkey `name`: 'present' or 'absent' when the key reads, else 'unknown'. Subkeys are listed unindented, with their full path.
+function registrySubkeyState(key, name, env = process.env, runner = spawnSync) {
+  const lines = regListing(key, env, runner);
+  if (!lines) return 'unknown';
+  const child = `${lines[0].toLowerCase()}\\${name.toLowerCase()}`;
+  return lines.some((line) => line.toLowerCase() === child) ? 'present' : 'absent';
+}
+// Whether `key` holds a value `valueName`: 'present' or 'absent' when the key reads, else 'unknown'. Values are listed indented: `    name    REG_TYPE    data`.
+function registryValueState(key, valueName, env = process.env, runner = spawnSync) {
+  const lines = regListing(key, env, runner);
+  if (!lines) return 'unknown';
+  const wanted = valueName.toLowerCase();
+  const found = lines.some((line) => {
+    const match = /^\s+(.+?)\s+REG_[A-Z0-9_]+(\s|$)/.exec(line);
+    return match !== null && match[1].toLowerCase() === wanted;
+  });
+  return found ? 'present' : 'absent';
+}
+// The state of the policy under one hive. HKLM\SOFTWARE\Policies must read and list no ClaudeCode key. HKCU\SOFTWARE\Policies may not exist, so its name
+// is read from HKCU\SOFTWARE one level up, which must read too. A listed ClaudeCode key is read for its Settings value.
+function hivePolicyState(hive, env, runner) {
+  if (hive === 'HKCU') {
+    const policies = registrySubkeyState(`${hive}\\SOFTWARE`, 'Policies', env, runner);
+    if (policies !== 'present') return policies;
+  }
+  const parent = `${hive}\\SOFTWARE\\Policies`;
+  const claude = registrySubkeyState(parent, 'ClaudeCode', env, runner);
+  if (claude !== 'present') return claude;
+  return registryValueState(`${parent}\\ClaudeCode`, 'Settings', env, runner);
+}
+// Whether the Windows registry holds a policy: HKLM, then HKCU; only 'absent' from both says no. Any other state counts as present and stops the reads.
 function registryPolicyPresent(env, runner) {
-  return !REGISTRY_POLICY_KEYS.every((key) => registryValueState(key, 'Settings', env, runner) === 'absent');
+  return ['HKLM', 'HKCU'].some((hive) => hivePolicyState(hive, env, runner) !== 'absent');
 }
 // A WSL host counts as present whatever its files hold: the Windows policy chain applies there when wslInheritsWindowsSettings is set, and the docs do not
 // say how WSL reaches the Windows side, so that side is not checked from here. A host that names its policy folder through CLAUDE_CODE_MANAGED_SETTINGS_PATH
 // counts too (the folder is not read here). A Windows host is checked in its registry and then in its files like every other host. Nothing is kept between
 // calls: a policy added during a session is seen by the next call.
 function orgPolicyPresent(configDir, env = process.env, platform = process.platform, procVersion = readProcVersion(), runner = spawnSync) {
-  if (wslHost(env, procVersion)) return true;
+  // A Windows host is judged by its registry, not by WSLENV: Windows Terminal sets WSLENV in native Windows processes too.
+  if (platform !== 'win32' && wslHost(env, procVersion)) return true;
   const policyFolder = env.CLAUDE_CODE_MANAGED_SETTINGS_PATH;
   if (typeof policyFolder === 'string' && policyFolder.trim()) return true;
   if (platform === 'win32' && registryPolicyPresent(env, runner)) return true;
@@ -858,6 +894,7 @@ module.exports = {
   managedSettingsFiles,
   orgPolicyPaths,
   orgPolicyPresent,
+  registrySubkeyState,
   registryValueState,
   addProjectRestrictions,
   anchorProjectRules,
