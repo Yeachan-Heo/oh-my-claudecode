@@ -760,6 +760,7 @@ function startXPolling(x: XReplyConfig, agentCredentials: Record<string, string>
         apiBase: "https://api.x.com",
         botUserId: x.botUserId,
         accessToken: x.accessToken,
+        refresh: x.refresh,
         allowFrom: x.allowFrom,
         dailyReadLimit: x.dailyReadLimit,
         guests: x.guests,
