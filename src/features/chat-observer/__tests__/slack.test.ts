@@ -565,6 +565,13 @@ describe('Slack threads', () => {
     const source = new SlackSource({
       token: BOT_TOKEN, channels: [{ id: 'C1', name: 'general' }, { id: 'C2', name: 'random' }], windowStart: 1_734_510_000_000, pollMs: 1, progress: {}, saveProgress: () => undefined, fetch, log: () => undefined,
     });
+    // The events reach the observer with the history flag only for the channel that comes back after the history read.
+    const flags = new Set<string>();
+    const accept = observer.accept.bind(observer);
+    observer.accept = (event, now, run) => {
+      flags.add(`${event.chatId}:${event.history === true}`);
+      accept(event, now, run);
+    };
     const run = runSource(source, observer, { replay: true, tickMs: 5 });
     try {
       // The late threads are handed over while the run continues: the queue limit of 20 live windows does not apply.
@@ -577,6 +584,7 @@ describe('Slack threads', () => {
     }
     // Channel A's message is live: its window is handed over by the stop, not by the history read.
     expect(handled.filter(window => window.chatId === 'C1').flatMap(window => window.lines.map(line => line.text))).toEqual(['Live in A']);
+    expect(flags).toEqual(new Set(['C1:false', 'C2:true']));
   });
 
   it('calls onCaughtUp once a channel that keeps failing has failed three polls in a row, so a quiet channel is handed over before the stop', async () => {
