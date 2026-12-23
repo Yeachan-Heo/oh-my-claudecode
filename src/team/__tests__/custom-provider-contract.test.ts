@@ -124,15 +124,6 @@ describe('custom provider contract', () => {
     expect(getPromptModeArgs(mycli, 'go')).toEqual([]);
   });
 
-  it('reads the last assistant message when the entry declares jsonl-last-message output', () => {
-    register({ mycli: { binary: 'mycli', outputFormat: 'jsonl-last-message' } });
-    const raw = [
-      JSON.stringify({ type: 'message', role: 'assistant', content: 'first' }),
-      JSON.stringify({ type: 'message', role: 'assistant', content: 'last' }),
-    ].join('\n');
-    expect(parseCliOutput(mycli, raw)).toBe('last');
-  });
-
   it('keeps plain output trimmed when the entry does not declare a format', () => {
     register({ mycli: { binary: 'mycli' } });
     expect(parseCliOutput(mycli, '  done \n')).toBe('done');

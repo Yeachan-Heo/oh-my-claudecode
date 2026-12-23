@@ -1423,7 +1423,7 @@ Set `OMC_TEAM_CUSTOM_PROVIDERS=1` to enable `team.customProviders` (default off;
 ```jsonc
 "team": {
   "customProviders": {
-    "mycli": { "binary": "mycli", "launchArgs": ["--yes"], "modelFlag": "--model", "outputFormat": "text" }
+    "mycli": { "binary": "mycli", "launchArgs": ["--yes"], "modelFlag": "--model" }
   },
   "roleRouting": { "executor": { "provider": "mycli" } }
 }
@@ -1431,7 +1431,6 @@ Set `OMC_TEAM_CUSTOM_PROVIDERS=1` to enable `team.customProviders` (default off;
 
 - `binary` (required): a bare executable name resolved on PATH. A binary that resolves into a temporary directory of the untrusted-location list is refused.
 - `installInstructions`, `launchArgs`, `modelFlag`, `effortFlag`, `promptModeFlag`, `supportsPromptMode`: how to start the CLI. A flag is one option such as `-p` or `--model`.
-- `outputFormat`: `text` (default) or `jsonl-last-message` (the last assistant message of JSON lines).
 - Names match `^[a-z][a-z0-9-]{0,30}$` and may not collide with a built-in provider.
 - A worker launch records the hash of its entry. Changing the entry makes a resume fail with `provider_config_changed`.
 - Only the user config may define `team.customProviders`. With the switch on, a project `.claude/omc.jsonc` that sets it makes `loadConfig` throw, as it does for `team.accounts`, because the project file comes from the repository and an entry names an executable that workers run. With the switch off the project section is ignored like the user one, with the same warning.
