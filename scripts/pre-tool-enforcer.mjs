@@ -51,6 +51,7 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { writeDeckEntry } from './lib/deck-events.mjs';
 import { isGuardedWrite, isTddSkill, isTddWriteCall, readTddState, recordTddFields, tddProjectRoot, tddWriteTargets, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
 import { evaluateEffectGuard } from './lib/effect-guard.mjs';
@@ -4351,6 +4352,24 @@ async function main() {
         }
       } catch {
         // Notification not available, skip
+      }
+    }
+
+    // Stream Deck entry: the question waits for the operator (written only while deck.enabled is on).
+    if (toolName === 'AskUserQuestion') {
+      try {
+        const questions = (data.toolInput || data.tool_input || {}).questions || [];
+        writeDeckEntry({
+          sessionId: data.session_id || data.sessionId || '',
+          kind: 'question',
+          toolName,
+          toolUseId: data.tool_use_id || data.toolUseId || null,
+          // One line per question: the operator's screen shows the first question first, and the reply matches its first line.
+          question: questions.map(q => q?.question || '').filter(Boolean).join('\n'),
+          env: process.env,
+        });
+      } catch {
+        // The entry is advisory: the question proceeds either way.
       }
     }
 
