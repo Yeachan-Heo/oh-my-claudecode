@@ -149,6 +149,19 @@ describe("loadConfig() — named model profiles", () => {
     process.env.CLAUDE_MODEL = "claude-sonnet-5";
     expect(getAgentDefinitions({ config: loadConfig(tempDir) }).executor.model).toBe("claude-sonnet-5");
   });
+
+  it("drops the inherited CLI account when the profile moves the role to another provider", () => {
+    writeUser(JSON.stringify({
+      team: {
+        accounts: [{ id: "second", type: "cli", key: { dir: join(tempDir, "codex-home") } }],
+        roleRouting: { critic: { provider: "codex", account: "second" } },
+      },
+      modelProfiles: { eco: { team: { roleRouting: { critic: { provider: "claude" } } } } },
+    }));
+    process.env.OMC_MODEL_PROFILE = "eco";
+
+    expect(loadConfig(tempDir).team?.roleRouting?.critic).toEqual({ provider: "claude" });
+  });
 });
 
 describe("model profiles: loadConfig() and the agent model hook agree", () => {
