@@ -661,11 +661,19 @@ export function routeInbound(
   return true;
 }
 
+/** A match whose route's session has a pane: the only kind of match a message is accepted into. */
+type PanedMatch = RouteMatch & { paneId: string };
+
+function hasPane(match: RouteMatch): match is PanedMatch {
+  return match.paneId !== null;
+}
+
 /**
- * The disposition of a message accepted into a route. Only a session route names its session: the latest registry entry
- * of a pane may belong to an earlier session in that pane, so a pane route leaves its waiting entry to match by pane.
+ * The disposition of a message accepted into a route with a pane. Only a session route names its session: the latest
+ * registry entry of a pane may belong to an earlier session in that pane, so a pane route leaves its waiting entry
+ * to match by pane.
  */
-export function routeDisposition(match: RouteMatch): InboundDisposition {
+export function routeDisposition(match: PanedMatch): InboundDisposition {
   return { accepted: true, sessionId: match.route.target.session, paneId: match.paneId };
 }
 
@@ -770,15 +778,19 @@ async function actOnAdapterDecision(
     case "none":
       log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
       break;
-    case "route":
+    case "route": {
+      const { match } = decision;
       if (!routeInbound(message, config, null)) {
-        log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
+        log(`WARN: ${message.platform} route ${match.key} was not queued`);
         outcome = "failed";
         break;
       }
+      // routeInbound logs a route without a pane and queues nothing: that message is dropped, so it is not accepted.
+      if (!hasPane(match)) break;
       // A message the activation keeps as context is queued but not accepted: no waiting entry is made for it.
-      if (chatRouting().activation.injects(decision.match, message)) disposition = routeDisposition(decision.match);
+      if (chatRouting().activation.injects(match, message)) disposition = routeDisposition(match);
       break;
+    }
     case "reply": {
       const { mapping } = decision;
       if (mapping.approvalRef) {

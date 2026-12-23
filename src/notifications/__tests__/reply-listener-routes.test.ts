@@ -86,7 +86,7 @@ describe("routeDisposition: a message accepted into a route names its pane, and 
     else process.env.OMC_TEST_REGISTRY_DIR = previousRegistryDir;
   });
 
-  const match = (target: { session?: string; pane?: string }, paneId: string): RouteMatch => ({
+  const match = (target: { session?: string; pane?: string }, paneId: string): RouteMatch & { paneId: string } => ({
     route: {
       platform: "telegram",
       chat: "123",
