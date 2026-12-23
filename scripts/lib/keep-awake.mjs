@@ -20,8 +20,9 @@ const FAILED_FILE = 'failed.json';
 const RESERVED_NAMES = new Set(['holder', 'unavailable', 'failed']);
 const SAFETY_MARGIN_SEC = 60;
 const DEFAULT_POLL_MS = 5000;
-// The WSL inhibitor ends after this many polls without a line from the holder; see inhibitorCommand.
+// The WSL inhibitor ends after this many polls without a line from the holder, and never sooner than WSL_MIN_SILENCE_MS; see inhibitorCommand.
 const WSL_SILENCE_POLLS = 6;
+const WSL_MIN_SILENCE_MS = 30000;
 // The longest wait of the WSL inhibitor for a line, in ms: Task.Wait takes an Int32 in Windows PowerShell.
 const WSL_SILENCE_MAX_MS = 2147483647;
 // A holder record refreshed within this many polls is alive without a probe (see holderFresh).
@@ -87,23 +88,26 @@ export function inhibitorStdio(platform) {
 /**
  * The argv that holds a sleep inhibitor until the process with `holderPid` ends. On 'wsl' the Linux pid means nothing to Windows, so the
  * script reads one line per holder poll (`pollMs`) from its stdin instead. It ends at the end of stdin, which the holder closes when it
- * ends or is killed, and also when no line comes for WSL_SILENCE_POLLS polls, so a holder that stops polling without ending does not keep
- * the host awake for ever.
+ * ends or is killed, and also when no line comes for the longer of WSL_SILENCE_POLLS polls and `minSilenceMs` (WSL_MIN_SILENCE_MS by
+ * default), so a holder that stops polling without ending does not keep the host awake for ever. `minSilenceMs` exists so a test can
+ * shorten the wait; the holder never passes it.
  */
-export function inhibitorCommand(platform, holderPid, pollMs = DEFAULT_POLL_MS) {
+export function inhibitorCommand(platform, holderPid, pollMs = DEFAULT_POLL_MS, minSilenceMs = WSL_MIN_SILENCE_MS) {
   if (platform === 'darwin') return ['caffeinate', '-i', '-w', String(holderPid)];
   if (platform === 'wsl') {
-    const silenceMs = Math.min(WSL_SILENCE_POLLS * pollMs, WSL_SILENCE_MAX_MS);
+    const silenceMs = Math.min(Math.max(minSilenceMs, WSL_SILENCE_POLLS * pollMs), WSL_SILENCE_MAX_MS);
     const script = [
       "$ErrorActionPreference = 'Stop'",
       `$t = Add-Type -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);' -Name Power -Namespace OmcKeepAwake -PassThru`,
       `if ($t::SetThreadExecutionState([uint32]2147483649) -eq 0) { exit 1 }`,
-      '$in = [Console]::In',
+      // A StreamReader on the raw stdin: Console.In is a synchronized reader whose ReadLineAsync reads synchronously, so Wait never waits.
+      '$in = New-Object System.IO.StreamReader([Console]::OpenStandardInput())',
       '$line = $in.ReadLineAsync()',
       `while ($line.Wait(${silenceMs})) {`,
       '  if ($null -eq $line.Result) { break }',
       '  $line = $in.ReadLineAsync()',
       '}',
+      'exit 0',
     ].join('\n');
     // -EncodedCommand keeps the quotes of the script out of the argv that WSL interop passes to Windows.
     return ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];

@@ -1,5 +1,6 @@
 // The WSL path of scripts/lib/keep-awake.mjs: the holder runs powershell.exe through WSL interop, so the Windows host stays awake. The
-// inhibitor reads one line per holder poll on its stdin, and ends at the end of stdin or after a silence of several polls. The process
+// inhibitor reads one line per holder poll on its stdin, and ends at the end of stdin or after a silence of six polls or 30 s, whichever is
+// longer. The process
 // tests put a fake `powershell.exe` on PATH, a shell script that records its argv and pid, copies its stdin into a file and records any
 // signal it gets, so nothing touches the real power state; they run on Linux only. The tests that run the real script run on Windows only.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -172,20 +173,29 @@ describe('keep-awake on WSL: platform, command and stdio', () => {
     // The bare hex literal is Int32 in Windows PowerShell and does not convert to the uint parameter.
     expect(script).not.toMatch(/0x[0-9a-f]/i);
     // The script reads one line per poll and ends at the end of stdin, or when the wait for a line times out.
+    // Its own StreamReader: [Console]::In reads synchronously, so Wait on its ReadLineAsync would never wait.
+    expect(script).toContain('$in = New-Object System.IO.StreamReader([Console]::OpenStandardInput())');
+    expect(script).not.toContain('[Console]::In');
     expect(script).toContain('$line = $in.ReadLineAsync()');
     expect(script).toContain('if ($null -eq $line.Result) { break }');
+    expect(script).toMatch(/\bexit 0$/);
     expect(script).not.toContain('ReadToEnd');
     expect(script).not.toContain('Wait-Process');
     expect(script).not.toContain('4242');
   });
 
-  it('waits for a line for six polls at most, and keeps the wait within an Int32', () => {
-    const scriptOf = (pollMs?: number): string => {
-      const argv = inhibitorCommand('wsl', 4242, pollMs) ?? [];
+  it('waits for a line for six polls, but never less than 30 s, and keeps the wait within an Int32', () => {
+    const scriptOf = (pollMs?: number, minSilenceMs?: number): string => {
+      const argv = inhibitorCommand('wsl', 4242, pollMs, minSilenceMs) ?? [];
       return Buffer.from(argv[4], 'base64').toString('utf16le');
     };
-    expect(scriptOf(100)).toContain('$line.Wait(600)');
+    // Six 100 ms polls are 600 ms, so the 30 s floor applies.
+    expect(scriptOf(100)).toContain('$line.Wait(30000)');
     expect(scriptOf()).toContain('$line.Wait(30000)');
+    // Six 10 s polls are 60 s, which is longer than the floor.
+    expect(scriptOf(10_000)).toContain('$line.Wait(60000)');
+    // The floor is a parameter, so a test can shorten it.
+    expect(scriptOf(100, 1000)).toContain('$line.Wait(1000)');
     expect(scriptOf(2_000_000_000)).toContain('$line.Wait(2147483647)');
   });
 
@@ -233,8 +243,27 @@ describe.skipIf(!LINUX)('keep-awake on WSL with a fake powershell.exe (Linux)', 
     expect(touchLease('s1', 900, wslEnv())).toBeNull();
     expect(await until(() => spawnedPids(join(base, 'ps-spawns.txt')).length === 1, 5000)).toBe(true);
     const holder = holderPid();
+    const released = Date.now();
     releaseLease('s1');
     expect(await until(() => existsSync(join(base, 'ps-signals.txt')), 15_000)).toBe(true);
+    // The holder first closes stdin and waits WSL_EXIT_WAIT_MS (5 s) for the exit, so the kill comes 5 s after the lease ended, not at once.
+    expect(Date.now() - released).toBeGreaterThanOrEqual(4500);
+    expect(await until(() => !alive(holder), 15_000)).toBe(true);
+  }, 30_000);
+
+  it('keeps the holder running when the inhibitor has closed its stdin: each write to the closed pipe fails with EPIPE, which is ignored', async () => {
+    // The fake closes its stdin (fd 0) and lives on, so every line the holder writes meets a closed pipe. Its trap ends it on SIGTERM.
+    fakePowershell(['echo $$ >> "' + join(base, 'ps-spawns.txt') + '"', 'exec 0<&-', 'while :; do sleep 0.1; done'], 'exit 0');
+    expect(touchLease('s1', 900, wslEnv())).toBeNull();
+    expect(await until(() => spawnedPids(join(base, 'ps-spawns.txt')).length === 1, 5000)).toBe(true);
+    const holder = holderPid();
+    const inhibitor = spawnedPids(join(base, 'ps-spawns.txt'))[0];
+    // Twenty 100 ms polls after the inhibitor closed its stdin.
+    await sleep(2000);
+    expect(alive(holder)).toBe(true);
+    expect(alive(inhibitor)).toBe(true);
+    expect(existsSync(join(leaseDir(), 'failed.json'))).toBe(false);
+    releaseLease('s1');
     expect(await until(() => !alive(holder), 15_000)).toBe(true);
   }, 30_000);
 
@@ -302,7 +331,7 @@ describe.skipIf(!LINUX)('keep-awake on WSL with a fake powershell.exe (Linux)', 
 
 describe.skipIf(!WINDOWS)('keep-awake on WSL with the real Windows PowerShell (win32)', () => {
   it('stays up while lines keep coming on stdin, then exits 0 at the end of stdin', async () => {
-    // 500 ms polls: the script waits 3 s for each line, and the lines come every 500 ms.
+    // 500 ms polls: the script waits 30 s (the floor) for each line, and the lines come every 500 ms.
     const argv = inhibitorCommand('wsl', 0, 500) ?? [];
     const child = spawn(argv[0], argv.slice(1), { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
     let stderr = '';
@@ -319,9 +348,10 @@ describe.skipIf(!WINDOWS)('keep-awake on WSL with the real Windows PowerShell (w
     expect(await exited, stderr).toBe(0);
   }, 60_000);
 
-  it('exits 0 on its own once no line comes for six polls, with its stdin still open', async () => {
-    // 300 ms polls: the script gives up on a line after 1.8 s of silence. Its stdin is never closed by this test.
-    const argv = inhibitorCommand('wsl', 0, 300) ?? [];
+  it('exits 0 on its own once no line comes for its silence limit, with its stdin still open', async () => {
+    // 300 ms polls and a 1 s floor: the limit is six polls, 1.8 s, and the script gives up on a line after that. The floor is
+    // passed so the test does not wait the 30 s of the real limit. Its stdin is never closed by this test.
+    const argv = inhibitorCommand('wsl', 0, 300, 1000) ?? [];
     const child = spawn(argv[0], argv.slice(1), { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
     let stderr = '';
     child.stderr?.on('data', (chunk) => {
