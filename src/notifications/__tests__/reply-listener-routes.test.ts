@@ -6,7 +6,6 @@ import { request as httpsRequest } from "https";
 import type { EventEmitter } from "events";
 import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import { ingressQueuePath } from "../channel-state.js";
-import { registerMessage } from "../session-registry.js";
 import {
   createMinimalDaemonEnv,
   deliverRoutedMessages,
