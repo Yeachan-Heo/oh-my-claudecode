@@ -135,6 +135,22 @@ describe('installer MCP config ownership (issue #1802)', () => {
     });
     expect(settings).not.toHaveProperty('mcpServers');
 
+    // settings.json.bak keeps the bytes settings.json had before, so the legacy mcpServers that moved out stay recoverable.
+    expect(JSON.parse(readFileSync(`${settingsPath}.bak`, 'utf-8'))).toEqual({
+      theme: 'dark',
+      statusLine: {
+        type: 'command',
+        command: 'node hud.mjs',
+      },
+      mcpServers: {
+        gitnexus: {
+          command: 'gitnexus',
+          args: ['mcp'],
+          timeout: 15,
+        },
+      },
+    });
+
     // This test's subject is MCP config ownership, not hooks, so we only assert
     // that the installer's first-install hook merge (mergeHookGroups) populated
     // every event with its OMC hook script rather than pinning exact command
