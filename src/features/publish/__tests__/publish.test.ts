@@ -1184,13 +1184,24 @@ describe('T8 code after a label quote stays, and a masked value runs to its clos
     const result = await publishSession({
       projectRoot: root,
       sessionId: 'abc',
-      targets: [textTarget(["Here's the command: mysql --password 'correct horse battery'", "Don't share it: token: 'correct horse battery'"])],
+      targets: [
+        textTarget([
+          "Here's the command: mysql --password 'correct horse battery'",
+          "Don't share it: token: 'fakeline one\nZmyslone88'",
+          "the users' command: mysql --password 'correct horse battery'",
+        ]),
+      ],
       confirm: true,
       env: CLOUD_ENV,
       fetchFn,
     });
     expect(result.exitCode).toBe(0);
-    expect((await pageTexts(calls)).join('\n')).not.toContain('horse battery');
+    const page = (await pageTexts(calls)).join('\n');
+    // The "Don't" message holds a quoted value that closes on the next line, which only the parity rule masks. The "users'" message
+    // holds an apostrophe after a word and before a space, which counts as a quote, so the quote count of its line is odd and only the
+    // flag rule (which opens a value whatever the count) masks the flag value.
+    expect(page).not.toContain('horse battery');
+    expect(page).not.toContain('Zmyslone88');
   });
 
   it('masks the whole of two overlapping quoted values up to the later closing quote', async () => {
