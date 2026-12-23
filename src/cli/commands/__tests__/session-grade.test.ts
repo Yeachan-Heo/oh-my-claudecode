@@ -403,19 +403,12 @@ describe('omc session grade', () => {
       assistantContent(T2, [text('done')]),
     ]);
     ageFile(transcriptPath(), HOUR_MS);
-    const stub = join(root, 'advisor-prompt.cjs');
-    writeFileSync(stub, [
-      "const fs = require('node:fs');",
-      "const path = require('node:path');",
-      "fs.writeFileSync(path.join(__dirname, 'prompt.txt'), process.argv[process.argv.length - 1]);",
-      "const artifact = path.join(__dirname, 'artifact.md');",
-      "fs.writeFileSync(artifact, '## Raw output\\n\\n```text\\nPASS\\n```\\n\\n## Concise summary\\n');",
-      "process.stdout.write(artifact + '\\n');",
-    ].join('\n'), 'utf-8');
-    vi.stubEnv('OMC_ASK_ADVISOR_SCRIPT', stub);
+    vi.stubEnv('OMC_ASK_ADVISOR_SCRIPT', writeAdvisorStub(root, ['PASS\nlooks right']));
 
     expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'llm', criterion: 'the tests were run' }]), json: true, workingDirectory: repoRoot }, newLogger())).toBe(0);
-    const prompt = readFileSync(join(root, 'prompt.txt'), 'utf-8');
+    // The stub's artifact records the final prompt the advisor received, in the layout of scripts/run-provider-advisor.js.
+    const artifact = readFileSync(join(root, 'artifact-0.md'), 'utf-8');
+    const prompt = artifact.slice(artifact.indexOf('## Final prompt'), artifact.indexOf('## Raw output'));
     expect(prompt).toContain('echo ');
     expect(prompt).not.toContain('y'.repeat(300));
   });
