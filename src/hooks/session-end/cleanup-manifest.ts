@@ -3,6 +3,7 @@ import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, validateSessionId } from '../../lib/worktree-paths.js';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 
 export type SessionEndActionName = 'foreground-cleanup' | 'wiki-capture' | 'team-cleanup' | 'python-cleanup' | 'reply-cleanup' | 'callback' | 'notification' | 'openclaw' | 'spawn-next';
 export type ActionStatus = 'pending' | 'claimed' | 'retryable' | 'completed' | 'expired';
@@ -192,8 +193,27 @@ export function updateSessionEndActionPayload(directory: string, sessionId: stri
     for (const name of actionNames) job.actions[name].payload = { ...job.actions[name].payload, ...payload };
   });
 }
+/** Sets the off-record state on the egress actions of a job that an earlier end of the same session prepared. A finished job is left alone. */
+export function setSessionEndOffRecord(directory: string, sessionId: string, offRecord: boolean): SessionEndJobV1 | null {
+  return mutateLatest(directory, sessionId, (job) => {
+    if (job.phase === 'complete') return;
+    for (const name of ['callback', 'notification', 'openclaw'] as const) job.actions[name].payload = { ...job.actions[name].payload, offRecord };
+  });
+}
 /** Retries the CAS only on revision drift; a conflict thrown by `mutate` is final. */
 function mutateLatest(directory: string, sessionId: string, mutate: (job: SessionEndJobV1) => void): SessionEndJobV1 | null { for (let i = 0; i < 8; i++) { const current = readSessionEndJob(directory, sessionId); if (!current) return null; const result = casSessionEndJob(directory, sessionId, current.revision, mutate); if (result !== 'revision-mismatch') return result; } return null; }
+
+/**
+ * Prepares the core manifest of a session end and returns it. The off-record flag is read here, where the hook still has the
+ * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end gets the job of the first end
+ * back, so the flag of this end is written to the egress actions when it differs.
+ */
+export function prepareSessionEndManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null {
+  const offRecord = isOffRecordEgress({ sessionId });
+  const manifest = prepareCoreManifest(directory, sessionId, offRecord ? { ...payload, offRecord: true } : payload);
+  if (manifest && (manifest.actions.callback.payload?.offRecord === true) !== offRecord) setSessionEndOffRecord(directory, sessionId, offRecord);
+  return manifest;
+}
 
 export function prepareCoreManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null {
   const durablePayload = withOpenClawRouting(payload);

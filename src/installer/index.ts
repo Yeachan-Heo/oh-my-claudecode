@@ -318,6 +318,7 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'conflict-scan.mjs',
   'config-dir.mjs',
   'context-text-sanitize.mjs',
+  'discipline.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',

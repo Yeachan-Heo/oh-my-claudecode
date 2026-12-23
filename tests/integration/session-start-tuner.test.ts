@@ -1,8 +1,10 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { HOUR, readCalls, sandbox, setAnswer, writeTranscript, type Sandbox } from '../../src/features/tuner/__tests__/helpers.js';
 import { readTunerState, setTunerMode } from '../../src/features/tuner/state.js';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { SCHEMA_VERSION } from '../../src/hooks/project-memory/constants.js';
 import { saveProjectMemory } from '../../src/hooks/project-memory/storage.js';
 import type { ProjectMemory, UserDirective } from '../../src/hooks/project-memory/types.js';
@@ -56,7 +58,7 @@ async function memoryWithDirective(directive: UserDirective): Promise<void> {
 }
 
 // One session start of the project, run as the hook runs it. Its environment is the sandbox only.
-function startSession(sessionId: string): { status: number | null; stdout: string } {
+function startSession(sessionId: string, extraEnv: Record<string, string> = {}): { status: number | null; stdout: string } {
   const result = spawnSync(process.execPath, [script], {
     cwd: box.project,
     env: {
@@ -66,6 +68,7 @@ function startSession(sessionId: string): { status: number | null; stdout: strin
       // A closed local port: the update check of the session start gets a refused connection, not the npm registry.
       OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
       ...box.env,
+      ...extraEnv,
     },
     input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: sessionId, cwd: box.project }),
     encoding: 'utf8',
@@ -123,6 +126,18 @@ describe('SessionStart hooks: offline tuner', () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('Use tabs');
     expect(result.stdout).not.toContain('(provisional)');
+    expect(readTunerState(box.project).lastRunAt).toBeUndefined();
+  });
+
+  it('with the tuner on, a session switched off-record starts no run', async () => {
+    setTunerMode(box.project, 'on');
+    await memoryWithProvisional();
+    const offRecordEnv = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(box.root, 'jev') };
+    setOffRecord({ sessionId: 'tuner-off-record', offRecord: true }, offRecordEnv);
+
+    const result = startSession('tuner-off-record', offRecordEnv);
+
+    expect(result.status).toBe(0);
     expect(readTunerState(box.project).lastRunAt).toBeUndefined();
   });
 });
