@@ -1,7 +1,8 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runGit } from '../git.js';
 import { integrationBranchStatus, syncIntegrationBranch } from '../index.js';
 import {
   cleanupFixture,
@@ -568,5 +569,138 @@ describe('carries_supplied through later syncs', () => {
     expect(syncIntegrationBranch({ repoPath: repo, candidateRef: 'nofix' }).dropped_integration_sha).toBe(localHead);
     expect(() => syncIntegrationBranch({ repoPath: repo, candidateRef: 'nofix', execute: true })).toThrow(localHead);
     expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(localHead);
+  });
+});
+
+function addSourceC(repo: string): void {
+  git(repo, 'checkout', '-q', '-b', 'c', 'main');
+  commitFile(repo, 'c.txt', 'c\n', 'c');
+  git(repo, 'checkout', '-q', 'main');
+}
+
+describe('sync after configure --replace', () => {
+  it('rebuilds the head the tool built after a source is added', () => {
+    const repo = scenarioRepo();
+    addSourceC(repo);
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    configure(repo, ['a', 'b', 'c'], true);
+    expect(integrationBranchStatus({ repoPath: repo }).sync_required).toBe(true);
+    expect(syncIntegrationBranch({ repoPath: repo, execute: true }).status).toBe('synced');
+    expect(git(repo, 'show', 'refs/heads/integration:c.txt')).toBe('c');
+    expect(integrationBranchStatus({ repoPath: repo }).status).toBe('in_sync');
+  });
+
+  it('rebuilds the head the tool built after a source is removed', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    configure(repo, ['a'], true);
+    expect(syncIntegrationBranch({ repoPath: repo, execute: true }).status).toBe('synced');
+    const files = git(repo, 'ls-tree', '--name-only', 'refs/heads/integration').split('\n');
+    expect(files).toContain('a.txt');
+    expect(files).not.toContain('b.txt');
+    expect(integrationBranchStatus({ repoPath: repo }).status).toBe('in_sync');
+  });
+
+  it('refuses to rebuild over a commit the tool did not build, and leaves the branch unchanged', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+    git(repo, 'checkout', '-q', 'integration');
+    const foreignHead = commitFile(repo, 'fix.txt', 'fix\n', 'fix on integration');
+    git(repo, 'checkout', '-q', 'main');
+
+    configure(repo, ['a'], true);
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(foreignHead);
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(foreignHead);
+  });
+
+  it('keeps a supplied head protected after configure --replace', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+    git(repo, 'checkout', '-q', 'integration');
+    const localHead = commitFile(repo, 'fix.txt', 'fix\n', 'fix on integration');
+    git(repo, 'checkout', '-q', '-b', 'manual', localHead);
+    git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'a');
+    git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'b');
+    git(repo, 'checkout', '-q', 'main');
+    expect(syncIntegrationBranch({ repoPath: repo, candidateRef: 'manual', execute: true }).status).toBe('synced');
+    const suppliedHead = git(repo, 'rev-parse', 'refs/heads/integration');
+
+    configure(repo, ['a'], true);
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(suppliedHead);
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(suppliedHead);
+  });
+});
+
+describe('branch guards', () => {
+  it('refuses to move the branch while a rebase on it is in progress in its git directory', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+    const before = git(repo, 'rev-parse', 'refs/heads/integration');
+    git(repo, 'checkout', '-q', 'a');
+    commitFile(repo, 'a2.txt', 'a2\n', 'a2');
+    git(repo, 'checkout', '-q', 'main');
+    const rebaseDir = join(git(repo, 'rev-parse', '--absolute-git-dir'), 'rebase-merge');
+    mkdirSync(rebaseDir);
+    writeFileSync(join(rebaseDir, 'head-name'), 'refs/heads/integration\n');
+
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(/works on integration branch/);
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(before);
+  });
+
+  it('refuses to move a branch that is checked out in two worktrees', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+    const before = git(repo, 'rev-parse', 'refs/heads/integration');
+    git(repo, 'worktree', 'add', '-q', join(root, 'first'), 'integration');
+    git(repo, 'worktree', 'add', '-q', '-f', join(root, 'second'), 'integration');
+    git(repo, 'checkout', '-q', 'a');
+    commitFile(repo, 'a2.txt', 'a2\n', 'a2');
+    git(repo, 'checkout', '-q', 'main');
+
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(/more than one worktree/);
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(before);
+  });
+
+  it('refuses a candidate ref when the branch is already in sync', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+    expect(() => syncIntegrationBranch({ repoPath: repo, candidateRef: 'a', execute: true })).toThrow(/already in sync/);
+  });
+
+  it('does not fetch an upstream whose destination is a local branch', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    git(repo, 'remote', 'add', 'origin', join(root, 'missing.git'));
+    git(repo, 'config', 'remote.origin.fetch', '+refs/*:refs/*');
+    git(repo, 'config', 'branch.integration.remote', 'origin');
+    git(repo, 'config', 'branch.integration.merge', 'refs/heads/integration-upstream');
+
+    expect(integrationBranchStatus({ repoPath: repo, refreshRemotes: true }).remote_refresh.remotes).toEqual([]);
+  });
+});
+
+describe('git environment', () => {
+  it('ignores repository variables that a hook exports', () => {
+    const repo = scenarioRepo();
+    const other = join(root, 'other');
+    git(root, 'init', '-q', other);
+    vi.stubEnv('GIT_DIR', join(other, '.git'));
+    vi.stubEnv('GIT_WORK_TREE', other);
+    vi.stubEnv('GIT_INDEX_FILE', join(other, '.git', 'index'));
+    vi.stubEnv('GIT_COMMON_DIR', join(other, '.git'));
+
+    expect(realpathSync(runGit(repo, ['rev-parse', '--show-toplevel']).stdout.trim())).toBe(realpathSync(repo));
+    expect(realpathSync(runGit(repo, ['rev-parse', '--absolute-git-dir']).stdout.trim())).toBe(
+      realpathSync(join(repo, '.git')),
+    );
   });
 });

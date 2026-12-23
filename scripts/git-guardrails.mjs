@@ -9,9 +9,10 @@
  *   - an active unattended mode (ralph, autopilot, team, ultragoal)
  *     discovered from the mode state files    (dark-run default)
  * OMC_GIT_GUARDRAILS=0 always wins over both. Without either, the hook
- * exits silently. A team worker under OMC_TEAM_PR_FLOW=1 is held to the PR
- * flow whatever OMC_GIT_GUARDRAILS says: it pushes only its own branch and
- * never merges (scripts/lib/pr-flow-guard.mjs).
+ * exits silently. The git commit label is opt-in: an unattended mode does not
+ * block it, only OMC_GIT_GUARDRAILS=1 does. A team worker under
+ * OMC_TEAM_PR_FLOW=1 is held to the PR flow whatever OMC_GIT_GUARDRAILS says:
+ * it pushes only its own branch and never merges (scripts/lib/pr-flow-guard.mjs).
  *
  * Blocked operations (exit code 2, stderr shown to the model):
  *   git push                      - publishing history is not an agent decision
@@ -19,6 +20,8 @@
  *   git clean -f / --force        - destroys untracked files
  *   git branch -D                 - force-deletes a branch
  *   git checkout/restore .        - discards working-tree changes
+ *   git commit --no-verify, -n    - bypasses the pre-commit and commit-msg hooks
+ *                                   (OMC_GIT_GUARDRAILS=1 only)
  *   omc checkpoint rollback --force - restores the tree and removes files made after the checkpoint
  *   omc graph approvals decide --rollback ID --force - the same rollback, after a denial
  *   omc undo                      - resets HEAD (a rollback of the last commit)
@@ -38,7 +41,7 @@ import {
   preserveMaxBytesFromEnv,
   preserveModeFromEnv,
 } from './lib/preserve-worktree.mjs';
-import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
+import { ansiValue, tokenizeBash, wordValue } from './lib/shell-parse.mjs';
 import {
   commandName,
   envSplitText,
@@ -69,6 +72,7 @@ const LABELS = {
   forceDelete: 'git branch -D',
   checkout: 'git checkout . (working-tree discard)',
   restore: 'git restore . (working-tree discard)',
+  commit: 'git commit --no-verify',
   omcRollback: 'omc checkpoint rollback --force',
   omcUndo: 'omc undo',
 };
@@ -134,6 +138,14 @@ const REPLACEMENT_LONG = ['replace', 'rpl', 'er', 'extensionreplace', 'bnr', 'ba
 const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 
 function guardMessage(label, activeMode) {
+  // A commit label is a hook bypass, not a destructive operation: the commit runs without the flag.
+  if (COMMIT_LABELS.has(label)) {
+    return [
+      `Git guardrail: blocked "${label}".`,
+      'You do not have authority to skip the commit hooks. Run the commit without --no-verify or -n: the guard blocks skipping the hooks, not the commit.',
+      'Run git commit as its own command, not through xargs: under xargs the input can add the flag, and the guard does not read that input.',
+    ].join('\n');
+  }
   const lines = [
     `Git guardrail: blocked "${label}".`,
     'You do not have authority for this operation - it destroys or publishes state the user owns.',
@@ -388,10 +400,10 @@ function wrapperOption(spec, a) {
 }
 
 // NAME=v, NAME+=v and NAME[i]=v: bash takes each as a prefix word before the command word. A subscript may nest or escape brackets,
-// so it runs to the last `]` before the `=`. A longer word counts as an assignment when it opens a subscript: a false match only blocks more,
-// and the scan stays linear in the word length.
+// so it runs to the last `]` before the `=`. A word longer than 512 characters counts as an assignment when its name is followed by `[`, `=` or
+// `+=`: the rest of the word is not read, so the test is linear in the word length, and a false match only blocks more.
 const isAssignment = (word) =>
-  (word.length > 512 ? /^[A-Za-z_][A-Za-z0-9_]*\[/ : /^[A-Za-z_][A-Za-z0-9_]*(\[[\s\S]*\])?\+?=/).test(word);
+  (word.length > 512 ? /^[A-Za-z_][A-Za-z0-9_]*(\[|\+?=)/ : /^[A-Za-z_][A-Za-z0-9_]*(\[[\s\S]*\])?\+?=/).test(word);
 const joinTexts = (first, second) => (first === undefined ? second : `${first}\n${second}`);
 // The shell text a text option runs: its value. For env -S the words after the option are the words env runs after the text, so they are
 // quoted and added to it, each one kept as one word.
@@ -795,11 +807,28 @@ function shellCommand(tokens) {
   return texts.length > 0 ? texts.join('\n') : null;
 }
 
-function optionsBeforeSeparator(args, valueOptions = []) {
+// The long options the verdict tests, per subcommand. git takes any unique prefix of a long option (reset --har, clean --f, branch --forc), so a
+// word that abbreviates one of them is read as that option; the verdict tests the full name.
+const RESET_LONGS = ['--hard'];
+const CLEAN_LONGS = ['--force', '--dry-run', '--no-dry-run', '--exclude', '--no-force', '--no-interactive', '--no-quiet'];
+const BRANCH_LONGS = ['--delete', '--force', '--format', '--set-upstream', '--set-upstream-to', '--show-current', '--sort'];
+
+// The long option a word names, with the value it carries (--exclude=x): the full name of the option of longs that it abbreviates, or the word as written.
+function fullLongOption(word, longs) {
+  if (!word.startsWith('--')) return word;
+  const eq = word.indexOf('=');
+  const name = eq === -1 ? word : word.slice(0, eq);
+  // The list makes an abbreviation unique only when git does too (each list holds every long option of its command that starts with the prefix
+  // of a tested one, as git 2.47 lists them). An abbreviation the list leaves open is read as written, and git refuses it.
+  const full = longs.filter((long) => long.startsWith(name)).length === 1 ? longOption(longs, name) : undefined;
+  return full === undefined ? word : full + word.slice(name.length);
+}
+
+function optionsBeforeSeparator(args, valueOptions = [], longs = []) {
   const values = new Set(valueOptions);
   const options = [];
   for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
-    const option = args[index];
+    const option = fullLongOption(args[index], longs);
     options.push(option);
     if (values.has(option)) index += 1;
   }
@@ -823,8 +852,84 @@ function containsForceFlag(options, valueOptions = []) {
   );
 }
 
+// git's dry run is a boolean: -n and --dry-run set it, --no-dry-run clears it, and the last of them given decides.
+function cleanDryRun(options) {
+  let dryRun = false;
+  for (const option of options) {
+    if (option === '--no-dry-run') {
+      dryRun = false;
+    } else if (option === '--dry-run' || hasShortOption([option], 'n', ['e'])) {
+      dryRun = true;
+    }
+  }
+  return dryRun;
+}
+
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
 const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
+
+// The value options of git commit: the word after one is its value, whatever it looks like (-m "--no-verify" is a message). A letter in a short
+// cluster takes the rest of the word, or the next word when the cluster ends there (-am "msg"). -u and -S take an attached value only, so they end the cluster.
+const COMMIT_VALUE_OPTIONS = new Set([
+  '--message', '--file', '--author', '--date', '--template', '--cleanup', '--reuse-message', '--reedit-message', '--squash', '--fixup', '--trailer',
+  '--pathspec-from-file',
+]);
+const COMMIT_VALUE_LETTERS = 'mFCct';
+// A git commit whose option words do not decode: one of them may be the hook-bypass flag (commitLabel).
+const COMMIT_UNDECODED_LABEL = 'git commit with an ambiguous ANSI-C word to inspect';
+// git commit is checked only when OMC_GIT_GUARDRAILS=1 is set, and that is the only switch that blocks it: without it no commit label is
+// computed, so the search for the first destructive label goes on to the later commands of the line (an unattended mode blocks those).
+// Read once: the hook runs as one process per call.
+const COMMIT_CHECKS = process.env.OMC_GIT_GUARDRAILS === '1';
+// The labels of git commit. A commit is never snapshotted: it discards no work.
+const COMMIT_LABELS = new Set([LABELS.commit, COMMIT_UNDECODED_LABEL]);
+
+// A word of git commit that holds an ANSI-C part which does not decode. The letters before that part are read: -m, -am and --message= take the rest of
+// the word as the message, so the word is not the flag (null). A flag letter read before the part is the flag. Otherwise the word cannot be read.
+function undecodedCommitArg(arg) {
+  const prefix = arg.slice(0, arg.indexOf(UNDECODED));
+  if (prefix === '--message=') return null;
+  if (!/^-[^-]+$/.test(prefix)) return COMMIT_UNDECODED_LABEL;
+  for (let i = 1; i < prefix.length; i += 1) {
+    const letter = prefix[i];
+    if (letter === 'n') return LABELS.commit;
+    // A value letter, -u and -S take the rest of the word as their value: the undecoded part is that value.
+    if (COMMIT_VALUE_LETTERS.includes(letter) || letter === 'u' || letter === 'S') return null;
+  }
+  return COMMIT_UNDECODED_LABEL;
+}
+
+// The hook-bypass flag of git commit among its options (before --): --no-verify, any unambiguous prefix of it from --no-v, or -n, also in a short cluster
+// before a value letter (-an, -nm). -mn is -m with the value n, not the flag. Under xargs the input can add the flag, so any commit is refused.
+function commitLabel(args, xargs) {
+  if (!COMMIT_CHECKS) return null;
+  if (xargs) return LABELS.commit;
+  for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
+    const arg = args[index];
+    // A word that may be an option (it starts with a dash, or with a word whose escapes do not decode) is not known when it does not decode.
+    if (arg.includes(UNDECODED) && (arg.startsWith('-') || arg.startsWith(UNDECODED))) {
+      const label = undecodedCommitArg(arg);
+      if (label) return label;
+      continue;
+    }
+    if (arg.length >= 6 && '--no-verify'.startsWith(arg)) return LABELS.commit;
+    if (COMMIT_VALUE_OPTIONS.has(arg)) {
+      index += 1;
+      continue;
+    }
+    if (!/^-[^-]+$/.test(arg)) continue;
+    for (let i = 0; i < arg.length - 1; i += 1) {
+      const letter = arg[i + 1];
+      if (letter === 'n') return LABELS.commit;
+      if (COMMIT_VALUE_LETTERS.includes(letter)) {
+        if (i + 1 === arg.length - 1) index += 1;
+        break;
+      }
+      if (letter === 'u' || letter === 'S') break;
+    }
+  }
+  return null;
+}
 
 // A simple command's words without its redirections: an operator word (>, 2>, &>) and its target, or an attached target (>/tmp/log). The
 // shell text split of shellCommands keeps them as words, so the push arguments are read without them.
@@ -840,6 +945,52 @@ function withoutRedirections(args) {
     if (REDIRECTION_OPERATOR.test(args[i])) i += 1; // the target is the next word
   }
   return words;
+}
+
+// Whether a checkout or restore pathspec names the whole tree, so the command discards every dirty tracked file. Git reads the magic
+// first: `:/` and `:(top)` anchor the pattern at the top. The rest is resolved the way git resolves it: `.` and empty segments drop out,
+// and `..` cancels the segment before it. Nothing left names every path, and so does one segment made of stars and question marks with a
+// star (`*`, `**`, `?*`, `*?`) or `[!/]*`. Under `:(glob)`, where a star stays inside one segment, a run of `**` and `*` segments that starts
+// with `**` (`**/*`) names every path too; without glob magic `**/*` matches only the paths with a slash, so it passes. A `..` above the top
+// is dropped as well: the directory the command runs in is not known here, so the rest is judged alone. Other magic words are ignored, so
+// `:(glob)*`, which names only the top level, is refused too, a conservative extra refusal. An empty string names nothing here, so a word that a
+// substitution leaves empty is never the whole tree.
+const ONE_SEGMENT_EVERY_PATH = /^(?:\[!\/\])?[*?]*\*[*?]*$/;
+function namesWholeTree(pathspec) {
+  if (pathspec === '') return false;
+  let pattern = pathspec;
+  let glob = false;
+  if (pattern.startsWith(':(')) {
+    const close = pattern.indexOf(')');
+    if (close === -1) return false;
+    glob = pattern.slice(2, close).split(',').includes('glob');
+    pattern = pattern.slice(close + 1);
+  } else if (pattern.startsWith(':')) {
+    const magic = /^[!^/]*/.exec(pattern.slice(1))[0];
+    pattern = pattern.slice(1 + magic.length);
+    if (pattern.startsWith(':')) pattern = pattern.slice(1); // the colon that ends a short magic
+  }
+  const segments = [];
+  for (const segment of pattern.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') segments.pop();
+    else segments.push(segment);
+  }
+  if (segments.length === 0) return true;
+  // Tested as one string: a slash inside brackets (`[!/]*`) is not a separator, so the split above cut that word in two. Joining the normalized
+  // segments back gives the whole pattern as git reads it, `./[!/]*` included.
+  if (ONE_SEGMENT_EVERY_PATH.test(segments.join('/'))) return true;
+  return glob && segments[0] === '**' && segments.every((segment) => segment === '**' || segment === '*');
+}
+
+// Whether a pathspec carries exclude magic (`:!foo`, `:^foo`, `:/!foo`, `:(exclude)foo`): git takes those paths out of the others.
+function excludesPath(pathspec) {
+  if (pathspec.startsWith(':(')) {
+    const close = pathspec.indexOf(')');
+    return close !== -1 && pathspec.slice(2, close).split(',').includes('exclude');
+  }
+  if (pathspec.startsWith(':')) return /[!^]/.test(/^[!^/]*/.exec(pathspec.slice(1))[0]);
+  return false;
 }
 
 // topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
@@ -870,21 +1021,22 @@ function destructiveLabel(tokens, topLevel = false) {
       : LABELS.push;
   }
 
+  if (subcommand === 'commit') return commitLabel(args, xargs);
+
   if (subcommand === 'reset') {
-    const options = optionsBeforeSeparator(args);
+    const options = optionsBeforeSeparator(args, [], RESET_LONGS);
     return options.includes('--hard') ? LABELS.hardReset : null;
   }
 
   if (subcommand === 'clean') {
-    const options = optionsBeforeSeparator(args, ['-e', '--exclude']);
-    const dryRun =
-      options.includes('--dry-run') || hasShortOption(options, 'n', ['e']);
+    const options = optionsBeforeSeparator(args, ['-e', '--exclude'], CLEAN_LONGS);
+    const dryRun = cleanDryRun(options);
     const force = containsForceFlag(options, ['e']);
     return force && !dryRun ? LABELS.clean : null;
   }
 
   if (subcommand === 'branch') {
-    const options = optionsBeforeSeparator(args, ['--format', '--sort']);
+    const options = optionsBeforeSeparator(args, ['--format', '--sort'], BRANCH_LONGS);
     const deletes = options.some(
       (option) =>
         option === '--delete' ||
@@ -921,7 +1073,15 @@ function destructiveLabel(tokens, topLevel = false) {
               !(index > 0 && valueOptions.has(args[index - 1])),
           )
         : pathspecArgs;
-    if (pathspecs.includes('.')) {
+    // An empty word is a substitution (or a quoted empty string) the guard cannot read: it names nothing, in checkout and restore alike.
+    // After `--` exclude magic only takes paths out of the positive pathspecs (`-- src ':!src/gen'` narrows src). Without `--`, or when no
+    // positive pathspec is named, git checks out every path but the excluded ones, so exclude magic is refused.
+    const refused =
+      separator === -1
+        ? pathspecs.some((pathspec) => excludesPath(pathspec) || namesWholeTree(pathspec))
+        : pathspecs.filter((pathspec) => !excludesPath(pathspec)).some(namesWholeTree) ||
+          (pathspecs.every(excludesPath) && pathspecs.length > 0);
+    if (refused) {
       return subcommand === 'checkout' ? LABELS.checkout : LABELS.restore;
     }
   }
@@ -962,7 +1122,9 @@ function destructiveCommandLabel(command, cwd) {
         else appendAll(commands, shellCommands(nestedCommand));
       }
       const label = destructiveLabel(tokens, index < topLevel);
-      if (label) {
+      // A commit label is decided by the second detector alone (parsedDestructiveLabel, the fallback below). The splitter may cut a commit
+      // message at an apostrophe, so the search goes on: a destructive command later in the same line still blocks.
+      if (label && !COMMIT_LABELS.has(label)) {
         return index < topLevel
           ? destructiveTarget(label, tokens, location)
           : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
@@ -1024,18 +1186,28 @@ function decodedWordValue(word, source) {
 // redirection is the target of that redirection, not an argument of the command. A substitution inside it still runs,
 // so it is listed. The here-document bodies come last: an unquoted body is expanded like a double-quoted string, so its
 // substitutions run, and the body itself is not a command. A quoted body has no parts and is skipped.
-function parsedSubcommands(source, tokens, heredocs = []) {
+// A nested token list (a $(...) or a backtick text) is parsed once: the pipelines that hold a here-document read it again through their
+// subcommands, and it is the same tokens each time.
+const nestedSubcommands = new WeakMap();
+// withNested false reads only the simple commands of the tokens, not those in their substitutions.
+function parsedSubcommands(source, tokens, heredocs = [], withNested = true) {
   const subs = [];
   let current = [];
   let pending = [];
   let target = false;
   const nested = (parts) => {
+    if (!withNested) return;
     for (const part of parts) {
       if (part.tokens) {
-        // A backtick text is a command text of its own, with the here-documents read inside it.
-        const backtick = part.kind === 'backtick';
-        const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
-        appendAll(pending, parsedSubcommands(text, part.tokens, backtick ? part.heredocs : []));
+        let nestedSubs = nestedSubcommands.get(part.tokens);
+        if (nestedSubs === undefined) {
+          // A backtick text is a command text of its own, with the here-documents read inside it.
+          const backtick = part.kind === 'backtick';
+          const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
+          nestedSubs = parsedSubcommands(text, part.tokens, backtick ? part.heredocs : []);
+          nestedSubcommands.set(part.tokens, nestedSubs);
+        }
+        appendAll(pending, nestedSubs);
       }
       if (part.parts) nested(part.parts);
     }
@@ -1113,13 +1285,132 @@ const XARGS_LABELS = new Map([
 // another here-document included) and, recursively, among those of every backtick text in the text, in the tokens and in the bodies.
 function hasUnterminatedHeredoc(tokens, heredocs) {
   if (heredocs.some((h) => !h.terminated)) return true;
-  let found = false;
-  const visit = (part) => {
-    if (!found && part.kind === 'backtick' && hasUnterminatedHeredoc(part.tokens, part.heredocs)) found = true;
-  };
-  walkBashParts(tokens, visit);
-  for (const h of heredocs) if (h.parts) walkParts(h.parts, visit);
+  const inBodies = heredocs.flatMap((h) => (h.parts ? heldLists(h.parts) : []));
+  return unterminatedBacktick(tokenLists(tokens)) || unterminatedBacktick(inBodies);
+}
+
+// True when one of the lists holds, at any depth, a backtick text with a here-document that has no closing line. A $(...) is entered, and
+// the backtick texts in it are checked with their own here-documents (the walk enters each list once).
+function unterminatedBacktick(lists) {
+  return lists.some((part) =>
+    part.kind === 'backtick' ? hasUnterminatedHeredoc(part.tokens, part.heredocs) : unterminatedBacktick(tokenLists(part.tokens)),
+  );
+}
+
+// The parts a part list holds that are token lists ($(...) and backtick texts), at any depth, without entering one: the caller reads
+// each list with its own text. Walking through the lists would read a list once per enclosing list.
+function heldLists(parts, found = []) {
+  for (const part of parts) {
+    if (part.tokens) found.push(part);
+    if (part.parts) heldLists(part.parts, found);
+  }
   return found;
+}
+
+// The token lists held by the words and the redirection targets of a token list (see heldLists).
+function tokenLists(tokens) {
+  const found = [];
+  for (const token of tokens) {
+    if (token.type === 'word') heldLists(token.parts, found);
+    else if (token.type === 'redir' && token.target) heldLists(token.target.parts, found);
+  }
+  return found;
+}
+
+// The here-documents of a text by the position of their << token: redirStart is the start of that token, so a token finds its here-document
+// by one lookup.
+const heredocsByStart = (heredocs) => new Map(heredocs.map((h) => [h.redirStart, h]));
+
+// The operators that join the commands of one pipeline: a here-document fed through them reaches the next command.
+const PIPELINE_JOINS = new Set(['|', '|&']);
+// The operators that end a pipeline outside a group (pipelinesOf). A newline ends one too, unless a join stands before it.
+const LIST_ENDS = new Set([';', '&&', '||', '&', ';;', ';&', ';;&']);
+
+// The here-documents whose body a shell runs as its script: the redirection sits in a pipeline that holds a shell command (bash <<EOF,
+// cat <<EOF | sh). The body is then command text, which the splitter reads as lines. A body fed to any other command is data (cat > file <<EOF).
+// The substitutions of the text are read the same way, each with the here-documents of its own text (a backtick text has its own; a $(...)
+// shares the here-documents of the text that holds it). docAt maps the start of a here-document's << token to the here-document.
+function scriptBodies(source, tokens, docAt) {
+  const bodies = [];
+  for (const pipeline of pipelinesOf(source, tokens)) {
+    const docs = pipeline.flatMap((token) => (token.type === 'redir' && docAt.has(token.start) ? [docAt.get(token.start)] : []));
+    if (docs.length > 0 && pipelineHoldsShell(source, pipeline)) appendAll(bodies, docs.map(heredocText));
+  }
+  appendAll(bodies, listBodies(source, tokenLists(tokens), docAt));
+  // The substitutions of an unquoted body are read whatever reads the body: bash runs them when it expands the body, so a shell in one of them
+  // reads its own here-document. Their lists are the parts of the body, not the tokens, so they are read from the parts here.
+  for (const token of tokens) {
+    const doc = token.type === 'redir' ? docAt.get(token.start) : undefined;
+    if (doc && !doc.quoted && doc.parts) appendAll(bodies, listBodies(source, heldLists(doc.parts), docAt));
+  }
+  return bodies;
+}
+
+// The pipelines of a token list, each a run of its tokens. A pipeline ends at a list operator (LIST_ENDS) or at a newline outside a group ( ) or { }.
+// Inside a group no operator ends it, so the group stays one member of the pipeline it stands in (a conservative reading). A newline or a comment
+// after | or |& does not end the pipeline, as bash reads it.
+function pipelinesOf(source, tokens) {
+  const found = [];
+  let current = [];
+  let depth = 0; // the groups open here: ( and the word {, until ) and the word }
+  let joined = false; // the last token that is neither a comment nor a newline after a join is | or |&
+  for (const token of tokens) {
+    current.push(token);
+    if (token.type === 'comment') continue;
+    if (token.type === 'op' && token.value === '\n' && joined) continue;
+    joined = token.type === 'op' && PIPELINE_JOINS.has(token.value);
+    if (token.type === 'op') {
+      if (token.value === '(') depth += 1;
+      else if (token.value === ')') depth = Math.max(0, depth - 1);
+      else if (depth === 0 && (LIST_ENDS.has(token.value) || token.value === '\n')) {
+        found.push(current);
+        current = [];
+      }
+    } else if (token.type === 'word') {
+      const text = decodedWordValue(token, source);
+      if (text === '{') depth += 1;
+      else if (text === '}') depth = Math.max(0, depth - 1);
+    }
+  }
+  if (current.length > 0) found.push(current);
+  return found;
+}
+
+// The simple commands of a pipeline, not those in its substitutions: a substitution does not get the pipeline's input. A shell among them that reads
+// its standard input runs the text that reaches it.
+function pipelineHoldsShell(source, pipeline) {
+  return parsedSubcommands(source, pipeline, [], false).some((words) => {
+    const command = commandStart(words);
+    return Boolean(command) && SHELL_NAMES.has(command.executable) && shellReadsStdin(command, words);
+  });
+}
+
+// Whether a shell reads its standard input as its script. It does not when its words give it one (bash -c TEXT, bash FILE). It does when they give
+// none (bash, bash -s, bash -). A word that is not decoded may be the script option or -s, so it counts as standard input.
+function shellReadsStdin(command, words) {
+  const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
+  return spec.readings.some((nextValue) => {
+    const reading = readShellOptions(command, words, spec, nextValue);
+    return reading.readsStdin || reading.texts.some((text) => text.includes(UNDECODED));
+  });
+}
+
+// The text a here-document gives its reader: a <<- body without the leading tabs of its lines (bash removes them), and an unquoted body with \$ and
+// \` read as the characters they stand for. A quoted body is read as it is.
+function heredocText(doc) {
+  const body = doc.strip ? doc.body.replace(/^\t+/gm, '') : doc.body;
+  return doc.quoted ? body : body.replace(/\\([$`])/g, '$1');
+}
+
+// The texts that scriptBodies finds in the substitutions of the given token lists. A backtick text is read with its own here-documents.
+function listBodies(source, lists, docAt) {
+  const bodies = [];
+  for (const part of lists) {
+    const backtick = part.kind === 'backtick';
+    const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
+    appendAll(bodies, scriptBodies(text, part.tokens, backtick ? heredocsByStart(part.heredocs) : docAt));
+  }
+  return bodies;
 }
 
 // topLevel: the command is the command line itself (see destructiveLabel): its pushes may be exempt under the team PR flow.
@@ -1139,6 +1430,16 @@ function parsedDestructiveLabel(command, seen = new Set(), topLevel = false) {
       const nestedLabel = textLabel(nestedCommand, seen);
       if (nestedLabel) return nestedLabel;
     }
+  }
+  // A body that a shell runs is command text: it is read the way a command line is, so a hook-bypass commit in it keeps its label.
+  // Each body is read again as text, so its length is charged to the text budget, as a shell text is: nested here-documents read at most
+  // the budget allows.
+  const budget = activeBudget ?? freshBudget();
+  for (const text of scriptBodies(command, parsed.tokens, heredocsByStart(parsed.heredocs))) {
+    budget.remaining -= text.length;
+    if (budget.remaining < 0) return OVERSIZED_LABEL;
+    const label = parsedDestructiveLabel(text, seen);
+    if (label) return label;
   }
   return null;
 }
@@ -1206,8 +1507,9 @@ async function main() {
     const sessionId = typeof data.session_id === 'string' ? data.session_id : undefined;
     activeMode = await activeUnattendedMode(directory, sessionId);
   }
-  // A push is never snapshotted: it publishes history and changes no tree.
-  const snapshot = preserve === 'off' || label === LABELS.push ? null : snapshotTarget(target, directory, label === LABELS.clean);
+  // A push and a commit are never snapshotted: neither discards work (a push publishes history, a commit records the index).
+  const snapshot =
+    preserve === 'off' || label === LABELS.push || COMMIT_LABELS.has(label) ? null : snapshotTarget(target, directory, label === LABELS.clean);
   const incomplete = snapshot !== null && !snapshot.snapshotComplete ? snapshot.incompleteReasons.join(', ') : null;
   if (preserve === 'require' && incomplete !== null) {
     process.stderr.write(
