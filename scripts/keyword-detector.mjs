@@ -37,9 +37,18 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { quotaHorizonNote } from './lib/quota-horizon.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
+import { bundledSkillKey, resolveSkillStatesFailOpen, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
+
+// Opt-in skill states (OMC_SKILL_STATES=1): a keyword that names a bundled skill which is off for this user or project starts nothing.
+function keywordSkillOff(name, directory) {
+  if (!skillStatesEnabled()) return false;
+  const key = bundledSkillKey(`oh-my-claudecode:${name}`, { cwd: directory });
+  return key !== null && skillStateOf(key, resolveSkillStatesFailOpen({ cwd: directory })).state === 'off';
+}
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -262,12 +271,13 @@ function isUnderspecifiedForRalphGate(text) {
 }
 
 // Only ralph triggers this gate, but no execution mode may survive the redirect.
-function applyRalphRalplanGate(matches, text, disabledKeywords) {
+// ralplanOff: ralplan is disabled by a disabled keyword or by the skill states; the gate then starts nothing.
+function applyRalphRalplanGate(matches, text, ralplanOff) {
   if (!matches.some(m => m.name === 'ralph')) return null;
   if (matches.some(m => m.name === 'cancel' || m.name === 'ralplan')) return null;
   if (!isUnderspecifiedForRalphGate(text)) return null;
   // Without planning, defer editing workflows too rather than executing them directly.
-  if (disabledKeywords.has('ralplan')) {
+  if (ralplanOff) {
     return { matches: [], note: '[RALPLAN GATE] Planning is disabled. Add a concrete file, issue, or symbol to scope the task.' };
   }
   const gated = matches.filter(m => EXECUTION_GATE_KEYWORDS.has(m.name)).map(m => m.name);
@@ -2549,6 +2559,10 @@ async function main() {
       )));
       return;
     }
+    if (workflowInvocation.kind === 'valid' && keywordSkillOff('autopilot', directory)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
     if (workflowInvocation.kind === 'valid') {
       try {
         if (!isWorkflowRuntimeSupported()) throw new Error('named autopilot workflow profiles require Linux with flock');
@@ -2588,6 +2602,10 @@ async function main() {
       return;
     }
 
+    if (isExplicitRalplanSlashInvocation(prompt) && keywordSkillOff('ralplan', directory)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
     if (isExplicitRalplanSlashInvocation(prompt)) {
       const activationError = activateRalplanStartupState(directory, prompt, sessionId, omcRoot);
       if (activationError) {
@@ -2716,6 +2734,7 @@ async function main() {
     if (NO_IMPLEMENT_PATTERN.test(cleanPrompt) && !/^\s*\//.test(prompt)) {
       resolved = resolved.filter((m) => !CODE_EDITING_SKILLS.has(m.name));
     }
+    resolved = resolved.filter((m) => !keywordSkillOff(m.name, directory));
 
     const permissionMode = data.permission_mode;
     if (isJevShadowOptedIn('skill-trigger', process.env, permissionMode)) {
@@ -2734,7 +2753,8 @@ async function main() {
         const keywordsBefore = resolved.map((match) => match.name);
         if (jevChoice && jevChoice !== 'none') {
           // Override with Jev's chosen skill
-          const matchedKeyword = uniqueMatches.find((m) => m.name === jevChoice);
+          // Only a skill the skill states leave on: resolved has the off ones filtered out, and Jev must not bring them back.
+          const matchedKeyword = uniqueMatches.find((m) => m.name === jevChoice && !keywordSkillOff(m.name, directory));
           resolved = matchedKeyword ? [matchedKeyword] : resolved;
         } else if (jevChoice === 'none') {
           // Jev says no trigger
@@ -2768,7 +2788,7 @@ async function main() {
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
     // suppression below is skipped because the task is planned, not executed.
-    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords);
+    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords.has('ralplan') || keywordSkillOff('ralplan', directory));
     if (ralphGated) {
       resolved = ralphGated.matches;
       taskSizeNotes.push(`${ralphGated.note}\n\n`);
@@ -2992,12 +3012,12 @@ async function main() {
           approvedExecutionLaunchHint: Boolean(ralphHint),
         });
 
-        if (isTeamFollowup) {
+        if (isTeamFollowup && !keywordSkillOff('team', directory)) {
           commitWorkContextNote();
           console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('team', prompt, '', directory))));
           return;
         }
-        if (isRalphFollowup) {
+        if (isRalphFollowup && !keywordSkillOff('ralph', directory)) {
           commitWorkContextNote();
           console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('ralph', prompt, '', directory))));
           return;
@@ -3025,11 +3045,13 @@ async function main() {
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
     if (resolved.length === 0) {
-      const notes = [listNotes.text, ...taskSizeNotes].filter(Boolean);
+      const idleQuota = quotaHorizonNote({ omcRoot, sessionId });
+      const notes = [idleQuota ? `${idleQuota.text}\n\n` : '', listNotes.text, ...taskSizeNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(notes.length > 0
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
+      idleQuota?.commit();
       commitTaskSizeNotes();
       return;
     }
@@ -3085,7 +3107,9 @@ async function main() {
       }
     }
 
-    const additionalContextParts = [listNotes.text, ...taskSizeNotes].filter(Boolean);
+    // The quota horizon goes first; it is recorded as sent only after the answer that carries it is printed.
+    const quota = quotaHorizonNote({ omcRoot, sessionId });
+    const additionalContextParts = [quota ? `${quota.text}\n\n` : '', listNotes.text, ...taskSizeNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {
@@ -3097,6 +3121,7 @@ async function main() {
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      quota?.commit();
       commitTaskSizeNotes();
       return;
     }
@@ -3126,6 +3151,7 @@ async function main() {
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      quota?.commit();
       commitTaskSizeNotes();
       return;
     }

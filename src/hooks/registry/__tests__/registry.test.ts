@@ -186,10 +186,12 @@ describe('hook registry — selection and ordering', () => {
       'SessionStart',
       undefined,
     );
+    // Three SessionStart groups share the '*' matcher; hooks.json array order (session-start, beads-prime, session-archive) decides.
     expect(
       sessionStartAll.map((e) => [e.entrypoint, e.timeoutMs, e.async]),
     ).toEqual([
       ['session-start.mjs', 5000, false],
+      ['beads-prime.mjs', 10000, false],
       ['session-archive.mjs', 30000, true],
     ]);
     const sessionStartInit = selectApplicableEntries(

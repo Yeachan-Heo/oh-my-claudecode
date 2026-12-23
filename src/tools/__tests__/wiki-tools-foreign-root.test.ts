@@ -7,11 +7,15 @@ import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 import {
   wikiIngestTool,
   wikiAddTool,
+  wikiAddIndexTool,
   wikiQueryTool,
+  wikiQueryIndexTool,
   wikiReadTool,
+  wikiReadIndexTool,
   wikiListTool,
   wikiLintTool,
   wikiDeleteTool,
+  wikiLookupTool,
 } from '../wiki-tools.js';
 import { wikiGraphTool, wikiRelationAuditTool, wikiMergeTool } from '../wiki-graph-tools.js';
 
@@ -29,6 +33,8 @@ async function invokeAllWikiTools(workingDirectory: string): Promise<Array<{ nam
     { name: 'wiki_list', result: await wikiListTool.handler({ workingDirectory }) },
     { name: 'wiki_lint', result: await wikiLintTool.handler({ workingDirectory }) },
     { name: 'wiki_delete', result: await wikiDeleteTool.handler({ page: 'aapanel-setup', workingDirectory }) },
+    { name: 'wiki_lookup', result: await wikiLookupTool.handler({ name: 'aapanel-setup', workingDirectory }) },
+    { name: 'wiki_read_id', result: await wikiReadIndexTool.handler({ id: 'note:1', workingDirectory }) },
   ];
 }
 
@@ -53,6 +59,8 @@ function assertNoFallbackWrites(sessionRepo: string, foreignRepo: string): void 
   expect(existsSync(join(sessionRepo, '.omc', 'wiki', 'foreign-page.md'))).toBe(false);
   expect(existsSync(join(foreignRepo, '.omc', 'wiki', 'foreign-page.md'))).toBe(false);
   expect(existsSync(join(sessionRepo, '.omc', 'wiki'))).toBe(false);
+  expect(existsSync(join(sessionRepo, '.omc', 'state', 'index'))).toBe(false);
+  expect(existsSync(join(foreignRepo, '.omc', 'state', 'index'))).toBe(false);
 }
 
 
@@ -237,7 +245,7 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
     expect(listResult.content[0].text).toContain('belongs to a different repository');
   });
 
-  it('all seven wiki tools reject a relative foreign alias without leaking canonical paths or writing', async () => {
+  it('all wiki tools reject a relative foreign alias without leaking canonical paths or writing', async () => {
     const relativeAlias = join('..', 'foreign-vault');
     const canonicalForeign = realpathSync(foreignRepo);
     const canonicalSession = realpathSync(sessionRepo);
@@ -251,6 +259,8 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
       'wiki_list',
       'wiki_lint',
       'wiki_delete',
+      'wiki_lookup',
+      'wiki_read_id',
     ]);
 
     for (const { result } of results) {
@@ -282,7 +292,7 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
     expect(existsSync(join(foreignRepo, '.omc', 'wiki', 'aapanel-setup.md'))).toBe(true);
   });
 
-  it('all seven wiki tools reject a non-git outside path without leaking the full trusted root', async () => {
+  it('all wiki tools reject a non-git outside path without leaking the full trusted root', async () => {
     const plainDir = join(tempDir, 'plain-notes');
     mkdirSync(plainDir, { recursive: true });
     const canonicalSession = realpathSync(sessionRepo);
@@ -299,7 +309,7 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
     assertNoFallbackWrites(sessionRepo, foreignRepo);
   });
 
-  it('all seven wiki tools reject a superproject path from a submodule cwd', async () => {
+  it('all wiki tools reject a superproject path from a submodule cwd', async () => {
     const parentDir = join(tempDir, 'superproject');
     mkdirSync(parentDir, { recursive: true });
     git(parentDir, 'init');
@@ -330,7 +340,7 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
     expect(existsSync(join(parentDir, '.omc', 'wiki'))).toBe(false);
   });
 
-  it('all seven wiki tools reject a nested git probe failure before IO', async () => {
+  it('all wiki tools reject a nested git probe failure before IO', async () => {
     const nested = join(sessionRepo, 'vendor', 'nested-foreign');
     mkdirSync(nested, { recursive: true });
     git(nested, 'init');
@@ -400,5 +410,27 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
     expect(text).toContain('searched 0 pages');
     expect(text).toContain(basename(sessionRepo));
     expect(text).not.toContain(sessionRepo);
+  });
+
+  it('the index variants reject a foreign-repository workingDirectory with the switch on, and create no index', async () => {
+    const previous = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    try {
+      const results = [
+        { name: 'wiki_query_index', result: await wikiQueryIndexTool.handler({ query: 'aaPanel', workingDirectory: foreignRepo }) },
+        { name: 'wiki_add_index', result: await wikiAddIndexTool.handler({ title: 'Foreign Page', content: 'should never be written', aliases: ['x'], workingDirectory: foreignRepo }) },
+        { name: 'wiki_read_id_note', result: await wikiReadIndexTool.handler({ id: 'note:1', workingDirectory: foreignRepo }) },
+        { name: 'wiki_read_id_wiki', result: await wikiReadIndexTool.handler({ id: 'wiki:aapanel-setup', workingDirectory: foreignRepo }) },
+      ];
+      for (const { name, result } of results) {
+        expect(result.isError, name).toBe(true);
+        expect(result.content[0].text, name).toContain('belongs to a different repository');
+      }
+    } finally {
+      if (previous === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = previous;
+    }
+    assertNoFallbackWrites(sessionRepo, foreignRepo);
+    expect(existsSync(join(foreignRepo, '.omc', 'wiki', 'aapanel-setup.md'))).toBe(true);
   });
 });

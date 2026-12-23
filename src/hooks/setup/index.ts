@@ -10,7 +10,6 @@
 import { existsSync, mkdirSync, readdirSync, statSync, lstatSync, unlinkSync, readFileSync, readlinkSync, writeFileSync, appendFileSync, symlinkSync, copyFileSync, renameSync } from 'fs';
 import { join } from 'path';
 
-import { registerBeadsContext } from '../beads-context/index.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES } from '../../lib/mode-names.js';
@@ -286,13 +285,6 @@ export async function processSetupInit(input: SetupInput): Promise<HookOutput> {
     result.env_vars_set = setEnvironmentVariables();
   } catch (err) {
     result.errors.push(err instanceof Error ? err.message : String(err));
-  }
-
-  // Register beads context if configured
-  try {
-    registerBeadsContext(input.session_id);
-  } catch {
-    // Silently fail - beads context is optional
   }
 
   const context = [
