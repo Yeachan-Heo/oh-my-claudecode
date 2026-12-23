@@ -51,6 +51,15 @@ export function offRecordCommand(prompt) {
   return command === "off" || command === "on" ? command : undefined;
 }
 
+/**
+ * True when the first line starts like the off-record command but is not it (`omc: off-record.`, another letter case). Such a
+ * prompt records nothing, so the caller says that the switch did not start.
+ */
+export function offRecordNearMiss(prompt) {
+  if (typeof prompt !== "string" || offRecordCommand(prompt) !== undefined) return false;
+  return prompt.split(/\r?\n/, 1)[0].trim().toLowerCase().startsWith(OFF_RECORD_PREFIX);
+}
+
 // The session id as a file name, the same rule the compaction module applies (safeName).
 function markerName(sessionId) {
   return String(sessionId ?? "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);

@@ -24,7 +24,8 @@ import { trustProjectSkills } from "./constants.js";
 import { expandTriggers } from "./transliteration-map.js";
 import { stripLeadingUtf8Bom } from "../../utils/frontmatter.js";
 import { getGlobalOmcConfigPath, getGlobalOmcConfigCandidates } from "../../utils/paths.js";
-import { isSkillCuratorEnabled, recordSkillUsage } from "./curator.js";
+import { isSkillCuratorEnabled, noteActivityWhileDisabled, recordSkillUsage } from "./curator.js";
+import { isStrictFuzzyEnabled } from "./matcher.js";
 
 // Re-export constants
 export { USER_SKILLS_DIR };
@@ -336,9 +337,11 @@ export function markSkillsInjected(
 
   // The usage counter counts a path once per session: only paths not yet injected in this session.
   const freshPaths = [...new Set(paths)].filter((path) => !existing.includes(path));
-  if (freshPaths.length > 0 && isSkillCuratorEnabled()) {
+  if (freshPaths.length > 0) {
     try {
-      recordSkillUsage(freshPaths, now, sessionId);
+      if (isSkillCuratorEnabled()) recordSkillUsage(freshPaths, now, sessionId);
+      // With the switch off nothing is counted, but the unobserved use must break the current observation run.
+      else noteActivityWhileDisabled(now);
     } catch {
       // Usage counting is best-effort and must never break the injection hook.
     }
@@ -559,12 +562,15 @@ function levenshteinDistance(str1: string, str2: string): number {
 function fuzzyMatchTrigger(prompt: string, trigger: string): number {
   const words = prompt.split(/\s+/).filter((w) => w.length > 0);
 
+  // Strict mode (OMC_SKILL_STRICT_FUZZY=1): a short prompt word ("a", "be") sits inside
+  // many triggers, so containment counts only for a word of 4+ characters that covers at
+  // least half the trigger. Off by default.
+  const strict = isStrictFuzzyEnabled();
+
   // Exact word match
   for (const word of words) {
     if (word === trigger) return 100;
-    // A short prompt word ("a", "be") sits inside many triggers, so containment
-    // counts only for a word of 4+ characters that covers at least half the trigger.
-    const coversTrigger = word.length >= 4 && word.length * 2 >= trigger.length;
+    const coversTrigger = !strict || (word.length >= 4 && word.length * 2 >= trigger.length);
     if (word.includes(trigger) || (coversTrigger && trigger.includes(word))) {
       return 80;
     }
