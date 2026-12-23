@@ -38,7 +38,7 @@ afterEach(() => {
 });
 
 describe('the store is out of reach of the MCP file, patch and folder tools', () => {
-  const FILE_TOOL_NAMES = ['text_read', 'text_edit', 'archive_read', 'sqlite_read', 'binary_open', 'telegram_send_file', 'mcp__t__text_read', 'mcp__plugin_oh-my-claudecode_t__text_edit'];
+  const FILE_TOOL_NAMES = ['text_read', 'text_edit', 'archive_read', 'sqlite_read', 'binary_open', 'telegram_send_file', 'conflict_list', 'conflict_resolve', 'mcp__t__text_read', 'mcp__plugin_oh-my-claudecode_t__text_edit', 'mcp__t__conflict_resolve'];
   let project: string;
   let storeFile: string;
 
