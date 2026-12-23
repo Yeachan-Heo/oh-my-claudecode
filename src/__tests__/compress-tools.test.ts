@@ -11,6 +11,7 @@ import { join } from 'node:path';
 
 import { savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
 import { originalPath } from '../../scripts/lib/tool-output-compress.mjs';
+import { secretsDir, setSecret } from '../../scripts/lib/secret-store.mjs';
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
 import { ctxCompressTool, ctxStatsTool } from '../tools/compress-tools.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
@@ -261,6 +262,21 @@ describe('output_fetch reads the original of ctx_compress back', () => {
     const stored = join(getOmcRoot(sandbox.root), 'state', 'compress', SESSION, `${hash}.txt`);
     expect(existsSync(stored)).toBe(true);
     expect(readFileSync(stored, 'utf8')).not.toContain(key);
+  });
+});
+
+describe('ctx_compress and the stored secrets', () => {
+  it('keeps a stored secret out of the reply and the stored original while the secrets group is on', async () => {
+    const secret = 'pa|ss-SECRET-4471';
+    await withEnv({ OMC_HOME: join(base, 'omc-home'), OMC_ENABLE_TOOLS: 'compress,secrets' }, async () => {
+      setSecret(secretsDir(), { name: 'DEPLOY_KEY', kind: 'env', value: secret });
+      const original = logWithErrors().replace('ERROR disk full at step 4000', `ERROR login with ${secret} failed`);
+      const text = replyText(await compress({ content: original }));
+      expect(text).not.toContain(secret);
+      const fetched = fetchedText(await fetchOutput({ sha: hashOf(text), pattern: 'login with' }));
+      expect(fetched).toContain('login with');
+      expect(fetched).not.toContain(secret);
+    });
   });
 });
 

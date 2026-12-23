@@ -1495,11 +1495,12 @@ function resultText(toolName, value) {
   return null;
 }
 
-// The command of a Bash call, or null. The input is either the object of the call or its command text.
+// The command of a Bash call, or null. The input is either the object of the call or its command text. A secret proxy wrapper is
+// unwrapped to the command it runs, so the rules and the filter of that command apply.
 function bashCommand(data) {
   const input = data.tool_input || data.toolInput || {};
-  if (typeof input === 'string') return input;
-  return typeof input.command === 'string' ? input.command : null;
+  const command = typeof input === 'string' ? input : typeof input.command === 'string' ? input.command : null;
+  return command === null ? null : unwrapSecretProxy(command);
 }
 
 // The text blocks of an MCP result: the array itself, or the `content` array of an object. Null for any other shape.
