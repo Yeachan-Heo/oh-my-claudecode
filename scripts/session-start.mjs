@@ -1099,6 +1099,20 @@ function formatUpdateNoticeForUser(updateInfo, options = {}) {
   return `[OMC UPDATE AVAILABLE] oh-my-claudecode v${latestVersion} is available (current: v${currentVersion}). ${action}`;
 }
 
+// The facts saved before a compaction (OMC_MEMORY_FLUSH=active, scripts/lib/memory-flush-restore.mjs) as a start block: the facts in their
+// session-restore frame, read but not confirmed. The caller commits it once the final context carries it. Advisory: null on any failure.
+async function readFactsRestoreClaim(source, sessionId) {
+  if (source !== 'compact' || !sessionId) return null;
+  try {
+    const { readMemoryFlushRestore } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-flush-restore.mjs')).href);
+    const claim = readMemoryFlushRestore(process.env, homedir(), sessionId);
+    if (!claim) return null;
+    return { ...claim, full: `<session-restore kind="facts">\n\n${cleanBlock(claim.full)}\n\n</session-restore>\n\n---\n` };
+  } catch {
+    return null;
+  }
+}
+
 function buildSessionStartAdditionalContext(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return '';
 
@@ -1992,12 +2006,18 @@ async function main() {
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
       // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
       const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
-      const additionalContext = buildSessionStartAdditionalContext([
+      const noWorkspaceBlocks = [
         compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
         await whatsNewNoticeMessage(),
         beads,
-      ].filter(Boolean));
+      ].filter(Boolean);
+      // The facts before a compaction are fitted after the other blocks; their file is confirmed only once the final context carries them.
+      const factsClaim = await readFactsRestoreClaim(data.source, noWorkspaceSessionId);
+      const factsDelivered = factsClaim ? fitStartBlocks(noWorkspaceBlocks, [factsClaim], resolveSessionStartContextBudget()) : [];
+      const additionalContext = buildSessionStartAdditionalContext([...noWorkspaceBlocks, ...factsDelivered]);
+      // The facts file goes only when the whole block is in the final context: a block the budget cut keeps its file.
+      if (factsDelivered.length > 0 && additionalContext.includes(factsDelivered[0])) factsClaim.commit();
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
           continue: true,
@@ -2099,16 +2119,11 @@ async function main() {
         // The pointers are advisory.
       }
     }
-    // Facts saved before the compaction (OMC_MEMORY_FLUSH=active): the model's note of the session, one block of at most 1200 bytes. Advisory.
-    if (data.source === 'compact' && sessionId) {
-      try {
-        const { memoryFlushRestoreBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-flush-restore.mjs')).href);
-        const facts = memoryFlushRestoreBlock(process.env, homedir(), sessionId);
-        if (facts) messages.push(`<session-restore>\n\n${cleanBlock(facts)}\n\n</session-restore>\n\n---\n`);
-      } catch {
-        // The facts are advisory: session start goes on without them.
-      }
-    }
+    // Facts saved before the compaction (OMC_MEMORY_FLUSH=active): the model's note of the session, one block of at most 1200 bytes, fitted like
+    // the handoff block, after the checkpoint restore and the compaction registry (no priority of its own). Its file is confirmed only when the whole block is in the final context (below).
+    const factsClaim = await readFactsRestoreClaim(data.source, sessionId);
+    const factsDelivered = factsClaim ? fitStartBlocks(messages, [factsClaim], resolveSessionStartContextBudget()) : [];
+    if (factsDelivered.length > 0) messages = [...messages, ...factsDelivered];
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
     let listLineAdded = (compaction.context || '').includes('Open tasks: ');
     if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
@@ -2697,6 +2712,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     }
 
     // Claim only what the final context carries (after the context is built, as the restore claim is).
+    // The facts file goes only when the whole block is in the final context: a block the budget cut keeps its file.
+    if (factsDelivered.length > 0 && additionalContext.includes(factsDelivered[0])) factsClaim.commit();
     if (handoffDelivered.length > 0) {
       commitDeliveredStartBlocks([handoffClaim.block], handoffDelivered, additionalContext);
     }
