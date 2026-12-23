@@ -468,8 +468,8 @@ function spawnHostReader(args) {
  * The Windows host reader (run by scripts/lib/session-recover-host.mjs). It reads the process table once and writes the claude host
  * into the record, but only while that record still carries this start's token. The search starts at the runner's parent, which
  * outlives the hook, and falls back to the hook's own ancestors. A start pid that started after the record was written (`writtenAt`,
- * epoch milliseconds) is a reused pid, not the process the hook saw, so it counts as missing. The record is written only when the chain
- * is complete: a missing link, a failed read or a broken table leaves it unreadable, never a host of nothing.
+ * epoch milliseconds) is a reused pid, not the process the hook saw, so it counts as missing. A broken chain (a missing link,
+ * a failed read, a broken table) leaves the record unreadable; a complete chain with no claude host records no host.
  */
 export function readHostIntoRecord({ omcRoot, sid, startToken, hookPid, runnerParent, writtenAt }) {
   if (!Number.isFinite(writtenAt)) return;
@@ -488,10 +488,15 @@ export function readHostIntoRecord({ omcRoot, sid, startToken, hookPid, runnerPa
   };
   let host;
   try {
-    host = hostProcess(runnerParent, lookup) ?? hostProcess(hookPid, lookup);
+    host = hostProcess(runnerParent, lookup);
   } catch {
-    // HostChainBroken: a link of the chain is missing, so the record keeps hostUnreadable.
-    return;
+    // The runner's chain is broken (a link missing or reused): the hook's own ancestors are the next try.
+    try {
+      host = hostProcess(hookPid, lookup);
+    } catch {
+      // Both chains are broken: the record keeps hostUnreadable.
+      return;
+    }
   }
   const record = readRecoverRecord(omcRoot, sid);
   if (!record || record.startToken !== startToken || record.hostUnreadable !== true) return;
