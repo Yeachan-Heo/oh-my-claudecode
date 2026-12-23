@@ -1842,8 +1842,13 @@ async function absorbedAdvisoryMessages(location, sessionId) {
 // Finished media jobs (OMC_ENABLE_TOOLS=media) under one state root, as a start block. The notice is read in a child step, so it is
 // the same in the workspace and the no-workspace path. The caller marks the jobs delivered (commit) only once the notice is in its
 // final context. Without the media group nothing is forked and the result is null.
+// The media group switch. The no-workspace path reads it before it resolves a state root, so a disabled group resolves nothing.
+function mediaGroupEnabled() {
+  return isToolGroupEnabled('media', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS);
+}
+
 async function mediaStartBlock(stateRoot) {
-  if (!isToolGroupEnabled('media', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return null;
+  if (!mediaGroupEnabled()) return null;
   const step = await settledStep(runAbsorbedStep('media', { stateRoot }));
   if (!step) return null;
   return {
@@ -2031,7 +2036,7 @@ async function main() {
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
-      const mediaBlock = isTopLevelSession(data) ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
+      const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
       // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
       const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
       const beforeMedia = [compaction.context ? cleanBlock(compaction.context) : '', ...advisories].filter(Boolean);
