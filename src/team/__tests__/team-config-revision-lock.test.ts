@@ -128,7 +128,7 @@ describe('team config revision transaction', () => {
     await reserveTeamInstance({ teamName: startupTeamName, cwd, instanceId: instance.instance_id });
     const pendingPath = absPath(cwd, TeamPaths.config(startupTeamName));
     mkdirSync(join(pendingPath, '..'), { recursive: true });
-    writeFileSync(pendingPath, JSON.stringify(buildTeamInstancePendingConfig(instance)));
+    writeFileSync(pendingPath, JSON.stringify(buildTeamInstancePendingConfig(instance, instance.cwd)));
 
     const config: TeamConfig = {
       ...initialConfig(),

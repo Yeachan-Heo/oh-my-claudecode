@@ -1468,6 +1468,53 @@ describe('runtime v2 startup inbox dispatch', () => {
     if (cwd) await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
+  it('starts a team from the repository root with its work and state in the root', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-root-start-');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Dispatch test', description: 'Verify root start directory' }],
+      cwd,
+    });
+
+    expect(mocks.createTeamSession).toHaveBeenCalledWith('dispatch-team', 0, cwd, { newWindow: false });
+    expect(mocks.spawnWorkerInPane).toHaveBeenCalledWith('dispatch-session', '%2', expect.objectContaining({ cwd }));
+    const config = JSON.parse(await readFile(join(cwd, '.omc', 'state', 'team', 'dispatch-team', 'config.json'), 'utf8')) as { leader_cwd?: string };
+    expect(config.leader_cwd).toBe(cwd);
+  });
+
+  it('starts a team from a subdirectory in that directory and keeps its state at the repository root', async () => {
+    // mkdtempFixture returns the realpath, so the paths below are canonical and compare directly.
+    const repo = await mkdtempFixture('omc-runtime-v2-subdir-start-');
+    cwd = repo;
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repo, stdio: 'pipe' });
+    await writeFile(join(repo, 'README.md'), 'subdirectory start test\n', 'utf-8');
+    execFileSync('git', ['add', 'README.md'], { cwd: repo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'initial'], { cwd: repo, stdio: 'pipe' });
+    const pkg = join(repo, 'pkg');
+    await mkdir(pkg, { recursive: true });
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    await startTeamV2({
+      teamName: 'dispatch-team',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Dispatch test', description: 'Verify subdirectory start directory' }],
+      cwd: pkg,
+    });
+
+    expect(mocks.createTeamSession).toHaveBeenCalledWith('dispatch-team', 0, pkg, { newWindow: false });
+    expect(mocks.spawnWorkerInPane).toHaveBeenCalledWith('dispatch-session', '%2', expect.objectContaining({ cwd: pkg }));
+    const config = JSON.parse(await readFile(join(repo, '.omc', 'state', 'team', 'dispatch-team', 'config.json'), 'utf8')) as { leader_cwd?: string };
+    expect(config.leader_cwd).toBe(pkg);
+    expect(existsSync(join(pkg, '.omc'))).toBe(false);
+  });
+
   it('writes durable inbox dispatch evidence when startup worker notification succeeds', async () => {
     cwd = await mkdtempFixture('omc-runtime-v2-dispatch-');
     const { startTeamV2 } = await import('../runtime-v2.js');
