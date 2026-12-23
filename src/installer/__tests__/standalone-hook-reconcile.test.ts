@@ -65,6 +65,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'beads-detect.mjs',
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
+  'completion-claim.mjs',
   'config-dir.mjs',
   'end-gates.mjs',
   'finalize-config.mjs',
