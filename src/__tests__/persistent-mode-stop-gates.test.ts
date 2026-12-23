@@ -10,7 +10,6 @@ import { copyHookLibDir } from "./helpers/hook-lib.js";
 import { provisionStandaloneStateLockBridge } from "../installer/index.js";
 // @ts-expect-error the gate module has no type declarations
 import { requireFinalize } from "../../scripts/lib/end-gates.mjs";
-// @ts-expect-error the hook helper module has no type declarations
 import { resolveOmcStateRoot } from "../../scripts/lib/state-root.mjs";
 
 const WORKTREE = process.cwd();
