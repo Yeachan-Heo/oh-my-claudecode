@@ -3,7 +3,7 @@
 // that, so the failure cleanup (unstaging the turn's files) and the notice still run.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -188,6 +188,8 @@ describe('turn commit behaviour in a temporary repository', () => {
 
     // The next turn's first write saves the user's dirty files; the two files must stay out of that commit too.
     const nextStart = autoCommit.dirtySnapshot(dir);
+    writeFileSync(join(dir, 'notes.txt'), 'user notes, edited\n');
+    writeFileSync(join(dir, '.env'), 'TOKEN=edited\n');
     expect(autoCommit.saveDirtyTracked(dir)).toEqual({ saved: false, failed: false });
     writeFileSync(join(dir, 'b.txt'), 'agent again\n');
     expect(autoCommit.commitTurnChanges(dir, { ...turn, startDirty: nextStart })).toEqual({ committed: true, failed: false });
@@ -197,8 +199,103 @@ describe('turn commit behaviour in a temporary repository', () => {
     expect(committed).not.toContain('notes.txt');
     expect(committed).not.toContain('.env');
     expect(git(dir, ['ls-files']).split('\n')).toEqual(expect.arrayContaining(['.env', 'notes.txt']));
-    expect(readFileSync(join(dir, 'notes.txt'), 'utf8')).toBe('user notes\n');
-    expect(readFileSync(join(dir, '.env'), 'utf8')).toBe('TOKEN=user\n');
+    expect(readFileSync(join(dir, 'notes.txt'), 'utf8')).toBe('user notes, edited\n');
+    expect(readFileSync(join(dir, '.env'), 'utf8')).toBe('TOKEN=edited\n');
+  });
+
+  it('leaves a rename the user made before the turn out of both commits, with the untracked file that took its old name', () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'config.json'), 'base\n');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'config']);
+    git(dir, ['mv', 'config.json', 'config.example.json']);
+    writeFileSync(join(dir, 'config.json'), 'REAL-SECRET\n');
+    const startDirty = autoCommit.dirtySnapshot(dir);
+    expect(autoCommit.saveDirtyTracked(dir)).toEqual({ saved: false, failed: false });
+    writeFileSync(join(dir, 'a.txt'), 'agent\n');
+
+    expect(autoCommit.commitTurnChanges(dir, { ...turn, startDirty })).toEqual({ committed: true, failed: false });
+
+    expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n')).toEqual(['a.txt']);
+    expect(git(dir, ['show', 'HEAD:config.json'])).toBe('base');
+    expect(() => git(dir, ['cat-file', '-e', 'HEAD:config.example.json'])).toThrow();
+    expect(git(dir, ['diff', '--cached', '--name-status', '--no-renames']).split('\n').sort()).toEqual(['A\tconfig.example.json', 'D\tconfig.json']);
+    expect(readFileSync(join(dir, 'config.json'), 'utf8')).toBe('REAL-SECRET\n');
+    expect(readFileSync(join(dir, 'config.example.json'), 'utf8')).toBe('base\n');
+  });
+
+  it('leaves a file the user moved and marked with git add -N out of both commits, also after the agent edits it', () => {
+    const dir = repo();
+    renameSync(join(dir, 'a.txt'), join(dir, 'moved.txt'));
+    git(dir, ['add', '-N', 'moved.txt']);
+    const startDirty = autoCommit.dirtySnapshot(dir);
+    expect(autoCommit.saveDirtyTracked(dir)).toEqual({ saved: false, failed: false });
+    writeFileSync(join(dir, 'moved.txt'), 'agent\n');
+    writeFileSync(join(dir, 'pages', 'd.ts'), 'agent\n');
+
+    expect(autoCommit.commitTurnChanges(dir, { ...turn, startDirty })).toEqual({ committed: true, failed: false });
+
+    expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n')).toEqual(['pages/d.ts']);
+    const status = git(dir, ['status', '--porcelain']);
+    expect(status).toContain('A moved.txt');
+    expect(status).toContain('D a.txt');
+    expect(readFileSync(join(dir, 'moved.txt'), 'utf8')).toBe('agent\n');
+  });
+
+  it('leaves a rename whose content the user rewrote out of both commits, also after the agent edits it', () => {
+    const dir = repo();
+    git(dir, ['mv', 'a.txt', 'renamed.txt']);
+    writeFileSync(join(dir, 'renamed.txt'), 'user rewrite\n');
+    git(dir, ['add', 'renamed.txt']);
+    const startDirty = autoCommit.dirtySnapshot(dir);
+    expect(autoCommit.saveDirtyTracked(dir)).toEqual({ saved: false, failed: false });
+    writeFileSync(join(dir, 'renamed.txt'), 'agent edit\n');
+    writeFileSync(join(dir, 'pages', 'd.ts'), 'agent\n');
+
+    expect(autoCommit.commitTurnChanges(dir, { ...turn, startDirty })).toEqual({ committed: true, failed: false });
+
+    expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n')).toEqual(['pages/d.ts']);
+    expect(git(dir, ['show', 'HEAD:a.txt'])).toBe('base');
+    expect(git(dir, ['diff', '--cached', '--name-status', '--no-renames']).split('\n').sort()).toEqual(['A\trenamed.txt', 'D\ta.txt']);
+    expect(readFileSync(join(dir, 'renamed.txt'), 'utf8')).toBe('agent edit\n');
+  });
+
+  it('leaves a file the user staged with git add out of both commits, also after the agent edits it', () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'feature.js'), 'user feature\n');
+    git(dir, ['add', 'feature.js']);
+    const startDirty = autoCommit.dirtySnapshot(dir);
+    expect(autoCommit.saveDirtyTracked(dir)).toEqual({ saved: false, failed: false });
+    writeFileSync(join(dir, 'feature.js'), 'agent edit\n');
+    writeFileSync(join(dir, 'a.txt'), 'agent\n');
+
+    expect(autoCommit.commitTurnChanges(dir, { ...turn, startDirty })).toEqual({ committed: true, failed: false });
+
+    expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n')).toEqual(['a.txt']);
+    expect(() => git(dir, ['cat-file', '-e', 'HEAD:feature.js'])).toThrow();
+    expect(git(dir, ['diff', '--cached', '--name-only'])).toBe('feature.js');
+    expect(readFileSync(join(dir, 'feature.js'), 'utf8')).toBe('agent edit\n');
+  });
+
+  it('saves the other changed tracked file and leaves a rename whose target the user deleted out of both commits', () => {
+    const dir = repo();
+    git(dir, ['mv', 'a.txt', 'c.txt']);
+    rmSync(join(dir, 'c.txt'));
+    writeFileSync(join(dir, 'pages', 'd.ts'), 'user d\n');
+    const startDirty = autoCommit.dirtySnapshot(dir);
+
+    expect(autoCommit.saveDirtyTracked(dir)).toEqual({ saved: true, failed: false });
+    expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n')).toEqual(['pages/d.ts']);
+    expect(git(dir, ['show', 'HEAD:pages/d.ts'])).toBe('user d');
+    writeFileSync(join(dir, 'pages', '[id].ts'), 'agent\n');
+
+    expect(autoCommit.commitTurnChanges(dir, { ...turn, startDirty })).toEqual({ committed: true, failed: false });
+
+    expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n')).toEqual(['pages/[id].ts']);
+    expect(git(dir, ['show', 'HEAD:a.txt'])).toBe('base');
+    expect(() => git(dir, ['cat-file', '-e', 'HEAD:c.txt'])).toThrow();
+    expect(git(dir, ['diff', '--cached', '--name-status', '--no-renames']).split('\n').sort()).toEqual(['A\tc.txt', 'D\ta.txt']);
+    expect(() => readFileSync(join(dir, 'a.txt'))).toThrow();
   });
 
   it('keeps the user staged files staged when a git hook refuses the commit', () => {

@@ -20,7 +20,7 @@ export const COMMIT_TIMEOUT_MS = 5_000;
 export const RESTORE_TIMEOUT_MS = 2_000;
 const OMC_STATE_EXCLUDE = ':(exclude,glob)**/.omc/**';
 const MID_OPERATION = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'];
-// Untracked files that look like credentials are never committed by the turn; they stay dirty for the user.
+// Files HEAD does not know that look like credentials are never committed by the turn; they stay dirty for the user.
 const CREDENTIAL_NAME = /^(\.env(\..*)?|\.envrc|id_(rsa|dsa|ecdsa|ed25519)(\..*)?|.*\.(pem|key|p12|pfx))$/i;
 const SUBJECT_CHARS = 60;
 export const SAVE_SUBJECT = 'chore(omc): save uncommitted changes';
@@ -44,30 +44,27 @@ export function repoRoot(cwd, budget) {
 }
 
 /**
- * Dirty entries (tracked and untracked, excluding .omc state): { code, path, from }, paths relative to the toplevel. Without `renames`
- * a rename is a deletion and an addition; with it, a rename is one entry: `path` is the new name and `from` the old one.
+ * Dirty entries (tracked and untracked, excluding .omc state): { code, path }, paths relative to the toplevel. Renames are off, so a
+ * rename is a deletion and an addition, and each rule below works on the two names alone. A directory in the status (a nested
+ * repository, an untracked directory, a submodule) is no file a turn can commit.
  */
-function dirtyEntries(root, budget, renames = false) {
-  const raw = git(root, ['status', '--porcelain=v1', '-z', '-uall', renames ? '--find-renames' : '--no-renames', '--', '.', OMC_STATE_EXCLUDE], undefined, timeFor(budget));
-  const fields = raw.split('\0');
-  const entries = [];
-  for (let index = 0; index < fields.length; index += 1) {
-    const field = fields[index];
-    if (!field) continue;
-    const code = field.slice(0, 2);
-    // -z writes a rename as "XY new\0old\0": the old name is the field after the entry.
-    let from;
-    if (renames && code[0] === 'R') {
-      index += 1;
-      from = fields[index];
-    }
-    entries.push({ code, path: field.slice(3), from });
-  }
-  // A file added to the index and then deleted from the worktree (AD) is in no commit of the turn: it has no HEAD entry, and its
-  // index entry is the user's. A directory in the status (a nested repository, an untracked directory, a submodule) is no file a turn can commit.
-  return entries
-    .filter((entry) => entry.code !== 'AD')
+function dirtyEntries(root, budget) {
+  const raw = git(root, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--', '.', OMC_STATE_EXCLUDE], undefined, timeFor(budget));
+  return raw
+    .split('\0')
+    .filter((field) => field)
+    .map((field) => ({ code: field.slice(0, 2), path: field.slice(3) }))
     .filter((entry) => !entry.path.endsWith('/') && lstatSync(join(root, entry.path), { throwIfNoEntry: false })?.isDirectory() !== true);
+}
+
+/** The entries a turn can commit: a file added to the index and deleted from the worktree (AD) has no HEAD entry, and its index entry is the user's. */
+function turnEntries(entries) {
+  return entries.filter((entry) => entry.code !== 'AD');
+}
+
+/** A path HEAD does not know: untracked (`??`) or added to the index (`A `, `AM`, or ` A` from `git add -N`). */
+function unknownToHead(entry) {
+  return entry.code === '??' || entry.code.includes('A');
 }
 
 /** True during a merge, rebase, cherry-pick or revert, or when a path is unmerged: the index is the user's then. */
@@ -124,14 +121,18 @@ function headOf(root, budget) {
   }
 }
 
-/** path -> state for every dirty path now; taken at the start of a turn. */
+/**
+ * path -> state for every dirty path now; taken at the start of a turn. A path HEAD does not know (see unknownToHead) is the user's
+ * file and is recorded as 'untracked', whatever other entry the same path has, so the order of the entries does not matter.
+ */
 export function dirtySnapshot(cwd) {
   const root = repoRoot(cwd);
   if (!root) return {};
   // An untracked path is only looked up by name at Stop, so it is recorded without a hash.
-  const entries = dirtyEntries(root);
-  const states = worktreeStates(root, entries.filter((entry) => entry.code !== '??').map((entry) => entry.path));
-  return Object.fromEntries(entries.map((entry) => [entry.path, entry.code === '??' ? 'untracked' : states.get(entry.path)]));
+  const entries = turnEntries(dirtyEntries(root));
+  const untracked = new Set(entries.filter(unknownToHead).map((entry) => entry.path));
+  const states = worktreeStates(root, entries.filter((entry) => !untracked.has(entry.path)).map((entry) => entry.path));
+  return Object.fromEntries(entries.map((entry) => [entry.path, untracked.has(entry.path) ? 'untracked' : states.get(entry.path)]));
 }
 
 function commitMessage(subject, paths, trailers = []) {
@@ -192,16 +193,17 @@ function restoreIndex(root, tree, budget = { deadline: Date.now() + RESTORE_TIME
 }
 
 /**
- * Paths of the save commit: the tracked ones (modified, deleted, staged changes) and both names of a rename of a tracked file.
- * An addition HEAD does not know (`A `, `AM`, or ` A` from `git add -N`) is left as the user staged it: the turn may have started
- * it untracked, and nothing here saves it.
+ * Paths of the save commit: the paths HEAD knows, modified or deleted. Left as the user has them: a path with an untracked entry (`??`,
+ * which includes a `D ` of a tracked file whose name a new untracked file took), an addition (see unknownToHead), and, while the status
+ * holds any addition, a deletion, because it may be the old name of a rename whose new name is that addition. Such a rename stays in
+ * the index and on disk, and the turn commit does not touch it either.
  */
 function savedPaths(entries) {
-  return entries.flatMap((entry) => {
-    if (entry.from !== undefined) return [entry.path, entry.from];
-    if (entry.code === '??' || entry.code.includes('A')) return [];
-    return [entry.path];
-  });
+  const untracked = new Set(entries.filter((entry) => entry.code === '??').map((entry) => entry.path));
+  const anyAddition = entries.some((entry) => entry.code.includes('A'));
+  return entries
+    .filter((entry) => !untracked.has(entry.path) && !unknownToHead(entry) && !(anyAddition && entry.code.includes('D')))
+    .map((entry) => entry.path);
 }
 
 /**
@@ -211,7 +213,7 @@ function savedPaths(entries) {
 export function saveDirtyTracked(cwd) {
   const root = repoRoot(cwd);
   if (!root) return { saved: false, failed: false };
-  const entries = dirtyEntries(root, undefined, true);
+  const entries = dirtyEntries(root);
   if (indexIsBusy(root, entries)) return { saved: false, failed: false };
   const paths = savedPaths(entries);
   if (paths.length === 0) return { saved: false, failed: false };
@@ -237,14 +239,16 @@ export function commitTurnChanges(cwd, { sessionId, turn, prompt, startDirty, bu
   try {
     root = repoRoot(cwd, budget);
     if (!root) return { committed: false, failed: false };
-    const entries = dirtyEntries(root, budget);
+    const entries = turnEntries(dirtyEntries(root, budget));
     if (indexIsBusy(root, entries, budget)) return { committed: false, failed: false };
     // A path untracked at the start of the turn stays the user's even after the agent's `git add -A` has staged it.
     const own = entries.filter((entry) => !untrackedAtStart(startDirty, entry.path));
     const states = worktreeStates(root, own.filter((entry) => entry.code !== '??').map((entry) => entry.path), budget);
     for (const entry of own) {
+      // A file HEAD does not know is the turn's only when its name is no credential.
+      if (unknownToHead(entry) && CREDENTIAL_NAME.test(basename(entry.path))) continue;
       if (entry.code === '??') {
-        if (!Object.hasOwn(startDirty, entry.path) && !CREDENTIAL_NAME.test(basename(entry.path))) changed.push(entry.path);
+        if (!Object.hasOwn(startDirty, entry.path)) changed.push(entry.path);
         continue;
       }
       const baseline = Object.hasOwn(startDirty, entry.path) ? startDirty[entry.path] : headBlob(root, entry.path, budget);
