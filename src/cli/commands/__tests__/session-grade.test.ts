@@ -669,6 +669,7 @@ describe('open items, advisor answer and read-only advisor args', () => {
     ageFile(transcriptPath(), HOUR_MS);
 
     expect(await sessionGradeCommand(SESSION, { graders: writeGraders('g.json', [{ type: 'open_tasks' }]), workingDirectory: repoRoot }, newLogger())).toBe(1);
+    expect(runGraders(parseGraders([{ type: 'open_tasks' }]), await readTranscript(transcriptPath()))[0]).toMatchObject({ passed: false, detail: '1 open item' });
   });
 
   it('starts the first pending task by itself, as the task list tool does', async () => {
