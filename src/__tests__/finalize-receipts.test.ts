@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { isReceiptValid, readReceipt, readReview, recordReview, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
-// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { proposeFinalizeCommands, readProjectFinalizeSection, stripJsonc, writeFinalizeSection } from '../../scripts/lib/finalize-config.mjs';
 
 const GIT_ENV = {

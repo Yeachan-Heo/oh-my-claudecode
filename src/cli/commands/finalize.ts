@@ -10,7 +10,6 @@ import { commandProblems, gitHead, recordCiReceipt, recordReview, repoState, run
 import { evaluateFinalize } from "../../../scripts/lib/finalize-verdict.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { requireFinalize } from "../../../scripts/lib/end-gates.mjs";
-// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { projectRoot, proposeFinalizeCommands, readProjectFinalizeSection, writeFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
 
 export interface FinalizeCommand {
