@@ -2876,7 +2876,6 @@ program.addCommand(remoteCommand());
 program.addCommand(secretCommand());
 program.addCommand(profileCommand());
 
-
 /**
  * Returns the fully-configured commander program.
  *

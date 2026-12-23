@@ -116,7 +116,6 @@
     "./skills/models/",
     "./skills/moonshot/",
     "./skills/native-first/",
-    "./skills/moonshot/",
     "./skills/omc-doctor/",
     "./skills/omc-reference/",
     "./skills/omc-setup/",
