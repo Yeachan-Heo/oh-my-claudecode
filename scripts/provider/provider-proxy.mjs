@@ -505,7 +505,7 @@ function resolveOptions(parsed, env) {
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
   opts.moaEnabled = env.OMC_MOA === '1';
   opts.moaTargets = resolveMoaTargets(profile, env);
-  if (opts.pool && profile.accountPool.fallbackProfile) opts.fallbackProfile = checkFallbackStateDir(profile, env);
+  if (opts.pool && profile.accountPool.fallbackProfile) opts.fallbackProfile = loadFallbackProfile(profile, env);
   return opts;
 }
 
@@ -882,7 +882,8 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
       sendJson(res, 502, wireErrorBody(502, 'upstream stream is encoded'));
       return;
     }
-    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids }));
+    const redact = (text) => redactText(text, secrets);
+    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids, redact }));
     return;
   }
   const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes);
@@ -892,8 +893,9 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
     if (text === null) throw new wire.WireError('upstream answer could not be decoded', 502);
     sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids));
   } catch (error) {
+    const status = error instanceof wire.WireError ? error.status : 502;
     const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
-    sendJson(res, 502, wireErrorBody(502, message));
+    sendJson(res, status, wireErrorBody(status, redactText(message, secrets)));
   }
 }
 
@@ -1530,7 +1532,7 @@ function startServer(opts, auth, clientToken, onReady) {
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
       const pathOnly = target.split('?')[0];
-      if (pathOnly === '/v1/messages/count_tokens' && wire.usesTranslation(models)) {
+      if (pathOnly === '/v1/messages/count_tokens' && (wire.usesTranslation(models) || wire.usesTranslation(fallbackRoute?.models))) {
         status = 404;
         sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
         return;
@@ -2147,9 +2149,8 @@ function fallbackEnvOf(env) {
   return copy;
 }
 
-// Refuses a fallback profile whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
-// Returns the loaded fallback profile.
-function checkFallbackStateDir(profile, env) {
+// Loads the fallback profile. Refuses one whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
+function loadFallbackProfile(profile, env) {
   const fallbackEnv = fallbackEnvOf(env);
   let fallback;
   try {
@@ -2229,11 +2230,12 @@ function serve(opts, env) {
 
 // --- control commands -----------------------------------------------------------------------------
 
-function pidGone(pid) {
+export function pidGone(pid) {
   try {
     process.kill(pid, 0);
-  } catch {
-    return true;
+  } catch (error) {
+    // EPERM means the process exists under another uid: it is alive, and lockOwnerAlive treats it the same way.
+    return error?.code === 'ESRCH';
   }
   try {
     // A zombie still answers signal 0; its state letter is Z.
@@ -2251,7 +2253,7 @@ function runningServer(dir) {
   return proxyState.isLive(state) ? state : null;
 }
 
-async function stopServer(dir, state) {
+export async function stopServer(dir, state) {
   try {
     process.kill(state.pid, 'SIGTERM');
   } catch { /* gone already */ }
@@ -2264,7 +2266,9 @@ async function stopServer(dir, state) {
     const killDeadline = Date.now() + STOP_WAIT_MS;
     while (Date.now() < killDeadline && !pidGone(state.pid)) await pause(STOP_POLL_MS);
   }
+  if (!pidGone(state.pid)) return false; // still alive: the state files stay, so status and a later stop still find it
   removeStateFiles(dir);
+  return true;
 }
 
 function lockOwnerAlive(lock) {
@@ -2410,20 +2414,23 @@ function checkKeys(opts, env) {
   return true;
 }
 
-async function commandStart(opts, env) {
+export async function commandStart(opts, env) {
   if (!checkKeys(opts, env)) return EXIT.MISSING;
   const dir = opts.stateDir;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
+  // Returns the exit code when start is finished (a live server is reused, or it could not be stopped), null to start.
   const alreadyRunning = async (state) => {
     if (normalizeTarget(state.target) !== opts.upstream.target) {
-      await stopServer(dir, state);
-      return false;
+      if (await stopServer(dir, state)) return null;
+      process.stderr.write(`provider-proxy: pid=${state.pid} runs another target and could not be stopped; its state files are kept\n`);
+      return EXIT.FAILURE;
     }
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
     if (health && (health.translation ?? '') !== translationOf(opts)) {
-      await stopServer(dir, state);
-      return false;
+      if (await stopServer(dir, state)) return null;
+      process.stderr.write(`provider-proxy: pid=${state.pid} runs other model translation and could not be stopped; its state files are kept\n`);
+      return EXIT.FAILURE;
     }
     if (health && (health.values ?? '') !== valuesOf(opts)) {
       await stopServer(dir, state);
@@ -2432,11 +2439,12 @@ async function commandStart(opts, env) {
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
     process.stdout.write(`already running pid=${state.pid} port=${state.port} limit=${limit}${note}\n`);
-    return true;
+    return EXIT.OK;
   };
 
   let state = runningServer(dir);
-  if (state && (await alreadyRunning(state))) return EXIT.OK;
+  const early = state ? await alreadyRunning(state) : null;
+  if (early !== null) return early;
 
   const lock = await acquireStartLock(dir);
   if (!lock) {
@@ -2446,7 +2454,8 @@ async function commandStart(opts, env) {
   try {
     // Another starter may have finished while this one waited for the lock.
     state = runningServer(dir);
-    if (state && (await alreadyRunning(state))) return EXIT.OK;
+    const late = state ? await alreadyRunning(state) : null;
+    if (late !== null) return late;
     removeStateFiles(dir); // stale files of a killed server
 
     const tokenFile = ensureClientToken(opts);
@@ -2502,7 +2511,7 @@ async function commandVision(parsed, env) {
   return EXIT.OK;
 }
 
-async function commandStop(dir) {
+export async function commandStop(dir) {
   const state = runningServer(dir);
   if (!state) {
     removeStateFiles(dir);
@@ -2511,7 +2520,10 @@ async function commandStop(dir) {
     process.stdout.write('not running\n');
     return EXIT.OK;
   }
-  await stopServer(dir, state);
+  if (!(await stopServer(dir, state))) {
+    process.stderr.write(`provider-proxy: pid=${state.pid} is still running after the stop; its state files are kept\n`);
+    return EXIT.FAILURE;
+  }
   process.stdout.write(`stopped pid=${state.pid} counters=${join(dir, 'counters.json')}\n`);
   return EXIT.OK;
 }

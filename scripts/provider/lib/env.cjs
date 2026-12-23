@@ -34,12 +34,15 @@ function windowOf(profile, tier) {
   return profile.windows?.[tier]?.contextWindow ?? profile.contextWindow;
 }
 
-// Compaction window of the session. With the catalog switch on the compaction window is at least 100000, and the model window is set too unless the
-// default tier's window is only the profile default (no explicit value, no catalog entry): a hard model window would then be a guess.
+// Compaction window of the session. Both variables apply to every model of the session, so with the catalog switch on they take the smallest
+// window of the tiers: a subagent or /model on a smaller tier then compacts before its own limit. The compaction window is at least 100000. The model
+// window is set too unless the default tier's window is only the profile default (no explicit value, no catalog entry): a hard model window would
+// then be a guess.
 function compactWindowEnv(profile) {
   if (!profile.windows) return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(profile.contextWindow) };
-  const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(MIN_COMPACT_WINDOW, profile.contextWindow)) };
-  if (profile.windows[profile.models.default]?.fallback !== true) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(profile.contextWindow);
+  const smallest = Math.min(...Object.values(profile.windows).map((window) => window.contextWindow));
+  const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(MIN_COMPACT_WINDOW, smallest)) };
+  if (profile.windows[profile.models.default]?.fallback !== true) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(smallest);
   return env;
 }
 
@@ -103,6 +106,7 @@ const HOOK_ENV = Object.freeze([
   'OMC_PROVIDER',
   'OMC_PROVIDER_SETTINGS_FILE',
   'OMC_PROVIDER_STATE_DIR',
+  'OMC_PROVIDER_AGENT_ROLES',
   'OMC_PROVIDER_PROFILES_FILE',
   'OMC_PROVIDER_GUARD',
   'OMC_PROVIDER_FILE_ROOT_REAL',

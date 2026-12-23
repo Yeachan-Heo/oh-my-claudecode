@@ -100,6 +100,25 @@ function parseDeadline(deadlineAt: string): number | undefined {
 }
 
 /**
+ * Synchronous variant of killProcessTree for callers that must finish cleanup before returning.
+ *
+ * On Windows: Uses taskkill /T for generic callers; this is not creation-bound
+ * and MUST NOT be used for launch-owned cleanup.
+ * On Unix: Signals the owned process group, falling back to the root PID.
+ */
+export function killProcessTreeSync(
+  pid: number,
+  signal: NodeJS.Signals = 'SIGTERM'
+): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+
+  if (process.platform === 'win32') {
+    return killProcessTreeWindows(pid, signal === 'SIGKILL');
+  }
+  return killProcessTreeUnix(pid, signal);
+}
+
+/**
  * Kill a process and optionally its entire process tree.
  *
  * On Windows: Uses taskkill /T for generic callers; this is not creation-bound
@@ -110,16 +129,10 @@ export async function killProcessTree(
   pid: number,
   signal: NodeJS.Signals = 'SIGTERM'
 ): Promise<boolean> {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-
-  if (process.platform === 'win32') {
-    return killProcessTreeWindows(pid, signal === 'SIGKILL');
-  } else {
-    return killProcessTreeUnix(pid, signal);
-  }
+  return killProcessTreeSync(pid, signal);
 }
 
-async function killProcessTreeWindows(pid: number, force: boolean): Promise<boolean> {
+function killProcessTreeWindows(pid: number, force: boolean): boolean {
   try {
     const args = ['/T', '/PID', String(pid)];
     if (force) {

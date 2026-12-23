@@ -5,6 +5,9 @@
 // The build fails when the projection does not fit the snapshot budget.
 import { createRequire } from 'node:module';
 import { writeFileSync } from 'node:fs';
+import { hardenWindowsExeSearch } from '../lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const require = createRequire(import.meta.url);
 const catalog = require('./lib/model-catalog.cjs');
