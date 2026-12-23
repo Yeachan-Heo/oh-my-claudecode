@@ -8,7 +8,7 @@ Ported from `integrations/claude-code/commands/plan-to-beads.md` in the beads pr
 
 An optional path to a plan file. Without it, use the most recent plan:
 
-    ls -t ~/.claude/plans/*.md | head -1
+    ls -t "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/plans/*.md | head -1
 
 ## Steps
 
