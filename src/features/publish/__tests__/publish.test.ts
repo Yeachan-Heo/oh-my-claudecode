@@ -731,6 +731,16 @@ describe('T3e a new publish replaces the previous page of the session', () => {
       'DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-00',
     ]);
   });
+  it('refuses a previous receipt of this project that names no branch, before any request', async () => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    await expect(
+      createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).publish({
+        ...publishRequest(index),
+        previous: previous({ project: 'omc-demo', deploymentId: 'dep-0' }),
+      }),
+    ).rejects.toThrow('not valid');
+    expect(calls).toEqual([]);
+  });
 });
 
 describe('T3f a publish names an earlier page that stays public, and records the new one before it deletes the old one', () => {
@@ -852,6 +862,24 @@ describe('T3h a removal publishes a placeholder only on a branch where Cloudflar
     objects: ['index.html'],
     state,
     updated: '2026-12-20T10:00:00.000Z',
+  });
+
+  it('puts the placeholder on the branch of the receipt, not on the branch of the environment', async () => {
+    const fake = cloudflareFake({ projectStatus: 200 });
+    const published = await createCloudflarePagesProvider({ env: PREVIEW_ENV, fetchFn: fake.fetchFn }).publish(publishRequest(index));
+    const before = fake.calls.length;
+    await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: fake.fetchFn }).remove(receiptOf(published.state as Record<string, unknown>));
+    const removal = fake.calls.slice(before);
+    expect(removal.map((call) => `${call.method} ${call.path}`)).toEqual([dep('dep-new-1'), ...placeholderCalls, dep('dep-new-1')]);
+    expect(removal.find((call) => call.form)?.form?.get('branch')).toBe('preview');
+  });
+
+  it('takes a request timeout on a deployment that is not the newest for a refusal: no placeholder, and the page stays', async () => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200, deleteStatus: 408, failure: 'request timeout' });
+    await expect(
+      createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).remove(receiptOf({ project: 'omc-demo', branch: 'main', deploymentId: 'dep-1' })),
+    ).rejects.toThrow('Still public: dep-1');
+    expect(calls.some((call) => call.form !== undefined)).toBe(false);
   });
 
   it('deletes an earlier deployment that is not the newest without a placeholder, and the newer page stays', async () => {

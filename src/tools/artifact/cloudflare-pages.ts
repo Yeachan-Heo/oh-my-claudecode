@@ -140,10 +140,11 @@ function messageOf(error: unknown): string {
 
 /**
  * Cloudflare refuses a delete with a client error: the newest deployment of a branch is one. Network errors, server errors
- * and 401, 403, 404 and 429 are not refusals; 404 never reaches this check, because deleteDeployment counts it as deleted.
+ * and 401, 403, 404, 408 and 429 are not refusals. 404 never reaches this check, because deleteDeployment counts it as deleted.
+ * 408 is a request timeout: the delete may not have reached Cloudflare, so it is not taken as a refusal.
  */
 function isRefusal(error: unknown): boolean {
-  return error instanceof CloudflareApiError && error.status >= 400 && error.status < 500 && ![401, 403, 404, 429].includes(error.status);
+  return error instanceof CloudflareApiError && error.status >= 400 && error.status < 500 && ![401, 403, 404, 408, 429].includes(error.status);
 }
 
 /** Deletes one deployment, with its branch alias forced. A deployment that is already gone counts as deleted. */
