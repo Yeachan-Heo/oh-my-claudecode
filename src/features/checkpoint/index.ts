@@ -22,13 +22,25 @@
  */
 
 import { createHash } from "crypto";
-import { execFileSync } from "child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "fs";
+import { spawnSync, type SpawnSyncOptionsWithBufferEncoding } from "child_process";
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
 
 const GIT_TIMEOUT_MS = 60_000;
+/** Timeout of the synchronous checkpoint call now running. */
+let activeCheckpointTimeoutMs = GIT_TIMEOUT_MS;
+
+function withCheckpointGitTimeout<T>(timeoutMs: number, fn: () => T): T {
+  const previous = activeCheckpointTimeoutMs;
+  activeCheckpointTimeoutMs = timeoutMs;
+  try {
+    return fn();
+  } finally {
+    activeCheckpointTimeoutMs = previous;
+  }
+}
 /** `git ls-files --stage` prints a line per tracked file, past Node's 1 MiB default at about 10,000 files. */
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 const REF_PREFIX = "refs/omc/checkpoints/";
@@ -63,6 +75,8 @@ export interface CheckpointOptions {
    * namespace, so dropping its last holder never deletes a ref another caller relies on.
    */
   readonly refPrefix?: string;
+  /** Bound on each git call; defaults to 60 s. */
+  readonly gitTimeoutMs?: number;
 }
 
 /**
@@ -73,7 +87,8 @@ function checkpointRequest(
   label: string,
   exclude: readonly string[] | undefined,
   refPrefix: string | undefined,
-): { exclude: readonly string[] | undefined; refPrefix: string | undefined } {
+  gitTimeoutMs: number = GIT_TIMEOUT_MS,
+): { exclude: readonly string[] | undefined; refPrefix: string | undefined; gitTimeoutMs: number } {
   if (typeof label !== "string" || label.trim().length === 0) throw new CheckpointError("checkpoint label must not be empty");
   if (exclude !== undefined && (!Array.isArray(exclude) || !exclude.every((path) => typeof path === "string"))) {
     throw new CheckpointError("checkpoint exclude must be a list of paths");
@@ -81,7 +96,10 @@ function checkpointRequest(
   if (refPrefix !== undefined && !/^refs\/[^\s]+$/.test(refPrefix)) {
     throw new CheckpointError("checkpoint ref prefix must be a ref under refs/");
   }
-  return { exclude, refPrefix };
+  if (!Number.isInteger(gitTimeoutMs) || gitTimeoutMs <= 0) {
+    throw new CheckpointError("checkpoint git timeout must be a positive whole number of milliseconds");
+  }
+  return { exclude, refPrefix, gitTimeoutMs };
 }
 
 /** A git invocation context: the directory and environment every git call of one operation uses. */
@@ -99,30 +117,101 @@ interface GitOptions {
   env?: NodeJS.ProcessEnv;
   /** An exit status that means "none matched" (`git check-ignore` exits 1 when nothing is ignored), read as empty output. */
   readonly noMatchStatus?: number;
+  /** False keeps git in the caller's process group, so Ctrl+C reaches it. Used by rollback, which must not outlive an interrupt. */
+  readonly detached?: boolean;
+}
+
+/** Timeout of one git call: the per-call bound, cut to what is left of the soft limit of the whole snapshot. */
+function gitTimeout(repo: Repo): number {
+  if (repo.deadline === undefined) return activeCheckpointTimeoutMs;
+  const remaining = repo.deadline - Date.now();
+  if (remaining <= 0) throw new CheckpointError("checkpoint time limit reached");
+  return Math.min(activeCheckpointTimeoutMs, remaining);
 }
 
 /** Run git in a repo context and return its raw stdout (paths in -z output are bytes, not UTF-8 text). */
 function gitBytes(repo: Repo, args: readonly string[], options: GitOptions = {}): Buffer {
-  let timeout = GIT_TIMEOUT_MS;
-  if (repo.deadline !== undefined) {
-    const remaining = repo.deadline - Date.now();
-    if (remaining <= 0) throw new CheckpointError("checkpoint time limit reached");
-    timeout = Math.min(GIT_TIMEOUT_MS, remaining);
-  }
+  const timeoutMs = gitTimeout(repo);
+  const detached = options.detached !== false && process.platform !== "win32";
+  // stderr goes to a file, not a pipe: a clean filter that outlives git would otherwise keep the pipe open and
+  // block the timeout path from ever reaching the process-group kill below.
+  // A private directory per call: a name in the shared temp directory could be a symlink planted by another user.
+  const stderrDir = mkdtempSync(join(tmpdir(), "omc-git-"));
+  const stderrPath = join(stderrDir, "stderr");
+  const stderrFd = openSync(stderrPath, "w");
   try {
-    return execFileSync("git", args, {
+    const spawnOptions: SpawnSyncOptionsWithBufferEncoding & { detached: boolean } = {
       cwd: repo.cwd,
       env: pathspecFreeEnv(options.env ?? repo.env),
       input: options.input,
       maxBuffer: GIT_MAX_BUFFER_BYTES,
-      timeout,
+      timeout: timeoutMs,
+      encoding: "buffer",
+      stdio: ["pipe", "pipe", stderrFd],
+      detached,
+      windowsHide: true,
+    };
+    const result = spawnSync("git", args, spawnOptions);
+    const failure = result.error as { code?: unknown; message?: unknown } | undefined;
+    const timedOut = failure?.code === "ETIMEDOUT" || result.signal != null;
+    if (timedOut && detached && result.pid) {
+      try {
+        process.kill(-result.pid, "SIGKILL");
+      } catch {
+        // The group is already gone.
+      }
+    }
+    if (!failure && options.noMatchStatus !== undefined && result.status === options.noMatchStatus) return Buffer.alloc(0);
+    if (failure || result.status !== 0) {
+      const detail = readFileSync(stderrPath, "utf8").trim() || String(failure?.message ?? "");
+      const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
+      throw new CheckpointError(`git ${args[0]} failed: ${reason}`, 1);
+    }
+    return result.stdout ?? Buffer.alloc(0);
+  } finally {
+    closeSync(stderrFd);
+    rmSync(stderrDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Run git in its own session so a watchdog can kill the whole tree on timeout. Used for commands that may spawn
+ * clean/smudge filters, which otherwise survive a timed-out git and keep consuming CPU.
+ */
+function gitBytesGroupKilled(repo: Repo, args: readonly string[], options: GitOptions = {}): Buffer {
+  if (process.platform === "win32" || !existsSync("/usr/bin/setsid")) return gitBytes(repo, args, options);
+  const timeoutMs = gitTimeout(repo);
+  // A private directory per call: a name in the shared temp directory could be a symlink planted by another user.
+  const stderrDir = mkdtempSync(join(tmpdir(), "omc-git-"));
+  const stderrPath = join(stderrDir, "stderr");
+  const stderrFd = openSync(stderrPath, "w");
+  try {
+    // The watchdog is a session of its own, so killing its group also ends its `sleep`; a git that finishes first ends the
+    // watchdog the same way. A subshell's `sleep` would outlive a kill of the subshell.
+    const script =
+      'setsid git "$@" & g=$!; ' +
+      'setsid sh -c \'sleep "$1"; kill -KILL -"$2" 2>/dev/null\' sh "$OMC_GIT_TIMEOUT" "$g" >/dev/null 2>&1 & w=$!; ' +
+      'wait "$g"; r=$?; kill -KILL -"$w" 2>/dev/null || kill -KILL "$w" 2>/dev/null; exit $r';
+    const result = spawnSync("sh", ["-c", script, "sh", ...args], {
+      cwd: repo.cwd,
+      env: { ...pathspecFreeEnv(options.env ?? repo.env), OMC_GIT_TIMEOUT: String(Math.max(timeoutMs / 1000, 0.1)) },
+      input: options.input,
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
+      encoding: "buffer",
+      stdio: ["pipe", "pipe", stderrFd],
       windowsHide: true,
     });
-  } catch (error) {
-    const err = error as { stderr?: Buffer; message: string; status?: number | null };
-    if (options.noMatchStatus !== undefined && err.status === options.noMatchStatus) return Buffer.alloc(0);
-    const detail = (err.stderr?.toString("utf8") ?? err.message ?? "").trim();
-    throw new CheckpointError(`git ${args[0]} failed: ${detail}`, 1);
+    const timedOut = result.status === 137;
+    if (result.error || result.status !== 0) {
+      const detail =
+        readFileSync(stderrPath, "utf8").trim() || String((result.error as { message?: unknown } | undefined)?.message ?? "");
+      const reason = timedOut ? `timed out after ${timeoutMs} ms` : detail;
+      throw new CheckpointError(`git ${args[0]} failed: ${reason}`, 1);
+    }
+    return result.stdout ?? Buffer.alloc(0);
+  } finally {
+    closeSync(stderrFd);
+    rmSync(stderrDir, { recursive: true, force: true });
   }
 }
 
@@ -303,7 +392,7 @@ function snapshotTree(repo: Repo, exclude: readonly string[] = []): string {
     // repository without a commit fails the whole snapshot.
     const excluded = [...exclude, ...nestedRepositories(repo)];
     const exclusions = excluded.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude,literal)${path}`);
-    git(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ".", OMC_STATE_EXCLUDE, ...exclusions], {
+    gitBytesGroupKilled(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ".", OMC_STATE_EXCLUDE, ...exclusions], {
       env: tmpIndexEnv,
     });
     if (sparse) restoreSkippedEntries(repo, tmpIndexEnv);
@@ -454,10 +543,12 @@ function snapshotCommit(
  * Returns the 12-char checkpoint id (abbreviated commit sha).
  */
 export function createCheckpoint(cwd: string, label: string, options: CheckpointOptions = {}): string {
-  const { exclude, refPrefix } = checkpointRequest(label, options.exclude, options.refPrefix);
+  const { exclude, refPrefix, gitTimeoutMs } = checkpointRequest(label, options.exclude, options.refPrefix, options.gitTimeoutMs);
   const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
-  const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
-  return snapshotCommit(repo, label, { exclude, refPrefix }).slice(0, 12);
+  return withCheckpointGitTimeout(gitTimeoutMs, () => {
+    const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
+    return snapshotCommit(repo, label, { exclude, refPrefix }).slice(0, 12);
+  });
 }
 
 /** Ref namespace of turn aliases: `refs/omc/turns/<session>/<turn>` names the checkpoint that holds the turn's first write. */
@@ -810,6 +901,7 @@ function applyPathRestore(repo: Repo, full: string, plan: PathPlan): void {
   if (plan.remove.length > 0) {
     gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], {
       input: Buffer.from(plan.remove.map((file) => `${file}\0`).join("")),
+      detached: false,
     });
     for (const file of plan.remove) {
       const abs = join(repo.cwd, file);
@@ -818,7 +910,9 @@ function applyPathRestore(repo: Repo, full: string, plan: PathPlan): void {
     }
   }
   if (plan.restore.length > 0) {
-    git(repo, ["restore", "--source", full, "--staged", "--worktree", "--no-recurse-submodules", "--", ...plan.restore.map((spec) => `:(literal)${spec}`), OMC_STATE_EXCLUDE]);
+    git(repo, ["restore", "--source", full, "--staged", "--worktree", "--no-recurse-submodules", "--", ...plan.restore.map((spec) => `:(literal)${spec}`), OMC_STATE_EXCLUDE], {
+      detached: false,
+    });
   }
 }
 
@@ -865,9 +959,12 @@ export function rollbackToCheckpoint(
   snapshotCommit(repo, `pre-rollback ${checkpointId}`);
   // The snapshot leaves .omc out, so a restore would delete a tracked .omc file as absent from the source. The exclude
   // keeps every .omc path, tracked or not, out of the restore.
+  // Rollback runs git outside its own process group (see GitOptions.detached), so Ctrl+C reaches it. A timeout here stops
+  // git only, not the clean or smudge filters it started, which can outlive it. Killing the whole group would detach git
+  // from Ctrl+C again, so that cost is accepted.
   // `:/` is a pathspec: GIT_LITERAL_PATHSPECS would read it as a literal file name and the restore would match nothing.
-  git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ":/", OMC_STATE_EXCLUDE]);
-  git(repo, ["clean", "-fd", "-e", ".omc"]);
+  git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ":/", OMC_STATE_EXCLUDE], { detached: false });
+  git(repo, ["clean", "-fd", "-e", ".omc"], { detached: false });
 }
 
 /**
