@@ -15,7 +15,6 @@ import { fileURLToPath } from 'node:url';
 
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const HOOK_PATH = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
