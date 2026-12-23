@@ -1,8 +1,8 @@
 /**
  * Mailbox source of the omc-channel server. Each poll lists the newest envelopes of the agent's mailbox through the
- * himalaya CLI and sends each envelope above the saved cursor as a channel event, oldest first. The first poll only
- * sets the cursor, so mail that arrived before the source started is not sent; an account without a cursor and without the
- * project's state file sends only mail sent within FIRST_POLL_WINDOW_MINUTES. The source runs only when OMC_EMAIL=1.
+ * himalaya CLI and sends each envelope above the saved cursor as a channel event, oldest first. A first poll (an account
+ * without a cursor and without the project's state file) sends only mail sent in the last 60 minutes
+ * (FIRST_POLL_WINDOW_MINUTES); older mail is not sent. The source runs only when OMC_EMAIL=1.
  * One session polls a mailbox at a time, for all projects of the user: the lease and the cursor live in the mail state
  * directory of the Claude config dir (mail/cursor.ts), the threads in the global OMC state directory, under the mailbox
  * address. Replies to mail the source emitted go out through himalaya too, in the thread of that mail.
@@ -273,12 +273,12 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
       }
       throw error;
     }
-    // Three listings in a row failed: the lease goes to another session, and this one waits one TTL before it takes it back.
+    // Three listings in a row failed: the lease is released to other sessions, and this one pauses one TTL before it takes it back.
     listFailures.delete(key);
     stopKeepAlive(lease, owner);
     releaseLease(lease, owner);
     listPauses.set(key, owner.now() + LEASE_TTL_MS);
-    poll.log(`mailbox listing failed ${failures} times in a row: the mail lease is given up for ${LEASE_TTL_MS / 1000} s`);
+    poll.log(`mailbox listing failed ${failures} times in a row: the mail lease is released and this session pauses for ${LEASE_TTL_MS / 1000} s`);
     throw error;
   }
   listFailures.delete(key);
@@ -292,31 +292,39 @@ function takeLease(path: string, owner: LeaseOwner): boolean {
 
 async function pollLeased(poll: MailboxPoll, lease: string, owner: LeaseOwner, listing: Listing): Promise<void> {
   const { envelopes } = listing;
+  const file = cursorFile(poll.stateDir, poll.config.address);
+  const own = readCursor(file);
+  const stored = startCursor(own, () => legacyLastId(poll.omcRoot));
+  // Without a cursor the poll plans by sent time, the trigger too. An envelope the listing shows without a usable date takes the
+  // Date header of its message, so the window still applies. A Date header that cannot be read stops the poll and keeps the
+  // cursor, until MAX_READ_FAILURES reads have failed; then the message is skipped with a log line.
+  if (stored === undefined) {
+    for (const envelope of envelopes) {
+      if (envelope.sentMs !== undefined) continue;
+      try {
+        envelope.sentMs = await headerDateMs(poll, envelope.id);
+        readFailures.delete(envelope.id);
+      } catch (error) {
+        if (!(error instanceof ReadFailed)) throw error;
+        const failures = (readFailures.get(envelope.id) ?? 0) + 1;
+        if (failures < MAX_READ_FAILURES) {
+          readFailures.set(envelope.id, failures);
+          throw error;
+        }
+        readFailures.delete(envelope.id);
+        poll.log(`email ${envelope.id} skipped after ${failures} failed Date reads: ${errorMessage(error)}`);
+      }
+    }
+  }
   // While the trigger is on it takes every envelope of the mailbox: one mail, one handler. Nothing goes to the session here.
   if (poll.trigger !== undefined) {
     await runTriggerPoll(poll.trigger, envelopes, poll.run);
     return;
   }
-  const file = cursorFile(poll.stateDir, poll.config.address);
-  const own = readCursor(file);
-  const stored = startCursor(own, () => legacyLastId(poll.omcRoot));
   let notBeforeMs: number | undefined;
   if (stored === undefined) {
     notBeforeMs = Date.now() - FIRST_POLL_WINDOW_MINUTES * 60_000;
     poll.log(`no cursor and no email/state.json: sending only mail of the last ${FIRST_POLL_WINDOW_MINUTES} minutes`);
-  }
-  if (notBeforeMs !== undefined) {
-    // A listing that prints no date for an envelope (or a date without a zone) takes the Date header of its message, so the
-    // window still applies. A message whose Date header cannot be read is skipped with a log line: it cannot hold back the rest.
-    for (const envelope of envelopes) {
-      if (envelope.sentMs !== undefined) continue;
-      try {
-        envelope.sentMs = await headerDateMs(poll, envelope.id);
-      } catch (error) {
-        if (!(error instanceof ReadFailed)) throw error;
-        poll.log(`email ${envelope.id} skipped: its Date header cannot be read (${errorMessage(error)})`);
-      }
-    }
   }
   const plan = planPoll(envelopes, stored, notBeforeMs);
   if (plan.renumbered) {
@@ -778,6 +786,8 @@ async function startMailTrigger(ctx: ChannelSourceContext, config: EmailConfig, 
 
 /** Registers the source. Called by the server only when OMC_EMAIL=1. */
 export function registerEmailSource(): void {
+  // The lease lives in mailboxStateDir, shared by all projects. After three failed listings this session pauses its own polls
+  // (pollMailbox); no runtime is handed the lease. Another session takes it when its own source polls.
   registerChannelSource('email', emailSource, { singleton: true, durable: true, stateDir: mailboxStateDir });
   registerSourceReply('email', replyToEmail);
 }

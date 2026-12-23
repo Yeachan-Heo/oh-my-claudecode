@@ -36,7 +36,7 @@ omc channel launch --sources inbox,email
 - Acknowledge every event that has an `event_id` in its meta with `channel_ack` once it is handled.
 - Attachments are saved under `.omc/email/<id>/`. Never run them.
 - One session polls a mailbox at a time, in any project: the lease, cursor and unacknowledged events are kept per mailbox address in the global OMC state directory. A second session does not start the source while the lease is held; the next one to take the lease inherits them.
-- Mail that arrives while no session runs waits on the mailbox for the next session that starts the source. The first start only sets the cursor, so earlier mail is not sent. Each poll pages down to the cursor, so no new mail is skipped. An entry himalaya cannot list (exit 3 with `errors`) is logged by id and code, without its content; the rest of the mailbox goes on.
+- Mail that arrives while no session runs waits on the mailbox for the next session that starts the source. The first start (no cursor and no project state file) sends only mail sent in the last 60 minutes; older mail is not sent. With the mail trigger, the window is its `maxAgeMinutes`. Each poll pages down to the cursor, so no new mail is skipped. An entry himalaya cannot list (exit 3 with `errors`) is logged by id and code, without its content; the rest of the mailbox goes on.
 
 ## Trigger
 
